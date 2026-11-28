@@ -9,7 +9,7 @@
     set(k, v) { try { localStorage.setItem("collie." + k, JSON.stringify(v)); } catch {} },
   };
   const narrow = () => matchMedia("(max-width: 760px)").matches;
-  const AGENT_LABEL = { claude: "Claude Code", codex: "Codex", agy: "Antigravity", gemini: "Gemini CLI" };
+  const AGENT_LABEL = { claude: "Claude Code", codex: "Codex", agy: "Antigravity" };
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const unesc = (s) => String(s ?? "").replace(/&(amp|lt|gt|quot|#39);/g, (_, k) => ({ amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'" }[k] || _));
   const cleanPath = (p) => String(p || "").replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
@@ -1795,7 +1795,7 @@
         : ms.length ? [...new Set(ms.flatMap((m) => Array.isArray(m.agents) ? m.agents : ["claude", "codex", "agy"]))] : null;
       const curK = f.router_kind.dataset.init ? f.router_kind.value : (s.router_kind || "claude");
       f.router_kind.dataset.init = "1";
-      f.router_kind.innerHTML = [["claude", "Claude", "claude"], ["codex", "Codex", "codex"], ["antigravity", "Antigravity", "agy"], ["gemini", "Gemini", "gemini"]].map(([k, l, g]) => {
+      f.router_kind.innerHTML = [["claude", "Claude", "claude"], ["codex", "Codex", "codex"], ["antigravity", "Antigravity", "agy"]].map(([k, l, g]) => {
         const missing = Array.isArray(have) && !have.includes(g);
         return `<option value="${k}" data-glyph="${g}" ${missing ? 'data-sub="所选电脑未安装"' : ""} ${missing && k !== curK ? "disabled" : ""} ${k === curK ? "selected" : ""}>${l}</option>`;
       }).join("");
@@ -1951,7 +1951,7 @@
       cur.effort = "";
     }
     let kHtml = `<option value="" data-short="自动 Agent" data-sub="按项目配置或默认偏好自动选择" ${kVal === "" ? "selected" : ""}>自动选择 Agent</option>`;
-    kHtml += [["codex", "Codex"], ["claude", "Claude"], ["agy", "Antigravity"], ["gemini", "Gemini"]].map(([k, l]) => {
+    kHtml += [["codex", "Codex"], ["claude", "Claude"], ["agy", "Antigravity"]].map(([k, l]) => {
       const missing = Array.isArray(have) && !have.includes(k);
       const sub = [missing ? "该电脑未安装" : "", k === targetDefault.kind ? "默认偏好" : ""].filter(Boolean).join(" · ");
       return `<option value="${k}" data-glyph="${k}" data-short="${KIND_LABEL[k]}" ${sub ? `data-sub="${esc(sub)}"` : ""} ${missing ? "disabled" : ""} ${k === kVal ? "selected" : ""}>${l}</option>`;
@@ -3375,7 +3375,7 @@
 
   function settingsHTML(r) {
     const s = r.settings;
-    const kindOpts = (v, have) => [["claude", "Claude", "claude"], ["codex", "Codex", "codex"], ["antigravity", "Antigravity", "agy"], ["gemini", "Gemini", "gemini"]].map(([k, l, g]) => {
+    const kindOpts = (v, have) => [["claude", "Claude", "claude"], ["codex", "Codex", "codex"], ["antigravity", "Antigravity", "agy"]].map(([k, l, g]) => {
       const missing = Array.isArray(have) && !have.includes(g);
       return `<option value="${k}" data-glyph="${g}" ${missing ? 'data-sub="所选电脑未安装"' : ""} ${missing && v !== k ? "disabled" : ""} ${v === k ? "selected" : ""}>${l}</option>`;
     }).join("");
@@ -3965,7 +3965,7 @@
       if (view === "ext" && extCur === "h:" + hid) el.innerHTML = `<div class="thread-empty">${esc(err.message)}</div>`;
     }
   }
-  const RESUME = { claude: (s) => ["--resume", s], codex: (s) => ["resume", s], agy: (s) => ["--conversation", s], gemini: (s) => ["--resume", s] };
+  const RESUME = { claude: (s) => ["--resume", s], codex: (s) => ["resume", s], agy: (s) => ["--conversation", s] };
   const extDraftRun = new Map();
   let xChipSeq = 0;
   async function renderExtChips(kind, machine, baseRun, enabled, key) {
@@ -5426,7 +5426,7 @@
 
       // Determine the final conclusion message of this turn (if any):
       // 1) Explicit Codex `phase === "final_answer"`
-      // 2) For Claude/Agy/Gemini (no phase field): once the turn is settled (!segWorking),
+      // 2) For Claude/Agy (no phase field): once the turn is settled (!segWorking),
       //    the last non-process assistant message is the conclusion, while any earlier
       //    assistant narration before tool calls folds into the reasoning/execution drawer.
       let finalIdx = -1;
@@ -8152,7 +8152,7 @@
       { ico: '<svg viewBox="0 0 24 24"><circle cx="12" cy="13" r="8"/><path d="M12 9v4.2l2.8 1.8M9.5 2h5"/></svg>', title: "定时任务", sub: "创建或管理每日巡检与延后提醒", meta: "导航", run: () => { location.hash = "#/timers"; } },
       { ico: '<svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.07 0l2.12-2.12a5 5 0 0 0-7.07-7.07L10.7 5.2"/><path d="M14 11a5 5 0 0 0-7.07 0L4.8 13.1a5 5 0 0 0 7.07 7.07l1.41-1.41"/></svg>', title: "外部触发（Webhook 与过滤）", sub: "管理 GitHub / 飞书 Webhook 与免唤醒过滤规则", meta: "导航", run: () => { location.hash = "#/hooks"; } },
       { ico: OS_GLYPHS.relay, title: "设备与节点连接", sub: "管理接入电脑、配对二维码与版本升级", meta: "导航", run: () => { location.hash = "#/devices"; } },
-      { ico: '<svg viewBox="0 0 24 24"><path d="M4.4 16.4a8.6 8.6 0 1 1 15.2 0"/><path d="M12 13l3.6-3.8"/><circle cx="12" cy="13" r="1.4"/></svg>', title: "查看各电脑与 Agent 模型剩余用量", sub: "打开右上角配额面板并实时刷新 Codex / Claude / Antigravity / Gemini 额度", meta: "快捷", run: () => { toggleQuotaPop(true); loadQuotas(true); } },
+      { ico: '<svg viewBox="0 0 24 24"><path d="M4.4 16.4a8.6 8.6 0 1 1 15.2 0"/><path d="M12 13l3.6-3.8"/><circle cx="12" cy="13" r="1.4"/></svg>', title: "查看各电脑与 Agent 模型剩余用量", sub: "打开右上角配额面板并实时刷新 Codex / Claude / Antigravity 额度", meta: "快捷", run: () => { toggleQuotaPop(true); loadQuotas(true); } },
       { ico: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1"/></svg>', title: "设置 · Collie 全局配置", sub: "切换 Collie 大脑、默认派活电脑与飞书通知", meta: "设置", run: () => { settingsTab = "collie"; store.set("settingsTab", "collie"); location.hash = "#/settings"; if (view === "settings") openPanel("settings"); } },
       { ico: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1"/></svg>', title: "设置 · 本机界面与通知", sub: "主题外观、字号、默认视图、快捷键与浏览器通知", meta: "设置", run: () => { settingsTab = "local"; store.set("settingsTab", "local"); location.hash = "#/settings"; if (view === "settings") openPanel("settings"); } },
       { ico: THEME_ICONS[prefs.theme()] || THEME_ICONS.system, title: "切换外观主题（浅色 / 深色 / 跟随系统）", sub: `当前：${{ system: "跟随系统", light: "浅色", dark: "深色" }[prefs.theme()]}`, meta: "快捷", run: () => $("#theme-btn")?.click() },

@@ -71,8 +71,6 @@ func resumeArgs(agent, session string) []string {
 		return []string{"resume", session}
 	case "agy":
 		return []string{"--conversation", session}
-	case "gemini":
-		return []string{"--resume", session}
 	}
 	return nil
 }
@@ -82,7 +80,6 @@ var kinds = map[string]string{
 	"codex":       "codex",
 	"antigravity": "agy",
 	"agy":         "agy",
-	"gemini":      "gemini",
 }
 
 var nameRe = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
@@ -538,7 +535,7 @@ func (s *Server) interruptPane(w http.ResponseWriter, r *http.Request) {
 		sess = s.herdr.SessionOf(id)
 	}
 
-	// Send Esc first (clean TUI turn cancel for Claude Code, Codex TUI, Gemini, Agy).
+	// Send Esc first (clean TUI turn cancel for Claude Code, Codex TUI, Agy).
 	_ = s.herdr.Call(ctx, "pane.send_keys", map[string]any{"pane_id": id, "keys": []string{"esc"}}, nil)
 	if kind == "codex" && sess != "" {
 		// Codex turns also live in the shared app-server daemon.
@@ -690,7 +687,7 @@ func resumedSessionArg(kind string, extra []string) string {
 		if len(extra) >= 2 && extra[0] == "resume" {
 			return strings.TrimSpace(extra[1])
 		}
-	case "claude", "gemini":
+	case "claude":
 		for i := 0; i+1 < len(extra); i++ {
 			if extra[i] == "-r" || extra[i] == "--resume" {
 				return strings.TrimSpace(extra[i+1])
@@ -781,7 +778,7 @@ func (s *Server) startAgent(ctx context.Context, machine, herdrKind, name, cwd, 
 	for {
 		err = s.herdr.Call(ctx, "agent.start", params, nil)
 		var he *HerdrError
-		if err == nil || !errors.As(err, &he) || he.Code == "agent_not_ready" || time.Now().After(deadline) ||
+		if err == nil || !errors.As(err, &he) || routingTimeout(err.Error()) || he.Code == "agent_not_ready" || time.Now().After(deadline) ||
 			strings.Contains(he.Code, "name") {
 			break
 		}

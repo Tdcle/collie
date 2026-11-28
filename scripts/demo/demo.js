@@ -9,8 +9,8 @@
 
   // ───────────────────────────── the scene
   const machines = [
-    { id: "", name: "devbox", os: "linux/amd64", home: "/home/alex", local: true, online: true, agents: ["claude", "codex", "agy", "gemini"] },
-    { id: "macbook", name: "Mac", os: "darwin/arm64", home: "/Users/alex", online: true, version: "v0.2.30", agents: ["claude", "codex", "gemini"] },
+    { id: "", name: "devbox", os: "linux/amd64", home: "/home/alex", local: true, online: true, agents: ["claude", "codex", "agy"] },
+    { id: "macbook", name: "Mac", os: "darwin/arm64", home: "/Users/alex", online: true, version: "v0.2.30", agents: ["claude", "codex"] },
     { id: "winbox", name: "Win", os: "windows/amd64", home: "C:\\Users\\alex", online: true, version: "v0.2.30", agents: ["claude", "codex"] },
   ];
   const projects = [
@@ -194,7 +194,6 @@
     claude: { models: [{ id: "opus", label: "Opus", efforts: ["low", "medium", "high", "max"] }, { id: "sonnet", label: "Sonnet", efforts: ["low", "medium", "high"] }, { id: "haiku", label: "Haiku" }], default: "sonnet", efforts: ["low", "medium", "high", "max"], default_effort: "" },
     codex: { models: [{ id: "gpt-6.1-sol", label: "GPT-6.1-Sol", efforts: ["low", "medium", "high", "xhigh"] }, { id: "gpt-6.1-mini", label: "GPT-6.1-Mini" }], default: "gpt-6.1-sol", efforts: ["low", "medium", "high", "xhigh"], default_effort: "medium" },
     agy: { models: [{ id: "gemini-4-pro", label: "Gemini 4 Pro" }], default: "gemini-4-pro", efforts: [] },
-    gemini: { models: [{ id: "gemini-2.5-pro", label: "gemini-2.5-pro" }, { id: "gemini-3.5-flash", label: "gemini-3.5-flash" }], default: "auto", efforts: [] },
   };
 
   // ───────────────────────────── streams
@@ -409,10 +408,10 @@
     }
     if (p === "/api/devices") return json({
       devices: [
-        { id: "macbook", kind: "machine", name: "Mac", os: "darwin/arm64", online: true, home: "/Users/alex", version: "v0.2.52", agents: ["claude", "codex", "gemini"], created_at: ago(60 * 24 * 3), last_seen: ago(0) },
+        { id: "macbook", kind: "machine", name: "Mac", os: "darwin/arm64", online: true, home: "/Users/alex", version: "v0.2.52", agents: ["claude", "codex"], created_at: ago(60 * 24 * 3), last_seen: ago(0) },
         { id: "winbox", kind: "machine", name: "Win", os: "windows/amd64", online: true, home: "C:\\Users\\alex", version: "v0.2.52", agents: ["claude", "codex"], created_at: ago(60 * 24 * 2), last_seen: ago(0) },
       ],
-      hub: { name: "devbox", home: "/home/alex", os: "linux/amd64", herdr: true, version: "v0.2.52", agents: ["claude", "codex", "agy", "gemini"] }, addresses: ["http://192.168.1.20:7788"], latest: "v0.2.52",
+      hub: { name: "devbox", home: "/home/alex", os: "linux/amd64", herdr: true, version: "v0.2.52", agents: ["claude", "codex", "agy"] }, addresses: ["http://192.168.1.20:7788"], latest: "v0.2.52",
     });
     if (p === "/api/quotas") return json({
       updated_at: new Date().toISOString(),

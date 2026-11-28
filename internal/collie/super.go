@@ -580,6 +580,7 @@ func (sp *Super) tick(parent context.Context) {
 
 	sp.mu.Lock()
 	paused := sp.st.Settings.Paused
+	routerLaunching := sp.routerLaunching
 	// 1. Timers → triggers.
 	for _, t := range sp.st.Timers {
 		if t.Enabled && !t.NextRun.After(now) {
@@ -774,7 +775,7 @@ func (sp *Super) tick(parent context.Context) {
 
 	// 4. Deliver batches to free sessions.
 	for target, list := range deliveries {
-		if target == routerName && (sp.handingOver() || sp.dreaming()) {
+		if target == routerName && (routerLaunching || sp.handingOver() || sp.dreaming()) {
 			continue
 		}
 		a, alive := live[target]

@@ -75,7 +75,7 @@ func TestParseCodexRateLimitsAndRolloutFallback(t *testing.T) {
 	}
 }
 
-func TestParseAgyAndGeminiQuotasAndGatewayBalance(t *testing.T) {
+func TestParseAgyQuotaAndGatewayBalance(t *testing.T) {
 	agyRaw := json.RawMessage(`{
 		"userStatus": {
 			"userTier": {"name": "Google AI Pro"},
@@ -97,18 +97,6 @@ func TestParseAgyAndGeminiQuotasAndGatewayBalance(t *testing.T) {
 	}
 	if aq.Buckets[1].Label != "Gemini 3.1 Pro" || aq.Buckets[1].RemainingPct != 100 {
 		t.Fatalf("expected single Gemini 3.1 Pro at 100%%, got %+v", aq.Buckets[1])
-	}
-
-	gemRaw := json.RawMessage(`{
-		"buckets": [
-			{"modelId": "gemini-2.5-pro", "remainingFraction": 0.64, "resetTime": "2026-11-24T00:00:00Z"},
-			{"modelId": "gemini-2.5-pro_vertex", "remainingFraction": 0.64, "resetTime": "2026-11-24T00:00:00Z"},
-			{"modelId": "gemini-2.5-flash", "remainingFraction": 0.92, "resetTime": "2026-11-24T00:00:00Z"}
-		]
-	}`)
-	gq, ok := parseGeminiQuotaResponse(gemRaw, "Standard")
-	if !ok || len(gq.Buckets) != 2 || gq.Buckets[0].RemainingPct != 64 || gq.Buckets[1].RemainingPct != 92 {
-		t.Fatalf("unexpected gemini quota: ok=%v %+v", ok, gq)
 	}
 
 	// Simulate DeepSeek balance endpoint returning negative balance

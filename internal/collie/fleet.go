@@ -799,7 +799,7 @@ func (h *Herdr) prompt(ctx context.Context, target, text string, retryLocked boo
 	case "idle", "done":
 	case "working":
 		// Allow mid-turn steering / follow-up queueing inside interactive TUI panes
-		// (Codex TUI steers active turns, Claude Code / Gemini CLI queue the human's
+		// (Codex TUI steers active turns, Claude Code queues the human's
 		// follow-up prompt) as long as no modal approval menu is currently up.
 	case "blocked":
 		return &HerdrError{Code: "agent_blocked", Message: "agent is " + info.Agent.Status}

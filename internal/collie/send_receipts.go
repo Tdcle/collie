@@ -22,7 +22,7 @@ var receiptID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$`)
 
 // Local terminal IDs use a process ID (e.g. claude-12345). Other names like
 // claude-review are ordinary workers and use the existing worker queue.
-var externalPID = regexp.MustCompile(`^(codex|claude|agy|gemini)-[0-9]+$`)
+var externalPID = regexp.MustCompile(`^(codex|claude|agy)-[0-9]+$`)
 
 type sidebarSend struct {
 	To     string `json:"to"`

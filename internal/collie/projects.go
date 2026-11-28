@@ -20,7 +20,7 @@ type Project struct {
 	Machine   string    `json:"machine"`           // "" = Hub, or node device ID
 	Cwd       string    `json:"cwd"`               // e.g. "~/maso/collie" or "D:\\Paper"
 	Roots     []string  `json:"roots,omitempty"`   // optional multi-root paths imported from host app
-	Kind      string    `json:"kind"`              // default agent kind: claude | codex | agy | gemini
+	Kind      string    `json:"kind"`              // default agent kind: claude | codex | agy
 	Model     string    `json:"model,omitempty"`   // optional default model
 	Effort    string    `json:"effort,omitempty"`  // optional default effort
 	HostApp   string    `json:"host_app,omitempty"` // e.g. "Codex 桌面版" when synced from host
@@ -79,6 +79,11 @@ func (s *Server) loadProjectsLocked() {
 	var raw string
 	if s.sup.db.QueryRow(`SELECT v FROM kv WHERE k='projects'`).Scan(&raw) == nil && raw != "" {
 		_ = json.Unmarshal([]byte(raw), &projectStore.list)
+		for _, p := range projectStore.list {
+			if p != nil && p.Kind == "gemini" {
+				p.Kind, p.Model, p.Effort = "codex", "", ""
+			}
+		}
 		if projectStore.list == nil {
 			projectStore.list = []*Project{}
 		}
@@ -253,6 +258,10 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &body) {
 		return
 	}
+	if body.Kind != nil && kinds[normSessionKind(*body.Kind)] == "" {
+		writeJSON(w, 400, map[string]any{"error": "不支持的 Agent 类型"})
+		return
+	}
 	projectStore.Lock()
 	s.loadProjectsLocked()
 	var updated *Project
@@ -287,10 +296,7 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request) {
 			p.Machine = m
 		}
 		if body.Kind != nil {
-			k := normSessionKind(*body.Kind)
-			if _, ok := kinds[k]; ok {
-				p.Kind = k
-			}
+			p.Kind = normSessionKind(*body.Kind)
 		}
 		if body.Model != nil {
 			p.Model = strings.TrimSpace(*body.Model)

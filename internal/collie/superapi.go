@@ -116,7 +116,7 @@ func (s *Server) superState(ctx context.Context) superView {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	v := superView{Router: routerView{Kind: sp.st.Settings.RouterKind, Machine: sp.st.Settings.RouterMachine, Status: "asleep"}, Paused: sp.st.Settings.Paused}
-	if a, ok := live[routerName]; ok {
+	if a, ok := live[routerName]; ok && !sp.routerLaunching {
 		_, rm := split(a.Pane)
 		v.Router = routerView{Alive: true, Status: a.Status, PaneID: a.Pane, Kind: a.Kind, Machine: rm}
 		if asked := sp.routerAskedAt; a.Status == "working" && !asked.IsZero() {
@@ -148,6 +148,13 @@ func (s *Server) superState(ctx context.Context) superView {
 		}
 	} else if sp.routerLaunching {
 		v.Router.Status = "starting"
+		if a, ok := live[routerName]; ok {
+			v.Router.PaneID = a.Pane
+			_, v.Router.Machine = split(a.Pane)
+			if a.Status == "blocked" {
+				v.Router.Status = "blocked"
+			}
+		}
 	}
 	v.Router.Context, v.Router.RotateAt, v.Router.Handover = sp.routerUsage.Pct(), sp.rotateAtLocked(), sp.handover != nil
 	v.Router.Dreaming = sp.dream != nil
@@ -254,6 +261,10 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(body.Text) == "" {
 			writeJSON(w, 400, map[string]any{"error": "empty message"})
 		}
+		return
+	}
+	if k := normSessionKind(body.Kind); k != "" && k != "auto" && kinds[k] == "" {
+		writeJSON(w, 400, map[string]any{"error": "不支持的 Agent 类型，请刷新后重新选择"})
 		return
 	}
 	matchedProjs := s.matchProjectsInText(body.Text)
@@ -1134,6 +1145,14 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if !decode(w, r, &body) {
 		return
+	}
+	if ns := body.Settings; ns != nil {
+		for _, kind := range []string{ns.RouterKind, ns.WorkerKind} {
+			if kind != "" && kinds[kind] == "" {
+				writeJSON(w, 400, map[string]any{"error": "不支持的 Agent 类型，请刷新后重新选择"})
+				return
+			}
+		}
 	}
 	sp := s.sup
 	sp.mu.Lock()

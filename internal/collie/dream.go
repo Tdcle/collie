@@ -31,6 +31,7 @@ type dreamRun struct {
 	started   bool // the dream session is up and has its prompt
 	worked    bool
 	idleAt    time.Time
+	pane      string // exact pane that received (or may have received) the task
 	reason    string
 	blockedAt time.Time
 	told      bool
@@ -117,7 +118,11 @@ func (sp *Super) dueDreamSlot(now time.Time) time.Time {
 	if now.After(slot.Add(18 * time.Hour)) {
 		return time.Time{}
 	}
-	if !sp.lastDream().Before(slot) {
+	// A submitted or ambiguously acknowledged dream must not run twice,
+	// including after a Hub restart. Pre-submission failures can still retry.
+	var dispatched string
+	_ = sp.db.QueryRow(`SELECT v FROM kv WHERE k='dream_dispatched_slot'`).Scan(&dispatched)
+	if dispatched == slot.Format(time.RFC3339) || !sp.lastDream().Before(slot) {
 		return time.Time{}
 	}
 	return slot
@@ -202,7 +207,7 @@ func (sp *Super) checkDream(ctx context.Context, live map[string]liveAgent, queu
 		}
 	}
 	routerMach := sp.st.Settings.RouterMachine
-	busy := sp.handover != nil || sp.st.Settings.Paused || queued || !sp.routerAskedAt.IsZero() ||
+	busy := sp.routerLaunching || sp.handover != nil || sp.st.Settings.Paused || queued || !sp.routerAskedAt.IsZero() ||
 		(alive && a.Status != "idle" && a.Status != "done")
 	happened := sp.somethingHappenedLocked(last)
 	sp.mu.Unlock()
@@ -237,6 +242,7 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 	}
 	sp.dream = &dreamRun{at: time.Now(), reason: reason}
 	at := sp.dream.at
+	slot := sp.dueDreamSlotForLocked(at).Format(time.RFC3339)
 	st := sp.st.Settings
 	entry := sp.addEntryLocked("event", mainThread, "Collie 睡一会儿，回顾最近的对话、整理记忆（做梦）", "", "info")
 	sp.mu.Unlock()
@@ -316,13 +322,10 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 				return
 			}
 		}
-		paneID, _, err := sp.s.startAgent(bg, machineID, kinds[kind], dreamName, rdir, dreamLabel, args)
+		paneID, err := sp.startBrain(bg, machineID, kinds[kind], dreamName, rdir, dreamLabel, args)
 		if err != nil {
-			var he *HerdrError
-			if !(errors.As(err, &he) && (he.Code == "agent_not_ready" || he.Code == "agent_blocked")) {
-				fail(err)
-				return
-			}
+			fail(err)
+			return
 		}
 		prompt := strings.ReplaceAll(dreamPrompt, "{{DATE}}", journalName(at))
 		prompt = strings.ReplaceAll(prompt, "{{BIN}}", shellBin(sp.routerBinOn(targetMachine)))
@@ -362,7 +365,12 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 				time.Sleep(1500 * time.Millisecond)
 				continue
 			}
-			err := sp.s.herdr.Prompt(bg, dreamName, prompt)
+			// Claim this scheduled slot before the first write to the target.
+			if _, err := sp.db.Exec(`INSERT INTO kv(k,v) VALUES('dream_dispatched_slot',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, slot); err != nil {
+				lastErr = err
+				break
+			}
+			err := sp.s.herdr.Prompt(bg, paneID, prompt)
 			if err == nil {
 				promptSent = true
 				break
@@ -370,12 +378,22 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 			lastErr = err
 			var he *HerdrError
 			if errors.As(err, &he) && (he.Code == "agent_not_ready" || he.Code == "agent_not_found" || he.Code == "agent_blocked") {
+				if _, err := sp.db.Exec(`DELETE FROM kv WHERE k='dream_dispatched_slot' AND v=?`, slot); err != nil {
+					lastErr = err
+					break
+				}
 				if paneID != "" {
 					sp.trustOwnDir(bg, paneID)
 				}
 				time.Sleep(2 * time.Second)
 				continue
 			}
+			// A transport error can lose the acknowledgment after submission.
+			// Keep watching this pane and its journal instead of closing or resending.
+			sp.mu.Lock()
+			sp.addEntryLocked("event", mainThread, "做梦任务的投递回执未确认，继续等待本次日记："+err.Error(), "", "info")
+			sp.mu.Unlock()
+			promptSent = true
 			break
 		}
 		if !promptSent {
@@ -388,7 +406,7 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 		}
 		sp.mu.Lock()
 		if sp.dream != nil {
-			sp.dream.started = true
+			sp.dream.started, sp.dream.pane = true, paneID
 		}
 		sp.mu.Unlock()
 	}()
@@ -401,11 +419,12 @@ func (sp *Super) driveDream(ctx context.Context, d *dreamRun, live map[string]li
 	sp.mu.Unlock()
 	if !started {
 		if time.Since(d.at) > 5*time.Minute { // the launcher goroutine is stuck
-			sp.finishDream(ctx, d, false, false)
+			sp.finishDream(ctx, d)
 		}
 		return
 	}
 	a, alive := live[dreamName]
+	alive = alive && a.Pane == d.pane && a.Kind != ""
 	if alive && a.Status == "blocked" {
 		sp.trustOwnDir(ctx, a.Pane)
 		sp.mu.Lock()
@@ -433,26 +452,35 @@ func (sp *Super) driveDream(ctx context.Context, d *dreamRun, live map[string]li
 	wait := time.Since(d.at)
 	switch {
 	case worked && !idleAt.IsZero() && time.Since(idleAt) > 6*time.Second:
-		sp.finishDream(ctx, d, true, true)
-	case !alive && worked:
-		// Exited on its own after working: only treat as ok if the dream journal was written.
-		sp.finishDream(ctx, d, false, true)
+		sp.finishDream(ctx, d)
 	case wait > 25*time.Minute, !worked && !idleAt.IsZero() && time.Since(idleAt) > 2*time.Minute:
-		sp.finishDream(ctx, d, false, false)
+		sp.finishDream(ctx, d)
+	case !alive:
+		// The fleet snapshot may have preceded submission or missed an offline
+		// node. Only the owning pane can confirm that this agent has exited.
+		var info struct {
+			Pane Pane `json:"pane"`
+		}
+		err := sp.s.herdr.Call(ctx, "pane.get", map[string]any{"pane_id": d.pane}, &info)
+		var he *HerdrError
+		if (err == nil && deref(info.Pane.Agent) == "") || (errors.As(err, &he) && he.Code == "pane_not_found") {
+			sp.finishDream(ctx, d)
+		}
 	}
 }
 
-func (sp *Super) finishDream(ctx context.Context, d *dreamRun, cleanIdle, checkJournal bool) {
+func (sp *Super) finishDream(ctx context.Context, d *dreamRun) {
 	if d.machine != "" {
 		_, _ = sp.pullRouterFromNode(ctx, d.machine, "", "", "", 0)
 	}
 	sp.closeWorkspaces(ctx, dreamLabel)
 	journal := filepath.Join(sp.routerDir(), "dreams", journalName(d.at)+".md")
-	ok := cleanIdle || (checkJournal && isFile(journal))
-	summary, skills, fixes := "", "", ""
+	summary := dreamSummary(journal)
+	ok := summary != ""
+	skills, fixes := "", ""
 	if ok {
 		sp.setLastDream(time.Now())
-		summary, skills, fixes = dreamSummary(journal), dreamLine(journal, dreamSkillsPrefix), dreamLine(journal, dreamFixPrefix)
+		skills, fixes = dreamLine(journal, dreamSkillsPrefix), dreamLine(journal, dreamFixPrefix)
 	}
 	sp.mu.Lock()
 	sp.dream = nil
@@ -463,13 +491,10 @@ func (sp *Super) finishDream(ctx context.Context, d *dreamRun, cleanIdle, checkJ
 	} else {
 		sp.recordDreamFailureLocked(d.at)
 	}
-	switch {
-	case !ok:
-		sp.addEntryLocked("event", mainThread, "这次整理记忆没有完成，Collie 先醒过来了", "", "error")
-	case summary != "":
+	if ok {
 		sp.addEntryLocked("event", mainThread, "Collie 醒了。整理记忆："+summary, "", "info")
-	default:
-		sp.addEntryLocked("event", mainThread, "Collie 醒了，记忆整理好了", "", "info")
+	} else {
+		sp.addEntryLocked("event", mainThread, "这次整理记忆没有完成，Collie 先醒过来了", "", "error")
 	}
 	if skills != "" {
 		// Yours to decide, so it is said to you with one-tap choices, not left in the journal.
@@ -495,7 +520,7 @@ const dreamFixPrefix = "可改进 skill："
 
 // journalName names one dream's journal: one file per run, so the hub reads
 // this run's summary, never an earlier one's from the same day.
-func journalName(at time.Time) string { return at.Format("2006-01-02-1504") }
+func journalName(at time.Time) string { return at.Format("2006-01-02-150405.000000000") }
 
 // dreamLine is what the journal's line starting with prefix lists, or "".
 func dreamLine(path, prefix string) string {

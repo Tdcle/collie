@@ -21,7 +21,7 @@ def environment(name):
     home = root / name
     tools = home / "bin"
     tools.mkdir(parents=True)
-    for exe in ("codex","claude","agy","gemini"):
+    for exe in ("codex","claude","agy"):
         path = tools / exe
         path.write_text("#!/bin/sh\nexit 1\n")
         path.chmod(0o755)

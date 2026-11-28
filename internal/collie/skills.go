@@ -182,7 +182,7 @@ func copySkillDirClean(srcDir, dstDir string) {
 // normalizeRouterSkills ensures canonical skills in `skills/<slug>` (shared) and
 // `.agents/skills/<slug>` (router-only) are cleanly deduplicated and mirrored into
 // both `.agents/skills` and `.claude/skills` inside routerDir so Codex, Claude,
-// Gemini, and Antigravity all discover them seamlessly.
+// and Antigravity all discover them seamlessly.
 func normalizeRouterSkills(routerDir string) {
 	if routerDir == "" {
 		return

@@ -554,7 +554,7 @@ func orStr(a, b string) string {
 }
 
 // routerDoc is written to the router's working directory as ROUTER.md (and
-// CLAUDE.md / AGENTS.md / GEMINI.md so every agent CLI loads it).
+// CLAUDE.md / AGENTS.md so every agent CLI loads it).
 const routerDoc = `# You are Collie — the router of a super-agent
 
 You are the single, always-on point of contact between one human and a team of

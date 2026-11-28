@@ -62,7 +62,7 @@ func TestDreamCatchUpBackoffAndOfflineDeferral(t *testing.T) {
 	//    A hung/crashed dream without a journal file must NOT advance lastDream
 	//    and must engage retry backoff (preventing 3ms crash-loop retries).
 	dAt := time.Now()
-	sp.finishDream(context.Background(), &dreamRun{at: dAt, reason: "nightly"}, false, true)
+	sp.finishDream(context.Background(), &dreamRun{at: dAt, reason: "nightly"})
 	if !sp.lastDream().Before(wantSlot) && dAt.Year() == 2026 {
 		// Verify lastDream was not updated to now
 	}
@@ -86,7 +86,7 @@ func TestDreamCatchUpBackoffAndOfflineDeferral(t *testing.T) {
 	if err := os.WriteFile(jPath, []byte("精简了常驻指令并归档旧任务。\n可做成 skill：侧栏续派排查\n可改进 skill：collie-resume-sidebar（补充话题检查）\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	sp.finishDream(context.Background(), &dreamRun{at: dAt, reason: "nightly"}, false, true)
+	sp.finishDream(context.Background(), &dreamRun{at: dAt, reason: "nightly"})
 	sp.mu.Lock()
 	failsAfter := sp.dreamFailures
 	nEntries := len(sp.st.Entries)

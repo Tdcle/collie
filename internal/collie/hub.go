@@ -44,6 +44,14 @@ func (s *Server) routed(h http.HandlerFunc) http.HandlerFunc {
 				path = strings.Replace(path, "/"+v+"/", "/"+local+"/", 1)
 			}
 		}
+		if r.Method == "POST" && strings.HasPrefix(path, "/api/external/gemini-") {
+			writeJSON(w, 400, map[string]any{"error": "unsupported agent kind"})
+			return
+		}
+		if r.URL.Path == "/api/models" && kinds[r.URL.Query().Get("kind")] == "" {
+			writeJSON(w, 400, map[string]any{"error": "unknown agent kind"})
+			return
+		}
 		var body []byte
 		var agentProjectID string
 		var extSentID string
@@ -66,11 +74,16 @@ func (s *Server) routed(h http.HandlerFunc) http.HandlerFunc {
 			body, _ = io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 			var b struct {
 				Machine   string `json:"machine"`
+				Kind      string `json:"kind"`
 				ProjectID string `json:"project_id"`
 				Thread    string `json:"thread"`
 			}
 			json.Unmarshal(body, &b)
 			machine = b.Machine
+			if r.URL.Path == "/api/agents" && b.Kind != "shell" && kinds[b.Kind] == "" {
+				writeJSON(w, 400, map[string]any{"error": "unsupported agent kind"})
+				return
+			}
 			agentProjectID = b.ProjectID
 			if r.URL.Path == "/api/codex/send" && strings.TrimSpace(b.Thread) != "" {
 				extSentID = join("cx-"+strings.TrimSpace(b.Thread), machine)

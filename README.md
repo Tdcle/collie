@@ -3,7 +3,7 @@
 <h1 align="center">Collie</h1>
 
 <p align="center"><b>跨设备的多机编码 Agent 编排与协作总控台</b><br>
-Claude Code · Codex · Antigravity · Gemini CLI — 一个云端/内网 Hub，串联你的 Mac、Windows 与 Linux，一个会自主推进与记忆的 Super-Agent</p>
+Claude Code · Codex · Antigravity — 一个云端/内网 Hub，串联你的 Mac、Windows 与 Linux，一个会自主推进与记忆的 Super-Agent</p>
 
 <p align="center">
 <a href="#安装"><b>快速安装</b></a> ·
@@ -14,7 +14,7 @@ Claude Code · Codex · Antigravity · Gemini CLI — 一个云端/内网 Hub，
 
 <p align="center"><img src="docs/img/demo.gif" alt="给 Collie 发一句话：它派出 worker，worker 回报，Collie 汇总；决策卡片一点就回" width="900"></p>
 
-电脑上开着的 **Codex App / CLI**、**Claude Code**、**Antigravity** 或 **Gemini CLI** 会话，在手机或任意浏览器里打开就能直接接着聊：实时看结构化对话、中途插话（Steer）、一键中止、回答提问卡片、在线预览或下载跨机生成的 PDF / CSV / Office 产物。
+电脑上开着的 **Codex App / CLI**、**Claude Code** 或 **Antigravity** 会话，在手机或任意浏览器里打开就能直接接着聊：实时看结构化对话、中途插话（Steer）、一键中止、回答提问卡片、在线预览或下载跨机生成的 PDF / CSV / Office 产物。
 
 活多了就直接交给 **Collie** 主脑：它理解全局项目地图与各电脑模型剩余额度，把任务拆给合适的电脑并行执行，盯进度、处理卡点，并在任务完成、待确认提问或额度预警时通过飞书交互卡片第一时间通知你。
 
@@ -158,7 +158,7 @@ collie daemon <start|stop|restart|status> <hub|node> # 后台守护进程生命�
 | `herd.db` | SQLite（WAL）：收件箱事件、线程、Worker、主对话、项目与会话元数据、定时器、设备令牌哈希、配额预警去重状态 |
 | `node.json` | Node 专属：已绑定的 Hub 地址、节点设备令牌与名称 |
 | `releases/` | Hub 可选本地发布镜像目录（供 `/dl/<asset>` 与 `/dl/latest` 分发跨平台二进制） |
-| `router/` | Collie 主脑工作目录：自动生成 `ROUTER.md`（同步写入 `CLAUDE.md` / `AGENTS.md` / `GEMINI.md`）与 `memory/` 长期记忆库 |
+| `router/` | Collie 主脑工作目录：自动生成 `ROUTER.md`（同步写入 `CLAUDE.md` / `AGENTS.md`）与 `memory/` 长期记忆库 |
 
 ---
 
@@ -191,7 +191,7 @@ internal/collie/
   super_router.go               Collie 主脑生命周期、唤醒/重启、休眠自动容灾漂移与无感回切
   super_dispatch.go             四级派活路由、配额健康度校验、Worker 启动与汇报接收
   super_notify.go / lark.go     Watchdog 巡检、独立会话监控与飞书交互卡片（含深链）推送
-  quotas.go                     多机多 Agent（Codex / Claude / Agy / Gemini / API 网关）剩余用量采集与低额预警
+  quotas.go                     多机多 Agent（Codex / Claude / Agy / API 网关）剩余用量采集与低额预警
   search.go                     跨电脑历史对话正文毫秒级全文检索（GET /api/search）
   files.go                      跨机文件安全读取、图片/PDF/CSV/Markdown 预览与大文件下载
   external.go / external_send.go 外部终端与 Codex/Claude 桌面端会话发现、ETag 增量轮询、无锁直发与打断

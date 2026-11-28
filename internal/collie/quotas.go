@@ -14,8 +14,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -112,7 +112,6 @@ var agentDisplayOrder = map[string]int{
 	"codex":  0,
 	"claude": 1,
 	"agy":    2,
-	"gemini": 3,
 }
 
 // nodeQuota serves GET /api/quota on a node (or local machine).
@@ -148,8 +147,6 @@ func (s *Server) localMachineQuota(parent context.Context, fresh bool) MachineQu
 				q = s.collectClaudeQuota(ctx)
 			case "agy":
 				q = s.collectAgyQuota(ctx)
-			case "gemini":
-				q = s.collectGeminiQuota(ctx)
 			default:
 				q = AgentQuota{Kind: k, Status: "unsupported", UpdatedAt: time.Now()}
 			}
@@ -542,7 +539,7 @@ func (sp *Super) checkQuotaAlerts(parent context.Context) {
 		}
 		mName := firstNonEmpty(m.Name, m.ID)
 		for _, a := range m.Agents {
-			agLabel := map[string]string{"codex": "Codex", "claude": "Claude Code", "agy": "Antigravity", "gemini": "Gemini CLI"}[a.Kind]
+			agLabel := map[string]string{"codex": "Codex", "claude": "Claude Code", "agy": "Antigravity"}[a.Kind]
 			if agLabel == "" {
 				agLabel = a.Kind
 			}
@@ -582,9 +579,14 @@ func (sp *Super) checkQuotaAlerts(parent context.Context) {
 				sent[dedupKey] = tier
 				changed = true
 				alerts = append(alerts, notice{
-					tone:     tone,
-					title:    fmt.Sprintf("%s · %s 配额剩余 %.0f%%", mName, agLabel, b.RemainingPct),
-					text:     fmt.Sprintf("**%s** 上的 **%s**（%s）当前剩余 **%.0f%%**%s。", mName, agLabel, b.Label, b.RemainingPct, func() string { if a.ResetCredits > 0 { return fmt.Sprintf("（另有 %d 次免费重置额度可用）", a.ResetCredits) }; return "" }()),
+					tone:  tone,
+					title: fmt.Sprintf("%s · %s 配额剩余 %.0f%%", mName, agLabel, b.RemainingPct),
+					text: fmt.Sprintf("**%s** 上的 **%s**（%s）当前剩余 **%.0f%%**%s。", mName, agLabel, b.Label, b.RemainingPct, func() string {
+						if a.ResetCredits > 0 {
+							return fmt.Sprintf("（另有 %d 次免费重置额度可用）", a.ResetCredits)
+						}
+						return ""
+					}()),
 					hash:     "/#/collie",
 					btnLabel: "打开控制台查看用量",
 				})
@@ -638,6 +640,7 @@ func (s *Server) fetchRemoteQuota(parent context.Context, machine string, fresh 
 	if err := json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&mq); err != nil {
 		return mq, err
 	}
+	mq.Agents = slices.DeleteFunc(mq.Agents, func(a AgentQuota) bool { return kinds[a.Kind] == "" })
 	return mq, nil
 }
 
@@ -1616,294 +1619,4 @@ func agyModelFamily(label string) string {
 	default:
 		return label
 	}
-}
-
-// ---------------------------------------------------------------- 4. Gemini CLI Quota
-
-var (
-	geminiOAuthOnce   sync.Once
-	geminiClientIDVal string
-	geminiClientSec   string
-	geminiCIDRe       = regexp.MustCompile(`OAUTH_CLIENT_ID\s*=\s*"([^"]+)"`)
-	geminiCSecRe      = regexp.MustCompile(`OAUTH_CLIENT_SECRET\s*=\s*"([^"]+)"`)
-)
-
-// discoverGeminiOAuthClient inspects the locally installed @google/gemini-cli
-// bundle at runtime so no OAuth client identifiers are embedded in Collie's repo.
-func discoverGeminiOAuthClient(home string) (string, string) {
-	geminiOAuthOnce.Do(func() {
-		bin := findBin("gemini", home)
-		if bin == "" {
-			return
-		}
-		realPath, err := filepath.EvalSymlinks(bin)
-		if err != nil {
-			realPath = bin
-		}
-		var dirs []string
-		dirs = append(dirs, filepath.Dir(realPath))
-		// On Windows npm installs gemini.cmd next to node_modules/@google/gemini-cli/bundle
-		dirs = append(dirs, filepath.Join(filepath.Dir(realPath), "node_modules", "@google", "gemini-cli", "bundle"))
-		for _, dir := range dirs {
-			entries, err := os.ReadDir(dir)
-			if err != nil {
-				continue
-			}
-			for _, e := range entries {
-				if e.IsDir() || !strings.HasSuffix(e.Name(), ".js") {
-					continue
-				}
-				b, err := os.ReadFile(filepath.Join(dir, e.Name()))
-				if err != nil {
-					continue
-				}
-				if geminiClientIDVal == "" {
-					if m := geminiCIDRe.FindSubmatch(b); len(m) == 2 {
-						geminiClientIDVal = string(m[1])
-					}
-				}
-				if geminiClientSec == "" {
-					if m := geminiCSecRe.FindSubmatch(b); len(m) == 2 {
-						geminiClientSec = string(m[1])
-					}
-				}
-				if geminiClientIDVal != "" && geminiClientSec != "" {
-					return
-				}
-			}
-		}
-	})
-	return geminiClientIDVal, geminiClientSec
-}
-
-func (s *Server) collectGeminiQuota(ctx context.Context) AgentQuota {
-	q := AgentQuota{Kind: "gemini", Provider: "Google", UpdatedAt: time.Now()}
-	gemDir := filepath.Join(s.home, ".gemini")
-	credsPath := filepath.Join(gemDir, "oauth_creds.json")
-
-	rawCreds, err := os.ReadFile(credsPath)
-	if err != nil {
-		if os.Getenv("GEMINI_API_KEY") != "" || os.Getenv("GOOGLE_API_KEY") != "" {
-			q.Status = "api_key"
-			q.Plan = "API Key"
-			q.Note = "使用 Gemini API Key 按量计费"
-			return q
-		}
-		q.Status = "unauthed"
-		q.Note = "尚未登录 Google 账号"
-		return q
-	}
-
-	var creds struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		ExpiryDate   int64  `json:"expiry_date"`
-	}
-	if json.Unmarshal(rawCreds, &creds) != nil || (creds.AccessToken == "" && creds.RefreshToken == "") {
-		q.Status = "unauthed"
-		q.Note = "Google 登录凭证无效"
-		return q
-	}
-
-	token := creds.AccessToken
-	if (token == "" || creds.ExpiryDate < (time.Now().Unix()+60)*1000) && creds.RefreshToken != "" {
-		if refreshed, err := refreshGoogleOAuth(ctx, s.home, creds.RefreshToken); err == nil && refreshed != "" {
-			token = refreshed
-		}
-	}
-	if token == "" {
-		q.Status = "unauthed"
-		q.Note = "Google OAuth 令牌已过期，请重新登录"
-		return q
-	}
-
-	proj := strings.TrimSpace(os.Getenv("GOOGLE_CLOUD_PROJECT"))
-	if proj == "" {
-		proj = strings.TrimSpace(os.Getenv("GOOGLE_CLOUD_PROJECT_ID"))
-	}
-	if proj == "" {
-		if sb, err := os.ReadFile(filepath.Join(gemDir, "settings.json")); err == nil {
-			var gs struct {
-				Project string            `json:"project"`
-				Env     map[string]string `json:"env"`
-			}
-			if json.Unmarshal(sb, &gs) == nil {
-				if gs.Project != "" {
-					proj = gs.Project
-				} else if gs.Env["GOOGLE_CLOUD_PROJECT"] != "" {
-					proj = gs.Env["GOOGLE_CLOUD_PROJECT"]
-				}
-			}
-		}
-	}
-
-	var tierName string
-	if lca, err := callCloudCodeAPI(ctx, token, "loadCodeAssist", map[string]any{
-		"metadata": map[string]any{"ideType": "GEMINI_CLI", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI"},
-	}); err == nil {
-		var lcaRes struct {
-			Project     string `json:"cloudaicompanionProject"`
-			CurrentTier *struct {
-				Name string `json:"name"`
-				ID   string `json:"id"`
-			} `json:"currentTier"`
-			IneligibleTiers []struct {
-				ReasonCode    string `json:"reasonCode"`
-				ReasonMessage string `json:"reasonMessage"`
-			} `json:"ineligibleTiers"`
-		}
-		if json.Unmarshal(lca, &lcaRes) == nil {
-			if proj == "" && lcaRes.Project != "" {
-				proj = lcaRes.Project
-			}
-			if lcaRes.CurrentTier != nil {
-				tierName = lcaRes.CurrentTier.Name
-				if tierName == "" {
-					tierName = lcaRes.CurrentTier.ID
-				}
-			}
-			if proj == "" && len(lcaRes.IneligibleTiers) > 0 {
-				q.Status = "unsupported"
-				q.Plan = "Google OAuth"
-				if lcaRes.IneligibleTiers[0].ReasonCode == "UNSUPPORTED_CLIENT" {
-					q.Note = "免费个人版需配置 GOOGLE_CLOUD_PROJECT 或改用 Antigravity"
-				} else {
-					q.Note = lcaRes.IneligibleTiers[0].ReasonMessage
-				}
-				return q
-			}
-		}
-	}
-
-	if proj == "" {
-		q.Status = "unsupported"
-		q.Plan = "Google OAuth"
-		q.Note = "未绑定 Google Cloud 项目（GOOGLE_CLOUD_PROJECT）"
-		return q
-	}
-
-	rqRaw, err := callCloudCodeAPI(ctx, token, "retrieveUserQuota", map[string]any{"project": proj})
-	if err != nil {
-		q.Status = "error"
-		q.Plan = tierName
-		q.Note = "无法读取 Gemini 配额：" + err.Error()
-		return q
-	}
-	parsed, ok := parseGeminiQuotaResponse(rqRaw, tierName)
-	if !ok {
-		q.Status = "ok"
-		q.Plan = tierName
-		q.Note = "已连接项目 " + proj
-		return q
-	}
-	return parsed
-}
-
-func parseGeminiQuotaResponse(raw json.RawMessage, tier string) (AgentQuota, bool) {
-	var resp struct {
-		Buckets []struct {
-			ModelID           string   `json:"modelId"`
-			RemainingFraction *float64 `json:"remainingFraction"`
-			ResetTime         string   `json:"resetTime"`
-			TokenType         string   `json:"tokenType"`
-		} `json:"buckets"`
-	}
-	if json.Unmarshal(raw, &resp) != nil || len(resp.Buckets) == 0 {
-		return AgentQuota{}, false
-	}
-	q := AgentQuota{
-		Kind:      "gemini",
-		Status:    "ok",
-		Provider:  "Google",
-		Plan:      tier,
-		Source:    "live",
-		UpdatedAt: time.Now(),
-	}
-	if q.Plan == "" {
-		q.Plan = "Code Assist"
-	}
-	seen := map[string]bool{}
-	allZero := true
-	for _, b := range resp.Buckets {
-		if b.ModelID == "" || b.RemainingFraction == nil || strings.HasSuffix(b.ModelID, "_vertex") {
-			continue
-		}
-		if seen[b.ModelID] {
-			continue
-		}
-		seen[b.ModelID] = true
-		rem := clampPct(*b.RemainingFraction * 100)
-		if rem > 0 {
-			allZero = false
-		}
-		q.Buckets = append(q.Buckets, QuotaBucket{
-			ID:           b.ModelID,
-			Label:        b.ModelID,
-			Model:        b.ModelID,
-			RemainingPct: rem,
-			UsedPct:      clampPct(100 - rem),
-			ResetsAt:     b.ResetTime,
-		})
-	}
-	if len(q.Buckets) > 0 && allZero {
-		q.Status = "exhausted"
-	}
-	return q, len(q.Buckets) > 0
-}
-
-func refreshGoogleOAuth(ctx context.Context, home, refreshToken string) (string, error) {
-	cid, csec := discoverGeminiOAuthClient(home)
-	if cid == "" || csec == "" {
-		return "", fmt.Errorf("gemini cli oauth client not found")
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	form := url.Values{
-		"client_id":     {cid},
-		"client_secret": {csec},
-		"refresh_token": {refreshToken},
-		"grant_type":    {"refresh_token"},
-	}
-	req, err := http.NewRequestWithContext(reqCtx, "POST", "https://oauth2.googleapis.com/token", strings.NewReader(form.Encode()))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	res, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer res.Body.Close()
-	if res.StatusCode != 200 {
-		return "", fmt.Errorf("oauth HTTP %d", res.StatusCode)
-	}
-	var out struct {
-		AccessToken string `json:"access_token"`
-	}
-	if err := json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&out); err != nil {
-		return "", err
-	}
-	return out.AccessToken, nil
-}
-
-func callCloudCodeAPI(ctx context.Context, token, method string, body any) (json.RawMessage, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	b, _ := json.Marshal(body)
-	req, err := http.NewRequestWithContext(reqCtx, "POST", "https://cloudcode-pa.googleapis.com/v1internal:"+method, bytes.NewReader(b))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	res, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(res.Body, 256<<10))
-	if res.StatusCode != 200 {
-		return nil, fmt.Errorf("HTTP %d", res.StatusCode)
-	}
-	return raw, nil
 }

@@ -13,9 +13,9 @@ import (
 // Starting an agent checks again where it runs, so a stale list only greys
 // out the wrong choices in the UI, it never starts a pane for nothing.
 
-var agentKinds = []string{"claude", "codex", "agy", "gemini"}
+var agentKinds = []string{"claude", "codex", "agy"}
 
-var agentNames = map[string]string{"claude": "Claude Code", "codex": "Codex", "agy": "Antigravity", "gemini": "Gemini CLI"}
+var agentNames = map[string]string{"claude": "Claude Code", "codex": "Codex", "agy": "Antigravity"}
 
 func detectAgents(home string) []string {
 	out := []string{}
@@ -90,7 +90,7 @@ func localAgents(home string, wait bool) []string {
 func (s *Server) agentMissing(machine, kind string) error {
 	name := agentNames[kind]
 	if name == "" {
-		return nil
+		return fmt.Errorf("unsupported agent kind %q", kind)
 	}
 	if machine == "" {
 		if findBin(kind, s.home) != "" {

@@ -156,7 +156,7 @@ func TestDreamFixLine(t *testing.T) {
 	if dreamLine(p, dreamSkillsPrefix) != "" || dreamSummary(p) != "精简了指令。" {
 		t.Error("the fix line is neither a new skill nor the summary")
 	}
-	if journalName(time.Date(2026, 11, 21, 18, 32, 0, 0, time.Local)) != "2026-11-21-1832" {
+	if journalName(time.Date(2026, 11, 21, 18, 32, 0, 0, time.Local)) != "2026-11-21-183200.000000000" {
 		t.Error("journal name")
 	}
 }

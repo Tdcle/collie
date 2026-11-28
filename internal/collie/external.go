@@ -65,7 +65,7 @@ type proc struct {
 }
 
 // externalKinds maps program names to agent kinds.
-var externalKinds = map[string]string{"claude": "claude", "codex": "codex", "agy": "agy", "antigravity": "agy", "gemini": "gemini"}
+var externalKinds = map[string]string{"claude": "claude", "codex": "codex", "agy": "agy", "antigravity": "agy"}
 
 func cleanProgBase(arg string) string {
 	n := strings.TrimPrefix(baseOfPath(arg), "-")
@@ -713,6 +713,9 @@ func (s *Server) fetchRemoteExternal(m Machine) []*External {
 		return nil
 	}
 	for _, e := range body.Sessions {
+		if e.Kind == "gemini" {
+			e.CanSend, e.CanTakeOver, e.ReadOnly = false, false, "该 CLI 已停用"
+		}
 		e.ID, e.Machine = join(e.ID, m.ID), m.ID
 	}
 	if body.Sessions == nil {

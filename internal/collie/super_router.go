@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -50,10 +49,7 @@ func (sp *Super) ensureRouter(ctx context.Context) {
 		sp.setRouterRun([2]string{model, effort})
 		sp.mu.Unlock()
 
-		// Inspect any stale Router pane before closing it so if the previous
-		// Router crashed at startup (e.g. auth/network timeout), the human sees
-		// the exact reason instead of silent repeated wakeups.
-		sp.inspectAndCloseStaleRouterWorkspaces(context.Background())
+		sp.closeStaleRouterWorkspaces(context.Background())
 		if err := sp.writeRouterFilesFor(targetMachine); err != nil {
 			log.Printf("router files: %v", err)
 		}
@@ -70,11 +66,10 @@ func (sp *Super) ensureRouter(ctx context.Context) {
 				return
 			}
 		}
-		_, _, err := sp.s.startAgent(lctx, machineID, kinds[kind], routerName, rdir, routerLabel, args)
+		_, err := sp.startBrain(lctx, machineID, kinds[kind], routerName, rdir, routerLabel, args)
 		sp.mu.Lock()
 		defer sp.mu.Unlock()
-		var he *HerdrError
-		if err != nil && !(errors.As(err, &he) && he.Code == "agent_not_ready") {
+		if err != nil {
 			sp.recordRouterLaunchErrorLocked(err)
 			return
 		}
@@ -268,7 +263,7 @@ func (sp *Super) writeRouterFilesFor(m *Machine) error {
 	rdirOn := sp.routerDirOn(m)
 	layout := "   " + strings.ReplaceAll(memoryLayout, "\n", "\n   ")
 	doc := strings.NewReplacer("{{LAYOUT}}", layout, "{{BIN}}", shellBin(rbin), "{{WORDS}}", fmt.Sprint(words), "{{WKIND}}", wkind, "{{WCWD}}", wcwd, "{{BUDGET}}", fmt.Sprint(upFrontBudget>>10)).Replace(routerDoc)
-	for _, name := range []string{"ROUTER.md", "CLAUDE.md", "AGENTS.md", "GEMINI.md"} {
+	for _, name := range []string{"ROUTER.md", "CLAUDE.md", "AGENTS.md"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(doc), 0o600); err != nil {
 			return err
 		}
@@ -414,38 +409,6 @@ func (sp *Super) closeStaleRouterWorkspaces(ctx context.Context) {
 		if ws.Label == routerLabel {
 			sp.s.herdr.Call(ctx, "workspace.close", map[string]any{"workspace_id": ws.ID}, nil)
 		}
-	}
-}
-
-func (sp *Super) inspectAndCloseStaleRouterWorkspaces(ctx context.Context) {
-	wss, err := sp.s.herdr.Workspaces(ctx)
-	if err != nil {
-		return
-	}
-	var staleWS []string
-	for _, ws := range wss {
-		if ws.Label == routerLabel {
-			staleWS = append(staleWS, ws.ID)
-		}
-	}
-	if len(staleWS) == 0 {
-		return
-	}
-	panes, _ := sp.s.herdr.Panes(ctx)
-	for _, p := range panes {
-		if !contains(staleWS, p.WorkspaceID) || p.Agent != nil {
-			continue
-		}
-		if res, err := sp.s.herdr.Read(ctx, p.ID, "recent_unwrapped", "text", 30); err == nil {
-			if why := deathReason(res.Text); why != "" {
-				sp.mu.Lock()
-				sp.recordRouterLaunchErrorLocked(errors.New(why))
-				sp.mu.Unlock()
-			}
-		}
-	}
-	for _, wsID := range staleWS {
-		sp.s.herdr.Call(ctx, "workspace.close", map[string]any{"workspace_id": wsID}, nil)
 	}
 }
 

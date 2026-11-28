@@ -63,7 +63,7 @@ func (sp *Super) machineCanRun(m *Machine, wantKind string, checkQuota ...bool) 
 	if have == nil {
 		return true, "codex"
 	}
-	for _, cand := range []string{"codex", "claude", "agy", "gemini"} {
+	for _, cand := range []string{"codex", "claude", "agy"} {
 		if slices.Contains(have, cand) {
 			if strictQuota && sp.s != nil {
 				if bad, _ := sp.s.isAgentUnusableForDispatch(m.ID, cand); bad {
@@ -87,7 +87,7 @@ func (sp *Super) healthyFallbackKindOn(m *Machine, skipKind string) string {
 		have = localAgents(sp.s.home, false)
 	}
 	skipCanon := kinds[skipKind]
-	for _, cand := range []string{"codex", "claude", "agy", "gemini"} {
+	for _, cand := range []string{"codex", "claude", "agy"} {
 		if cand == skipCanon || (have != nil && !slices.Contains(have, cand)) {
 			continue
 		}
@@ -214,7 +214,7 @@ func (sp *Super) Spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	}
 	if _, ok := kinds[kind]; !ok {
 		sp.mu.Unlock()
-		return nil, nil, fmt.Errorf("unknown kind %q (claude, codex, antigravity, gemini)", kind)
+		return nil, nil, fmt.Errorf("unknown kind %q (claude, codex, antigravity)", kind)
 	}
 	have := m.Agents
 	if m.Local {
