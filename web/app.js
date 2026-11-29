@@ -472,29 +472,34 @@
       const vv = window.visualViewport;
       const vh = vv ? vv.height : innerHeight;
       const vtop = vv ? vv.offsetTop : 0;
+      // Inside a dialog the picker is positioned and clipped by the dialog,
+      // so fit it there and translate the anchor from viewport coordinates.
+      const modal = host !== document.body;
+      const bounds = modal ? host.getBoundingClientRect()
+        : { left: 0, right: innerWidth, top: vtop, bottom: vtop + vh, width: innerWidth };
+      const originX = modal ? bounds.left + host.clientLeft : 0;
+      const originY = modal ? bounds.top + host.clientTop : 0;
       const rich = [...sel.options].some((o) => o.dataset.sub);
-      const maxW = Math.min(360, innerWidth - 16);
+      const maxW = Math.min(360, bounds.width - 16);
       pickPop.style.minWidth = Math.min(Math.max(r.width, rich ? 200 : 124), maxW) + "px";
       pickPop.style.maxWidth = maxW + "px";
-      const below = Math.max(0, vh - (r.bottom - vtop) - 10);
-      const above = Math.max(0, (r.top - vtop) - 10);
+      const below = Math.max(0, bounds.bottom - r.bottom - 10);
+      const above = Math.max(0, r.top - bounds.top - 10);
       const rawH = Math.min(pickPop.scrollHeight + 10, 380);
       const openBelow = below >= Math.min(rawH, 220) + 6 || below >= above;
-      const avail = Math.max(120, Math.min(380, (openBelow ? below : above) - 6));
+      const avail = Math.max(modal ? 0 : 120, Math.min(380, (openBelow ? below : above) - 6));
       pickPop.style.maxHeight = avail + "px";
       const w = pickPop.offsetWidth, h = Math.min(pickPop.offsetHeight, avail);
-      const left = Math.min(Math.max(8, r.left), innerWidth - w - 8);
-      pickPop.style.left = left + "px";
-      if (openBelow) {
-        pickPop.style.top = Math.round(r.bottom + 6) + "px";
-        pickPop.style.bottom = "auto";
-      } else {
-        pickPop.style.top = Math.max(8, Math.round(r.top - h - 6)) + "px";
-        pickPop.style.bottom = "auto";
-      }
+      const left = Math.min(Math.max(bounds.left + 8, r.left), bounds.right - w - 8);
+      const top = openBelow ? r.bottom + 6 : Math.max(modal ? bounds.top + 8 : 8, r.top - h - 6);
+      pickPop.style.left = Math.round(left - originX) + "px";
+      pickPop.style.top = Math.round(top - originY) + "px";
+      pickPop.style.bottom = "auto";
     }
-    ($(".po.on", pickPop) || $(".po", pickPop))?.focus({ preventScroll: true });
-    $(".po.on", pickPop)?.scrollIntoView({ block: "nearest" });
+    const selected = $(".po.on", pickPop);
+    (selected || $(".po", pickPop))?.focus({ preventScroll: true });
+    // Reveal the selected row without scrolling (and dismissing) the dialog.
+    pickPop.scrollTop = selected ? Math.max(0, selected.offsetTop + selected.offsetHeight - pickPop.clientHeight) : 0;
   }
   function closePick(refocus) {
     if (!pickOpen) return;
