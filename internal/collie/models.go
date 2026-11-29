@@ -24,18 +24,17 @@ type ModelOpt struct {
 	ID      string   `json:"id"`
 	Label   string   `json:"label,omitempty"`
 	Note    string   `json:"note,omitempty"`
-	Efforts []string `json:"efforts,omitempty"` // empty: the kind's efforts
+	Efforts []string `json:"efforts,omitempty"`
 }
 
 type ModelInfo struct {
-	Kind          string     `json:"kind"`
-	Models        []ModelOpt `json:"models"`
-	Efforts       []string   `json:"efforts"`
-	Default       string     `json:"default,omitempty"` // what the agent uses when nothing is chosen
-	DefaultEffort string     `json:"default_effort,omitempty"`
+	Kind           string     `json:"kind"`
+	Models         []ModelOpt `json:"models"`
+	Efforts        []string   `json:"efforts"`
+	Default        string     `json:"default,omitempty"` // what the agent uses when nothing is chosen
+	DefaultEffort  string     `json:"default_effort,omitempty"`
+	DefaultEfforts []string   `json:"default_efforts,omitempty"` // verified levels for the implicit model only
 }
-
-var allEfforts = []string{"low", "medium", "high", "xhigh", "max"}
 
 // modelArgs are the launch flags for a model and effort ("" = the agent's own default).
 func modelArgs(kind, model, effort string) []string {
@@ -118,10 +117,10 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 	if mk.info == nil || time.Since(mk.at) > 10*time.Minute || r.URL.Query().Get("refresh") != "" {
 		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 		defer cancel()
-		info := &ModelInfo{Kind: kind, Efforts: allEfforts}
+		info := &ModelInfo{Kind: kind, Efforts: []string{}}
 		switch kind {
 		case "claude":
-			s.claudeModels(info)
+			s.claudeModels(ctx, info)
 		case "codex":
 			s.codexModels(ctx, info)
 		case "agy":
@@ -165,7 +164,7 @@ func (c claudeSettings) env(k string) string {
 	return os.Getenv(k)
 }
 
-func (s *Server) claudeModels(info *ModelInfo) {
+func (s *Server) claudeModels(ctx context.Context, info *ModelInfo) {
 	cfg := s.readClaudeSettings()
 	info.Default, info.DefaultEffort = cfg.Model, cfg.Effort
 	seen := map[string]bool{}
@@ -205,6 +204,72 @@ func (s *Server) claudeModels(info *ModelInfo) {
 		add(o)
 	}
 	add(ModelOpt{ID: cfg.Model})
+	native := claudeModelList(ctx, findBin("claude", s.home))
+	levels := make(map[string][]string)
+	for _, m := range native {
+		if m.ID == "default" {
+			info.DefaultEfforts = m.Efforts
+			continue
+		}
+		add(m)
+		levels[m.ID] = m.Efforts
+	}
+	// An explicit gateway declaration also governs aliases mapped to that ID.
+	for _, m := range gw {
+		levels[m.ID] = m.Efforts
+	}
+	for i, m := range info.Models {
+		group, ok := levels[m.ID]
+		if mapped, declared := levels[m.Note]; declared && m.Note != "" {
+			group, ok = mapped, true
+		}
+		if ok {
+			info.Models[i].Efforts = group
+			if m.ID == info.Default {
+				info.DefaultEfforts = group
+			}
+		}
+	}
+}
+
+// Claude Code's SDK initialization advertises the models and effort levels
+// available to this account. It needs no user prompt or inference request.
+func claudeModelList(ctx context.Context, bin string) []ModelOpt {
+	if bin == "" {
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, bin, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--strict-mcp-config")
+	hideCmd(cmd)
+	cmd.WaitDelay = time.Second
+	cmd.Stdin = strings.NewReader(`{"type":"control_request","request_id":"collie-models","request":{"subtype":"initialize"}}` + "\n")
+	out, _ := cmd.Output()
+	for _, line := range strings.Split(string(out), "\n") {
+		var msg struct {
+			Type     string
+			Response struct {
+				ID       string `json:"request_id"`
+				Response struct {
+					Models []struct {
+						Value, DisplayName    string
+						SupportsEffort        *bool
+						SupportedEffortLevels []string
+					}
+				}
+			}
+		}
+		if json.Unmarshal([]byte(line), &msg) != nil || msg.Type != "control_response" || msg.Response.ID != "collie-models" {
+			continue
+		}
+		var list []ModelOpt
+		for _, m := range msg.Response.Response.Models {
+			if m.SupportsEffort != nil && !*m.SupportsEffort {
+				m.SupportedEffortLevels = nil
+			}
+			list = append(list, ModelOpt{ID: m.Value, Label: m.DisplayName, Efforts: m.SupportedEffortLevels})
+		}
+		return list
+	}
+	return nil
 }
 
 func (s *Server) codexModels(ctx context.Context, info *ModelInfo) {
@@ -231,9 +296,7 @@ func (s *Server) codexModels(ctx context.Context, info *ModelInfo) {
 	}
 	bin := findBin("codex", s.home)
 	if bin != "" {
-		for _, m := range codexModelList(ctx, bin) {
-			info.Models = append(info.Models, m)
-		}
+		codexModelList(ctx, bin, info)
 	}
 	if info.Default != "" {
 		found := false
@@ -244,30 +307,22 @@ func (s *Server) codexModels(ctx context.Context, info *ModelInfo) {
 			info.Models = append([]ModelOpt{{ID: info.Default, Note: "当前默认"}}, info.Models...)
 		}
 	}
-	union := map[string]bool{}
 	for _, m := range info.Models {
-		for _, e := range m.Efforts {
-			union[e] = true
-		}
-	}
-	if len(union) > 0 {
-		info.Efforts = nil
-		for _, e := range []string{"minimal", "low", "medium", "high", "xhigh", "max", "ultra"} {
-			if union[e] {
-				info.Efforts = append(info.Efforts, e)
-			}
+		if m.ID == info.Default {
+			info.DefaultEfforts = m.Efforts
+			break
 		}
 	}
 }
 
 // codexModelList asks a short-lived `codex app-server` (stdio, JSON lines).
-func codexModelList(ctx context.Context, bin string) []ModelOpt {
+func codexModelList(ctx context.Context, bin string, info *ModelInfo) {
 	cmd := exec.CommandContext(ctx, bin, "app-server")
 	hideCmd(cmd)
 	in, _ := cmd.StdinPipe()
 	out, _ := cmd.StdoutPipe()
 	if cmd.Start() != nil {
-		return nil
+		return
 	}
 	defer func() { in.Close(); cmd.Process.Kill(); cmd.Wait() }()
 	send := func(v any) { in.Write(append(jsonNoEscape(v), '\n')) }
@@ -288,39 +343,55 @@ func codexModelList(ctx context.Context, bin string) []ModelOpt {
 	}
 	send(map[string]any{"id": 1, "method": "initialize", "params": map[string]any{"clientInfo": map[string]any{"name": "collie", "version": "1"}}})
 	if wait(1) == nil {
-		return nil
+		return
 	}
 	send(map[string]any{"method": "initialized", "params": map[string]any{}})
-	send(map[string]any{"id": 2, "method": "model/list", "params": map[string]any{}})
-	var res struct {
-		Data []struct {
-			ID      string `json:"id"`
-			Model   string `json:"model"`
-			Display string `json:"displayName"`
-			Desc    string `json:"description"`
-			Hidden  bool   `json:"hidden"`
-			Efforts []struct {
-				Effort string `json:"reasoningEffort"`
-			} `json:"supportedReasoningEfforts"`
-		} `json:"data"`
+	params := map[string]any{}
+	for id := 2; ; id++ {
+		send(map[string]any{"id": id, "method": "model/list", "params": params})
+		var res struct {
+			NextCursor string `json:"nextCursor"`
+			Data       []struct {
+				ID            string `json:"id"`
+				Model         string `json:"model"`
+				Display       string `json:"displayName"`
+				Desc          string `json:"description"`
+				Hidden        bool   `json:"hidden"`
+				IsDefault     bool   `json:"isDefault"`
+				DefaultEffort string `json:"defaultReasoningEffort"`
+				Efforts       []struct {
+					Effort string `json:"reasoningEffort"`
+				} `json:"supportedReasoningEfforts"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(wait(id), &res) != nil {
+			return
+		}
+		for _, d := range res.Data {
+			if d.Hidden {
+				continue
+			}
+			id := d.Model
+			if id == "" {
+				id = d.ID
+			}
+			o := ModelOpt{ID: id, Label: d.Display, Note: d.Desc, Efforts: []string{}}
+			for _, e := range d.Efforts {
+				o.Efforts = append(o.Efforts, e.Effort)
+			}
+			info.Models = append(info.Models, o)
+			if info.Default == "" && d.IsDefault {
+				info.Default = id
+			}
+			if info.Default == id && info.DefaultEffort == "" {
+				info.DefaultEffort = d.DefaultEffort
+			}
+		}
+		if res.NextCursor == "" || params["cursor"] == res.NextCursor {
+			return
+		}
+		params["cursor"] = res.NextCursor
 	}
-	json.Unmarshal(wait(2), &res)
-	var list []ModelOpt
-	for _, d := range res.Data {
-		if d.Hidden {
-			continue
-		}
-		id := d.Model
-		if id == "" {
-			id = d.ID
-		}
-		o := ModelOpt{ID: id, Label: d.Display, Note: d.Desc, Efforts: []string{}}
-		for _, e := range d.Efforts {
-			o.Efforts = append(o.Efforts, e.Effort)
-		}
-		list = append(list, o)
-	}
-	return list
 }
 
 var agyModelRe = regexp.MustCompile(`^(\S+)\t(.+)$`)
@@ -332,6 +403,7 @@ func (s *Server) agyModels(ctx context.Context, info *ModelInfo) {
 	}
 	cmd := exec.CommandContext(ctx, bin, "models")
 	hideCmd(cmd)
+	applySystemProxyEnv(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return

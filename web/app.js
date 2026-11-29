@@ -1705,14 +1705,61 @@
   // Models and thinking efforts each agent offers, per computer (asked once per page).
   const EFFORT_LABEL = { none: "关闭", minimal: "最低", low: "低", medium: "中", high: "高", xhigh: "很高", max: "最高", ultra: "极致" };
   const modelInfo = {};
+  // agy models lists each available reasoning variant as its own launch ID.
+  function agyCatalog(info) {
+    const groups = new Map();
+    const aliases = new Map();
+    for (const m of info.models || []) {
+      const match = / \((low|medium|high|xhigh|max)\)$/i.exec(m.label || "");
+      if (!match) continue;
+      const effort = match[1].toLowerCase(), suffix = "-" + effort;
+      if (!m.id.endsWith(suffix)) continue;
+      const base = m.id.slice(0, -suffix.length);
+      if (!groups.has(base)) groups.set(base, new Map());
+      groups.get(base).set(effort, m);
+    }
+    const models = [];
+    const emitted = new Set();
+    for (const [base, variants] of groups) {
+      if (variants.size < 2) continue; // A single labeled variant may be fixed.
+      for (const [effort, m] of variants) aliases.set(m.id, { model: base, effort });
+    }
+    for (const m of info.models || []) {
+      const base = aliases.get(m.id)?.model || m.id;
+      const variants = groups.get(base);
+      if (!variants || variants.size < 2) { models.push(m); continue; }
+      if (emitted.has(base)) continue;
+      emitted.add(base);
+      const label = m.label?.replace(/ \([^()]+\)$/, "") || base;
+      models.push({ id: base, label, efforts: Object.keys(EFFORT_LABEL).filter(e => variants.has(e)) });
+    }
+    return { ...info, models, efforts: [], aliases };
+  }
+  function effortsFor(info, model) {
+    if (!model && info.default_efforts) return info.default_efforts;
+    return info.models?.find(m => m.id === (model || info.default))?.efforts || [];
+  }
+  function modelChoice(info, model = "", effort = "") {
+    const old = info.aliases?.get(model);
+    model = old?.model || model;
+    const levels = effortsFor(info, model);
+    return { model, effort: levels.includes(effort) ? effort : old?.effort || "" };
+  }
   async function modelsFor(kind, machine) {
+    const agy = kind === "agy" || kind === "antigravity";
+    if (agy) kind = "agy";
     const key = kind + "@" + (machine || "");
-    if (!modelInfo[key]) {
+    if (!modelInfo[key] || Date.now() >= modelInfo[key].expires) {
       const q = new URLSearchParams({ kind });
       if (machine) q.set("machine", machine);
-      modelInfo[key] = api("/api/models?" + q).catch(() => ({ models: [], efforts: ["low", "medium", "high", "xhigh", "max"] }));
+      const entry = { expires: Date.now() + 600000 };
+      entry.data = api("/api/models?" + q).then(info => agy ? agyCatalog(info) : info).catch(() => {
+        entry.expires = Date.now() + 10000;
+        return { models: [], efforts: [] };
+      });
+      modelInfo[key] = entry;
     }
-    return modelInfo[key];
+    return modelInfo[key].data;
   }
   // Remember last selected model & effort per agent@machine across reloads.
   const modelMemKey = (kind, machine) => (kind === "antigravity" ? "agy" : kind || "claude") + "@" + (machine || "");
@@ -1932,8 +1979,8 @@
     const info = await modelsFor(t.kind, queryM).catch(() => ({ models: [], efforts: [] }));
     if (seq !== chipSeq || !overrideOpen || !target?.kind) return;
     const list = [...(info.models || [])];
-    const model = t.model || "";
-    const effort = t.effort || "";
+    const { model, effort } = modelChoice(info, t.model, t.effort);
+    if (t === target) Object.assign(target, { model, effort });
     if (model && !list.some((m) => m.id === model)) list.unshift({ id: model });
     const short = (id) => id.split("/").pop();
     const defShort = info.default ? short(info.default) : "默认模型";
@@ -1943,10 +1990,9 @@
     modSel.value = model;
     modSel.hidden = false;
 
-    const cur = list.find((m) => m.id === model);
-    const effs = cur?.efforts?.length ? cur.efforts : (info.efforts || []);
+    const effs = effortsFor(info, model);
     const eff = effs.includes(effort) ? effort : "";
-    const defE = info.default_effort || "";
+    const defE = effs.includes(info.default_effort) ? info.default_effort : "";
     let ehtml = `<option value="" data-short="思考 · ${esc(EFFORT_LABEL[defE] || defE || "默认")}" data-sub="默认思考强度" ${!eff ? "selected" : ""}>默认${defE ? "（" + esc(EFFORT_LABEL[defE] || defE) + "）" : ""}</option>`;
     ehtml += effs.map((e) => `<option value="${esc(e)}" data-short="思考 · ${esc(EFFORT_LABEL[e] || e)}" data-sub="${esc(e)}" ${e === eff ? "selected" : ""}>${esc(EFFORT_LABEL[e] || e)}</option>`).join("");
     if (effSel._html !== ehtml) { effSel._html = ehtml; effSel.innerHTML = ehtml; }
@@ -3273,10 +3319,14 @@
         machine = ms.find((m) => !m.agents || m.agents.includes(kShort))?.id || ms[0]?.id || "";
       }
     }
-    const want = modelSel.dataset.value ?? modelSel.value, wantEff = effSel.dataset.value ?? effSel.value;
+    const savedModel = modelSel.dataset.value ?? modelSel.value, savedEffort = effSel.dataset.value ?? effSel.value;
+    const seq = modelSel._loadSeq = (modelSel._loadSeq || 0) + 1;
     modelSel.innerHTML = `<option value="">读取中…</option>`;
     syncPick(modelSel);
     const info = await modelsFor(kShort, machine);
+    if (seq !== modelSel._loadSeq) return;
+    const { model: want, effort: wantEff } = modelChoice(info, savedModel, savedEffort);
+    effSel.dataset.value = wantEff;
     const list = [...(info.models || [])];
     if (want && !list.some((m) => m.id === want)) list.unshift({ id: want });
     const sub = (m) => [m.label && m.label !== m.id ? m.id : "", m.note && m.note !== m.id && !(m.label && m.note.startsWith(m.label)) ? m.note : ""].filter(Boolean).join(" · ");
@@ -3285,10 +3335,10 @@
       + `<option value="__custom" data-sub="输入列表里没有的模型名">其他…</option>`;
     delete modelSel.dataset.value;
     const fillEffort = () => {
-      const m = list.find((x) => x.id === modelSel.value);
-      const effs = m?.efforts?.length ? m.efforts : (info.efforts || []);
+      const effs = effortsFor(info, modelSel.value);
       const cur = effSel.dataset.value ?? effSel.value;
-      effSel.innerHTML = `<option value="" data-sub="${esc(info.default_effort ? "现在是 " + (EFFORT_LABEL[info.default_effort] || info.default_effort) : "用 agent 自己的设置")}">默认${info.default_effort ? "（" + esc(EFFORT_LABEL[info.default_effort] || info.default_effort) + "）" : ""}</option>`
+      const defE = effs.includes(info.default_effort) ? info.default_effort : "";
+      effSel.innerHTML = `<option value="" data-sub="${esc(defE ? "现在是 " + (EFFORT_LABEL[defE] || defE) : "用 agent 自己的设置")}">默认${defE ? "（" + esc(EFFORT_LABEL[defE] || defE) + "）" : ""}</option>`
         + effs.map((e) => `<option value="${esc(e)}" data-sub="${esc(e)}" ${e === cur ? "selected" : ""}>${esc(EFFORT_LABEL[e] || e)}</option>`).join("");
       delete effSel.dataset.value;
       effSel.disabled = effs.length === 0;
@@ -3930,6 +3980,7 @@
     };
     const info = await modelsFor(kind, machine || "").catch(() => ({ models: [], efforts: [] }));
     if (seq !== xChipSeq) return;
+    Object.assign(draft, modelChoice(info, draft.model, draft.effort));
     const list = [...(info.models || [])];
     if (draft.model && !list.some((m) => m.id === draft.model)) list.unshift({ id: draft.model });
     const short = (id) => id.split("/").pop();
@@ -3938,10 +3989,9 @@
     html += list.map((m) => `<option value="${esc(m.id)}" data-short="${esc(m.label && m.label.length <= 24 ? m.label : short(m.id))}" data-sub="${esc(m.note || (m.label && m.label !== m.id ? m.id : ""))}" ${m.id === draft.model ? "selected" : ""}>${esc(m.label || m.id)}</option>`).join("");
     if (mSel._html !== html) { mSel._html = html; mSel.innerHTML = html; }
     mSel.value = draft.model || "";
-    const cur = list.find((m) => m.id === draft.model);
-    const effs = cur?.efforts?.length ? cur.efforts : (info.efforts || []);
+    const effs = effortsFor(info, draft.model);
     const eff = effs.includes(draft.effort) ? draft.effort : "";
-    const defE = info.default_effort || "";
+    const defE = effs.includes(info.default_effort) ? info.default_effort : "";
     let ehtml = `<option value="" data-short="思考 · ${esc(EFFORT_LABEL[defE] || defE || "默认")}" data-sub="使用默认思考强度" ${!eff ? "selected" : ""}>默认${defE ? "（" + esc(EFFORT_LABEL[defE] || defE) + "）" : ""}</option>`;
     ehtml += effs.map((ef) => `<option value="${esc(ef)}" data-short="思考 · ${esc(EFFORT_LABEL[ef] || ef)}" data-sub="${esc(ef)}" ${ef === eff ? "selected" : ""}>${esc(EFFORT_LABEL[ef] || ef)}</option>`).join("");
     if (eSel._html !== ehtml) { eSel._html = ehtml; eSel.innerHTML = ehtml; }
@@ -4927,8 +4977,8 @@
     const busy = v.status === "working" || v.status === "starting" || dSwitching;
     const info = await modelsFor(kind, machine).catch(() => ({ models: [], efforts: [] }));
     if (seq !== dChipSeq || find(current)?.pane_id !== v.pane_id) return;
-    const curModel = run[0] || "";
-    const curEffort = run[1] || "";
+    const { model: curModel, effort: curEffort } = modelChoice(info, run[0], run[1]);
+    mSel._modelInfo = info;
     const list = [...(info.models || [])];
     if (curModel && !list.some((m) => m.id === curModel)) list.unshift({ id: curModel });
     const short = (id) => id.split("/").pop();
@@ -4939,10 +4989,9 @@
     mSel.value = curModel;
     mSel.disabled = busy;
     mSel.title = busy ? "当前步骤执行完后可切换对话模型" : "切换这个会话使用的模型";
-    const mObj = list.find((m) => m.id === curModel);
-    const effs = mObj?.efforts?.length ? mObj.efforts : (info.efforts || []);
+    const effs = effortsFor(info, curModel);
     const eff = effs.includes(curEffort) ? curEffort : "";
-    const defE = info.default_effort || "";
+    const defE = effs.includes(info.default_effort) ? info.default_effort : "";
     let ehtml = `<option value="" data-short="思考 · ${esc(EFFORT_LABEL[defE] || defE || "默认")}" data-sub="使用默认思考强度" ${!eff ? "selected" : ""}>默认${defE ? "（" + esc(EFFORT_LABEL[defE] || defE) + "）" : ""}</option>`;
     ehtml += effs.map((ef) => `<option value="${esc(ef)}" data-short="思考 · ${esc(EFFORT_LABEL[ef] || ef)}" data-sub="${esc(ef)}" ${ef === eff ? "selected" : ""}>${esc(EFFORT_LABEL[ef] || ef)}</option>`).join("");
     if (eSel._html !== ehtml) { eSel._html = ehtml; eSel.innerHTML = ehtml; }
@@ -4997,7 +5046,8 @@
     }
   }
   $("#d-model-sel")?.addEventListener("change", (ev) => {
-    applyPaneModelSwitch(ev.target.value, $("#d-effort-sel")?.value || "");
+    const choice = modelChoice(ev.target._modelInfo || {}, ev.target.value, $("#d-effort-sel")?.value || "");
+    applyPaneModelSwitch(choice.model, choice.effort);
   });
   $("#d-effort-sel")?.addEventListener("change", (ev) => {
     applyPaneModelSwitch($("#d-model-sel")?.value || "", ev.target.value);
@@ -7398,8 +7448,10 @@
     const mem = getSavedModel(kind, pickMachine);
     mSel._key = kind + "@" + pickMachine;
     const list = [...(info.models || [])];
-    const wantModel = presetModel !== undefined ? presetModel : same ? keep.model : (mem?.model || "");
-    const wantEffort = presetEffort !== undefined ? presetEffort : same ? keep.effort : (mem?.effort || "");
+    const { model: wantModel, effort: wantEffort } = modelChoice(info,
+      presetModel !== undefined ? presetModel : same ? keep.model : (mem?.model || ""),
+      presetEffort !== undefined ? presetEffort : same ? keep.effort : (mem?.effort || ""));
+    mSel._modelInfo = info;
     if (wantModel && !list.some((m) => m.id === wantModel)) list.unshift({ id: wantModel });
     const def = info.default ? info.default.split("/").pop() : "";
     mSel.innerHTML = `<option value="" data-short="默认模型" data-sub="${esc(info.default ? "现在是 " + info.default : "agent 自己的设置")}">默认${def ? "（" + esc(def) + "）" : ""}</option>` +
@@ -7410,18 +7462,17 @@
   }
   function fillLaunchEfforts(info, want) {
     const eSel = $("#l-effort");
-    const cur = (info.models || []).find((m) => m.id === $("#l-model").value);
-    const effs = cur?.efforts?.length ? cur.efforts : (info.efforts || []);
-    const defE = info.default_effort || "";
+    const effs = effortsFor(info, $("#l-model").value);
+    const defE = effs.includes(info.default_effort) ? info.default_effort : "";
     eSel.innerHTML = `<option value="" data-short="思考 · ${esc(EFFORT_LABEL[defE] || defE || "默认")}">默认（${esc(EFFORT_LABEL[defE] || defE || "agent 自己定")}）</option>` +
       effs.map((e) => `<option value="${esc(e)}" data-short="思考 · ${esc(EFFORT_LABEL[e] || e)}">${esc(EFFORT_LABEL[e] || e)}</option>`).join("");
     eSel.value = effs.includes(want) ? want : "";
     eSel.hidden = effs.length === 0;
     syncPick(eSel);
   }
-  $("#l-model").addEventListener("change", async () => {
+  $("#l-model").addEventListener("change", () => {
     const kind = $("input[name=kind]:checked").value;
-    await fillLaunchEfforts(await modelsFor(kind, pickMachine), $("#l-effort").value);
+    fillLaunchEfforts($("#l-model")._modelInfo || {}, $("#l-effort").value);
     saveLastModel(kind, pickMachine, $("#l-model").value, $("#l-effort").value);
   });
   $("#l-effort").addEventListener("change", () => {
@@ -7900,8 +7951,10 @@
     const rawKind = $("input[name=kind]:checked").value;
     const kind = rawKind === "antigravity" ? "agy" : rawKind;
     const cwd = cwdInput.value.trim() || "~";
-    const model = $("#l-model").value;
-    const effort = $("#l-effort").value;
+    const seq = launchSeq;
+    const info = await modelsFor(rawKind, pickMachine);
+    if (seq !== launchSeq || !sheet.open) return;
+    const { model, effort } = modelChoice(info, $("#l-model").value, $("#l-effort").value);
     const go = $("#launch-go"), projGo = $("#launch-proj-start");
     go.disabled = true; projGo.disabled = true;
     const prevText = go.textContent;

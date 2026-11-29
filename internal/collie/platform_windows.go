@@ -522,6 +522,9 @@ func findBinPlatform(name, home string) string {
 	addDir(home, ".claude", "local")
 	addDir(localApp, "Programs", "claude-code")
 	addDir(localApp, "Programs", "Antigravity", "bin")
+	if name == "agy" {
+		addDir(localApp, "agy", "bin")
+	}
 	addDir(localApp, "Microsoft", "WinGet", "Links")
 	addDir(home, "scoop", "shims")
 	addDir(home, ".cargo", "bin")
