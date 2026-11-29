@@ -76,6 +76,8 @@ powershell -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https
 
 启动后终端会打印访问地址与手机扫码登录二维码。
 
+如果云服务器无法访问模型服务，可在现有 `collie serve` 启动命令末尾加上 `-socket=`（保留等号，值留空），并重启 Hub。这会关闭 Hub 的本机 herdr 通道。把「运行 Collie 的电脑」设为已配对的节点，例如 Windows 电脑。可用节点都离线时，发给 Collie 的消息会排队，节点重新上线后继续处理。
+
 ### 2. 接入你的 Mac / Windows / Linux 电脑（Node）
 
 打开 Hub 网页控制台右上角进入 **「设备与节点 → 接入一台新电脑」**，点击生成一次性配对命令（若 Hub 已启用 HTTPS/公网访问，命令会自动使用 Hub 自身的安装脚本与镜像源）：
