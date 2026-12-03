@@ -122,6 +122,7 @@
                       <span class="qp-a-ico">${GLYPHS[a.kind] || GLYPHS.agent}</span>
                       <span class="qp-a-name">${esc(AGENT_LABEL[a.kind] || a.kind)}</span>
                       ${planBadge ? `<span class="qp-badge">${esc(planBadge)}</span>` : ""}
+                      ${a.stale ? `<span class="qp-badge" title="最近一次刷新暂失败，当前展示上次有效快照">缓存快照</span>` : ""}
                       ${a.reset_credits > 0 ? `<span class="qp-badge credit" title="拥有免费重置配额次数">可重置 ${a.reset_credits} 次</span>` : ""}
                       ${a.balance ? `<span class="qp-bal${balCls}">${esc(a.balance)}</span>` : ""}
                       ${!hasRich && a.note ? `<span class="qp-a-inline-note" title="${esc(a.note)}">${esc(a.note)}</span>` : ""}

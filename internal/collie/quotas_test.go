@@ -7,7 +7,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseCodexRateLimitsAndRolloutFallback(t *testing.T) {
@@ -75,6 +77,88 @@ func TestParseCodexRateLimitsAndRolloutFallback(t *testing.T) {
 	}
 }
 
+func TestAgySharedQuotaWindows(t *testing.T) {
+	status := json.RawMessage(`{"userStatus":{"userTier":{"name":"Google AI Pro"},"cascadeModelConfigData":{
+		"clientModelConfigs":[{"label":"Gemini Flash","quotaInfo":{"remainingFraction":0.40}}]}}}`)
+	summary := json.RawMessage(`{"response":{"groups":[
+		{"displayName":"Gemini Models","buckets":[
+			{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.9804933,"resetTime":"2026-12-06T08:02:48Z"},
+			{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.93986666,"resetTime":"2026-11-29T13:02:48Z"}]},
+		{"displayName":"Claude and GPT models","buckets":[
+			{"bucketId":"3p-weekly","window":"weekly","remainingFraction":1,"resetTime":"2026-12-06T08:30:05Z"},
+			{"bucketId":"3p-5h","window":"5h","remainingFraction":1,"resetTime":"2026-11-29T13:30:05Z"}]}
+	]}}`)
+	q := parseAgyQuota(status, summary)
+	if q.Plan != "Google AI Pro" || q.Status != "ok" || q.Note != "" || len(q.Buckets) != 4 {
+		t.Fatalf("unexpected shared quota: %+v", q)
+	}
+	want := []QuotaBucket{
+		{ID: "gemini-weekly", Label: "Gemini · 每周额度", RemainingPct: 98, UsedPct: 2, WindowMins: 10080, ResetsAt: "2026-12-06T08:02:48Z"},
+		{ID: "gemini-5h", Label: "Gemini · 5 小时窗口", RemainingPct: 94, UsedPct: 6, WindowMins: 300, ResetsAt: "2026-11-29T13:02:48Z"},
+		{ID: "3p-weekly", Label: "Claude / GPT · 每周额度", RemainingPct: 100, WindowMins: 10080, ResetsAt: "2026-12-06T08:30:05Z"},
+		{ID: "3p-5h", Label: "Claude / GPT · 5 小时窗口", RemainingPct: 100, WindowMins: 300, ResetsAt: "2026-11-29T13:30:05Z"},
+	}
+	for i, b := range q.Buckets {
+		if b != want[i] {
+			t.Errorf("bucket %d = %+v, want %+v", i, b, want[i])
+		}
+	}
+}
+
+func TestAgyPartialQuota(t *testing.T) {
+	for _, tc := range []struct {
+		name, buckets, status, note string
+		count                       int
+	}{
+		{"weekly only", `{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":1}`, "ok", "", 1},
+		{"short only", `{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.8}`, "ok", "Gemini · 每周额度暂未提供剩余比例", 1},
+		{"missing percentage", `{"bucketId":"gemini-weekly","window":"weekly","remainingAmount":"6"}`, "unsupported", "Gemini · 每周额度暂未提供剩余比例", 0},
+		{"explicit zero", `{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0},{"bucketId":"gemini-5h","window":"5h","remainingFraction":1}`, "exhausted", "", 2},
+		{"disabled", `{"bucketId":"gemini-5h","window":"5h","disabled":true,"remainingFraction":0},{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":1}`, "ok", "", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := parseAgyQuota(nil, json.RawMessage(`{"response":{"groups":[{"displayName":"Gemini Models","buckets":[`+tc.buckets+`]}]}}`))
+			if q.Status != tc.status || q.Note != tc.note || len(q.Buckets) != tc.count {
+				t.Fatalf("unexpected quota: %+v", q)
+			}
+		})
+	}
+}
+
+func TestAgyDispatchHonorsSharedGroups(t *testing.T) {
+	makeQuota := func(partnerFraction string) AgentQuota {
+		return parseAgyQuota(nil, json.RawMessage(`{"response":{"groups":[
+			{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0},{"bucketId":"gemini-5h","window":"5h","remainingFraction":1}]},
+			{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","window":"weekly","remainingFraction":`+partnerFraction+`}]}
+		]}}`))
+	}
+	const machine = "test-agy-dispatch"
+	defer func() {
+		hubQuotaState.Lock()
+		delete(hubQuotaState.lastMap, machine)
+		hubQuotaState.Unlock()
+	}()
+	for _, tc := range []struct {
+		name  string
+		quota AgentQuota
+		block bool
+	}{
+		{"one group available", makeQuota("1"), false},
+		{"all groups exhausted", makeQuota("0"), true},
+		{"older node", AgentQuota{Kind: "agy", Source: "live", Status: "ok", Buckets: []QuotaBucket{{RemainingPct: 0}}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hubQuotaState.Lock()
+			hubQuotaState.lastMap[machine] = MachineQuota{Agents: []AgentQuota{tc.quota}}
+			hubQuotaState.Unlock()
+			block, why := (&Server{node: true}).isAgentUnusableForDispatch(machine, "agy")
+			if block != tc.block {
+				t.Fatalf("blocked=%v (%s), quota %+v", block, why, tc.quota)
+			}
+		})
+	}
+}
+
 func TestParseAgyQuotaAndGatewayBalance(t *testing.T) {
 	agyRaw := json.RawMessage(`{
 		"userStatus": {
@@ -83,20 +167,24 @@ func TestParseAgyQuotaAndGatewayBalance(t *testing.T) {
 				"clientModelConfigs": [
 					{"label": "Claude Sonnet 4.6", "quotaInfo": {"remainingFraction": 0.75, "resetTime": "2026-11-23T12:00:00Z"}},
 					{"label": "Claude Opus 4.6", "quotaInfo": {"remainingFraction": 0.75, "resetTime": "2026-11-23T12:00:00Z"}},
+					{"label": "GPT-OSS 120B", "quotaInfo": {"remainingFraction": 0.8, "resetTime": "2026-11-23T12:30:00Z"}},
+					{"label": "Gemini 3.8 Flash", "quotaInfo": {"remainingFraction": 1}},
+					{"label": "Gemini 4 Hydrogen", "quotaInfo": {"remainingFraction": 0.94, "resetTime": "2026-11-23T13:00:00Z"}},
+					{"label": "Gemini 4 Carbon", "quotaInfo": {}},
 					{"label": "Gemini 3.1 Pro", "quotaInfo": {"remainingFraction": 1.0, "resetTime": "2026-11-23T14:00:00Z"}}
 				]
 			}
 		}
 	}`)
-	aq, ok := parseAgyUserStatus(agyRaw)
-	if !ok || aq.Plan != "Google AI Pro" || len(aq.Buckets) != 2 {
-		t.Fatalf("unexpected agy quota: ok=%v %+v", ok, aq)
+	aq := parseAgyQuota(agyRaw, nil)
+	if aq.Plan != "Google AI Pro" || len(aq.Buckets) != 2 || aq.Note == "" {
+		t.Fatalf("unexpected agy quota: %+v", aq)
 	}
-	if aq.Buckets[0].Label != "Claude 系列" || aq.Buckets[0].RemainingPct != 75 {
+	if aq.Buckets[0].Label != "Claude / GPT" || aq.Buckets[0].RemainingPct != 75 || aq.Buckets[0].WindowMins != 0 {
 		t.Fatalf("expected grouped Claude pool at 75%%, got %+v", aq.Buckets[0])
 	}
-	if aq.Buckets[1].Label != "Gemini 3.1 Pro" || aq.Buckets[1].RemainingPct != 100 {
-		t.Fatalf("expected single Gemini 3.1 Pro at 100%%, got %+v", aq.Buckets[1])
+	if aq.Buckets[1].Label != "Gemini" || aq.Buckets[1].RemainingPct != 94 || aq.Buckets[1].ResetsAt != "2026-11-23T13:00:00Z" {
+		t.Fatalf("expected lowest reported Gemini quota and matching reset, got %+v", aq.Buckets[1])
 	}
 
 	// Simulate DeepSeek balance endpoint returning negative balance
@@ -115,5 +203,69 @@ func TestParseAgyQuotaAndGatewayBalance(t *testing.T) {
 	_, handled := queryGatewayBalance(context.Background(), "https://example.invalid/v1", "sk-test", "claude-sonnet")
 	if handled {
 		t.Fatal("expected unknown host to fall through to generic api_key")
+	}
+}
+
+func TestQuotaAgentTimeoutLayering(t *testing.T) {
+	if got := quotaAgentTimeout("agy"); got != 40*time.Second {
+		t.Fatalf("agy timeout = %v, want 40s", got)
+	}
+	if got := quotaAgentTimeout("codex"); got != 35*time.Second {
+		t.Fatalf("codex timeout = %v, want 35s", got)
+	}
+	if got := quotaAgentTimeout("claude"); got != 15*time.Second {
+		t.Fatalf("claude timeout = %v, want 15s", got)
+	}
+}
+
+func TestQuotaTransientFailureKeepsStaleSnapshot(t *testing.T) {
+	now := time.Now()
+	prev := AgentQuota{
+		Kind:      "agy",
+		Status:    "ok",
+		Plan:      "Google AI Pro",
+		Source:    agyQuotaSummarySource,
+		Buckets:   []QuotaBucket{{ID: "gemini-5h", Label: "Gemini · 5 小时窗口", RemainingPct: 82}},
+		UpdatedAt: now.Add(-10 * time.Minute),
+	}
+
+	// Transient probe error preserves previous usable snapshot and marks Stale.
+	got := mergeStaleAgentQuota(prev, AgentQuota{Kind: "agy", Status: "error", Note: "timeout"}, now)
+	if !got.Stale || got.Status != "ok" || len(got.Buckets) != 1 || got.Buckets[0].RemainingPct != 82 {
+		t.Fatalf("expected stale fallback snapshot, got %+v", got)
+	}
+	if !strings.Contains(got.Note, "timeout") || !strings.Contains(got.Note, "快照") {
+		t.Fatalf("unexpected stale note: %q", got.Note)
+	}
+
+	// Offline app blip also preserves recent snapshot.
+	gotOffline := mergeStaleAgentQuota(prev, AgentQuota{Kind: "agy", Status: "offline_app", Note: "语言服务重启中"}, now)
+	if !gotOffline.Stale || gotOffline.Status != "ok" {
+		t.Fatalf("expected stale fallback on offline_app, got %+v", gotOffline)
+	}
+
+	// Explicit unauthed transition must NOT be masked by stale cache.
+	gotUnauthed := mergeStaleAgentQuota(prev, AgentQuota{Kind: "agy", Status: "unauthed", Note: "尚未登录"}, now)
+	if gotUnauthed.Stale || gotUnauthed.Status != "unauthed" {
+		t.Fatalf("expected unauthed not masked, got %+v", gotUnauthed)
+	}
+
+	// Snapshot older than quotaStaleMaxAge expires instead of staying stale forever.
+	old := prev
+	old.UpdatedAt = now.Add(-(quotaStaleMaxAge + time.Minute))
+	gotExpired := mergeStaleAgentQuota(old, AgentQuota{Kind: "agy", Status: "error", Note: "timeout"}, now)
+	if gotExpired.Stale || gotExpired.Status != "error" {
+		t.Fatalf("expected expired snapshot not reused, got %+v", gotExpired)
+	}
+
+	// Healthy fresh probe clears Stale flag.
+	fresh := prev
+	fresh.Stale = false
+	fresh.Buckets = []QuotaBucket{{ID: "gemini-5h", Label: "Gemini · 5 小时窗口", RemainingPct: 79}}
+	prevStale := prev
+	prevStale.Stale = true
+	gotFresh := mergeStaleAgentQuota(prevStale, fresh, now)
+	if gotFresh.Stale || gotFresh.Buckets[0].RemainingPct != 79 {
+		t.Fatalf("expected fresh reading to clear stale, got %+v", gotFresh)
 	}
 }

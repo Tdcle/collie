@@ -48,6 +48,7 @@ type AgentQuota struct {
 	Note         string        `json:"note,omitempty"`
 	Buckets      []QuotaBucket `json:"buckets,omitempty"`
 	Source       string        `json:"source,omitempty"`
+	Stale        bool          `json:"stale,omitempty"`
 	UpdatedAt    time.Time     `json:"updated_at"`
 }
 
@@ -121,6 +122,75 @@ func (s *Server) nodeQuota(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, mq)
 }
 
+const quotaStaleMaxAge = 2 * time.Hour
+
+func quotaAgentTimeout(kind string) time.Duration {
+	switch kind {
+	case "agy":
+		return 40 * time.Second
+	case "codex":
+		return 35 * time.Second
+	case "claude":
+		return 15 * time.Second
+	default:
+		return 15 * time.Second
+	}
+}
+
+func isQuotaUsableSnapshot(q AgentQuota) bool {
+	switch q.Status {
+	case "ok", "balance", "exhausted":
+		return len(q.Buckets) > 0 || q.Balance != "" || q.Status == "exhausted" || q.Plan != ""
+	default:
+		return false
+	}
+}
+
+func isQuotaTransientFailure(q AgentQuota) bool {
+	return q.Status == "error" || q.Status == "offline_app"
+}
+
+// mergeStaleAgentQuota preserves a recent usable quota snapshot when a refresh
+// hits a transient probe error or timeout, marking it Stale instead of blanking
+// out the quota panel. Explicit auth/config transitions (e.g. unauthed) are
+// never masked.
+func mergeStaleAgentQuota(prev, cur AgentQuota, now time.Time) AgentQuota {
+	if !isQuotaTransientFailure(cur) || !isQuotaUsableSnapshot(prev) {
+		return cur
+	}
+	if !prev.UpdatedAt.IsZero() && now.Sub(prev.UpdatedAt) > quotaStaleMaxAge {
+		return cur
+	}
+	kept := prev
+	kept.Stale = true
+	if reason := strings.TrimSpace(cur.Note); reason != "" {
+		kept.Note = fmt.Sprintf("刷新暂失败（%s），保留上次快照", reason)
+	} else {
+		kept.Note = "刷新暂失败，保留上次快照"
+	}
+	return kept
+}
+
+func mergeMachineQuotaStale(prev, cur MachineQuota, now time.Time) MachineQuota {
+	if len(prev.Agents) == 0 || len(cur.Agents) == 0 {
+		return cur
+	}
+	prevByKind := make(map[string]AgentQuota, len(prev.Agents))
+	for _, a := range prev.Agents {
+		prevByKind[a.Kind] = a
+	}
+	merged := make([]AgentQuota, len(cur.Agents))
+	for i, a := range cur.Agents {
+		if p, ok := prevByKind[a.Kind]; ok {
+			merged[i] = mergeStaleAgentQuota(p, a, now)
+		} else {
+			merged[i] = a
+		}
+	}
+	cur.Agents = merged
+	return cur
+}
+
 func (s *Server) localMachineQuota(parent context.Context, fresh bool) MachineQuota {
 	localQuotaCache.Lock()
 	if !fresh && !localQuotaCache.at.IsZero() && time.Since(localQuotaCache.at) < 45*time.Second {
@@ -128,7 +198,13 @@ func (s *Server) localMachineQuota(parent context.Context, fresh bool) MachineQu
 		localQuotaCache.Unlock()
 		return cp
 	}
+	prevData := localQuotaCache.data
 	localQuotaCache.Unlock()
+
+	prevByKind := make(map[string]AgentQuota, len(prevData.Agents))
+	for _, a := range prevData.Agents {
+		prevByKind[a.Kind] = a
+	}
 
 	agents := localAgents(s.home, fresh)
 	results := make([]AgentQuota, len(agents))
@@ -137,7 +213,7 @@ func (s *Server) localMachineQuota(parent context.Context, fresh bool) MachineQu
 		wg.Add(1)
 		go func(idx int, k string) {
 			defer wg.Done()
-			ctx, cancel := context.WithTimeout(parent, 8*time.Second)
+			ctx, cancel := context.WithTimeout(parent, quotaAgentTimeout(k))
 			defer cancel()
 			var q AgentQuota
 			switch k {
@@ -151,8 +227,12 @@ func (s *Server) localMachineQuota(parent context.Context, fresh bool) MachineQu
 				q = AgentQuota{Kind: k, Status: "unsupported", UpdatedAt: time.Now()}
 			}
 			q.Kind = k
+			now := time.Now()
 			if q.UpdatedAt.IsZero() {
-				q.UpdatedAt = time.Now()
+				q.UpdatedAt = now
+			}
+			if prev, ok := prevByKind[k]; ok {
+				q = mergeStaleAgentQuota(prev, q, now)
 			}
 			results[idx] = q
 		}(i, kind)
@@ -312,6 +392,9 @@ func (s *Server) collectClusterQuotas(parent context.Context, fresh bool) ([]Mac
 						mq.UpdatedAt = time.Now()
 					}
 					hubQuotaState.Lock()
+					if prev, ok := hubQuotaState.lastMap[d.ID]; ok {
+						mq = mergeMachineQuotaStale(prev, mq, time.Now())
+					}
 					hubQuotaState.lastMap[d.ID] = mq
 					hubQuotaState.Unlock()
 					slots[slotIdx] = slot{mq: mq, ok: true}
@@ -397,7 +480,7 @@ func (s *Server) ensureQuotaWarmAsync() {
 				hubQuotaState.refreshing = false
 				hubQuotaState.Unlock()
 			}()
-			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
 			defer cancel()
 			s.collectClusterQuotas(ctx, false)
 		}()
@@ -444,6 +527,11 @@ func (s *Server) isAgentUnusableForDispatch(machineID, kind string) (bool, strin
 		}
 		if a.Status == "unauthed" {
 			return true, firstNonEmpty(a.Note, "尚未登录")
+		}
+		// The shared-pool summary already checks whether every model group is
+		// exhausted. A single empty window only blocks models in that group.
+		if a.Kind == "agy" && a.Source == agyQuotaSummarySource {
+			continue
 		}
 		for _, b := range a.Buckets {
 			if b.RemainingPct <= 0 {
@@ -517,7 +605,7 @@ func (sp *Super) checkQuotaAlerts(parent context.Context) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 50*time.Second)
 	defer cancel()
 	list, _ := sp.s.collectClusterQuotas(ctx, false)
 	if len(list) == 0 {
@@ -623,7 +711,7 @@ func (s *Server) fetchRemoteQuota(parent context.Context, machine string, fresh 
 	if fresh {
 		u += "?fresh=1"
 	}
-	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 45*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 	if err != nil {
@@ -942,7 +1030,7 @@ func buildCodexQuotaFromSnapshots(snaps []codexRateSnapshot, allowed *bool, rese
 }
 
 func (s *Server) readCodexRateLimitsRPC(ctx context.Context) json.RawMessage {
-	rpcCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	rpcCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 
 	// Try running local daemon socket first on Unix for sub-50ms response.
@@ -978,11 +1066,16 @@ func (s *Server) readCodexRateLimitsRPC(ctx context.Context) json.RawMessage {
 		return nil
 	}
 	defer func() {
-		in.Close()
+		_ = in.Close()
+		_ = out.Close()
 		if cmd.Process != nil {
-			cmd.Process.Kill()
+			// Use stopProcess (taskkill /T /F on Windows) so timed-out
+			// app-server wrappers never leave orphan child processes behind.
+			if !stopProcess(cmd.Process.Pid) {
+				_ = cmd.Process.Kill()
+			}
 		}
-		cmd.Wait()
+		_ = cmd.Wait()
 	}()
 	return exchangeCodexRateLimits(rpcCtx, in, out)
 }
@@ -1467,6 +1560,8 @@ func fetchAnthropicOAuthUsage(ctx context.Context, token, subType string) (Agent
 
 // ---------------------------------------------------------------- 3. Antigravity Quota
 
+const agyQuotaSummarySource = "agy_quota_summary"
+
 type agyModelConfig struct {
 	Label        string `json:"label"`
 	ModelOrAlias *struct {
@@ -1486,137 +1581,182 @@ func (s *Server) collectAgyQuota(ctx context.Context) AgentQuota {
 		q.Note = "打开 Antigravity 桌面端后可读取实时模型配额"
 		return q
 	}
-	raw, err := ls.call(ctx, "GetUserStatus", map[string]any{
-		"metadata": map[string]any{"ideName": "antigravity", "extensionName": "antigravity"},
+
+	// GetUserStatus supplies the plan and legacy model-level readings. The
+	// summary used by /usage supplies the actual shared pools and windows.
+	var status json.RawMessage
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		status, _ = ls.call(ctx, "GetUserStatus", map[string]any{
+			"metadata": map[string]any{"ideName": "antigravity", "extensionName": "antigravity"},
+		})
 	})
-	if err != nil {
+	summary, _ := ls.call(ctx, "RetrieveUserQuotaSummary", struct{}{})
+	wg.Wait()
+	if len(status) == 0 && len(summary) == 0 {
 		forgetAgyServer()
 		q.Status = "offline_app"
 		q.Note = "无法读取 Antigravity 语言服务状态"
 		return q
 	}
-	parsed, ok := parseAgyUserStatus(raw)
-	if !ok {
-		q.Status = "error"
-		q.Note = "未获取到模型配额信息"
-		return q
-	}
-	return parsed
+	return parseAgyQuota(status, summary)
 }
 
-func parseAgyUserStatus(raw json.RawMessage) (AgentQuota, bool) {
-	var resp struct {
+func parseAgyQuota(status, summary json.RawMessage) AgentQuota {
+	var info struct {
 		UserStatus struct {
-			PlanStatus *struct {
-				PlanInfo *struct {
+			PlanStatus struct {
+				PlanInfo struct {
 					PlanName string `json:"planName"`
 				} `json:"planInfo"`
 			} `json:"planStatus"`
-			UserTier *struct {
+			UserTier struct {
 				Name string `json:"name"`
 			} `json:"userTier"`
 			G1Tier                 string `json:"g1Tier"`
-			CascadeModelConfigData *struct {
+			CascadeModelConfigData struct {
 				ClientModelConfigs []agyModelConfig `json:"clientModelConfigs"`
 			} `json:"cascadeModelConfigData"`
 		} `json:"userStatus"`
 	}
-	if json.Unmarshal(raw, &resp) != nil {
-		return AgentQuota{}, false
-	}
+	_ = json.Unmarshal(status, &info)
+	u := info.UserStatus
 	q := AgentQuota{
-		Kind:      "agy",
-		Status:    "ok",
-		Provider:  "Google",
-		Source:    "live",
-		UpdatedAt: time.Now(),
-	}
-	if resp.UserStatus.UserTier != nil && resp.UserStatus.UserTier.Name != "" {
-		q.Plan = resp.UserStatus.UserTier.Name
-	} else if resp.UserStatus.PlanStatus != nil && resp.UserStatus.PlanStatus.PlanInfo != nil && resp.UserStatus.PlanStatus.PlanInfo.PlanName != "" {
-		q.Plan = resp.UserStatus.PlanStatus.PlanInfo.PlanName
-	} else if resp.UserStatus.G1Tier != "" {
-		q.Plan = resp.UserStatus.G1Tier
+		Kind: "agy", Provider: "Google", Source: "live", Status: "ok", UpdatedAt: time.Now(),
+		Plan: firstNonEmpty(u.UserTier.Name, firstNonEmpty(u.PlanStatus.PlanInfo.PlanName, u.G1Tier)),
 	}
 
-	var cfgs []agyModelConfig
-	if resp.UserStatus.CascadeModelConfigData != nil {
-		cfgs = resp.UserStatus.CascadeModelConfigData.ClientModelConfigs
+	var usage struct {
+		Response struct {
+			Groups []struct {
+				DisplayName string `json:"displayName"`
+				Buckets     []struct {
+					ID                string   `json:"bucketId"`
+					DisplayName       string   `json:"displayName"`
+					Window            string   `json:"window"`
+					RemainingFraction *float64 `json:"remainingFraction"`
+					ResetTime         string   `json:"resetTime"`
+					Disabled          bool     `json:"disabled"`
+				} `json:"buckets"`
+			} `json:"groups"`
+		} `json:"response"`
 	}
-	if len(cfgs) == 0 {
-		return q, q.Plan != ""
+	if json.Unmarshal(summary, &usage) != nil || len(usage.Response.Groups) == 0 {
+		q.Buckets = agyLegacyBuckets(u.CascadeModelConfigData.ClientModelConfigs)
+		if len(q.Buckets) > 0 {
+			q.Note = "仅取得逐模型额度，显示各组最低剩余。5 小时和每周明细暂不可用"
+			if !slices.ContainsFunc(q.Buckets, func(b QuotaBucket) bool { return b.RemainingPct > 0 }) {
+				q.Status = "exhausted"
+			}
+		} else {
+			q.Status, q.Note = "error", "未获取到模型配额信息"
+		}
+		return q
 	}
 
-	// Group models sharing identical (family, remainingPct, resetTime) so shared pools stay clean.
-	type poolKey struct {
-		family string
-		rem    float64
-		reset  string
+	q.Source = agyQuotaSummarySource
+	allGroupsExhausted := true
+	var missing []string
+	seen := make(map[string]bool)
+	for _, group := range usage.Response.Groups {
+		groupName := group.DisplayName
+		switch strings.ToLower(groupName) {
+		case "gemini models":
+			groupName = "Gemini"
+		case "claude and gpt models":
+			groupName = "Claude / GPT"
+		}
+		groupExhausted, hasActive, hasShort, hasWeekly := false, false, false, false
+		for _, b := range group.Buckets {
+			if b.Window == "weekly" {
+				hasWeekly = true
+			}
+			if b.Disabled || b.ID == "" || seen[b.ID] {
+				continue
+			}
+			hasActive = true
+			mins := 0
+			title := firstNonEmpty(b.DisplayName, firstNonEmpty(b.Window, b.ID))
+			switch b.Window {
+			case "5h":
+				mins = 300
+				hasShort = true
+			case "weekly":
+				mins = 10080
+			}
+			if mins > 0 {
+				title = formatWindowLabel(mins, groupName)
+			} else if groupName != "" {
+				title = groupName + " · " + title
+			}
+			if b.RemainingFraction == nil {
+				missing = append(missing, title)
+				continue
+			}
+			seen[b.ID] = true
+			pct := clampPct(*b.RemainingFraction * 100)
+			q.Buckets = append(q.Buckets, QuotaBucket{
+				ID: b.ID, Label: title, RemainingPct: pct, UsedPct: clampPct(100 - pct),
+				WindowMins: mins, ResetsAt: b.ResetTime,
+			})
+			if *b.RemainingFraction == 0 {
+				groupExhausted = true
+			}
+		}
+		if hasShort && !hasWeekly {
+			missing = append(missing, formatWindowLabel(10080, groupName))
+		}
+		if hasActive {
+			allGroupsExhausted = allGroupsExhausted && groupExhausted
+		}
 	}
-	type pool struct {
-		key    poolKey
-		labels []string
+	if len(missing) > 0 {
+		q.Note = strings.Join(missing, "、") + "暂未提供剩余比例"
 	}
-	var order []poolKey
-	pools := map[poolKey]*pool{}
-	allZero := true
-	for _, mc := range cfgs {
+	if len(q.Buckets) == 0 {
+		q.Status = "unsupported"
+		q.Note = firstNonEmpty(q.Note, "未获取到可显示的额度百分比")
+	} else if allGroupsExhausted {
+		q.Status = "exhausted"
+	}
+	return q
+}
+
+// Older language servers expose just one percentage and reset per model;
+// neither value identifies its time window. Keep the lowest reading (and
+// its own reset time) within each known shared group.
+func agyLegacyBuckets(configs []agyModelConfig) []QuotaBucket {
+	var buckets []QuotaBucket
+	index := make(map[string]int)
+	for _, mc := range configs {
 		if mc.QuotaInfo == nil || mc.QuotaInfo.RemainingFraction == nil {
 			continue
 		}
-		lbl := strings.TrimSpace(mc.Label)
-		if lbl == "" && mc.ModelOrAlias != nil {
-			lbl = mc.ModelOrAlias.Model
+		label := strings.TrimSpace(mc.Label)
+		if label == "" && mc.ModelOrAlias != nil {
+			label = strings.TrimSpace(mc.ModelOrAlias.Model)
 		}
-		if lbl == "" {
+		if label == "" {
 			continue
 		}
-		rem := clampPct(*mc.QuotaInfo.RemainingFraction * 100)
-		if rem > 0 {
-			allZero = false
+		group := label
+		switch lower := strings.ToLower(label); {
+		case strings.Contains(lower, "gemini"):
+			group = "Gemini"
+		case strings.Contains(lower, "claude"), strings.Contains(lower, "gpt"):
+			group = "Claude / GPT"
 		}
-		fam := agyModelFamily(lbl)
-		pk := poolKey{family: fam, rem: rem, reset: mc.QuotaInfo.ResetTime}
-		p, exists := pools[pk]
-		if !exists {
-			p = &pool{key: pk}
-			pools[pk] = p
-			order = append(order, pk)
+		pct := clampPct(*mc.QuotaInfo.RemainingFraction * 100)
+		b := QuotaBucket{ID: "agy-legacy-" + group, Label: group, Model: label,
+			RemainingPct: pct, UsedPct: clampPct(100 - pct), ResetsAt: mc.QuotaInfo.ResetTime}
+		if idx, ok := index[group]; ok {
+			if pct < buckets[idx].RemainingPct {
+				buckets[idx] = b
+			}
+		} else {
+			index[group] = len(buckets)
+			buckets = append(buckets, b)
 		}
-		p.labels = append(p.labels, lbl)
 	}
-	for i, pk := range order {
-		p := pools[pk]
-		title := pk.family
-		if len(p.labels) == 1 {
-			title = p.labels[0]
-		}
-		q.Buckets = append(q.Buckets, QuotaBucket{
-			ID:           fmt.Sprintf("agy-%d", i),
-			Label:        title,
-			RemainingPct: pk.rem,
-			UsedPct:      clampPct(100 - pk.rem),
-			ResetsAt:     pk.reset,
-		})
-	}
-	if len(q.Buckets) > 0 && allZero {
-		q.Status = "exhausted"
-	}
-	return q, len(q.Buckets) > 0 || q.Plan != ""
-}
-
-func agyModelFamily(label string) string {
-	l := strings.ToLower(label)
-	switch {
-	case strings.Contains(l, "claude"):
-		return "Claude 系列"
-	case strings.Contains(l, "flash"):
-		return "Gemini Flash"
-	case strings.Contains(l, "gemini") && strings.Contains(l, "pro"):
-		return "Gemini Pro"
-	case strings.Contains(l, "gpt"):
-		return "GPT 系列"
-	default:
-		return label
-	}
+	return buckets
 }
