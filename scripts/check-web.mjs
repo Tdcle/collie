@@ -143,12 +143,15 @@ function runScenario(authed, initHash = "#/collie?quotas=1") {
               {
                 id: "e2",
                 role: "collie",
-                text: "**结论：共 3 项核心更新**。\n\n任务｜旧纯原型｜新纯原型｜原编码器\n息肉 357 张｜327｜355（99.44%）｜350\n超声视频 72 段｜70｜72（100%）｜71\n\n推理时，若第 \\(d\\) 个域的距离为 \\(r_{d1},r_{d2},r_{d3}\\)，则按下式选域：\n\n\\[\na_d=\\frac{1}{3}\\sum_{j=1}^{3}\\frac{1}{r_{dj}+10^{-6}},\\qquad p_d=\\frac{a_d}{\\sum_b a_b},\\qquad \\hat d=\\arg\\max_d p_d.\n\\]\n\n[5090 完成记录](~/Documents/status_5090.json) · [逐轮数据快照](<C:/Users/26422/Documents/SFD-Net 2/epochs.csv>)\n行内代码路径 `~/reports/eval.html` 与 `C:\\Users\\26422\\SFD-Net 2\\fig1.png` 以及网址 `https://tailscale.com/download`\n离线汇总表见 C:\\Users\\26422\\Documents\\SFD-Net 2\\summary.csv\n```go\nfunc main() { return }\n```\n是否继续启动评估？",
+                text: "**结论：共 3 项核心更新**。\n\n```metrics\n通过率 | 99.44% | +2.1%\n耗时 | 4.2s | -18%\n```\n\n```steps\n[x] Phase 0 · 基线收口 | 拆分 web/ 模块\n[~] Phase 1B · 聊天交互升级 | 正在验证\n[ ] Phase 2 · 切换验收 | 待执行\n```\n\n> [!TIP]\n> 建议先跑通 `go test` 再推进下一步。\n\n<details>\n<summary>查看详细对比</summary>\n任务｜旧纯原型｜新纯原型｜原编码器\n息肉 357 张｜327｜355（99.44%）｜350\n超声视频 72 段｜70｜72（100%）｜71\n</details>\n\n推理时，若第 \\(d\\) 个域的距离为 \\(r_{d1},r_{d2},r_{d3}\\)，则按下式选域：\n\n\\[\na_d=\\frac{1}{3}\\sum_{j=1}^{3}\\frac{1}{r_{dj}+10^{-6}},\\qquad p_d=\\frac{a_d}{\\sum_b a_b},\\qquad \\hat d=\\arg\\max_d p_d.\n\\]\n\n[5090 完成记录](~/Documents/status_5090.json) · [逐轮数据快照](<C:/Users/26422/Documents/SFD-Net 2/epochs.csv>)\n行内代码路径 `~/reports/eval.html` 与 `C:\\Users\\26422\\SFD-Net 2\\fig1.png` 以及网址 `https://tailscale.com/download`\n离线汇总表见 C:\\Users\\26422\\Documents\\SFD-Net 2\\summary.csv\n```go\nfunc main() { return }\n```\n是否继续启动评估？",
                 options: ["继续启动", "先不跑"],
                 at: now,
               },
               { id: "e2-stop", role: "event", tone: "info", ref: "sfd-eval", text: "sfd-eval 已停止", at: now },
               { id: "e2-supp", role: "collie", text: "**补充说明：** 刚才额外核对了第 4 组边界样本，结果一致。", at: now },
+              { id: "e3-rec", role: "collie", text: "顺手确认一下旧选项（已退场仍可点）：", options: ["保留", "跳过"], pick: { state: "receded", at: now }, at: now },
+              { id: "e3-sup", role: "collie", text: "旧的重复提问（已被顶替）：", options: ["继续启动", "先不跑"], pick: { state: "superseded", by: "e2", at: now }, at: now },
+              { id: "e3-pick", role: "collie", text: "你拍板我们就开干？", options: ["连续推进 Phase 0 + Phase 1", "只做 Phase 0"], pick: { state: "picked", choice: "连续推进 Phase 0 + Phase 1", at: now }, at: now },
               { id: "e-dream-1", role: "event", tone: "info", ref: "h:dream01", text: "Collie 睡一会儿，回顾最近的对话、整理记忆（做梦）", at: now },
               { id: "e-dream-2", role: "event", tone: "info", text: "Collie 醒了。整理记忆：补齐了实验记录。", at: now },
             ],
@@ -156,7 +159,7 @@ function runScenario(authed, initHash = "#/collie?quotas=1") {
               { id: "e2", at: now, summary: "是否继续启动评估？", options: ["继续启动", "先不跑"] },
             ],
             workers: [
-              { name: "sfd-eval", kind: "codex", machine: "mac", status: "gone", ended: true, session: "s-worker" },
+              { name: "sfd-eval", kind: "codex", machine: "mac", cwd: "/tmp/sfd", task: "拉取上游变更并执行完整评估脚本", status: "gone", ended: true, session: "s-worker" },
             ],
           }),
         };
@@ -251,8 +254,17 @@ if (threadHTML.includes("art-badge sheet")) {
 if (!threadHTML.includes("hl-k") || !threadHTML.includes('data-lang="go"')) {
   throw new Error("Expected offline syntax highlighting in Markdown fenced codeblocks");
 }
-if (!threadHTML.includes("reply-opts") || !threadHTML.includes('data-opt="继续启动"')) {
-  throw new Error("Expected quick-reply --opt buttons in #super-thread");
+if (!threadHTML.includes("reply-opts") || !threadHTML.includes('data-opt="继续启动"') || !threadHTML.includes('data-toggle-inline="e2"')) {
+  throw new Error("Expected quick-reply --opt buttons and inline free-input toggle in #super-thread");
+}
+if (!threadHTML.includes('class="md-metrics"') || !threadHTML.includes('class="md-steps"') || !threadHTML.includes('class="md-callout is-tip"') || !threadHTML.includes('class="md-fold"')) {
+  throw new Error("Expected Phase 1B Rich Blocks (metrics, steps, callout, details fold) in #super-thread");
+}
+if (!threadHTML.includes("is-dispatch expandable") || !threadHTML.includes('data-ev-toggle="e1b"') || !threadHTML.includes("拉取上游变更并执行完整评估脚本")) {
+  throw new Error("Expected collapsible dispatch card with toggle and detail body for spawn event");
+}
+if (!threadHTML.includes("decision-wrap is-receded") || !threadHTML.includes("reply-receipt is-superseded") || !threadHTML.includes('data-superseded-goto="e2"') || !threadHTML.includes("连续推进 Phase 0 + Phase 1")) {
+  throw new Error("Expected smart_pending (is-receded), dup_opts (is-superseded + goto), and picked reply-receipt in #super-thread");
 }
 if (auth.getEl("#pending-wrap").hidden !== false || !auth.getEl("#pending-bar").innerHTML.includes("待你确认")) {
   throw new Error("Expected #pending-bar to be visible for unanswered --opt message");

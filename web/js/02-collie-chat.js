@@ -33,12 +33,21 @@
   const pendingSays = [];
   // Items dismissed locally via × or 已看 before the hub's next stream frame lands.
   const dismissedLocal = new Set();
+  // Optimistic local picks for --opt cards before the hub's next stream frame lands.
+  const pickedReplyOpts = new Map(); // entryId -> { state, text, at, sending }
+  // Currently open inline free-reply box on a decision card, plus draft text per card.
+  let openInlineDecisionId = "";
+  const inlineDecisionDrafts = new Map();
+  let dismissAllBusy = false;
   const ICON_X = `<svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg>`;
+  const ICON_RECEIPT_CHK = `<svg class="rr-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`;
+  const ICON_EDIT_MINI = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
+  const ICON_SEND_MINI = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>`;
   let pendingOpen = false, pendingBarSig = "", pendingListSig = "", flashEntry = { id: "", until: 0 }, jumpSeq = 0;
   let prevCrewSig = "";
 
   function optimisticallyResolved(id, list = chatEntries()) {
-    if (dismissedLocal.has(id)) return true;
+    if (dismissedLocal.has(id) || pickedReplyOpts.has(id)) return true;
     if (!pendingSays.length) return false;
     if (pendingSays.some((m) => m.re?.entry === id)) return true;
     if (!pendingSays.some((m) => !m.re?.entry)) return false;
@@ -48,6 +57,41 @@
       if (list[j].role === "collie") return false;
     }
     return true;
+  }
+  function optimisticallyReceded(id, list = chatEntries()) {
+    if (!id || dismissedLocal.has(id) || pickedReplyOpts.has(id)) return false;
+    if (!pendingSays.some((m) => !m.re?.entry)) return false;
+    const idx = list.findIndex((e) => e.id === id);
+    if (idx < 0) return false;
+    const e = list[idx];
+    if (!e || e.role !== "collie" || !Array.isArray(e.options) || !e.options.length) return false;
+    for (let j = idx + 1; j < list.length; j++) {
+      if (list[j].role === "collie") return false;
+    }
+    return true;
+  }
+  function resolveDecisionInfo(e, idx, allEntries) {
+    if (!e || !e.id) return null;
+    const local = pickedReplyOpts.get(e.id);
+    if (local) return local;
+    if (dismissedLocal.has(e.id)) {
+      return { state: "dismissed", text: "", at: new Date().toISOString(), sending: true };
+    }
+    const p = e.pick;
+    if (p && p.state && p.state !== "receded") {
+      return { state: p.state, text: p.choice || "", at: p.at || "", by: p.by || "", sending: false };
+    }
+    // Legacy fallback when entry has no Pick metadata yet: check if a user reply quoted this card.
+    const opts = Array.isArray(e.options) ? e.options.filter((o) => typeof o === "string" && o.trim()) : [];
+    for (let j = idx + 1; j < allEntries.length; j++) {
+      const nxt = allEntries[j];
+      if (nxt.role === "user" && nxt.re?.entry === e.id) {
+        const txt = String(nxt.text || "").trim();
+        const hit = opts.find((o) => o === txt);
+        return { state: hit ? "picked" : "custom", text: hit || txt, at: nxt.at || "", sending: !!nxt.pending };
+      }
+    }
+    return null;
   }
   function activePending() {
     const list = sup.pending || [];
@@ -81,7 +125,7 @@
         bar.innerHTML = `<button type="button" class="pending-main" data-toggle-pending aria-expanded="${pendingOpen}" title="${esc(latest.summary)}">
             <span class="pending-dot"></span><span class="pending-label">待你确认 (${list.length})</span><span class="pending-sep">·</span><span class="pending-sum">${esc(latest.summary)}</span>
             <svg class="pending-chev" viewBox="0 0 24 24"><path d="M7 14l5-5 5 5"/></svg>
-          </button>`;
+          </button><button type="button" class="pending-dismiss-all" data-dismiss-all title="略过全部 ${list.length} 条待处理">全部略过</button>`;
       }
     } else {
       bar.querySelector("[data-toggle-pending]")?.setAttribute("aria-expanded", String(pendingOpen));
@@ -106,6 +150,7 @@
   async function dismissPending(id) {
     if (!id || dismissedLocal.has(id)) return;
     dismissedLocal.add(id);
+    if (openInlineDecisionId === id) openInlineDecisionId = "";
     if (replyTo?.entry === id) setReply(null);
     renderSide();
     if (view === "collie") renderSuper();
@@ -116,6 +161,29 @@
       renderSide();
       if (view === "collie") renderSuper();
       toast(err.message, "attn");
+    }
+  }
+  async function dismissAllPending() {
+    if (dismissAllBusy) return;
+    const list = activePending();
+    if (!list.length) return;
+    dismissAllBusy = true;
+    const ids = list.map((p) => p.id);
+    for (const id of ids) dismissedLocal.add(id);
+    pendingOpen = false;
+    openInlineDecisionId = "";
+    if (replyTo?.entry && ids.includes(replyTo.entry)) setReply(null);
+    renderSide();
+    if (view === "collie") renderSuper();
+    try {
+      await api("/api/super/dismiss-all", { body: { thread: "chat:main" } });
+    } catch (err) {
+      for (const id of ids) dismissedLocal.delete(id);
+      renderSide();
+      if (view === "collie") renderSuper();
+      toast(err.message, "attn");
+    } finally {
+      dismissAllBusy = false;
     }
   }
 
@@ -332,12 +400,56 @@
       const replyOpts = (e, idx) => {
         const opts = Array.isArray(e.options) ? e.options.filter((o) => typeof o === "string" && o.trim()) : [];
         if (opts.length) {
-          if (!entryPending(idx, e.id)) return "";
-          return `<div class="reply-opts" data-entry="${esc(e.id)}">${opts.map((o) =>
-            `<button type="button" class="reply-opt" data-opt="${esc(o)}">${esc(o)}</button>`).join("")}</div>`;
+          // Once backend persists a terminal pick, drop optimistic local state.
+          if (e.pick && e.pick.state && e.pick.state !== "receded") {
+            pickedReplyOpts.delete(e.id);
+            dismissedLocal.delete(e.id);
+          }
+          const isPending = entryPending(idx, e.id);
+          const isReceded = !isPending && !dismissedLocal.has(e.id) && !pickedReplyOpts.has(e.id)
+            && (e.pick?.state === "receded" || optimisticallyReceded(e.id, allEntries));
+          if (isPending || isReceded) {
+            const recCls = isReceded ? " is-receded" : "";
+            const inlineOpen = openInlineDecisionId === e.id;
+            const savedDraft = inlineDecisionDrafts.get(e.id) || "";
+            const canSend = savedDraft.trim().length > 0;
+            return `<div class="decision-wrap${recCls}${inlineOpen ? " is-inline-open" : ""}" data-decision="${esc(e.id)}"><div class="reply-opts${recCls}" data-entry="${esc(e.id)}">${opts.map((o) =>
+              `<button type="button" class="reply-opt" data-opt="${esc(o)}"><span class="reply-opt-txt">${esc(o)}</span></button>`).join("")}<button type="button" class="reply-more-btn" data-toggle-inline="${esc(e.id)}" aria-expanded="${inlineOpen ? "true" : "false"}"${inlineOpen ? " hidden" : ""}>${ICON_EDIT_MINI}<span>补充一句</span>${savedDraft.trim() ? `<span class="draft-dot" aria-label="有草稿"></span>` : ""}</button><form class="reply-inline" data-inline-box="${esc(e.id)}"${inlineOpen ? "" : " hidden"}><input type="text" class="ri-input" data-inline-input="${esc(e.id)}" value="${esc(savedDraft)}" placeholder="自由输入回复…" autocomplete="off"><button type="button" class="reply-inline-cancel" data-inline-cancel="${esc(e.id)}" title="收起" aria-label="收起">${ICON_X}</button><button type="submit" class="reply-inline-send" title="发送" aria-label="发送"${canSend ? "" : " disabled"}>${ICON_SEND_MINI}</button></form></div></div>`;
+          }
+          const res = resolveDecisionInfo(e, idx, allEntries);
+          if (res) {
+            const isDismissed = res.state === "dismissed";
+            const isSuperseded = res.state === "superseded";
+            const isCustom = res.state === "custom";
+            const lbl = isSuperseded ? "已被新选项顶替"
+              : isDismissed ? "已划掉："
+              : isCustom ? "已文字回复"
+              : "已选：";
+            const val = isSuperseded ? ""
+              : isDismissed ? "暂不处理"
+              : isCustom ? ""
+              : (res.text || "");
+            const atStr = res.at ? hhmm(res.at) : "";
+            const origHtml = opts.map((o) => {
+              const hit = !isDismissed && !isSuperseded && !isCustom && o === res.text;
+              return `<span class="rr-orig-opt${hit ? " is-picked" : ""}">${hit ? "✓ " : ""}${esc(o)}</span>`;
+            }).join("");
+            const gotoBy = isSuperseded ? (res.by || e.pick?.by || "") : "";
+            const gotoHtml = gotoBy
+              ? `<button type="button" class="rr-goto-new" data-superseded-goto="${esc(gotoBy)}">查看新提问<span class="rr-goto-arrow" aria-hidden="true">→</span></button>`
+              : "";
+            const stateClass = isSuperseded ? " is-superseded" : isDismissed ? " is-dismissed" : isCustom ? " is-replied" : "";
+            return `<details class="reply-receipt${stateClass}${res.sending ? " is-sending" : ""}" data-entry="${esc(e.id)}"><summary>${ICON_RECEIPT_CHK}<span class="rr-lbl">${esc(lbl)}</span>${val ? `<span class="rr-val">${esc(val)}</span>` : ""}${atStr ? `<span class="rr-time">· ${esc(atStr)}</span>` : ""}${gotoHtml}</summary><div class="rr-body"><div class="rr-body-cap">原候选选项</div><div class="rr-orig-list">${origHtml}</div></div></details>`;
+          }
+          return "";
         }
-        if (e.check && entryPending(idx, e.id)) {
-          return `<div class="reply-opts reply-check" data-entry="${esc(e.id)}"><button type="button" class="reply-ack" data-ack="${esc(e.id)}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>已看</button></div>`;
+        if (e.check) {
+          if (entryPending(idx, e.id)) {
+            return `<div class="reply-opts reply-check" data-entry="${esc(e.id)}"><button type="button" class="reply-ack" data-ack="${esc(e.id)}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>已看</button></div>`;
+          }
+          const isReplied = e.pick?.state === "custom";
+          const atStr = e.pick?.at ? hhmm(e.pick.at) : "";
+          return `<div class="reply-check-done" data-entry="${esc(e.id)}">${ICON_RECEIPT_CHK}<span>${isReplied ? "已文字回复" : "已处理"}</span>${atStr ? `<span class="rr-time">· ${esc(atStr)}</span>` : ""}</div>`;
         }
         return "";
       };
@@ -1145,6 +1257,32 @@
   }
 
   $("#super-thread").addEventListener("click", async (ev) => {
+    const gotoNew = ev.target.closest("[data-superseded-goto]");
+    if (gotoNew) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      jumpToEntry(gotoNew.dataset.supersededGoto);
+      return;
+    }
+    const toggleInline = ev.target.closest("[data-toggle-inline]");
+    if (toggleInline) {
+      ev.preventDefault();
+      const id = toggleInline.dataset.toggleInline;
+      openInlineDecisionId = openInlineDecisionId === id ? "" : id;
+      renderSuper();
+      if (openInlineDecisionId === id) {
+        const inp = $(`#super-thread input[data-inline-input="${CSS.escape(id)}"]`);
+        inp?.focus();
+      }
+      return;
+    }
+    const cancelInline = ev.target.closest("[data-inline-cancel]");
+    if (cancelInline) {
+      ev.preventDefault();
+      openInlineDecisionId = "";
+      renderSuper();
+      return;
+    }
     const ack = ev.target.closest(".reply-ack[data-ack]");
     if (ack) { ev.preventDefault(); dismissPending(ack.dataset.ack); return; }
     const b = ev.target.closest(".reply-opt[data-opt]");
@@ -1154,16 +1292,68 @@
     grp.dataset.busy = "1";
     grp.querySelectorAll("button").forEach((x) => { x.disabled = true; });
     const id = grp.dataset.entry, text = b.dataset.opt;
+    if (openInlineDecisionId === id) openInlineDecisionId = "";
     if (replyTo?.entry === id) setReply(null);
+    pickedReplyOpts.set(id, { state: "picked", text, at: new Date().toISOString(), sending: true });
     const e = chatEntries().find((x) => x.id === id);
     try {
       await sendSuper(text, e ? { entry: e.id, who: "Collie", text: e.text } : { entry: id, who: "Collie", text: "" }, false);
+      const curPick = pickedReplyOpts.get(id);
+      if (curPick) curPick.sending = false;
     } catch (err) {
+      pickedReplyOpts.delete(id);
+      renderSuper();
+      toast(err.message, "attn");
+    }
+  });
+  $("#super-thread").addEventListener("input", (ev) => {
+    const inp = ev.target.closest?.("input[data-inline-input]");
+    if (!inp) return;
+    const id = inp.dataset.inlineInput;
+    inlineDecisionDrafts.set(id, inp.value);
+    const btn = inp.closest("form.reply-inline")?.querySelector(".reply-inline-send");
+    if (btn) btn.disabled = !inp.value.trim();
+  });
+  $("#super-thread").addEventListener("keydown", (ev) => {
+    const inp = ev.target.closest?.("input[data-inline-input]");
+    if (!inp) return;
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      openInlineDecisionId = "";
+      renderSuper();
+    }
+  });
+  $("#super-thread").addEventListener("submit", async (ev) => {
+    const form = ev.target.closest?.("form.reply-inline[data-inline-box]");
+    if (!form) return;
+    ev.preventDefault();
+    const id = form.dataset.inlineBox;
+    const inp = form.querySelector("input[data-inline-input]");
+    const text = (inp?.value || "").trim();
+    if (!text) return;
+    openInlineDecisionId = "";
+    inlineDecisionDrafts.delete(id);
+    if (replyTo?.entry === id) setReply(null);
+    const e = chatEntries().find((x) => x.id === id);
+    const opts = Array.isArray(e?.options) ? e.options : [];
+    const hitOpt = opts.find((o) => o === text);
+    pickedReplyOpts.set(id, { state: hitOpt ? "picked" : "custom", text, at: new Date().toISOString(), sending: true });
+    try {
+      await sendSuper(text, e ? { entry: e.id, who: "Collie", text: e.text } : { entry: id, who: "Collie", text: "" }, false);
+      const curPick = pickedReplyOpts.get(id);
+      if (curPick) curPick.sending = false;
+    } catch (err) {
+      pickedReplyOpts.delete(id);
+      inlineDecisionDrafts.set(id, text);
+      openInlineDecisionId = id;
+      renderSuper();
       toast(err.message, "attn");
     }
   });
 
   $("#pending-wrap")?.addEventListener("click", (ev) => {
+    const disAll = ev.target.closest("[data-dismiss-all]");
+    if (disAll) { ev.preventDefault(); ev.stopPropagation(); dismissAllPending(); return; }
     const dis = ev.target.closest("[data-dismiss]");
     if (dis) { ev.preventDefault(); ev.stopPropagation(); dismissPending(dis.dataset.dismiss); return; }
     if (ev.target.closest("[data-toggle-pending]")) { ev.preventDefault(); pendingOpen = !pendingOpen; renderPendingBar(); return; }
