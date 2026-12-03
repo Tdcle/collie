@@ -398,7 +398,7 @@
           : pid ? `#/p/${encodeURIComponent(pid)}`
           : past ? `#/h/${encodeURIComponent(past.id)}`
           : pane ? `#/p/${encodeURIComponent(pane)}` : "";
-        const w = e.tone === "spawn" ? sup.workers.find((x) => x.name === e.ref) : null;
+        const w = e.ref && e.ref !== ROUTER ? sup.workers.find((x) => x.name === e.ref) : null;
         const busy = w && workerBusy(w);
         const stuck = w && !w.ended && w.status === "blocked";
         const isBlkReport = /\bBLOCKED:/i.test(e.text || "");
@@ -407,15 +407,38 @@
         const wState = w ? (w.ended ? "已结束" : busy ? "运行中" : stuck ? "待确认" : "") : "";
         const badge = isBlkReport ? "受阻" : (EV_BADGE[effTone] || "轨迹");
         const toneCls = `tone-${esc(effTone || "info")}${effTone === "error" ? " error" : ""}`;
-        const isLong = e.tone !== "error" && ((e.text || "").length > 62 || (e.text || "").includes("\n"));
-        const isExp = isLong && expandedEvents.has(e.id);
-        if (e.tone === "error" || isLong || !href) {
-          const tail = `<span class="ev-tail">${wState ? `<span>${wState}</span>` : ""}${href ? `<a class="ev-open" href="${href}" title="查看完整会话">会话 →</a>` : isLong ? `<span>${isExp ? "收起" : "展开"}</span>` : ""}</span>`;
-          return `<div class="event ${toneCls}${isLong ? " expandable" : ""}${isExp ? " expanded" : ""}" ${isLong && e.id ? `data-ev-id="${esc(e.id)}"` : ""}><span class="dot ${tone}"></span><span class="when">${hhmm(e.at)}</span><span class="ev-badge">${badge}</span><span class="ev-text">${esc(e.text)}</span>${tail}</div>`;
+        const rawText = String(e.text || "");
+        const isSpawnCard = e.tone === "spawn" && Boolean(w && (w.task || w.cwd || w.kind || w.model || w.machine));
+        const isLong = rawText.length > 62 || rawText.includes("\n");
+        const canExpand = Boolean(e.id && (isSpawnCard || isLong));
+        const isExp = canExpand && expandedEvents.has(e.id);
+        const chevSvg = `<svg class="ev-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>`;
+        if (canExpand || e.tone === "error" || !href) {
+          const toggleBtn = canExpand
+            ? `<button type="button" class="ev-toggle" data-ev-toggle="${esc(e.id)}" aria-expanded="${isExp}">${chevSvg}<span>${isExp ? "收起" : "展开"}</span></button>`
+            : "";
+          const tail = `<span class="ev-tail">${wState ? `<span class="ev-state">${wState}</span>` : ""}${toggleBtn}${href ? `<a class="ev-open" href="${href}" title="查看完整会话">会话 →</a>` : ""}</span>`;
+          let detailHtml = "";
+          if (canExpand) {
+            const metaParts = [];
+            if (isSpawnCard && w) {
+              const kindTxt = KIND_LABEL[w.kind] || w.kind || "";
+              const modelShort = w.model ? String(w.model).split("/").pop() : "";
+              if (kindTxt) metaParts.push(`<span class="ev-meta-chip">${esc(kindTxt)}${modelShort ? ` · ${esc(modelShort)}` : ""}</span>`);
+              if (multiM && w.machine) metaParts.push(`<span class="ev-meta-chip">@${esc(machineName(w.machine))}</span>`);
+              if (w.cwd) metaParts.push(`<span class="ev-meta-chip mono" title="${esc(w.cwd)}">${esc(tilde(w.cwd))}</span>`);
+            }
+            const taskBody = isSpawnCard && w?.task && w.task.trim() && w.task.trim() !== rawText.trim()
+              ? w.task.trim()
+              : (isLong ? rawText : "");
+            const errNote = isSpawnCard && w?.last_error ? `<div class="ev-detail-err">${esc(w.last_error)}</div>` : "";
+            detailHtml = `<div class="ev-detail"${isExp ? "" : " hidden"}>${metaParts.length ? `<div class="ev-meta">${metaParts.join("")}</div>` : ""}${taskBody ? `<div class="ev-detail-body">${esc(taskBody)}</div>` : ""}${errNote}</div>`;
+          }
+          return `<div class="event ${toneCls}${isSpawnCard ? " is-dispatch" : ""}${canExpand ? " expandable" : ""}${isExp ? " expanded" : ""}" ${canExpand ? `data-ev-id="${esc(e.id)}"` : ""}><div class="ev-row"><span class="dot ${tone}"></span><span class="when">${hhmm(e.at)}</span><span class="ev-badge">${badge}</span><span class="ev-text">${esc(rawText)}</span>${tail}</div>${detailHtml}</div>`;
         }
         const openLbl = hid ? (e.text?.includes("做梦") ? "做梦前对话 →" : "交接前对话 →") : "查看 →";
-        const tail = `<span class="ev-tail">${wState ? `<span>${wState}</span>` : ""}<span class="ev-open">${openLbl}</span></span>`;
-        return `<a href="${href}" class="event ${toneCls}"><span class="dot ${tone}"></span><span class="when">${hhmm(e.at)}</span><span class="ev-badge">${badge}</span><span class="ev-text">${esc(e.text)}</span>${tail}</a>`;
+        const tail = `<span class="ev-tail">${wState ? `<span class="ev-state">${wState}</span>` : ""}<span class="ev-open">${openLbl}</span></span>`;
+        return `<a href="${href}" class="event ${toneCls}"><div class="ev-row"><span class="dot ${tone}"></span><span class="when">${hhmm(e.at)}</span><span class="ev-badge">${badge}</span><span class="ev-text">${esc(rawText)}</span>${tail}</div></a>`;
       };
 
       const maybeTimeSep = (e) => {
@@ -677,13 +700,21 @@
   $("#super-thread").addEventListener("click", (e) => {
     const idea = e.target.closest("[data-idea]")?.dataset.idea;
     if (idea) { $("#super-input").value = idea; grow($("#super-input")); syncComposerBtn($("#super-composer")); $("#super-input").focus(); return; }
-    const evRow = e.target.closest(".event.expandable[data-ev-id]");
-    if (evRow && !e.target.closest("a")) {
+    const evToggle = e.target.closest(".ev-toggle[data-ev-toggle]");
+    const evRow = evToggle ? evToggle.closest(".event.expandable[data-ev-id]") : e.target.closest(".event.expandable[data-ev-id]");
+    if (evRow && !e.target.closest("a") && (evToggle || !e.target.closest(".ev-detail"))) {
       const eid = evRow.dataset.evId;
-      if (expandedEvents.has(eid)) expandedEvents.delete(eid); else expandedEvents.add(eid);
-      evRow.classList.toggle("expanded", expandedEvents.has(eid));
-      const hint = evRow.querySelector(".ev-tail span:last-child");
-      if (hint && !evRow.querySelector(".ev-open")) hint.textContent = expandedEvents.has(eid) ? "收起" : "展开";
+      const nextExp = !expandedEvents.has(eid);
+      if (nextExp) expandedEvents.add(eid); else expandedEvents.delete(eid);
+      evRow.classList.toggle("expanded", nextExp);
+      const btn = evRow.querySelector(".ev-toggle[data-ev-toggle]");
+      if (btn) {
+        btn.setAttribute("aria-expanded", String(nextExp));
+        const lbl = btn.querySelector("span");
+        if (lbl) lbl.textContent = nextExp ? "收起" : "展开";
+      }
+      const det = evRow.querySelector(".ev-detail");
+      if (det) det.hidden = !nextExp;
       return;
     }
     // Answering a stuck agent from here.
