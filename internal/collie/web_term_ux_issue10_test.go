@@ -181,7 +181,10 @@ function makeBufferLine(text, cols = 120) {
   return {
     length: cells.length,
     getCell: (i) => cells[i] || null,
-    translateToString: () => text,
+    translateToString: (trim, start = 0, end = cells.length) => {
+      const value = cells.slice(start, end).map((cell) => cell.getChars() || (cell.getWidth() ? " " : "")).join("");
+      return trim ? value.trimEnd() : value;
+    },
   };
 }
 
@@ -228,6 +231,7 @@ class MockTerminal {
   onSelectionChange(cb) { this._onSelCbs.push(cb); }
   hasSelection() { return this._selectionText.length > 0; }
   getSelection() { return this._selectionText; }
+  getSelectionPosition() { return this.selectionPosition; }
   setSelectionText(txt) {
     this._selectionText = String(txt || "");
     for (const cb of this._onSelCbs) cb();
@@ -550,14 +554,68 @@ vm.runInContext(appSrc.replace(marker, hook + "\n" + marker), ctx);
     assert.equal(openedWins[beforeOpen].target, "_blank");
     assert.equal(openedWins[beforeOpen].features, "noopener,noreferrer");
     assert.equal(openedWins[beforeOpen].win.opener, null);
+    // OSC 8 links may have a different display label. Open the explicit HTTP(S) target.
+    const oscTarget = "https://links.example.invalid/oauth?state=synthetic";
+    tObj.options.linkHandler.activate({ button: 0 }, oscTarget);
+    assert.equal(openedWins.at(-1).url, oscTarget);
+    tObj.options.linkHandler.activate({ button: 0 }, "javascript:alert(1)");
+    assert.equal(openedWins.length, beforeOpen + 2, "reject non-HTTP OSC 8 targets");
 
     // Click during active selection or right-click does NOT open link
     tObj.setSelectionText("https://example.com");
     links1[0].activate({ button: 0 }, links1[0].text);
-    assert.equal(openedWins.length, beforeOpen + 1, label + " suppresses link open when selection active");
+    assert.equal(openedWins.length, beforeOpen + 2, label + " suppresses link open when selection active");
     tObj.setSelectionText("");
     links1[0].activate({ button: 2 }, links1[0].text);
-    assert.equal(openedWins.length, beforeOpen + 1, label + " ignores non-left button link click");
+    assert.equal(openedWins.length, beforeOpen + 2, label + " ignores non-left button link click");
+  }
+
+  // Both panes receive physical rows plus the logical breaks from the SSE frame.
+  const wrappedRows = [
+    "  https://login.example.invalid/oauth?",
+    "client_id=synthetic&scope=openid",
+    "&state=synthetic",
+    "https://example.invalid/hard",
+    "  &state=separate",
+  ];
+  const wrappedUrl = wrappedRows.slice(0, 3).join("").trimStart();
+  const wrappedFrame = { text: wrappedRows.join("\n"), cols: 42, rows: 32, soft_wraps: [1, 2] };
+  for (const [tObj, draw] of [[mainTerm, T.drawScreen], [wdTerm, T.drawWdScreen]]) {
+    draw(wrappedFrame, { atBottom: true });
+    tObj.setBufferLines(wrappedRows);
+    const rowLinks = (row) => {
+      let result;
+      tObj._linkProviders[0].provideLinks(row, (links) => { result = links; });
+      return result;
+    };
+    assert.equal(rowLinks(1)[0].range.start.x, 3, "prompt indentation is outside the link");
+    for (const row of [1, 2, 3]) {
+      const [link] = rowLinks(row);
+      assert.equal(link.text, wrappedUrl);
+      assert.equal(link.range.start.y, row);
+      assert.equal(link.range.end.y, row);
+      link.activate({ button: 0 }, link.text);
+      assert.equal(openedWins.at(-1).url, wrappedUrl);
+    }
+    assert.equal(rowLinks(4)[0].text, wrappedRows[3]);
+    assert.equal(rowLinks(5), undefined, "a hard line break must not extend a URL");
+
+    const copy = async (native, start, end) => {
+      tObj.selectionPosition = { start, end };
+      tObj.setSelectionText(native);
+      tObj._keyHandler({ type: "keydown", key: "c", ctrlKey: true });
+      await new Promise((r) => queueMicrotask(r));
+      return clipboardWritten;
+    };
+    assert.equal(await copy(wrappedRows.slice(0, 3).join("\n").trimStart(),
+      { x: 2, y: 0 }, { x: wrappedRows[2].length, y: 2 }), wrappedUrl);
+    assert.equal(await copy(wrappedRows.slice(3).join("\n"),
+      { x: 0, y: 3 }, { x: wrappedRows[4].length, y: 4 }), wrappedRows.slice(3).join("\n"));
+    tObj.setSelectionText("");
+    tObj.selectionPosition = undefined;
+
+    draw({ ...wrappedFrame, soft_wraps: [] }, { atBottom: true });
+    assert.equal(rowLinks(2), undefined, "changed logical breaks apply even when physical text is unchanged");
   }
 
   // Direct defense-in-depth check on openSafeExternalUrl

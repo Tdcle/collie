@@ -21,6 +21,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -722,14 +723,17 @@ func (s *Server) streamPane(w http.ResponseWriter, r *http.Request) {
 		interval = 700 * time.Millisecond
 	}
 	var lastText string
+	var lastWraps []int
 	var lastSize Rect
+	var sentSize Rect
 	var sizeAt time.Time
 	beat := time.Now()
 	for {
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		var (
-			res ReadResult
-			err error
+			res   ReadResult
+			wraps []int
+			err   error
 		)
 		if mode == "log" {
 			res, err = s.herdr.Read(ctx, id, "recent_unwrapped", "text", 600)
@@ -741,6 +745,15 @@ func (s *Server) streamPane(w http.ResponseWriter, r *http.Request) {
 				sizeAt = time.Now()
 			}
 			res, err = s.herdr.Read(ctx, id, "recent", "ansi", screenLines)
+			if err == nil {
+				res.Text = trimScreenBlankTail(res.Text)
+				if strings.Contains(res.Text, "\n") {
+					logical, e := s.herdr.Read(ctx, id, "recent_unwrapped", "ansi", screenLines)
+					if e == nil && logical.Revision == res.Revision {
+						wraps = screenSoftWraps(res.Text, trimScreenBlankTail(logical.Text))
+					}
+				}
+			}
 		}
 		cancel()
 		if err != nil {
@@ -751,16 +764,16 @@ func (s *Server) streamPane(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		} else {
-			text := res.Text
-			if mode != "log" {
-				text = trimScreenBlankTail(text)
-			}
-			if text != lastText {
-				lastText = text
-				b, _ := json.Marshal(map[string]any{
-					"text": text, "revision": res.Revision, "truncated": res.Truncated,
+			if res.Text != lastText || !slices.Equal(wraps, lastWraps) || (lastText != "" && lastSize != sentSize) {
+				lastText, lastWraps, sentSize = res.Text, wraps, lastSize
+				frame := map[string]any{
+					"text": res.Text, "revision": res.Revision, "truncated": res.Truncated,
 					"cols": lastSize.Width, "rows": lastSize.Height,
-				})
+				}
+				if len(wraps) > 0 {
+					frame["soft_wraps"] = wraps
+				}
+				b, _ := json.Marshal(frame)
 				if sse.send("frame", b) != nil {
 					return
 				}
@@ -777,6 +790,39 @@ func (s *Server) streamPane(w http.ResponseWriter, r *http.Request) {
 		case <-time.After(interval):
 		}
 	}
+}
+
+// screenSoftWraps returns the zero-based rows that continue a logical line.
+// Compare the visible characters because Herdr can emit different SGR runs
+// around a wrap. Keep the physical frame for rendering. If the snapshots
+// cannot be aligned, keep their row breaks intact.
+func screenSoftWraps(physical, logical string) []int {
+	physical = strings.ReplaceAll(stripANSI(physical), "\r\n", "\n")
+	logical = strings.ReplaceAll(stripANSI(logical), "\r\n", "\n")
+	if physical == logical {
+		return nil
+	}
+	rows := strings.Split(physical, "\n")
+	remaining, rest, more := strings.Cut(logical, "\n")
+	var wraps []int
+	for i, row := range rows {
+		var ok bool
+		remaining, ok = strings.CutPrefix(remaining, row)
+		if !ok {
+			return nil
+		}
+		if remaining != "" {
+			wraps = append(wraps, i+1)
+		} else if i < len(rows)-1 && more {
+			remaining, rest, more = strings.Cut(rest, "\n")
+		} else if i < len(rows)-1 || more {
+			return nil
+		}
+	}
+	if remaining != "" {
+		return nil
+	}
+	return wraps
 }
 
 // trimScreenBlankTail drops unpainted blank rows at the bottom of an ANSI

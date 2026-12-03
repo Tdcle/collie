@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -409,6 +410,20 @@ func TestStreamPaneScreenRecentANSI(t *testing.T) {
 								},
 							}
 						case "pane.read":
+							if req.Params["source"] == "recent_unwrapped" {
+								logical := "firstsecond"
+								if reads.Load() >= 3 {
+									logical = "first\r\nsecond\r\nthird"
+								}
+								revision := 7
+								if reads.Load() >= 3 {
+									revision = 8
+								}
+								resp = map[string]any{"id": req.ID, "result": map[string]any{
+									"read": map[string]any{"text": logical, "revision": revision},
+								}}
+								break
+							}
 							n := reads.Add(1)
 							gotSource, _ = req.Params["source"].(string)
 							gotFormat, _ = req.Params["format"].(string)
@@ -503,13 +518,50 @@ func TestStreamPaneScreenRecentANSI(t *testing.T) {
 		Cols      int    `json:"cols"`
 		Rows      int    `json:"rows"`
 		Truncated bool   `json:"truncated"`
+		SoftWraps []int  `json:"soft_wraps"`
 	}
 	json.Unmarshal([]byte(events[0].data), &f1)
 	json.Unmarshal([]byte(events[1].data), &f2)
-	if f1.Text != "\x1b[32mfirst\x1b[0m\r\nsecond" || f1.Cols != 132 || f1.Rows != 42 || !f1.Truncated {
+	if f1.Text != "\x1b[32mfirst\x1b[0m\r\nsecond" || f1.Cols != 132 || f1.Rows != 42 || !f1.Truncated || !slices.Equal(f1.SoftWraps, []int{1}) {
 		t.Fatalf("frame 1 = %+v", f1)
 	}
-	if f2.Text != "\x1b[32mfirst\x1b[0m\r\nsecond\r\nthird" || f2.Truncated {
+	if f2.Text != "\x1b[32mfirst\x1b[0m\r\nsecond\r\nthird" || f2.Truncated || len(f2.SoftWraps) != 0 {
 		t.Fatalf("frame 2 = %+v", f2)
+	}
+}
+
+func TestScreenSoftWraps(t *testing.T) {
+	for _, tc := range []struct {
+		name, physical, logical string
+		want                    []int
+	}{
+		{
+			name:     "styled URL followed by a hard line and an indented line",
+			physical: "\x1b[36mhttps://login.example/\x1b[0m\r\noauth?scope=openid\r\n&state=synthetic\r\n\r\n  ordinary",
+			logical:  "\x1b[36mhttps://login.example/oauth?scope=openid&state=synthetic\x1b[0m\r\n\r\n  ordinary",
+			want:     []int{1, 2},
+		},
+		{
+			name:     "wrap preserves content spaces",
+			physical: "ends with a space \r\n  and continues",
+			logical:  "ends with a space   and continues",
+			want:     []int{1},
+		},
+		{
+			name:     "hard lines stay separate even if they could form a URL",
+			physical: "https://example/a\r\n  &state=synthetic",
+			logical:  "https://example/a\r\n  &state=synthetic",
+		},
+		{
+			name:     "different snapshot does not supply partial wrap data",
+			physical: "https://example/a\r\nb\r\noriginal",
+			logical:  "https://example/ab\r\nupdated",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := screenSoftWraps(tc.physical, tc.logical); !slices.Equal(got, tc.want) {
+				t.Fatalf("wraps = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

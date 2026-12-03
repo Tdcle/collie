@@ -744,6 +744,7 @@
     wdSize = { cols: 0, rows: 0 };
     if (wdJumpBtn) wdJumpBtn.hidden = true;
     if (wdTerm) {
+      termFrameWraps.delete(wdTerm);
       wdTerm.reset();
       if (wdScreenEl) { wdScreenEl.scrollTop = 0; wdScreenEl.scrollLeft = 0; }
     }
@@ -792,7 +793,7 @@
     const { fsChanged, cellStale } = applyWdTermFontSize(fs);
     const wantRows = desiredWdTermRows(wdScreenEl, wdSize.rows, cellStale, fs);
     if (wdTerm.rows !== wantRows && !wdScreenWriting && !wdScreenSelecting && !wdTerm.hasSelection?.() && wdPrevScreenLines) {
-      const replay = { text: wdPrevScreenLines.join("\n"), cols: wdSize.cols, rows: wdSize.rows };
+      const replay = { text: wdPrevScreenLines.join("\n"), cols: wdSize.cols, rows: wdSize.rows, soft_wraps: termFrameWraps.get(wdTerm)?.rows };
       wdPrevScreenLines = null;
       drawWdScreen(replay, was ? { atBottom: true } : { atBottom: false, termLine: wdTerm.buffer?.active?.viewportY || 0 });
     } else if (fsChanged && was) {
@@ -816,7 +817,7 @@
         activate(ev, url) {
           if (ev && typeof ev.button === "number" && ev.button !== 0) return;
           if (wdTerm?.hasSelection?.()) return;
-          openSafeExternalUrl(url);
+          if (parseSafeExternalUrl(url)) openSafeExternalUrl(url);
         },
       },
     });
@@ -947,6 +948,7 @@
     wdScreenBufLines = delta.bufLines;
     wdScreenCursorOffBottom = !!delta.cursorOffBottom;
     const applyScroll = () => {
+      updateTermFrameWraps(wdTerm, f.soft_wraps, delta.bufLines - lines.length);
       const buf = wdTerm?.buffer?.active;
       if (stick) {
         if (!buf || buf.viewportY !== buf.baseY) wdTerm.scrollToBottom?.();
@@ -959,6 +961,7 @@
     if (delta.kind === "noop" || !delta.out) { applyScroll(); return; }
     const seq = wdScreenSeq;
     wdScreenWriting = true;
+    termFrameWraps.delete(wdTerm);
     wdTerm.write(delta.out, () => {
       if (seq !== wdScreenSeq) return;
       wdScreenWriting = false;

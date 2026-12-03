@@ -1201,6 +1201,8 @@ html.is-idle .working-row .wk-t {
 }
 .menu button { display: block; width: 100%; text-align: left; border: 0; background: transparent; padding: 8px 10px; border-radius: 8px; }
 .menu button:hover { background: var(--bg-2); }
+.menu.term-link-menu { position: fixed; inset: auto; z-index: 10000; }
+.term-link-menu button { min-height: 44px; }
 .menu button.is-armed { color: #ffffff; background: #dc2626; font-weight: 550; }
 .menu button.is-armed:hover { color: #ffffff; background: #b91c1c; }
 :root[data-theme="dark"] .menu button.is-armed:hover { background: #ef4444; }
