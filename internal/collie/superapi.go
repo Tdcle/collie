@@ -12,11 +12,13 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -716,45 +718,278 @@ func (s *Server) superSubscribe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"thread": th.ID, "subscribers": th.Subscribers})
 }
 
+// stopDrainTimings configures superStop's post-report graceful drain behavior.
+// When a worker has just called `collie report`, its agent CLI still needs a
+// short window to finish streaming and flushing its closing assistant reply;
+// sending Esc + workspace.close immediately truncates that reply mid-sentence
+// (e.g. Antigravity writes status:"CANCELED" with an unclosed Markdown line).
+type stopDrainTimings struct {
+	freshWindow time.Duration
+	maxWait     time.Duration
+	poll        time.Duration
+	idleSettle  time.Duration
+	escSettle   time.Duration
+}
+
+var (
+	defaultStopDrainTimings = stopDrainTimings{
+		freshWindow: 90 * time.Second,
+		maxWait:     30 * time.Second,
+		poll:        350 * time.Millisecond,
+		idleSettle:  1500 * time.Millisecond,
+		escSettle:   700 * time.Millisecond,
+	}
+	stopDrainTimingsMu       sync.RWMutex
+	stopDrainTimingsOverride = map[*Super]stopDrainTimings{}
+)
+
+func stopTimingsFor(sp *Super) stopDrainTimings {
+	if sp != nil {
+		stopDrainTimingsMu.RLock()
+		cfg, ok := stopDrainTimingsOverride[sp]
+		stopDrainTimingsMu.RUnlock()
+		if ok {
+			return cfg
+		}
+	}
+	return defaultStopDrainTimings
+}
+
+func hasTriggerForWorkerAfterLocked(triggers []*Trigger, workerName string, after time.Time) bool {
+	if workerName == "" || after.IsZero() {
+		return false
+	}
+	for _, t := range triggers {
+		if t == nil || !t.At.After(after) || t.Status == "ignored" {
+			continue
+		}
+		if contains(t.Targets, workerName) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) probePaneStopState(ctx context.Context, paneID string) (alive, working, blocked, known bool) {
+	if s == nil || s.herdr == nil || paneID == "" {
+		return false, false, false, false
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	panes, err := s.herdr.PanesOnMachine(probeCtx, machineOf(paneID))
+	if err == nil {
+		for _, p := range panes {
+			if p.ID != paneID {
+				continue
+			}
+			st := strings.ToLower(strings.TrimSpace(p.AgentStatus))
+			if deref(p.Agent) == "" && !isActiveAgentStatus(st) {
+				return false, false, false, true
+			}
+			if st == "working" {
+				return true, true, false, true
+			}
+			if st == "blocked" {
+				return true, false, true, true
+			}
+			if rr, rerr := s.herdr.Read(probeCtx, paneID, "detection", "text", 0); rerr == nil {
+				if screenAsks(rr.Text) {
+					return true, false, true, true
+				}
+				if screenLooksActivelyWorking(rr.Text) {
+					return true, true, false, true
+				}
+			} else if isHerdrNotFoundErr(rerr) {
+				return false, false, false, true
+			}
+			return true, false, false, true
+		}
+		return false, false, false, true
+	}
+	if rr, rerr := s.herdr.Read(probeCtx, paneID, "detection", "text", 0); rerr == nil {
+		if screenAsks(rr.Text) {
+			return true, false, true, true
+		}
+		if screenLooksActivelyWorking(rr.Text) {
+			return true, true, false, true
+		}
+		return true, false, false, true
+	} else if isHerdrNotFoundErr(rerr) {
+		return false, false, false, true
+	}
+	return false, false, false, false
+}
+
+// waitForPostReportDrain gives a worker that just invoked `collie report` a
+// bounded grace window to finish streaming and flushing its final assistant
+// turn before superStop interrupts or closes its workspace. Returns true when
+// an Esc interrupt is still needed, and false once the turn settled cleanly.
+func (s *Server) waitForPostReportDrain(ctx context.Context, sp *Super, wk *Worker, cfg stopDrainTimings) bool {
+	if s == nil || s.herdr == nil || wk == nil || wk.PaneID == "" || cfg.maxWait <= 0 {
+		return true
+	}
+	deadline := time.Now().Add(cfg.maxWait)
+	canonKind := canonicalSessionKind(wk.Kind)
+	localPane, machine := split(wk.PaneID)
+	var idleSince time.Time
+	var sawWorking bool
+
+	resolveAgyPath := func() string {
+		if machine != "" || canonKind != "agy" {
+			return ""
+		}
+		brain := filepath.Join(s.agyCLIHome(), "brain")
+		if wk.Session != "" {
+			if p := s.agyTranscriptByID(brain, wk.Session); p != "" {
+				return p
+			}
+		}
+		if p := claimedTranscriptForPane(localPane); p != "" {
+			if wk.Session == "" {
+				wk.Session = agySessionIDFromPath(p)
+			}
+			return p
+		}
+		if p, _ := s.findTranscript("agy", "", "", localPane, wk.Cwd); p != "" {
+			if wk.Session == "" {
+				wk.Session = agySessionIDFromPath(p)
+			}
+			return p
+		}
+		return ""
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return true
+		}
+		alive, working, blocked, known := s.probePaneStopState(ctx, wk.PaneID)
+		if known && !alive {
+			return false
+		}
+		if blocked {
+			return true
+		}
+		agySettled, agyPending := false, false
+		if canonKind == "agy" && machine == "" {
+			if p := resolveAgyPath(); p != "" {
+				agySettled, agyPending = agyPostReportReplyState(p, wk.ReportAt)
+			}
+		}
+		if agySettled {
+			return false
+		}
+		if known && !working {
+			if !agyPending {
+				if sawWorking || time.Since(wk.ReportAt) >= cfg.idleSettle {
+					return false
+				}
+			}
+			if idleSince.IsZero() {
+				idleSince = time.Now()
+			} else if time.Since(idleSince) >= cfg.idleSettle {
+				return false
+			}
+		} else {
+			if working {
+				sawWorking = true
+			}
+			idleSince = time.Time{}
+			if !known && !agyPending {
+				return true
+			}
+		}
+		if sp != nil {
+			sp.mu.Lock()
+			sp.recordRecentlyClosedPaneLocked(wk.PaneID, time.Now())
+			sp.mu.Unlock()
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return true
+		}
+		wait := cfg.poll
+		if wait <= 0 {
+			wait = 10 * time.Millisecond
+		}
+		if rem < wait {
+			wait = rem
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return true
+		case <-timer.C:
+		}
+	}
+}
+
 func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Worker string `json:"worker"`
+		Force  bool   `json:"force,omitempty"`
 	}
 	if !decode(w, r, &body) {
 		return
 	}
 	sp := s.sup
+	cfg := stopTimingsFor(sp)
+	now := time.Now()
 	sp.mu.Lock()
 	wk := sp.st.Workers[body.Worker]
-	sp.mu.Unlock()
 	if wk == nil {
+		sp.mu.Unlock()
 		writeJSON(w, 404, map[string]any{"error": "unknown worker"})
 		return
 	}
-	if wk.Session == "" && wk.PaneID != "" {
+	wkCopy := *wk
+	shouldDrain := !body.Force &&
+		wkCopy.PaneID != "" &&
+		!wkCopy.Stopped &&
+		!wkCopy.Ended &&
+		wkCopy.Status != "failed" &&
+		wkCopy.Status != "gone" &&
+		!wkCopy.ReportAt.IsZero() &&
+		now.Sub(wkCopy.ReportAt) <= cfg.freshWindow &&
+		now.Sub(wkCopy.ReportAt) >= -5*time.Second &&
+		!hasTriggerForWorkerAfterLocked(sp.st.Triggers, wk.Name, wkCopy.ReportAt)
+	wk.Stopped = true
+	sp.cancelWorkerRetryLocked(wk.Name)
+	sp.recordRecentlyClosedPaneLocked(wk.PaneID, now)
+	sp.mu.Unlock()
+
+	if wkCopy.Session == "" && wkCopy.PaneID != "" {
 		// herdr does not always know (Antigravity): ask the pane's machine.
-		local, m := split(wk.PaneID)
+		local, m := split(wkCopy.PaneID)
 		if ps := s.titlesFor(m, r.Context())[local]; ps.Session != "" {
+			wkCopy.Session = ps.Session
 			sp.mu.Lock()
 			wk.Session = ps.Session
 			sp.mu.Unlock()
 		}
 	}
-	if wk.PaneID != "" {
+	needEsc := true
+	if shouldDrain {
+		needEsc = s.waitForPostReportDrain(r.Context(), sp, &wkCopy, cfg)
+	}
+	if wkCopy.PaneID != "" && needEsc {
 		// Esc stops the turn it is on, the way you would before closing it:
 		// Codex's turn lives in a shared daemon and would carry on without
 		// its window.
-		s.herdr.Call(r.Context(), "pane.send_keys", map[string]any{"pane_id": wk.PaneID, "keys": []string{"esc"}}, nil)
-		time.Sleep(700 * time.Millisecond)
-	}
-	if kinds[wk.Kind] == "codex" && wk.Session != "" {
-		// Its turn runs in Codex's shared daemon and outlives the terminal.
-		if err := s.stopCodexTurn(r.Context(), wk.Machine, wk.Session); err != nil {
-			log.Printf("stop %s: interrupt its codex turn: %v", wk.Name, err)
+		s.herdr.Call(r.Context(), "pane.send_keys", map[string]any{"pane_id": wkCopy.PaneID, "keys": []string{"esc"}}, nil)
+		if cfg.escSettle > 0 {
+			time.Sleep(cfg.escSettle)
 		}
 	}
-	if wk.WorkspaceID != "" {
-		s.herdr.Call(r.Context(), "workspace.close", map[string]any{"workspace_id": wk.WorkspaceID}, nil)
+	if kinds[wkCopy.Kind] == "codex" && wkCopy.Session != "" {
+		// Its turn runs in Codex's shared daemon and outlives the terminal.
+		if err := s.stopCodexTurn(r.Context(), wkCopy.Machine, wkCopy.Session); err != nil {
+			log.Printf("stop %s: interrupt its codex turn: %v", wkCopy.Name, err)
+		}
+	}
+	if wkCopy.WorkspaceID != "" {
+		s.herdr.Call(r.Context(), "workspace.close", map[string]any{"workspace_id": wkCopy.WorkspaceID}, nil)
 	}
 	sp.mu.Lock()
 	delete(sp.workerAskedAt, wk.Name)

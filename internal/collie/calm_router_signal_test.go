@@ -29,6 +29,10 @@ type mockHerdrEnv struct {
 	prompts      []struct{ target, text string }
 	closedWS     []string
 	closedPanes  []string
+	sentKeys     []struct {
+		paneID string
+		keys   []string
+	}
 	startErr     map[string]*HerdrError
 	promptErr    map[string]error
 	screenByPane map[string]string
@@ -221,6 +225,20 @@ func (m *mockHerdrEnv) handle(method string, params map[string]any) (any, *Herdr
 			}
 		}
 		m.panes = kept
+		return map[string]any{"ok": true}, nil
+	case "pane.send_keys":
+		pid, _ := params["pane_id"].(string)
+		rawKeys, _ := params["keys"].([]any)
+		ks := make([]string, 0, len(rawKeys))
+		for _, k := range rawKeys {
+			if s, ok := k.(string); ok {
+				ks = append(ks, s)
+			}
+		}
+		m.sentKeys = append(m.sentKeys, struct {
+			paneID string
+			keys   []string
+		}{paneID: pid, keys: ks})
 		return map[string]any{"ok": true}, nil
 	default:
 		return map[string]any{"ok": true}, nil

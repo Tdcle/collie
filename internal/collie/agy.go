@@ -1,11 +1,14 @@
 package collie
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -68,7 +71,149 @@ func agyWorkspaces(root string) map[string][]string {
 	return m
 }
 
+func (s *Server) agyTranscriptByID(brain, id string) string {
+	if id == "" || strings.ContainsAny(id, `/\*?[`) {
+		return ""
+	}
+	roots := []string{brain}
+	if s != nil {
+		if alt := filepath.Join(s.home, ".gemini", "antigravity", "brain"); !samePath(alt, brain) {
+			roots = append(roots, alt)
+		}
+	}
+	for _, b := range roots {
+		logsDir := filepath.Join(b, id, ".system_generated", "logs")
+		if p := filepath.Join(logsDir, "transcript_full.jsonl"); isFile(p) {
+			return p
+		}
+		if p := filepath.Join(logsDir, "transcript.jsonl"); isFile(p) {
+			return p
+		}
+	}
+	return ""
+}
+
+func agySessionIDFromPath(path string) string {
+	base := filepath.Base(path)
+	if base != "transcript.jsonl" && base != "transcript_full.jsonl" {
+		return ""
+	}
+	dir := filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(path))))
+	if conversationRe.MatchString(dir) {
+		return dir
+	}
+	return ""
+}
+
+func readLastNonEmptyLine(path string) ([]byte, time.Time, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, time.Time{}, false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.IsDir() {
+		return nil, time.Time{}, false
+	}
+	size := fi.Size()
+	if size == 0 {
+		return nil, fi.ModTime(), false
+	}
+	const tailChunk = 256 * 1024
+	start := int64(0)
+	if size > tailChunk {
+		start = size - tailChunk
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return nil, fi.ModTime(), false
+	}
+	buf, err := io.ReadAll(f)
+	if err != nil {
+		return nil, fi.ModTime(), false
+	}
+	lines := bytes.Split(buf, []byte("\n"))
+	for i := len(lines) - 1; i >= 0; i-- {
+		l := bytes.TrimSpace(lines[i])
+		if len(l) > 0 {
+			return l, fi.ModTime(), true
+		}
+	}
+	return nil, fi.ModTime(), false
+}
+
+func parseRFC3339Any(s string) (time.Time, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if ts, err := time.Parse(layout, s); err == nil {
+			return ts, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// agyPostReportReplyState inspects the trailing entry of an Antigravity
+// transcript to determine whether the post-report closing reply has flushed
+// cleanly (settled) or is still streaming/pending.
+func agyPostReportReplyState(path string, reportAt time.Time) (settled, pending bool) {
+	if path == "" {
+		return false, false
+	}
+	if strings.HasSuffix(path, "transcript.jsonl") {
+		if full := strings.TrimSuffix(path, "transcript.jsonl") + "transcript_full.jsonl"; isFile(full) {
+			path = full
+		}
+	}
+	line, modTime, ok := readLastNonEmptyLine(path)
+	if !ok || len(line) == 0 {
+		return false, false
+	}
+	var e struct {
+		Type      string            `json:"type"`
+		Status    string            `json:"status"`
+		CreatedAt string            `json:"created_at"`
+		ToolCalls []json.RawMessage `json:"tool_calls"`
+	}
+	if json.Unmarshal(line, &e) != nil {
+		return false, false
+	}
+	switch e.Type {
+	case "PLANNER_RESPONSE":
+		if len(e.ToolCalls) > 0 {
+			return false, true
+		}
+		switch strings.ToUpper(strings.TrimSpace(e.Status)) {
+		case "RUNNING", "IN_PROGRESS", "PENDING":
+			return false, true
+		}
+		fresh := reportAt.IsZero() || !modTime.Before(reportAt.Add(-1*time.Second))
+		if !fresh {
+			if ts, ok := parseRFC3339Any(e.CreatedAt); ok && !ts.Before(reportAt.Add(-2*time.Second)) {
+				fresh = true
+			}
+		}
+		if fresh {
+			return true, false
+		}
+		return false, false
+	case "GENERIC", "USER_INPUT":
+		return false, true
+	case "ERROR_MESSAGE":
+		return true, false
+	}
+	return false, false
+}
+
 func (s *Server) guessAgy(brain, pane, cwd string) string {
+	if sess := s.boundSessionFor("agy", pane); sess != "" {
+		if p := s.agyTranscriptByID(brain, sess); p != "" {
+			claimTranscript(p, pane)
+			return p
+		}
+	}
+	excluded := s.collectExcludedSessions("agy", pane)
 	claimed.Lock()
 	defer claimed.Unlock()
 	for p, owner := range claimed.m {
@@ -92,12 +237,16 @@ func (s *Server) guessAgy(brain, pane, cwd string) string {
 	}
 	var cs []cand
 	for _, f := range files {
-		if _, taken := claimed.m[f]; taken {
+		if isPathClaimedByOtherLocked(f, pane) {
 			continue
 		}
 		dir := filepath.Dir(filepath.Dir(filepath.Dir(f)))
+		convID := filepath.Base(dir)
+		if excluded[convID] {
+			continue
+		}
 		match := false
-		for _, w := range index[filepath.Base(dir)] {
+		for _, w := range index[convID] {
 			if samePath(w, cwd) {
 				match = true
 				break

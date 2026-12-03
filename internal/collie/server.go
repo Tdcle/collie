@@ -38,8 +38,12 @@ type Server struct {
 	port       int      // hub only: listening port, for addresses
 	publicURLs []string // hub only: addresses given with -url, shown first
 
-	startMu sync.Mutex
-	started map[string]time.Time // pane → when Collie started an agent there
+	startMu          sync.Mutex
+	started          map[string]time.Time        // pane → when Collie started an agent there
+	paneSessions     map[string]paneBoundSession // pane → explicit bound session ID
+	panePrompts      map[string]string           // pane → initial prompt for disambiguation
+	excludedSessions map[string]bool             // "kind:session" keys excluded from guessing
+	observedNames    map[string]string           // pane → last observed agent name
 }
 
 func (s *Server) markStarted(pane string) {
@@ -156,6 +160,7 @@ func (s *Server) NodeRoutes() http.Handler {
 	s.machineRoutes(mux, func(h http.HandlerFunc) http.Handler { return h })
 	mux.HandleFunc("PUT /api/sidebar/sends/{id}", s.sidebarReceipt)
 	mux.HandleFunc("GET /api/sidebar/sends/{id}", s.sidebarReceipt)
+	mux.HandleFunc("POST /api/node/pane-context", s.handleNodePaneContext)
 	return mux
 }
 
@@ -808,6 +813,28 @@ func (s *Server) startAgentWithAnchor(ctx context.Context, machine, herdrKind, n
 	if err == nil || (errors.As(err, &he) && he.Code == "agent_not_ready") {
 		s.markStarted(paneID)
 		s.herdr.Remember(paneID, name)
+		if sid := explicitSessionArg(herdrKind, args); sid != "" {
+			s.rememberPaneSession(paneID, herdrKind, sid)
+			if machine != "" {
+				go s.syncRemotePaneContext(context.Background(), machine, nodePaneContext{
+					PaneID:          paneID,
+					Name:            name,
+					Kind:            herdrKind,
+					Cwd:             cwd,
+					ExplicitSession: sid,
+					MarkStarted:     true,
+				})
+			}
+		} else if machine != "" {
+			go s.syncRemotePaneContext(context.Background(), machine, nodePaneContext{
+				PaneID:          paneID,
+				Name:            name,
+				Kind:            herdrKind,
+				Cwd:             cwd,
+				MarkStarted:     true,
+				ExcludeSessions: s.collectRemoteExcludeSessions(machine),
+			})
+		}
 	}
 	return paneID, wsID, err
 }

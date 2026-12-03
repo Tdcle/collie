@@ -1087,6 +1087,11 @@ func (s *Server) findTranscript(kind, sessKind, value, pane, cwd string) (path, 
 	if strings.ContainsAny(value, `/\*?[`) {
 		return "", ""
 	}
+	if value == "" && pane != "" {
+		if bound := s.boundSessionFor(format, pane); bound != "" {
+			value = bound
+		}
+	}
 	switch kind {
 	case "claude":
 		if value == "" {
