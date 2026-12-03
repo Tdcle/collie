@@ -24,25 +24,23 @@
 
 ## 2. 已移植 / 已收口清单
 
-| 模块 / 能力 | 上游参考 | 状态 | Win 适配与自研备注 |
-| :--- | :--- | :--- | :--- |
-| **零构建前端虚拟合并** | `web/bundle.go`、`web/embed.go` (`v0.3.35`) | 已完成 (Phase 0) | 拆分为 7 个 JS + 6 个 CSS 语义模块，保留 Alpine Slate 风格与 `scripts/check-web.mjs` 冒烟测试，无 `vendor/` 与 `avatars/` |
-| **配额采集超时分层与失败保底缓存** | `quota.go` 采集调度思想 (`v0.3.35`) | 已完成 (Phase 0) | 与自研 `RetrieveUserQuotaSummary` 共享配额池合并收口；`agy` 40s / `codex` 35s / `claude` 15s；瞬态失败保留 2h 内 `stale` 快照不刷白；Windows `codex app-server` 超时经 `stopProcess` (`taskkill /T /F`) 清理防孤儿进程 |
-| **Codex 主脑启动就绪校验 + 退役 Gemini CLI** | 自研 (`fe91135`) | 已完成 (Phase 0) | `brain_start.go` 启动就绪检查；聚焦 Claude Code / Codex / Antigravity 三大主力 |
+| 模块 / 能力 | 上游参考 | 状态 | 本地 Commit | Win 适配与自研备注 |
+| :--- | :--- | :--- | :--- | :--- |
+| **零构建前端虚拟合并** | `web/bundle.go`、`web/embed.go` (`v0.3.35`) | 已完成 (Phase 0) | `eb5d0ab` | 拆分为 7 个 JS + 6 个 CSS 语义模块，保留 Alpine Slate 风格与 `scripts/check-web.mjs` 冒烟测试，无 `vendor/` 与 `avatars/` |
+| **配额采集超时分层与失败保底缓存** | `quota.go` 采集调度思想 (`v0.3.35`) | 已完成 (Phase 0) | `9300745` | 与自研 `RetrieveUserQuotaSummary` 共享配额池合并收口；`agy` 40s / `codex` 35s / `claude` 15s；瞬态失败保留 2h 内 `stale` 快照不刷白；Windows `codex app-server` 超时经 `stopProcess` (`taskkill /T /F`) 清理防孤儿进程 |
+| **Codex 主脑启动就绪校验 + 退役 Gemini CLI** | 自研 (`fe91135`) | 已完成 (Phase 0) | `df02518` | `brain_start.go` 启动就绪检查；聚焦 Claude Code / Codex / Antigravity 三大主力 |
+| **主脑抗噪 + 人类优先队列 + 瞬态 Cancel 静默快重试** | `background.go`、`super_loop.go`、`super_router.go` (`v0.3.35`) | 已完成 (Phase 1A) | `f44273f` | `bottomNonEmptyLines` 兼容 Windows `\r\n` 行尾与边框；`routerBatchForDelivery` 保证人类 `chat:main` 优先（带 3 分钟防饥饿）；Router 瞬态 cancel 走 2s→5s 静默快重试不刷屏 |
+| **Worker 稳定性三件套（API 退避重试 / 存活校验与 `agent_name_taken` 重绑 / 空闲无损休眠 GC）** | `worker_error.go`、`worker_liveness.go`、`worker_gc.go` (`v0.3.35`) | 已完成 (Phase 1A) | `c0eaf79` | `worker_error.go` 联动自研 `isAgentUnusableForDispatch` 配额健康度（硬配额错误直接失败不重试）；`worker_liveness.go` 补齐 `cmd`/`powershell`/`pwsh` `.exe`、`PS C:\...>` / `C:\...>` 裸壳识别与 `samePath()` 路径比对；`worker_gc.go` 通过 herdr Named Pipe 无弹窗关闭空闲 workspace 并保留 session 随时可 `--resume` |
+| **Session Guard 跨节点防串线 + Agy 汇报尾流 Drain** | `session_guard.go`、`agy.go`、`chat.go`、`superapi.go` (`v0.3.35`) | 已完成 (Phase 1A) | `c2e96db` | 显式绑定 pane ↔ session ID 并通过 `POST /api/node/pane-context` 同步跨节点排除表；`normGuardPath()` 经 `winClean()` + 大小写不敏感归一化 Windows 路径；`superStop` 对刚汇报的 `agy` Worker 执行 `waitForPostReportDrain` 防长回复被 `Esc` 截断 |
+| **Smart Pending 自动退场 + 重复 `--opt` 覆盖 + 飞书卡片层级升级** | `smart_pending.go`、`dup_opts.go`、`lark.go`、`feishu_card_sanitize.go` (`v0.3.35`) | 已完成 (Phase 1A) | `4b9acd6` | 引用回复直关卡片、5 分钟内紧邻未引用回复柔和退场（`receded`，仍可点）、重复同类 `--opt` 自动 `superseded` 并链式压缩；`lark.go` 去冗余 `Collie · ` 前缀、主题提权标题、首句/Worker 作副标题并剥离裸 IPv6；外部来源免 75s Web 活跃抑制；保持 `lark-cli` 单向推送（含 Windows `hideCmd`）零新增 Go 依赖 |
 
 ---
 
-## 3. 计划移植清单（Phase 1+）
+## 3. 计划移植清单（Phase 1B+）
 
 | 阶段 | 模块 / 能力 | 上游参考文件 | 关键 Win 适配点 |
 | :---: | :--- | :--- | :--- |
-| **Phase 1** | **Calm Router Signals + 人类优先队列 + 瞬态 Cancel 快重试** | `background.go`、`super_loop.go`、`super_router.go` | 零平台耦合，注意 trim `\r\n` |
-| **Phase 1** | **Worker API 错误识别与指数退避重试** | `worker_error.go` | 零平台耦合，联动自研配额健康度（硬配额错误不重试） |
-| **Phase 1** | **Worker 存活校验与 `agent_name_taken` 重绑** | `worker_liveness.go` | `shellNamesSet` 补 `cmd`/`powershell`/`pwsh`；`bareShellLineRe` 补 `PS C:\...>` / `C:\...>`；路径比对复用 `samePath()` |
-| **Phase 1** | **空闲 Worker 无损休眠 GC** | `worker_gc.go` | Windows 关闭 pane 复用 `stopProcess` / `herdr`，不触发前台窗口闪烁 |
-| **Phase 1** | **Session Guard 跨节点防串线 + Agy 尾流 Drain** | `session_guard.go`、`chat.go`、`agy.go` | 排除表路径与 `cwd` 经 `winClean()` + 大小写不敏感归一化 |
-| **Phase 1** | **Smart Pending 自动退场 + 重复 `--opt` 覆盖** | `smart_pending.go`、`dup_opts.go` | 纯 Go 状态机，零平台耦合 |
-| **Phase 2** | **飞书单向卡片标题层级优化 + 外部来源免抑制** | `lark.go`、`feishu_card_sanitize.go` | 仅增强现有 `lark-cli` 单向推送，不引入 WS SDK |
+| **Phase 1B** | **前端 Rich Blocks + 派活折叠 + `--opt` 交互升级** | `web/js/*.js`、`web/css/*.css` | 保持 Alpine Slate 零构建、无重型 vendor；对接 Phase 1A 新增的 `Entry.Pick`（`picked`/`custom`/`dismissed`/`superseded`/`receded`）与 `POST /api/super/dismiss-all` |
 | **Phase 3** | **抽屉 50:50 宽屏分栏 / 移动端防抖 / 大视频直下** | `files.go`、局部 CSS | 保持 Alpine Slate 视觉克制，按需摘取 |
 
 ---
