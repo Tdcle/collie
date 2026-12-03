@@ -1,0 +1,1155 @@
+  // ───────────────────────────── Collie (super-agent) view
+  let superSig = "";
+  const expandedEvents = new Set();
+  const routerModelMachine = (r) => {
+    if (r?.machine) return r.machine;
+    const ms = runnableMachines();
+    const rk = r?.kind === "antigravity" ? "agy" : r?.kind || "claude";
+    return ms.find((m) => !m.agents || m.agents.includes(rk))?.id || ms[0]?.id || "";
+  };
+  // Which model Collie itself runs with, next to its status.
+  async function renderRouterModel(r) {
+    const el = $("#router-model");
+    const rm = routerModelMachine(r);
+    const key = [r.kind, rm, r.model, r.effort, r.pending].join("|");
+    if (el._key === key) return;
+    el._key = key;
+    let model = r.model;
+    if (!model && r.kind) model = (await modelsFor(r.kind === "antigravity" ? "agy" : r.kind, rm)).default || "";
+    if (el._key !== key) return;
+    const parts = [];
+    if (model) parts.push(esc(model.split("/").pop()) + (r.model ? "" : "（默认）"));
+    if (r.effort) parts.push("思考 " + esc(EFFORT_LABEL[r.effort] || r.effort));
+    el.innerHTML = parts.join(" · ") + (r.pending ? ` <button type="button" class="pending" data-act="router-restart" title="Collie 的模型设置改过了，点这里重启 Collie">重启后生效</button>` : "");
+    el.title = `Collie 自己用的模型${model ? "：" + model : ""}${r.effort ? "，思考强度 " + r.effort : ""}（点击可直接切换）`;
+  }
+  // A worker's comings and goings: its spawn line shows where it stands, and
+  // a dialog waiting on the human shows as a card below. Reports and errors stay.
+  const CHATTER = /\s(完成了一轮|等你确认|已停止|已退出|回来了（herdr 恢复了它的窗格）)$/;
+  const workerChatter = (e) => e.ref && e.ref !== ROUTER && (e.tone === "done" || e.tone === "info" || e.tone === "blocked") && CHATTER.test(e.text);
+  // Messages waiting for Collie itself (an older hub only counts them all).
+  const routerQueued = () => sup.queued_router ?? sup.queued;
+  // Messages you sent that the hub's stream hasn't shown yet.
+  const pendingSays = [];
+  // Items dismissed locally via × or 已看 before the hub's next stream frame lands.
+  const dismissedLocal = new Set();
+  const ICON_X = `<svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg>`;
+  let pendingOpen = false, pendingBarSig = "", pendingListSig = "", flashEntry = { id: "", until: 0 }, jumpSeq = 0;
+  let prevCrewSig = "";
+
+  function optimisticallyResolved(id, list = chatEntries()) {
+    if (dismissedLocal.has(id)) return true;
+    if (!pendingSays.length) return false;
+    if (pendingSays.some((m) => m.re?.entry === id)) return true;
+    if (!pendingSays.some((m) => !m.re?.entry)) return false;
+    const idx = list.findIndex((e) => e.id === id);
+    if (idx < 0) return false;
+    for (let j = idx + 1; j < list.length; j++) {
+      if (list[j].role === "collie") return false;
+    }
+    return true;
+  }
+  function activePending() {
+    const list = sup.pending || [];
+    if (!list.length) return [];
+    const entries = pendingSays.length ? chatEntries() : sup.entries;
+    return list.filter((p) => p?.id && !optimisticallyResolved(p.id, entries));
+  }
+  function renderPendingBar() {
+    const wrap = $("#pending-wrap"), bar = $("#pending-bar"), listEl = $("#pending-list");
+    if (!wrap || !bar || !listEl) return;
+    const list = activePending();
+    if (list.length < 2) pendingOpen = false;
+    if (!list.length) {
+      wrap.hidden = true;
+      wrap.classList.remove("open");
+      listEl.hidden = true;
+      pendingBarSig = pendingListSig = "";
+      return;
+    }
+    wrap.hidden = false;
+    wrap.classList.toggle("open", pendingOpen);
+    const latest = list[list.length - 1];
+    const barSig = `${list.length}:${latest.id}:${latest.summary}`;
+    if (barSig !== pendingBarSig) {
+      pendingBarSig = barSig;
+      if (list.length === 1) {
+        bar.innerHTML = `<button type="button" class="pending-main" data-goto-pending="${esc(latest.id)}" title="${esc(latest.summary)}">
+            <span class="pending-dot"></span><span class="pending-label">待你确认</span><span class="pending-sep">·</span><span class="pending-sum">${esc(latest.summary)}</span>
+          </button><button type="button" class="pending-x" data-dismiss="${esc(latest.id)}" title="忽略" aria-label="忽略">${ICON_X}</button>`;
+      } else {
+        bar.innerHTML = `<button type="button" class="pending-main" data-toggle-pending aria-expanded="${pendingOpen}" title="${esc(latest.summary)}">
+            <span class="pending-dot"></span><span class="pending-label">待你确认 (${list.length})</span><span class="pending-sep">·</span><span class="pending-sum">${esc(latest.summary)}</span>
+            <svg class="pending-chev" viewBox="0 0 24 24"><path d="M7 14l5-5 5 5"/></svg>
+          </button>`;
+      }
+    } else {
+      bar.querySelector("[data-toggle-pending]")?.setAttribute("aria-expanded", String(pendingOpen));
+    }
+    if (list.length >= 2 && pendingOpen) {
+      const listSig = JSON.stringify(list.map((p) => [p.id, p.summary, p.at]));
+      if (listSig !== pendingListSig) {
+        pendingListSig = listSig;
+        const items = [...list].reverse();
+        listEl.innerHTML = items.map((p) => `<div class="pending-item">
+          <button type="button" class="pending-jump" data-goto-pending="${esc(p.id)}" title="${esc(p.summary)}">
+            <span class="pending-dot"></span><span class="pending-sum">${esc(p.summary)}</span><span class="pending-time">${esc(sepTime(p.at))}</span>
+          </button><button type="button" class="pending-x" data-dismiss="${esc(p.id)}" title="忽略" aria-label="忽略">${ICON_X}</button>
+        </div>`).join("");
+      }
+      listEl.hidden = false;
+    } else {
+      listEl.hidden = true;
+      pendingListSig = "";
+    }
+  }
+  async function dismissPending(id) {
+    if (!id || dismissedLocal.has(id)) return;
+    dismissedLocal.add(id);
+    if (replyTo?.entry === id) setReply(null);
+    renderSide();
+    if (view === "collie") renderSuper();
+    try {
+      await api("/api/super/dismiss", { body: { id } });
+    } catch (err) {
+      dismissedLocal.delete(id);
+      renderSide();
+      if (view === "collie") renderSuper();
+      toast(err.message, "attn");
+    }
+  }
+
+  // Older chat, loaded a page at a time when you ask: the hub only sends the
+  // latest 200 lines. olderMore: whether there is more before that.
+  let older = [], olderMore = null, olderBusy = false, superScrollRAF = 0;
+  function chatEntries() {
+    const have = new Set(sup.entries.map((e) => e.id));
+    for (let i = pendingSays.length - 1; i >= 0; i--) if (pendingSays[i].id && have.has(pendingSays[i].id)) pendingSays.splice(i, 1);
+    const old = older.length ? older.filter((e) => !have.has(e.id)) : [];
+    return old.length || pendingSays.length ? [...old, ...sup.entries, ...pendingSays] : sup.entries;
+  }
+  // More before what is shown? Until asked, guess from a full page.
+  const canLoadOlder = () => olderMore ?? !!sup.earlier;
+  async function loadOlder(keepPos = true) {
+    const first = chatEntries().find((e) => e.id);
+    if (olderBusy || !first) return false;
+    olderBusy = true;
+    renderSuper();
+    const scroller = $("#super-thread").parentElement, fromBottom = scroller.scrollHeight - scroller.scrollTop;
+    let added = false;
+    try {
+      const r = await api(`/api/super/earlier?before=${encodeURIComponent(first.id)}`);
+      const batch = r.entries || [];
+      if (batch.length) {
+        for (const be of batch) { if (be.id) seenSuperIds.add(be.id); }
+        older = [...batch, ...older];
+        added = true;
+      }
+      olderMore = batch.length ? !!r.more : false;
+    } catch (e) { olderMore = false; toast(e.message, "attn"); }
+    olderBusy = false;
+    renderSuper();
+    if (keepPos) {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(superScrollRAF);
+      scroller.scrollTop = scroller.scrollHeight - fromBottom; // stay where you were reading
+    }
+    return added;
+  }
+  async function jumpToEntry(id) {
+    if (!id) return;
+    const seq = ++jumpSeq;
+    pendingOpen = false;
+    renderPendingBar();
+    const sel = `#v-collie .msg[data-id="${CSS.escape(id)}"]`;
+    let m = document.querySelector(sel);
+    let guards = 0;
+    while (!m && canLoadOlder() && guards++ < 25) {
+      while (olderBusy) await new Promise((r) => setTimeout(r, 35));
+      if (seq !== jumpSeq) return;
+      m = document.querySelector(sel);
+      if (m) break;
+      const ok = await loadOlder(false);
+      if (seq !== jumpSeq) return;
+      m = document.querySelector(sel);
+      if (!ok) break;
+    }
+    if (!m) { toast("这条消息太早了，已经不在这里"); return; }
+    const foldedProc = m.closest?.("details.collie-proc");
+    if (foldedProc && !foldedProc.open) {
+      foldedProc.open = true;
+      if (foldedProc.dataset?.procId) openSuperProcs.add(foldedProc.dataset.procId);
+    }
+    if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(superScrollRAF);
+    const sc = $("#super-thread").parentElement;
+    const sr = sc.getBoundingClientRect(), mr = m.getBoundingClientRect();
+    const want = Math.max(0, Math.min(sc.scrollHeight - sc.clientHeight, sc.scrollTop + (mr.top - sr.top) - Math.max(24, (sc.clientHeight - mr.height) / 2)));
+    const dist = want - sc.scrollTop;
+    if (Math.abs(dist) > sc.clientHeight * 2.2) {
+      sc.scrollTop = want - Math.sign(dist) * sc.clientHeight * 0.9;
+    }
+    flashEntry = { id, until: Date.now() + 1650 };
+    m.classList.remove("flash");
+    void m.offsetWidth;
+    m.classList.add("flash");
+    if (typeof sc.scrollTo === "function") sc.scrollTo({ top: want, behavior: "smooth" });
+    else sc.scrollTop = want;
+    setTimeout(() => {
+      if (flashEntry.id === id && Date.now() >= flashEntry.until) {
+        document.querySelector(sel)?.classList.remove("flash");
+      }
+    }, 1700);
+  }
+  let superPrimed = false;
+  const seenSuperIds = new Set();
+  const openSuperProcs = new Set();
+  let superStream = null; // { id, full, pos, timer }
+
+  function stepSuperStream() {
+    if (!superStream) return;
+    const step = Math.max(10, Math.ceil(superStream.full.length / 22));
+    let next = Math.min(superStream.full.length, superStream.pos + step);
+    // Avoid splitting UTF-16 surrogate pairs
+    if (next < superStream.full.length) {
+      const code = superStream.full.charCodeAt(next - 1);
+      if (code >= 0xD800 && code <= 0xDBFF) next++;
+    }
+    superStream.pos = next;
+    if (superStream.pos >= superStream.full.length) {
+      clearInterval(superStream.timer);
+      superStream = null;
+    }
+    if (view === "collie") renderSuper();
+  }
+
+  function renderSuper(force) {
+    const r = sup.router || {};
+    if (!superPrimed && sup.entries.length) {
+      for (const e of sup.entries) { if (e.id) seenSuperIds.add(e.id); }
+      superPrimed = true;
+    } else if (superPrimed && sup.entries.length) {
+      let newestCollie = null;
+      for (const e of sup.entries) {
+        if (e.id && !seenSuperIds.has(e.id)) {
+          seenSuperIds.add(e.id);
+          if (e.role === "collie") newestCollie = e;
+        }
+      }
+      if (newestCollie && view === "collie" && (newestCollie.text || "").length > 16 && typeof window.requestAnimationFrame === "function") {
+        if (superStream?.timer) clearInterval(superStream.timer);
+        superStream = {
+          id: newestCollie.id,
+          full: newestCollie.text,
+          pos: Math.min(newestCollie.text.length, 12),
+          timer: setInterval(stepSuperStream, 28),
+        };
+      }
+    }
+    $("#router-kind").textContent = KIND_LABEL[r.kind] || r.kind || "claude";
+    const whereEl = $("#router-where"), whereSep = $("#router-where-sep");
+    const showWhere = r.machine ? machineName(r.machine) : ((state.machines || []).some((m) => !m.local) && !isAgentlessHub((state.machines || [])[0]) ? machineName("") : "");
+    if (whereEl && whereSep) {
+      whereEl.textContent = showWhere;
+      whereEl.hidden = whereSep.hidden = !showWhere;
+    }
+    const st = $("#router-status");
+    const showLive = !r.replied && (r.status === "working" || r.status === "starting" || r.status === "dreaming" || pendingSays.length > 0);
+    st.className = "status " + collieDot(r.status);
+    syncComposerBtn($("#super-composer"));
+    st.innerHTML = `<span class="dot ${esc(collieDot(r.status))}"></span>${esc(r.replied ? "在收尾" : collieStatus(r.status))}`;
+    st.hidden = showLive && Boolean(sup.entries.length || pendingSays.length);
+    $("#router-queue").textContent = sup.paused ? "已暂停投递" : routerQueued() ? `${routerQueued()} 条事件排队中` : "";
+    const fl = $("#router-follow");
+    if (fl) {
+      if (sup.follow?.next) {
+        fl.hidden = false;
+        fl.textContent = `${whenShort(sup.follow.next)} 再看：${sup.follow.next_text || ""}`;
+        fl.title = `Collie 设的下一次跟进（点击查看定时任务）：${sup.follow.next_text || ""}`;
+      } else {
+        fl.hidden = true;
+      }
+    }
+    const cx = $("#router-ctx");
+    if (r.handover) {
+      cx.textContent = "正在交接记忆…";
+    } else if (r.alive && r.context) {
+      const pct = Math.min(100, Math.max(4, r.context));
+      cx.innerHTML = `<span class="ctx-bar"><i style="width:${pct}%"></i></span>上下文 ${esc(r.context)}%`;
+    } else {
+      cx.textContent = "";
+    }
+    cx.classList.toggle("warn", !!r.handover || (r.rotate_at > 0 && r.context >= r.rotate_at - 10));
+    cx.title = r.rotate_at > 0 ? `用到 ${r.rotate_at}% 时，Collie 会把要记住的事写进 memory/，然后换一个新会话` : "自动换会话已关闭（自动化 → 设置）";
+    renderRouterModel(r);
+    $$('[data-act="pause"]').forEach((b) => b.textContent = sup.paused ? "恢复投递" : "暂停投递");
+
+    const active = sup.workers.filter((w) => !w.ended);
+    if (view === "collie") renderTarget();
+    const multiM = runnableMachines().length > 1 || (state.machines || []).some((m) => !m.local);
+    const crewHTML = active.length ? `<span class="crew-label">执行中</span>` + active.map((w) => {
+      const pane = paneOf(w.name);
+      const wWhere = multiM && w.machine ? `<span class="wm">@${esc(machineName(w.machine))}</span>` : "";
+      const tip = [STATUS_LABEL[workerStatus(w)] || workerStatus(w), w.task || ""].filter(Boolean).join(" · ");
+      return `<span class="chip-wrap"><a class="chip" ${pane ? `href="#/p/${encodeURIComponent(pane)}"` : ""} title="${esc(tip)}"><span class="dot ${esc(workerStatus(w))}"></span>${esc(w.name)}${wWhere}<span class="k">${esc(KIND_LABEL[w.kind] || w.kind)}</span></a><button type="button" class="chip-stop" data-stop-worker="${esc(w.name)}" title="停止 ${esc(w.name)}">×</button></span>`;
+    }).join("") : "";
+    const crewChanged = crewHTML !== prevCrewSig;
+    prevCrewSig = crewHTML;
+    $("#crew").innerHTML = crewHTML;
+
+    const box = $("#super-thread");
+    const scroller = box.parentElement;
+    const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+    let html = "", prevRole = "";
+    if (!sup.entries.length && !pendingSays.length) {
+      html = `<div class="hello"><img src="/icon.svg" alt="">
+        <h3>一个总控台，调度所有电脑上的 Agent</h3>
+        <p>直接把目标告诉 Collie。它会结合长期记忆理解上下文、拆解子任务，在你的 Mac、Windows 或开发机上并行调度 Claude、Codex 与 Antigravity，只在需要你拍板或验收时汇报。</p>
+        <div class="ideas">
+          <button data-idea="看一下最近改动最多的三个项目，各派一个 agent 检查有没有失败的测试，最后给我一句话总结。">并行检查多个仓库的测试与构建状态</button>
+          <button data-idea="每天早上 9 点帮我看一下各台电脑上任务的进展，有卡住的就告诉我。">设置工作日常态化巡检与进度汇报</button>
+          <button data-idea="以后 GitHub 上有人评论 @collie 的 issue，就派一个 agent 去复现，确认后再告诉我。">接入外部 Webhook 自动响应研发事件</button>
+        </div></div>`;
+    } else {
+      let prev = "", lastAt = 0;
+      let lastUser = "", sinceUser = 0, lastEvent = "", lastCollie = "", sinceCollie = 0, lastQuoted = "";
+      const allEntries = chatEntries();
+      const pendIds = new Set(activePending().map((p) => p.id));
+      const entryPending = (idx, id) => {
+        if (!id) return false;
+        if (sup.hasPending) return pendIds.has(id);
+        if (dismissedLocal.has(id)) return false;
+        let otherCollie = false;
+        for (let j = idx + 1; j < allEntries.length; j++) {
+          const next = allEntries[j];
+          if (next.role === "user") {
+            const reId = next.re?.entry || "";
+            if (reId === id || (!reId && !otherCollie)) return false;
+          } else if (next.role === "collie") {
+            otherCollie = true;
+          }
+        }
+        return true;
+      };
+      const replyOpts = (e, idx) => {
+        const opts = Array.isArray(e.options) ? e.options.filter((o) => typeof o === "string" && o.trim()) : [];
+        if (opts.length) {
+          if (!entryPending(idx, e.id)) return "";
+          return `<div class="reply-opts" data-entry="${esc(e.id)}">${opts.map((o) =>
+            `<button type="button" class="reply-opt" data-opt="${esc(o)}">${esc(o)}</button>`).join("")}</div>`;
+        }
+        if (e.check && entryPending(idx, e.id)) {
+          return `<div class="reply-opts reply-check" data-entry="${esc(e.id)}"><button type="button" class="reply-ack" data-ack="${esc(e.id)}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>已看</button></div>`;
+        }
+        return "";
+      };
+      const quote = (e) => {
+        const q = e.re;
+        if (!q) return "";
+        if (q.entry && q.entry === lastUser && !sinceUser) return "";
+        if (q.entry && q.entry === lastCollie && !sinceCollie) return "";
+        if (q.entry && q.entry === lastQuoted) return "";
+        if (q.worker && q.worker === lastEvent) return "";
+        if (q.entry) lastQuoted = q.entry;
+        const pane = q.worker && paneOf(q.worker), past = q.worker && !pane ? workerHist(q.worker, e.at) : null;
+        const attr = q.entry ? `href="#" data-goto="${esc(q.entry)}"` : pane ? `href="#/p/${encodeURIComponent(pane)}"` : past ? `href="#/h/${encodeURIComponent(past.id)}"` : "";
+        return `<a class="re" ${attr} title="${esc(q.text)}"><span class="re-who">${esc(q.who)}</span>${esc(plainLine(q.text))}</a>`;
+      };
+      const EV_BADGE = { spawn: "派出", done: "回报", blocked: "待确认", error: "异常" };
+      const routerWorkingNow = !r.replied && (r.status === "working" || r.status === "starting" || r.status === "dreaming" || pendingSays.length > 0);
+      // Sync user-expanded collie-proc drawers currently in DOM before rebuilding
+      if (box.querySelectorAll) {
+        for (const d of box.querySelectorAll("details.collie-proc")) {
+          const pid = d.dataset?.procId;
+          if (!pid) continue;
+          if (d.open) openSuperProcs.add(pid);
+          else openSuperProcs.delete(pid);
+        }
+      }
+
+      // Filter visible entries with their original index in allEntries
+      const visible = [];
+      for (let ei = 0; ei < allEntries.length; ei++) {
+        const e = allEntries[ei];
+        if (e.ref === ROUTER && e.tone === "info" && e.role !== "user" && e.role !== "collie") continue;
+        if (e.role === "event" && workerChatter(e)) continue;
+        visible.push({ e, ei });
+      }
+
+      const renderCollieSay = (e, ei, cont, inDrawer = false) => {
+        const at = +new Date(e.at) || 0;
+        const isStreamingThis = Boolean(superStream && superStream.id === e.id && superStream.pos < superStream.full.length);
+        const shownText = isStreamingThis ? superStream.full.slice(0, superStream.pos) : e.text;
+        const rendered = md(shownText);
+        const tailExtras = isStreamingThis ? "" : `${imagesIn(e.text)}${artifactsIn(e.text, rendered)}${replyOpts(e, ei)}${msgActs(e, at)}`;
+        const resHTML = `<div class="say${cont ? " cont" : ""}${inDrawer ? " in-proc" : ""}"><span class="avatar">${cont ? "" : `<img src="/icon.svg" alt="">`}</span><div class="msg assistant${isStreamingThis ? " streaming" : ""}" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${quote(e)}${rendered}${tailExtras}</div></div>`;
+        sinceUser++; lastEvent = ""; lastCollie = e.id; sinceCollie = 0;
+        return resHTML;
+      };
+
+      const renderEventItem = (e) => {
+        lastEvent = e.ref || "";
+        const hid = e.ref?.startsWith("h:") ? e.ref.slice(2)
+          : (!e.ref && (e.text?.includes("换了一个新会话") || (e.text?.includes("睡一会儿") && e.text?.includes("做梦"))) ? routerHist(e.at)?.id : "");
+        const xid = !hid && e.ref?.startsWith("x:") ? e.ref.slice(2) : "";
+        const pid = !hid && !xid && e.ref?.startsWith("p:") ? e.ref.slice(2) : "";
+        const past = !hid && !xid && !pid && e.ref && e.ref !== ROUTER ? workerHist(e.ref, e.at) : null;
+        const pane = !hid && !xid && !pid && !past && e.ref ? paneOf(e.ref) : null;
+        const href = hid ? `#/h/${encodeURIComponent(hid)}`
+          : xid ? `#/x/${encodeURIComponent(xid)}`
+          : pid ? `#/p/${encodeURIComponent(pid)}`
+          : past ? `#/h/${encodeURIComponent(past.id)}`
+          : pane ? `#/p/${encodeURIComponent(pane)}` : "";
+        const w = e.tone === "spawn" ? sup.workers.find((x) => x.name === e.ref) : null;
+        const busy = w && workerBusy(w);
+        const stuck = w && !w.ended && w.status === "blocked";
+        const isBlkReport = /\bBLOCKED:/i.test(e.text || "");
+        const effTone = isBlkReport && e.tone === "done" ? "blocked" : e.tone;
+        const tone = effTone === "blocked" ? "blocked" : effTone === "done" ? "done" : effTone === "spawn" ? (busy ? "working" : stuck ? "blocked" : "unknown") : effTone === "error" ? "failed" : "unknown";
+        const wState = w ? (w.ended ? "已结束" : busy ? "运行中" : stuck ? "待确认" : "") : "";
+        const badge = isBlkReport ? "受阻" : (EV_BADGE[effTone] || "轨迹");
+        const toneCls = `tone-${esc(effTone || "info")}${effTone === "error" ? " error" : ""}`;
+        const isLong = e.tone !== "error" && ((e.text || "").length > 62 || (e.text || "").includes("\n"));
+        const isExp = isLong && expandedEvents.has(e.id);
+        if (e.tone === "error" || isLong || !href) {
+          const tail = `<span class="ev-tail">${wState ? `<span>${wState}</span>` : ""}${href ? `<a class="ev-open" href="${href}" title="查看完整会话">会话 →</a>` : isLong ? `<span>${isExp ? "收起" : "展开"}</span>` : ""}</span>`;
+          return `<div class="event ${toneCls}${isLong ? " expandable" : ""}${isExp ? " expanded" : ""}" ${isLong && e.id ? `data-ev-id="${esc(e.id)}"` : ""}><span class="dot ${tone}"></span><span class="when">${hhmm(e.at)}</span><span class="ev-badge">${badge}</span><span class="ev-text">${esc(e.text)}</span>${tail}</div>`;
+        }
+        const openLbl = hid ? (e.text?.includes("做梦") ? "做梦前对话 →" : "交接前对话 →") : "查看 →";
+        const tail = `<span class="ev-tail">${wState ? `<span>${wState}</span>` : ""}<span class="ev-open">${openLbl}</span></span>`;
+        return `<a href="${href}" class="event ${toneCls}"><span class="dot ${tone}"></span><span class="when">${hhmm(e.at)}</span><span class="ev-badge">${badge}</span><span class="ev-text">${esc(e.text)}</span>${tail}</a>`;
+      };
+
+      const maybeTimeSep = (e) => {
+        const at = +new Date(e.at) || 0;
+        const talk = e.role === "user" || e.role === "collie";
+        const newDay = at && lastAt && new Date(at).toDateString() !== new Date(lastAt).toDateString();
+        let sep = "";
+        if (at && (newDay || (talk && (!lastAt || at - lastAt > 10 * 60e3)))) {
+          sep = `<div class="time-sep">${esc(sepTime(at))}</div>`;
+          prev = "";
+          lastQuoted = "";
+        }
+        if (at) lastAt = at;
+        return sep;
+      };
+
+      // Fold ONLY explicit `--interim` progress updates and worker/dispatch events above the
+      // formal (`!e.interim`) Collie conclusion they led up to. NEVER fold any non-interim
+      // Collie message (main answer, supplementary follow-up, or option/check prompt) or
+      // session/dream lifecycle milestones!
+      const isStuckBlkEvent = (e) => e.role === "event" && e.ref && sup.workers.some((x) => x.name === e.ref && !x.ended && x.status === "blocked");
+      const isLifecycleDivider = (e) => e.role === "event" && (
+        Boolean(e.ref?.startsWith("h:"))
+        || /换了一个新会话|睡一会儿.*做梦|Collie 醒了|整理记忆没/.test(e.text || "")
+        || isStuckBlkEvent(e)
+      );
+      const isFormalCollie = (e) => e.role === "collie" && !e.interim;
+      const isCleanupStopEvent = (e) => e.role === "event" && e.tone === "info" && /(?:已停止|已退出)$/.test(String(e.text || "").trim());
+
+      const emitRawItem = ({ e, ei }) => {
+        html += maybeTimeSep(e);
+        const cont = e.role === "collie" && prev === "collie";
+        prev = prevRole = e.role;
+        html += e.role === "collie" ? renderCollieSay(e, ei, cont) : renderEventItem(e);
+      };
+
+      const emitProcDrawer = (procItems, anchorItem) => {
+        if (!procItems.length) return;
+        if (!prefs.fold()) {
+          for (const it of procItems) emitRawItem(it);
+          return;
+        }
+        if (anchorItem) html += maybeTimeSep(anchorItem.e);
+        else html += maybeTimeSep(procItems[0].e);
+        const procKey = "sp-" + (procItems[0].e.id || anchorItem?.e?.id || procItems[0].ei);
+        const interimN = procItems.filter((x) => x.e.role === "collie").length;
+        const evList = procItems.filter((x) => x.e.role === "event").map((x) => x.e);
+        const errN = evList.filter((e) => e.tone === "error").length;
+        const workerNames = [...new Set(evList.map((e) => {
+          const rName = e.ref || "";
+          if (!rName || rName === ROUTER || rName.startsWith("h:")) return "";
+          if (rName.startsWith("x:") || rName.startsWith("p:")) {
+            const tm = (e.text || "").match(/「([^」]{1,28})」/);
+            return tm ? tm[1] : "";
+          }
+          return rName;
+        }).filter(Boolean))].slice(0, 3);
+        const sumParts = [];
+        if (interimN) sumParts.push(`${interimN} 条中间进展`);
+        if (evList.length) sumParts.push(`${evList.length} 条调度轨迹${workerNames.length ? "（" + workerNames.join("、") + "）" : ""}`);
+        let procInner = "", procPrev = "";
+        for (const { e, ei } of procItems) {
+          const cont = e.role === "collie" && procPrev === "collie";
+          procPrev = e.role;
+          procInner += e.role === "collie" ? renderCollieSay(e, ei, cont, true) : renderEventItem(e);
+        }
+        html += `<details class="turn-proc collie-proc" data-proc-id="${esc(procKey)}" ${openSuperProcs.has(procKey) ? "open" : ""}>`
+          + `<summary><svg class="tp-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg><span class="tp-title">调度与执行过程</span>`
+          + `<span class="tp-sub">${esc(sumParts.join(" · "))}${errN ? ` · <b class="errs">${errN} 次异常</b>` : ""}</span>`
+          + `</summary><div class="turn-proc-body collie-proc-body">${procInner}</div></details>`;
+        prev = "event";
+      };
+
+      const flushUnanchoredProc = (procBuf, isLiveTail) => {
+        if (!procBuf.length) return;
+        if (isLiveTail || !prefs.fold()) {
+          for (const it of procBuf) emitRawItem(it);
+          procBuf.length = 0;
+          return;
+        }
+        // Historical unanchored span (e.g. context handover warning or interrupted turn before a
+        // formal answer arrived): fold pure events, but never hide any Collie text that had no
+        // formal conclusion after it!
+        const hasCollieText = procBuf.some((x) => x.e.role === "collie");
+        if (!hasCollieText) {
+          emitProcDrawer(procBuf, null);
+        } else {
+          let evBuf = [];
+          for (const it of procBuf) {
+            if (it.e.role === "event") {
+              evBuf.push(it);
+            } else {
+              if (evBuf.length) { emitProcDrawer(evBuf, it); evBuf = []; }
+              emitRawItem(it);
+            }
+          }
+          if (evBuf.length) emitProcDrawer(evBuf, null);
+        }
+        procBuf.length = 0;
+      };
+
+      const procBuf = [];
+      let vi = 0;
+      while (vi < visible.length) {
+        const cur = visible[vi];
+        const { e } = cur;
+        if (e.role === "user") {
+          flushUnanchoredProc(procBuf, false);
+          html += maybeTimeSep(e);
+          const at = +new Date(e.at) || 0;
+          prev = prevRole = "user";
+          html += `<div class="mine"><div class="msg user" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${quote(e)}${userText(e.text, "s:" + (e.id || vi))}</div>${mineActs(e, at)}</div>`;
+          lastUser = e.id; sinceUser = 0; lastEvent = ""; sinceCollie++; lastQuoted = "";
+          vi++;
+          continue;
+        }
+        if (isLifecycleDivider(e)) {
+          flushUnanchoredProc(procBuf, false);
+          emitRawItem(cur);
+          vi++;
+          continue;
+        }
+        if (isFormalCollie(e)) {
+          // Collect this formal conclusion plus any consecutive formal supplements (e.g. a postscript
+          // sent right after stopping the worker) and absorb immediate worker-stop cleanup events
+          // into the process drawer above the conclusion!
+          const formalItems = [cur];
+          const cleanupEvents = [];
+          const baseAt = +new Date(e.at) || 0;
+          let look = vi + 1;
+          while (look < visible.length) {
+            const nxt = visible[look];
+            const nxtAt = +new Date(nxt.e.at) || 0;
+            const closeInTime = !baseAt || !nxtAt || (nxtAt - baseAt) <= 5 * 60e3;
+            if (isFormalCollie(nxt.e) && closeInTime) {
+              formalItems.push(nxt);
+              look++;
+              continue;
+            }
+            if (isCleanupStopEvent(nxt.e) && closeInTime) {
+              cleanupEvents.push(nxt);
+              look++;
+              continue;
+            }
+            break;
+          }
+          const combinedProc = procBuf.concat(cleanupEvents);
+          procBuf.length = 0;
+          if (combinedProc.length) {
+            emitProcDrawer(combinedProc, formalItems[0]);
+          }
+          for (const fm of formalItems) {
+            emitRawItem(fm);
+          }
+          vi = look;
+          continue;
+        }
+        // Foldable process item (`e.interim` Collie ack or worker/dispatch `event`)
+        procBuf.push(cur);
+        vi++;
+      }
+      // Any trailing process items after the last formal conclusion are still in flight: keep visible!
+      flushUnanchoredProc(procBuf, true);
+      if (routerWorkingNow) {
+        const stepTxt = (r.activity || "").trim();
+        const liveLabel = r.status === "starting"
+          ? "正在唤醒 Collie…"
+          : r.status === "dreaming"
+            ? "Collie 正在整理记忆，完成后自动醒来…"
+            : (stepTxt || "Collie 正在思考与编排…");
+        const dotSt = collieDot(r.status === "idle" && pendingSays.length ? "working" : r.status);
+        html += `<div class="collie-live"><span class="avatar"><img src="/icon.svg" alt=""></span><div class="collie-live-pill"><span class="dot ${esc(dotSt)}"></span><span>${esc(liveLabel)}</span></div></div>`;
+      }
+    }
+    // Everything waiting on the human, in one place, answerable right here.
+    const needs = state.agents.filter((a) => a.status === "blocked");
+    if (needs.length) {
+      html += `<div class="needs">` + needs.map((a) => {
+        const got = superAsks.get(a.pane_id);
+        if (!got || Date.now() - got.at > 4000) loadSuperAsk(a.pane_id);
+        if (got?.a) return superAskHTML(got.a, a);
+        return `<a class="need" href="#/p/${encodeURIComponent(a.pane_id)}">
+        <span class="dot blocked"></span>
+        <span class="body"><div class="name">${esc(title(a))} 等你确认</div><div class="sub">${esc(a.name === ROUTER ? "它停在一个对话框上，处理后才能继续" : (KIND_LABEL[a.kind] || a.kind) + " · " + tilde(a.cwd))}</div></span>
+        <span class="go">处理 →</span></a>`;
+      }).join("") + `</div>`;
+    }
+    renderPendingBar();
+    if (olderBusy) html = `<div class="earlier-row">加载中…</div>` + html;
+    if (html !== superSig || force) {
+      superSig = html;
+      box.innerHTML = html;
+      if (flashEntry.until > Date.now() && flashEntry.id) {
+        box.querySelector(`.msg[data-id="${CSS.escape(flashEntry.id)}"]`)?.classList.add("flash");
+      }
+    } else if (!crewChanged) {
+      return;
+    }
+    const jumping = flashEntry.until > Date.now();
+    const restoring = pendingScrollRestore && pendingScrollRestore.key === "collie" && pendingScrollRestore.until > Date.now();
+    if (restoring) {
+      scroller.scrollTop = pendingScrollRestore.top;
+      pendingScrollRestore = null;
+    } else if ((atBottom && !jumping) || force) {
+      scroller.scrollTop = scroller.scrollHeight;
+      const set = scroller.scrollTop;
+      if (typeof requestAnimationFrame === "function") {
+        if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(superScrollRAF);
+        superScrollRAF = requestAnimationFrame(() => {
+          if (scroller.scrollTop === set && scroller.scrollHeight > scroller.clientHeight) {
+            scroller.scrollTop = scroller.scrollHeight;
+          }
+          syncJumpBtn(scroller, $("#super-jump"));
+        });
+      }
+    }
+    syncJumpBtn(scroller, $("#super-jump"));
+  }
+  $("#super-thread")._loadMore = () => canLoadOlder() && loadOlder();
+
+  // The dialogs agents are stuck on, read from their screens (pane → {at, a}).
+  const superAsks = new Map();
+  async function loadSuperAsk(pane) {
+    const prev = superAsks.get(pane);
+    if (prev?.loading) return;
+    superAsks.set(pane, { ...prev, at: Date.now(), loading: true });
+    let a = null;
+    try { const r = await api(paneURL(pane, "ask")); a = r.asking ? r.approval : null; } catch { a = prev?.a || null; }
+    superAsks.set(pane, { at: Date.now(), a });
+    if (JSON.stringify(a) !== JSON.stringify(prev?.a ?? null) && view === "collie") renderSuper();
+  }
+  setInterval(() => { if (view === "collie" && state.agents.some((x) => x.status === "blocked")) renderSuper(); }, 4000);
+  function superAskHTML(a, agent) {
+    const { q, blocks } = readDialog(a.question);
+    const body = blocks.map((b) => b.code ? `<pre class="ctx-code">${esc(b.text)}</pre>` : `<p>${esc(b.text)}</p>`).join("");
+    const choices = a.choices || [];
+    return `<div class="ask" data-pane="${esc(agent.pane_id)}">
+      <div class="ask-head"><span class="dot blocked"></span><span class="who">${esc(title(agent))}</span><span>需要你确认</span><span class="spacer"></span>
+        <a href="#/p/${encodeURIComponent(agent.pane_id)}">打开 →</a></div>
+      <div class="ask-q"><div class="q">${esc(q)}</div>${body ? `<div class="ctx">${body}</div>` : ""}</div>
+      ${choices.length ? `<div class="choices">${choices.map((c, i) => `<button class="choice ${c.current ? "current" : ""}" data-choice="${i}">
+          <span class="n">${esc(c.text || i + 1)}</span><span class="l">${esc(c.label)}${c.desc ? `<span class="d">${esc(c.desc)}</span>` : ""}</span></button>`).join("")}</div>
+        <div class="ask-keys"><button data-k="esc">Esc 取消</button></div>`
+      : `<div class="ask-keys"><button data-k="up">↑</button><button data-k="down">↓</button><button data-k="esc">Esc</button><button class="go" data-k="enter">确认 ↵</button></div>`}
+    </div>`;
+  }
+
+  $("#crew")?.addEventListener("click", async (e) => {
+    const stop = e.target.closest("[data-stop-worker]")?.dataset.stopWorker;
+    if (!stop) return;
+    e.preventDefault();
+    if (!confirm(`停止任务「${stop}」？`)) return;
+    try {
+      await api("/api/super/stop", { body: { worker: stop } });
+      toast(`已停止 ${stop}`);
+    } catch (err) { toast(err.message, "attn"); }
+  });
+
+  $("#super-thread").addEventListener("click", (e) => {
+    const idea = e.target.closest("[data-idea]")?.dataset.idea;
+    if (idea) { $("#super-input").value = idea; grow($("#super-input")); syncComposerBtn($("#super-composer")); $("#super-input").focus(); return; }
+    const evRow = e.target.closest(".event.expandable[data-ev-id]");
+    if (evRow && !e.target.closest("a")) {
+      const eid = evRow.dataset.evId;
+      if (expandedEvents.has(eid)) expandedEvents.delete(eid); else expandedEvents.add(eid);
+      evRow.classList.toggle("expanded", expandedEvents.has(eid));
+      const hint = evRow.querySelector(".ev-tail span:last-child");
+      if (hint && !evRow.querySelector(".ev-open")) hint.textContent = expandedEvents.has(eid) ? "收起" : "展开";
+      return;
+    }
+    // Answering a stuck agent from here.
+    const b = e.target.closest("button"), card = b?.closest(".ask[data-pane]");
+    if (!card) return;
+    const pane = card.dataset.pane;
+    const send = (kind, body) => api(paneURL(pane, kind), { body }).catch((err) => toast(err.message));
+    if (b.dataset.choice != null) {
+      const c = superAsks.get(pane)?.a?.choices?.[+b.dataset.choice];
+      if (!c) return;
+      if (c.keys?.length) send("keys", { keys: c.keys }); else if (c.text) send("text", { text: c.text }); else send("keys", { keys: ["enter"] });
+    } else if (b.dataset.k) send("keys", { keys: [b.dataset.k] });
+    else return;
+    card.style.opacity = ".5";
+    superAsks.delete(pane);
+  });
+
+  // Models and thinking efforts each agent offers, per computer (asked once per page).
+  const EFFORT_LABEL = { none: "关闭", minimal: "最低", low: "低", medium: "中", high: "高", xhigh: "很高", max: "最高", ultra: "极致" };
+  const modelInfo = {};
+  // agy models lists each available reasoning variant as its own launch ID.
+  function agyCatalog(info) {
+    const groups = new Map();
+    const aliases = new Map();
+    for (const m of info.models || []) {
+      const match = / \((low|medium|high|xhigh|max)\)$/i.exec(m.label || "");
+      if (!match) continue;
+      const effort = match[1].toLowerCase(), suffix = "-" + effort;
+      if (!m.id.endsWith(suffix)) continue;
+      const base = m.id.slice(0, -suffix.length);
+      if (!groups.has(base)) groups.set(base, new Map());
+      groups.get(base).set(effort, m);
+    }
+    const models = [];
+    const emitted = new Set();
+    for (const [base, variants] of groups) {
+      if (variants.size < 2) continue; // A single labeled variant may be fixed.
+      for (const [effort, m] of variants) aliases.set(m.id, { model: base, effort });
+    }
+    for (const m of info.models || []) {
+      const base = aliases.get(m.id)?.model || m.id;
+      const variants = groups.get(base);
+      if (!variants || variants.size < 2) { models.push(m); continue; }
+      if (emitted.has(base)) continue;
+      emitted.add(base);
+      const label = m.label?.replace(/ \([^()]+\)$/, "") || base;
+      models.push({ id: base, label, efforts: Object.keys(EFFORT_LABEL).filter(e => variants.has(e)) });
+    }
+    return { ...info, models, efforts: [], aliases };
+  }
+  function effortsFor(info, model) {
+    if (!model && info.default_efforts) return info.default_efforts;
+    return info.models?.find(m => m.id === (model || info.default))?.efforts || [];
+  }
+  function modelChoice(info, model = "", effort = "") {
+    const old = info.aliases?.get(model);
+    model = old?.model || model;
+    const levels = effortsFor(info, model);
+    return { model, effort: levels.includes(effort) ? effort : old?.effort || "" };
+  }
+  async function modelsFor(kind, machine) {
+    const agy = kind === "agy" || kind === "antigravity";
+    if (agy) kind = "agy";
+    const key = kind + "@" + (machine || "");
+    if (!modelInfo[key] || Date.now() >= modelInfo[key].expires) {
+      const q = new URLSearchParams({ kind });
+      if (machine) q.set("machine", machine);
+      const entry = { expires: Date.now() + 600000 };
+      entry.data = api("/api/models?" + q).then(info => agy ? agyCatalog(info) : info).catch(() => {
+        entry.expires = Date.now() + 10000;
+        return { models: [], efforts: [] };
+      });
+      modelInfo[key] = entry;
+    }
+    return modelInfo[key].data;
+  }
+  // Remember last selected model & effort per agent@machine across reloads.
+  const modelMemKey = (kind, machine) => (kind === "antigravity" ? "agy" : kind || "claude") + "@" + (machine || "");
+  const getSavedModel = (kind, machine) => store.get("lastModel", {})[modelMemKey(kind, machine)] || null;
+  const saveLastModel = (kind, machine, model, effort) => {
+    const map = { ...(store.get("lastModel", {}) || {}) };
+    map[modelMemKey(kind, machine)] = { model: model || "", effort: effort || "" };
+    store.set("lastModel", map);
+  };
+
+  // Inline header quick-switcher for Collie's own computer / agent / model / effort.
+  async function toggleRouterPop(forceOpen) {
+    const pop = $("#router-pop"), btn = $("#router-cfg-btn");
+    if (!pop) return;
+    const open = forceOpen === undefined ? pop.hidden : !!forceOpen;
+    pop.hidden = !open;
+    btn?.classList.toggle("open", open);
+    if (!open) return;
+    const f = $("#router-quick-form");
+    let s;
+    try { s = (await api("/api/super/settings")).settings; }
+    catch (err) { toast(err.message, "attn"); pop.hidden = true; btn?.classList.remove("open"); return; }
+    const ms = runnableMachines(s.router_machine || "");
+    const mWrap = $("#rq-machine-wrap");
+    const showM = ms.length > 1 || (state.machines || []).some((m) => !m.local);
+    mWrap.hidden = !showM;
+    $(".rp-grid", f)?.classList.toggle("three", !showM);
+    f.router_machine.innerHTML = `<option value="" data-sub="优先选装了对应 agent 的在线电脑" ${!(s.router_machine || "") ? "selected" : ""}>自动选择</option>` +
+      ms.map((m) => `<option value="${esc(m.id)}" data-os="${osKey(m.os)}" data-sub="${esc(m.local ? "hub" : m.os || "")}" ${m.id === (s.router_machine || "") ? "selected" : ""}>${esc(m.name)}</option>`).join("");
+    const fillQuickKinds = () => {
+      const selM = f.router_machine.value;
+      const have = selM ? ms.find((m) => m.id === selM)?.agents
+        : ms.length ? [...new Set(ms.flatMap((m) => Array.isArray(m.agents) ? m.agents : ["claude", "codex", "agy"]))] : null;
+      const curK = f.router_kind.dataset.init ? f.router_kind.value : (s.router_kind || "claude");
+      f.router_kind.dataset.init = "1";
+      f.router_kind.innerHTML = [["claude", "Claude", "claude"], ["codex", "Codex", "codex"], ["antigravity", "Antigravity", "agy"]].map(([k, l, g]) => {
+        const missing = Array.isArray(have) && !have.includes(g);
+        return `<option value="${k}" data-glyph="${g}" ${missing ? 'data-sub="所选电脑未安装"' : ""} ${missing && k !== curK ? "disabled" : ""} ${k === curK ? "selected" : ""}>${l}</option>`;
+      }).join("");
+      if (f.router_kind.selectedOptions[0]?.disabled) {
+        const okOpt = [...f.router_kind.options].find((o) => !o.disabled);
+        if (okOpt) f.router_kind.value = okOpt.value;
+      }
+      syncPick(f.router_kind);
+    };
+    delete f.router_kind.dataset.init;
+    fillQuickKinds();
+    f.router_model.dataset.value = s.router_model || "";
+    f.router_effort.dataset.value = s.router_effort || "";
+    enhance(f.router_machine); enhance(f.router_kind); enhance(f.router_model); enhance(f.router_effort);
+    syncPick(f.router_machine); syncPick(f.router_kind);
+    await fillModels(f, "router");
+    syncPick(f.router_model); syncPick(f.router_effort);
+    if (!f._rqBound) {
+      f._rqBound = true;
+      f.router_machine.addEventListener("change", async () => { fillQuickKinds(); await fillModels(f, "router"); syncPick(f.router_model); syncPick(f.router_effort); });
+      f.router_kind.addEventListener("change", async () => {
+        const saved = getSavedModel(f.router_kind.value, f.router_machine.value);
+        f.router_model.dataset.value = saved?.model || "";
+        f.router_effort.dataset.value = saved?.effort || "";
+        await fillModels(f, "router");
+        syncPick(f.router_model); syncPick(f.router_effort);
+      });
+      f.router_model.addEventListener("change", () => setTimeout(() => { syncPick(f.router_model); syncPick(f.router_effort); }, 0));
+    }
+  }
+  $("#router-cfg-btn")?.addEventListener("click", () => toggleRouterPop());
+  $("#router-model")?.addEventListener("click", (e) => { if (!e.target.closest("[data-act]")) toggleRouterPop(); });
+  $("#rq-cancel")?.addEventListener("click", () => toggleRouterPop(false));
+  document.addEventListener("mousedown", (e) => {
+    const pop = $("#router-pop");
+    if (!pop || pop.hidden || pickOpen) return;
+    if (!e.target.closest(".rp-card, #router-cfg-btn, #router-model, .pick-pop, [data-act='router-cfg']")) toggleRouterPop(false);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("#router-pop")?.hidden && !pickOpen) toggleRouterPop(false);
+  });
+  $("#router-quick-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const f = e.target, btn = $("#rq-save");
+    btn.disabled = true; btn.textContent = "保存中…";
+    try {
+      const cur = (await api("/api/super/settings")).settings;
+      const rModel = f.router_model.value === "__custom" ? "" : f.router_model.value;
+      const rEffort = f.router_effort.value;
+      const next = {
+        ...cur,
+        router_machine: f.router_machine.value,
+        router_kind: f.router_kind.value,
+        router_model: rModel,
+        router_effort: rEffort,
+      };
+      if (f.sync_worker.checked) {
+        next.worker_kind = f.router_kind.value;
+        next.worker_model = rModel;
+        next.worker_effort = rEffort;
+        if (f.router_machine.value) next.worker_machine = f.router_machine.value;
+        target = null;
+        store.set("dispatchTarget", null);
+      }
+      saveLastModel(f.router_kind.value, f.router_machine.value, rModel, rEffort);
+      const shouldRestart = !!(sup.router?.alive || sup.router?.status === "failed");
+      const res = await api("/api/super/settings", { body: { settings: next, restart: shouldRestart } });
+      sup.router = { ...sup.router, kind: next.router_kind, machine: next.router_machine || sup.router?.machine || "", model: next.router_model, effort: next.router_effort, pending: false };
+      $("#router-model")._key = "";
+      renderSuper(true);
+      renderTarget(true);
+      toggleRouterPop(false);
+      toast(res.restarted ? "已切换，Collie 正在用新配置重启" : "已切换 Collie 的模型配置");
+    } catch (err) { toast(err.message, "attn"); }
+    finally { btn.disabled = false; btn.textContent = "保存并生效"; }
+  });
+
+  // "执行任务": where dispatched work runs. Remembers your last chosen computer,
+  // agent, model, and effort across reloads, falling back to 自动化 → 设置 defaults.
+  // Clear any legacy sticky dispatchTarget from earlier versions: Collie's
+  // composer now defaults to automatic routing ("自动派活"), and manual choices
+  // apply only to the single outgoing message before resetting back to Auto.
+  store.set("dispatchTarget", null);
+  let overrideOpen = false, target = null, targetDefault = null;
+  let chipSeq = 0;
+
+  function resolveSuperUploadMachine(draftText = "") {
+    if (overrideOpen && target?.machine) {
+      return target.machine === "local" ? "" : target.machine;
+    }
+    const low = String(draftText || "").trim().toLowerCase();
+    if (low) {
+      const hit = (state.projects || []).find((p) => {
+        const nm = String(p.name || "").trim();
+        if (!nm || nm === "主目录" || nm.length < 2) return false;
+        if (!low.includes(nm.toLowerCase())) return false;
+        const mObj = (state.machines || []).find((m) => m.id === (p.machine || ""));
+        return !p.machine || mObj?.online;
+      });
+      if (hit) return hit.machine || "";
+    }
+    return sup.router?.machine || targetDefault?.machine || preferredWorkMachine("") || "";
+  }
+
+  async function renderTarget(fresh) {
+    if (!targetDefault || fresh) {
+      try {
+        const s = (await api("/api/super/settings")).settings;
+        targetDefault = { machine: s.worker_machine || "", kind: s.worker_kind === "antigravity" ? "agy" : s.worker_kind || "claude", model: s.worker_model || "", effort: s.worker_effort || "" };
+      } catch { targetDefault ||= { machine: "", kind: "claude", model: "", effort: "" }; }
+    }
+    const autoPill = $("#t-auto-pill"), labelEl = $("#cbar-label"), resetBtn = $("#t-reset");
+    const mSel = $("#t-machine"), kSel = $("#t-kind"), modSel = $("#t-model"), effSel = $("#t-effort");
+    if (!mSel || !kSel || !modSel || !effSel) return;
+
+    if (!overrideOpen) {
+      if (autoPill) autoPill.hidden = false;
+      if (labelEl) labelEl.hidden = true;
+      if (resetBtn) resetBtn.hidden = true;
+      for (const s of [mSel, kSel, modSel, effSel]) { s.hidden = true; syncPick(s); }
+      return;
+    }
+
+    if (autoPill) autoPill.hidden = true;
+    if (labelEl) labelEl.hidden = false;
+    if (resetBtn) resetBtn.hidden = false;
+
+    const cur = target || { machine: "", kind: "", model: "", effort: "" };
+    let ms = runnableMachines(cur.machine === "local" ? "" : cur.machine);
+    if (!ms.length) ms = state.machines || [{ id: "", name: "本机", local: true }];
+
+    const fill = (sel, html) => { if (sel._html !== html) { sel._html = html; sel.innerHTML = html; } };
+    const mVal = cur.machine || "";
+    let mHtml = `<option value="" data-short="自动电脑" data-sub="按涉及的项目或当前在线电脑自动判断" ${mVal === "" ? "selected" : ""}>自动选择电脑</option>`;
+    mHtml += ms.map((m) => {
+      const val = m.local ? "local" : m.id;
+      const sub = [m.local ? "hub" : m.os || "", m.id === targetDefault.machine ? "默认偏好" : ""].filter(Boolean).join(" · ");
+      return `<option value="${esc(val)}" data-os="${osKey(m.os)}" data-short="${esc(m.name)}" data-sub="${esc(sub)}" ${val === mVal ? "selected" : ""}>${esc(m.name)}</option>`;
+    }).join("");
+    fill(mSel, mHtml);
+    mSel.value = mVal;
+    mSel.hidden = false;
+    syncPick(mSel);
+    mSel._pick?.classList.toggle("changed", Boolean(mVal));
+
+    const pickedMObj = mVal ? ms.find((m) => (m.local ? "local" : m.id) === mVal) : null;
+    const have = pickedMObj?.agents;
+    let kVal = cur.kind || "";
+    if (kVal && Array.isArray(have) && have.length && !have.includes(kVal)) {
+      kVal = "";
+      cur.kind = "";
+      cur.model = "";
+      cur.effort = "";
+    }
+    let kHtml = `<option value="" data-short="自动 Agent" data-sub="按项目配置或默认偏好自动选择" ${kVal === "" ? "selected" : ""}>自动选择 Agent</option>`;
+    kHtml += [["codex", "Codex"], ["claude", "Claude"], ["agy", "Antigravity"]].map(([k, l]) => {
+      const missing = Array.isArray(have) && !have.includes(k);
+      const sub = [missing ? "该电脑未安装" : "", k === targetDefault.kind ? "默认偏好" : ""].filter(Boolean).join(" · ");
+      return `<option value="${k}" data-glyph="${k}" data-short="${KIND_LABEL[k]}" ${sub ? `data-sub="${esc(sub)}"` : ""} ${missing ? "disabled" : ""} ${k === kVal ? "selected" : ""}>${l}</option>`;
+    }).join("");
+    fill(kSel, kHtml);
+    kSel.value = kVal;
+    kSel.hidden = false;
+    syncPick(kSel);
+    kSel._pick?.classList.toggle("changed", Boolean(kVal));
+
+    renderModelChips(cur);
+  }
+
+  async function renderModelChips(resolvedT) {
+    const seq = ++chipSeq;
+    const modSel = $("#t-model"), effSel = $("#t-effort");
+    if (!modSel || !effSel) return;
+    const t = resolvedT || target || { machine: "", kind: "", model: "", effort: "" };
+    if (!overrideOpen || !t.kind) {
+      modSel.hidden = true; effSel.hidden = true;
+      syncPick(modSel); syncPick(effSel);
+      return;
+    }
+    const queryM = t.machine === "local" ? "" : (t.machine || targetDefault?.machine || preferredWorkMachine("") || "");
+    const info = await modelsFor(t.kind, queryM).catch(() => ({ models: [], efforts: [] }));
+    if (seq !== chipSeq || !overrideOpen || !target?.kind) return;
+    const list = [...(info.models || [])];
+    const { model, effort } = modelChoice(info, t.model, t.effort);
+    if (t === target) Object.assign(target, { model, effort });
+    if (model && !list.some((m) => m.id === model)) list.unshift({ id: model });
+    const short = (id) => id.split("/").pop();
+    const defShort = info.default ? short(info.default) : "默认模型";
+    let html = `<option value="" data-short="${esc(defShort)}" data-sub="${esc(info.default ? "默认（" + info.default + "）" : "使用默认模型")}" ${!model ? "selected" : ""}>默认${info.default ? "（" + esc(short(info.default)) + "）" : ""}</option>`;
+    html += list.map((m) => `<option value="${esc(m.id)}" data-short="${esc(m.label && m.label.length <= 24 ? m.label : short(m.id))}" data-sub="${esc(m.label && m.label !== m.id ? m.id : "")}" ${m.id === model ? "selected" : ""}>${esc(m.label || m.id)}</option>`).join("");
+    if (modSel._html !== html) { modSel._html = html; modSel.innerHTML = html; }
+    modSel.value = model;
+    modSel.hidden = false;
+
+    const effs = effortsFor(info, model);
+    const eff = effs.includes(effort) ? effort : "";
+    const defE = effs.includes(info.default_effort) ? info.default_effort : "";
+    let ehtml = `<option value="" data-short="思考 · ${esc(EFFORT_LABEL[defE] || defE || "默认")}" data-sub="默认思考强度" ${!eff ? "selected" : ""}>默认${defE ? "（" + esc(EFFORT_LABEL[defE] || defE) + "）" : ""}</option>`;
+    ehtml += effs.map((e) => `<option value="${esc(e)}" data-short="思考 · ${esc(EFFORT_LABEL[e] || e)}" data-sub="${esc(e)}" ${e === eff ? "selected" : ""}>${esc(EFFORT_LABEL[e] || e)}</option>`).join("");
+    if (effSel._html !== ehtml) { effSel._html = ehtml; effSel.innerHTML = ehtml; }
+    effSel.value = eff;
+    effSel.hidden = effs.length === 0;
+
+    syncPick(modSel); syncPick(effSel);
+    modSel._pick?.classList.toggle("changed", Boolean(model));
+    effSel._pick?.classList.toggle("changed", Boolean(eff));
+  }
+
+  const pick = (o) => { target = { ...(target || { machine: "", kind: "", model: "", effort: "" }), ...o }; };
+  $("#t-auto-pill")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    overrideOpen = true;
+    target = { machine: "", kind: "", model: "", effort: "" };
+    renderTarget().then(() => {
+      const mSel = $("#t-machine");
+      if (mSel && !mSel.hidden) openPick(mSel);
+    });
+  });
+  $("#t-machine").addEventListener("change", (e) => {
+    pick({ machine: e.target.value });
+    renderTarget();
+  });
+  $("#t-kind").addEventListener("change", (e) => {
+    const k = e.target.value;
+    const m = (target?.machine === "local" ? "" : target?.machine) || "";
+    const mem = k ? getSavedModel(k, m) : null;
+    pick({ kind: k, model: mem?.model || "", effort: mem?.effort || "" });
+    renderTarget();
+  });
+  $("#t-model").addEventListener("change", (e) => {
+    const m = e.target.value;
+    if (target?.kind) {
+      const mach = target.machine === "local" ? "" : (target.machine || "");
+      saveLastModel(target.kind, mach, m, target.effort || "");
+    }
+    pick({ model: m });
+    renderModelChips(target);
+  });
+  $("#t-effort").addEventListener("change", (e) => {
+    const ef = e.target.value;
+    if (target?.kind) {
+      const mach = target.machine === "local" ? "" : (target.machine || "");
+      saveLastModel(target.kind, mach, target.model || "", ef);
+    }
+    pick({ effort: ef });
+    renderModelChips(target);
+  });
+  $("#t-reset")?.addEventListener("click", () => {
+    overrideOpen = false;
+    target = null;
+    renderTarget();
+  });
+
+  // Quoting one of Collie's messages: it rides along with what you send next.
+  let replyTo = null;
+  const setReply = (e) => {
+    replyTo = e ? { entry: e.id, who: "Collie", text: e.text } : null;
+    const box = $("#re-draft");
+    box.hidden = !e;
+    if (e) { $(".re-t", box).textContent = reLine(e.text); $("#super-input").focus(); }
+  };
+  const reLine = (t) => plainLine(t);
+  $("#re-draft button").addEventListener("click", () => setReply(null));
+  document.addEventListener("click", (ev) => {
+    const b = ev.target.closest(".re-btn[data-re]");
+    if (!b) return;
+    const e = chatEntries().find((x) => x.id === b.dataset.re);
+    if (e) setReply(e);
+  });
+
+  async function sendSuper(text, re, restoreRe) {
+    const ov = overrideOpen && target ? { ...target } : null;
+    const sendMachine = ov?.machine || "";
+    const sendKind = ov?.kind || "";
+    const sendModel = sendKind ? (ov?.model || "") : "";
+    const sendEffort = sendKind ? (ov?.effort || "") : "";
+    const hasOverride = Boolean(sendMachine || sendKind || sendModel || sendEffort);
+    // Your message shows at once; the hub's copy takes its place when it arrives.
+    const mine = { id: "", role: "user", text, at: new Date().toISOString(), pending: true, re };
+    pendingSays.push(mine);
+    renderSide();
+    renderSuper(true);
+    let r;
+    try {
+      r = await api("/api/super/say", { body: {
+        text,
+        re: re?.entry || "",
+        machine: sendMachine,
+        kind: sendKind,
+        model: sendModel,
+        effort: sendEffort,
+        override: hasOverride,
+      } });
+    } catch (err) {
+      const idx = pendingSays.indexOf(mine);
+      if (idx >= 0) pendingSays.splice(idx, 1);
+      if (restoreRe && re && !replyTo) setReply(chatEntries().find((x) => x.id === re.entry));
+      renderSide();
+      renderSuper(true);
+      throw err;
+    }
+    // Single-use override: reset back to automatic dispatch right after sending!
+    if (overrideOpen) {
+      overrideOpen = false;
+      target = null;
+      renderTarget();
+    }
+    // The hub's copy may already be here (its push beat the reply): swap now.
+    mine.id = r?.entry || "";
+    if (!mine.id || sup.entries.some((e) => e.id === mine.id)) {
+      const idx = pendingSays.indexOf(mine);
+      if (idx >= 0) pendingSays.splice(idx, 1);
+      renderSide();
+      renderSuper(true);
+    }
+    if (!sup.router?.alive) toast("正在唤醒 Collie…");
+  }
+
+  $("#super-thread").addEventListener("click", async (ev) => {
+    const ack = ev.target.closest(".reply-ack[data-ack]");
+    if (ack) { ev.preventDefault(); dismissPending(ack.dataset.ack); return; }
+    const b = ev.target.closest(".reply-opt[data-opt]");
+    if (!b) return;
+    const grp = b.closest(".reply-opts[data-entry]");
+    if (!grp || grp.dataset.busy) return;
+    grp.dataset.busy = "1";
+    grp.querySelectorAll("button").forEach((x) => { x.disabled = true; });
+    const id = grp.dataset.entry, text = b.dataset.opt;
+    if (replyTo?.entry === id) setReply(null);
+    const e = chatEntries().find((x) => x.id === id);
+    try {
+      await sendSuper(text, e ? { entry: e.id, who: "Collie", text: e.text } : { entry: id, who: "Collie", text: "" }, false);
+    } catch (err) {
+      toast(err.message, "attn");
+    }
+  });
+
+  $("#pending-wrap")?.addEventListener("click", (ev) => {
+    const dis = ev.target.closest("[data-dismiss]");
+    if (dis) { ev.preventDefault(); ev.stopPropagation(); dismissPending(dis.dataset.dismiss); return; }
+    if (ev.target.closest("[data-toggle-pending]")) { ev.preventDefault(); pendingOpen = !pendingOpen; renderPendingBar(); return; }
+    const go = ev.target.closest("[data-goto-pending]");
+    if (go) { ev.preventDefault(); jumpToEntry(go.dataset.gotoPending); }
+  });
+  document.addEventListener("click", (ev) => {
+    const pw = $("#pending-wrap");
+    if (pendingOpen && pw && !ev.target?.closest?.("#pending-wrap")) { pendingOpen = false; renderPendingBar(); }
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && pendingOpen) { pendingOpen = false; renderPendingBar(); }
+  });
+
+  bindComposer($("#super-composer"), $("#super-input"), async (text) => {
+    const re = replyTo;
+    setReply(null);
+    await sendSuper(text, re, true);
+  }, (draftText) => resolveSuperUploadMachine(draftText));
+

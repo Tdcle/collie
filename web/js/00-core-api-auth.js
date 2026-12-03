@@ -1,0 +1,579 @@
+
+  const $ = (s, el = document) => el.querySelector(s);
+  const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+  const store = {
+    get(k, d) { try { const v = localStorage.getItem("collie." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+    set(k, v) { try { localStorage.setItem("collie." + k, JSON.stringify(v)); } catch {} },
+  };
+  const narrow = () => matchMedia("(max-width: 760px)").matches;
+  const AGENT_LABEL = { claude: "Claude Code", codex: "Codex", agy: "Antigravity" };
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const unesc = (s) => String(s ?? "").replace(/&(amp|lt|gt|quot|#39);/g, (_, k) => ({ amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'" }[k] || _));
+  const cleanPath = (p) => String(p || "").replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
+  const tilde = (p, home) => {
+    const s = cleanPath(p);
+    if (!s) return "";
+    const h = cleanPath(home);
+    if (h && s.length >= h.length && s.slice(0, h.length).replace(/\//g, "\\").toLowerCase() === h.replace(/\//g, "\\").toLowerCase() && (!s[h.length] || s[h.length] === "/" || s[h.length] === "\\")) {
+      return "~" + s.slice(h.length);
+    }
+    return s.replace(/^\/Users\/[^/]+|^\/home\/[^/]+|^\/root(?=$|\/)|^[A-Za-z]:[\\/]Users[\\/][^\\/]+/i, "~");
+  };
+  const hhmm = (t) => { const d = new Date(t); return isNaN(d) ? "" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }); };
+  const fmtSize = (n) => n < 1024 ? n + " B" : n < 1 << 20 ? Math.round(n / 1024) + " KB" : (n / 1048576).toFixed(1) + " MB";
+  // 21:52 today, 昨天 18:30, 11月18日 18:30 before that.
+  const sepTime = (t) => {
+    const d = new Date(t), now = new Date(), y = new Date(now - 86400e3);
+    if (d.toDateString() === now.toDateString()) return hhmm(t);
+    if (d.toDateString() === y.toDateString()) return "昨天 " + hhmm(t);
+    return `${d.getMonth() + 1}月${d.getDate()}日 ${hhmm(t)}`;
+  };
+  const fullTime = (t) => new Date(t).toLocaleString([], { year: "numeric", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  const when = (t) => {
+    const d = new Date(t); if (isNaN(d)) return "";
+    const today = new Date().toDateString() === d.toDateString();
+    return today ? hhmm(t) : d.toLocaleDateString([], { month: "numeric", day: "numeric" }) + " " + hhmm(t);
+  };
+
+  // ───────────────────────────── icons & labels (unified 24x24 monochrome icon suite)
+  const GLYPHS = {
+    claude: '<svg viewBox="0 0 24 24"><path d="M12 2.9v5.9M12 15.2v5.9M3.35 9.19l5.61 1.82M15.04 12.99l5.61 1.82M6.65 19.36l3.47-4.77M13.88 9.41l3.47-4.77M17.35 19.36l-3.47-4.77M10.12 9.41 6.65 4.64M3.35 14.81l5.61-1.82M15.04 11.01l5.61-1.82"/></svg>',
+    codex: '<svg viewBox="0 0 24 24"><path d="M12 2.9 19.88 7.45v9.1L12 21.1 4.12 16.55v-9.1Z"/><path d="M12 8.2 15.29 10.1v3.8L12 15.8 8.71 13.9v-3.8Z"/><path d="M12 8.2 19.88 7.45M15.29 10.1 19.88 16.55M15.29 13.9 12 21.1M8.71 13.9 4.12 16.55M8.71 10.1 4.12 7.45M12 8.2V2.9"/></svg>',
+    agy: '<svg viewBox="0 0 24 24"><path d="M12 3.4C15.1 3.4 17.1 12.8 19.9 17.9c.65 1.18-.58 2.25-1.72 1.48C15.7 17.7 14.3 13.9 12 13.9s-3.7 3.8-6.18 5.48c-1.14.77-2.37-.3-1.72-1.48C6.9 12.8 8.9 3.4 12 3.4Z"/></svg>',
+    antigravity: '<svg viewBox="0 0 24 24"><path d="M12 3.4C15.1 3.4 17.1 12.8 19.9 17.9c.65 1.18-.58 2.25-1.72 1.48C15.7 17.7 14.3 13.9 12 13.9s-3.7 3.8-6.18 5.48c-1.14.77-2.37-.3-1.72-1.48C6.9 12.8 8.9 3.4 12 3.4Z"/></svg>',
+    gemini: '<svg viewBox="0 0 24 24"><path d="M12 2.8C12.38 7.82 16.18 11.62 21.2 12 16.18 12.38 12.38 16.18 12 21.2 11.62 16.18 7.82 12.38 2.8 12 7.82 11.62 11.62 7.82 12 2.8Z"/></svg>',
+    folder: '<svg viewBox="0 0 24 24"><path d="M3 6.5A2 2 0 0 1 5 4.5h4.2a2 2 0 0 1 1.56.75l1.18 1.5H19a2 2 0 0 1 2 2v8.75a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>',
+    folderOpen: '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4.2a2 2 0 0 1 1.55.74l1.2 1.51H19a2 2 0 0 1 2 2v1.25H6.6a2 2 0 0 0-1.92 1.45L3 18V7Z"/><path d="M4.68 12.95A2 2 0 0 1 6.6 11.5h13.75a1.3 1.3 0 0 1 1.25 1.66l-1.55 5.4A2 2 0 0 1 18.13 20H4.5a1.3 1.3 0 0 1-1.25-1.66Z"/></svg>',
+    agent: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M9 11h.01M15 11h.01M9 15c1.8 1.3 4.2 1.3 6 0"/></svg>',
+    shell: '<svg viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M7 10l3 2.3L7 14.6M11.5 15h5"/></svg>',
+    collie: '<img src="/icon.svg" alt="" style="width:20px;height:20px">',
+  };
+  const OS_GLYPHS = {
+    mac: '<svg class="svg-fill" viewBox="-1.8 -1.8 27.6 27.6"><path d="M16.365 1.43c0 1.14-.493 2.27-1.177 3.08-.744.9-1.99 1.57-2.987 1.57-.12 0-.23-.02-.3-.03-.01-.06-.04-.22-.04-.39 0-1.15.572-2.27 1.206-2.98.804-.94 2.142-1.64 3.248-1.68.03.13.05.28.05.43zm4.565 15.71c-.03.07-.463 1.58-1.518 3.12-.945 1.34-1.94 2.71-3.43 2.71-1.517 0-1.9-.88-3.63-.88-1.698 0-2.302.91-3.67.91-1.377 0-2.332-1.26-3.428-2.8-1.287-1.82-2.323-4.63-2.323-7.28 0-4.28 2.797-6.55 5.552-6.55 1.448 0 2.675.95 3.6.95.865 0 2.222-1.01 3.902-1.01.613 0 2.886.06 4.374 2.19-.13.09-2.383 1.37-2.383 4.19 0 3.26 2.854 4.42 2.955 4.45z"/></svg>',
+    win: '<svg viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7.3" height="7.3" rx="1.2"/><rect x="13.2" y="3.5" width="7.3" height="7.3" rx="1.2"/><rect x="3.5" y="13.2" width="7.3" height="7.3" rx="1.2"/><rect x="13.2" y="13.2" width="7.3" height="7.3" rx="1.2"/></svg>',
+    linux: '<svg viewBox="0 0 24 24"><rect x="3.2" y="4.2" width="17.6" height="6.6" rx="1.8"/><rect x="3.2" y="13.2" width="17.6" height="6.6" rx="1.8"/><path d="M7.2 7.5h.01M7.2 16.5h.01M11.2 7.5h5.8M11.2 16.5h5.8"/></svg>',
+    relay: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="5" cy="18" r="2"/><circle cx="19" cy="18" r="2"/><path d="M6.7 7.3l3.1 2.7M17.3 7.3l-3.1 2.7M6.7 16.7l3.1-2.7M17.3 16.7l-3.1-2.7"/></svg>',
+  };
+  const osGlyph = (os, relay = false) => relay ? OS_GLYPHS.relay : /^darwin/i.test(os || "") ? OS_GLYPHS.mac : /^windows/i.test(os || "") ? OS_GLYPHS.win : OS_GLYPHS.linux;
+  const KIND_LABEL = { claude: "claude", codex: "codex", agy: "antigravity", antigravity: "antigravity", gemini: "gemini" };
+  const STATUS_LABEL = {
+    idle: "空闲", working: "工作中", waiting: "在等后台任务", blocked: "等你确认", done: "已完成", unknown: "运行中", shell: "终端",
+    asleep: "休眠中", starting: "启动中", gone: "已退出", failed: "启动失败",
+  };
+  const ROUTER = "collie";
+  // Collie is one conversation to the human; the session behind it is an
+  // implementation detail. "done" just means a turn ended: it is idle.
+  const COLLIE_STATUS = { asleep: "休眠中", starting: "正在唤醒", working: "在想…", blocked: "等你确认", failed: "出错了", dreaming: "在做梦…" };
+  const SOURCE_LABEL = { worker: "派出的 agent", chat: "对话", timer: "定时", system: "Collie" };
+  const collieStatus = (s) => COLLIE_STATUS[s] || "空闲";
+  const collieDot = (s) => (s === "done" || s === "unknown" ? "idle" : s === "dreaming" ? "starting" : s || "asleep");
+  const glyph = (v) => v.name === ROUTER ? GLYPHS.collie : !v.is_agent ? GLYPHS.shell : (GLYPHS[v.kind] || GLYPHS.agent);
+
+  // ───────────────────────────── api
+  // A page left open keeps its old code after the hub is updated: when the
+  // hub reports a different web app, offer a reload (once).
+  let webBuild = null;
+  function noteBuild(v) {
+    if (!v) return;
+    if (webBuild === null) { webBuild = v; return; }
+    if (v === webBuild || document.getElementById("update-bar")) return;
+    const bar = document.createElement("button");
+    bar.id = "update-bar"; bar.type = "button";
+    bar.textContent = "Collie 有新版本，点这里刷新";
+    bar.onclick = () => location.reload();
+    document.body.append(bar);
+  }
+  // ───────────────────────────── other hubs
+  // Hubs on networks that can't reach each other (a devbox, a cloud
+  // computer, a Mac mini at home) can all be reached from this browser.
+  // Their sessions join this sidebar with every id tagged "!<key>"; any
+  // request that names a tagged id goes straight to that hub, with its token.
+  let hubs = [];              // [{ key, name, url, token }], kept on this hub
+  const remote = new Map();   // key -> { state, ext, hist, online, es }
+  const tagged = (v, k) => (v || "") + "!" + k;
+  const hubMarks = (h) => ["!" + h.key, "%21" + h.key];
+  const hubOf = (text) => hubs.find((h) => hubMarks(h).some((m) => text.includes(m))) || null;
+  const untag = (text, h) => hubMarks(h).reduce((t, m) => t.split(m).join(""), text);
+  const hubName = (k) => hubs.find((h) => h.key === k)?.name || "";
+  function routeReq(path, body, hub) {
+    const b = body === undefined ? undefined : JSON.stringify(body);
+    const h = hub || hubOf(path + (b || ""));
+    if (!h) return { url: path, body: b, hub: null };
+    return { url: h.url + untag(path, h), body: b && untag(b, h), hub: h };
+  }
+  // Ids in a remote hub's answers get its tag, so follow-up requests route back.
+  function tagIds(v, k, depth = 0) {
+    if (depth > 3 || !v || typeof v !== "object") return v;
+    if (Array.isArray(v)) return v.map((x) => tagIds(x, k, depth + 1));
+    const out = { ...v };
+    for (const f of ["pane_id", "workspace_id"]) if (typeof out[f] === "string" && out[f]) out[f] = tagged(out[f], k);
+    if (typeof out.machine === "string") out.machine = tagged(out.machine, k);
+    for (const [f, x] of Object.entries(out)) if (x && typeof x === "object") out[f] = tagIds(x, k, depth + 1);
+    return out;
+  }
+  async function api(path, opts = {}) {
+    const r = routeReq(path, opts.body, opts.hub);
+    const headers = opts.body ? { "Content-Type": "application/json" } : {};
+    if (r.hub) headers.Authorization = "Bearer " + r.hub.token;
+    const res = await fetch(r.url, {
+      method: opts.body ? "POST" : (opts.method || "GET"),
+      headers, body: r.body,
+      credentials: r.hub ? "omit" : "same-origin",
+    });
+    if (!r.hub) noteBuild(res.headers.get("X-Collie-Web"));
+    let data = {};
+    try { data = await res.json(); } catch {}
+    if (res.status === 401) {
+      if (r.hub) throw new Error(`${r.hub.name} 不认这个浏览器了，在「设备」里重新添加它`);
+      showLogin(); throw new Error("unauthorized");
+    }
+    if (!res.ok) throw new Error(data.error || res.statusText);
+    return r.hub ? tagIds(data, r.hub.key) : data;
+  }
+  // EventSource can't set headers: a remote hub takes its token in the URL.
+  function openES(path, hub) {
+    const r = routeReq(path, undefined, hub);
+    if (!r.hub) return new EventSource(path);
+    return new EventSource(r.url + (r.url.includes("?") ? "&" : "?") + "access_token=" + encodeURIComponent(r.hub.token));
+  }
+  const paneURL = (id, rest) => `/api/panes/${encodeURIComponent(id)}/${rest}`;
+  // ───────────────────────────── pickers
+  // Every <select> keeps its value (forms read it as before) but shows a quiet
+  // button and a menu that matches the app; on a phone the menu is a sheet.
+  // Options may carry data-glyph (agent icon), data-dot (status) and data-sub.
+  const pickPop = document.createElement("div");
+  pickPop.className = "pick-pop"; pickPop.hidden = true; pickPop.setAttribute("role", "listbox");
+  const pickBack = document.createElement("div");
+  pickBack.className = "pick-back"; pickBack.hidden = true;
+  document.body.append(pickBack, pickPop);
+  let pickOpen = null;
+  const optIcon = (o) => o.dataset.glyph ? `<span class="pi">${GLYPHS[o.dataset.glyph] || ""}</span>`
+    : o.dataset.os ? `<span class="pi">${OS_GLYPHS[o.dataset.os] || ""}</span>`
+    : o.dataset.dot ? `<span class="pi"><span class="dot ${esc(o.dataset.dot)}"></span></span>` : "";
+  function syncPick(sel) {
+    const b = sel._pick;
+    if (!b) return;
+    const o = sel.selectedOptions[0];
+    b.querySelector(".pv").innerHTML = o ? optIcon(o) + `<span class="pt">${esc(o.dataset.short || o.textContent)}</span>` : "";
+    b.disabled = sel.disabled;
+    b.hidden = sel.hidden || (sel.dataset.pick === "chip" && !o);
+  }
+  function enhance(sel) {
+    if (sel._pick || "native" in sel.dataset) return;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "pick" + (sel.dataset.pick ? " " + sel.dataset.pick : "");
+    if (sel.title) b.title = sel.title;
+    b.setAttribute("aria-haspopup", "listbox");
+    b.innerHTML = `<span class="pv"></span><svg class="pc" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg>`;
+    sel._pick = b;
+    sel.classList.add("picked");
+    sel.tabIndex = -1;
+    sel.after(b);
+    b.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); pickOpen === sel ? closePick() : openPick(sel); });
+    b.addEventListener("keydown", (e) => {
+      if ((e.key === "ArrowDown" || e.key === "ArrowUp") && pickOpen !== sel) { e.preventDefault(); openPick(sel); }
+    });
+    syncPick(sel);
+  }
+  function openPick(sel) {
+    closePick();
+    pickOpen = sel;
+    // A modal <dialog> sits in the top layer, above any z-index: the menu has
+    // to live inside it to show.
+    const host = sel.closest("dialog[open]") || document.body;
+    if (pickPop.parentNode !== host) host.append(pickBack, pickPop);
+    const row = (o) => `<button type="button" class="po${o.selected ? " on" : ""}" role="option" data-v="${esc(o.value)}" ${o.disabled ? "disabled" : ""}>
+      ${optIcon(o)}<span class="pl"><span>${esc(o.textContent)}</span>${o.dataset.sub ? `<small>${esc(o.dataset.sub)}</small>` : ""}</span>
+      <svg class="ck" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></button>`;
+    let html = sel.dataset.title ? `<div class="ph">${esc(sel.dataset.title)}</div>` : "";
+    for (const c of sel.children) {
+      html += c.tagName === "OPTGROUP" ? `<div class="ph">${esc(c.label)}</div>` + [...c.children].map(row).join("") : row(c);
+    }
+    pickPop.innerHTML = html;
+    const sheet = narrow();
+    pickPop.classList.toggle("sheet", sheet);
+    pickBack.hidden = !sheet;
+    pickPop.hidden = false;
+    sel._pick.setAttribute("aria-expanded", "true");
+    if (sheet) {
+      pickPop.style.cssText = "";
+    } else {
+      const r = sel._pick.getBoundingClientRect();
+      pickPop.style.minWidth = Math.max(r.width, 180) + "px";
+      const w = pickPop.offsetWidth, h = pickPop.offsetHeight;
+      const left = Math.min(Math.max(8, r.left), innerWidth - w - 8);
+      const below = innerHeight - r.bottom - 8;
+      const top = below >= h + 6 || below > r.top ? r.bottom + 6 : r.top - h - 6;
+      pickPop.style.left = left + "px";
+      pickPop.style.top = Math.max(8, top) + "px";
+    }
+    ($(".po.on", pickPop) || $(".po", pickPop))?.focus({ preventScroll: true });
+    $(".po.on", pickPop)?.scrollIntoView({ block: "nearest" });
+  }
+  function closePick(refocus) {
+    if (!pickOpen) return;
+    const sel = pickOpen;
+    pickOpen = null;
+    pickPop.hidden = true;
+    pickBack.hidden = true;
+    sel._pick.setAttribute("aria-expanded", "false");
+    if (refocus) sel._pick.focus({ preventScroll: true });
+  }
+  pickPop.addEventListener("click", (e) => {
+    const o = e.target.closest(".po");
+    if (!o || !pickOpen) return;
+    const sel = pickOpen;
+    closePick(true);
+    if (sel.value === o.dataset.v) return;
+    sel.value = o.dataset.v;
+    syncPick(sel);
+    sel.dispatchEvent(new Event("input", { bubbles: true }));
+    sel.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  pickPop.addEventListener("keydown", (e) => {
+    const items = $$(".po:not([disabled])", pickPop);
+    const i = items.indexOf(document.activeElement);
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      items[(i + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus();
+    } else if (e.key === "Escape" || e.key === "Tab") { e.preventDefault(); closePick(true); }
+  });
+  pickBack.addEventListener("click", () => closePick());
+  document.addEventListener("mousedown", (e) => {
+    if (pickOpen && !pickPop.contains(e.target) && !pickOpen._pick.contains(e.target)) closePick();
+  });
+  addEventListener("resize", () => closePick());
+  document.addEventListener("scroll", (e) => { if (pickOpen && !pickPop.contains(e.target)) closePick(); }, true);
+  document.addEventListener("change", (e) => { if (e.target.tagName === "SELECT") syncPick(e.target); });
+  new MutationObserver((ms) => {
+    for (const m of ms) {
+      for (const n of m.addedNodes) {
+        if (n.nodeType !== 1) continue;
+        if (n.tagName === "SELECT") enhance(n); else n.querySelectorAll?.("select").forEach(enhance);
+      }
+      const s = m.target.closest?.("select");
+      if (s) syncPick(s);
+    }
+  }).observe(document.body, { childList: true, subtree: true });
+  $$("select").forEach(enhance);
+
+
+  function toast(msg, kind = "") {
+    const t = document.createElement("div");
+    t.className = "toast " + kind;
+    t.textContent = msg;
+    $("#toasts").append(t);
+    setTimeout(() => t.remove(), kind === "attn" ? 5000 : 2600);
+  }
+
+  // ───────────────────────────── auth
+  function showLogin() {
+    $("#app").hidden = true;
+    $("#login").hidden = false;
+    setTimeout(() => $("#login-token").focus(), 50);
+  }
+  async function login(token) {
+    const res = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token }) });
+    if (!res.ok) throw new Error("bad token");
+  }
+  // A name the hub shows in its device list, e.g. "iPhone · Safari".
+  function deviceName() {
+    const ua = navigator.userAgent;
+    const dev = /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Android/.test(ua) ? "Android"
+      : /Macintosh/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows" : /Linux/.test(ua) ? "Linux" : "设备";
+    const br = /EdgA?\//.test(ua) ? "Edge" : /Chrome\//.test(ua) ? "Chrome" : /Firefox\//.test(ua) ? "Firefox" : /Safari\//.test(ua) ? "Safari" : "浏览器";
+    return `${dev} · ${br}`;
+  }
+  async function pair(code) {
+    const res = await fetch("/api/pair", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code, kind: "browser", name: deviceName() }) });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || "配对失败");
+  }
+  $("#login-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("#login-error").textContent = "";
+    const v = $("#login-token").value.trim();
+    try {
+      if (/^[A-Z2-7]{8}$/i.test(v)) await pair(v); else await login(v);
+      boot();
+    } catch (err) { $("#login-error").textContent = /^[A-Z2-7]{8}$/i.test(v) ? err.message : "令牌不对"; }
+  });
+  $("#logout")?.addEventListener("click", async () => { await fetch("/api/logout", { method: "POST" }); location.reload(); });
+
+  // ───────────────────────────── live state
+  let state = { ok: false, agents: [], shells: [] };
+  let localState = state;     // this hub's own; state adds the other hubs'
+  function tagState(s, h, online) {
+    const k = h.key;
+    const fix = (a) => ({ ...a, hub: k, pane_id: tagged(a.pane_id, k), machine: tagged(a.machine, k),
+      workspace_id: a.workspace_id ? tagged(a.workspace_id, k) : a.workspace_id,
+      // Each hub has its own Collie; only this hub's is "Collie" here.
+      ...(a.name === ROUTER ? { name: "Collie · " + h.name, topic: "Collie · " + h.name } : {}) });
+    const ms = s.machines && s.machines.length ? s.machines : [{ id: "", name: h.name, local: true, online: s.ok !== false }];
+    const projs = (s.projects || []).map((p) => ({ ...p, id: tagged(p.id, k), machine: tagged(p.machine || "", k), hub: k }));
+    return {
+      agents: (s.agents || []).map(fix), shells: (s.shells || []).map(fix),
+      projects: projs,
+      machines: ms.map((m) => ({ ...m, hub: k, id: tagged(m.id, k), local: false,
+        name: m.local ? h.name : h.name + " · " + m.name,
+        online: online && (m.local ? s.ok !== false : m.online) })),
+    };
+  }
+  function mergedState() {
+    const parts = [...remote.values()].map((r) => r.state).filter(Boolean);
+    if (!parts.length) return localState;
+    const meta = { ...(localState.session_meta || {}) };
+    for (const p of parts) Object.assign(meta, p.session_meta || {});
+    return { ...localState,
+      session_meta: meta,
+      projects: [...(localState.projects || []), ...parts.flatMap((p) => p.projects || [])],
+      agents: [...(localState.agents || []), ...parts.flatMap((p) => p.agents)],
+      shells: [...(localState.shells || []), ...parts.flatMap((p) => p.shells)],
+      machines: [...(localState.machines && localState.machines.length ? localState.machines : [{ id: "", name: "本机", local: true, online: localState.ok }]),
+        ...parts.flatMap((p) => p.machines)] };
+  }
+  function setLocalState(next) { localState = next; state = mergedState(); }
+  function remoteChanged() {
+    const m = mergedState();
+    notifyTransitions(m);
+    state = m;
+    renderSide();
+    if (view === "pane") renderHead();
+  }
+  function connectHub(h) {
+    let r = remote.get(h.key);
+    if (!r) { r = { state: tagState({}, h, false) }; remote.set(h.key, r); }
+    r.es?.close();
+    const es = r.es = openES("/api/events", h);
+    let gone;
+    es.addEventListener("state", (e) => {
+      clearTimeout(gone);
+      r.online = true; r.raw = JSON.parse(e.data);
+      r.state = tagState(r.raw, h, true);
+      remoteChanged();
+    });
+    es.onerror = () => {
+      // A blip reconnects by itself; only a hub that stays away goes grey.
+      clearTimeout(gone);
+      gone = setTimeout(() => { r.online = false; r.state = tagState({ ...(r.raw || {}), agents: [], shells: [] }, h, false); remoteChanged(); }, 8000);
+      if (es.readyState === EventSource.CLOSED && r.es === es) setTimeout(() => { if (r.es === es) connectHub(h); }, 5000);
+    };
+  }
+  async function loadHubs() {
+    try { hubs = (await api("/api/hubs")).hubs || []; } catch { return; }
+    for (const [k, r] of remote) if (!hubs.some((h) => h.key === k)) { r.es?.close(); remote.delete(k); }
+    for (const h of hubs) if (!remote.get(h.key)?.es || remote.get(h.key).url !== h.url) { connectHub(h); remote.get(h.key).url = h.url; }
+    state = mergedState();
+    renderSide();
+  }
+  let sup = { router: { status: "asleep" }, entries: [], workers: [], queued: 0 };
+  let prevStatus = new Map();
+  let view = null;     // "collie" | "auto" | "pane" | null
+  let current = null;  // pane id when view === "pane"
+
+  function connect() {
+    const ev = new EventSource("/api/events");
+    ev.addEventListener("super", (e) => {
+      sup = normSup(JSON.parse(e.data));
+      renderSide();
+      if (view === "collie") renderSuper();
+    });
+    ev.addEventListener("state", (e) => {
+      localState = JSON.parse(e.data);
+      const next = mergedState();
+      notifyTransitions(next);
+      state = next;
+      renderSide();
+      if (view === "pane") renderHead();
+      if (view === "collie") renderSuper();
+    });
+    ev.onopen = () => $("#conn").className = "conn on";
+    ev.onerror = async () => {
+      $("#conn").className = "conn off";
+      try { await api("/api/session"); } catch {}
+      // A restart can answer with an error status, which closes the stream
+      // for good; open a new one or the page silently goes stale.
+      if (ev.readyState === EventSource.CLOSED && liveEv === ev) setTimeout(() => { if (liveEv === ev) connect(); }, 2000);
+    };
+    liveEv = ev;
+  }
+  let liveEv = null;
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && liveEv?.readyState === EventSource.CLOSED) connect();
+    if (!document.hidden) loadExternal();
+  });
+
+  // A finished agent you have open here has been seen: the hub then shows
+  // it as idle everywhere (herdr itself only counts its own terminal).
+  const seenAt = new Map();
+  function markSeen(v) {
+    if (!v || document.hidden || Date.now() - (seenAt.get(v.pane_id) || 0) < 3000) return;
+    if (v.status !== "done" && !(v.kind === "codex" && v.session)) return;
+    seenAt.set(v.pane_id, Date.now());
+    api("/api/seen", { body: { pane: v.pane_id, kind: v.kind || "", machine: v.machine || "", session: v.session || "" } }).catch(() => {});
+  }
+  function markExtSeen(e) {
+    if (!e || e.kind !== "codex" || !e.session || document.hidden) return;
+    if (e.live && e.status === "working") return;
+    const key = "x:" + e.id;
+    if (Date.now() - (seenAt.get(key) || 0) < 3000) return;
+    seenAt.set(key, Date.now());
+    api("/api/seen", { body: { kind: e.kind, machine: e.machine || "", session: e.session } }).catch(() => {});
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (view === "pane" && find(current)) markSeen(find(current));
+    if (view === "ext" && extCur && !extCur.startsWith("h:")) markExtSeen(ext.find((x) => x.id === extCur));
+  });
+
+  function notifyTransitions(next) {
+    for (const a of next.agents) {
+      const before = prevStatus.get(a.pane_id);
+      if (before && before !== a.status) {
+        if (a.status === "blocked") ping(`${title(a)} 需要你确认`, a, "attn");
+        else if (before === "working" && (a.status === "done" || a.status === "idle") && !isWorker(a.name) && a.name !== ROUTER) {
+          ping(`${title(a)} 完成了`, a);
+        }
+      }
+    }
+    prevStatus = new Map(next.agents.map((a) => [a.pane_id, a.status]));
+  }
+
+  function ping(msg, a, kind) {
+    if (a.pane_id !== current || document.hidden) {
+      toast(msg, kind);
+      if (document.hidden && prefs.notify() && "Notification" in window && Notification.permission === "granted") {
+        const n = new Notification("Collie", { body: msg, icon: "/icon.svg", tag: a.pane_id });
+        n.onclick = () => { focus(); location.hash = "#/p/" + encodeURIComponent(a.pane_id); };
+      }
+    }
+  }
+
+  // Tell the hub whether a page of Collie is actively in front of you: it holds
+  // back notifications while you are looking, and pushes as soon as you switch away.
+  let awayTimer = null;
+  const seen = () => {
+    clearTimeout(awayTimer);
+    if (!document.hidden && document.hasFocus()) {
+      api("/api/super/seen", { body: { url: location.origin, away: false } }).catch(() => {});
+    } else {
+      awayTimer = setTimeout(() => {
+        if (document.hidden || !document.hasFocus()) {
+          api("/api/super/seen", { body: { url: location.origin, away: true } }).catch(() => {});
+        }
+      }, 1500);
+    }
+  };
+  setInterval(() => { if (!document.hidden && document.hasFocus()) seen(); }, 30e3);
+  document.addEventListener("visibilitychange", seen);
+  addEventListener("focus", seen);
+  addEventListener("blur", seen);
+
+  function normSup(s) {
+    s.hasPending = Array.isArray(s.pending);
+    s.entries ||= []; s.workers ||= []; s.pending ||= []; s.router ||= { status: "asleep" };
+    return s;
+  }
+  const isWorker = (name) => sup.workers.some((w) => w.name === name && !w.ended);
+  const paneOf = (name) => state.agents.find((a) => a.name === name)?.pane_id;
+  // A worker's status as the sidebar shows it (which knows when it waits on
+  // background work), else as Collie last saw it.
+  const workerStatus = (w) => (!w.ended && state.agents.find((a) => a.name === w.name)?.status) || w.status;
+  const workerBusy = (w) => !w.ended && ["working", "starting", "waiting"].includes(workerStatus(w));
+  const find = (id) => state.agents.find((a) => a.pane_id === id) || state.shells.find((a) => a.pane_id === id);
+  // What to call an agent: the session's own title; a handle like "agy-1" says
+  // nothing, so until there's a title use the folder it works in.
+  const autoName = (n) => /^(claude|codex|agy|antigravity|gemini)-[0-9a-f]+$/i.test(n || "");
+  const base = (p) => cleanPath(p).replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "~";
+  // A cloud Hub with neither herdr nor agents installed is a pure relay server:
+  // don't count it as a runnable computer or offer it as an agent execution target.
+  const isAgentlessHub = (m) => !!(m?.local && !m.online && Array.isArray(m.agents) && m.agents.length === 0);
+  const runnableMachines = (keepId = "") => (state.machines || [{ id: "", name: "本机", local: true, online: state.ok }]).filter((m) => {
+    if (m.hub) return false;
+    if (m.id === keepId && (!isAgentlessHub(m) || !(state.machines || []).some((x) => !x.local))) return true;
+    return m.local ? !isAgentlessHub(m) && m.online !== false : m.online;
+  });
+  // When no workstation has been explicitly selected yet and personal computers
+  // (Mac / Win / Linux nodes) are connected, prefer an online workstation over a
+  // cloud relay Hub (/root).
+  function preferredWorkMachine(explicitId = "") {
+    if (explicitId) return explicitId;
+    const remotes = (state.machines || []).filter((m) => !m.local && !m.hub && m.online);
+    if (!remotes.length) return "";
+    const routerM = sup.router?.machine || "";
+    if (routerM && remotes.some((m) => m.id === routerM)) return routerM;
+    return remotes[0].id;
+  }
+  const normSessKind = (k) => (k === "antigravity" ? "agy" : (k || "").toLowerCase());
+  const canonSessKey = (kind, machine, session) => session ? `s:${normSessKind(kind)}:${machine || ""}:${session}` : "";
+  function getSessMeta(kind, machine, session, fallbackKey) {
+    const map = state.session_meta || {};
+    const ck = canonSessKey(kind, machine, session);
+    const cm = ck && map[ck], fm = fallbackKey && map[fallbackKey];
+    if (cm && fm) return { ...fm, ...cm, project_id: cm.project_id || fm.project_id || "" };
+    return cm || fm || null;
+  }
+  function canonMachinePath(rawPath, machineId) {
+    let s = cleanPath(rawPath).trim();
+    if (!s) return "";
+    const m = (state.machines || []).find((x) => (x.id || "") === (machineId || ""));
+    const home = cleanPath(m?.home || "").replace(/\\/g, "/").replace(/\/+$/, "");
+    s = s.replace(/\\/g, "/");
+    if (home && (s === "~" || s.startsWith("~/"))) {
+      s = home + s.slice(1);
+    }
+    if (s.length > 1 && !/^[A-Za-z]:\/$/.test(s)) s = s.replace(/\/+$/, "");
+    const isWin = /^windows/i.test(m?.os || "") || /^[A-Za-z]:/.test(s);
+    return isWin ? s.toLowerCase() : s;
+  }
+  function projectOfSession(kind, machine, session, cwd, fallbackKey) {
+    const projs = state.projects || [];
+    if (!projs.length) return null;
+    const meta = getSessMeta(kind, machine, session, fallbackKey);
+    if (meta?.project_id === "-") return null;
+    if (meta?.project_id) {
+      const explicit = projs.find((p) => p.id === meta.project_id);
+      if (explicit) return explicit;
+    }
+    const mId = machine || "";
+    const sp = canonMachinePath(cwd, mId);
+    if (!sp) return null;
+    const hp = canonMachinePath("~", mId);
+    let best = null, bestLen = -1;
+    for (const p of projs) {
+      if ((p.machine || "") !== mId) continue;
+      const candidates = [p.cwd, ...(Array.isArray(p.roots) ? p.roots : [])].filter(Boolean);
+      for (const cand of candidates) {
+        const pp = canonMachinePath(cand, mId);
+        if (!pp) continue;
+        const isRootLike = pp === "/" || pp === hp || /^[a-z]:\/?$/i.test(pp);
+        let matched = isRootLike ? sp === pp : (sp === pp || sp.startsWith(pp + "/"));
+        if (!matched && pp.startsWith("~/")) {
+          const rel = pp.slice(1); // "/documents/chatgpt/sfd-net 2"
+          const mHome = /^([a-z]:\/users\/[^/]+|\/users\/[^/]+|\/home\/[^/]+|\/root)(\/.*|$)/i.exec(sp);
+          if (mHome) {
+            const tail = mHome[2] || "";
+            matched = tail === rel || tail.startsWith(rel + "/");
+          }
+        }
+        if (matched && pp.length > bestLen) {
+          best = p;
+          bestLen = pp.length;
+        }
+      }
+    }
+    return best;
+  }
+  const MORE_ICO = '<svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/></svg>';
+  const PLUS_ICO = '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>';
+  const CHEV_RIGHT_ICO = '<svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>';
+
+  function title(v) {
+    if (!v) return "";
+    if (v.name === ROUTER) return "Collie";
+    const meta = getSessMeta(v.kind, v.machine, v.session, "p:" + v.pane_id);
+    if (meta?.title) return meta.title;
+    if (isWorker(v.name)) return v.name;
+    return v.topic || (v.name && !autoName(v.name) ? v.name : base(tilde(v.cwd))) || v.pane_id;
+  }
+

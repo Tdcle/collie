@@ -1,0 +1,1690 @@
+  // ───────────────────────────── panel views (执行轨迹 / 长期记忆 / 定时任务 / 外部触发 / 设置)
+  let traceFilter = store.get("traceFilter", "all"); // "all" | "running" | "attn" | "done"
+  let memTab = store.get("memTab", "active");       // "active" | "notes" | "skills" | "archive"
+  if (!["active", "notes", "skills", "archive"].includes(memTab)) memTab = "active";
+  let memArchOpen = store.get("memArchOpen", true);
+  let memSelNote = "";
+  let memSelSkill = "";
+  let memCreatingNote = false;
+  let memCreatingSkill = false;
+  let memArchiveFilter = "";
+  let memLastData = null;
+  let settingsTab = store.get("settingsTab", "collie"); // "collie" | "local"
+  const expandedTraceCards = new Set();
+  let autoTimer;
+
+  function memTabBadges(r) {
+    if (!r) return {};
+    const files = r.files || [];
+    const upFront = typeof r.up_front === "number" ? r.up_front : (r.loaded || 0);
+    const notesN = files.filter((f) => f.name.startsWith("notes/") && f.name !== "notes/index.md").length;
+    const skillsN = (r.skills || []).length;
+    const archN = (r.dreams?.length || 0) + files.filter((f) => f.name.startsWith("tasks/done/")).length;
+    return {
+      active: kb(upFront),
+      notes: notesN ? String(notesN) : "",
+      skills: skillsN ? String(skillsN) : "",
+      archive: archN ? String(archN) : "",
+    };
+  }
+
+  function renderPanelTabs(which = view, memData = memLastData) {
+    const meta = PANEL_META[which];
+    const tabsBar = $("#panel-tabs-bar"), tabsEl = $("#panel-tabs");
+    if (!tabsBar || !tabsEl) return;
+    if (meta?.tabs) {
+      const cur = meta.cur();
+      const badges = which === "memory" ? memTabBadges(memData) : {};
+      tabsBar.hidden = false;
+      tabsEl.innerHTML = meta.tabs().map(([k, l]) => {
+        const b = badges[k] ? `<span class="tab-cnt">${esc(badges[k])}</span>` : "";
+        return `<button type="button" data-tab="${k}" class="${k === cur ? "on" : ""}">${esc(l)}${b}</button>`;
+      }).join("");
+    } else {
+      tabsBar.hidden = true;
+      tabsEl.innerHTML = "";
+    }
+  }
+
+  const PANEL_META = {
+    trace: {
+      name: "执行轨迹",
+      sub: "还原每次派活从下发、跨机执行、回报到结束的完整任务流转链路",
+      tabs: null,
+    },
+    memory: {
+      name: "长期记忆",
+      sub: "Hub 权威托管 · 跨电脑自动同步的长期指令、按需经验库、自建 Skill 与做梦记录",
+      tabs: () => [["active", "核心预载"], ["notes", "经验笔记"], ["skills", "自建技能"], ["archive", "做梦与归档"]],
+      cur: () => memTab,
+      set: (t) => { memTab = t; store.set("memTab", t); memEditing = false; memCreatingNote = false; memCreatingSkill = false; },
+    },
+    timers: {
+      name: "定时任务",
+      sub: "周期巡检、每日提醒与延后跟进调度",
+      tabs: null,
+    },
+    hooks: {
+      name: "外部触发",
+      sub: "接入 GitHub、飞书等外部 Webhook，并配置免唤醒过滤规则",
+      tabs: null,
+    },
+    settings: {
+      name: "设置",
+      sub: "统一管理 Collie 全局中枢调度与当前设备的界面习惯",
+      tabs: () => [["collie", "Collie 全局配置"], ["local", "本机界面与通知"]],
+      cur: () => settingsTab,
+      set: (t) => { settingsTab = t; store.set("settingsTab", t); },
+    },
+  };
+
+  $("#panel-tabs").addEventListener("click", (e) => {
+    const t = e.target.closest("button")?.dataset.tab;
+    const meta = PANEL_META[view];
+    if (!t || !meta?.tabs) return;
+    meta.set(t);
+    openPanel(view);
+  });
+
+  function openPanel(which = view) {
+    const meta = PANEL_META[which];
+    if (!meta) return;
+    memEditing = false;
+    memCreatingNote = false;
+    memCreatingSkill = false;
+    const panelEl = $("#panel");
+    if (panelEl) panelEl.dataset.panelView = which;
+    const body = $("#panel-body");
+    body._memSig = "";
+    body._traceSig = "";
+    body._timerSig = "";
+    $("#panel-name").textContent = meta.name;
+    $("#panel-sub").textContent = meta.sub;
+    renderPanelTabs(which);
+    clearInterval(autoTimer);
+    loadPanel(which);
+    if (which === "trace") autoTimer = setInterval(() => loadPanel("trace"), 3500);
+    if (which === "memory") autoTimer = setInterval(() => {
+      if (!memEditing && !memCreatingNote && !memCreatingSkill && !document.activeElement?.closest?.(".mem-arch-search")) {
+        loadPanel("memory");
+      }
+    }, 5000);
+    if (which === "timers") autoTimer = setInterval(() => {
+      const f = $("#timer-form");
+      if (!document.activeElement?.closest?.("#timer-form") && !f?.text?.value?.trim() && !(pickOpen && f?.contains(pickOpen))) loadPanel("timers");
+    }, 8000);
+  }
+
+  async function loadPanel(which = view) {
+    const body = $("#panel-body");
+    if (!body || view !== which) return;
+    try {
+      if (which === "trace") {
+        const r = await api("/api/super/triggers");
+        if (view !== "trace") return;
+        const triggers = r.triggers || [], threads = r.threads || [];
+        const sig = traceFilter + "|" + [...expandedTraceCards].join(",") + "|"
+          + JSON.stringify(sup.workers.map((w) => [w.name, workerStatus(w), w.ended, w.last_report, w.report_at]))
+          + "|" + triggers.slice(0, 40).map((t) => t.id + ":" + t.status).join(",");
+        if (sig !== body._traceSig) {
+          body._traceSig = sig;
+          body.innerHTML = traceFlowHTML(triggers, threads);
+        }
+      } else if (which === "memory") {
+        const r = await api("/api/super/memory");
+        if (view !== "memory" || memEditing || memCreatingNote || memCreatingSkill) return;
+        memLastData = r;
+        renderPanelTabs("memory", r);
+        const sig = [memTab, memArchOpen, memSelNote, memSelSkill, memArchiveFilter, JSON.stringify(r), sup.workers.map((w) => w.name + ":" + workerStatus(w)).join()].join("|");
+        if (sig !== body._memSig) {
+          const open = new Set([...body.querySelectorAll("details.mem-fold[open]")].map((d) => d.dataset.path || d.querySelector("summary")?.textContent));
+          const first = !body._memSig;
+          body._memSig = sig;
+          body.innerHTML = memoryHTML(r, memTab);
+          if (!first) body.querySelectorAll("details.mem-fold").forEach((d) => d.open = open.has(d.dataset.path || d.querySelector("summary")?.textContent));
+        }
+      } else if (which === "timers") {
+        const r = await api("/api/super/timers");
+        if (view !== "timers") return;
+        const ts = r.timers || [];
+        sup.timers = ts.filter((t) => t.enabled).length;
+        renderSide();
+        const sig = JSON.stringify(ts.map((t) => [t.id, t.enabled, t.next_run, t.spec, t.text, t.target])) + "|" + sup.workers.filter((w) => !w.ended).map((w) => w.name).join(",");
+        if (sig !== body._timerSig) {
+          body._timerSig = sig;
+          body.innerHTML = timersHTML(ts);
+        }
+      } else if (which === "hooks") {
+        const r = await api("/api/super/settings");
+        if (view !== "hooks") return;
+        body.innerHTML = hooksHTML(r);
+      } else if (which === "settings") {
+        if (settingsTab === "local") {
+          body.innerHTML = prefsHTML();
+        } else {
+          const r = await api("/api/super/settings");
+          if (view !== "settings" || settingsTab !== "collie") return;
+          body.innerHTML = settingsHTML(r);
+          api("/api/super/lark?fresh").then((l) => {
+            const el = $("#lark-who");
+            if (el) el.textContent = l.ready ? `发给 ${l.who || "lark-cli 登录的人"}（以机器人身份）` : `${l.problem}，所以不会发`;
+          }).catch(() => {});
+        }
+      }
+    } catch (err) { body.innerHTML = `<p class="panel-intro">${esc(err.message)}</p>`; }
+  }
+
+  function fmtDur(ms) {
+    if (!(ms > 0)) return "";
+    const s = Math.round(ms / 1000);
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60), rs = s % 60;
+    if (m < 60) return rs ? `${m}m ${rs}s` : `${m}m`;
+    const h = Math.floor(m / 60), rm = m % 60;
+    return rm ? `${h}h ${rm}m` : `${h}h`;
+  }
+
+  function traceFlowHTML(triggers, threads) {
+    // Reconstruct every dispatched worker's full lifecycle from sup.workers + sup.entries + triggers.
+    const workers = [...(sup.workers || [])].sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+    const entriesAsc = [...(sup.entries || [])].sort((a, b) => new Date(a.at) - new Date(b.at));
+    const trigsAsc = [...triggers].sort((a, b) => new Date(a.at) - new Date(b.at));
+
+    const items = workers.map((w) => {
+      const st = workerStatus(w);
+      const createdMs = new Date(w.created_at).getTime();
+      const pane = !w.ended && paneOf(w.name);
+      const past = !pane && workerHist(w.name, w.created_at);
+      const href = pane ? `#/p/${encodeURIComponent(pane)}` : past ? `#/h/${encodeURIComponent(past.id)}` : "";
+      const isBlocked = st === "blocked" || /^BLOCKED:/i.test(w.last_report || "");
+      const isFailed = st === "failed";
+      const isLive = !w.ended && st !== "gone";
+      const isWorking = isLive && (st === "working" || st === "starting" || st === "waiting" || st === "blocked");
+      const hasOkReport = !!(w.last_report && !/^BLOCKED:/i.test(w.last_report));
+
+      // Collect chronological lifecycle steps for this worker.
+      const steps = [];
+      // 1. Triggering user prompt right before spawn (within 5 minutes)
+      const prevUser = [...entriesAsc].reverse().find((e) => e.role === "user" && new Date(e.at).getTime() <= createdMs + 2000 && createdMs - new Date(e.at).getTime() < 5 * 60 * 1000);
+      if (prevUser) {
+        steps.push({ cls: "", tag: "用户发起", text: plainLine(prevUser.text).slice(0, 140), at: prevUser.at });
+      }
+      // 2. Collie spawn step
+      const targetStr = [KIND_LABEL[w.kind] || w.kind, w.model || (w.run && w.run[0]) || "默认模型"].filter(Boolean).join(" · ");
+      steps.push({
+        cls: "spawn",
+        tag: "派发启动",
+        text: `Collie 在 ${w.machine ? machineName(w.machine) : "本机"}（${tilde(w.cwd || "~")}）启动 ${w.name}（${targetStr}）`,
+        at: w.created_at,
+      });
+
+      // 3. Intermediate triggers & events referencing this worker
+      const seenTexts = new Set();
+      let sawReport = false;
+      for (const t of trigsAsc) {
+        const tMs = new Date(t.at).getTime();
+        if (tMs < createdMs - 1000) continue;
+        const related = t.ref === w.name || t.from === w.name || (t.targets || []).includes(w.name);
+        if (!related) continue;
+        let body = String(t.text || "").replace(/^report from [^:]+:\s*/i, "").trim();
+        if (!body || seenTexts.has(body.slice(0, 80))) continue;
+        seenTexts.add(body.slice(0, 80));
+        if (/is BLOCKED on a dialog in its terminal/i.test(body)) {
+          const scrMatch = /Screen:\s*([\s\S]*?)(?:\nChoices:|\nIf the answer follows|$)/i.exec(body);
+          const firstQ = (scrMatch ? scrMatch[1] : "").split("\n").map((l) => l.trim()).find(Boolean) || "终端弹出交互确认提示";
+          steps.push({ cls: "blocked", tag: "终端待确认", text: firstQ, at: t.at });
+        } else if (/^worker\s+\S+\s+exited\b/i.test(body) || /^worker\s+\S+\s+is back\b/i.test(body)) {
+          continue;
+        } else if (t.from === w.name || t.source === "worker") {
+          const blk = /^BLOCKED:/i.test(body);
+          sawReport = true;
+          steps.push({ cls: blk ? "blocked" : "done", tag: blk ? "阻塞上报" : "结果回报", text: body, at: t.at });
+        } else if ((t.targets || []).includes(w.name)) {
+          if (/^You are worker\s/i.test(body)) continue;
+          steps.push({ cls: "spawn", tag: "追加指令", text: body, at: t.at });
+        }
+      }
+
+      // 4. Event entries (e.g., API error, crash, stop) from sup.entries
+      for (const e of entriesAsc) {
+        if (e.role !== "event" || e.ref !== w.name) continue;
+        const eMs = new Date(e.at).getTime();
+        if (eMs < createdMs - 1000) continue;
+        if (/^派出\s/.test(e.text)) continue;
+        const clean = e.text.trim();
+        if (sawReport && /回报[:：]/.test(clean)) continue;
+        if (/等你确认$/.test(clean) && steps.some((s) => s.tag === "终端待确认")) continue;
+        if (seenTexts.has(clean.slice(0, 80))) continue;
+        seenTexts.add(clean.slice(0, 80));
+        const isBlkTxt = /\bBLOCKED:/i.test(clean);
+        const cls = e.tone === "error" ? "err" : (e.tone === "blocked" || isBlkTxt) ? "blocked" : /回报/.test(clean) ? "done" : "";
+        const tag = e.tone === "error" ? "运行异常" : e.tone === "blocked" ? "等待确认" : /已停止/.test(clean) ? "停止回收" : isBlkTxt ? "阻塞上报" : /回报/.test(clean) ? "结果回报" : "状态流转";
+        if (/回报/.test(clean)) sawReport = true;
+        steps.push({ cls, tag, text: clean.replace(new RegExp("^" + w.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\s*回报[:：]\\s*"), ""), at: e.at });
+      }
+
+      // Fallback if last_report wasn't already captured from triggers/events
+      if (w.last_report && !sawReport && !seenTexts.has(w.last_report.trim().slice(0, 80))) {
+        const blk = /^BLOCKED:/i.test(w.last_report);
+        steps.push({ cls: blk ? "blocked" : "done", tag: blk ? "阻塞上报" : "结果回报", text: w.last_report.trim(), at: w.report_at && !w.report_at.startsWith("0001") ? w.report_at : w.created_at });
+      }
+
+      if (isWorking) {
+        steps.push({ cls: st === "blocked" ? "blocked" : "work", tag: STATUS_LABEL[st] || "执行中", text: st === "blocked" ? "正在等待确认或外部输入…" : "正在目标电脑上执行…", at: new Date().toISOString(), live: true });
+      } else if (isLive) {
+        steps.push({ cls: "done", tag: "驻留待命", text: "本轮任务已跑完，会话仍在后台待命（可继续追问或点右上角停止回收）", at: new Date().toISOString(), live: true });
+      }
+
+      steps.sort((a, b) => new Date(a.at) - new Date(b.at));
+      const endMs = isWorking ? Date.now() : Math.max(createdMs, ...steps.filter((s) => !s.live).map((s) => new Date(s.at).getTime()).filter((n) => !isNaN(n)));
+      const dur = fmtDur(endMs - createdMs);
+      const bucket = isWorking ? "running" : (isBlocked || isFailed) ? "attn" : "done";
+      const badgeCls = isWorking ? "queued" : (isBlocked || isFailed) ? "candidate" : hasOkReport ? "" : "ignored";
+      const badgeTxt = isWorking ? (STATUS_LABEL[st] || "执行中") : isFailed ? "执行异常" : isBlocked ? "阻塞结项" : isLive ? "已完成 · 待命" : hasOkReport ? "已回报结项" : "已结束";
+
+      return { w, st, href, steps, dur, bucket, isLive, isWorking, isBlocked, isFailed, badgeCls, badgeTxt };
+    });
+
+    const counts = {
+      all: items.length,
+      running: items.filter((x) => x.bucket === "running").length,
+      attn: items.filter((x) => x.bucket === "attn").length,
+      done: items.filter((x) => x.bucket === "done").length,
+    };
+    const shown = traceFilter === "all" ? items : items.filter((x) => x.bucket === traceFilter);
+    const customSubs = threads.filter((th) => th.subscribers?.length);
+
+    return `
+      <div class="trace-stats">
+        <button type="button" class="trace-stat ${traceFilter === "all" ? "on" : ""}" data-tf="all">
+          <span class="ts-num">${counts.all}</span><span class="ts-lab">全部任务轨迹</span>
+        </button>
+        <button type="button" class="trace-stat running ${traceFilter === "running" ? "on" : ""}" data-tf="running">
+          <span class="ts-num">${counts.running}</span><span class="ts-lab"><span class="dot working"></span>正在执行</span>
+        </button>
+        <button type="button" class="trace-stat attn ${traceFilter === "attn" ? "on" : ""}" data-tf="attn">
+          <span class="ts-num">${counts.attn}</span><span class="ts-lab"><span class="dot blocked"></span>异常 / 曾受阻</span>
+        </button>
+        <button type="button" class="trace-stat done ${traceFilter === "done" ? "on" : ""}" data-tf="done">
+          <span class="ts-num">${counts.done}</span><span class="ts-lab"><span class="dot idle"></span>已结项</span>
+        </button>
+      </div>
+      ${customSubs.length ? `<div class="card"><div class="card-h">活跃直连路由（外部会话绑定）</div><ul class="rows">${customSubs.map((th) => `<li class="row"><span class="badge queued">直达</span><div><div class="meta"><b>${esc(th.id)}</b><span>后续消息直达 → ${esc(th.subscribers.join(", "))}</span></div></div><span class="right">${when(th.last_at)}</span></li>`).join("")}</ul></div>` : ""}
+      <div class="trace-list">
+        ${shown.length ? shown.map(({ w, href, steps, dur, isLive, isWorking, isBlocked, isFailed, badgeCls, badgeTxt }) => {
+          const key = w.name + "@" + w.created_at;
+          const exp = expandedTraceCards.has(key);
+          return `<article class="trace-card ${isWorking ? "is-live" : isFailed ? "is-failed" : isBlocked ? "is-blocked" : ""} ${exp ? "expanded" : ""}" data-tc="${esc(key)}">
+            <header class="tc-head">
+              <div class="tc-main">
+                <div class="tc-title-row">
+                  <span class="badge ${badgeCls}">${esc(badgeTxt)}</span>
+                  <span class="tc-name">${esc(w.name)}</span>
+                  <span class="tc-chip">${GLYPHS[w.kind === "antigravity" ? "agy" : w.kind] || ""}<span>${esc(KIND_LABEL[w.kind] || w.kind)}${w.model ? " · " + esc(w.model.split("/").pop()) : ""}</span></span>
+                  <span class="tc-chip">${osGlyph((state.machines || []).find((m) => m.id === (w.machine || ""))?.os)}<span>${esc(w.machine ? machineName(w.machine) : "本机")}</span></span>
+                </div>
+                ${w.task ? `<div class="tc-task" title="点击展开/收起完整任务说明" data-act="tc-toggle">${esc(w.task)}</div>` : ""}
+                <div class="tc-meta">
+                  <span>目录 ${esc(tilde(w.cwd || "~"))}</span>
+                  <span>发起于 ${when(w.created_at)}</span>
+                  ${dur ? `<span>耗时 ${esc(dur)}</span>` : ""}
+                  ${w.thread && w.thread !== "chat:main" ? `<span>来源 ${esc(w.thread)}</span>` : ""}
+                </div>
+              </div>
+              <div class="tc-acts">
+                ${w.task && w.task.length > 90 ? `<button type="button" class="btn ghost small" data-act="tc-toggle">${exp ? "收起指令" : "展开指令"}</button>` : ""}
+                ${href ? `<a class="btn small" href="${href}">${isLive ? "查看实时对话 →" : "查看对话记录 →"}</a>` : ""}
+                ${isLive ? `<button type="button" class="btn ghost small" data-stop-worker="${esc(w.name)}">停止</button>` : ""}
+              </div>
+            </header>
+            <div class="tc-steps">
+              ${steps.map((s) => `<div class="tc-step ${s.cls || ""}">
+                <span class="s-dot"></span>
+                <span class="s-tag">${esc(s.tag)}</span>
+                <div class="s-body">${esc(s.text)}</div>
+                <span class="s-time">${s.live ? "当前" : when(s.at)}</span>
+              </div>`).join("")}
+            </div>
+          </article>`;
+        }).join("") : `<div class="card"><div class="empty-state"><span class="es-ico"><svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.2"/><circle cx="18" cy="12" r="2.2"/><circle cx="6" cy="18" r="2.2"/><path d="M8.2 6h4.3a3.5 3.5 0 0 1 3.5 3.5v.3M15.8 13.8v.7a3.5 3.5 0 0 1-3.5 3.5H8.2"/></svg></span><b>${items.length ? "当前筛选条件下暂无任务轨迹" : "还没有派发过跨机任务"}</b><span>${items.length ? "点击上方「全部任务轨迹」查看所有历史记录。" : "在「和 Collie 对话」中交代任务，这里会实时还原从拆解派发、跨机执行到结项回报的完整链路。"}</span></div></div>`}
+      </div>`;
+  }
+
+  // ───────────────────────────── memory: what Collie keeps between sessions
+  let memEditing = false;
+  const kb = (n) => (n / 1024).toFixed(1) + " KB";
+  const dayTime = (t) => {
+    const d = new Date(t), today = new Date().toDateString(), tmr = new Date(Date.now() + 864e5).toDateString();
+    const hm = d.toTimeString().slice(0, 5);
+    return d.toDateString() === today ? "今天 " + hm : d.toDateString() === tmr ? "明天 " + hm : `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
+  };
+  const isDefaultSeedText = (name, text) => {
+    const t = String(text || "").trim();
+    if (name === "instructions.md") return !t || t === "# Instructions from the human";
+    if (name === "notes/index.md") return !t || /^#\s*Notes\s+One line per file in this folder\.?$/i.test(t.replace(/\s+/g, " "));
+    return !t;
+  };
+  function memoryHTML(r, tab = "active") {
+    const files = r.files || [];
+    const skills = r.skills || [];
+    const by = (f) => files.filter(f);
+    const upFront = typeof r.up_front === "number" ? r.up_front : (r.loaded || 0);
+    const msgSize = typeof r.messages_size === "number" ? r.messages_size : Math.max(0, (r.loaded || 0) - (upFront || 0));
+    const budget = Math.max(1, r.budget || 10240);
+    const over = upFront > budget;
+    const bd = r.breakdown || {};
+    const insB = bd.instructions ?? (files.find((f) => f.name === "instructions.md")?.size || 0);
+    const idxB = bd.index ?? (files.find((f) => f.name === "notes/index.md")?.size || 0);
+    const tskB = bd.tasks ?? files.filter((f) => /^tasks\/[^/]+\.md$/.test(f.name)).reduce((s, f) => s + (f.size || 0), 0);
+    const segPct = (b) => Math.min(100, Math.max(b > 0 ? 1.5 : 0, (b / budget) * 100)).toFixed(1);
+
+    const ins = by((f) => f.name === "instructions.md");
+    const tasks = by((f) => /^tasks\/[^/]+\.md$/.test(f.name));
+    const topicNotes = by((f) => f.name.startsWith("notes/") && f.name !== "notes/index.md").sort((a, b) => a.name.localeCompare(b.name));
+    const indexFile = files.find((f) => f.name === "notes/index.md");
+    const done = by((f) => f.name.startsWith("tasks/done/")).sort((a, b) => new Date(b.mod) - new Date(a.mod));
+    const msgs = by((f) => f.name === "messages.md");
+    const legacy = by((f) => f.legacy);
+    const sharedSkillsN = skills.filter((s) => s.scope === "shared").length;
+    const routerSkillsN = skills.length - sharedSkillsN;
+
+    const dreamClock = r.dream_at && r.dream_at !== "off" ? `每日 ${r.dream_at}` : "自动计划已关闭";
+    const dreamSub = r.dreaming
+      ? `<b>正在回顾近期对话并整合记忆…</b> 整理完成后自动恢复，期间发来的消息会安全排队。`
+      : `上次整理：<b>${r.last_dream ? dayTime(r.last_dream) : "尚未执行"}</b> · 下次计划：<b>${r.next_dream ? dayTime(r.next_dream) : dreamClock}</b>`;
+    const firstLine = (t, dflt) => String(t || "").split("\n").filter((l) => !/^\s*#/.test(l)).map((l) => l.replace(/^[>*\-\s]+/, "").replace(/`|\*\*/g, "").trim()).find(Boolean) || dflt;
+    const titleFromMd = (t, fallback) => {
+      const h = String(t || "").split("\n").map((l) => l.trim()).find((l) => /^#+\s+/.test(l));
+      return h ? h.replace(/^#+\s+/, "").trim() : fallback;
+    };
+
+    // Parse notes/index.md lines (`foo.md — summary` or `- foo.md: summary`) for quick descriptions
+    const indexDescMap = new Map();
+    if (indexFile?.text) {
+      for (const raw of indexFile.text.split("\n")) {
+        const m = /^\s*(?:[-*]\s*)?`?([a-zA-Z0-9._/-]+\.md)`?\s*(?:—|–|-|:|：)\s*(.+)$/.exec(raw.trim());
+        if (m) {
+          const k = m[1].startsWith("notes/") ? m[1] : "notes/" + m[1];
+          indexDescMap.set(k, m[2].trim());
+        }
+      }
+    }
+
+    const crew = (f) => {
+      const latest = new Map();
+      for (const w of sup.workers) if (!latest.has(w.name) || new Date(w.created_at) > new Date(latest.get(w.name).created_at)) latest.set(w.name, w);
+      const ws = [...latest.values()].filter((w) => new RegExp(`(^|[^\\w-])${w.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`).test(f.text || ""));
+      if (!ws.length) return "";
+      return `<span class="mem-crew">${ws.map((w) => {
+        const pane = !w.ended && paneOf(w.name), past = !pane && workerHist(w.name, w.created_at);
+        const href = pane ? `#/p/${encodeURIComponent(pane)}` : past ? `#/h/${encodeURIComponent(past.id)}` : "";
+        const st = workerStatus(w);
+        return `<a ${href ? `href="${href}"` : ""} title="${esc((KIND_LABEL[w.kind] || w.kind) + " · " + (STATUS_LABEL[st] || st))}"><span class="dot ${esc(st)}"></span>${esc(w.name)}</a>`;
+      }).join("")}</span>`;
+    };
+    const emptyIcon = '<svg viewBox="0 0 24 24"><path d="M5 4.5A2.5 2.5 0 0 1 7.5 2H19v18H7.5A2.5 2.5 0 0 0 5 22.5z"/><path d="M9 7h6M9 11h6"/></svg>';
+    const skillIcon = '<svg viewBox="0 0 24 24"><path d="M12 2l2.4 5.2L20 9.6l-5.6 2.4L12 17.2 9.6 12 4 9.6l5.6-2.4z"/><path d="M19 15l1.1 2.4L22.5 18.5 20.1 19.6 19 22l-1.1-2.4-2.4-1.1 2.4-1.1z"/></svg>';
+
+    const renderInstructionsMD = (fOrTxt) => {
+      const txt = typeof fOrTxt === "string" ? fOrTxt : fOrTxt?.text;
+      const lines = String(txt || "").split("\n").map((l) => l.trim()).filter((l) => l && !/^#/.test(l));
+      if (!lines.length) return "";
+      const items = lines.map((l) => {
+        const stripped = l.replace(/^[-*]\s+/, "");
+        const inferred = /^\(inferred\)\s*/i.test(stripped) || /（inferred）|\(inferred\)\s*$/i.test(stripped);
+        const clean = stripped.replace(/^\(inferred\)\s*/i, "").replace(/\s*(?:（inferred）|\(inferred\))\s*$/i, "");
+        const tag = inferred ? ` <span class="mem-infer-tag" title="做梦会话从多次对话习惯中自动归纳出的隐性偏好">做梦推断</span>` : "";
+        const inlineHtml = md(clean)
+          .replace(/^<p>([\s\S]*?)<\/p>\s*$/, "$1")
+          .replace(/<code>notes\/([a-zA-Z0-9._-]+\.md)<\/code>/g, (_, fn) =>
+            `<button type="button" class="mem-inline-note" data-mem-jump="notes" data-mem-note="notes/${esc(fn)}">notes/${esc(fn)}</button>`)
+          .replace(/(^|>|[\s（(，、：:])notes\/([a-zA-Z0-9._-]+\.md)/g, (_, pre, fn) =>
+            `${pre}<button type="button" class="mem-inline-note" data-mem-jump="notes" data-mem-note="notes/${esc(fn)}">notes/${esc(fn)}</button>`);
+        return `<li>${inlineHtml}${tag}</li>`;
+      }).join("");
+      return `<ul class="mem-ins-list">${items}</ul>`;
+    };
+
+    const card = (f, o = {}) => {
+      const edit = !f.legacy && o.edit !== false;
+      const seedOnly = isDefaultSeedText(f.name, f.text);
+      const summarySub = seedOnly ? (o.seedHint || "尚未写入内容") : (o.sub ?? firstLine(f.text, ""));
+      const customBody = !seedOnly && o.customView ? o.customView(f) : "";
+      const viewBody = seedOnly
+        ? `<div class="mem-seed-empty"><span>${esc(o.seedDesc || "尚未填写内容。点击右侧按钮即可直接编辑保存。")}</span>${edit ? `<button type="button" class="btn small" data-act="mem-edit">立即填写</button>` : ""}</div>`
+        : (customBody || md(f.text));
+      const delBtn = o.deletable ? `<button type="button" class="btn small danger-ghost" data-act="mem-del" data-del-path="${esc(f.name)}">删除</button>` : "";
+      return `<details class="mem-fold" ${o.open ? "open" : ""} data-path="${esc(f.name)}"><summary>
+          <span class="mono mem-name">${esc(o.label || f.name)}</span><span class="grow">${esc(summarySub)}</span><span class="muted mono" style="font-size:11.5px">${kb(f.size)}</span></summary>
+        <div class="mem-body msg assistant" data-view>${viewBody}</div>
+        ${edit || o.deletable ? `<div class="mem-tools">${o.crew ? crew(f) : ""}<span class="muted grow">${esc(dayTime(f.mod))} 更新</span>${delBtn}${edit ? `<button type="button" class="btn small" data-act="mem-edit">编辑</button>` : ""}</div>` : ""}
+        ${edit ? `<form class="mem-edit" hidden><textarea name="text" spellcheck="false">${esc(f.text)}</textarea>
+          <div class="form-actions"><span class="muted grow">保存至 Hub 主本并自动同步到运行中的 Collie 节点。</span><button type="button" class="btn small" data-act="mem-cancel">取消</button><button class="btn primary small">保存修改</button></div></form>` : ""}
+      </details>`;
+    };
+
+    // ── Top Overview Bento + Architectural Flowchart (shown ONLY on 核心预载 tab) ──
+    const dreamTimeShort = r.dream_at && r.dream_at !== "off" ? r.dream_at : "手动";
+    const overviewHTML = `<div class="mem-bento">
+      <div class="mem-stat-card">
+        <div class="mem-stat-top">
+          <span class="mem-stat-label"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M7 15h4M7 10h10"/></svg>新会话启动预载预算</span>
+          <span class="badge ${over ? "candidate" : "ok"}">${over ? "超出建议值 · 建议做梦精简" : "精简健康"}</span>
+        </div>
+        <div class="mem-meter-row">
+          <span>${kb(upFront)} <small>/ 建议上限 ${kb(budget)}</small></span>
+          <small class="mono" title="所有记忆与自建 Skill 均以 Hub 为权威主本">${esc(tilde(r.dir))}（Hub 主本）</small>
+        </div>
+        <div class="mem-meter seg ${over ? "warn" : ""}">
+          <i class="seg-ins" style="width:${segPct(insB)}%" title="长期指令 ${kb(insB)}"></i>
+          <i class="seg-idx" style="width:${segPct(idxB)}%" title="笔记目录索引 ${kb(idxB)}"></i>
+          <i class="seg-tsk" style="width:${segPct(tskB)}%" title="在途任务 ${kb(tskB)}"></i>
+        </div>
+        <div class="mem-legend">
+          <span><b class="lg-dot ins"></b>指令 ${kb(insB)}</span>
+          <span><b class="lg-dot idx"></b>目录 ${kb(idxB)}</span>
+          <span><b class="lg-dot tsk"></b>在途 ${kb(tskB)}</span>
+          ${msgSize > 0 ? `<span class="lg-sep">·</span><span title="Hub 自动维护最近 10 条回复，独立于 10 KB 预算">另附最近回复 ${kb(msgSize)}</span>` : ""}
+        </div>
+      </div>
+      <div class="mem-stat-card">
+        <div class="mem-stat-top">
+          <span class="mem-stat-label"><svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>夜间记忆整合（做梦）</span>
+          <button type="button" class="btn small" data-act="dream-now" ${r.dreaming ? "disabled" : ""}>${r.dreaming ? "整理中…" : "立即整理记忆"}</button>
+        </div>
+        <div class="mem-stat-sub">${dreamSub}</div>
+        <div class="mem-legend">
+          <span>专题笔记 <b>${topicNotes.length}</b> 篇</span>
+          <span class="lg-sep">·</span>
+          <span>Hub 托管 Skill <b>${skills.length}</b> 个${skills.length ? `（共享 ${sharedSkillsN} / 中枢 ${routerSkillsN}）` : ""}</span>
+          <span class="lg-sep">·</span>
+          <span>已归档任务 <b>${done.length}</b> 项</span>
+        </div>
+      </div>
+    </div>
+
+    <details class="mem-arch-card" ${memArchOpen ? "open" : ""} data-mem-arch>
+      <summary class="mem-arch-head">
+        <span class="mem-arch-title">
+          <svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.2"/><circle cx="18" cy="12" r="2.2"/><circle cx="6" cy="18" r="2.2"/><path d="M8.2 6h4.3a3.5 3.5 0 0 1 3.5 3.5v.3M15.8 13.8v.7a3.5 3.5 0 0 1-3.5 3.5H8.2"/></svg>
+          <b>记忆与 Skill 流转机制</b>
+          <span class="muted">悬停节点看说明 · 点击中间模块可跳转</span>
+        </span>
+        <span class="mem-arch-cue">${memArchOpen ? "收起" : "展开"}</span>
+      </summary>
+      <div class="mem-arch-diagram">
+        <svg class="mem-flow-svg" viewBox="0 0 940 228" role="img" aria-label="长期记忆与 Skill 流转图">
+          <defs>
+            <marker id="mf-arr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+              <path class="mf-head" d="M1,1 L7,4 L1,7 z"/>
+            </marker>
+            <marker id="mf-arr-ok" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+              <path class="mf-head-ok" d="M1,1 L7,4 L1,7 z"/>
+            </marker>
+            <marker id="mf-arr-sig" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+              <path class="mf-head-sig" d="M1,1 L7,4 L1,7 z"/>
+            </marker>
+          </defs>
+
+          <!-- Column Eyebrows -->
+          <text class="mf-eyebrow" x="104" y="20" text-anchor="middle">写入来源</text>
+          <text class="mf-eyebrow" x="472" y="20" text-anchor="middle">HUB 权威分层存储（${esc(tilde(r.dir))}）</text>
+          <text class="mf-eyebrow" x="836" y="20" text-anchor="middle">会话加载端</text>
+
+          <!-- Inbound Manifold Curves (3 -> Hub Junction -> 3 Tiers, zero crossings) -->
+          <path class="mf-wire" d="M180,58 C206,58 206,120 224,120"/>
+          <path class="mf-wire" d="M180,120 H224"/>
+          <path class="mf-wire" d="M180,182 C206,182 206,120 224,120"/>
+          <path class="mf-wire" d="M224,120 C242,120 244,68 265,68" marker-end="url(#mf-arr)"/>
+          <path class="mf-wire" d="M224,120 C242,120 244,126 265,126" marker-end="url(#mf-arr)"/>
+          <path class="mf-wire" d="M224,120 C242,120 244,182 265,182" marker-end="url(#mf-arr)"/>
+          <circle class="mf-junc" cx="224" cy="120" r="3.5"/>
+
+          <!-- Hub Soft Container -->
+          <rect class="mf-hub-wrap" x="252" y="30" width="440" height="184" rx="15"/>
+
+          <!-- Left Column: 3 Minimal Source Pills -->
+          <g class="mf-node" data-mf-title="日常对话与派活（盘中实时写入）" data-mf-tip="并非所有记忆都等做梦才写：平时你说的新规矩当场写入 instructions.md；派发跨轮任务建立 tasks/*.md；子任务跑通的仓库路径与排障命令直接记入 notes/*.md 并更新目录。">
+            <rect class="mf-card" x="28" y="36" width="152" height="44" rx="11"/>
+            <circle class="mf-dot ok" cx="46" cy="58" r="3.5"/>
+            <text class="mf-title" x="58" y="62">日常对话</text>
+            <text class="mf-cap" x="166" y="62" text-anchor="end">实时</text>
+          </g>
+
+          <g class="mf-node" data-mf-title="凌晨做梦整理（collie-dream 离线精炼）" data-mf-tip="每日 ${esc(dreamTimeShort)} 空闲时独立启动 collie-dream 回顾近期对话与命令日志：压缩去重 instructions.md（归纳隐性习惯标为做梦推断）、完结任务归入 tasks/done/、合并笔记，并将重复 ≥3 次的流程提议固化为 Skill。">
+            <rect class="mf-card dream" x="28" y="98" width="152" height="44" rx="11"/>
+            <circle class="mf-dot dream" cx="46" cy="120" r="3.5"/>
+            <text class="mf-title" x="58" y="124">凌晨做梦</text>
+            <text class="mf-cap" x="166" y="124" text-anchor="end">${esc(dreamTimeShort)}</text>
+          </g>
+
+          <g class="mf-node" data-mf-title="Hub 网关自动快照（零 Token 消耗）" data-mf-tip="每当 Collie 发送正式回复，Hub Go 进程会自动把最近 10 条回复摘录覆写到 messages.md（不调用大模型），避免重启或换新会话后失忆重复汇报。">
+            <rect class="mf-card" x="28" y="160" width="152" height="44" rx="11"/>
+            <circle class="mf-dot sig" cx="46" cy="182" r="3.5"/>
+            <text class="mf-title" x="58" y="186">网关快照</text>
+            <text class="mf-cap" x="166" y="186" text-anchor="end">自动</text>
+          </g>
+
+          <!-- Center Hub Tiers -->
+          <g class="mf-node" data-mf-title="第一层：核心预载（当前 ${kb(upFront)} / 上限 ${kb(budget)}）" data-mf-tip="每次 Collie 开启新会话开场必读的全部文件：长期指令 instructions.md (${kb(insB)}) + 笔记目录 notes/index.md (${kb(idxB)}，只读目录不读正文) + 在途任务 tasks/*.md (${kb(tskB)}) + 最近回复 messages.md (${kb(msgSize)}) + 各 Skill 一句话触发条件。">
+            <rect class="mf-card tier1" x="268" y="44" width="408" height="48" rx="11"/>
+            <circle class="mf-dot ok" cx="286" cy="68" r="3.8"/>
+            <text class="mf-title" x="300" y="72">核心预载</text>
+            <text class="mf-cap" x="366" y="72">指令 · 目录 · 在途 · 快照</text>
+            <text class="mf-badge-ok" x="660" y="72" text-anchor="end">${kb(upFront)}</text>
+          </g>
+
+          <g class="mf-node mf-jump" data-mem-jump="notes" data-mf-title="第二层 A：专题经验笔记（共 ${topicNotes.length} 篇 · 点击查看）" data-mf-tip="存放各项目仓库路径、实验口径与机器差异（如 sfd-net.md）。新会话启动不预载正文；聊到对应项目时才顺着 index.md 目录指针精准 Read 所需的那一篇，平时零开销。">
+            <rect class="mf-card tier2" x="268" y="102" width="198" height="48" rx="11"/>
+            <circle class="mf-dot sig" cx="286" cy="126" r="3.5"/>
+            <text class="mf-title" x="300" y="130">经验笔记</text>
+            <text class="mf-cap" x="452" y="130" text-anchor="end">${topicNotes.length} 篇 ↗</text>
+          </g>
+
+          <g class="mf-node mf-jump" data-mem-jump="skills" data-mf-title="第二层 B：自建 Skill（共 ${skills.length} 个 · 点击管理）" data-mf-tip="权威主本保存在 Hub，分两档：①「Collie 中枢自用」仅供主脑调度续派；②「全节点共享」自动分发到各台电脑。启动仅读触发条件，命中场景才展开 SKILL.md 全文。">
+            <rect class="mf-card tier2" x="478" y="102" width="198" height="48" rx="11"/>
+            <circle class="mf-dot sig" cx="496" cy="126" r="3.5"/>
+            <text class="mf-title" x="510" y="130">自建 Skill</text>
+            <text class="mf-cap" x="662" y="130" text-anchor="end">${skills.length} 个 ↗</text>
+          </g>
+
+          <g class="mf-node mf-jump" data-mem-jump="archive" data-mf-title="第三层：做梦日记与历史归档（点击查看）" data-mf-tip="包含历次夜间做梦日记 (dreams/*.md，${r.dreams?.length || 0} 篇) 与已结项历史任务 (tasks/done/*.md，${done.length} 项)。永不注入新会话上下文，不占任何 Token 预算，仅供复盘与做梦对比。">
+            <rect class="mf-card tier3" x="268" y="160" width="408" height="42" rx="10"/>
+            <circle class="mf-dot muted" cx="286" cy="181" r="3.2"/>
+            <text class="mf-title muted" x="300" y="185">做梦与归档</text>
+            <text class="mf-cap" x="378" y="185">日记 · 历史结项</text>
+            <text class="mf-cap" x="660" y="185" text-anchor="end">不加载 ↗</text>
+          </g>
+
+          <!-- Outbound Non-Crossing Curves (Hub -> Consumers) -->
+          <path class="mf-wire-ok" d="M676,68 C714,68 718,70 754,70" marker-end="url(#mf-arr-ok)"/>
+          <text class="mf-edge ok" x="715" y="61" text-anchor="middle">必读</text>
+
+          <path class="mf-wire-dash" d="M676,118 C714,118 718,86 754,86" marker-end="url(#mf-arr-sig)"/>
+          <text class="mf-edge sig" x="715" y="106" text-anchor="middle">按需</text>
+
+          <path class="mf-wire-sig" d="M676,134 C714,134 718,162 754,162" marker-end="url(#mf-arr-sig)"/>
+          <text class="mf-edge sig" x="715" y="156" text-anchor="middle">同步</text>
+
+          <!-- Right Column: 2 Runtime Targets -->
+          <g class="mf-node" data-mf-title="Collie 主脑新会话（Mac / Hub）" data-mf-tip="每次唤醒或上下文轮转重开时，先一次性注入「核心预载」（${kb(upFront)}）；对话中涉及具体项目或续派侧栏时，再按需 Read 对应经验笔记或展开中枢 Skill。">
+            <rect class="mf-card" x="758" y="48" width="154" height="58" rx="12"/>
+            <text class="mf-title" x="776" y="73">Collie 主脑</text>
+            <text class="mf-cap" x="776" y="92">开场预载 + 按需查</text>
+          </g>
+
+          <g class="mf-node" data-mf-title="Mac · Windows 所有会话与 Worker" data-mf-tip="设为「全节点共享」的 Skill 会由 Hub 通过隧道自动同步到所有在线电脑的 ~/.agents/skills、~/.codex/skills 与 ~/.claude/skills（带安全标记，不覆盖本地已有技能），任何会话开箱即用。">
+            <rect class="mf-card" x="758" y="132" width="154" height="58" rx="12"/>
+            <text class="mf-title" x="776" y="157">Mac · Win 节点</text>
+            <text class="mf-cap" x="776" y="176">共享 Skill 下发</text>
+          </g>
+        </svg>
+        <div class="mem-flow-tip" id="mem-flow-tip" hidden></div>
+      </div>
+    </details>`;
+
+    // ── TAB 1: 核心预载 (active) ──
+    if (tab === "active") {
+      const indexInteractiveView = (f) => {
+        const rows = String(f.text || "").split("\n").map((l) => l.trim()).filter((l) => l && !/^#/.test(l));
+        if (!rows.length) return md(f.text);
+        return `<div class="mem-idx-list">${rows.map((line) => {
+          const m = /^(?:[-*]\s*)?`?([a-zA-Z0-9._/-]+\.md)`?\s*(?:—|–|-|:|：)\s*(.+)$/.exec(line);
+          if (!m) return `<div class="mem-idx-row"><span class="mem-idx-desc">${esc(line)}</span></div>`;
+          const fn = m[1].replace(/^notes\//, "");
+          return `<div class="mem-idx-row">
+            <button type="button" class="mono mem-idx-link" data-mem-jump="notes" data-mem-note="notes/${esc(fn)}">${esc(fn)} ↗</button>
+            <span class="mem-idx-desc">${esc(m[2])}</span>
+          </div>`;
+        }).join("")}</div>`;
+      };
+
+      return `${overviewHTML}
+        ${legacy.length ? `<div class="mem-sec"><div class="mem-sec-hd"><h4>旧版单文件记忆</h4><span class="mem-load-pill must">待下次做梦自动迁移</span></div><div class="card">${legacy.map((f) => card(f, { open: true })).join("")}</div></div>` : ""}
+
+        <div class="mem-sec">
+          <div class="mem-sec-hd">
+            <h4>长期指令与偏好</h4>
+            <span class="mem-load-pill must">每次新会话必读</span>
+            <span class="mem-src-pill">你/Collie 实时写入 · 做梦逐条压缩去重</span>
+          </div>
+          <div class="card">${ins.length
+            ? ins.map((f) => card(f, {
+                open: true,
+                label: "instructions.md",
+                sub: "全局行为准则、汇报格式与项目默认路由习惯",
+                customView: renderInstructionsMD,
+                seedHint: "尚未配置偏好指令",
+                seedDesc: "尚未写入长期偏好指令。点击右侧可写下你的常用习惯（如默认语言、代码规范、某类事件的处理原则），Collie 每次开启新会话都会自动遵守。",
+              })).join("")
+            : `<div class="mem-compact-empty">尚未写入长期偏好指令</div>`}</div>
+        </div>
+
+        <div class="mem-sec">
+          <div class="mem-sec-hd">
+            <h4>进行中的跨轮任务</h4>
+            <span class="mem-load-pill must">每次新会话必读</span>
+            <span class="mem-src-pill">派活时自动建立 · 完结后归入 tasks/done/</span>
+          </div>
+          ${tasks.length
+            ? `<div class="card">${tasks.map((f) => card(f, { label: f.name.replace(/^tasks\//, ""), open: true, crew: true, deletable: true })).join("")}</div>`
+            : `<div class="mem-compact-empty"><span class="dot idle"></span><span>当前没有未完结的跨轮在途任务 · 新会话此项预载开销 <b>0 B</b></span></div>`}
+        </div>
+
+        <div class="mem-sec">
+          <div class="mem-sec-hd">
+            <h4>经验笔记总目录</h4>
+            <span class="mem-load-pill must">每次新会话仅读此目录（不预载笔记正文）</span>
+            <span class="mem-src-pill">点击文件名可直达专题笔记</span>
+          </div>
+          <div class="card">${indexFile
+            ? card(indexFile, {
+                open: true,
+                label: "notes/index.md",
+                sub: `共索引 ${topicNotes.length} 篇按需读取的专题经验笔记`,
+                customView: indexInteractiveView,
+                seedHint: "目录索引为空",
+                seedDesc: "当前还没有经验笔记条目。Collie 沉淀新笔记后会自动维护此目录索引。",
+              })
+            : `<div class="mem-compact-empty">暂无目录索引</div>`}</div>
+        </div>
+
+        ${msgs.length ? `<div class="mem-sec">
+          <div class="mem-sec-hd">
+            <h4>最近回复快照</h4>
+            <span class="mem-load-pill must">每次新会话必读（独立计费）</span>
+            <span class="mem-src-pill">Hub 自动实时覆写最近 10 条正式回复，防止换会话重复汇报</span>
+          </div>
+          <div class="card">${msgs.map((f) => card(f, { edit: false, open: false, label: "messages.md", sub: "点击展开查看 Hub 最近自动记录的 10 条主对话回复摘录" })).join("")}</div>
+        </div>` : ""}`;
+    }
+
+    // ── TAB 2: 经验笔记 (notes — 2-column Master-Detail Reader) ──
+    if (tab === "notes") {
+      const allNotes = [...topicNotes, ...(indexFile ? [indexFile] : [])];
+      if (!memSelNote || !allNotes.some((f) => f.name === memSelNote)) {
+        memSelNote = (topicNotes[0] || indexFile || {}).name || "";
+      }
+      const curNote = allNotes.find((f) => f.name === memSelNote) || null;
+      const newNoteCard = memCreatingNote ? `<form class="card mem-create-card" id="mem-new-note-form">
+        <div class="mem-create-hd"><b>新建专题经验笔记</b><span class="muted">保存至 Hub <code>memory/notes/</code> 并自动登记到 <code>index.md</code></span></div>
+        <div class="mem-create-grid">
+          <label><span>文件名标识</span><input type="text" name="slug" placeholder="例如：sfd-deploy 或 gpu-cluster" required pattern="[a-zA-Z0-9._-]+" spellcheck="false"></label>
+          <label><span>一句话目录摘要（写入 index.md）</span><input type="text" name="summary" placeholder="例如：板端 TensorRT 导出命令与常见报错" required></label>
+        </div>
+        <label class="mem-create-full"><span>笔记正文（Markdown）</span><textarea name="text" rows="8" spellcheck="false" placeholder="# 标题\n\n记录可复用的仓库路径、验证命令与踩坑经验…"></textarea></label>
+        <div class="form-actions"><span class="grow"></span><button type="button" class="btn small" data-act="mem-cancel-new-note">取消</button><button class="btn primary small" type="submit">创建笔记</button></div>
+      </form>` : "";
+
+      const splitHTML = allNotes.length ? `<div class="mem-split">
+        <aside class="mem-nav">
+          ${topicNotes.map((f) => {
+            const short = f.name.replace(/^notes\//, "");
+            const desc = indexDescMap.get(f.name) || firstLine(f.text, short);
+            const on = curNote?.name === f.name;
+            return `<button type="button" class="mem-nav-item ${on ? "on" : ""}" data-sel-note="${esc(f.name)}">
+              <div class="mni-top"><span class="mni-title">${esc(titleFromMd(f.text, short.replace(/\.md$/, "")))}</span><span class="mni-size mono">${kb(f.size)}</span></div>
+              <div class="mni-file mono">${esc(short)}</div>
+              <div class="mni-sub">${esc(desc)}</div>
+            </button>`;
+          }).join("")}
+          ${indexFile ? `<button type="button" class="mem-nav-item is-index ${curNote?.name === "notes/index.md" ? "on" : ""}" data-sel-note="notes/index.md">
+            <div class="mni-top"><span class="mni-title">目录总索引</span><span class="mem-load-pill must">启动预载</span></div>
+            <div class="mni-file mono">index.md · ${kb(indexFile.size)}</div>
+          </button>` : ""}
+        </aside>
+        <div class="card mem-reader" ${curNote ? `data-path="${esc(curNote.name)}"` : ""}>
+          ${curNote ? `
+            <div class="mem-reader-hd">
+              <div class="mrh-main">
+                <div class="mrh-title-row">
+                  <h3>${esc(titleFromMd(curNote.text, curNote.name.replace(/^notes\//, "")))}</h3>
+                  <span class="mono mem-name">${esc(curNote.name)}</span>
+                  <span class="mem-load-pill ${curNote.name === "notes/index.md" ? "must" : "lazy"}">${curNote.name === "notes/index.md" ? "每次新会话必读" : "按需读取 · 0 启动开销"}</span>
+                </div>
+                <div class="mrh-meta muted">${esc(dayTime(curNote.mod))} 更新 · ${kb(curNote.size)}${indexDescMap.get(curNote.name) ? ` · 目录摘要：${esc(indexDescMap.get(curNote.name))}` : ""}</div>
+              </div>
+              <div class="mrh-acts">
+                ${curNote.name !== "notes/index.md" ? `<button type="button" class="btn small danger-ghost" data-act="mem-del" data-del-path="${esc(curNote.name)}">删除</button>` : ""}
+                <button type="button" class="btn small" data-act="mem-edit">编辑</button>
+              </div>
+            </div>
+            <div class="mem-body msg assistant" data-view>${isDefaultSeedText(curNote.name, curNote.text) ? `<div class="mem-seed-empty"><span>尚未填写内容。</span><button type="button" class="btn small" data-act="mem-edit">立即填写</button></div>` : md(curNote.text)}</div>
+            <div class="mem-tools">${crew(curNote)}<span class="muted grow">存储于 Hub <code>${esc(tilde(r.dir))}/memory/${esc(curNote.name)}</code></span></div>
+            <form class="mem-edit" hidden>
+              <textarea name="text" spellcheck="false">${esc(curNote.text)}</textarea>
+              <div class="form-actions"><span class="muted grow">保存后同步至 Hub 与运行中的 Collie 节点。</span><button type="button" class="btn small" data-act="mem-cancel">取消</button><button class="btn primary small">保存修改</button></div>
+            </form>
+          ` : ""}
+        </div>
+      </div>` : `<div class="card"><div class="empty-state"><span class="es-ico">${emptyIcon}</span><b>还没有沉淀的专题经验笔记</b><span>Collie 在跨机排障或执行项目任务后，会自动将值得复用的机器与项目经验归纳到这里。</span></div></div>`;
+
+      return `<div class="mem-sec first">
+          <div class="mem-sec-hd">
+            <h4>按需检索的专题经验笔记</h4>
+            <span class="mem-load-pill lazy">命中话题时才 Read · 不占 10 KB 启动预算</span>
+            <span class="grow"></span>
+            ${!memCreatingNote ? `<button type="button" class="btn small" data-act="mem-new-note">+ 新建笔记</button>` : ""}
+          </div>
+          ${newNoteCard}
+          ${splitHTML}
+        </div>`;
+    }
+
+    // ── TAB 3: 自建技能 (skills — Hub-backed & Multi-Node Synced Skill Studio) ──
+    if (tab === "skills") {
+      if (!memSelSkill || !skills.some((s) => s.slug === memSelSkill)) {
+        memSelSkill = skills[0]?.slug || "";
+      }
+      const curSkill = skills.find((s) => s.slug === memSelSkill) || null;
+      const onlineNodeNames = (state.machines || []).filter((m) => m.online && !isAgentlessHub(m)).map((m) => m.name || m.id);
+      const syncTargetDesc = onlineNodeNames.length ? onlineNodeNames.join(" · ") : "所有接入的在线电脑";
+
+      const newSkillCard = memCreatingSkill ? `<form class="card mem-create-card" id="mem-new-skill-form">
+        <div class="mem-create-hd"><b>在 Hub 上新建 Skill</b><span class="muted">主本保存在 Hub，支持下发至各台电脑或仅供 Collie 中枢自用</span></div>
+        <div class="mem-create-grid">
+          <label><span>技能目录标识（slug）</span><input type="text" name="slug" placeholder="例如：sfd-router-eval" required pattern="[a-zA-Z0-9][a-zA-Z0-9._-]*" spellcheck="false"></label>
+          <label><span>生效与分发范围</span>
+            <select name="scope">
+              <option value="shared">全节点共享 — 存 Hub 并自动同步至 ${esc(syncTargetDesc)} 所有 Agent</option>
+              <option value="router">Collie 中枢自用 — 存 Hub，仅供 Collie 主脑调度与核验使用</option>
+            </select>
+          </label>
+        </div>
+        <label class="mem-create-full"><span>当什么场景下触发此 Skill？（description，启动时仅加载这一句）</span><input type="text" name="description" placeholder="例如：当需要在同一测试名单上对照选域准确率与分割 Dice 时使用。" required></label>
+        <label class="mem-create-full"><span>技能执行步骤正文（Markdown，命中后按需加载）</span><textarea name="body" rows="9" spellcheck="false" placeholder="# 技能标题\n\n1. 第一步…\n2. 第二步…"></textarea></label>
+        <div class="form-actions"><span class="grow"></span><button type="button" class="btn small" data-act="skill-cancel-new">取消</button><button class="btn primary small" type="submit">保存并同步 Skill</button></div>
+      </form>` : "";
+
+      const skillsBody = skills.length ? `<div class="mem-split">
+        <aside class="mem-nav">
+          ${skills.map((sk) => {
+            const on = curSkill?.slug === sk.slug;
+            const isShared = sk.scope === "shared";
+            return `<button type="button" class="mem-nav-item ${on ? "on" : ""}" data-sel-skill="${esc(sk.slug)}">
+              <div class="mni-top">
+                <span class="mni-title">${esc(sk.name || sk.slug)}</span>
+                <span class="mem-scope-pill ${isShared ? "shared" : "router"}">${isShared ? "全节点共享" : "中枢自用"}</span>
+              </div>
+              <div class="mni-file mono">${esc(sk.slug)} · ${kb(sk.size)}</div>
+              <div class="mni-sub">${esc(sk.description || firstLine(sk.body, "暂无触发说明"))}</div>
+            </button>`;
+          }).join("")}
+        </aside>
+        <div class="card mem-reader" ${curSkill ? `data-skill-slug="${esc(curSkill.slug)}" data-skill-scope="${esc(curSkill.scope)}"` : ""}>
+          ${curSkill ? (() => {
+            const isShared = curSkill.scope === "shared";
+            const hubRel = isShared ? `skills/${curSkill.slug}/SKILL.md` : `.agents/skills/${curSkill.slug}/SKILL.md`;
+            const distText = isShared
+              ? `Hub 主本 + 自动分发至 ${syncTargetDesc} 的 ~/.agents/skills · ~/.codex/skills · ~/.claude/skills`
+              : `Hub 主本 + 同步至 Collie 主脑目录 (.agents/skills & .claude/skills)，不污染普通项目会话`;
+            return `
+              <div class="mem-reader-hd">
+                <div class="mrh-main">
+                  <div class="mrh-title-row">
+                    <h3>${esc(curSkill.name || curSkill.slug)}</h3>
+                    <span class="mono mem-name">${esc(curSkill.slug)}</span>
+                    <span class="mem-scope-pill ${isShared ? "shared" : "router"}">${isShared ? "全节点共享 Skill" : "Collie 中枢自用 Skill"}</span>
+                  </div>
+                  <div class="mrh-meta muted">${esc(dayTime(curSkill.mod))} 更新 · ${kb(curSkill.size)}${curSkill.extra_files?.length ? ` · 含附属文件 ${curSkill.extra_files.length} 个` : ""}</div>
+                </div>
+                <div class="mrh-acts">
+                  <button type="button" class="btn small" data-act="skill-toggle-scope" data-slug="${esc(curSkill.slug)}" data-cur-scope="${esc(curSkill.scope)}" title="${isShared ? "改为仅供 Collie 主脑自用，并从各电脑全局目录移除" : "改为全节点共享，自动下发到 Mac / Win 各台电脑供所有会话调用"}">${isShared ? "转为中枢自用" : "设为全节点共享"}</button>
+                  <button type="button" class="btn small danger-ghost" data-act="skill-del" data-slug="${esc(curSkill.slug)}">删除</button>
+                  <button type="button" class="btn small" data-act="skill-edit">编辑 SKILL.md</button>
+                </div>
+              </div>
+              <div data-view>
+                <div class="mem-skill-meta-bar">
+                  <div class="msmb-row"><span class="msmb-k">启动预载触发条件</span><span class="msmb-v">${esc(curSkill.description || "（未在 YAML frontmatter 中填写 description）")}</span></div>
+                  <div class="msmb-row"><span class="msmb-k">Hub 存储与同步</span><span class="msmb-v mono">${esc(tilde(r.dir))}/${esc(hubRel)}</span><span class="msmb-note">${esc(distText)}</span></div>
+                  ${curSkill.extra_files?.length ? `<div class="msmb-row"><span class="msmb-k">同目录附属脚本</span><span class="msmb-v mono">${curSkill.extra_files.map((x) => esc(x)).join(" , ")}</span></div>` : ""}
+                </div>
+                <div class="mem-body msg assistant">${md(curSkill.body || curSkill.text)}</div>
+              </div>
+              <form class="mem-edit mem-skill-edit" hidden>
+                <div class="mem-skill-edit-bar">
+                  <label><span>生效范围：</span>
+                    <select name="scope">
+                      <option value="shared" ${isShared ? "selected" : ""}>全节点共享（自动下发至各台在线电脑）</option>
+                      <option value="router" ${!isShared ? "selected" : ""}>Collie 中枢自用（仅 Collie 主脑加载）</option>
+                    </select>
+                  </label>
+                  <span class="muted">保持顶部 <code>---</code> YAML 块中的 <code>name</code> 与 <code>description</code> 简洁明确</span>
+                </div>
+                <textarea name="text" spellcheck="false">${esc(curSkill.text)}</textarea>
+                <div class="form-actions"><span class="muted grow">保存后立即写入 Hub 主本并自动同步对应电脑节点。</span><button type="button" class="btn small" data-act="skill-cancel-edit">取消</button><button class="btn primary small" type="submit">保存并同步</button></div>
+              </form>
+            `;
+          })() : ""}
+        </div>
+      </div>` : `<div class="card"><div class="empty-state">
+        <span class="es-ico">${skillIcon}</span>
+        <b>还没有已创建的 Hub 托管 Skill</b>
+        <span>当做梦整理发现某套操作在 3 次以上任务中反复固定出现时，Collie 会在主对话里向你提议一键生成 Skill；你也可以点击右上方「+ 新建 Skill」直接创建。</span>
+      </div></div>`;
+
+      return `<div class="mem-sec first">
+          <div class="mem-sec-hd">
+            <h4>Collie 自建与托管的 Skill</h4>
+            <span class="mem-load-pill lazy">Hub 权威存储 · 启动仅读触发条件，命中才读正文</span>
+            <span class="grow"></span>
+            ${!memCreatingSkill ? `<button type="button" class="btn small" data-act="skill-new">+ 新建 Skill</button>` : ""}
+          </div>
+          ${newSkillCard}
+          ${skillsBody}
+        </div>`;
+    }
+
+    // ── TAB 4: 做梦与归档 (archive) ──
+    const q = memArchiveFilter.trim().toLowerCase();
+    const filteredDone = q ? done.filter((f) => f.name.toLowerCase().includes(q) || f.text.toLowerCase().includes(q)) : done;
+
+    const renderDreamBody = (txt) => {
+      const lines = String(txt || "").split("\n");
+      const chips = [];
+      const rest = [];
+      for (const l of lines) {
+        const clean = l.trim().replace(/^[>*\-\s]+/, "");
+        if (clean.startsWith("可做成 skill：")) {
+          chips.push(`<div class="mem-dream-callout suggest"><b>提议新建 Skill：</b><span>${esc(clean.slice("可做成 skill：".length))}</span></div>`);
+        } else if (clean.startsWith("可改进 skill：")) {
+          chips.push(`<div class="mem-dream-callout fix"><b>提议优化 Skill：</b><span>${esc(clean.slice("可改进 skill：".length))}</span></div>`);
+        } else {
+          rest.push(l);
+        }
+      }
+      return chips.join("") + md(rest.join("\n"));
+    };
+
+    return `<div class="mem-sec first">
+        <div class="mem-sec-hd">
+          <h4>夜间做梦整理日记</h4>
+          <span class="mem-load-pill cold">冷归档 · 不注入新会话</span>
+          <span class="mem-src-pill">${r.last_dream ? `上次整理：${dayTime(r.last_dream)}` : "记录每次做梦精简了哪些规则与发现的模式"}</span>
+          <span class="grow"></span>
+          <button type="button" class="btn small" data-act="dream-now" ${r.dreaming ? "disabled" : ""}>${r.dreaming ? "整理中…" : "立即整理记忆"}</button>
+        </div>
+        <div class="card">${r.dreams?.length
+          ? r.dreams.map((d, i) => `<details class="mem-fold" ${i === 0 ? "open" : ""} data-path="dreams/${esc(d.name)}"><summary><span class="mono mem-name">${esc(d.name.replace(/\.md$/, ""))}</span><span class="grow">${esc(firstLine(d.text, d.name))}</span><span class="muted mono" style="font-size:11.5px">${kb(d.size || d.text?.length || 0)}</span></summary><div class="mem-body msg assistant">${renderDreamBody(d.text)}</div></details>`).join("")
+          : `<div class="empty-state"><span class="es-ico"><svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg></span><b>还没有做梦整理记录</b><span>当天有新对话时，Collie 会在凌晨自动回顾对话并精简长期记忆，也可点击上方「立即整理记忆」手动触发。</span></div>`}</div>
+      </div>
+
+      <div class="mem-sec">
+        <div class="mem-sec-hd">
+          <h4>已结项任务归档（${done.length}）</h4>
+          <span class="mem-load-pill cold">冷归档 · 不占任何会话预算</span>
+          <span class="grow"></span>
+          ${done.length > 4 ? `<input type="search" class="mem-arch-search" data-mem-arch-filter placeholder="搜索历史归档任务…" value="${esc(memArchiveFilter)}">` : ""}
+        </div>
+        <div class="card" id="mem-done-list">${filteredDone.length
+          ? filteredDone.map((f) => card(f, { label: f.name.replace(/^tasks\/done\//, ""), crew: true, deletable: true })).join("")
+          : `<div class="mem-compact-empty">${q ? "没有匹配该关键词的归档任务" : "暂无已归档的历史任务"}</div>`}</div>
+      </div>`;
+  }
+
+  // ───────────────────────────── timers: picked, not typed
+  const WEEK = [["mon", "一"], ["tue", "二"], ["wed", "三"], ["thu", "四"], ["fri", "五"], ["sat", "六"], ["sun", "日"]];
+  const UNIT = { m: "分钟", h: "小时" };
+  // describeSpec turns "weekly mon,thu 09:00" into "每周一、四 09:00".
+  function describeSpec(spec) {
+    const f = String(spec || "").trim().split(/\s+/);
+    const dur = (d) => {
+      const m = /^(\d+(?:\.\d+)?)([mhs])$/.exec(d || "");
+      if (!m) return d;
+      const n = +m[1];
+      if (m[2] === "h" && n >= 24 && n % 24 === 0) return `${n / 24} 天`;
+      if (m[2] === "m" && n >= 60 && n % 60 === 0) return `${n / 60} 小时`;
+      return `${n} ${UNIT[m[2]] || "秒"}`;
+    };
+    switch (f[0]) {
+      case "daily": return `每天 ${f[1]}`;
+      case "weekdays": return `工作日 ${f[1]}`;
+      case "weekly": return `每周${(f[1] || "").split(",").map((d) => (WEEK.find((w) => w[0] === d) || [, d])[1]).join("、")} ${f[2] || ""}`;
+      case "every": return `每隔 ${dur(f[1])}`;
+      case "in": return `${dur(f[1])}后（一次）`;
+      case "at": return `${f[1]} ${f[2] || ""}（一次）`;
+    }
+    return spec;
+  }
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const localStamp = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  // The spec the timer form describes, or an error to show.
+  function timerSpec(f) {
+    const mode = f.dataset.mode, clock = f.clock.value;
+    if (["daily", "weekdays", "weekly"].includes(mode) && !/^\d\d:\d\d$/.test(clock)) return { err: "选一个时间" };
+    if (mode === "daily") return { spec: `daily ${clock}` };
+    if (mode === "weekdays") return { spec: `weekdays ${clock}` };
+    if (mode === "weekly") {
+      const days = [...f.querySelectorAll(".tm-days button.on")].map((b) => b.dataset.day);
+      return days.length ? { spec: `weekly ${days.join(",")} ${clock}` } : { err: "选至少一天" };
+    }
+    if (mode === "every") {
+      const n = Math.floor(+f.every_n.value);
+      if (!(n >= 1)) return { err: "间隔至少 1" };
+      const u = f.every_u.value;
+      return { spec: u === "d" ? `every ${n * 24}h` : `every ${n}${u}` };
+    }
+    const at = f.at.value;
+    if (!at) return { err: "选一个日期和时间" };
+    if (new Date(at) <= new Date()) return { err: "这个时间已经过去了" };
+    return { spec: `at ${at.replace("T", " ")}` };
+  }
+  function syncTimerForm(f) {
+    const mode = f.dataset.mode;
+    f.querySelectorAll(".tm-mode button").forEach((b) => b.classList.toggle("on", b.dataset.mode === mode));
+    f.querySelectorAll("[data-show]").forEach((el) => { el.hidden = !el.dataset.show.split(" ").includes(mode); });
+    const r = timerSpec(f), target = f.target.selectedOptions[0]?.textContent || "Collie";
+    const sum = f.querySelector(".tm-sum");
+    sum.textContent = r.err ? r.err : `${describeSpec(r.spec)} · 交给 ${target.replace(/（.*）/, "")}`;
+    sum.classList.toggle("err", !!r.err);
+  }
+
+  function timersHTML(ts) {
+    const soon = new Date(Date.now() + 60 * 60 * 1000); soon.setMinutes(0);
+    setTimeout(() => { const f = $("#timer-form"); if (f) syncTimerForm(f); });
+    const clockIco = '<svg viewBox="0 0 24 24"><circle cx="12" cy="13" r="8"/><path d="M12 9v4.2l2.8 1.8M9.5 2h5"/></svg>';
+    const activeCnt = ts.filter((t) => t.enabled).length;
+    return `<div class="panel-banner">
+        <span class="pb-ico">${clockIco}</span>
+        <div class="pb-body">
+          <div class="pb-title">周期巡检与延后跟进调度</div>
+          <div class="pb-desc">到点自动向 Collie（或指定运行中的子 Agent）投递提醒或巡检任务；Collie 在执行长耗时任务时也会自主创建跟进闹钟。</div>
+        </div>
+        <span class="pb-pill">${activeCnt ? `${activeCnt} 个启用中` : "空闲"}</span>
+      </div>
+      <div class="card">
+        <div class="card-h"><span class="card-h-main">${clockIco}<span>新建定时调度</span></span><span class="card-h-sub">支持循环周期或单次延时</span></div>
+        <div class="tm-presets">
+          <span>常用模板：</span>
+          <button type="button" class="tm-preset-btn" data-tm-preset="weekdays|09:00||检查各台电脑上进行中任务的进展，有卡住或报错的汇总告诉我">+ 工作日 09:00 晨间巡检</button>
+          <button type="button" class="tm-preset-btn" data-tm-preset="every||2h|检查当前运行中的长耗时训练或构建任务是否正常，无异常则无需打扰">+ 每 2 小时检查长任务</button>
+          <button type="button" class="tm-preset-btn" data-tm-preset="once||30|提醒我查看刚才派发任务的最新进展与结果">+ 30 分钟后提醒跟进</button>
+        </div>
+        <form class="form tm-form" id="timer-form" data-mode="weekdays">
+          <div class="tm-row"><span class="tm-lab">触发频率</span>
+            <div class="seg tm-mode">${[["daily", "每天"], ["weekdays", "工作日"], ["weekly", "每周"], ["every", "每隔"], ["once", "单次"]].map(([m, l]) => `<button type="button" data-mode="${m}">${l}</button>`).join("")}</div>
+          </div>
+          <div class="tm-row tm-when">
+            <span class="tm-lab">执行时间</span>
+            <div class="tm-days" data-show="weekly">${WEEK.map(([d, l], i) => `<button type="button" data-day="${d}" class="${i === 0 ? "on" : ""}">${l}</button>`).join("")}</div>
+            <input type="time" name="clock" value="09:00" data-show="daily weekdays weekly">
+            <span class="tm-every" data-show="every"><input type="number" name="every_n" min="1" value="2"><select name="every_u" data-title="时间单位"><option value="m">分钟</option><option value="h" selected>小时</option><option value="d">天</option></select></span>
+            <span class="tm-once" data-show="once"><input type="datetime-local" name="at" value="${localStamp(soon)}">
+              ${[["30 分钟后", 30], ["1 小时后", 60], ["明早 9 点", "am"]].map(([l, v]) => `<button type="button" class="chip-btn" data-at="${v}">${l}</button>`).join("")}</span>
+          </div>
+          <label class="tm-text"><span class="tm-lab">指令内容</span><textarea name="text" rows="2" placeholder="例如：检查各个项目任务的进展，有卡住或需要我确认的汇总告诉我" required></textarea></label>
+          <div class="tm-foot">
+            <label class="tm-target"><span class="tm-lab" style="width:auto">投递目标</span><select name="target" data-title="到点交给谁"><option value="" data-sub="由协调中枢决定如何拆解与执行">Collie</option>${sup.workers.filter((w) => !w.ended).map((w) => `<option value="${esc(w.name)}" data-sub="${esc(KIND_LABEL[w.kind] || w.kind)}">${esc(w.name)}</option>`).join("")}</select></label>
+            <span class="tm-sum"></span>
+            <button class="btn primary small">创建定时</button>
+          </div>
+        </form>
+      </div>
+      <div class="card">
+        <div class="card-h"><span class="card-h-main">已配置的定时任务</span><span class="card-h-sub">${ts.length ? `共 ${ts.length} 项（${activeCnt} 项启用中）` : "暂无任务"}</span></div>
+        ${(() => {
+          if (!ts.length) {
+            return `<div class="empty-state"><span class="es-ico">${clockIco}</span><b>还没有配置定时任务</b><span>可在上方直接点击「常用模板」一键填入，或在聊天中直接对 Collie 说「每天早上 9 点帮我检查一次进展」。</span></div>`;
+          }
+          const activeList = ts.filter((t) => t.enabled);
+          const endedList = ts.filter((t) => !t.enabled);
+          const endedOpen = !!document.querySelector("details[data-ended-timers]")?.open;
+          const rowHTML = (t) => `<li class="row">
+            <span class="badge ${t.enabled ? "queued" : "ignored"}">${t.enabled ? "启用中" : "已结束"}</span>
+            <div><div class="meta"><b title="${esc(t.spec)}">${esc(describeSpec(t.spec))}</b><span>→ ${esc(t.target || "Collie")}</span>${t.enabled ? `<span>下次触发：${when(t.next_run)}</span>` : t.last_run ? `<span>上次执行：${when(t.last_run)}</span>` : ""}${t.owner ? `<span>${t.owner === "you" ? "手动创建" : esc(t.owner) + " 创建"}</span>` : ""}</div>
+            <div class="text">${esc(t.text)}</div></div>
+            <button class="btn ghost small" data-del-timer="${esc(t.id)}">删除</button></li>`;
+          let out = activeList.length ? `<ul class="rows">${activeList.map(rowHTML).join("")}</ul>` : "";
+          if (endedList.length) {
+            out += `<details class="tm-ended" data-ended-timers ${endedOpen || !activeList.length ? "open" : ""}><summary>已结束的定时任务（${endedList.length}）</summary><ul class="rows">${endedList.map(rowHTML).join("")}</ul></details>`;
+          }
+          return out;
+        })()}
+      </div>`;
+  }
+  // Timer form: mode, days, presets and quick times are buttons; everything re-describes the spec.
+  $("#panel-body").addEventListener("click", (e) => {
+    const presetBtn = e.target.closest("[data-tm-preset]");
+    if (presetBtn) {
+      const f = $("#timer-form");
+      if (!f) return;
+      const [mode, clock, extra, text] = presetBtn.dataset.tmPreset.split("|");
+      f.dataset.mode = mode;
+      if (clock) f.clock.value = clock;
+      if (mode === "every" && extra) {
+        const m = /^(\d+)([mhd])$/.exec(extra);
+        if (m) { f.every_n.value = m[1]; f.every_u.value = m[2]; syncPick(f.every_u); }
+      } else if (mode === "once" && extra) {
+        const d = new Date(Date.now() + (+extra || 30) * 60000);
+        f.at.value = localStamp(d);
+      }
+      f.text.value = text || "";
+      syncTimerForm(f);
+      f.text.focus();
+      return;
+    }
+    const f = e.target.closest("#timer-form");
+    if (!f) return;
+    const b = e.target.closest("button[type=button]");
+    if (!b) return;
+    if (b.dataset.mode) f.dataset.mode = b.dataset.mode;
+    if (b.dataset.day) {
+      b.classList.toggle("on");
+    }
+    if (b.dataset.at) {
+      let d = new Date();
+      if (b.dataset.at === "am") { d.setDate(d.getDate() + 1); d.setHours(9, 0, 0, 0); }
+      else d = new Date(d.getTime() + +b.dataset.at * 60000);
+      f.at.value = localStamp(d);
+    }
+    syncTimerForm(f);
+  });
+  $("#panel-body").addEventListener("input", (e) => { const f = e.target.closest("#timer-form"); if (f) syncTimerForm(f); });
+  $("#panel-body").addEventListener("change", (e) => { const f = e.target.closest("#timer-form"); if (f) syncTimerForm(f); });
+
+  function hooksHTML(r) {
+    const base = location.origin + "/hooks/";
+    const url = (src) => `${base}${src}?key=${r.hook_key}`;
+    const curlCmd = `curl -X POST '${url("ci")}' -H 'Content-Type: application/json' -d '{"thread":"build-42","text":"nightly build failed"}'`;
+    const copySvg = '<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>';
+    const linkIco = '<svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.07 0l2.12-2.12a5 5 0 0 0-7.07-7.07L10.7 5.2"/><path d="M14 11a5 5 0 0 0-7.07 0L4.8 13.1a5 5 0 0 0 7.07 7.07l1.41-1.41"/></svg>';
+    return `<div class="panel-banner">
+        <span class="pb-ico">${linkIco}</span>
+        <div class="pb-body">
+          <div class="pb-title">外部事件网关与零 Token 噪音拦截</div>
+          <div class="pb-desc">将 GitHub、飞书或自定义 CI 事件接入 Collie。所有请求入口毫秒级返回 <code>202 Accepted</code>，并在 Go 网关层先经过滤规则筛选，无关噪音不唤醒大模型。</div>
+        </div>
+        <span class="pb-pill">202 Fast-Ingress</span>
+      </div>
+      <div class="card">
+        <div class="card-h"><span class="card-h-main">${linkIco}<span>Webhook 专属接入地址</span></span><span class="card-h-sub">附带独立鉴权密钥</span></div>
+        <div class="hook-ep-list">
+          <div class="hook-ep">
+            <span class="hook-ep-ico"><svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.2"/><circle cx="6" cy="18" r="2.2"/><circle cx="18" cy="8" r="2.2"/><path d="M6 8.2v7.6M18 10.2v1.3a3.5 3.5 0 0 1-3.5 3.5H6"/></svg></span>
+            <div class="hook-ep-main">
+              <div class="hook-ep-head"><b>GitHub 仓库事件</b><span class="ep-tag">application/json</span><small>仓库 Settings → Webhooks 粘贴即可</small></div>
+              <div class="code"><span>${esc(url("github"))}</span><button type="button" class="icon-btn" data-copy="${esc(url("github"))}" title="复制 GitHub Webhook 地址">${copySvg}</button></div>
+            </div>
+          </div>
+          <div class="hook-ep">
+            <span class="hook-ep-ico"><svg viewBox="0 0 24 24"><path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8v.5Z"/></svg></span>
+            <div class="hook-ep-main">
+              <div class="hook-ep-head"><b>飞书 / Lark 事件订阅</b><span class="ep-tag">url_verification</span><small>开放平台事件订阅请求地址，自动通过握手校验</small></div>
+              <div class="code"><span>${esc(url("feishu"))}</span><button type="button" class="icon-btn" data-copy="${esc(url("feishu"))}" title="复制飞书订阅地址">${copySvg}</button></div>
+            </div>
+          </div>
+          <div class="hook-ep">
+            <span class="hook-ep-ico"><svg viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg></span>
+            <div class="hook-ep-main">
+              <div class="hook-ep-head"><b>通用 HTTP / CI 脚本触发</b><span class="ep-tag">POST JSON</span><small>路径末尾名称（如 <code>ci</code>）自动作为事件 source</small></div>
+              <div class="code"><span>${esc(curlCmd)}</span><button type="button" class="icon-btn" data-copy="${esc(curlCmd)}" title="复制 curl 示例命令">${copySvg}</button></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-h"><span class="card-h-main"><svg viewBox="0 0 24 24"><path d="M3 5h18l-7 8.2V19l-4 2v-7.8Z"/></svg><span>事件过滤规则（免唤醒省 Token）</span></span><button type="button" class="btn small" id="add-policy">+ 添加规则</button></div>
+        <div class="policy-presets">
+          <span>快捷预设：</span>
+          <button type="button" class="chip-btn" data-preset-source="webhook:github" data-preset-action="candidate">+ GitHub 按需判断</button>
+          <button type="button" class="chip-btn" data-preset-source="webhook:feishu" data-preset-action="respond">+ 飞书消息必回</button>
+          <button type="button" class="chip-btn" data-preset-source="webhook:ci" data-preset-action="ignore">+ 屏蔽 CI 噪音</button>
+        </div>
+        <div class="policy-cols"><span>事件来源（Source）</span><span>网关处理策略</span><span>发送人白名单（可选）</span><span></span></div>
+        <div id="policies">${(r.policies || []).map(policyRow).join("")}</div>
+        <div class="card-foot">
+          <p><b>直接忽略</b> 在网关层直接丢弃（0 Token）；<b>按需判断</b> 仅在命中你的长期指令时才行动；<b>直接响应</b> 每次必唤醒 Collie 处理。</p>
+          <button type="button" class="btn primary small" id="save-policies">保存过滤规则</button>
+        </div>
+      </div>`;
+  }
+
+  function policyRow(p = { source: "webhook:", action: "candidate", allow: [] }) {
+    return `<div class="policy">
+      <input data-f="source" class="mono" value="${esc(p.source)}" placeholder="webhook:github">
+      <select data-f="action" data-title="网关处理策略">${["respond", "candidate", "ignore"].map((a) => `<option value="${a}" ${p.action === a ? "selected" : ""}>${{ respond: "直接响应（必唤醒）", candidate: "按需判断（省打扰）", ignore: "直接忽略（0 Token）" }[a]}</option>`).join("")}</select>
+      <input data-f="allow" value="${esc((p.allow || []).join(", "))}" placeholder="白名单账号（逗号分隔，留空不限）">
+      <button type="button" class="icon-btn" data-del-policy title="删除此规则"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>`;
+  }
+
+  // ───────────────────────────── settings: grouped by what they are about
+  // Fills a model picker and its effort picker from what that agent offers.
+  async function fillModels(form, who) {
+    const kindSel = form[who + "_kind"], modelSel = form[who + "_model"], effSel = form[who + "_effort"];
+    const kShort = kindSel.value === "antigravity" ? "agy" : kindSel.value;
+    let machine = "";
+    if (who === "worker" && form.worker_machine) {
+      machine = form.worker_machine.value;
+    } else if (who === "router") {
+      machine = form.router_machine ? form.router_machine.value : "";
+      if (!machine) {
+        const ms = runnableMachines();
+        machine = ms.find((m) => !m.agents || m.agents.includes(kShort))?.id || ms[0]?.id || "";
+      }
+    }
+    const savedModel = modelSel.dataset.value ?? modelSel.value, savedEffort = effSel.dataset.value ?? effSel.value;
+    const seq = modelSel._loadSeq = (modelSel._loadSeq || 0) + 1;
+    modelSel.innerHTML = `<option value="">读取中…</option>`;
+    syncPick(modelSel);
+    const info = await modelsFor(kShort, machine);
+    if (seq !== modelSel._loadSeq) return;
+    const { model: want, effort: wantEff } = modelChoice(info, savedModel, savedEffort);
+    effSel.dataset.value = wantEff;
+    const list = [...(info.models || [])];
+    if (want && !list.some((m) => m.id === want)) list.unshift({ id: want });
+    const sub = (m) => [m.label && m.label !== m.id ? m.id : "", m.note && m.note !== m.id && !(m.label && m.note.startsWith(m.label)) ? m.note : ""].filter(Boolean).join(" · ");
+    modelSel.innerHTML = `<option value="" data-sub="${esc(info.default ? "现在是 " + info.default : "用 agent 自己的设置")}">默认${info.default ? "（" + esc(info.default.split("/").pop()) + "）" : ""}</option>`
+      + list.map((m) => `<option value="${esc(m.id)}" data-sub="${esc(sub(m))}" ${m.id === want ? "selected" : ""}>${esc(m.label || m.id)}</option>`).join("")
+      + `<option value="__custom" data-sub="输入列表里没有的模型名">其他…</option>`;
+    delete modelSel.dataset.value;
+    const fillEffort = () => {
+      const effs = effortsFor(info, modelSel.value);
+      const cur = effSel.dataset.value ?? effSel.value;
+      const defE = effs.includes(info.default_effort) ? info.default_effort : "";
+      effSel.innerHTML = `<option value="" data-sub="${esc(defE ? "现在是 " + (EFFORT_LABEL[defE] || defE) : "用 agent 自己的设置")}">默认${defE ? "（" + esc(EFFORT_LABEL[defE] || defE) + "）" : ""}</option>`
+        + effs.map((e) => `<option value="${esc(e)}" data-sub="${esc(e)}" ${e === cur ? "selected" : ""}>${esc(EFFORT_LABEL[e] || e)}</option>`).join("");
+      delete effSel.dataset.value;
+      effSel.disabled = effs.length === 0;
+      syncPick(effSel);
+    };
+    fillEffort();
+    syncPick(modelSel);
+    modelSel.onchange = () => {
+      if (modelSel.value === "__custom") {
+        const v = (prompt("模型名（照 agent 的 --model 参数写）") || "").trim();
+        if (v) modelSel.add(new Option(v, v, true, true), 1);
+        else modelSel.value = "";
+      }
+      fillEffort();
+      syncPick(modelSel);
+    };
+  }
+  function bindSettings(form) {
+    if (!form || form._bound) return;
+    form._bound = true;
+    for (const who of ["router", "worker"]) {
+      fillModels(form, who);
+      form[who + "_kind"].addEventListener("change", () => {
+        const m = form[who + "_machine"] ? form[who + "_machine"].value : "";
+        const mem = getSavedModel(form[who + "_kind"].value, m);
+        form[who + "_model"].dataset.value = mem?.model || "";
+        form[who + "_effort"].dataset.value = mem?.effort || "";
+        fillModels(form, who);
+      });
+    }
+    form.router_machine?.addEventListener("change", () => fillModels(form, "router"));
+    form.worker_machine?.addEventListener("change", () => fillModels(form, "worker"));
+  }
+
+  function settingsHTML(r) {
+    const s = r.settings;
+    const kindOpts = (v, have) => [["claude", "Claude", "claude"], ["codex", "Codex", "codex"], ["antigravity", "Antigravity", "agy"]].map(([k, l, g]) => {
+      const missing = Array.isArray(have) && !have.includes(g);
+      return `<option value="${k}" data-glyph="${g}" ${missing ? 'data-sub="所选电脑未安装"' : ""} ${missing && v !== k ? "disabled" : ""} ${v === k ? "selected" : ""}>${l}</option>`;
+    }).join("");
+    const modelPick = (who, model, effort) => `
+          <label>模型<select name="${who}_model" data-title="模型" data-value="${esc(model || "")}"><option value="${esc(model || "")}" selected>${esc(model || "默认")}</option></select></label>
+          <label>思考强度<select name="${who}_effort" data-title="思考强度" data-value="${esc(effort || "")}"><option value="${esc(effort || "")}" selected>${esc(EFFORT_LABEL[effort] || effort || "默认")}</option></select></label>`;
+    const rMachines = runnableMachines(s.router_machine || "");
+    const wMachines = runnableMachines(s.worker_machine || "");
+    const showRM = rMachines.length > 1 || (state.machines || []).some((m) => !m.local);
+    const showWM = wMachines.length > 1 || (state.machines || []).some((m) => !m.local);
+    const defWorkerM = s.worker_machine || preferredWorkMachine("");
+    setTimeout(() => bindSettings($("#settings-form")));
+    return `<form class="settings" id="settings-form">
+      <section class="card set-sec">
+        <header>
+          <span class="set-ico"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/></svg></span>
+          <div class="set-head-txt"><h4>Collie 协调大脑</h4><p>负责与你对话、理解意图、跨机拆解任务与汇总回报。手册与记忆保存在 <code>${esc(tilde(r.router_dir))}</code>，运行在其他电脑上时自动双向同步。</p></div>
+        </header>
+        <div class="set-grid ${showRM ? "" : "three"}">
+          ${showRM ? `<label>运行电脑<select name="router_machine" data-title="Collie 自己运行在哪台电脑"><option value="" data-sub="优先选装了对应 agent 的在线电脑" ${!(s.router_machine || "") ? "selected" : ""}>自动选择</option>${rMachines.map((m) => `<option value="${esc(m.id)}" data-os="${osKey(m.os)}" ${m.id === (s.router_machine || "") ? "selected" : ""}>${esc(m.name)}${m.local ? "（hub）" : m.online ? "" : "（离线）"}</option>`).join("")}</select></label>` : ""}
+          <label>Agent<select name="router_kind" data-title="Collie 自己用的 agent">${kindOpts(s.router_kind)}</select></label>
+          ${modelPick("router", s.router_model, s.router_effort)}
+        </div>
+        <details class="set-adv" ${(s.router_args || []).length ? "open" : ""}><summary>更多启动参数</summary>
+          <label><input name="router_args" class="mono" value="${esc((s.router_args || []).join(" "))}" placeholder="例如 --permission-mode plan"><small>原样附加在启动命令末尾，一般无需填写</small></label>
+        </details>
+      </section>
+
+      <section class="card set-sec">
+        <header>
+          <span class="set-ico"><svg viewBox="0 0 24 24"><path d="M5 12h13M13 7l5 5-5 5"/><rect x="3" y="4" width="4" height="16" rx="1.5"/></svg></span>
+          <div class="set-head-txt"><h4>默认派活偏好（兜底默认）</h4><p>当对话未提及特定电脑上的项目、且输入框处于「自动派活」时优先使用的默认电脑与 Agent；若默认电脑离线会自动切至其他在线电脑。</p></div>
+        </header>
+        <div class="set-grid three">
+          <label>Agent<select name="worker_kind" data-title="派活默认用">${kindOpts(s.worker_kind)}</select></label>
+          ${modelPick("worker", s.worker_model, s.worker_effort)}
+        </div>
+        <div class="set-grid three">
+          ${showWM ? `<label>执行电脑<select name="worker_machine" data-title="派活默认在哪台电脑">${wMachines.map((m) => `<option value="${esc(m.id)}" data-os="${osKey(m.os)}" ${m.id === defWorkerM ? "selected" : ""}>${esc(m.name)}${m.local ? "（hub）" : m.online ? "" : "（离线）"}</option>`).join("")}</select></label>` : ""}
+          <label class="${showWM ? "span2" : "span3"}">默认工作目录<input name="worker_cwd" class="mono" value="${esc(tilde(s.worker_cwd))}"></label>
+        </div>
+      </section>
+
+      <section class="card set-sec">
+        <header>
+          <span class="set-ico"><svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg></span>
+          <div class="set-head-txt"><h4>记忆轮转与夜间整理</h4><p>对话上下文较长时自动平滑交接至新会话，核心进展写入 <code>memory/</code> 继承；每晚自动回顾对话、去重压缩记忆。</p></div>
+        </header>
+        <div class="set-grid">
+          <label>上下文达到多少时平滑换新会话<select name="rotate_pct" data-title="上下文达到多少时换新会话">${[50, 60, 70, 80, -1].map((p) => `<option value="${p}" ${(s.rotate_pct || 60) === p ? "selected" : ""}>${p < 0 ? "从不自动轮转" : p + "%"}</option>`).join("")}</select><small>按当前 Agent 模型的上下文窗口容量计算</small></label>
+          <label>每晚自动整理记忆时间<select name="dream_at" data-title="每晚整理记忆时间">${["02:00", "04:00", "06:00", "off"].map((t) => `<option value="${t}" ${(s.dream_at || "04:00") === t ? "selected" : ""}>${t === "off" ? "关闭自动整理" : "每天 " + t}</option>`).join("")}</select><small>当天无新对话时自动跳过，不消耗额外 Token</small></label>
+        </div>
+      </section>
+
+      <section class="card set-sec">
+        <header>
+          <span class="set-ico"><svg viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg></span>
+          <div class="set-head-txt"><h4>外部消息通知</h4><p>当你离开网页时，自动通过飞书推送 Collie 总控汇报以及各项目独立会话的任务完成、待确认与异常提醒。</p></div>
+        </header>
+        <div class="set-grid">
+          <label class="check span3"><input type="checkbox" name="notify_lark" ${s.notify_lark ? "checked" : ""}> 使用 Hub 上的 lark-cli 发送飞书私聊提醒<small id="lark-who" class="muted">· 正在检测 Hub 上的 lark-cli 状态…</small></label>
+          <label>群机器人 Webhook<input name="notify_webhook" value="${esc(s.notify_webhook || "")}" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/…"><small>支持飞书 / Lark 群自定义机器人（发送带直达按钮的交互卡片）或 Slack Webhook</small></label>
+          <label>推送触发时机<select name="notify_level" data-title="推送触发时机"><option value="normal" ${(s.notify_level === "normal" || (!s.notify_webhook && !s.notify_lark)) ? "selected" : ""} data-sub="任务跑完、需要确认或报错时均推送飞书卡片">包含任务完成与需介入提醒</option><option value="quiet" ${(s.notify_level === "quiet" && (s.notify_webhook || s.notify_lark)) ? "selected" : ""} data-sub="平时静默，仅在任务阻塞待确认或报错时推送">仅在需要你介入时</option></select><small>当前浏览器前台打开 Collie 页面时自动静音免打扰</small></label>
+        </div>
+        <div class="notify-test-bar">
+          <button type="button" class="btn small" data-act="test-notify">发送测试通知</button>
+          <span class="muted" id="notify-test-msg">填好飞书群机器人 Webhook 后可直接点击测试（成功将自动保存通知配置）</span>
+        </div>
+      </section>
+
+      <section class="card set-sec">
+        <header>
+          <span class="set-ico"><svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg></span>
+          <div class="set-head-txt"><h4>执行策略与看门狗</h4><p>控制 Collie 回复篇幅、无进展超时检测与命令执行权限策略。</p></div>
+        </header>
+        <div class="set-grid">
+          <label>日常回复字数目标<input name="reply_chars" type="number" min="40" step="20" value="${s.reply_chars || 200}"><small>日常简报的建议字数上限；当你要求详细展开时不受此限</small></label>
+          <label>卡死巡检阈值（分钟）<input name="stall_minutes" type="number" min="0" value="${s.stall_minutes}"><small>子任务持续无输出超过该时长即提醒；填 0 关闭</small></label>
+        </div>
+        <label class="check"><input type="checkbox" name="bypass" ${s.ask_permissions ? "" : "checked"}> 免确认自动执行：Collie 与派出的子 Agent 直接运行命令和修改文件，不逐步中断询问（重启 Collie 及新派任务生效）</label>
+        <label class="check"><input type="checkbox" name="paused" ${s.paused ? "checked" : ""}> 暂停事件投递：新消息与触发器照常入队暂存，恢复后再交给 Agent 处理</label>
+      </section>
+
+      <div class="set-actions">
+        <button type="button" class="btn small" data-act="router-restart">重启 Collie</button>
+        <span class="set-hint">保存后全局生效</span>
+        <span class="grow"></span>
+        <button class="btn primary small">保存全局设置</button>
+      </div>
+    </form>`;
+  }
+
+  $("#panel-body").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    try {
+      if (f.id === "timer-form") {
+        const r = timerSpec(f);
+        if (r.err) { toast(r.err, "attn"); return; }
+        await api("/api/super/timers", { body: { spec: r.spec, text: f.text.value, target: f.target.value, owner: "you" } });
+        toast(`已添加：${describeSpec(r.spec)}`);
+        $("#panel-body")._timerSig = "";
+        loadPanel("timers");
+      } else if (f.id === "mem-new-note-form") {
+        let slug = f.slug.value.trim().replace(/\.md$/i, "");
+        if (!slug) { toast("请填写文件名标识", "attn"); return; }
+        const notePath = "notes/" + slug + ".md";
+        const summary = f.summary.value.trim();
+        const text = f.text.value.trim() || `# ${slug}\n`;
+        await api("/api/super/memory", { body: { path: notePath, text } });
+        if (summary && memLastData?.files) {
+          const idxFile = memLastData.files.find((x) => x.name === "notes/index.md");
+          const existingIdx = String(idxFile?.text || "# Notes\n").trimEnd();
+          if (!existingIdx.includes(slug + ".md")) {
+            await api("/api/super/memory", { body: { path: "notes/index.md", text: `${existingIdx}\n${slug}.md — ${summary}\n` } });
+          }
+        }
+        memCreatingNote = false;
+        memSelNote = notePath;
+        $("#panel-body")._memSig = "";
+        toast("已创建笔记并同步目录索引");
+        loadPanel("memory");
+      } else if (f.id === "mem-new-skill-form") {
+        const slug = f.slug.value.trim();
+        const scope = f.scope.value;
+        const desc = f.description.value.trim();
+        const mdBody = f.body.value.trim() || `# ${slug}\n`;
+        const fullText = `---\nname: ${slug}\ndescription: ${desc}\n---\n\n${mdBody}\n`;
+        await api("/api/super/skills", { body: { slug, scope, text: fullText } });
+        memCreatingSkill = false;
+        memSelSkill = slug;
+        $("#panel-body")._memSig = "";
+        toast(scope === "shared" ? "已保存到 Hub 并同步至在线电脑" : "已保存到 Hub（Collie 中枢自用）");
+        loadPanel("memory");
+      } else if (f.classList.contains("mem-skill-edit")) {
+        const box = f.closest("[data-skill-slug]");
+        const slug = box.dataset.skillSlug;
+        const prevScope = box.dataset.skillScope;
+        const scope = f.scope.value;
+        await api("/api/super/skills", { body: { slug, prev_slug: slug, scope, prev_scope: prevScope, text: f.text.value } });
+        memEditing = false;
+        $("#panel-body")._memSig = "";
+        toast(scope === "shared" ? "已更新 Skill 并同步至各电脑节点" : "已更新 Skill（中枢自用）");
+        loadPanel("memory");
+      } else if (f.classList.contains("mem-edit")) {
+        await api("/api/super/memory", { body: { path: f.closest("[data-path]").dataset.path, text: f.text.value } });
+        memEditing = false;
+        $("#panel-body")._memSig = "";
+        toast("已保存");
+        loadPanel("memory");
+      } else if (f.id === "settings-form") {
+        const cur = (await api("/api/super/settings")).settings;
+        const s = {
+          ...cur,
+          router_machine: f.router_machine ? f.router_machine.value : (cur.router_machine || ""),
+          router_kind: f.router_kind.value, router_args: f.router_args.value.split(/\s+/).filter(Boolean),
+          router_model: f.router_model.value === "__custom" ? "" : f.router_model.value, router_effort: f.router_effort.value,
+          worker_kind: f.worker_kind.value, worker_cwd: f.worker_cwd.value,
+          worker_model: f.worker_model.value === "__custom" ? "" : f.worker_model.value, worker_effort: f.worker_effort.value,
+          worker_machine: f.worker_machine ? f.worker_machine.value : (cur.worker_machine || ""),
+          reply_chars: +f.reply_chars.value, stall_minutes: +f.stall_minutes.value,
+          rotate_pct: +f.rotate_pct.value, dream_at: f.dream_at.value,
+          notify_webhook: f.notify_webhook.value.trim(), notify_lark: f.notify_lark.checked, notify_level: f.notify_level.value, paused: f.paused.checked,
+          ask_permissions: !f.bypass.checked,
+        };
+        saveLastModel(s.router_kind, s.router_machine, s.router_model, s.router_effort);
+        saveLastModel(s.worker_kind, s.worker_machine, s.worker_model, s.worker_effort);
+        const relaunch = s.router_machine !== (cur.router_machine || "") || s.router_kind !== cur.router_kind || s.router_model !== (cur.router_model || "") || s.router_effort !== (cur.router_effort || "") || s.router_args.join(" ") !== (cur.router_args || []).join(" ") || s.ask_permissions !== !!cur.ask_permissions;
+        const shouldRestart = relaunch && !!(sup.router?.alive || sup.router?.status === "failed");
+        const res = await api("/api/super/settings", { body: { settings: s, restart: shouldRestart } });
+        renderTarget(true);
+        toast(res.restarted ? "已保存，Collie 正在用新配置重启" : "已保存");
+      }
+    } catch (err) { toast(err.message, "attn"); }
+  });
+
+  $("#panel-body").addEventListener("toggle", (e) => {
+    if (e.target?.matches?.("details[data-mem-arch]")) {
+      memArchOpen = e.target.open;
+      store.set("memArchOpen", memArchOpen);
+      const cue = e.target.querySelector(".mem-arch-cue");
+      if (cue) cue.textContent = memArchOpen ? "收起" : "展开";
+    }
+  }, true);
+
+  // Floating hover tooltip for SVG nodes in `#/memory` flowchart
+  $("#panel-body").addEventListener("pointermove", (e) => {
+    const tipEl = $("#mem-flow-tip");
+    if (!tipEl) return;
+    const g = e.target?.closest?.("[data-mf-tip]");
+    if (!g) {
+      if (!tipEl.hidden) tipEl.hidden = true;
+      return;
+    }
+    const title = g.dataset.mfTitle || "";
+    const body = g.dataset.mfTip || "";
+    const sig = title + "\n" + body;
+    if (tipEl._sig !== sig) {
+      tipEl._sig = sig;
+      tipEl.innerHTML = `${title ? `<div class="mft-t">${esc(title)}</div>` : ""}<div class="mft-b">${esc(body)}</div>`;
+    }
+    tipEl.hidden = false;
+    const wrap = tipEl.parentElement.getBoundingClientRect();
+    const tw = tipEl.offsetWidth || 300, th = tipEl.offsetHeight || 90;
+    let x = e.clientX - wrap.left + 14;
+    let y = e.clientY - wrap.top + 14;
+    if (x + tw > wrap.width - 10) x = Math.max(10, e.clientX - wrap.left - tw - 12);
+    if (y + th > wrap.height - 8) y = Math.max(8, e.clientY - wrap.top - th - 12);
+    tipEl.style.left = `${Math.round(x)}px`;
+    tipEl.style.top = `${Math.round(y)}px`;
+  });
+  $("#panel-body").addEventListener("pointerleave", () => {
+    const tipEl = $("#mem-flow-tip");
+    if (tipEl) tipEl.hidden = true;
+  });
+
+  $("#panel-body").addEventListener("input", (e) => {
+    if (e.target?.matches?.("[data-mem-arch-filter]")) {
+      memArchiveFilter = e.target.value;
+      if (memLastData && view === "memory" && memTab === "archive") {
+        const q = memArchiveFilter.trim().toLowerCase();
+        const done = (memLastData.files || []).filter((f) => f.name.startsWith("tasks/done/")).sort((a, b) => new Date(b.mod) - new Date(a.mod));
+        const filtered = q ? done.filter((f) => f.name.toLowerCase().includes(q) || f.text.toLowerCase().includes(q)) : done;
+        const listEl = $("#mem-done-list");
+        if (listEl) {
+          listEl.innerHTML = filtered.length
+            ? filtered.map((f) => `<details class="mem-fold" data-path="${esc(f.name)}"><summary><span class="mono mem-name">${esc(f.name.replace(/^tasks\/done\//, ""))}</span><span class="grow">${esc(String(f.text || "").split("\n").filter((l) => !/^\s*#/.test(l)).map((l) => l.trim()).find(Boolean) || "")}</span><span class="muted mono" style="font-size:11.5px">${kb(f.size)}</span></summary><div class="mem-body msg assistant" data-view>${md(f.text)}</div><div class="mem-tools"><span class="muted grow">${esc(dayTime(f.mod))} 更新</span><button type="button" class="btn small danger-ghost" data-act="mem-del" data-del-path="${esc(f.name)}">删除</button><button type="button" class="btn small" data-act="mem-edit">编辑</button></div><form class="mem-edit" hidden><textarea name="text" spellcheck="false">${esc(f.text)}</textarea><div class="form-actions"><span class="muted grow">保存至 Hub 主本。</span><button type="button" class="btn small" data-act="mem-cancel">取消</button><button class="btn primary small">保存修改</button></div></form></details>`).join("")
+            : `<div class="mem-compact-empty">没有匹配该关键词的归档任务</div>`;
+        }
+      }
+    }
+  });
+
+  $("#panel-body").addEventListener("click", async (e) => {
+    const jumpEl = e.target.closest("[data-mem-jump]");
+    if (jumpEl) {
+      const targetTab = jumpEl.dataset.memJump;
+      if (jumpEl.dataset.memNote) memSelNote = jumpEl.dataset.memNote;
+      if (jumpEl.dataset.memSkill) memSelSkill = jumpEl.dataset.memSkill;
+      PANEL_META.memory.set(targetTab);
+      renderPanelTabs("memory", memLastData);
+      $("#panel-body")._memSig = "";
+      if (memLastData) {
+        $("#panel-body").innerHTML = memoryHTML(memLastData, memTab);
+      } else {
+        loadPanel("memory");
+      }
+      return;
+    }
+    const selNoteEl = e.target.closest("[data-sel-note]");
+    if (selNoteEl) {
+      memSelNote = selNoteEl.dataset.selNote;
+      memEditing = false;
+      $("#panel-body")._memSig = "";
+      if (memLastData) $("#panel-body").innerHTML = memoryHTML(memLastData, memTab);
+      return;
+    }
+    const selSkillEl = e.target.closest("[data-sel-skill]");
+    if (selSkillEl) {
+      memSelSkill = selSkillEl.dataset.selSkill;
+      memEditing = false;
+      $("#panel-body")._memSig = "";
+      if (memLastData) $("#panel-body").innerHTML = memoryHTML(memLastData, memTab);
+      return;
+    }
+    // Execution trajectory filter cards & task text expand/collapse
+    const tf = e.target.closest("[data-tf]")?.dataset.tf;
+    if (tf) {
+      traceFilter = tf; store.set("traceFilter", tf);
+      $("#panel-body")._traceSig = "";
+      loadPanel("trace");
+      return;
+    }
+    if (e.target.closest("[data-act='tc-toggle']")) {
+      const card = e.target.closest("[data-tc]");
+      if (card) {
+        const k = card.dataset.tc;
+        if (expandedTraceCards.has(k)) expandedTraceCards.delete(k); else expandedTraceCards.add(k);
+        card.classList.toggle("expanded", expandedTraceCards.has(k));
+        const btn = card.querySelector("button[data-act='tc-toggle']");
+        if (btn) btn.textContent = expandedTraceCards.has(k) ? "收起指令" : "展开指令";
+      }
+      return;
+    }
+    const stopW = e.target.closest("[data-stop-worker]")?.dataset.stopWorker;
+    if (stopW) {
+      if (!confirm(`停止正在执行的任务「${stopW}」？`)) return;
+      try {
+        await api(`/api/super/workers/${encodeURIComponent(stopW)}/stop`, { method: "POST", body: {} });
+        toast(`已停止 ${stopW}`);
+        $("#panel-body")._traceSig = "";
+        loadPanel("trace");
+      } catch (err) { toast(err.message, "attn"); }
+      return;
+    }
+
+    // Local device preferences inside Settings -> 本机界面与通知
+    const prefBtn = e.target.closest(".seg[data-pref] button, button.switch[data-pref]");
+    if (prefBtn) {
+      if (prefBtn.classList.contains("switch")) {
+        const key = prefBtn.dataset.pref, on = prefBtn.getAttribute("aria-checked") !== "true";
+        if (key === "notify" && on && "Notification" in window && Notification.permission !== "granted") {
+          const p = await Notification.requestPermission();
+          if (p !== "granted") { toast("浏览器没有允许通知", "attn"); loadPanel("settings"); return; }
+        }
+        store.set(key, on);
+      } else {
+        const key = prefBtn.closest("[data-pref]").dataset.pref, v = prefBtn.dataset.v;
+        store.set(key, v);
+        if (key === "theme" || key === "text" || key === "sendKey") applyLook();
+      }
+      loadPanel("settings");
+      return;
+    }
+
+    const t = e.target.closest("button");
+    if (!t) return;
+    if (t.dataset.act === "mem-edit" || t.dataset.act === "mem-cancel") {
+      const box = t.closest("[data-path]");
+      memEditing = t.dataset.act === "mem-edit";
+      const formEl = box.querySelector(".mem-edit");
+      const viewEl = box.querySelector("[data-view]");
+      const toolsEl = box.querySelector(".mem-tools");
+      if (formEl) formEl.hidden = !memEditing;
+      if (viewEl) viewEl.hidden = memEditing;
+      if (toolsEl) toolsEl.hidden = memEditing;
+      if (memEditing) formEl?.querySelector("textarea")?.focus();
+      else { $("#panel-body")._memSig = ""; loadPanel("memory"); }
+      return;
+    }
+    if (t.dataset.act === "mem-new-note" || t.dataset.act === "mem-cancel-new-note") {
+      memCreatingNote = t.dataset.act === "mem-new-note";
+      $("#panel-body")._memSig = "";
+      if (memLastData) $("#panel-body").innerHTML = memoryHTML(memLastData, memTab);
+      if (memCreatingNote) $("#mem-new-note-form input[name=slug]")?.focus();
+      return;
+    }
+    if (t.dataset.act === "mem-del") {
+      const p = t.dataset.delPath;
+      if (!p || !confirm(`确认删除记忆文件「${p}」？`)) return;
+      try {
+        await api("/api/super/memory/delete", { body: { path: p } });
+        if (p.startsWith("notes/") && memLastData?.files) {
+          const short = p.replace(/^notes\//, "");
+          const idxFile = memLastData.files.find((x) => x.name === "notes/index.md");
+          if (idxFile?.text && idxFile.text.includes(short)) {
+            const nextLines = idxFile.text.split("\n").filter((l) => !l.includes(short)).join("\n");
+            await api("/api/super/memory", { body: { path: "notes/index.md", text: nextLines } });
+          }
+        }
+        if (memSelNote === p) memSelNote = "";
+        $("#panel-body")._memSig = "";
+        toast("已删除");
+        loadPanel("memory");
+      } catch (err) { toast(err.message, "attn"); }
+      return;
+    }
+    if (t.dataset.act === "skill-new" || t.dataset.act === "skill-cancel-new") {
+      memCreatingSkill = t.dataset.act === "skill-new";
+      $("#panel-body")._memSig = "";
+      if (memLastData) $("#panel-body").innerHTML = memoryHTML(memLastData, memTab);
+      if (memCreatingSkill) $("#mem-new-skill-form input[name=slug]")?.focus();
+      return;
+    }
+    if (t.dataset.act === "skill-edit" || t.dataset.act === "skill-cancel-edit") {
+      const box = t.closest("[data-skill-slug]");
+      memEditing = t.dataset.act === "skill-edit";
+      const formEl = box?.querySelector(".mem-skill-edit");
+      const viewEl = box?.querySelector("[data-view]");
+      if (formEl) formEl.hidden = !memEditing;
+      if (viewEl) viewEl.hidden = memEditing;
+      if (memEditing) formEl?.querySelector("textarea")?.focus();
+      else { $("#panel-body")._memSig = ""; loadPanel("memory"); }
+      return;
+    }
+    if (t.dataset.act === "skill-toggle-scope") {
+      const slug = t.dataset.slug;
+      const curScope = t.dataset.curScope;
+      const nextScope = curScope === "shared" ? "router" : "shared";
+      const sk = (memLastData?.skills || []).find((x) => x.slug === slug);
+      if (!sk) return;
+      const tip = nextScope === "shared"
+        ? `将「${sk.name || slug}」切换为【全节点共享】？\n切换后，Hub 会自动把它下发同步到所有在线电脑（Mac / Win）供任意会话直接调用。`
+        : `将「${sk.name || slug}」切换为【Collie 中枢自用】？\n切换后，仅 Collie 主脑自己加载该技能，并从各电脑全局目录移除托管副本。`;
+      if (!confirm(tip)) return;
+      try {
+        await api("/api/super/skills", { body: { slug, prev_slug: slug, scope: nextScope, prev_scope: curScope, text: sk.text } });
+        $("#panel-body")._memSig = "";
+        toast(nextScope === "shared" ? "已切换为全节点共享并下发同步" : "已切换为 Collie 中枢自用");
+        loadPanel("memory");
+      } catch (err) { toast(err.message, "attn"); }
+      return;
+    }
+    if (t.dataset.act === "skill-del") {
+      const slug = t.dataset.slug;
+      if (!slug || !confirm(`确认从 Hub 删除技能「${slug}」（并清理已同步到各节点的托管副本）？`)) return;
+      try {
+        await api("/api/super/skills/delete", { body: { slug } });
+        if (memSelSkill === slug) memSelSkill = "";
+        $("#panel-body")._memSig = "";
+        toast("已删除该 Skill");
+        loadPanel("memory");
+      } catch (err) { toast(err.message, "attn"); }
+      return;
+    }
+    if (t.dataset.act === "test-notify") {
+      const f = $("#settings-form");
+      const msgEl = $("#notify-test-msg");
+      const webhook = f?.notify_webhook?.value.trim() || "";
+      const useLark = !!f?.notify_lark?.checked;
+      const level = f?.notify_level?.value || "normal";
+      const orig = t.textContent;
+      t.disabled = true;
+      t.textContent = "发送中…";
+      if (msgEl) { msgEl.textContent = "正在向飞书发送测试卡片…"; msgEl.className = "muted"; }
+      try {
+        const res = await api("/api/super/notify/test", {
+          body: { notify_webhook: webhook, notify_lark: useLark, notify_level: level, url: location.origin },
+        });
+        const okMsg = res.warning ? `测试已部分送达（${res.warning}）` : "✓ 测试通知已送达飞书，通知配置已自动保存";
+        if (msgEl) { msgEl.textContent = okMsg; msgEl.className = res.warning ? "attn-txt" : "ok-txt"; }
+        toast(res.warning ? okMsg : "测试通知已送达飞书");
+      } catch (err) {
+        if (msgEl) { msgEl.textContent = "发送失败：" + err.message; msgEl.className = "err-txt"; }
+        toast(err.message, "attn");
+      } finally {
+        t.disabled = false;
+        t.textContent = orig;
+      }
+      return;
+    }
+    if (t.dataset.act === "dream-now") {
+      t.disabled = true; t.textContent = "开始中…";
+      try { await api("/api/super/dream", { body: {} }); toast("Collie 去做梦了"); }
+      catch (err) { toast(err.message, "attn"); }
+      $("#panel-body")._memSig = "";
+      loadPanel("memory");
+      return;
+    }
+    if (t.dataset.delTimer) {
+      await api(`/api/super/timers/${t.dataset.delTimer}/delete`, { method: "POST", body: {} }).catch((err) => toast(err.message));
+      $("#panel-body")._timerSig = "";
+      loadPanel("timers");
+    } else if (t.dataset.copy) {
+      await copy(t.dataset.copy); toast("已复制");
+    } else if (t.dataset.presetSource) {
+      const src = t.dataset.presetSource, act = t.dataset.presetAction || "candidate";
+      const existing = $$(".policy").find((row) => $("[data-f=source]", row)?.value.trim() === src);
+      if (existing) {
+        const sel = $("[data-f=action]", existing);
+        if (sel) { sel.value = act; syncPick(sel); }
+        toast(`已更新 ${src} 的处理策略`);
+      } else {
+        $("#policies")?.insertAdjacentHTML("beforeend", policyRow({ source: src, action: act, allow: [] }));
+      }
+    } else if (t.id === "add-policy") {
+      $("#policies").insertAdjacentHTML("beforeend", policyRow());
+    } else if (t.hasAttribute("data-del-policy")) {
+      t.closest(".policy").remove();
+    } else if (t.id === "save-policies") {
+      const policies = $$(".policy").map((row) => ({
+        source: $("[data-f=source]", row).value.trim(), action: $("[data-f=action]", row).value,
+        allow: $("[data-f=allow]", row).value.split(",").map((x) => x.trim()).filter(Boolean),
+      })).filter((p) => p.source);
+      try { await api("/api/super/settings", { body: { policies } }); toast("过滤规则已保存"); } catch (err) { toast(err.message, "attn"); }
+    }
+  });
+

@@ -1,0 +1,1488 @@
+  // ───────────────────────────── one agent: header
+  function renderHead() {
+    const v = find(current);
+    if (!v) return;
+    markSeen(v);
+    $("#d-name").textContent = v.name === ROUTER ? "Collie" : v.is_agent ? title(v) : v.workspace_label || base(tilde(v.cwd));
+    $("#d-name").title = v.is_agent && v.name && v.name !== ROUTER ? `会话代号：${v.name}` : "";
+    $("#d-kind").textContent = v.is_agent ? (KIND_LABEL[v.kind] || v.kind) : "";
+    const dMeta = getSessMeta(v.kind, v.machine, v.session, "p:" + v.pane_id);
+    const byCollie = isSessionByCollie(workerLookup(), { kind: v.kind, machine: v.machine, session: v.session, name: v.name, fallbackKey: "p:" + v.pane_id, meta: dMeta });
+    const dWorker = $("#d-worker");
+    dWorker.className = "head-collie-wrap";
+    dWorker.hidden = !byCollie;
+    dWorker.innerHTML = byCollie ? collieMarkHTML() : "";
+    const st = $("#d-status");
+    st.className = "status " + v.status;
+    st.innerHTML = `<span class="dot ${esc(v.status)}"></span>${esc(STATUS_LABEL[v.status] || v.status)}`;
+    const busy = v.status === "working" || v.status === "starting";
+    const ms = state.machines || [];
+    const home = ms.find((m) => m.id === (v.machine || ""))?.home;
+    const rawCwd = v.cwd || "";
+    const cwd = home && rawCwd.length >= home.length && rawCwd.slice(0, home.length).toLowerCase() === home.toLowerCase() && (!rawCwd[home.length] || rawCwd[home.length] === "/" || rawCwd[home.length] === "\\")
+      ? "~" + rawCwd.slice(home.length)
+      : tilde(rawCwd);
+    $("#d-cwd").textContent = (ms.length > 1 ? machineName(v.machine) + " · " : "") + cwd;
+    renderWorkerModel(v);
+    renderPaneChips(v);
+    $("#input").placeholder = busy
+      ? (v.kind === "codex" ? `正在执行，可直接输入补充指令向 ${KIND_LABEL[v.kind] || v.kind} 插话…` : `正在执行，可直接输入补充消息给 ${KIND_LABEL[v.kind] || v.kind || "Agent"}…`)
+      : `给 ${KIND_LABEL[v.kind] || v.kind || "Agent"} 发消息…`;
+    syncComposerBtn($("#composer"));
+    if ($("#thread")?._redraw) $("#thread")._redraw();
+  }
+
+  let dChipSeq = 0, dSwitching = false;
+  async function renderPaneChips(v) {
+    const wrap = $("#d-chips"), mSel = $("#d-model-sel"), eSel = $("#d-effort-sel");
+    if (!wrap || !mSel || !eSel) return;
+    if (!v || !v.is_agent || v.name === ROUTER || hubOf(v.pane_id)) {
+      wrap.hidden = true;
+      return;
+    }
+    const seq = ++dChipSeq;
+    const w = !v.run && isWorker(v.name) ? sup.workers.find((x) => x.name === v.name && !x.ended) : null;
+    const run = v.run || w?.run || ["", ""];
+    const kind = v.kind === "antigravity" ? "agy" : v.kind;
+    const machine = v.machine || "";
+    const busy = v.status === "working" || v.status === "starting" || dSwitching;
+    const info = await modelsFor(kind, machine).catch(() => ({ models: [], efforts: [] }));
+    if (seq !== dChipSeq || find(current)?.pane_id !== v.pane_id) return;
+    const { model: curModel, effort: curEffort } = modelChoice(info, run[0], run[1]);
+    mSel._modelInfo = info;
+    const list = [...(info.models || [])];
+    if (curModel && !list.some((m) => m.id === curModel)) list.unshift({ id: curModel });
+    const short = (id) => id.split("/").pop();
+    const defShort = info.default ? short(info.default) : "默认模型";
+    let html = `<option value="" data-short="${esc(defShort)}" data-sub="${esc(info.default ? "现在是 " + info.default : "agent 自己的默认模型")}" ${!curModel ? "selected" : ""}>默认${info.default ? "（" + esc(short(info.default)) + "）" : ""}</option>`;
+    html += list.map((m) => `<option value="${esc(m.id)}" data-short="${esc(m.label && m.label.length <= 24 ? m.label : short(m.id))}" data-sub="${esc(m.note || (m.label && m.label !== m.id ? m.id : ""))}" ${m.id === curModel ? "selected" : ""}>${esc(m.label || m.id)}</option>`).join("");
+    if (mSel._html !== html) { mSel._html = html; mSel.innerHTML = html; }
+    mSel.value = curModel;
+    mSel.disabled = busy;
+    mSel.title = busy ? "当前步骤执行完后可切换对话模型" : "切换这个会话使用的模型";
+    const effs = effortsFor(info, curModel);
+    const eff = effs.includes(curEffort) ? curEffort : "";
+    const defE = effs.includes(info.default_effort) ? info.default_effort : "";
+    let ehtml = `<option value="" data-short="思考 · ${esc(EFFORT_LABEL[defE] || defE || "默认")}" data-sub="使用默认思考强度" ${!eff ? "selected" : ""}>默认${defE ? "（" + esc(EFFORT_LABEL[defE] || defE) + "）" : ""}</option>`;
+    ehtml += effs.map((ef) => `<option value="${esc(ef)}" data-short="思考 · ${esc(EFFORT_LABEL[ef] || ef)}" data-sub="${esc(ef)}" ${ef === eff ? "selected" : ""}>${esc(EFFORT_LABEL[ef] || ef)}</option>`).join("");
+    if (eSel._html !== ehtml) { eSel._html = ehtml; eSel.innerHTML = ehtml; }
+    eSel.value = eff;
+    eSel.hidden = effs.length === 0;
+    eSel.disabled = busy;
+    eSel.title = busy ? "当前步骤执行完后可调整思考强度" : "切换这个会话的思考强度";
+    wrap.hidden = false;
+    enhance(mSel); enhance(eSel);
+    syncPick(mSel); syncPick(eSel);
+    mSel._pick?.classList.toggle("changed", !!curModel);
+    eSel._pick?.classList.toggle("changed", !!eff);
+  }
+
+  async function applyPaneModelSwitch(newModel, newEffort) {
+    const v = find(current);
+    if (!v || !v.is_agent || dSwitching) return;
+    const kind = v.kind === "antigravity" ? "agy" : v.kind;
+    saveLastModel(kind, v.machine || "", newModel, newEffort);
+    dSwitching = true;
+    renderPaneChips(v);
+    toast("正在切换模型并无缝续接会话…");
+    try {
+      const r = await api("/api/sessions/model", { body: {
+        pane_id: v.pane_id,
+        workspace_id: v.workspace_id,
+        kind: v.kind,
+        machine: v.machine || "",
+        session: v.session || "",
+        cwd: v.cwd || "",
+        label: title(v),
+        name: v.name || "",
+        model: newModel,
+        effort: newEffort,
+      } });
+      if (r.warning) toast(r.warning, "attn");
+      else toast("模型与思考强度已更新");
+      const oldMsgs = threadCache.get("p:" + v.pane_id);
+      if (oldMsgs && r.pane_id) keepThread("p:" + r.pane_id, oldMsgs);
+      try { setLocalState(await api("/api/state")); renderSide(); } catch {}
+      if (r.pane_id && r.pane_id !== current) {
+        location.hash = "#/p/" + encodeURIComponent(r.pane_id);
+      } else {
+        renderHead();
+      }
+    } catch (err) {
+      toast(err.message, "attn");
+    } finally {
+      dSwitching = false;
+      const curV = find(current);
+      if (curV) renderPaneChips(curV);
+    }
+  }
+  $("#d-model-sel")?.addEventListener("change", (ev) => {
+    const choice = modelChoice(ev.target._modelInfo || {}, ev.target.value, $("#d-effort-sel")?.value || "");
+    applyPaneModelSwitch(choice.model, choice.effort);
+  });
+  $("#d-effort-sel")?.addEventListener("change", (ev) => {
+    applyPaneModelSwitch($("#d-model-sel")?.value || "", ev.target.value);
+  });
+
+  // What model an agent was started with, recorded when Collie (the launcher
+  // or a spawn) started it. Agents started by hand elsewhere show nothing.
+  async function renderWorkerModel(v) {
+    const el = $("#d-model");
+    const w = !v.run && isWorker(v.name) ? sup.workers.find((x) => x.name === v.name && !x.ended) : null;
+    const run = v.run || w?.run;
+    const kind = v.run ? v.kind : w?.kind === "antigravity" ? "agy" : w?.kind;
+    const machine = v.run ? v.machine : w?.machine;
+    const key = run ? [v.pane_id, kind, machine, ...run].join("|") : "";
+    if (el._key === key) return;
+    el._key = key;
+    if (!key) { el.hidden = true; el.textContent = ""; return; }
+    let [model, effort] = run;
+    const own = !model;
+    const info = hubOf(v.pane_id) ? {} : await modelsFor(kind, machine || "").catch(() => ({}));
+    if (own) model = info.default || "";
+    if (el._key !== key) return;
+    // The model list's own name ("Gemini 4 Neon (XHigh)"), its bracket read
+    // as the thinking level when the id carries one, as Antigravity's do.
+    let name = (info.models || []).find((m) => m.id === model)?.label || model.split("/").pop();
+    const b = name.match(/^(.*\S)\s*\(([^)]+)\)$/);
+    if (b && EFFORT_LABEL[b[2].toLowerCase()]) { name = b[1]; effort ||= b[2].toLowerCase(); }
+    const parts = [model ? name + (own ? "（默认）" : "") : "默认模型"];
+    if (effort) parts.push("思考 " + (EFFORT_LABEL[effort] || effort));
+    el.textContent = parts.join(" · ");
+    el.title = `启动时用的模型：${model || "agent 自己的设置"}${effort ? "，思考强度 " + effort : ""}（之后在 agent 里换过的话这里不会变）`;
+    el.hidden = false;
+  }
+
+  // ───────────────────────────── one agent: pure chat stream
+  let stream = null;
+  function openStream() {
+    $("#viewer").dataset.mode = "chat";
+    $("#detail").classList.add("chat-mode");
+    openChat(current);
+  }
+  function closeStream() { stream?.close(); stream = null; }
+
+  // ───────────────────────────── one agent: conversation
+  let showRaw = false;
+  function resetChat() {
+    $("#thread").innerHTML = "";
+    $("#thread").classList.remove("asking");
+    $("#live").hidden = true;
+    $("#live").innerHTML = "";
+    $("#thread")._sig = ""; $("#thread")._msgs = null; $("#thread")._pending = null; $("#thread")._streaming = null; $("#thread")._blocks = null; $("#thread")._older = null; showRaw = false;
+  }
+  function openChat(id) {
+    stream = openES(paneURL(id, "chat"));
+    const alive = () => id === current && view === "pane";
+    stream.addEventListener("reset", () => alive() && resetChat());
+    const th = $("#thread");
+    resetEarlier(th, (c) => paneURL(id, "earlier") + "?before=" + c);
+    th._redraw = () => alive() && drawThread(threadMsgs(th));
+    if (!th._msgs) primeThread(th, "p:" + id);
+    const showPane = (msgs) => { keepThread("p:" + id, msgs); drawThread(msgs); };
+    stream.addEventListener("patch", (e) => alive() && showPane(applyPatch(th, JSON.parse(e.data))));
+    stream.addEventListener("messages", (e) => alive() && drawThread(JSON.parse(e.data)));
+    stream.addEventListener("log", (e) => alive() && drawFallback(JSON.parse(e.data).text));
+    stream.addEventListener("live", (e) => alive() && drawLive(JSON.parse(e.data)));
+    stream.addEventListener("gone", () => { $("#gone").hidden = false; closeStream(); });
+  }
+  // Threads on a .viewer.chatbg scroll the viewer around them.
+  const scroller = (el) => el.closest(".viewer.chatbg") || el;
+  const nearBottom = (el) => { const s = scroller(el); return s.scrollHeight - s.scrollTop - s.clientHeight < 80; };
+  const stick = (el, was) => {
+    const s = scroller(el);
+    const curKey = routeKeyFor(view, view === "ext" ? extCur : current);
+    if (pendingScrollRestore && pendingScrollRestore.key === curKey && pendingScrollRestore.until > Date.now()) {
+      s.scrollTop = pendingScrollRestore.top;
+      pendingScrollRestore = null;
+      syncAllJumpBtns();
+      return;
+    }
+    if (!was) { syncAllJumpBtns(); return; }
+    s.scrollTop = s.scrollHeight;
+    requestAnimationFrame(() => { s.scrollTop = s.scrollHeight; syncAllJumpBtns(); }); // after images and code lay out
+  };
+
+  // Scroll-to-bottom buttons & scroll tracking across all conversation scrollers.
+  const bindJumpScroller = (sc, btn) => {
+    if (!sc || !btn) return;
+    sc.addEventListener("scroll", () => {
+      syncJumpBtn(sc, btn);
+      saveCurrentScroll();
+    }, { passive: true });
+    btn.addEventListener("click", () => {
+      pendingScrollRestore = null;
+      sc.scrollTo({ top: sc.scrollHeight, behavior: "smooth" });
+      setTimeout(() => syncJumpBtn(sc, btn), 260);
+    });
+  };
+  bindJumpScroller($("#super-thread")?.parentElement, $("#super-jump"));
+  bindJumpScroller($("#x-thread")?.parentElement, $("#x-jump"));
+  bindJumpScroller($("#thread"), $("#d-jump"));
+
+  // A stream sends {base, from, msgs}: the first (and every reconnect) has
+  // from === base and carries the whole view; later ones replace the
+  // messages from position `from` on, and `base` moves when old ones fall off.
+  function applyPatch(el, p) {
+    let list = el._msgs, base = el._base;
+    if (!list || p.from === p.base || p.from < base || p.from > base + list.length) {
+      list = []; base = p.from;
+      el._older = null; // a fresh view: what was loaded before may not join it
+    }
+    list = list.slice(0, p.from - base).concat(p.msgs);
+    if (p.base > base) {
+      if (el._older) el._older = el._older.concat(list.slice(0, p.base - base));
+      list = list.slice(p.base - base); base = p.base;
+    }
+    el._msgs = list; el._base = base; el._liveEarlier = p.earlier || 0;
+    reconcilePendingThreadMsgs(el);
+    return threadMsgs(el);
+  }
+  const normMsgText = (t) => String(t || "").trim().replace(/\r\n/g, "\n");
+  function reconcilePendingThreadMsgs(el) {
+    if (!el._pending?.length) return;
+    const now = Date.now();
+    const seenUser = new Set((el._msgs || []).filter((m) => m.kind === "user").map((m) => normMsgText(m.text)));
+    el._pending = el._pending.filter((p) => !seenUser.has(normMsgText(p.text)) && now - p.at < 45000);
+  }
+  function addPendingThreadMsg(el, text) {
+    if (!el || !String(text || "").trim()) return;
+    el._pending = [...(el._pending || []), { kind: "user", text, pending: true, at: Date.now() }];
+    el._redraw ? el._redraw() : drawThread(threadMsgs(el), el);
+  }
+  function removePendingThreadMsg(el, text) {
+    if (!el || !el._pending?.length) return;
+    const want = normMsgText(text);
+    const idx = el._pending.findIndex((p) => normMsgText(p.text) === want);
+    if (idx >= 0) el._pending.splice(idx, 1);
+    el._redraw ? el._redraw() : drawThread(threadMsgs(el), el);
+  }
+  // A thread's messages: the older ones loaded on request, then the live view, plus optimistic pending sends and live streaming bubble.
+  const compactMsgText = (s) => String(s || "")
+    .replace(/^```[A-Za-z0-9_+-]*\s*$/gm, "")
+    .replace(/\[([^\]\n]+)\]\((?:<[^>\n]+>|[^)\s]+)\)/g, "$1")
+    .replace(/[\s…*`|｜━─_\[\]<>]+/g, "");
+  const threadMsgs = (el) => {
+    reconcilePendingThreadMsgs(el);
+    const base = (el._older || []).concat(el._msgs || []).concat(el._pending || []);
+    const s = el._streaming;
+    if (s && s.text && String(s.text).trim()) {
+      const want = compactMsgText(s.text);
+      let dup = false;
+      for (let k = base.length - 1; k >= 0; k--) {
+        if (base[k].kind === "user") break;
+        if (base[k].kind === "assistant") {
+          const got = compactMsgText(base[k].text);
+          if (got && want && (got === want || got.startsWith(want) || got.endsWith(want))) {
+            dup = true;
+            break;
+          }
+        }
+      }
+      if (!dup) {
+        return base.concat([{ kind: "assistant", text: s.text, phase: s.phase || "final_answer", streaming: true }]);
+      }
+    }
+    return base;
+  };
+  const earlierCursor = (el) => (el._older ? el._olderEarlier : el._liveEarlier) || 0;
+  function resetEarlier(el, url) {
+    el._older = null; el._olderEarlier = 0; el._liveEarlier = 0; el._earlierURL = url;
+    el._loadMore = url && (() => { el._earlierFailed = false; if (earlierCursor(el) > 0) loadEarlier(el); });
+  }
+
+  // Scrolled to the top of a conversation: fetch the page before the oldest
+  // message shown, keeping the reader's place.
+  async function loadEarlier(el) {
+    if (el._loadingEarlier || !el._earlierURL) return;
+    const cursor = earlierCursor(el);
+    if (!cursor) return;
+    el._loadingEarlier = true;
+    el._redraw?.();
+    try {
+      const r = await api(el._earlierURL(cursor));
+      if (el._earlierURL && earlierCursor(el) === cursor) {
+        el._older = (r.messages || []).concat(el._older || []);
+        el._olderEarlier = r.earlier || 0;
+      }
+    } catch (err) {
+      el._earlierFailed = true; // scrolling up tries again; nothing loops on its own
+      toast(err.message, "attn");
+    }
+    el._loadingEarlier = false;
+    const s = scroller(el), fromBottom = s.scrollHeight - s.scrollTop;
+    el._redraw?.();
+    s.scrollTop = s.scrollHeight - fromBottom;
+  }
+  // Any conversation scrolled to its top brings in the page before: each
+  // thread says how (_loadMore), this one listener notices.
+  document.addEventListener("scroll", (ev) => {
+    const s = ev.target;
+    if (!(s instanceof Element) || s.scrollTop >= 40 || s.scrollHeight <= s.clientHeight + 100) return;
+    const el = s._loadMore ? s : [...s.querySelectorAll(".thread")].find((t) => t._loadMore && (t.parentElement === s || scroller(t) === s));
+    el?._loadMore();
+  }, { capture: true, passive: true });
+
+  // Opening a thread: what was on screen last time shows at once and the live
+  // stream updates it; a thread never opened shows a skeleton of a
+  // conversation, so nothing jumps when the messages land.
+  const threadCache = new Map();
+  const SKELETON = `<div class="thread-skel" aria-label="读取中">${["user", "a", "a short", "tools", "user short", "a", "a short"].map((c) => `<div class="sk ${c}"></div>`).join("")}</div>`;
+  function primeThread(el, key) {
+    el._sig = ""; el._blocks = null; el._fresh = true;
+    const got = key && threadCache.get(key);
+    if (got) { drawThread(got, el); el._fresh = true; } else el.innerHTML = SKELETON;
+  }
+  function keepThread(key, msgs) {
+    if (!key || !msgs || !msgs.length) return;
+    threadCache.delete(key);
+    threadCache.set(key, msgs.slice(-120));
+    while (threadCache.size > 20) threadCache.delete(threadCache.keys().next().value);
+  }
+
+  document.addEventListener("click", async (ev) => {
+    const b = ev.target.closest("[data-act=ask-reveal]");
+    if (!b || !extCur) return;
+    b.disabled = true;
+    try { await api(`/api/external/${encodeURIComponent(extCur)}/reveal`, { body: {} }); toast("已在电脑上的 Claude 桌面版打开这个会话"); }
+    catch (err) { toast(err.message, "attn"); }
+    finally { b.disabled = false; }
+  });
+  // An end-of-turn button answers by sending its label from this view's composer.
+  document.addEventListener("click", (ev) => {
+    const b = ev.target.closest("[data-act=ask-reply]");
+    if (!b) return;
+    const form = b.closest("section.view")?.querySelector("form.composer:not([hidden])");
+    const input = form?.querySelector("textarea");
+    if (!form || !input) { toast("这里没法发消息，去电脑上回答", "attn"); return; }
+    input.value = b.dataset.text;
+    grow(input);
+    syncComposerBtn(form);
+    if (form._submit) form._submit(); else form.requestSubmit();
+  });
+  function isThreadActivelyWorking(el) {
+    if (el.id === "thread") {
+      const v = find(current);
+      if (v && (v.status === "working" || v.status === "starting")) return true;
+      return lastLive?.status === "working";
+    }
+    if (el.id === "x-thread" && extCur && !extCur.startsWith("h:")) {
+      const e = ext.find((x) => x.id === extCur);
+      return !!(e && e.live && e.status === "working");
+    }
+    return false;
+  }
+
+  function renderToolRunHTML(run, start, open) {
+    const row = (t, k) => {
+      const cls = t.error ? "err" : (t.output ? "" : "pending");
+      return `<details class="tool ${cls}" data-i="${k}" ${open.has(String(k)) ? "open" : ""}>`
+        + `<summary><span class="tname">${esc(t.name)}</span><span class="targ">${esc(t.input)}</span></summary>`
+        + (t.output ? `<pre>${esc(t.output)}</pre>` : "") + `</details>`;
+    };
+    if (run.length <= 3 || !prefs.fold()) {
+      return `<div class="tools">${run.map((t, k) => row(t, start + k)).join("")}</div>`;
+    }
+    const key = "run" + start;
+    const names = [...new Set(run.map((t) => t.name))].slice(0, 4).join("、");
+    const errs = run.filter((t) => t.error).length;
+    return `<div class="tools"><details class="toolrun" data-i="${key}" ${open.has(key) ? "open" : ""}>`
+      + `<summary><span class="n">${run.length} 个步骤</span><span class="targ">${esc(names)}${errs ? ` · <b class="errs">${errs} 个出错</b>` : ""}</span></summary>`
+      + `<div class="toolrun-body">${run.slice(0, -1).map((t, k) => row(t, start + k)).join("")}</div>`
+      + `</details>${row(run[run.length - 1], start + run.length - 1)}</div>`;
+  }
+
+  function renderProcessItemsHTML(procItems, open) {
+    let out = "", p = 0;
+    while (p < procItems.length) {
+      if (procItems[p].m.kind === "tool") {
+        const s = p;
+        const run = [];
+        while (p < procItems.length && procItems[p].m.kind === "tool") {
+          run.push(procItems[p].m);
+          p++;
+        }
+        out += renderToolRunHTML(run, procItems[s].idx, open);
+      } else {
+        const pm = procItems[p].m;
+        const rCls = (pm.phase === "reasoning" ? " reasoning" : "") + (pm.streaming ? " streaming" : "");
+        const pmRendered = md(pm.text);
+        out += `<div class="msg-note${rCls}">${pmRendered}${imagesIn(pm.text)}${artifactsIn(pm.text, pmRendered)}</div>`;
+        p++;
+      }
+    }
+    return out;
+  }
+
+  function drawThread(msgs, el = $("#thread"), empty = "还没有对话。发一条消息开始吧。") {
+    // Just opened: start at the latest message.
+    const was = el._fresh || nearBottom(el) || !el.childElementCount;
+    if (msgs.length) el._fresh = false;
+    const open = new Set($$("details.tool[open], details.toolrun[open], details.turn-proc[open]", el).map((d) => d.dataset.i));
+    if (!msgs.length) { el.innerHTML = `<div class="thread-empty">${empty}</div>`; el._sig = ""; el._blocks = null; return; }
+    const threadWorking = isThreadActivelyWorking(el);
+    const blocks = [];
+    let html = "", i = 0;
+    const cut = () => { if (html) { blocks.push(html); html = ""; } };
+
+    const emitAsk = (m, idx) => {
+      if (m.name === "recap") {
+        html += `<div class="recap-note">${esc(m.input)}</div>`;
+        cut();
+        return;
+      }
+      const later = msgs.slice(idx + 1).some((x) => x.kind === "user");
+      const replyable = m.name === "wrap_up" || m.name === "request_user_input_async";
+      const isOpen = replyable ? !later && !m.output : !m.output && !later;
+      const form = el.closest("section.view")?.querySelector("form.composer:not([hidden])");
+      const canReplyHere = replyable && !/\n2\.\s/.test(m.text || "") && (!form || !form.querySelector("textarea")?.disabled);
+      const opts = (m.options || []).map((o) => canReplyHere && isOpen
+        ? `<button type="button" class="btn small" data-act="ask-reply" data-text="${esc(o)}">${esc(o)}</button>`
+        : `<span class="opt">${esc(o)}</span>`).join("");
+      const whereHint = isOpen && !canReplyHere
+        ? (el.id === "x-thread" && /^cd-/.test(extCur || "")
+          ? `<div class="where"><button type="button" class="btn small" data-act="ask-reveal">去 Claude 桌面版回答</button><span>这个对话框只能在电脑上答</span></div>`
+          : m.name === "request_user_input_async"
+            ? `<div class="where">${form && !form.querySelector("textarea")?.disabled ? "在下方输入框直接回复即可继续" : "可在电脑端 Codex 直接回答，或等当前后台步骤停下后在此回复"}</div>`
+            : el.id === "thread" ? "" : `<div class="where">在电脑上的会话里回答</div>`)
+        : "";
+      html += `<div class="ask-card ${isOpen ? "open" : ""}">`
+        + (m.input ? `<div class="recap">${esc(m.input)}</div>` : "")
+        + `<div class="q"><span class="dot ${isOpen ? "blocked" : "unknown"}"></span>${esc(m.text)}</div>`
+        + (opts ? `<div class="opts">${opts}</div>` : "")
+        + (m.output ? `<div class="answer">${esc(m.output)}</div>` : whereHint)
+        + `</div>`;
+      cut();
+    };
+
+    const flushProcessGroup = (procItems, startIdx, isLiveGroup) => {
+      if (!procItems.length) return;
+      if (isLiveGroup || !prefs.fold()) {
+        html += `<div class="turn-live-proc">${renderProcessItemsHTML(procItems, open)}</div>`;
+        cut();
+        return;
+      }
+      const key = "proc" + startIdx;
+      const toolList = procItems.filter((x) => x.m.kind === "tool").map((x) => x.m);
+      const noteCount = procItems.length - toolList.length;
+      const errs = toolList.filter((t) => t.error).length;
+      const toolNames = [...new Set(toolList.map((t) => t.name))].slice(0, 4).join("、");
+      const metaParts = [];
+      if (noteCount) metaParts.push(`${noteCount} 段思路`);
+      if (toolList.length) metaParts.push(`${toolList.length} 个工具调用${toolNames ? "（" + toolNames + "）" : ""}`);
+      const subSummary = metaParts.join(" · ");
+      html += `<details class="turn-proc" data-i="${key}" ${open.has(key) ? "open" : ""}>`
+        + `<summary><svg class="tp-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg><span class="tp-title">思考与执行过程</span>`
+        + (subSummary ? `<span class="tp-sub">${esc(subSummary)}${errs ? ` · <b class="errs">${errs} 个出错</b>` : ""}</span>` : "")
+        + `</summary><div class="turn-proc-body">${renderProcessItemsHTML(procItems, open)}</div></details>`;
+      cut();
+    };
+
+    while (i < msgs.length) {
+      if (msgs[i].kind === "user") {
+        const m = msgs[i];
+        const uKey = `t:${i}:${(m.text || "").length}:${String(m.text || "").slice(0, 20)}`;
+        html += `<div class="msg user${m.pending ? " pending" : ""}">${userText(m.text, uKey)}</div>`;
+        cut();
+        i++;
+        continue;
+      }
+      // One agent turn segment (all consecutive non-user items up to the next user message).
+      const segStart = i;
+      let segEnd = i;
+      while (segEnd < msgs.length && msgs[segEnd].kind !== "user") segEnd++;
+      const isLastSeg = segEnd === msgs.length;
+      const segHasFinal = msgs.slice(segStart, segEnd).some((x) => x.kind === "assistant" && x.phase === "final_answer" && !x.streaming);
+      const segWorking = isLastSeg && threadWorking && !segHasFinal;
+
+      // Determine the final conclusion message of this turn (if any):
+      // 1) Explicit Codex `phase === "final_answer"`
+      // 2) For Claude/Agy (no phase field): once the turn is settled (!segWorking),
+      //    the last non-process assistant message is the conclusion, while any earlier
+      //    assistant narration before tool calls folds into the reasoning/execution drawer.
+      let finalIdx = -1;
+      for (let k = segEnd - 1; k >= segStart; k--) {
+        if (msgs[k].kind === "assistant" && msgs[k].phase === "final_answer" && !msgs[k].streaming) {
+          finalIdx = k;
+          break;
+        }
+      }
+      if (finalIdx < 0 && !segWorking) {
+        for (let k = segEnd - 1; k >= segStart; k--) {
+          const mk = msgs[k];
+          if (mk.kind === "assistant" && mk.phase !== "commentary" && mk.phase !== "reasoning") {
+            finalIdx = k;
+            break;
+          }
+        }
+      }
+
+      let procBuf = [];
+      let procStart = segStart;
+      for (let k = segStart; k < segEnd; k++) {
+        const mk = msgs[k];
+        if (mk.kind === "ask") {
+          flushProcessGroup(procBuf, procStart, segWorking);
+          procBuf = [];
+          emitAsk(mk, k);
+          continue;
+        }
+        // Keep any actively streaming non-reasoning bubble AND any non-commentary assistant
+        // message that has no subsequent tool/reasoning/commentary step after it in the main thread!
+        const hasStepAfter = (idx) => {
+          for (let j = idx + 1; j < segEnd; j++) {
+            const mj = msgs[j];
+            if (mj.kind === "tool" || mj.phase === "commentary" || mj.phase === "reasoning") return true;
+          }
+          return false;
+        };
+        const isFinal = k === finalIdx || (mk.kind === "assistant" && (
+          (mk.phase === "final_answer" && !mk.streaming)
+          || (mk.streaming && mk.phase !== "reasoning")
+          || (!segWorking && mk.phase !== "commentary" && mk.phase !== "reasoning" && !hasStepAfter(k))
+        ));
+        const isProc = !isFinal && (
+          mk.kind === "tool"
+          || mk.phase === "commentary"
+          || mk.phase === "reasoning"
+          || (mk.kind === "assistant" && (segWorking || (finalIdx > k && hasStepAfter(k))))
+        );
+        if (isProc) {
+          if (!procBuf.length) procStart = k;
+          procBuf.push({ m: mk, idx: k });
+          continue;
+        }
+        flushProcessGroup(procBuf, procStart, segWorking);
+        procBuf = [];
+        const rendered = md(mk.text);
+        const extraImgs = imagesIn(mk.text);
+        const extraArts = mk.streaming ? "" : artifactsIn(mk.text, rendered);
+        html += `<div class="msg assistant${mk.streaming ? " streaming" : ""}">${rendered}${extraImgs}${extraArts}</div>`;
+        cut();
+      }
+      flushProcessGroup(procBuf, procStart, segWorking);
+      i = segEnd;
+    }
+    if (el._loadingEarlier) blocks.unshift(`<div class="earlier-row">加载中…</div>`);
+    const sig = blocks.join("");
+    if (sig === el._sig) return;
+    el._sig = sig;
+    const old = el._blocks;
+    if (old && el.children.length === old.length && el.lastElementChild === el._last) {
+      // Keep what did not change (and its open/closed state); redraw from
+      // the first block that did.
+      let k = 0;
+      while (k < old.length && k < blocks.length && old[k] === blocks[k]) k++;
+      while (el.children.length > k) el.lastElementChild.remove();
+      el.insertAdjacentHTML("beforeend", blocks.slice(k).join(""));
+    } else {
+      el.innerHTML = sig;
+    }
+    el._blocks = blocks; el._last = el.lastElementChild;
+    stick(el, was);
+    // Too short to scroll, with more before it: there is no top to scroll
+    // to, so bring the earlier page in now.
+    if (el._earlierURL && !el._loadingEarlier && !el._earlierFailed && earlierCursor(el) > 0) {
+      const s = scroller(el);
+      if (s.scrollHeight <= s.clientHeight + 100) setTimeout(() => loadEarlier(el));
+    }
+  }
+
+  function cleanFallbackLog(s) {
+    return String(s || "")
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+      .replace(/\r/g, "")
+      .trim();
+  }
+
+  function drawFallback(text) {
+    const el = $("#thread");
+    const was = nearBottom(el) || !el.childElementCount;
+    const v = find(current);
+    const cleaned = cleanFallbackLog(text);
+    const locked = /This conversation is open in another app/i.test(cleaned);
+    const note = locked
+      ? "这个对话当前也在电脑上的桌面端窗口里打开着；你直接在这里发消息即可无缝续聊"
+      : v && v.is_agent ? `${esc(KIND_LABEL[v.kind] || v.kind)} 还没有生成结构化记录，以下为最近会话输出` : "会话输出";
+    const body = locked ? cleaned.replace(/\n*■ This conversation is read-only[\s\S]*$/i, "").trim() : cleaned;
+    el.innerHTML = `<div class="fallback-note">${note}</div>${body ? `<pre class="termcard">${esc(body)}</pre>` : ""}`;
+    stick(el, was);
+  }
+
+  let lastLive = null;
+  function drawLive(l) {
+    const prevLiveSt = lastLive?.status;
+    const prevStream = (lastLive?.stream_phase || "") + "|" + (lastLive?.streaming || "");
+    lastLive = l;
+    const th = $("#thread");
+    const nextText = l.status === "working" && l.streaming ? l.streaming : "";
+    const nextPhase = l.stream_phase || "final_answer";
+    const nextStream = nextText ? (nextPhase + "|" + nextText) : "";
+    if (th) {
+      th._streaming = nextText ? { text: nextText, phase: nextPhase } : null;
+    }
+    if (prevLiveSt !== l.status || prevStream !== nextStream) {
+      if (prevLiveSt !== l.status) syncComposerBtn($("#composer"));
+      if (th?._redraw) th._redraw();
+    }
+    $("#thread").classList.toggle("asking", l.status === "blocked" && !!l.approval);
+    const box = $("#live");
+    const was = nearBottom(th);
+    let html = "";
+    if (l.status === "working" && (l.tail || (!nextText && l.meta))) {
+      html = `<div class="live-working"><span class="dot working"></span><pre>${esc(l.tail || "正在生成回复…")}</pre>${l.meta ? `<span class="meta">${esc(l.meta)}</span>` : ""}</div>`;
+    } else if (l.status === "blocked" && l.approval) {
+      const v = find(current);
+      html = askHTML(l.approval, v ? title(v) : "agent");
+    }
+    // Live updates arrive every second (the agent's clock ticks); redrawing
+    // an unchanged card would replay its entrance and make it jump.
+    if (html !== box._html) {
+      box._html = html;
+      box.innerHTML = html;
+    }
+    // The counters tick every second: only their text changes.
+    const meta = box.querySelector(".live-working .meta");
+    if (meta && meta.textContent !== (l.meta || "")) meta.textContent = l.meta || "";
+    box.hidden = !html;
+    stick(th, was);
+  }
+
+  // Terminal dialogs arrive hard-wrapped at the terminal's width. Rebuild the
+  // paragraphs so the card can use its own width, and find the real question.
+  const CJK = /[　-鿿＀-￯]/;
+  function readDialog(text) {
+    const raw = (text || "").split("\n");
+    const ind = (l) => l.match(/^ */)[0].length;
+    const filled = raw.filter((l) => l.trim());
+    const base = filled.length ? Math.min(...filled.map(ind)) : 0;
+    const paras = [];
+    let cur = [];
+    for (const l of raw) {
+      if (l.trim()) cur.push(l);
+      else if (cur.length) { paras.push(cur); cur = []; }
+    }
+    if (cur.length) paras.push(cur);
+    // A line that ends mid-word and is followed by a capitalised line is a real
+    // line break ("This command requires approval" / "Do you want…"), not a wrap.
+    const split = [];
+    for (const p of paras) {
+      let part = [p[0]];
+      for (let k = 1; k < p.length; k++) {
+        const prev = p[k - 1].trim(), next = p[k].trim();
+        if (ind(p[k]) === ind(p[k - 1]) && /[A-Za-z0-9]$/.test(prev) && /^[A-Z]/.test(next)) { split.push(part); part = []; }
+        part.push(p[k]);
+      }
+      split.push(part);
+    }
+    let blocks = split.map((p) => {
+      const t0 = p[0].trim();
+      // Indented deeper than the dialog's text, or a lone path: show as-is.
+      if (p.every((l) => ind(l) > base) || (p.length === 1 && /^[~/.][^\s]*$/.test(t0))) {
+        const cut = Math.min(...p.map(ind));
+        return { code: true, text: p.map((l) => l.slice(cut)).join("\n") };
+      }
+      let t = "";
+      for (const l of p.map((x) => x.trim())) t += !t ? l : (CJK.test(t.slice(-1)) && CJK.test(l[0]) ? "" : " ") + l;
+      return { code: false, text: t };
+    });
+    // Terminal chrome that means nothing in a card.
+    // Claude's question box heads itself with tabs ("☐ Color  ✔ Submit").
+    blocks = blocks.filter((b) => !/^(←\s*)?[☐☒✔]\s/.test(b.text.trim()));
+    blocks = blocks.filter((b, i) => b.code || !(/^tip:/i.test(b.text) ||
+      (i === blocks.length - 1 && b.text.split(/\s+/).length <= 3 && !/[.:?？。：]/.test(b.text))));
+    // The question is the last sentence ending in "?"; it becomes the title.
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const b = blocks[i];
+      if (b.code) continue;
+      const ms = [...b.text.matchAll(/[^.!?。！？]*[?？]/g)];
+      if (!ms.length) continue;
+      const m = ms[ms.length - 1];
+      const rest = (b.text.slice(0, m.index) + b.text.slice(m.index + m[0].length)).trim();
+      const out = blocks.slice();
+      if (rest) out[i] = { code: false, text: rest }; else out.splice(i, 1);
+      // "Quick safety check: Is this…" → the label adds nothing to a title.
+      const q = m[0].trim().replace(/^[^:：?？]{1,24}[:：]\s*(?=\S)/, "");
+      return { q, blocks: out };
+    }
+    const last = blocks.map((b) => !b.code).lastIndexOf(true);
+    if (last < 0) return { q: "要继续吗？", blocks };
+    return { q: blocks[last].text, blocks: blocks.filter((_, k) => k !== last) };
+  }
+
+  // A calm decision sheet: the question as the title, the dialog's text
+  // reflowed under it, the choices as a list.
+  function askHTML(a, who) {
+    const { q, blocks } = readDialog(a.question);
+    const choices = a.choices || [];
+    const body = blocks.map((b) => b.code ? `<pre class="ctx-code">${esc(b.text)}</pre>` : `<p>${esc(b.text)}</p>`).join("");
+    return `<div class="ask">
+      <div class="ask-head"><span class="dot blocked"></span><span class="who">${esc(who)}</span><span>需要你确认</span><span class="spacer"></span>
+        <button data-raw>${showRaw ? "收起终端" : "查看终端"}</button></div>
+      <div class="ask-q"><div class="q">${esc(q)}</div>${body ? `<div class="ctx">${body}</div>` : ""}</div>
+      ${showRaw ? `<pre class="ask-raw">${esc(a.screen)}</pre>` : ""}
+      ${choices.length ? `<div class="choices">${choices.map((c, i) => `<button class="choice ${c.current ? "current" : ""}" data-choice="${i}">
+          <span class="n">${esc(c.text || i + 1)}</span><span class="l">${esc(c.label)}${c.desc ? `<span class="d">${esc(c.desc)}</span>` : ""}</span></button>`).join("")}</div>
+        <div class="ask-keys"><button data-k="esc">Esc 取消</button></div>`
+      : `<div class="ask-keys"><button data-k="up">↑</button><button data-k="down">↓</button><button data-k="esc">Esc</button><button class="go" data-k="enter">确认 ↵</button></div>`}
+    </div>`;
+  }
+
+  $("#live").addEventListener("click", (e) => {
+    const b = e.target.closest("button");
+    if (!b || !current) return;
+    if (b.hasAttribute("data-raw")) { showRaw = !showRaw; if (lastLive) drawLive(lastLive); return; }
+    if (b.dataset.choice != null) {
+      const c = lastLive?.approval?.choices?.[+b.dataset.choice];
+      if (!c) return;
+      if (c.text) sendText(c.text); else sendKeys(c.keys || ["enter"]);
+      b.closest(".ask").style.opacity = ".5";
+      return;
+    }
+    if (b.dataset.k) sendKeys([b.dataset.k]);
+  });
+
+  // A file path in a message: ~/…, /…, or C:\… / C:/…, ending in a name with an extension.
+  // It runs on escaped text, so it never meets a raw quote or tag.
+  const FILE_RE = /(^|[\s`(（：，、；>;])((?:(?:~|\/)[\w.\-+@%~\/\\]*|[A-Za-z]:[\\/][\w.\-+@%~\/\\]*)[\\/][\w.\-+@%~]+\.[A-Za-z0-9]{1,8})(?![\w\/\\])/g;
+
+  // ───────────────────────────── file viewer & lightbox
+  // A file an agent mentions opens here, read-only, from the computer it is on.
+  const IMG_EXT = /\.(png|jpe?g|gif|webp|svg|bmp|ico)$/i;
+  const MD_EXT = /\.(md|markdown|mdx)$/i;
+  const FILE_DL_MAX = 100 * (1 << 20);
+  const IMG_TYPE = { svg: "image/svg+xml", jpg: "image/jpeg", jpeg: "image/jpeg", ico: "image/x-icon" };
+  const wideFileHash = (path, machine = "") => {
+    const q = new URLSearchParams({ path });
+    if (machine) q.set("machine", machine);
+    return "#/file?" + q.toString();
+  };
+  function fileContextMachine() {
+    if (view === "file") return wideOpenFile?.machine;
+    if (view === "pane") return find(current)?.machine;
+    if (view === "ext") {
+      const id = extCur || "";
+      return (id.startsWith("h:") ? hist.find((h) => h.id === id.slice(2)) : ext.find((x) => x.id === id))?.machine;
+    }
+  }
+  async function fetchFile(path, machine) {
+    const clean = String(path || "").split(/[?#]/)[0];
+    const asParam = IMG_EXT.test(clean) ? "&as=image" : /\.pdf$/i.test(clean) ? "&as=pdf" : "";
+    const q = `/api/file?path=${encodeURIComponent(path)}${machine ? "&machine=" + encodeURIComponent(machine) : ""}${asParam}`;
+    const r = routeReq(q);
+    const res = await fetch(r.url, { headers: r.hub ? { Authorization: "Bearer " + r.hub.token } : {}, credentials: r.hub ? "omit" : "same-origin" });
+    if (res.status === 404) return null;
+    if (!res.ok) { let e = {}; try { e = await res.json(); } catch {} throw new Error(e.error || "打不开这个文件"); }
+    return { kind: res.headers.get("X-File-Kind"), size: +res.headers.get("X-File-Size") || 0,
+      path: decodeURIComponent(res.headers.get("X-File-Path") || path), blob: await res.blob(), machine };
+  }
+  // Where the message came from first, then the hub, then every other computer.
+  const fileTries = () => {
+    const ms = (state.machines || []).filter((m) => !m.hub && (m.local || m.online)).map((m) => m.local ? "" : m.id);
+    return [...new Set([fileContextMachine() ?? "", "", ...ms])];
+  };
+  async function findFile(path, tries = fileTries()) {
+    for (const m of tries) { const f = await fetchFile(path, m); if (f) return f; }
+    return null;
+  }
+  let fileUrl = "", wideFileUrl = "", fileSeq = 0, wideSeq = 0;
+  let lbUrl = "", lbSeq = 0, lbItems = [], lbIdx = 0;
+
+  function collectImageGallery(triggerEl, fallbackPath) {
+    const scope = triggerEl?.closest(".rv-md") || triggerEl?.closest(".fv-md") || triggerEl?.closest(".mem-body") || triggerEl?.closest(".thread") || triggerEl?.closest(".msg") || triggerEl?.closest(".thumbs");
+    if (!scope) return { items: [fallbackPath], index: 0 };
+    const seen = new Set(), items = [];
+    const push = (p) => { if (p && !seen.has(p)) { seen.add(p); items.push(p); } };
+    for (const el of scope.querySelectorAll(".thumb[data-img], a.fpath[data-path]")) {
+      const p = el.dataset.img || el.dataset.path || "";
+      if (el.dataset.img || IMG_EXT.test(p.split(/[?#]/)[0])) push(p);
+    }
+    if (!seen.has(fallbackPath)) push(fallbackPath);
+    const idx = Math.max(0, items.indexOf(fallbackPath));
+    return { items, index: idx };
+  }
+  function syncLbZoomUI(zoomed) {
+    const btn = $("#ilb-zoom");
+    if (btn) btn.textContent = zoomed ? "2x" : "1x";
+  }
+  function syncLbGalleryUI() {
+    const cnt = $("#ilb-count"), prev = $("#ilb-prev"), next = $("#ilb-next");
+    const many = lbItems.length > 1;
+    if (cnt) {
+      cnt.hidden = !many;
+      cnt.textContent = many ? `${lbIdx + 1} / ${lbItems.length}` : "";
+    }
+    if (prev) prev.hidden = !many;
+    if (next) next.hidden = !many;
+  }
+  function closeImageModal() {
+    const dlg = $("#img-lightbox");
+    if (!dlg) return;
+    lbSeq++;
+    if (dlg.open) dlg.close();
+    const img = $("#ilb-img");
+    if (img) { img.removeAttribute("src"); img.hidden = true; img.classList.remove("zoomed"); }
+    syncLbZoomUI(false);
+    if (lbUrl) { URL.revokeObjectURL(lbUrl); lbUrl = ""; }
+  }
+  async function showLbAt(index) {
+    if (!lbItems.length) return;
+    lbIdx = ((index % lbItems.length) + lbItems.length) % lbItems.length;
+    const path = lbItems[lbIdx];
+    const dlg = $("#img-lightbox"), img = $("#ilb-img"), note = $("#ilb-note"), dl = $("#ilb-dl"), openBtn = $("#ilb-open");
+    if (!dlg || !img) return;
+    const seq = ++lbSeq;
+    const isHttp = /^https?:\/\//i.test(path);
+    const fname = (path.split(/[?#]/)[0].split(/[\\/]/).pop() || "image.png");
+    $("#ilb-name").textContent = fname;
+    $("#ilb-info").textContent = isHttp ? path : tilde(path);
+    img.classList.remove("zoomed");
+    syncLbZoomUI(false);
+    syncLbGalleryUI();
+    dl.hidden = true;
+    if (openBtn) openBtn.hidden = true;
+    if (lbUrl) { URL.revokeObjectURL(lbUrl); lbUrl = ""; }
+
+    const bindReady = (srcUrl) => {
+      note.hidden = true;
+      img.src = srcUrl;
+      img.hidden = false;
+      dl.href = srcUrl;
+      dl.download = fname;
+      dl.hidden = false;
+      if (openBtn) { openBtn.href = srcUrl; openBtn.hidden = false; }
+    };
+
+    if (isHttp) {
+      bindReady(path);
+      if (!dlg.open) dlg.showModal();
+      return;
+    }
+
+    const cached = thumbs.get(path);
+    if (cached) {
+      bindReady(cached);
+    } else {
+      img.removeAttribute("src");
+      img.hidden = true;
+      note.textContent = "正在加载原图…";
+      note.hidden = false;
+    }
+    if (!dlg.open) dlg.showModal();
+
+    const tries = fileTries();
+    try {
+      const f = await findFile(path, tries);
+      if (seq !== lbSeq) return;
+      if (!f || f.kind !== "image") {
+        if (!cached) {
+          note.textContent = f ? "这个文件无法作为图片预览。" : `在${tries.length > 1 ? "各台电脑" : "这台电脑"}上都没找到这张图片。`;
+          note.hidden = false;
+        }
+        return;
+      }
+      const where = (state.machines || []).length > 1 ? machineName(f.machine) + " · " : "";
+      $("#ilb-info").textContent = where + f.path + (f.size ? " · " + fmtSize(f.size) : "");
+      const ext = fname.split(".").pop().toLowerCase();
+      lbUrl = URL.createObjectURL(new Blob([f.blob], { type: IMG_TYPE[ext] || "image/" + ext }));
+      bindReady(lbUrl);
+    } catch (err) {
+      if (seq !== lbSeq || cached) return;
+      note.textContent = err.message || "原图读取失败";
+      note.hidden = false;
+    }
+  }
+  async function openImageModal(path, triggerEl = null) {
+    const g = collectImageGallery(triggerEl, path);
+    lbItems = g.items;
+    return showLbAt(g.index);
+  }
+  $("#img-lightbox")?.addEventListener("click", (ev) => {
+    if (ev.target.closest("[data-ilb-close]")) { closeImageModal(); return; }
+    if (ev.target.closest("#ilb-prev")) { ev.preventDefault(); showLbAt(lbIdx - 1); return; }
+    if (ev.target.closest("#ilb-next")) { ev.preventDefault(); showLbAt(lbIdx + 1); return; }
+    if (ev.target.closest("#ilb-zoom") || ev.target.id === "ilb-img") {
+      const img = $("#ilb-img");
+      if (img && !img.hidden) {
+        const z = img.classList.toggle("zoomed");
+        syncLbZoomUI(z);
+      }
+      return;
+    }
+    if (ev.target === $("#img-lightbox") || ev.target.hasAttribute("data-ilb-backdrop")) closeImageModal();
+  });
+  document.addEventListener("keydown", (ev) => {
+    const dlg = $("#img-lightbox");
+    if (!dlg?.open) return;
+    if (ev.key === "ArrowLeft" && lbItems.length > 1) { ev.preventDefault(); showLbAt(lbIdx - 1); }
+    else if (ev.key === "ArrowRight" && lbItems.length > 1) { ev.preventDefault(); showLbAt(lbIdx + 1); }
+  });
+  $("#img-lightbox")?.addEventListener("close", () => {
+    lbSeq++;
+    if (lbUrl) { URL.revokeObjectURL(lbUrl); lbUrl = ""; }
+  });
+
+  const HL = window.CollieHighlight || { HL_MAX_BYTES: 200 * 1024, HL_MAX_LINES: 5000, detectCodeLang: () => null, highlightCode: (c) => esc(c) };
+  const MATH = window.CollieMath || { renderMath: (s) => esc(s), extractMathSegments: (s) => s };
+  let fileRawText = "", wideRawText = "";
+  let currentOpenFile = null, wideOpenFile = null;
+  function setFileHead(langLabel = "", rawText = "", copyable = false) {
+    fileRawText = rawText || "";
+    const lEl = $("#fv-lang"), cWrap = $("#fv-copy-wrap"), cBtn = $("#fv-copy"), dlBtn = $("#fv-dl"), wideBtn = $("#fv-wide");
+    if (lEl) { lEl.hidden = !langLabel; lEl.textContent = langLabel; }
+    if (cWrap) cWrap.hidden = !copyable;
+    if (dlBtn) dlBtn.hidden = !currentOpenFile;
+    if (wideBtn) {
+      wideBtn.hidden = !currentOpenFile;
+      if (currentOpenFile) wideBtn.href = wideFileHash(currentOpenFile.path, currentOpenFile.machine || "");
+    }
+    if (cBtn) {
+      cBtn.removeAttribute("data-copied");
+      cBtn.removeAttribute("data-failed");
+      if (cBtn.nextElementSibling) cBtn.nextElementSibling.textContent = "";
+    }
+  }
+  function setWideHead(langLabel = "", rawText = "", copyable = false) {
+    wideRawText = rawText || "";
+    const lEl = $("#rv-lang"), cWrap = $("#rv-copy-wrap"), cBtn = $("#rv-copy"), dlBtn = $("#rv-dl");
+    if (lEl) { lEl.hidden = !langLabel; lEl.textContent = langLabel; }
+    if (cWrap) cWrap.hidden = !copyable;
+    if (dlBtn) dlBtn.hidden = !wideOpenFile;
+    if (cBtn) {
+      cBtn.removeAttribute("data-copied");
+      cBtn.removeAttribute("data-failed");
+      if (cBtn.nextElementSibling) cBtn.nextElementSibling.textContent = "";
+    }
+  }
+
+  async function renderCodeOrTextInto(body, path, f, headSetter, codeId) {
+    const text = await f.blob.text();
+    const cut = f.size > f.blob.size ? `<p class="fv-note muted">文件有 ${fmtSize(f.size)}，这里只显示前 1 MB。</p>` : "";
+    if (MD_EXT.test(path)) {
+      headSetter("Markdown", text, true);
+      body.innerHTML = `<div class="msg assistant fv-md" id="${codeId}">${mdRender(text)}</div>${cut}`;
+      return;
+    }
+    const lang = HL.detectCodeLang(path, true);
+    headSetter(lang ? lang.label : "", text, true);
+    const norm = text.replace(/\r\n/g, "\n").replace(/\n$/, "");
+    let lines = 1;
+    for (let i = 0; i < norm.length && lines <= HL.HL_MAX_LINES + 1; i++) if (norm.charCodeAt(i) === 10) lines++;
+    if (lang && norm.length <= HL.HL_MAX_BYTES && lines <= HL.HL_MAX_LINES) {
+      const nums = Array.from({ length: lines }, (_, i) => i + 1).join("\n");
+      body.classList.add("is-code");
+      body.innerHTML = `<div class="fv-code"><div class="fv-ln" aria-hidden="true">${nums}</div><pre class="fv-pre"><code id="${codeId}">${HL.highlightCode(norm, lang.id)}</code></pre></div>${cut}`;
+    } else if (lang) {
+      body.classList.add("is-code");
+      body.innerHTML = `<pre class="fv-pre fv-large" id="${codeId}">${esc(norm)}</pre>${cut}`;
+    } else {
+      body.innerHTML = `<pre class="fv-pre" id="${codeId}">${esc(text)}</pre>${cut}`;
+    }
+  }
+
+  async function openFile(path, triggerEl = null) {
+    if (IMG_EXT.test((path || "").split(/[?#]/)[0])) {
+      return openImageModal(path, triggerEl);
+    }
+    const body = $("#fv-body"), seq = ++fileSeq;
+    body.classList.remove("is-code", "is-flush");
+    currentOpenFile = null;
+    setFileHead("", "", false);
+    $("#fv-name").textContent = path.split(/[\\/]/).pop();
+    $("#fv-path").textContent = path;
+    body.innerHTML = `<p class="fv-note muted">读取中…</p>`;
+    showFilePane();
+    const tries = fileTries();
+    let f = null;
+    try {
+      f = await findFile(path, tries);
+    } catch (e) { body.innerHTML = `<p class="fv-note">${esc(e.message)}</p>`; return; }
+    if (seq !== fileSeq) return;
+    if (!f) { body.innerHTML = `<p class="fv-note">在${tries.length > 1 ? "各台电脑" : "这台电脑"}上都没找到这个文件。</p>`; return; }
+    currentOpenFile = { path: path, displayPath: f.path || path, machine: f.machine };
+    const dlBtn = $("#fv-dl"), wideBtn = $("#fv-wide");
+    if (dlBtn) dlBtn.hidden = !(f.size >= 0 && f.size <= FILE_DL_MAX);
+    if (wideBtn) { wideBtn.hidden = false; wideBtn.href = wideFileHash(path, f.machine || ""); }
+    if (fileUrl) { URL.revokeObjectURL(fileUrl); fileUrl = ""; }
+    if (f.kind === "image") {
+      const ext = path.split(".").pop().toLowerCase();
+      fileUrl = URL.createObjectURL(new Blob([f.blob], { type: IMG_TYPE[ext] || "image/" + ext }));
+      const where = (state.machines || []).length > 1 ? machineName(f.machine) + " · " : "";
+      $("#fv-path").textContent = where + f.path + " · " + fmtSize(f.size);
+      body.innerHTML = `<div class="fv-img"><img src="${fileUrl}" alt=""></div>`;
+      return;
+    }
+    const setObjectURL = (blob) => {
+      if (fileUrl) URL.revokeObjectURL(fileUrl);
+      fileUrl = URL.createObjectURL(blob);
+      return fileUrl;
+    };
+    if (await artifactUI.renderRichFilePane(path, f, setObjectURL)) {
+      body.scrollTop = body.scrollLeft = 0;
+      return;
+    }
+    if (seq !== fileSeq) return;
+    const where = (state.machines || []).length > 1 ? machineName(f.machine) + " · " : "";
+    $("#fv-path").textContent = where + f.path + " · " + fmtSize(f.size);
+    await renderCodeOrTextInto(body, path, f, setFileHead, "fv-code-src");
+    body.scrollTop = body.scrollLeft = 0;
+  }
+
+  async function openWideFile(path, machineHint = "") {
+    const body = $("#rv-body"), sc = $("#rv-scroller"), seq = ++wideSeq;
+    if (!body) return;
+    body.classList.remove("is-code", "is-flush");
+    wideOpenFile = null;
+    setWideHead("", "", false);
+    if (!path) {
+      $("#rv-name").textContent = "未指定文件";
+      $("#rv-path").textContent = "";
+      body.innerHTML = `<p class="fv-note muted">缺少文件路径参数。</p>`;
+      return;
+    }
+    const fname = path.split(/[\\/]/).pop() || path;
+    $("#rv-name").textContent = fname;
+    $("#rv-path").textContent = path;
+    document.title = `${fname} · Collie`;
+    body.innerHTML = `<p class="fv-note muted">读取中…</p>`;
+    const tries = machineHint ? [machineHint, ...fileTries().filter((m) => m !== machineHint)] : fileTries();
+    let f = null;
+    try {
+      f = await findFile(path, tries);
+    } catch (e) { body.innerHTML = `<p class="fv-note">${esc(e.message)}</p>`; return; }
+    if (seq !== wideSeq) return;
+    if (!f) { body.innerHTML = `<p class="fv-note">在${tries.length > 1 ? "各台电脑" : "这台电脑"}上都没找到这个文件。</p>`; return; }
+    wideOpenFile = { path, machine: f.machine };
+    const dlBtn = $("#rv-dl");
+    if (dlBtn) dlBtn.hidden = !(f.size >= 0 && f.size <= FILE_DL_MAX);
+    if (wideFileUrl) { URL.revokeObjectURL(wideFileUrl); wideFileUrl = ""; }
+    if (f.kind === "image") {
+      const ext = path.split(".").pop().toLowerCase();
+      wideFileUrl = URL.createObjectURL(new Blob([f.blob], { type: IMG_TYPE[ext] || "image/" + ext }));
+      const where = (state.machines || []).length > 1 ? machineName(f.machine) + " · " : "";
+      $("#rv-path").textContent = where + f.path + " · " + fmtSize(f.size);
+      body.innerHTML = `<div class="fv-img rv-img"><img src="${wideFileUrl}" data-wide-img="${esc(path)}" alt="${esc(fname)}"></div>`;
+      return;
+    }
+    const setObjectURL = (blob) => {
+      if (wideFileUrl) URL.revokeObjectURL(wideFileUrl);
+      wideFileUrl = URL.createObjectURL(blob);
+      return wideFileUrl;
+    };
+    const wideDone = await artifactUI.renderRichFilePane(path, f, setObjectURL, {
+      body, pathEl: $("#rv-path"), setHead: setWideHead, codeId: "rv-code-src", wide: true,
+    });
+    if (seq !== wideSeq) return;
+    if (!wideDone) {
+      const where = (state.machines || []).length > 1 ? machineName(f.machine) + " · " : "";
+      $("#rv-path").textContent = where + f.path + " · " + fmtSize(f.size);
+      await renderCodeOrTextInto(body, path, f, setWideHead, "rv-code-src");
+    }
+    if (sc) sc.scrollTop = sc.scrollLeft = 0;
+  }
+
+  const artifactUI = window.CollieArtifacts
+    ? window.CollieArtifacts.initArtifacts({
+        $, esc, tilde, fmtSize, toast, routeReq, fileTries, findFile,
+        machineName, getMachinesCount: () => (state.machines || []).length,
+        mdRender: (s) => mdRender(s), showFilePane: () => showFilePane(),
+        openFile: (p) => openFile(p), setFileHead, HL,
+      })
+    : { artifactsIn: () => "", renderRichFilePane: async () => false };
+  const artifactsIn = (t, renderedHTML = "") => artifactUI.artifactsIn(t, renderedHTML);
+  $("#fv-dl")?.addEventListener("click", (ev) => {
+    if (!currentOpenFile || !artifactUI.downloadArtifact) return;
+    artifactUI.downloadArtifact(currentOpenFile.path, currentOpenFile.machine, ev.currentTarget);
+  });
+  $("#rv-dl")?.addEventListener("click", (ev) => {
+    if (!wideOpenFile || !artifactUI.downloadArtifact) return;
+    artifactUI.downloadArtifact(wideOpenFile.path, wideOpenFile.machine, ev.currentTarget);
+  });
+  // Images a message carries ("[image:~/.collie/images/….png]" or any local
+  // Windows/Unix image path) show inline; tap to open the full viewer panel.
+  const IMG_TOKEN = /\[image:((?:~[\\/]|\/|[A-Za-z]:[\\/])[^\]\r\n]+\.(?:png|jpe?g|gif|webp|svg|bmp))\]\n?/gi;
+  const thumbs = new Map(); // path -> object URL, kept so redraws don't refetch
+  const IMG_RUN = /(?:\[image:(?:~[\\/]|\/|[A-Za-z]:[\\/])[^\]\r\n]+\.(?:png|jpe?g|gif|webp|svg|bmp)\]\n?)+/gi;
+  const thumbBtn = (p, cls = "") => `<button type="button" class="thumb${cls ? " " + cls : ""}" data-img="${esc(p)}" aria-label="点击查看大图"><img alt=""${thumbs.get(p) ? ` src="${thumbs.get(p)}"` : ""}></button>`;
+  const withImages = (html, cls = "") => html.includes("[image:") ? html.replace(IMG_RUN, (run) => `<span class="thumbs${cls ? " " + cls : ""}">${run.replace(IMG_TOKEN, (_, p) => thumbBtn(p, cls))}</span>`) : html;
+  async function loadThumb(img) {
+    const p = img.parentElement.dataset.img;
+    if (thumbs.get(p)) { img.src = thumbs.get(p); return; }
+    if (thumbs.has(p)) return; // on its way; it fills every copy when it lands
+    thumbs.set(p, "");
+    try {
+      const f = await findFile(p);
+      if (!f || f.kind !== "image") throw 0;
+      const u = URL.createObjectURL(new Blob([f.blob], { type: IMG_TYPE[p.split(".").pop()] || "image/" + p.split(".").pop() }));
+      thumbs.set(p, u);
+      for (const el of document.querySelectorAll(".thumb[data-img] img")) if (el.parentElement.dataset.img === p) el.src = u;
+    } catch { thumbs.delete(p); img.parentElement.classList.add("broken"); }
+  }
+  // Under each Collie message, on hover: copy, quote, and when it was said.
+  const ICON_COPY = `<svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>`;
+  const ICON_QUOTE = `<svg viewBox="0 0 24 24"><path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/><path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/></svg>`;
+  const msgActs = (e, at) => e.id ? `<div class="msg-acts">
+      <button type="button" data-copy="${esc(e.id)}" title="复制">${ICON_COPY}</button>
+      <button type="button" class="re-btn" data-re="${esc(e.id)}" title="引用回复">${ICON_QUOTE}</button>
+      ${at ? `<span class="t">${esc(sepTime(at))}</span>` : ""}</div>` : "";
+  // Under your own message, at its right edge: when you said it, and copy.
+  const mineActs = (e, at) => e.id ? `<div class="msg-acts">${at ? `<span class="t">${esc(sepTime(at))}</span>` : ""}
+      <button type="button" data-copy="${esc(e.id)}" title="复制">${ICON_COPY}</button></div>` : "";
+  async function copyText(t) {
+    try { await navigator.clipboard.writeText(t); return true; } catch {}
+    // http pages have no clipboard API: the old way still works there
+    const ta = Object.assign(document.createElement("textarea"), { value: t });
+    ta.style.cssText = "position:fixed;opacity:0";
+    document.body.append(ta); ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  }
+  const copyTimers = new WeakMap();
+  let lastCopyMsg = "";
+  function reportCopy(button, ok) {
+    const tip = button.nextElementSibling;
+    clearTimeout(copyTimers.get(button));
+    button.removeAttribute("data-copied");
+    button.removeAttribute("data-failed");
+    let msg = ok ? "已复制" : "复制失败";
+    if (msg === lastCopyMsg) msg += "\u00A0";
+    lastCopyMsg = msg;
+    if (tip) tip.textContent = "";
+    void button.offsetWidth;
+    button.setAttribute(ok ? "data-copied" : "data-failed", "");
+    if (tip) requestAnimationFrame(() => { tip.textContent = msg; });
+    copyTimers.set(button, setTimeout(() => {
+      button.removeAttribute("data-copied");
+      button.removeAttribute("data-failed");
+      if (tip) tip.textContent = "";
+    }, 1800));
+  }
+  $("#fv-copy")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    const text = fileRawText || $("#fv-code-src")?.textContent || "";
+    if (!text) return;
+    reportCopy(btn, await copyText(text));
+  });
+  $("#rv-copy")?.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    const text = wideRawText || $("#rv-code-src")?.textContent || "";
+    if (!text) return;
+    reportCopy(btn, await copyText(text));
+  });
+
+  document.addEventListener("click", async (ev) => {
+    const cm = ev.target.closest("[data-copy-tex]");
+    if (cm) {
+      const tex = cm.dataset.copyTex || "";
+      if (await copyText(tex)) {
+        cm.classList.add("copied");
+        toast("已复制 LaTeX 公式");
+        clearTimeout(cm._t);
+        cm._t = setTimeout(() => cm.classList.remove("copied"), 1500);
+      }
+      return;
+    }
+    const cc = ev.target.closest("[data-copy-code]");
+    if (cc) {
+      const raw = cc.closest(".codeblock")?.querySelector("code")?.textContent || "";
+      if (await copyText(raw)) {
+        const sp = cc.querySelector("span");
+        cc.classList.add("copied");
+        if (sp) sp.textContent = "已复制 ✓";
+        clearTimeout(cc._t);
+        cc._t = setTimeout(() => { cc.classList.remove("copied"); if (sp) sp.textContent = "复制"; }, 1600);
+      }
+      return;
+    }
+    const b = ev.target.closest("[data-copy]");
+    if (!b) return;
+    const e = chatEntries().find((x) => x.id === b.dataset.copy);
+    if (e) toast(await copyText(e.text) ? "已复制" : "复制失败", "");
+  });
+  // A reply's quote of your message: take you to it.
+  document.addEventListener("click", (e) => {
+    const a = e.target.closest("a.re[data-goto]");
+    if (!a) return;
+    e.preventDefault();
+    jumpToEntry(a.dataset.goto);
+  });
+  // No hover on a phone: tap a Collie chat message to see when it was said.
+  document.addEventListener("click", (e) => {
+    if (!matchMedia("(hover: none)").matches) return;
+    const m = e.target.closest("#v-collie .msg[data-time], #v-collie .say .msg, #v-collie .mine .msg");
+    if (m && e.target.closest("a, button, .thumb")) return;
+    for (const x of document.querySelectorAll("#v-collie .msg.show-time")) if (x !== m) x.classList.remove("show-time");
+    m?.classList.toggle("show-time");
+  });
+  new MutationObserver(() => {
+    for (const img of document.querySelectorAll(".thumb img:not([src])")) if (!img.dataset.asked) { img.dataset.asked = 1; loadThumb(img); }
+  }).observe(document.body, { childList: true, subtree: true });
+
+  document.addEventListener("click", (e) => {
+    const t = e.target.closest(".thumb[data-img]");
+    if (t) { e.preventDefault(); openImageModal(t.dataset.img, t); return; }
+    const wideImg = e.target.closest(".rv-img img[data-wide-img]");
+    if (wideImg) { e.preventDefault(); openImageModal(wideImg.dataset.wideImg, wideImg); return; }
+    const a = e.target.closest("a.fpath");
+    if (!a) return;
+    e.preventDefault();
+    const p = a.dataset.path;
+    if (view === "file" && !IMG_EXT.test((p || "").split(/[?#]/)[0])) {
+      location.hash = wideFileHash(p, wideOpenFile?.machine || "");
+      return;
+    }
+    openFile(p, a);
+  });
+  // Wide screens: a panel to the right of the conversation, which stays
+  // usable; its width is dragged and remembered. Narrow ones: full screen.
+  const pane = $("#file-view");
+  const setFileW = (w) => document.documentElement.style.setProperty("--file-w", Math.round(w) + "px");
+  // The widest the panel may be: the conversation keeps at least 420px.
+  const fileMax = () => innerWidth - $(".side").offsetWidth - 420;
+  let paneTimer;
+  function showFilePane() {
+    clearTimeout(paneTimer);
+    // Until it has been dragged: a little under half the window.
+    setFileW(Math.max(Math.min(store.get("fileW", 0) || innerWidth * 0.45, fileMax()), 360));
+    if (pane.hidden) { pane.hidden = false; pane.offsetWidth; }
+    $("#app").classList.add("has-file");
+  }
+  function closeFilePane() {
+    $("#app").classList.remove("has-file");
+    fileSeq++;
+    clearTimeout(paneTimer);
+    paneTimer = setTimeout(() => {
+      pane.hidden = true;
+      if (fileUrl) URL.revokeObjectURL(fileUrl), fileUrl = "";
+    }, 360);
+  }
+  pane.addEventListener("click", (e) => { if (e.target.closest("[data-fv-close]")) closeFilePane(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !pane.hidden && !document.querySelector("dialog[open]")) closeFilePane(); });
+  $("#fv-grip").addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    const grip = e.currentTarget;
+    grip.setPointerCapture(e.pointerId);
+    document.body.classList.add("dragging");
+    const max = fileMax();
+    const move = (ev) => setFileW(Math.max(Math.min(innerWidth - ev.clientX, max), 360));
+    const up = () => {
+      grip.removeEventListener("pointermove", move);
+      document.body.classList.remove("dragging");
+      store.set("fileW", parseInt(getComputedStyle(document.documentElement).getPropertyValue("--file-w")) || 520);
+    };
+    grip.addEventListener("pointermove", move);
+    grip.addEventListener("pointerup", up, { once: true });
+  });
+
+  // Minimal, safe Markdown: escape first, then add a little structure.
+  const mdCache = new Map();
+  function md(src) {
+    const key = String(src || "");
+    let out = mdCache.get(key);
+    if (out === undefined) {
+      out = mdRender(key);
+      if (mdCache.size > 3000) mdCache.delete(mdCache.keys().next().value);
+      mdCache.set(key, out);
+    }
+    return out;
+  }
+  function mdRender(src) {
+    const blocks = [];
+    const inlineMath = [];
+    let text = String(src || "").replace(/[\u0000\u0001\u0003\u0004]/g, "").replace(/```([^\n`]*)\n([\s\S]*?)(```|$)/g, (_, lang, code) => {
+      const raw = code.replace(/\n$/, "");
+      const tag = (lang || "").trim().split(/\s+/)[0];
+      const detected = HL.detectCodeLang(lang, false);
+      const label = detected ? detected.label : (tag || "code");
+      const rendered = detected ? HL.highlightCode(raw, detected.id) : esc(raw);
+      blocks.push(`<div class="codeblock"><div class="code-bar"><span class="code-lang">${esc(label)}</span><button type="button" class="code-copy" data-copy-code>${ICON_COPY}<span>复制</span></button></div><pre><code${detected ? ` data-lang="${esc(detected.id)}"` : ""}>${rendered}</code></pre></div>`);
+      return `\u0000${blocks.length - 1}\u0000`;
+    });
+    text = MATH.extractMathSegments(
+      text,
+      (html) => blocks.push(html) - 1,
+      (html) => inlineMath.push(html) - 1,
+      ICON_COPY
+    );
+    text = esc(text);
+    const URL_RE = /(?<![="'>\w\/])https?:\/\/[^\s<>"，。；：、！？）」』】（「『【]+/g;
+    const trimBalancedURL = (raw) => {
+      let u = raw, tail = "";
+      while (u.length) {
+        const m = u.match(/(?:&quot;|&#39;|[.,;:!?'`]+)$/);
+        if (m) { tail = m[0] + tail; u = u.slice(0, -m[0].length); continue; }
+        const last = u[u.length - 1];
+        if (last === ")" && (u.split("(").length - 1) < (u.split(")").length - 1)) { tail = ")" + tail; u = u.slice(0, -1); continue; }
+        if (last === "]" && (u.split("[").length - 1) < (u.split("]").length - 1)) { tail = "]" + tail; u = u.slice(0, -1); continue; }
+        break;
+      }
+      return [u, tail];
+    };
+    const urlLabel = (u) => {
+      const raw = u.replace(/&amp;/g, "&").replace(/^https?:\/\//, "").replace(/\/$/, "");
+      return esc(raw.length > 42 ? raw.slice(0, 40) + "…" : raw);
+    };
+    const parseInlineCodePath = (raw) => {
+      if (!raw || raw.includes("://") || raw.startsWith("//") || /[<>"'`*?;$&|()]/.test(raw)) return "";
+      const base = raw.replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:[-:]\d+)?)$/i, "").trim();
+      const isUnix = /^(?:~[\\/](?:[^\\/:\r\n]+[\\/])*|\/(?:[\w.\-+@%~\u4e00-\u9fff]+[\\/])+)[\w.\-+@%~\u4e00-\u9fff ]*[A-Za-z0-9_\u4e00-\u9fff]\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(base);
+      const isWin = /^[A-Za-z]:[\\/](?:[^<>:"|?*\r\n]+[\\/])*[^<>:"|?*\\/\r\n]+\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(base);
+      if (!isUnix && !isWin) return "";
+      if (!isWin && /\s/.test(base) && !base.startsWith("~/") && !base.startsWith("/Users/") && !base.startsWith("/home/") && !base.startsWith("/tmp/")) return "";
+      const stripped = base.replace(/^(?:~[\\/]|[A-Za-z]:[\\/]|\/)/, "");
+      const segs = stripped.split(/[\\/]/);
+      if (segs.some((seg) => !seg || seg === "." || /^\.{2,}$/.test(seg))) return "";
+      return base;
+    };
+    const isPureHttpUrl = (raw) => {
+      if (!/^https?:\/\/[^\x00-\x20<>"'`]+$/i.test(raw)) return false;
+      try {
+        const u = new URL(raw);
+        if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+        const h = u.hostname;
+        if (!h || h.startsWith(".") || h.endsWith(".")) return false;
+        return h === "localhost" || h.includes(".") || h.startsWith("[") || Boolean(u.port);
+      } catch {
+        return false;
+      }
+    };
+    const inline = (s) => {
+      const spans = [];
+      const hold = (h) => `\u0001${spans.push(h) - 1}\u0001`;
+      return s
+        .replace(/`([^`\n]+)`/g, (_, c) => {
+          const raw = unesc(c).trim();
+          const cleanP = parseInlineCodePath(raw);
+          if (cleanP) {
+            const ep = esc(cleanP);
+            return hold(`<a class="fpath code-fpath" href="#" data-path="${ep}" title="打开 ${ep}"><code class="code-link">${c}</code></a>`);
+          }
+          if (isPureHttpUrl(raw)) {
+            const eu = esc(raw);
+            return hold(`<a class="url code-url" href="${eu}" target="_blank" rel="noopener noreferrer" title="${eu}"><code class="code-link">${c}</code></a>`);
+          }
+          return hold(`<code>${c}</code>`);
+        })
+        .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+        .replace(/__([^_\n]+)__/g, "<strong>$1</strong>")
+        .replace(/\[image:((?:~[\\/]|\/|[A-Za-z]:[\\/])[^\]\r\n]+\.(?:png|jpe?g|gif|webp|svg|bmp))\]/gi, (_, p) => {
+          const raw = p.replace(/&amp;/g, "&");
+          return hold(`<span class="thumbs">${thumbBtn(raw)}</span>`);
+        })
+        .replace(/!\[([^\]\n]*)\]\((https?:\/\/[^)\s"]+)\)/g, (_, alt, u) => hold(`<span class="thumbs"><button type="button" class="thumb" data-img="${u}" aria-label="点击查看原图"><img src="${u}" alt="${alt}"></button></span>`))
+        .replace(/!\[([^\]\n]*)\]\(&lt;(?:file:\/\/\/?)?((?:\/|~[\\/]|[A-Za-z]:[\\/])[^&#\r\n]*?(?:&amp;[^&#\r\n]*?)*\.(?:png|jpe?g|gif|webp|svg|bmp))(?:#[^&\r\n]*)?&gt;\)/gi, (_, alt, p) => {
+          let raw = p.replace(/&amp;/g, "&");
+          try { raw = decodeURI(raw); } catch {}
+          return hold(`<span class="thumbs">${thumbBtn(raw)}</span>`);
+        })
+        .replace(/!\[([^\]\n]*)\]\((?:file:\/\/\/?)?((?:\/|~[\\/]|[A-Za-z]:[\\/])[^)\s"#]+\.(?:png|jpe?g|gif|webp|svg|bmp))(?:#[^)\s"]*)?\)/gi, (_, alt, p) => {
+          let raw = p.replace(/&amp;/g, "&");
+          try { raw = decodeURI(raw); } catch {}
+          return hold(`<span class="thumbs">${thumbBtn(raw)}</span>`);
+        })
+        .replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s"]+)\)/g, (_, l, u) => hold(`<a href="${u}" target="_blank" rel="noopener noreferrer">${l}</a>`))
+        // [MergeStatus.tsx](file:///…/MergeStatus.tsx#L67-L84) or [图](<C:/path with spaces/a.vsdx>):
+        .replace(/\[([^\]\n]+)\]\(&lt;(?:file:\/\/\/?)?((?:\/|~[\\/]|[A-Za-z]:[\\/])[^&#\r\n]*?(?:&amp;[^&#\r\n]*?)*)(?:#[^&\r\n]*)?&gt;\)/g, (_, label, p) => {
+          p = p.replace(/&amp;/g, "&").replace(/:\d+(?:[-:]\d+)?$/, "");
+          try { p = decodeURI(p); } catch {}
+          return hold(`<a class="fpath" href="#" data-path="${esc(p)}" title="${esc(p)}">${label}</a>`);
+        })
+        .replace(/\[([^\]\n]+)\]\((?:file:\/\/\/?)?((?:\/|~[\\/]|[A-Za-z]:[\\/])[^)\s"#]+)(?:#[^)\s"]*)?\)/g, (_, label, p) => {
+          p = p.replace(/&amp;/g, "&").replace(/:\d+(?:[-:]\d+)?$/, "");
+          try { p = decodeURI(p); } catch {}
+          return hold(`<a class="fpath" href="#" data-path="${esc(p)}" title="${esc(p)}">${label}</a>`);
+        })
+        .replace(FILE_RE, (_, pre, p) => pre + hold(`<a class="fpath" href="#" data-path="${p}" title="打开这个文件">${p}</a>`))
+        .replace(URL_RE, (rawU) => {
+          const [u, tail] = trimBalancedURL(rawU);
+          if (!u) return rawU;
+          return `<a class="url" href="${u}" target="_blank" rel="noopener noreferrer" title="${u}">${urlLabel(u)}</a>${tail}`;
+        })
+        .replace(/\u0001(\d+)\u0001/g, (_, i) => spans[+i]);
+    };
+    const out = [];
+    let list = null, para = [];
+    const flushPara = () => { if (para.length) { out.push(`<p>${para.map(inline).join("<br>")}</p>`); para = []; } };
+    const flushList = () => { if (list) { out.push(`<${list.tag}${list.start > 1 ? ` start="${list.start}"` : ""}>${list.items.map((x) => `<li>${inline(x)}</li>`).join("")}</${list.tag}>`); list = null; } };
+    // A GFM table (with |---| separator) OR a compact pipe-delimited table
+    // (ASCII `|` or fullwidth `｜`, >=2 aligned rows with matching column counts).
+    const hasPipe = (row) => row.includes("|") || row.includes("｜");
+    const normPipes = (row) => row.replace(/｜/g, "|");
+    const cells = (row) => normPipes(row).trim().replace(/^\|/, "").replace(/\|$/, "").split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
+    const isSep = (row) => {
+      const nr = normPipes(row);
+      return nr.includes("|") && /^\s*\|?\s*:?[-—–]{2,}:?\s*(\|\s*:?[-—–]{2,}:?\s*)*\|?\s*$/.test(nr) && /[-—–]/.test(nr);
+    };
+    const isCompactTableRun = (startIdx) => {
+      const r0 = lines[startIdx];
+      if (!hasPipe(r0) || /^\s*(?:[-*•>]|```|\d+[.)]\s)/.test(r0)) return 0;
+      const c0 = cells(r0);
+      if (c0.length < 2 || c0.some((c) => !c || c.length > 72)) return 0;
+      let count = 1;
+      for (let k = startIdx + 1; k < lines.length; k++) {
+        const rk = lines[k];
+        if (!rk.trim() || !hasPipe(rk)) break;
+        const ck = cells(rk);
+        if (ck.length !== c0.length || ck.some((c) => c.length > 96)) break;
+        count++;
+      }
+      return (c0.length >= 3 && count >= 2) || (c0.length === 2 && count >= 3) ? count : 0;
+    };
+    const lines = text.split("\n");
+    for (let li = 0; li < lines.length; li++) {
+      const line = lines[li];
+      let m;
+      if (hasPipe(line) && li + 1 < lines.length && isSep(lines[li + 1])) {
+        flushPara(); flushList();
+        const head = cells(line);
+        const align = cells(lines[li + 1]).map((c) => c.endsWith(":") ? (c.startsWith(":") ? "center" : "right") : "");
+        const td = (tag, c, k) => `<${tag}${align[k] ? ` style="text-align:${align[k]}"` : ""}>${inline(c)}</${tag}>`;
+        let body = "";
+        li += 2;
+        while (li < lines.length && hasPipe(lines[li]) && lines[li].trim()) {
+          const r = cells(lines[li]);
+          body += `<tr>${head.map((_, k) => td("td", r[k] || "", k)).join("")}</tr>`;
+          li++;
+        }
+        li--;
+        out.push(`<div class="md-table"><table><thead><tr>${head.map((c, k) => td("th", c, k)).join("")}</tr></thead><tbody>${body}</tbody></table></div>`);
+        continue;
+      }
+      const compactRows = isCompactTableRun(li);
+      if (compactRows >= 2) {
+        flushPara(); flushList();
+        const head = cells(line);
+        const td = (tag, c) => `<${tag}>${inline(c)}</${tag}>`;
+        let body = "";
+        for (let k = 1; k < compactRows; k++) {
+          const r = cells(lines[li + k]);
+          body += `<tr>${head.map((_, colIdx) => td("td", r[colIdx] || "")).join("")}</tr>`;
+        }
+        li += compactRows - 1;
+        out.push(`<div class="md-table"><table><thead><tr>${head.map((c) => td("th", c)).join("")}</tr></thead><tbody>${body}</tbody></table></div>`);
+        continue;
+      }
+      if (/^\u0000\d+\u0000$/.test(line.trim())) { flushPara(); flushList(); out.push(line.trim()); continue; }
+      if (/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) { flushPara(); flushList(); out.push("<hr>"); continue; }
+      if ((m = line.match(/^(#{1,4})\s+(.*)$/))) { flushPara(); flushList(); const h = Math.min(m[1].length + 1, 4); out.push(`<h${h}>${inline(m[2])}</h${h}>`); continue; }
+      if ((m = line.match(/^\s*[-*•]\s+(.*)$/)) || (m = line.match(/^\s*\d+[.)]\s+(.*)$/))) {
+        const tag = /^\s*\d/.test(line) ? "ol" : "ul";
+        flushPara();
+        // "2." after a few bullets carries on the numbering, as the agent wrote it.
+        if (!list || list.tag !== tag) { flushList(); list = { tag, items: [], start: parseInt(line) || 1 }; }
+        list.items.push(m[1]);
+        continue;
+      }
+      if ((m = line.match(/^&gt;\s?(.*)$/))) { flushPara(); flushList(); out.push(`<blockquote>${inline(m[1])}</blockquote>`); continue; }
+      if (!line.trim()) { flushPara(); flushList(); continue; }
+      flushList();
+      para.push(line);
+    }
+    flushPara(); flushList();
+    return out.join("")
+      .replace(/\u0000(\d+)\u0000/g, (_, n) => blocks[+n])
+      .replace(/\u0003(\d+)\u0003/g, (_, n) => inlineMath[+n]);
+  }
+

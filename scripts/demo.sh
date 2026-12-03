@@ -7,10 +7,15 @@ set -eu
 cd "$(dirname "$0")/.."
 out=docs/demo
 rm -rf "$out" && mkdir -p "$out"
-cp web/app.css web/highlight.js web/math.js web/quota.js web/artifacts.js web/icon.svg web/icon-512.png "$out/"
+cp web/highlight.js web/math.js web/quota.js web/artifacts.js web/icon.svg web/icon-512.png "$out/"
 cp scripts/demo/demo.js scripts/demo/demo-qr.png "$out/"
+cat web/css/*.css > "$out/app.css"
 # Absolute paths assume the hub serves the app at /; Pages serves it at /collie/demo/.
-sed -e 's#src="/icon.svg"#src="icon.svg"#g' -e 's#"/api/qr?text=#"demo-qr.png?text=#g' web/app.js > "$out/app.js"
+{
+  printf '/* Collie — web console + super-agent for herdr. No build step, no framework. */\n(() => {\n  "use strict";\n'
+  cat web/js/*.js
+  printf '})();\n'
+} | sed -e 's#src="/icon.svg"#src="icon.svg"#g' -e 's#"/api/qr?text=#"demo-qr.png?text=#g' > "$out/app.js"
 sed -e 's#href="/#href="#g' -e 's#src="/#src="#g' \
     -e 's#<script src="highlight.js"></script>#<script src="demo.js"></script>\n<script src="highlight.js"></script>#' \
     -e 's#<title>Collie</title>#<title>Collie 演示</title>#' \

@@ -193,7 +193,11 @@ function runScenario(authed, initHash = "#/collie?quotas=1") {
   vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
   vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
   vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
-  vm.runInContext(fs.readFileSync("web/app.js", "utf8"), ctx, { filename: "web/app.js" });
+  const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
+  const appJS = '/* Collie — web console + super-agent for herdr. No build step, no framework. */\n(() => {\n  "use strict";\n'
+    + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
+    + "})();\n";
+  vm.runInContext(appJS, ctx, { filename: "web/app.js" });
   return { getEl, listeners };
 }
 
@@ -278,7 +282,8 @@ if (!threadHTML.includes('class="fpath code-fpath"') || !threadHTML.includes('da
 if (!auth.getEl("#v-file") || !auth.getEl("#fv-wide") || !auth.getEl("#super-jump") || !auth.getEl("#ilb-prev") || !auth.getEl("#ilb-next")) {
   throw new Error("Expected #v-file wide reader, #fv-wide button, #super-jump button, and #ilb-prev/#ilb-next lightbox gallery controls in DOM");
 }
-const cssText = fs.readFileSync("web/app.css", "utf8");
+const cssFiles = fs.readdirSync("web/css").filter((f) => f.endsWith(".css")).sort();
+const cssText = cssFiles.map((f) => fs.readFileSync("web/css/" + f, "utf8")).join("");
 if (/\.item\.active\s*>\s*\.dot[^{]*\{[^}]*opacity:\s*0/.test(cssText)) {
   throw new Error("Regression: active sidebar session item must NOT hide working spinner (.dot)!");
 }
