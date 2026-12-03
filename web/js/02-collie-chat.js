@@ -48,7 +48,92 @@
   const pickedReplyOpts = new Map(); // entryId -> { state, text, at, sending }
   // Currently open inline free-reply box on a decision card, plus draft text per card.
   let openInlineDecisionId = "";
+  let composingInlineId = "";
   const inlineDecisionDrafts = new Map();
+
+  function syncInlineDecisionInputs(root) {
+    if (!root?.querySelectorAll) return;
+    for (const inp of root.querySelectorAll("input[data-inline-input]")) {
+      const id = inp.dataset?.inlineInput;
+      if (!id) continue;
+      const draft = inlineDecisionDrafts.get(id) || "";
+      if (document.activeElement !== inp && composingInlineId !== id && inp.value !== draft) {
+        inp.value = draft;
+      }
+      const btn = inp.closest?.("form.reply-inline")?.querySelector(".reply-inline-send");
+      if (btn) btn.disabled = !inp.value.trim();
+    }
+  }
+  function activeInlineDecisionInput(box) {
+    if (!box) return null;
+    const ae = document.activeElement;
+    if (ae && ae.dataset?.inlineInput && (!box.contains || box.contains(ae))) return ae;
+    if (composingInlineId && box.querySelector) {
+      return box.querySelector(`input[data-inline-input="${CSS.escape(composingInlineId)}"]`);
+    }
+    return null;
+  }
+  function directChildOf(parent, node) {
+    let cur = node;
+    while (cur && cur.parentElement && cur.parentElement !== parent) cur = cur.parentElement;
+    return cur && cur.parentElement === parent ? cur : null;
+  }
+  function domNodeSig(n) {
+    return n.nodeType === 1 ? n.outerHTML : (n.nodeValue || "");
+  }
+  function domNodesMatch(a, b) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (domNodeSig(a[i]) !== domNodeSig(b[i])) return false;
+    }
+    return true;
+  }
+  function patchSuperAroundActiveInline(box, scroller, html, activeInput) {
+    const id = activeInput?.dataset?.inlineInput;
+    if (!id || openInlineDecisionId !== id) return false;
+    if (typeof document.createElement !== "function" || !box.insertBefore || !box.appendChild) return false;
+    const liveRow = directChildOf(box, activeInput);
+    if (!liveRow) return false;
+    const tmp = document.createElement("div");
+    tmp.innerHTML = html;
+    const nextDec = tmp.querySelector?.(`.decision-wrap[data-decision="${CSS.escape(id)}"]`);
+    if (!nextDec) return false;
+    const nextRow = directChildOf(tmp, nextDec);
+    if (!nextRow) return false;
+
+    const liveBefore = [];
+    for (let n = box.firstChild; n && n !== liveRow; n = n.nextSibling) liveBefore.push(n);
+    const liveAfter = [];
+    for (let n = liveRow.nextSibling; n; n = n.nextSibling) liveAfter.push(n);
+    const nextBefore = [];
+    for (let n = tmp.firstChild; n && n !== nextRow; n = n.nextSibling) nextBefore.push(n);
+    const nextAfter = [];
+    for (let n = nextRow.nextSibling; n; n = n.nextSibling) nextAfter.push(n);
+
+    const beforeChanged = !domNodesMatch(liveBefore, nextBefore);
+    const beforeTop = beforeChanged && liveRow.getBoundingClientRect ? liveRow.getBoundingClientRect().top : null;
+    if (beforeChanged) {
+      for (const n of liveBefore) n.remove();
+      for (const n of nextBefore) box.insertBefore(n, liveRow);
+    }
+    if (!domNodesMatch(liveAfter, nextAfter)) {
+      for (const n of liveAfter) n.remove();
+      for (const n of nextAfter) box.appendChild(n);
+    }
+    liveRow.classList?.toggle("cont", Boolean(nextRow.classList?.contains("cont")));
+    const liveDec = liveRow.querySelector?.(`.decision-wrap[data-decision="${CSS.escape(id)}"]`);
+    if (liveDec) {
+      const receded = Boolean(nextDec.classList?.contains("is-receded"));
+      liveDec.classList.toggle("is-receded", receded);
+      liveDec.querySelector?.(".reply-opts")?.classList.toggle("is-receded", receded);
+    }
+    syncInlineDecisionInputs(box);
+    if (beforeTop != null && scroller && liveRow.getBoundingClientRect) {
+      const delta = liveRow.getBoundingClientRect().top - beforeTop;
+      if (Math.abs(delta) > 0.5) scroller.scrollTop += delta;
+    }
+    return true;
+  }
   let dismissAllBusy = false;
   const ICON_X = `<svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg>`;
   const ICON_RECEIPT_CHK = `<svg class="rr-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`;
@@ -429,6 +514,8 @@
           if (e.pick && e.pick.state && e.pick.state !== "receded") {
             pickedReplyOpts.delete(e.id);
             dismissedLocal.delete(e.id);
+            if (openInlineDecisionId === e.id) openInlineDecisionId = "";
+            if (composingInlineId === e.id) composingInlineId = "";
           }
           const isPending = entryPending(idx, e.id);
           const isReceded = !isPending && !dismissedLocal.has(e.id) && !pickedReplyOpts.has(e.id)
@@ -437,9 +524,9 @@
             const recCls = isReceded ? " is-receded" : "";
             const inlineOpen = openInlineDecisionId === e.id;
             const savedDraft = inlineDecisionDrafts.get(e.id) || "";
-            const canSend = savedDraft.trim().length > 0;
+            const hasDraft = !inlineOpen && savedDraft.trim().length > 0;
             return `<div class="decision-wrap${recCls}${inlineOpen ? " is-inline-open" : ""}" data-decision="${esc(e.id)}"><div class="reply-opts${recCls}" data-entry="${esc(e.id)}">${opts.map((o) =>
-              `<button type="button" class="reply-opt" data-opt="${esc(o)}"><span class="reply-opt-txt">${esc(o)}</span></button>`).join("")}<button type="button" class="reply-more-btn" data-toggle-inline="${esc(e.id)}" aria-expanded="${inlineOpen ? "true" : "false"}"${inlineOpen ? " hidden" : ""}>${ICON_EDIT_MINI}<span>补充一句</span>${savedDraft.trim() ? `<span class="draft-dot" aria-label="有草稿"></span>` : ""}</button><form class="reply-inline" data-inline-box="${esc(e.id)}"${inlineOpen ? "" : " hidden"}><input type="text" class="ri-input" data-inline-input="${esc(e.id)}" value="${esc(savedDraft)}" placeholder="自由输入回复…" autocomplete="off"><button type="button" class="reply-inline-cancel" data-inline-cancel="${esc(e.id)}" title="收起" aria-label="收起">${ICON_X}</button><button type="submit" class="reply-inline-send" title="发送" aria-label="发送"${canSend ? "" : " disabled"}>${ICON_SEND_MINI}</button></form></div></div>`;
+              `<button type="button" class="reply-opt" data-opt="${esc(o)}"><span class="reply-opt-txt">${esc(o)}</span></button>`).join("")}<button type="button" class="reply-more-btn" data-toggle-inline="${esc(e.id)}" aria-expanded="${inlineOpen ? "true" : "false"}"${inlineOpen ? " hidden" : ""}>${ICON_EDIT_MINI}<span>补充一句</span>${hasDraft ? `<span class="draft-dot" aria-label="有草稿"></span>` : ""}</button><form class="reply-inline" data-inline-box="${esc(e.id)}"${inlineOpen ? "" : " hidden"}><input type="text" class="ri-input" data-inline-input="${esc(e.id)}" placeholder="自由输入回复…" autocomplete="off"><button type="button" class="reply-inline-cancel" data-inline-cancel="${esc(e.id)}" title="收起" aria-label="收起">${ICON_X}</button><button type="submit" class="reply-inline-send" title="发送" aria-label="发送" disabled>${ICON_SEND_MINI}</button></form></div></div>`;
           }
           const res = resolveDecisionInfo(e, idx, allEntries);
           if (res) {
@@ -774,13 +861,24 @@
     }
     renderPendingBar();
     if (olderBusy) html = `<div class="earlier-row">加载中…</div>` + html;
+    const activeInline = activeInlineDecisionInput(box);
+    let preservedActiveInline = false;
     if (html !== superSig || force) {
       superSig = html;
-      box.innerHTML = html;
+      if (activeInline && patchSuperAroundActiveInline(box, scroller, html, activeInline)) {
+        preservedActiveInline = true;
+      } else {
+        box.innerHTML = html;
+        syncInlineDecisionInputs(box);
+      }
       if (flashEntry.until > Date.now() && flashEntry.id) {
         box.querySelector(`.msg[data-id="${CSS.escape(flashEntry.id)}"]`)?.classList.add("flash");
       }
     } else if (!crewChanged) {
+      return;
+    }
+    if (preservedActiveInline || (activeInline && openInlineDecisionId === activeInline.dataset?.inlineInput)) {
+      syncJumpBtn(scroller, $("#super-jump"));
       return;
     }
     const jumping = flashEntry.until > Date.now();
@@ -1325,10 +1423,15 @@
       ev.preventDefault();
       const id = toggleInline.dataset.toggleInline;
       openInlineDecisionId = openInlineDecisionId === id ? "" : id;
+      if (!openInlineDecisionId) composingInlineId = "";
       renderSuper();
       if (openInlineDecisionId === id) {
         const inp = $(`#super-thread input[data-inline-input="${CSS.escape(id)}"]`);
-        inp?.focus();
+        if (inp) {
+          inp.focus();
+          const len = inp.value?.length || 0;
+          if (len && typeof inp.setSelectionRange === "function") inp.setSelectionRange(len, len);
+        }
       }
       return;
     }
@@ -1336,6 +1439,7 @@
     if (cancelInline) {
       ev.preventDefault();
       openInlineDecisionId = "";
+      composingInlineId = "";
       renderSuper();
       return;
     }
@@ -1363,6 +1467,19 @@
       toast(err.message, "attn");
     }
   });
+  $("#super-thread").addEventListener("compositionstart", (ev) => {
+    const inp = ev.target.closest?.("input[data-inline-input]");
+    if (inp) composingInlineId = inp.dataset.inlineInput || "";
+  });
+  $("#super-thread").addEventListener("compositionend", (ev) => {
+    const inp = ev.target.closest?.("input[data-inline-input]");
+    if (!inp) return;
+    const id = inp.dataset.inlineInput || "";
+    if (composingInlineId === id) composingInlineId = "";
+    inlineDecisionDrafts.set(id, inp.value);
+    const btn = inp.closest("form.reply-inline")?.querySelector(".reply-inline-send");
+    if (btn) btn.disabled = !inp.value.trim();
+  });
   $("#super-thread").addEventListener("input", (ev) => {
     const inp = ev.target.closest?.("input[data-inline-input]");
     if (!inp) return;
@@ -1374,6 +1491,12 @@
   $("#super-thread").addEventListener("keydown", (ev) => {
     const inp = ev.target.closest?.("input[data-inline-input]");
     if (!inp) return;
+    const id = inp.dataset.inlineInput || "";
+    const composing = Boolean(ev.isComposing || ev.keyCode === 229 || (id && composingInlineId === id));
+    if (composing) {
+      if (ev.key === "Enter") ev.preventDefault();
+      return;
+    }
     if (ev.key === "Escape") {
       ev.preventDefault();
       openInlineDecisionId = "";
@@ -1389,6 +1512,7 @@
     const text = (inp?.value || "").trim();
     if (!text) return;
     openInlineDecisionId = "";
+    if (composingInlineId === id) composingInlineId = "";
     inlineDecisionDrafts.delete(id);
     if (replyTo?.entry === id) setReply(null);
     const e = chatEntries().find((x) => x.id === id);

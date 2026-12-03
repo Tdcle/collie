@@ -325,6 +325,26 @@ if (skillsHTML.includes("mem-bento") || skillsHTML.includes("mem-flow-svg")) {
 if (!skillsHTML.includes("collie-resume-sidebar") || !skillsHTML.includes("Collie 中枢自用 Skill") || !skillsHTML.includes("续派到原侧栏会话")) {
   throw new Error("Expected #/memory skills tab to render Hub-managed collie-resume-sidebar skill details");
 }
+const inlineBtn = { dataset: { toggleInline: "e2" } };
+for (const fn of (auth.listeners.get("#super-thread:click") || [])) {
+  await fn({ preventDefault() {}, target: { closest: (s) => s === "[data-toggle-inline]" ? inlineBtn : null } });
+}
+const openThreadHTML = auth.getEl("#super-thread").innerHTML;
+if (!openThreadHTML.includes("decision-wrap is-inline-open") || openThreadHTML.includes('value="')) {
+  throw new Error("Expected opened inline decision input without interpolating draft value into superSig HTML");
+}
+const fakeSendBtn = { disabled: true };
+const fakeInp = {
+  dataset: { inlineInput: "e2" },
+  value: "先只跑息肉子集",
+  closest: (s) => s === "input[data-inline-input]" ? fakeInp : (s === "form.reply-inline" ? { querySelector: () => fakeSendBtn } : null),
+};
+for (const fn of (auth.listeners.get("#super-thread:input") || [])) {
+  fn({ target: fakeInp });
+}
+if (fakeSendBtn.disabled !== false) {
+  throw new Error("Expected typing in inline decision input to enable .reply-inline-send");
+}
 const pill = auth.getEl("#quota-pill");
 if (pill.hidden || pill.textContent !== "79%") throw new Error("Expected Gemini quota on first render");
 for (const [model, value] of [["claude-opus", "17.4%"], ["unknown", ""], ["gemini-4-neon", "79%"]]) {
