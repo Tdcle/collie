@@ -759,6 +759,10 @@ func ensureNonBlockingAgentArgs(herdrKind string, args []string) []string {
 // startAgent creates a workspace in cwd and starts a herdr agent in its pane.
 // An "agent_not_ready" error means the agent is up but sitting on a dialog.
 func (s *Server) startAgent(ctx context.Context, machine, herdrKind, name, cwd, label string, args []string) (paneID, wsID string, err error) {
+	return s.startAgentWithAnchor(ctx, machine, herdrKind, name, cwd, label, args, startAgentAnchor{})
+}
+
+func (s *Server) startAgentWithAnchor(ctx context.Context, machine, herdrKind, name, cwd, label string, args []string, anchor startAgentAnchor) (paneID, wsID string, err error) {
 	if err := s.agentMissing(machine, herdrKind); err != nil {
 		return "", "", err
 	}
@@ -774,10 +778,26 @@ func (s *Server) startAgent(ctx context.Context, machine, herdrKind, name, cwd, 
 	if len(args) > 0 {
 		params["args"] = args
 	}
+	nameTakenRetried := false
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		err = s.herdr.Call(ctx, "agent.start", params, nil)
 		var he *HerdrError
+		if err != nil && errors.As(err, &he) && he.Code == "agent_name_taken" && !nameTakenRetried {
+			nameTakenRetried = true
+			rebindPane, rebindWS, rebound, retryStart := s.resolveAgentNameTaken(ctx, machine, herdrKind, name, cwd, paneID, wsID, anchor, he)
+			if rebound {
+				closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = s.herdr.Call(closeCtx, "workspace.close", map[string]any{"workspace_id": wsID}, nil)
+				closeCancel()
+				s.markStarted(rebindPane)
+				s.herdr.Remember(rebindPane, name)
+				return rebindPane, rebindWS, nil
+			}
+			if retryStart {
+				continue
+			}
+		}
 		if err == nil || !errors.As(err, &he) || routingTimeout(err.Error()) || he.Code == "agent_not_ready" || time.Now().After(deadline) ||
 			strings.Contains(he.Code, "name") {
 			break

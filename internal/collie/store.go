@@ -50,12 +50,19 @@ type Worker struct {
 	// Run is the model and effort it was launched with, settings' defaults
 	// applied; "" is the agent's own default. Nil for workers from before.
 	Run        *[2]string `json:"run,omitempty"`
-	Status     string     `json:"status"` // starting | working | idle | done | blocked | unknown | gone | failed
+	Status     string     `json:"status"` // starting | working | idle | done | blocked | waiting | retrying | error | unknown | gone | failed
 	Note       string     `json:"note,omitempty"`
+	LastError  string     `json:"last_error,omitempty"`
+	RetryCount int        `json:"retry_count,omitempty"`
 	FirstTurn  string     `json:"first_turn,omitempty"` // queued, delivered, or reported (until its pane settles)
 	LastReport string     `json:"last_report,omitempty"`
 	ReportAt   time.Time  `json:"report_at,omitempty"`
+	IdleSince  *time.Time `json:"idle_since,omitempty"`
 	Ended      bool       `json:"ended,omitempty"`
+	Stopped    bool       `json:"stopped,omitempty"`
+	Keep       bool       `json:"keep,omitempty"`
+	Hibernating   bool    `json:"hibernating,omitempty"`
+	StartupFailed bool    `json:"startup_failed,omitempty"`
 	// SpawnedFresh is true when Collie spawned this worker session itself (or
 	// resumed an earlier Collie-spawned worker session), rather than attaching to
 	// a user-created session.
@@ -143,6 +150,9 @@ type Settings struct {
 	// Collie and its workers run with the agent's permission checks off
 	// (--dangerously-skip-permissions and the like) unless this is set.
 	AskPermissions bool `json:"ask_permissions,omitempty"`
+	// Idle managed worker hibernation GC thresholds (0 = defaults: 120 min, 6 live/machine; <0 = off).
+	WorkerIdleGCMinutes     int `json:"worker_idle_gc_minutes,omitempty"`
+	WorkerMaxLivePerMachine int `json:"worker_max_live_per_machine,omitempty"`
 }
 
 type workerStart struct {

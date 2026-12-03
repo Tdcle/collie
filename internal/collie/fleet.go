@@ -843,3 +843,40 @@ func screenAsks(screen string) bool {
 // maxBelowMenu: a live dialog has at most a footer or status line or two
 // under its options (agy: "auto · Gemini 4 Carbon · high").
 const maxBelowMenu = 4
+
+// PanesOnMachine lists panes on one machine ("" for local hub) with IDs
+// already suffixed by "@machine" for remote nodes.
+func (h *Herdr) PanesOnMachine(ctx context.Context, machine string) ([]Pane, error) {
+	all, err := h.Panes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Pane, 0, len(all))
+	for _, p := range all {
+		if machineOf(p.ID) == machine {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+// ForgetName removes a cached agent-name -> pane binding after closing stale
+// workspaces so subsequent lookups or restarts re-resolve cleanly.
+func (h *Herdr) ForgetName(name string) {
+	if h == nil || name == "" {
+		return
+	}
+	h.mu.Lock()
+	if pane, ok := h.names[name]; ok {
+		delete(h.names, name)
+		if h.named[pane] == name {
+			delete(h.named, pane)
+		}
+	}
+	for pane, n := range h.named {
+		if n == name {
+			delete(h.named, pane)
+		}
+	}
+	h.mu.Unlock()
+}

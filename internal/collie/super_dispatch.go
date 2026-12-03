@@ -347,7 +347,13 @@ func (sp *Super) Spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		if kinds[kind] == "claude" {
 			args = append(args, "--allowedTools", strings.Join(collieAllow(bin), ","))
 		}
-		pane, ws, err := sp.s.startAgent(ctx, m.ID, kinds[kind], name, dir, name, args)
+		anchor := startAgentAnchor{
+			paneID:    w.PaneID,
+			wsID:      w.WorkspaceID,
+			sessionID: resume,
+			resume:    resume != "",
+		}
+		pane, ws, err := sp.s.startAgentWithAnchor(ctx, m.ID, kinds[kind], name, dir, name, args, anchor)
 		if pane != "" {
 			sp.s.herdr.RememberRun(pane, model, effort)
 			if spawnedFresh {

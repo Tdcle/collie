@@ -67,8 +67,17 @@ type Super struct {
 	lastAnswer    map[string]time.Time // pane → when an approval dialog was last answered
 	lastScreen    map[string]screenMark
 	transcripts   map[string]*transcript
-	noAgent       map[string]time.Time // worker → since when its pane has had no agent in it
-	workerAskedAt map[string]time.Time // worker → when its latest prompt was delivered
+	noAgent                 map[string]time.Time       // worker → since when its pane has had no agent in it
+	workerAskedAt           map[string]time.Time       // worker → when its latest prompt was delivered
+	workerRetryWaits        []time.Duration            // optional test override for worker API error retry backoff
+	workerBgRecheckInterval time.Duration              // optional test override for waiting-worker background recheck interval
+	workerRetryGen          map[string]uint64          // worker → monotonic retry generation token
+	workerRetryTimers       map[string]*time.Timer     // worker → active backoff retry timer
+	workerRetryInFlight     map[string]bool            // worker → retry prompt delivery in progress / just sent
+	workerRetrySentAt       map[string]time.Time       // worker → when the latest retry prompt was delivered
+	workerTurnAt            map[string]time.Time       // worker → when the current turn started
+	workerBgCheckAt         map[string]time.Time       // worker → last background footer check while waiting
+	gc                      workerGCState              // managed-worker lossless hibernation GC state
 	notifyBuf     []notice
 	notifyAt      time.Time
 	seenAt        time.Time // when a page of Collie was last open in front of you
@@ -113,6 +122,7 @@ func newSuper(s *Server, dir string) (*Super, error) {
 		transcripts:   map[string]*transcript{},
 		noAgent:       map[string]time.Time{},
 		workerAskedAt: map[string]time.Time{},
+		gc:            workerGCState{startedAt: time.Now()},
 		paneWatch:     map[string]string{},
 		panePrimed:    map[string]bool{},
 		extWatch:      map[string]extWatchSnap{},
@@ -583,9 +593,16 @@ func (sp *Super) tick(parent context.Context) {
 		w           *Worker
 		blocked     bool
 		fromWorking bool
+		fromWaiting bool
+	}
+	type noAgentCheck struct {
+		w *Worker
+		a liveAgent
 	}
 	var fin []finished
 	var dead []*Worker
+	var reconcile []gcReconcile
+	var noAgentChecks []noAgentCheck
 	deliveries := map[string][]*Trigger{}
 
 	sp.mu.Lock()
@@ -602,6 +619,13 @@ func (sp *Super) tick(parent context.Context) {
 	}
 	// 2. Worker lifecycle → triggers for the router.
 	for _, w := range sp.st.Workers {
+		if w.Hibernating {
+			if !sp.isWorkerGCClosingLocked(w.Name) {
+				_, alive := live[w.Name]
+				reconcile = append(reconcile, gcReconcile{name: w.Name, alive: alive})
+			}
+			continue
+		}
 		if w.Ended {
 			if a, ok := live[w.Name]; ok && w.Status == "gone" && w.PaneID != "" && a.Pane == w.PaneID {
 				w.Ended, w.Status = false, w.observedStatus(a.Status)
@@ -616,7 +640,11 @@ func (sp *Super) tick(parent context.Context) {
 			continue // startAgent is still opening the pane
 		}
 		if !alive {
+			if sp.isWorkerGCClosingLocked(w.Name) {
+				continue
+			}
 			if w.Status != "starting" && w.Status != "failed" {
+				sp.cancelWorkerRetryLocked(w.Name)
 				delete(sp.noAgent, w.Name)
 				delete(sp.workerAskedAt, w.Name)
 				w.Ended, w.Status = true, "gone"
@@ -636,16 +664,7 @@ func (sp *Super) tick(parent context.Context) {
 				sp.noAgent[w.Name], since = now, now
 			}
 			if w.Status != "starting" && now.Sub(since) > 5*time.Second && now.Sub(w.CreatedAt) > 6*time.Second {
-				delete(sp.noAgent, w.Name)
-				delete(sp.workerAskedAt, w.Name)
-				w.Ended, w.Status, w.PaneID = true, "failed", a.Pane
-				for _, t := range sp.st.Triggers {
-					if t.Status == "queued" && len(t.Targets) == 1 && t.Targets[0] == w.Name {
-						t.Status = "ignored"
-					}
-				}
-				dead = append(dead, w)
-				sp.changed()
+				noAgentChecks = append(noAgentChecks, noAgentCheck{w: w, a: a})
 			}
 			continue
 		}
@@ -658,11 +677,50 @@ func (sp *Super) tick(parent context.Context) {
 				go sp.s.markCollieWorkerSession(wKind, wMach, wSess, prefixKey("p:", wPane))
 			}
 		}
+		// Keep retrying workers shielded until their scheduled retry prompt is sent and settles.
+		if w.Status == "retrying" {
+			if a.Status == "working" {
+				delete(sp.workerRetryInFlight, w.Name)
+				w.Status = "working"
+				w.IdleSince = nil
+				sp.changed()
+			} else if a.Status == "blocked" {
+				sp.cancelWorkerRetryLocked(w.Name)
+				w.Status = "blocked"
+				w.PaneID = a.Pane
+				sp.changed()
+				fin = append(fin, finished{w: w, blocked: true})
+			} else if sent := sp.workerRetrySentAt[w.Name]; !sent.IsZero() && (a.Status == "done" || a.Status == "idle") && now.Sub(sent) >= 2*time.Second {
+				delete(sp.workerRetryInFlight, w.Name)
+				delete(sp.workerRetrySentAt, w.Name)
+				delete(sp.workerAskedAt, w.Name)
+				fin = append(fin, finished{w: w, fromWorking: true})
+			}
+			continue
+		}
+		// Keep explicit error workers parked until a new working/blocked turn starts.
+		if w.Status == "error" {
+			if a.Status == "working" {
+				w.Status = "working"
+				w.LastError = ""
+				w.RetryCount = 0
+				w.IdleSince = nil
+				sp.changed()
+			} else if a.Status == "blocked" {
+				w.Status = "blocked"
+				w.PaneID = a.Pane
+				sp.changed()
+				fin = append(fin, finished{w: w, blocked: true})
+			}
+			continue
+		}
 		// A new pane can alternate between working and done while drawing its
 		// welcome screen. Keep delivery on raw readiness, but publish completion
 		// only once the dispatched brief has a result.
 		if w.FirstTurn == "reported" && (a.Status == "idle" || a.Status == "done") {
 			w.FirstTurn, w.Status = "", a.Status
+			t := now
+			w.IdleSince = &t
 			delete(sp.workerAskedAt, w.Name)
 			sp.changed()
 			continue
@@ -678,9 +736,24 @@ func (sp *Super) tick(parent context.Context) {
 		a.Status = w.observedStatus(a.Status)
 		prev := w.Status
 		asked := sp.workerAskedAt[w.Name]
+		// Waiting workers with background tasks/timers are rechecked periodically
+		// until background work clears silently or a new working/blocked turn begins.
+		if prev == "waiting" && (a.Status == "done" || a.Status == "idle") {
+			lastChk := sp.workerBgCheckAt[w.Name]
+			if lastChk.IsZero() || now.Sub(lastChk) >= sp.bgRecheckInterval() {
+				sp.initWorkerRetryMapsLocked()
+				sp.workerBgCheckAt[w.Name] = now
+				fin = append(fin, finished{w: w, fromWorking: true, fromWaiting: true})
+			}
+			continue
+		}
 		if a.Status != prev {
 			w.Status = a.Status
 			w.PaneID = a.Pane
+			if a.Status == "working" {
+				w.IdleSince = nil
+				sp.touchWorkerActivityLocked(w.Name, now, true)
+			}
 			sp.changed()
 			switch {
 			case a.Status == "blocked":
@@ -689,17 +762,26 @@ func (sp *Super) tick(parent context.Context) {
 				delete(sp.workerAskedAt, w.Name)
 				if now.Sub(w.ReportAt) > 90*time.Second {
 					fin = append(fin, finished{w: w, fromWorking: true})
+				} else {
+					t := now
+					w.IdleSince = &t
 				}
 			case !asked.IsZero() && (a.Status == "done" || a.Status == "idle"):
 				delete(sp.workerAskedAt, w.Name)
 				if now.Sub(w.ReportAt) > 90*time.Second {
 					fin = append(fin, finished{w: w})
+				} else {
+					t := now
+					w.IdleSince = &t
 				}
 			}
 		} else if !asked.IsZero() && (a.Status == "done" || a.Status == "idle") && now.Sub(asked) >= 5*time.Second {
 			delete(sp.workerAskedAt, w.Name)
 			if now.Sub(w.ReportAt) > 90*time.Second {
 				fin = append(fin, finished{w: w})
+			} else {
+				t := now
+				w.IdleSince = &t
 			}
 		}
 	}
@@ -772,8 +854,36 @@ func (sp *Super) tick(parent context.Context) {
 	}
 	sp.mu.Unlock()
 
+	for _, r := range reconcile {
+		sp.reconcileHibernatingWorker(ctx, r.name, r.alive, now)
+	}
+	for _, nc := range noAgentChecks {
+		if alive, why := sp.s.checkPaneLiveness(ctx, nc.a.Pane, nc.w.Kind, nc.w.Session, nc.w.Cwd, nc.a.Title, now.Add(-60*time.Second)); alive {
+			log.Printf("worker %s: kept alive across transient no-agent frame (%s)", nc.w.Name, why)
+			sp.mu.Lock()
+			delete(sp.noAgent, nc.w.Name)
+			sp.mu.Unlock()
+			continue
+		}
+		sp.mu.Lock()
+		w := nc.w
+		if !w.Ended && sp.st.Workers[w.Name] == w {
+			sp.cancelWorkerRetryLocked(w.Name)
+			delete(sp.noAgent, w.Name)
+			delete(sp.workerAskedAt, w.Name)
+			w.Ended, w.Status, w.PaneID = true, "failed", nc.a.Pane
+			for _, t := range sp.st.Triggers {
+				if t.Status == "queued" && len(t.Targets) == 1 && t.Targets[0] == w.Name {
+					t.Status = "ignored"
+				}
+			}
+			dead = append(dead, w)
+			sp.changed()
+		}
+		sp.mu.Unlock()
+	}
 	for _, f := range fin {
-		sp.workerSettled(ctx, f.w, f.blocked, f.fromWorking)
+		sp.workerSettled(ctx, f.w, f.blocked, f.fromWorking, f.fromWaiting)
 	}
 	for _, w := range dead {
 		sp.workerDead(ctx, w)
@@ -845,10 +955,11 @@ func (sp *Super) tick(parent context.Context) {
 	sp.checkHandover(ctx, live, len(deliveries[routerName]) > 0)
 	sp.checkDream(ctx, live, len(deliveries[routerName]) > 0)
 
-	// 5. Watchdog, standalone session notifications & low-quota alerts.
+	// 5. Watchdog, standalone session notifications, low-quota alerts & idle worker GC.
 	sp.watchdog(ctx, live, routerAlive)
 	sp.watchStandaloneSessions(ctx)
 	sp.checkQuotaAlerts(ctx)
+	sp.maybeRunWorkerGC(parent, live, nil, now)
 }
 
 func fromHuman(list []*Trigger) []*Trigger {
@@ -1196,7 +1307,7 @@ func isUnacceptedCollieDraft(summary string) bool {
 		strings.Contains(summary, "> [collie]")
 }
 
-func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked, fromWorking bool) {
+func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked, fromWorking, fromWaiting bool) {
 	sp.mu.Lock()
 	ask := sp.st.Settings.AskPermissions
 	snapshot := *w
@@ -1215,10 +1326,6 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked, fromWork
 	} else {
 		summary = sp.lastAssistant(ctx, &snapshot)
 	}
-	// When an agent TUI (such as Codex) renders its input prompt before finishing
-	// account/routing discovery, the delivered [collie] prompt sits buffered in
-	// its input box while status stays "idle". Never mistake that buffered draft
-	// for a completed assistant turn!
 	if !first && !blocked && !fromWorking && isUnacceptedCollieDraft(summary) {
 		sp.mu.Lock()
 		if !w.Ended && time.Since(w.CreatedAt) < 40*time.Second {
@@ -1227,16 +1334,24 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked, fromWork
 		sp.mu.Unlock()
 		return
 	}
-	agentErr := ""
+	var apiErr workerAPIError
 	if !blocked {
-		agentErr = sp.workerAgentError(ctx, &snapshot, summary+"\n"+snapshot.Task)
+		apiErr = sp.detectWorkerAPIError(ctx, &snapshot, summary)
 	}
+	var bgWaiting bool
+	if !blocked && apiErr.Message == "" && snapshot.PaneID != "" && sp.s != nil && sp.s.herdr != nil {
+		if rr, err := sp.s.herdr.Read(ctx, snapshot.PaneID, "detection", "text", 0); err == nil && hasBackground(rr.Text) {
+			bgWaiting = true
+		}
+	}
+
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	if w.Ended || sp.st.Workers[w.Name] != w || (first && w.FirstTurn != "delivered") {
 		return
 	}
 	if blocked {
+		sp.cancelWorkerRetryLocked(w.Name)
 		if w.FirstTurn != "" {
 			sp.st.recordWorkerStart(w, "blocked", "")
 		}
@@ -1245,30 +1360,43 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked, fromWork
 		sp.addEntryLocked("event", w.Thread, w.Name+" 等你确认", w.Name, "blocked")
 		return
 	}
-	if msg := agentErr; msg != "" {
-		noWorkDone := w.LastReport == "" && (summary == "" || summary == "(no output captured)" || strings.Contains(summary, msg))
-		wsToClose := ""
+	if apiErr.Message != "" {
 		if first {
-			w.FirstTurn, w.Status = "", "idle"
+			w.FirstTurn = ""
 			delete(sp.workerAskedAt, w.Name)
 		}
-		if noWorkDone {
-			w.Ended, w.Status, w.Note = true, "failed", msg
-			sp.st.recordWorkerStart(w, "failed", msg)
-			wsToClose = w.WorkspaceID
+		waits := sp.retryWaits()
+		if apiErr.Retryable && w.RetryCount < len(waits) {
+			wait := waits[w.RetryCount]
+			w.RetryCount++
+			w.Status = "retrying"
+			w.LastError = apiErr.Message
+			w.IdleSince = nil
+			log.Printf("worker %s: transient API error (%d/%d), auto-retrying in %s: %s", w.Name, w.RetryCount, len(waits), wait, apiErr.Message)
+			sp.scheduleWorkerRetryLocked(w.Name, wait, apiErr.Message)
+			sp.changed()
+			return
 		}
-		sp.ingestLocked("worker", w.Thread, w.Name,
-			fmt.Sprintf("worker %s stopped on an error from its agent, not because it was done:\n%s\nLast message before it:\n%s\nIf this is a usage/balance limit, a login or an outage, it won't get better by itself soon: hand the job to another kind of agent (or if every agent CLI on %s fails to start/authenticate, use `collie exec --machine %s` to repair the CLI or tell the human), then tell the human in one line what happened.", w.Name, msg, summary, firstNonEmpty(w.Machine, "hub"), firstNonEmpty(w.Machine, "hub")), "", "", w.Name)
-		sp.addEntryLocked("event", w.Thread, w.Name+" 出错了："+msg, w.Name, "error")
-		sp.changed()
-		if wsToClose != "" {
-			go func(ws string) {
-				cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				_ = sp.s.herdr.Call(cctx, "workspace.close", map[string]any{"workspace_id": ws}, nil)
-			}(wsToClose)
-		}
+		sp.failWorkerAPIErrorLocked(w, apiErr.Message, summary, w.RetryCount)
 		return
+	}
+	if bgWaiting {
+		sp.initWorkerRetryMapsLocked()
+		w.Status = "waiting"
+		w.IdleSince = nil
+		sp.workerBgCheckAt[w.Name] = time.Now()
+		sp.changed()
+		return
+	}
+	if fromWaiting {
+		delete(sp.workerBgCheckAt, w.Name)
+		if time.Since(w.ReportAt) <= 90*time.Second {
+			w.Status = "done"
+			now := time.Now()
+			w.IdleSince = &now
+			sp.changed()
+			return
+		}
 	}
 	if first {
 		if summary == "" {
@@ -1277,41 +1405,17 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked, fromWork
 		w.FirstTurn, w.Status = "", "done"
 		delete(sp.workerAskedAt, w.Name)
 		sp.st.recordWorkerStart(w, "replied", "")
+	} else {
+		w.Status = "done"
 	}
+	now := time.Now()
+	w.IdleSince = &now
+	w.LastError = ""
+	w.RetryCount = 0
+	sp.cancelWorkerRetryLocked(w.Name)
 	sp.ingestLocked("worker", w.Thread, w.Name,
 		fmt.Sprintf("worker %s finished a turn. Last message:\n%s", w.Name, summary), "", "", w.Name)
 	sp.addEntryLocked("event", w.Thread, w.Name+" 完成了一轮", w.Name, "done")
-}
-
-var workerQuotaRe = regexp.MustCompile(`(?i)(usage limit|limit reached|hit your( \w+)? limit|reached your( \w+)? limit|quota exceeded|exceeded your( current)? quota|insufficient[_ ]balance|insufficient[_ ]quota|payment required|resource.?exhausted|daily limit|rate.?limit(ed)?\b|credit balance|out of credits|please run /login|not logged in|invalid api key|authentication[_ ]error|api error|overloaded|unexpected status \d{3}|model .* (not found|does not exist|is not supported)|try again (at|in) )`)
-
-func (sp *Super) workerAgentError(ctx context.Context, w *Worker, summary string) string {
-	if w.PaneID == "" {
-		return ""
-	}
-	rr, err := sp.s.herdr.Read(ctx, w.PaneID, "recent", "text", 40)
-	if err != nil {
-		return ""
-	}
-	return agentStopLine(rr.Text, summary)
-}
-
-func agentStopLine(screen, summary string) string {
-	var tail []string
-	for _, l := range strings.Split(screen, "\n") {
-		if t := strings.TrimSpace(l); t != "" {
-			tail = append(tail, t)
-		}
-	}
-	if len(tail) > 12 {
-		tail = tail[len(tail)-12:]
-	}
-	for _, l := range tail {
-		if workerQuotaRe.MatchString(l) && !strings.Contains(summary, strings.Trim(l, "⎿⏺●•✗✘⚠■│ ")) {
-			return clip(strings.Trim(l, "⎿⏺●•✗✘⚠■│ "), 200)
-		}
-	}
-	return ""
 }
 
 // Ask the pane owner for a final transcript message belonging to this dispatch.
