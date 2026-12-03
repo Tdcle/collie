@@ -270,6 +270,7 @@ func (s *Server) externalSessions() []*External {
 		}
 	}
 	used := map[int]bool{}
+	var candidates, codex []*External
 	for _, p := range cands {
 		app, inHerdr := terminalApp(ps, p)
 		if r := regOf[p.pid]; r != nil {
@@ -293,8 +294,18 @@ func (s *Server) externalSessions() []*External {
 			continue // MSIX package working directory: desktop app, not a user terminal
 		}
 		e := &External{ID: fmt.Sprintf("%s-%d", kind, p.pid), Kind: kind, PID: p.pid, Cwd: cwd, App: app, Started: now.Add(-p.age), Live: true}
-		s.locateExternal(e, p)
 		e.reg = regOf[p.pid]
+		if kind == "codex" {
+			codex = append(codex, e)
+		} else {
+			s.locateExternal(e, p)
+		}
+		candidates = append(candidates, e)
+	}
+	locateExternalCodex(codex, s.scanCodexRollouts)
+	for _, e := range candidates {
+		p := ps[e.PID]
+		app := e.App
 		// On Windows, Toolhelp32 cannot distinguish a hidden daemon/GUI helper
 		// from a console process by POSIX tty alone. If a process has been up
 		// for over 2 minutes with no transcript, session id, or registration,
@@ -305,20 +316,20 @@ func (s *Server) externalSessions() []*External {
 		}
 		s.reachable(e)
 		if e.path != "" {
-			if fi, err := os.Stat(e.path); err == nil {
-				e.Updated = fi.ModTime()
+			if e.Updated.IsZero() {
+				if fi, err := os.Stat(e.path); err == nil {
+					e.Updated = fi.ModTime()
+				}
 			}
 			e.Title = firstUserLine(e.path, e.format)
 		}
-		list = append(list, e)
-	}
-	// The desktop apps' conversations, running or resting (desktop.go).
-	for _, e := range list {
 		e.CanTakeOver = e.Session != ""
 		if e.Session != "" {
 			listed[sessionExcludeKey(e.Kind, e.Session)] = true
 		}
+		list = append(list, e)
 	}
+	// The desktop apps' conversations, running or resting (desktop.go).
 	list = append(list, s.desktopSessions(regs, listed, now)...)
 	// Collie's own workers (a herdr pane while they run, its history after)
 	// are listed as Collie's, not as the computer's other sessions.
@@ -330,7 +341,7 @@ func (s *Server) externalSessions() []*External {
 	}
 	list = kept
 	sortSessions(list)
-	externalCache.at, externalCache.list = now, list
+	externalCache.at, externalCache.list = time.Now(), list
 	return list
 }
 
@@ -392,25 +403,6 @@ func (s *Server) locateExternal(e *External, p *proc) {
 				e.Session = strings.TrimSuffix(filepath.Base(f), ".jsonl")
 			}
 		}
-	case "codex":
-		root := envOr("CODEX_HOME", filepath.Join(s.home, ".codex"))
-		files, _ := filepath.Glob(filepath.Join(root, "sessions", "*", "*", "*", "rollout-*.jsonl"))
-		var best string
-		var bestAt time.Time
-		for _, f := range files {
-			fi, err := os.Stat(f)
-			if err != nil || fi.ModTime().Before(since) {
-				continue
-			}
-			id, cwd := codexMeta(f)
-			if !samePath(cwd, e.Cwd) || fi.ModTime().Before(bestAt) {
-				continue
-			}
-			best, bestAt, e.Session = f, fi.ModTime(), id
-		}
-		if best != "" {
-			e.path, e.format = best, "codex"
-		}
 	case "agy":
 		brain := filepath.Join(s.agyCLIHome(), "brain")
 		if id := agyConversationArg(p.args); conversationRe.MatchString(id) {
@@ -436,6 +428,88 @@ func (s *Server) locateExternal(e *External, p *proc) {
 				continue
 			}
 			e.Session, e.path, e.format, bestAt = id, f, "agy", fi.ModTime()
+		}
+	}
+}
+
+type codexRollout struct {
+	path, id string
+	updated  time.Time
+}
+
+// Break mtime ties in glob order, as the original per-process search did.
+func (r codexRollout) newer(s codexRollout) bool {
+	return r.updated.After(s.updated) || (r.updated.Equal(s.updated) && r.path > s.path)
+}
+
+type codexRolloutIndex struct {
+	posix, windows, asWindows map[string]codexRollout
+}
+
+func (s *Server) scanCodexRollouts(since time.Time) codexRolloutIndex {
+	index := codexRolloutIndex{
+		posix:     make(map[string]codexRollout),
+		windows:   make(map[string]codexRollout),
+		asWindows: make(map[string]codexRollout),
+	}
+	files, _ := filepath.Glob(filepath.Join(s.codexHome(), "sessions", "*", "*", "*", "rollout-*.jsonl"))
+	for _, f := range files {
+		fi, err := os.Stat(f)
+		if err != nil || fi.ModTime().Before(since) {
+			continue
+		}
+		id, cwd := codexMeta(f)
+		if cwd == "" {
+			continue
+		}
+		r := codexRollout{f, id, fi.ModTime()}
+		win := windowsPathKey(cwd)
+		if r.newer(index.asWindows[win]) {
+			index.asWindows[win] = r
+		}
+		byDir, key := index.windows, win
+		if !isWindowsPath(cwd) {
+			byDir, key = index.posix, posixPathKey(cwd)
+		}
+		if r.newer(byDir[key]) {
+			byDir[key] = r
+		}
+	}
+	return index
+}
+
+// samePath uses Windows rules when either side is a Windows path. In
+// particular //host/share can match a backslash UNC path, while two POSIX
+// paths still compare case-sensitively.
+func (index codexRolloutIndex) latest(cwd string) codexRollout {
+	if isWindowsPath(cwd) {
+		return index.asWindows[windowsPathKey(cwd)]
+	}
+	r := index.posix[posixPathKey(cwd)]
+	if w := index.windows[windowsPathKey(cwd)]; w.newer(r) {
+		return w
+	}
+	return r
+}
+
+func locateExternalCodex(sessions []*External, scan func(time.Time) codexRolloutIndex) {
+	if len(sessions) == 0 {
+		return
+	}
+	const slack = 5 * time.Second
+	oldest := sessions[0].Started
+	for _, e := range sessions[1:] {
+		if e.Started.Before(oldest) {
+			oldest = e.Started
+		}
+	}
+	index := scan(oldest.Add(-slack))
+	for _, e := range sessions {
+		if e.Cwd == "" {
+			continue
+		}
+		if r := index.latest(e.Cwd); r.path != "" && !r.updated.Before(e.Started.Add(-slack)) {
+			e.path, e.format, e.Session, e.Updated = r.path, "codex", r.id, r.updated
 		}
 	}
 }

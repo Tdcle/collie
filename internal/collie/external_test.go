@@ -1,7 +1,9 @@
 package collie
 
 import (
+	"encoding/json"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -66,7 +68,6 @@ func TestIsDesktopOrHelperProc(t *testing.T) {
 	}
 }
 
-
 // COLLIE_EXTERNAL=1 go test -run TestExternalLive -v prints what this machine finds.
 func TestExternalLive(t *testing.T) {
 	if os.Getenv("COLLIE_EXTERNAL") == "" {
@@ -76,5 +77,88 @@ func TestExternalLive(t *testing.T) {
 	s := &Server{home: home}
 	for _, e := range s.externalSessions() {
 		t.Logf("%s app=%q cwd=%s session=%s title=%q path=%s", e.ID, e.App, e.Cwd, e.Session, e.Title, e.path)
+	}
+}
+
+func TestExternalCodexRolloutScan(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CODEX_HOME", root)
+	dir := filepath.Join(root, "sessions", "2026", "12", "03")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Truncate(time.Second)
+	write := func(id, cwd string, mtime time.Time) string {
+		t.Helper()
+		meta, err := json.Marshal(map[string]any{"type": "session_meta", "payload": map[string]string{"id": id, "cwd": cwd}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "rollout-"+id+".jsonl")
+		if err := os.WriteFile(path, append(meta, '\n'), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	oldest := now.Add(-time.Hour)
+	write("older", `C:\WORK\Repo`, now.Add(-time.Minute))
+	write("tie-a", `c:/work/repo/`, now)
+	win := write("tie-z", `\\?\C:\Work\Repo`, now)
+	unix := write("unix", "/work/Repo", oldest.Add(-5*time.Second))
+	write("stale", "/other", oldest.Add(-6*time.Second))
+	unc := write("unc", "//HOST/Share/Σ", now)
+	backslash := write("backslash", `\\Server\Share\Docs`, now)
+	tests := []struct {
+		cwd          string
+		start        time.Time
+		wantPath, id string
+	}{
+		{`c:/WORK/repo`, now.Add(5 * time.Second), win, "tie-z"},
+		{`C:\work\Repo\`, oldest, win, "tie-z"},
+		{`C:\Work\Repo`, now.Add(6 * time.Second), "", ""},
+		{"/work/./Repo/", oldest, unix, "unix"},
+		{"/work/repo", oldest, "", ""},
+		{"/other", oldest, "", ""},
+		{`\\host\share\ς`, now, unc, "unc"},
+		{"//server/share/docs", now, backslash, "backslash"},
+		{"/missing", now, "", ""},
+		{"", now, "", ""},
+	}
+	var sessions []*External
+	for i, tc := range tests {
+		sessions = append(sessions, &External{Kind: "codex", PID: i + 1, Cwd: tc.cwd, Started: tc.start})
+	}
+	s := &Server{}
+	scans := 0
+	scan := func(cutoff time.Time) codexRolloutIndex {
+		scans++
+		if !cutoff.Equal(oldest.Add(-5 * time.Second)) {
+			t.Errorf("scan cutoff %v, want oldest start minus 5 seconds", cutoff)
+		}
+		return s.scanCodexRollouts(cutoff)
+	}
+	locateExternalCodex(nil, scan)
+	if scans != 0 {
+		t.Fatalf("scanned with no Codex candidates")
+	}
+	locateExternalCodex(sessions, scan)
+	if scans != 1 {
+		t.Fatalf("scanned %d times for %d processes, want once", scans, len(sessions))
+	}
+	for i, tc := range tests {
+		e := sessions[i]
+		if e.path != tc.wantPath || e.Session != tc.id || (e.format == "codex") != (tc.wantPath != "") {
+			t.Errorf("pid %d cwd %q: got (%q, %q, %q), want path %q session %q", e.PID, e.Cwd, e.path, e.Session, e.format, tc.wantPath, tc.id)
+		}
+	}
+	// A new pass must see activity that happened after the first snapshot.
+	newest := write("new", `c:/work/repo`, now.Add(time.Minute))
+	locateExternalCodex(sessions, scan)
+	e := sessions[2]
+	if scans != 2 || e.path != newest || e.Session != "new" || !e.Updated.Equal(now.Add(time.Minute)) {
+		t.Fatalf("second pass: scans=%d, path=%q session=%q updated=%v", scans, e.path, e.Session, e.Updated)
 	}
 }

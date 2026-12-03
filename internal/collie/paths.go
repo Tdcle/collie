@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"unicode"
 )
 
 // defaultHerdrSocket returns the default herdr API socket/pipe path on this OS,
@@ -247,7 +248,25 @@ func samePath(a, b string) bool {
 	if isWindowsPath(a) || isWindowsPath(b) {
 		return strings.EqualFold(winClean(a), winClean(b))
 	}
-	return path.Clean(strings.TrimSuffix(a, "/")) == path.Clean(strings.TrimSuffix(b, "/"))
+	return posixPathKey(a) == posixPathKey(b)
+}
+
+func posixPathKey(p string) string {
+	return path.Clean(strings.TrimSuffix(p, "/"))
+}
+
+// Use the smallest rune in each simple-fold cycle so map keys agree with
+// strings.EqualFold even for names containing, for example, Greek final sigma.
+func windowsPathKey(p string) string {
+	return strings.Map(func(r rune) rune {
+		for {
+			next := unicode.SimpleFold(r)
+			if next <= r {
+				return next
+			}
+			r = next
+		}
+	}, winClean(p))
 }
 
 // claudeProjectSlug converts a working directory to Claude Code's ~/.claude/projects/<slug> name.
