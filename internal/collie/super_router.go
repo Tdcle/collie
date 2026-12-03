@@ -172,8 +172,10 @@ func (sp *Super) RestartRouter(ctx context.Context) error {
 	sp.routerLaunchAt = time.Time{}
 	sp.routerActiveMachine = ""
 	sp.routerAskedAt = time.Time{}
+	sp.routerAskedChat = false
 	sp.routerFresh = false
 	sp.routerRetries = 0
+	sp.cancelRouterRetryLocked()
 	sp.routerNudged = false
 	sp.mu.Unlock()
 	sp.ensureRouter(ctx)
@@ -412,7 +414,273 @@ func (sp *Super) closeStaleRouterWorkspaces(ctx context.Context) {
 	}
 }
 
-var agentErrRe = regexp.MustCompile(`(?i)(api error|please run /login|invalid api key|quota exceeded|daily limit|rate.?limit(ed)?\b|overloaded|unauthori[sz]ed|credit balance|unexpected status \d{3}|^[\W]*(⚠|■|error\b|error:))`)
+const agentFatalErrPattern = `\bapi error:\s*\d{3}\b|^[\W]*(?:⚠|■|⎿)?\s*api error\s*[:：]|please run /login|invalid api key|quota\s+(?:reached|exceeded|exhausted|limit)|exceeded\s+your(?:\s+\w+){0,2}\s+quota|\binsufficient[_\s-]+quota\b|usage\s+limit|spending\s+limit|billing\s+limit|(?:daily|weekly|monthly|5[\s-]*hour)\s+limit|limit\s+reached|hit\s+your(?:\s+\w+){0,2}\s+limit|reached\s+your(?:\s+\w+){0,2}\s+limit|rate.?limit(ed)?\b|overloaded|unauthori[sz]ed|credit\s+balance|insufficient\s+(?:balance|credits?)|out\s+of\s+credits?|unexpected status \d{3}|额度已?(?:用完|耗尽|满|不足|达到上限)|配额(?:不足|已?用完|已?耗尽|已?满)|余额不足`
+
+var (
+	agentFatalErrRe       = regexp.MustCompile(`(?i)(` + agentFatalErrPattern + `)`)
+	agentErrRe            = regexp.MustCompile(`(?i)(` + agentFatalErrPattern + `|^[\W]*(⚠|■|error\b|error:|agent\s+executor\s+error\b|rpc\s+error\b|grpc\s+error\b))`)
+	agentWarnRe           = regexp.MustCompile(`(?i)^[\W]*⚠(?:[\s:：\-—–·•|│\[\(【（]*(?:warn(?:ing)?\b|警告)|.*(?:is no longer available\.?\s+using\b|falling back to\b))`)
+	workerToolJSONFieldRe = regexp.MustCompile(`^"[a-zA-Z0-9_.-]+"\s*:`)
+)
+
+func stripToolOutputPrefix(s string) string {
+	t := strings.TrimSpace(s)
+	for {
+		trimmed := t
+		for _, p := range []string{"└", "├", "╰", "│", "┃", "⎿"} {
+			if strings.HasPrefix(trimmed, p) {
+				trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, p))
+			}
+		}
+		if trimmed == t {
+			return t
+		}
+		t = trimmed
+	}
+}
+
+func looksLikeToolJSONLine(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return false
+	}
+	if strings.HasPrefix(t, "{") || strings.HasPrefix(t, "[") {
+		return true
+	}
+	return workerToolJSONFieldRe.MatchString(t)
+}
+
+func isAgentErrLine(line string) bool {
+	l := strings.TrimSpace(line)
+	if l == "" {
+		return false
+	}
+	if looksLikeToolJSONLine(stripToolOutputPrefix(l)) {
+		return false
+	}
+	if agentFatalErrRe.MatchString(l) {
+		return true
+	}
+	if agentWarnRe.MatchString(l) {
+		return false
+	}
+	return agentErrRe.MatchString(l)
+}
+
+func isWarnContinuation(s string) bool {
+	for _, p := range []string{"└", "├", "│", "⎿", "╰", "┃"} {
+		if strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// routerScreenError scans the router's recent screen output after our last
+// prompt and returns the first fatal agent/API error block, skipping non-fatal
+// CLI warnings and their tree-indented continuation lines.
+func routerScreenError(screen string) string {
+	lines := strings.Split(screen, "\n")
+	start := 0
+	for i, l := range lines {
+		if strings.Contains(l, "collie reply") || strings.Contains(l, " reply`") || strings.Contains(l, "only when the human needs a response") || strings.Contains(l, "yourself.") || strings.Contains(l, routerRetryMark) || strings.HasPrefix(strings.TrimSpace(l), "> [collie]") {
+			start = i + 1
+		}
+	}
+	for i := start; i < len(lines); i++ {
+		l := strings.TrimSpace(lines[i])
+		if l == "" {
+			continue
+		}
+		if agentWarnRe.MatchString(l) && !agentFatalErrRe.MatchString(l) {
+			for i+1 < len(lines) {
+				next := strings.TrimSpace(lines[i+1])
+				if !isWarnContinuation(next) || agentFatalErrRe.MatchString(next) {
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if !isAgentErrLine(l) {
+			continue
+		}
+		msg := l
+		for j := i + 1; j < len(lines) && j <= i+3; j++ {
+			next := strings.TrimSpace(lines[j])
+			if next == "" || strings.HasPrefix(next, "─") || strings.HasPrefix(next, "✻") || strings.HasPrefix(next, "Error ID") {
+				break
+			}
+			msg += " " + next
+		}
+		if r := []rune(msg); len(r) > 240 {
+			msg = string(r[:240]) + "…"
+		}
+		return msg
+	}
+	return ""
+}
+
+type routerErrorClass int
+
+const (
+	routerErrServerTransient routerErrorClass = iota // upstream 5xx / 429 burst / overload / network / timeout
+	routerErrQuickTransient                          // local executor state glitch / canceled / aborted / interrupted
+	routerErrPermanent                               // deterministic auth / model / bad-request / region / not-installed
+)
+
+func (c routerErrorClass) logLabel() string {
+	switch c {
+	case routerErrQuickTransient:
+		return "transient-cancel"
+	case routerErrPermanent:
+		return "permanent"
+	default:
+		return "transient-api"
+	}
+}
+
+var (
+	routerPermanentErrRe = regexp.MustCompile(`(?i)(` +
+		`api error:\s*(?:400|401|403|404|422)\b|` +
+		`unexpected status\s*(?:400|401|403|404|422)\b|` +
+		`(?:http(?:\s+error)?\s+|status(?:\s+code)?[\s:=]+)(?:400|401|403|404|422)\b|` +
+		`\b(?:401\s+unauthorized|403\s+forbidden)\b|` +
+		`invalid api key|no api key|missing api key|api key is invalid|credentials or api key are invalid|` +
+		`please run /login|not logged in|not signed in|not authenticated|authentication (?:required|failed)|` +
+		`\bunauthori[sz]ed\b|\bunauthenticated\b|\bpermission[_\s]+denied\b|` +
+		`token(?:\s+has)?\s+expired|auth_unavailable|\breauth\b|` +
+		`invalid model|unsupported model|unknown model|model not found|no models?\s+(?:available|configured)|` +
+		`invalid_request_error|failed_precondition|` +
+		`context\s+length\s+exceeded|maximum\s+context\s+length|prompt\s+is\s+too\s+long|input\s+is\s+too\s+long|too\s+many\s+tokens|request\s+too\s+large|` +
+		`region\s+is\s+not\s+supported|unsupported\s+region|not\s+available\s+in\s+your\s+(?:country|region)|country,\s*region,\s*or\s*territory\s+not\s+supported|` +
+		`executable\s+file\s+not\s+found|command\s+not\s+found|failed\s+to\s+initialize\s+session\s+services|` +
+		`quota\s+(?:reached|exceeded|exhausted|limit)|exceeded\s+your(?:\s+\w+){0,2}\s+quota|\binsufficient[_\s-]+quota\b|` +
+		`usage\s+limit|spending\s+limit|billing\s+limit|(?:daily|weekly|monthly|5[\s-]*hour)\s+limit|credit\s+balance|insufficient\s+(?:balance|credits?)|out\s+of\s+credits?|` +
+		`登录已?失效|未登录|请重新登录|凭[据证]失效|鉴权失败|认证失败|账号被禁用|账号异常|触发风控|内容审核|模型不可用|不支持的模型|上下文超限|额度已?(?:用完|耗尽|满|不足|达到上限)|配额(?:不足|已?用完|已?耗尽|已?满)|余额不足` +
+		`)`)
+
+	routerServerBackoffErrRe = regexp.MustCompile(`(?i)(` +
+		`api error:\s*(?:429|500|502|503|504|529)\b|` +
+		`unexpected status\s*(?:429|500|502|503|504|529)\b|` +
+		`(?:http(?:\s+error)?\s+|status(?:\s+code)?[\s:=]+)(?:429|500|502|503|504|529)\b|` +
+		`\b(?:429\s+too\s+many\s+requests|500\s+internal\s+server\s+error|502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout|529\s+overloaded)\b|` +
+		`rate.?limit(?:ed|_error|\s+exceeded|\s+reached)?\b|too\s+many\s+requests|retry-after|` +
+		`overloaded(?:_error)?\b|service[\s_-]+unavailable|\btemporarily\s+unavailable\b|bad[\s_-]+gateway|gateway[\s_-]+timeout|internal\s+server\s+error|` +
+		`connection\s+reset(?:\s+by\s+peer)?|\beconnreset\b|connection\s+refused|dial\s+tcp|no\s+such\s+host|network\s+is\s+unreachable|` +
+		`broken\s+pipe|unexpected\s+eof|tls\s+handshake\s+timeout|deadline[_\s]+exceeded|request\s+timed?\s*out|\btimed?\s*out\b|` +
+		`upstream\s+stream\s+error|stream\s+error|` +
+		`请求频率过高|触发限流|频率限制|网络连接|连接超时` +
+		`)`)
+
+	routerQuickTransientErrRe = regexp.MustCompile(`(?i)(` +
+		`cortex_step_status_cancell?ed|step_status_cancell?ed|` +
+		`expected\s+pending(?:\s+\w+){0,3}\s+step|` +
+		`agent\s+executor\s+error|executor\s+error|` +
+		`invalid\s+step\s+state|unexpected\s+step\s+status|step\s+already\s+completed|step\s+not\s+pending|` +
+		`(?:context|operation|request|turn|step|stream|execution|task)\s+cancell?ed|` +
+		`(?:code|status)\s*[:=]\s*cancell?ed|\bstatus\s+[a-z0-9_]*cancell?ed\b|\bcancell?ed\b|` +
+		`(?:request|operation|stream|turn|execution)\s+aborted|\berr_aborted\b|\babort\s*error\b|` +
+		`(?:turn|execution|step)\s+interrupted|` +
+		`操作被取消|请求已取消|执行被中断|已取消` +
+		`)`)
+
+	routerModelErrRe   = regexp.MustCompile(`(?i)(invalid model|unsupported model|unknown model|model not found|no models?\s+(?:available|configured)|模型不可用|不支持的模型)`)
+	routerContextErrRe = regexp.MustCompile(`(?i)(context\s+length\s+exceeded|maximum\s+context\s+length|prompt\s+is\s+too\s+long|input\s+is\s+too\s+long|too\s+many\s+tokens|request\s+too\s+large|上下文超限)`)
+	routerRegionErrRe  = regexp.MustCompile(`(?i)(region\s+is\s+not\s+supported|unsupported\s+region|not\s+available\s+in\s+your\s+(?:country|region)|country,\s*region,\s*or\s*territory\s+not\s+supported)`)
+)
+
+func classifyRouterTurnError(msg string) routerErrorClass {
+	s := strings.TrimSpace(msg)
+	if s == "" {
+		return routerErrServerTransient
+	}
+	if routerPermanentErrRe.MatchString(s) {
+		return routerErrPermanent
+	}
+	if routerServerBackoffErrRe.MatchString(s) {
+		return routerErrServerTransient
+	}
+	if routerQuickTransientErrRe.MatchString(s) {
+		return routerErrQuickTransient
+	}
+	return routerErrServerTransient
+}
+
+func classifyRouterErrorCode(detail string) string {
+	d := strings.ToLower(detail)
+	has := func(words ...string) bool {
+		for _, w := range words {
+			if strings.Contains(d, strings.ToLower(w)) {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case has("executable file not found", "command not found", "no such file or directory",
+		"enoent", "not installed", "isn't installed", "is not installed",
+		"没装", "未安装", "没有安装", "找不到命令", "无法找到该命令"):
+		return "not_installed"
+	case has("quota", "insufficient balance", "balance", "billing", "payment", "credit",
+		"out of credits", "usage limit", "spending limit", "daily limit", "weekly limit",
+		"monthly limit", "5-hour limit", "额度", "余额", "欠费", "账单", "充值", "配额"):
+		return "quota"
+	case has("429", "rate limit", "rate-limit", "too many requests", "retry-after",
+		"频率限制", "限流", "请求过于频繁", "触发频率", "请求次数过多"):
+		return "rate"
+	case has("unauthorized", "unauthenticated", "invalid api key", "invalid apikey",
+		"api key", "apikey", "credential", "credentials", "not logged in", "not signed in",
+		"please log in", "please login", "log in", "login", "sign in", "auth token",
+		"token expired", "token has expired", "reauth", "authentication", "auth failed",
+		"401", "403", "permission denied",
+		"登录", "登陆", "未登录", "凭据", "凭证", "认证", "授权", "过期", "失效", "重新登录"):
+		return "auth"
+	case has("network", "timeout", "timed out", "deadline exceeded", "connection refused",
+		"connection reset", "dial tcp", "no such host", "dns", "temporary failure in name resolution",
+		"network is unreachable", "connection",
+		"网络", "超时", "连接失败", "连接被拒绝", "无法连接", "断网", "域名解析"):
+		return "network"
+	default:
+		return "unknown"
+	}
+}
+
+func formatRouterErrorNotice(rawMsg string, class routerErrorClass, retries int) string {
+	code := classifyRouterErrorCode(rawMsg)
+	if class == routerErrPermanent {
+		switch {
+		case code == "not_installed":
+			return "Collie 当前配置的引擎未安装或不可用，请在顶部大脑配置里更换电脑或引擎"
+		case code == "quota":
+			return "Collie 当前引擎额度或余额已耗尽，请在顶部大脑配置里更换电脑或引擎"
+		case routerModelErrRe.MatchString(rawMsg):
+			return "Collie 当前配置的模型不可用，请在顶部大脑配置里更换模型或引擎"
+		case routerContextErrRe.MatchString(rawMsg):
+			return "Collie 当前会话上下文超出模型限制，可以发起交接或重启会话后再试"
+		case routerRegionErrRe.MatchString(rawMsg):
+			return "Collie 当前模型服务在当前网络地区不可用，请检查代理，或在顶部大脑配置里更换引擎"
+		case code == "auth":
+			return "Collie 当前引擎登录态或鉴权失效，请重新登录后再试，或在顶部大脑配置里更换引擎"
+		default:
+			return "Collie 当前请求被模型服务拒绝，请稍后再试，或在顶部大脑配置里切换模型或引擎"
+		}
+	}
+	if retries <= 0 {
+		retries = 1
+	}
+	if class == routerErrQuickTransient {
+		return fmt.Sprintf("Collie 刚才连续遇到执行中断，自动重试 %d 次后仍未恢复；可以再发一次消息，或在顶部大脑配置里换一个引擎", retries)
+	}
+	switch code {
+	case "rate":
+		return fmt.Sprintf("Collie 触发了模型频率限制，自动重试 %d 次后仍未恢复；可以稍后再试，或在顶部大脑配置里换一个引擎", retries)
+	case "network":
+		return fmt.Sprintf("Collie 连接模型服务超时或网络异常，自动重试 %d 次后仍未恢复；请检查网络或代理后再试", retries)
+	default:
+		return fmt.Sprintf("Collie 刚才遇到模型服务异常，自动重试 %d 次后仍未恢复；可以稍后再试，或在顶部大脑配置里换一个引擎", retries)
+	}
+}
 
 func (sp *Super) routerSettled(ctx context.Context, pane string) {
 	sp.mu.Lock()
@@ -421,7 +689,9 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 		sp.mu.Unlock()
 		return
 	}
+	wasChat := sp.routerAskedChat
 	sp.routerAskedAt = time.Time{}
+	sp.routerAskedChat = false
 	sp.lastRouter = nil
 	replied := false
 	for i := len(sp.st.Entries) - 1; i >= 0; i-- {
@@ -431,6 +701,7 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 		}
 		if e.Role == "collie" {
 			sp.routerRetries = 0
+			sp.cancelRouterRetryLocked()
 			replied = true
 			break
 		}
@@ -447,44 +718,32 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 	if err != nil {
 		return
 	}
-	lines := strings.Split(rr.Text, "\n")
-	start := 0
-	for i, l := range lines {
-		if strings.Contains(l, "collie reply") || strings.Contains(l, "yourself.") || strings.Contains(l, routerRetryMark) {
-			start = i + 1
-		}
-	}
-	for i := start; i < len(lines); i++ {
-		l := strings.TrimSpace(lines[i])
-		if l == "" || !agentErrRe.MatchString(l) {
-			continue
-		}
-		msg := l
-		for j := i + 1; j < len(lines) && j <= i+3; j++ {
-			next := strings.TrimSpace(lines[j])
-			if next == "" || strings.HasPrefix(next, "─") || strings.HasPrefix(next, "✻") || strings.HasPrefix(next, "Error ID") {
-				break
-			}
-			msg += " " + next
-		}
-		if r := []rune(msg); len(r) > 240 {
-			msg = string(r[:240]) + "…"
-		}
+	if msg := routerScreenError(rr.Text); msg != "" {
+		class := classifyRouterTurnError(msg)
 		sp.mu.Lock()
-		if n := sp.routerRetries; n < len(routerRetryWait) {
-			sp.routerRetries++
-			wait := routerRetryWait[n]
-			sp.addEntryLocked("event", mainThread, fmt.Sprintf("Collie 遇到 API 错误（%s），%s后自动重试", clip(msg, 80), waitText(wait)), "", "info")
-			sp.mu.Unlock()
-			go sp.retryRouter(wait, msg)
-			return
-		}
-		sp.routerRetries = 0
-		text := "Collie 出错了：" + msg + "（自动重试了 " + fmt.Sprint(len(routerRetryWait)) + " 次都没好；可以在顶部大脑配置里换一个电脑或 agent）"
-		for i := len(sp.st.Entries) - 1; i >= 0 && i >= len(sp.st.Entries)-6; i-- {
-			if e := sp.st.Entries[i]; e.Text == text && time.Since(e.At) < 10*time.Minute {
+		if class != routerErrPermanent {
+			waits := sp.routerRetryScheduleLocked(class)
+			if n := sp.routerRetries; n < len(waits) {
+				sp.routerRetries++
+				wait := waits[n]
+				log.Printf("router %s error (%d/%d), retrying silently in %s: %s", class.logLabel(), sp.routerRetries, len(waits), wait, msg)
+				sp.scheduleRouterRetryLocked(wait, wasChat)
 				sp.mu.Unlock()
 				return
+			}
+		}
+		attempts := sp.routerRetries
+		if class == routerErrPermanent {
+			attempts = 0
+		}
+		sp.routerRetries = 0
+		sp.cancelRouterRetryLocked()
+		log.Printf("router %s error surfaced (retries=%d): %s", class.logLabel(), attempts, msg)
+		text := formatRouterErrorNotice(msg, class, attempts)
+		for i := len(sp.st.Entries) - 1; i >= 0 && i >= len(sp.st.Entries)-6; i-- {
+			if e := sp.st.Entries[i]; e.Role == "event" && e.Ref == routerName && e.Tone == "error" && e.Text == text && time.Since(e.At) < 10*time.Minute {
+				sp.mu.Unlock()
+				return // same failure again; one notice is enough
 			}
 		}
 		sp.addEntryLocked("event", mainThread, text, routerName, "error")
@@ -493,37 +752,135 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 	}
 	sp.mu.Lock()
 	sp.routerRetries = 0
+	sp.cancelRouterRetryLocked()
 	sp.mu.Unlock()
 }
 
 var routerRetryWait = []time.Duration{20 * time.Second, time.Minute, 3 * time.Minute}
 
-const routerRetryMark = "[collie] Your last turn stopped"
+// routerQuickRetryWait: short retry delays for transient local cancellation or
+// executor state glitches that are not upstream rate-limits or outages.
+var routerQuickRetryWait = []time.Duration{2 * time.Second, 5 * time.Second}
 
-func waitText(d time.Duration) string {
-	if d < time.Minute {
-		return fmt.Sprintf("%d 秒", int(d.Seconds()))
+// routerRetryMark starts the retry prompt; the error scan reads from there.
+// The prompt deliberately omits raw error text so wrapped terminal lines never
+// self-trigger routerScreenError.
+const (
+	routerRetryMark   = "[collie] Your last turn stopped"
+	routerRetryPrompt = routerRetryMark + " after a temporary interruption. Carry on with what you were doing; the events you had are still yours to handle."
+)
+
+func (sp *Super) routerRetryScheduleLocked(class routerErrorClass) []time.Duration {
+	if class == routerErrQuickTransient {
+		if sp != nil && len(sp.routerQuickRetryWaits) > 0 {
+			return sp.routerQuickRetryWaits
+		}
+		return routerQuickRetryWait
 	}
-	return fmt.Sprintf("%d 分钟", int(d.Minutes()))
+	if sp != nil && len(sp.routerRetryWaits) > 0 {
+		return sp.routerRetryWaits
+	}
+	return routerRetryWait
 }
 
-func (sp *Super) retryRouter(wait time.Duration, msg string) {
-	time.Sleep(wait)
+func (sp *Super) cancelRouterRetryLocked() {
+	if sp == nil {
+		return
+	}
+	sp.routerRetryGen++
+	if sp.routerRetryTimer != nil {
+		sp.routerRetryTimer.Stop()
+		sp.routerRetryTimer = nil
+	}
+	wasRetrying := sp.routerRetrying
+	sp.routerRetrying = false
+	sp.routerRetryWasChat = false
+	sp.routerRetryNextAt = time.Time{}
+	if wasRetrying {
+		sp.wakeSubscribersLocked()
+	}
+}
+
+func (sp *Super) cancelRouterRetry() {
+	if sp == nil {
+		return
+	}
 	sp.mu.Lock()
-	busy := !sp.routerAskedAt.IsZero() || sp.routerLaunching
+	sp.cancelRouterRetryLocked()
 	sp.mu.Unlock()
+}
+
+func (sp *Super) scheduleRouterRetryLocked(wait time.Duration, wasChat bool) {
+	if wait < 0 {
+		wait = 0
+	}
+	sp.routerRetryGen++
+	gen := sp.routerRetryGen
+	if sp.routerRetryTimer != nil {
+		sp.routerRetryTimer.Stop()
+	}
+	sp.routerRetrying = true
+	sp.routerRetryWasChat = wasChat
+	sp.routerRetryNextAt = time.Now().Add(wait)
+	sp.routerRetryTimer = time.AfterFunc(wait, func() {
+		sp.runRouterRetry(gen, wasChat)
+	})
+	sp.wakeSubscribersLocked()
+}
+
+// runRouterRetry nudges Collie to carry on after a transient error, unless
+// another turn, reply, or restart has already superseded it.
+func (sp *Super) runRouterRetry(gen uint64, wasChat bool) {
+	sp.mu.Lock()
+	if sp.routerRetryGen != gen {
+		sp.mu.Unlock()
+		return
+	}
+	sp.routerRetryTimer = nil
+	sp.routerRetryNextAt = time.Time{}
+	busy := !sp.routerAskedAt.IsZero() || sp.routerLaunching
 	if busy {
+		sp.routerRetrying = false
+		sp.routerRetryWasChat = false
+		sp.wakeSubscribersLocked()
+		sp.mu.Unlock()
+		return
+	}
+	srv := sp.s
+	sp.mu.Unlock()
+
+	if srv == nil || srv.herdr == nil {
+		sp.mu.Lock()
+		if sp.routerRetryGen == gen {
+			sp.routerRetrying = false
+			sp.routerRetryWasChat = false
+			sp.wakeSubscribersLocked()
+		}
+		sp.mu.Unlock()
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := sp.s.herdr.Prompt(ctx, routerName, routerRetryMark+" on an error from your model's API ("+msg+"). It may have passed: carry on with what you were doing; the events you had are still yours to handle."); err != nil {
+	if err := srv.herdr.Prompt(ctx, routerName, routerRetryPrompt); err != nil {
 		log.Printf("router retry: %v", err)
+		sp.mu.Lock()
+		if sp.routerRetryGen == gen {
+			sp.routerRetrying = false
+			sp.routerRetryWasChat = false
+			sp.wakeSubscribersLocked()
+		}
+		sp.mu.Unlock()
 		return
 	}
 	sp.mu.Lock()
-	if sp.routerAskedAt.IsZero() {
-		sp.routerAskedAt = time.Now()
+	if sp.routerRetryGen == gen {
+		sp.routerRetrying = false
+		sp.routerRetryWasChat = false
+		if sp.routerAskedAt.IsZero() {
+			sp.routerAskedAt = time.Now()
+			sp.routerAskedChat = wasChat
+		}
+		sp.wakeSubscribersLocked()
 	}
 	sp.mu.Unlock()
 }

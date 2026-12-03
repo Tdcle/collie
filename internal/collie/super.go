@@ -41,9 +41,17 @@ type Super struct {
 	rereadTrig          *Trigger // the pending "re-read ROUTER.md", if any
 	routerLaunchAt      time.Time
 	routerFresh         bool
-	routerAskedAt       time.Time // last delivery to the router not yet followed by a reply or check
-	routerRetries       int       // turns in a row that ended on an API error, each retried
-	routerNudged        bool      // the watchdog interrupted this turn once already
+	routerAskedAt         time.Time       // last delivery to the router not yet followed by a reply or check
+	routerAskedChat       bool            // true when the active router turn includes a human chat message
+	routerRetries         int             // turns in a row that ended on a retryable error
+	routerRetryGen        uint64          // monotonic token guarding scheduled router retry timers
+	routerRetryTimer      *time.Timer     // pending automatic retry timer for the router
+	routerRetrying        bool            // true while waiting on a silent automatic router retry
+	routerRetryWasChat    bool            // whether the failed turn being retried was a human chat turn
+	routerRetryNextAt     time.Time       // scheduled fire time of the active router retry timer
+	routerRetryWaits      []time.Duration // optional test override for router API retry waits
+	routerQuickRetryWaits []time.Duration // optional test override for router quick-retry waits
+	routerNudged          bool            // the watchdog interrupted this turn once already
 	routerUsage         ctxUsage
 	// The model and effort the running router was launched with (unknown after a hub restart).
 	routerRun     *[2]string
@@ -374,6 +382,8 @@ func (sp *Super) ReplyWithInterim(thread, text, reID string, options []string, c
 		e.Interim = true
 	}
 	sp.routerStep = ""
+	sp.routerRetries = 0
+	sp.cancelRouterRetryLocked()
 	sp.mu.Unlock()
 	var warn string
 	if strings.TrimSpace(reID) != "" && re == nil {
@@ -773,8 +783,26 @@ func (sp *Super) tick(parent context.Context) {
 		return
 	}
 
-	// 4. Deliver batches to free sessions.
-	for target, list := range deliveries {
+	// 4. Deliver batches to free sessions (deliver human router messages first so
+	// slow remote worker RPCs never add latency ahead of chat:main replies).
+	targets := make([]string, 0, len(deliveries))
+	for target := range deliveries {
+		targets = append(targets, target)
+	}
+	routerHasHuman := len(fromHuman(deliveries[routerName])) > 0
+	sort.Slice(targets, func(i, j int) bool {
+		if routerHasHuman {
+			if targets[i] == routerName {
+				return true
+			}
+			if targets[j] == routerName {
+				return false
+			}
+		}
+		return targets[i] < targets[j]
+	})
+	for _, target := range targets {
+		list := deliveries[target]
 		if target == routerName && (routerLaunching || sp.handingOver() || sp.dreaming()) {
 			continue
 		}
@@ -833,6 +861,77 @@ func fromHuman(list []*Trigger) []*Trigger {
 	return out
 }
 
+const (
+	routerTriggerPrioHumanMain  = 0
+	routerTriggerPrioHumanOther = 1
+	routerTriggerPrioNormal     = 2
+	routerTriggerPrioLow        = 3
+
+	routerLowPrioDeferMaxAge = 3 * time.Minute
+	maxDeliverBatchSize      = 20
+)
+
+func isWorkerTurnFinishedTrigger(t *Trigger) bool {
+	if t == nil || t.Source != "worker" {
+		return false
+	}
+	if t.From != "" && strings.HasPrefix(t.Text, "worker "+t.From+" finished a turn.") {
+		return true
+	}
+	return strings.HasPrefix(t.Text, "worker ") && strings.Contains(firstLine(t.Text), " finished a turn.")
+}
+
+func routerTriggerPriority(t *Trigger) int {
+	if t == nil {
+		return routerTriggerPrioLow
+	}
+	if t.Source == "chat" {
+		if t.Thread == "" || t.Thread == mainThread {
+			return routerTriggerPrioHumanMain
+		}
+		return routerTriggerPrioHumanOther
+	}
+	if t.Action == "candidate" || t.Source == "timer" || isWorkerTurnFinishedTrigger(t) {
+		return routerTriggerPrioLow
+	}
+	return routerTriggerPrioNormal
+}
+
+// routerBatchForDelivery orders queued router triggers by priority (human chat:main
+// first, then other human chat, then urgent/actionable events such as worker reports,
+// BLOCKED, exits and system notices, and finally low-priority background pings) before
+// applying the batch size cap. When human chat is present, fresh low-priority pings
+// stay queued for the next turn so short human replies never wait behind noisy pings,
+// while aged pings (>= routerLowPrioDeferMaxAge) are promoted after human messages to
+// guarantee zero starvation.
+func routerBatchForDelivery(list []*Trigger, now time.Time, maxBatch int) []*Trigger {
+	if len(list) == 0 {
+		return nil
+	}
+	hasHuman := len(fromHuman(list)) > 0
+	out := make([]*Trigger, 0, len(list))
+	for _, t := range list {
+		if t == nil {
+			continue
+		}
+		if hasHuman && routerTriggerPriority(t) == routerTriggerPrioLow && (t.At.IsZero() || now.Sub(t.At) < routerLowPrioDeferMaxAge) {
+			continue
+		}
+		out = append(out, t)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		pi, pj := routerTriggerPriority(out[i]), routerTriggerPriority(out[j])
+		if pi != pj {
+			return pi < pj
+		}
+		return out[i].At.Before(out[j].At)
+	})
+	if maxBatch > 0 && len(out) > maxBatch {
+		out = out[:maxBatch]
+	}
+	return out
+}
+
 func (sp *Super) rerouteToRouter(target string, list []*Trigger) {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
@@ -863,9 +962,17 @@ func replace(list []string, from, to string) []string {
 	return out
 }
 
-// deliver submits all pending triggers for one session as a single prompt.
+// deliver submits pending triggers for one session as a single prompt.
 func (sp *Super) deliver(ctx context.Context, target string, list []*Trigger) {
-	sort.Slice(list, func(i, j int) bool { return list[i].At.Before(list[j].At) })
+	if target == routerName {
+		list = routerBatchForDelivery(list, time.Now(), maxDeliverBatchSize)
+	} else {
+		list = append([]*Trigger(nil), list...)
+		sort.SliceStable(list, func(i, j int) bool { return list[i].At.Before(list[j].At) })
+	}
+	if len(list) == 0 {
+		return
+	}
 	sp.mu.Lock()
 	fresh := target == routerName && sp.routerFresh
 	var firstBrief string
@@ -884,8 +991,8 @@ func (sp *Super) deliver(ctx context.Context, target string, list []*Trigger) {
 		copy(list[1:i+1], list[:i])
 		list[0] = brief
 	}
-	if len(list) > 20 {
-		list = list[:20]
+	if len(list) > maxDeliverBatchSize {
+		list = list[:maxDeliverBatchSize]
 	}
 
 	var b strings.Builder
@@ -956,9 +1063,13 @@ func (sp *Super) deliver(ctx context.Context, target string, list []*Trigger) {
 	}
 	if target == routerName {
 		sp.routerStep = ""
+		sp.cancelRouterRetryLocked()
 		if sp.routerAskedAt.IsZero() {
 			sp.routerAskedAt = time.Now()
+			sp.routerAskedChat = len(fromHuman(list)) > 0
 			sp.lastRouter = nil
+		} else if len(fromHuman(list)) > 0 {
+			sp.routerAskedChat = true
 		}
 		for _, t := range list {
 			if !slices.Contains(sp.lastRouter, t) {
