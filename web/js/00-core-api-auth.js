@@ -269,6 +269,12 @@
 
   // ───────────────────────────── auth
   function showLogin() {
+    if (liveEvRetryTimer) { clearTimeout(liveEvRetryTimer); liveEvRetryTimer = 0; }
+    if (liveEv) {
+      const prev = liveEv;
+      liveEv = null;
+      try { prev.close(); } catch {}
+    }
     $("#app").hidden = true;
     $("#login").hidden = false;
     setTimeout(() => $("#login-token").focus(), 50);
@@ -376,17 +382,104 @@
   let view = null;     // "collie" | "auto" | "pane" | null
   let current = null;  // pane id when view === "pane"
 
+  const SSE_ZOMBIE_MS = 35000;
+  const SSE_FOCUS_STALE_MS = 20000;
+  const SSE_RECOVER_THROTTLE_MS = 3000;
+  const SSE_BURST_COALESCE_MS = 500;
+  const esOpenState = () => (typeof EventSource?.OPEN === "number" ? EventSource.OPEN : 1);
+  const esClosedState = () => (typeof EventSource?.CLOSED === "number" ? EventSource.CLOSED : 2);
+  const isLoginVisible = () => $("#login")?.hidden === false;
+
+  let liveEv = null;
+  let liveEvRetryTimer = 0;
+  let liveBooted = false;
+  let lastSSEActivityAt = 0;
+  let lastHiddenAt = 0;
+  let lastSSERecoverAt = 0;
+  let sseWatchdogTimer = 0;
+  let sseReconcileInFlight = null;
+
+  function reconcileLiveSnapshot() {
+    if (sseReconcileInFlight || !liveBooted || isLoginVisible()) return sseReconcileInFlight;
+    sseReconcileInFlight = (async () => {
+      try {
+        const [nextSup, nextState] = await Promise.all([
+          api("/api/super").catch(() => null),
+          api("/api/state").catch(() => null),
+        ]);
+        if (isLoginVisible()) return;
+        let changed = false;
+        if (nextSup) {
+          sup = normSup(nextSup);
+          changed = true;
+        }
+        if (nextState) {
+          localState = nextState;
+          const next = mergedState();
+          notifyTransitions(next);
+          state = next;
+          changed = true;
+        }
+        if (changed) {
+          renderSide();
+          if (view === "pane") renderHead();
+          if (view === "collie") renderSuper();
+        }
+        loadExternal();
+      } finally {
+        sseReconcileInFlight = null;
+      }
+    })();
+    return sseReconcileInFlight;
+  }
+
+  function recoverSSE(reason, { force = false } = {}) {
+    if (!liveBooted || isLoginVisible()) return false;
+    const now = Date.now();
+    if (!force && now - lastSSERecoverAt < SSE_RECOVER_THROTTLE_MS) return false;
+    // Coalesce rapid resume event bursts (pageshow + visibilitychange + focus + online)
+    // so only a single SSE connection is created.
+    if (now - lastSSERecoverAt < SSE_BURST_COALESCE_MS) return false;
+    lastSSERecoverAt = now;
+    connect();
+    reconcileLiveSnapshot();
+    return true;
+  }
+
+  function ensureSSEWatchdog() {
+    if (sseWatchdogTimer) return;
+    sseWatchdogTimer = setInterval(() => {
+      if (document.hidden || !liveBooted || isLoginVisible()) return;
+      const evDead = !liveEv || liveEv.readyState === esClosedState();
+      const evZombie = lastSSEActivityAt > 0 && (Date.now() - lastSSEActivityAt) > SSE_ZOMBIE_MS;
+      if (evDead || evZombie) {
+        recoverSSE("watchdog", { force: true });
+      }
+    }, 15000);
+  }
+
   function connect() {
-    liveEv?.close();
+    if (liveEvRetryTimer) { clearTimeout(liveEvRetryTimer); liveEvRetryTimer = 0; }
+    if (liveEv) {
+      const prev = liveEv;
+      liveEv = null;
+      try { prev.close(); } catch {}
+    }
     const ev = new EventSource("/api/events");
+    const touchSSE = () => {
+      if (ev !== liveEv) return false;
+      lastSSEActivityAt = Date.now();
+      return true;
+    };
+    ev.addEventListener("ping", () => { touchSSE(); });
     ev.addEventListener("super", (e) => {
-      if (ev !== liveEv) return;
+      if (!touchSSE()) return;
       sup = normSup(JSON.parse(e.data));
       renderSide();
       if (view === "collie") renderSuper();
     });
     ev.addEventListener("state", (e) => {
-      if (ev !== liveEv) return;
+      if (!touchSSE()) return;
       localState = JSON.parse(e.data);
       const next = mergedState();
       notifyTransitions(next);
@@ -395,7 +488,12 @@
       if (view === "pane") renderHead();
       if (view === "collie") renderSuper();
     });
-    ev.onopen = () => $("#conn").className = "conn on";
+    ev.onopen = () => {
+      if (ev !== liveEv) return;
+      lastSSEActivityAt = Date.now();
+      $("#conn").className = "conn on";
+      if (view === "collie") renderSuper();
+    };
     ev.onerror = async () => {
       if (ev !== liveEv) return;
       $("#conn").className = "conn off";
@@ -403,14 +501,64 @@
       try { await api("/api/session"); } catch {}
       // A restart can answer with an error status, which closes the stream
       // for good; open a new one or the page silently goes stale.
-      if (ev.readyState === EventSource.CLOSED && liveEv === ev) setTimeout(() => { if (liveEv === ev) connect(); }, 2000);
+      if (ev.readyState === esClosedState() && liveEv === ev && !liveEvRetryTimer) {
+        liveEvRetryTimer = setTimeout(() => {
+          liveEvRetryTimer = 0;
+          if (liveEv === ev && !isLoginVisible()) connect();
+        }, 2000);
+      }
     };
     liveEv = ev;
+    liveBooted = true;
+    lastSSEActivityAt = Date.now();
+    ensureSSEWatchdog();
   }
-  let liveEv = null;
+
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && liveEv?.readyState === EventSource.CLOSED) connect();
-    if (!document.hidden) loadExternal();
+    if (document.hidden) {
+      lastHiddenAt = Date.now();
+      return;
+    }
+    const now = Date.now();
+    const hiddenMs = lastHiddenAt > 0 ? (now - lastHiddenAt) : 0;
+    lastHiddenAt = 0;
+    loadExternal();
+    if (!liveBooted || isLoginVisible()) return;
+    const quietMs = lastSSEActivityAt > 0 ? (now - lastSSEActivityAt) : 0;
+    const evNotOpen = !liveEv || liveEv.readyState !== esOpenState();
+    const evStale = evNotOpen || hiddenMs >= SSE_FOCUS_STALE_MS || quietMs >= SSE_FOCUS_STALE_MS;
+    if (evStale) {
+      recoverSSE("visible");
+    }
+  });
+  addEventListener("pageshow", (e) => {
+    if (!liveBooted || isLoginVisible()) return;
+    if (e?.persisted) {
+      // Unconditionally recycle liveEv on bfcache restore: mobile WebKit/CriOS
+      // can report readyState === OPEN on a dead half-open TCP socket.
+      recoverSSE("pageshow", { force: true });
+      return;
+    }
+    if (document.hidden) return;
+    const quietMs = lastSSEActivityAt > 0 ? (Date.now() - lastSSEActivityAt) : 0;
+    const evNotOpen = !liveEv || liveEv.readyState !== esOpenState();
+    if (evNotOpen || quietMs >= SSE_FOCUS_STALE_MS) {
+      recoverSSE("pageshow");
+    }
+  });
+  addEventListener("online", () => {
+    if (!liveBooted || isLoginVisible()) return;
+    // Unconditionally recycle liveEv on network transitions (Wi-Fi <-> cellular).
+    recoverSSE("online", { force: true });
+  });
+  addEventListener("focus", () => {
+    if (document.hidden || !liveBooted || isLoginVisible()) return;
+    const now = Date.now();
+    const evNotOpen = !liveEv || liveEv.readyState !== esOpenState();
+    const evQuiet = lastSSEActivityAt > 0 && (now - lastSSEActivityAt) >= SSE_FOCUS_STALE_MS;
+    if (evNotOpen || evQuiet) {
+      recoverSSE("focus");
+    }
   });
 
   // A finished agent you have open here has been seen: the hub then shows

@@ -67,8 +67,12 @@ function runScenario(authed, initHash = "#/collie?quotas=1") {
     matchMedia: () => ({ matches: false, addEventListener() {} }),
     MutationObserver: class { observe() {} },
     EventSource: class {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSED = 2;
+      constructor() { this.readyState = 1; }
       addEventListener(name, fn) { if (name === "super") onSuper = fn; }
-      close() {}
+      close() { this.readyState = 2; }
     },
     Event: class { constructor(t) { this.type = t; } },
     dispatchEvent() {},
@@ -351,4 +355,409 @@ for (const [model, value] of [["claude-opus", "17.4%"], ["unknown", ""], ["gemin
   auth.updateRouter({ alive: true, status: "idle", kind: "agy", machine: "mac", model });
   if (pill.textContent !== value || pill.hidden !== !value) throw new Error("Wrong quota after switch to " + model);
 }
-console.log("Frontend runtime smoke test passed (login + #/collie + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas).");
+// 4. Named SSE ping heartbeat + foreground/zombie recovery + de1d819 receipts + de08d54 --opt inline focus & IME preservation.
+async function runSSERecoveryTests() {
+  const RealDate = Date;
+  let nowMs = 1_800_000_000_000;
+  class FakeDate extends RealDate {
+    constructor(...args) { super(...(args.length ? args : [nowMs])); }
+    static now() { return nowMs; }
+  }
+
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const elListeners = new Map();
+  const intervals = [];
+  const esList = [];
+  let superFetchCount = 0;
+  let stateFetchCount = 0;
+
+  const isoAt = (offsetMs = 0) => new RealDate(nowMs + offsetMs).toISOString();
+  let superSnapshot = {
+    router: { alive: true, status: "idle", kind: "agy", model: "gemini-4-neon", machine: "mac" },
+    queued: 1,
+    queued_router: 1,
+    delivery: { u1: "queued" },
+    entries: [
+      { id: "u1", role: "user", text: "请核对 SSE 心跳恢复", at: isoAt(-60000) },
+      { id: "e2", role: "collie", text: "是否继续执行？", options: ["继续执行", "先停一下"], at: isoAt(-30000) },
+    ],
+    pending: [{ id: "e2", at: isoAt(-30000), summary: "是否继续执行？", options: ["继续执行", "先停一下"] }],
+    workers: [],
+  };
+
+  // Minimal DOM node with child list links so patchSuperAroundActiveInline executes for real.
+  function makeNode(tag = "div", id = "") {
+    const node = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      id,
+      hidden: true,
+      value: "",
+      textContent: "",
+      _innerHTML: "",
+      title: "",
+      href: "",
+      open: false,
+      disabled: false,
+      className: "",
+      dataset: {},
+      style: { setProperty() {} },
+      _classes: new Set(),
+      classList: {
+        add(...cs) { cs.forEach((c) => node._classes.add(c)); },
+        remove(...cs) { cs.forEach((c) => node._classes.delete(c)); },
+        toggle(c, force) {
+          const on = force === undefined ? !node._classes.has(c) : Boolean(force);
+          if (on) node._classes.add(c); else node._classes.delete(c);
+          return on;
+        },
+        contains(c) { return node._classes.has(c); },
+      },
+      _children: [],
+      get children() { return this._children; },
+      get childElementCount() { return this._children.length; },
+      get firstChild() { return this._children[0] || null; },
+      get nextSibling() {
+        if (!this.parentElement?._children) return null;
+        const i = this.parentElement._children.indexOf(this);
+        return i >= 0 && i + 1 < this.parentElement._children.length ? this.parentElement._children[i + 1] : null;
+      },
+      get outerHTML() { return this._outerHTML || `<${tag} id="${this.id}">${this._innerHTML}</${tag}>`; },
+      get innerHTML() { return this._innerHTML; },
+      set innerHTML(v) {
+        this._innerHTML = String(v ?? "");
+        this._children = [];
+        // Parse top-level markers used by patchSuperAroundActiveInline in tests.
+        const rowRe = /<div class="(?:mine|say|time-sep|event)[^"]*"[\s\S]*?(?=<div class="(?:mine|say|time-sep|event)|$)/g;
+        let m;
+        while ((m = rowRe.exec(this._innerHTML))) {
+          const chunk = m[0];
+          const row = makeNode("div");
+          row._outerHTML = chunk;
+          row._innerHTML = chunk;
+          row.parentElement = this;
+          row.parentNode = this;
+          const decMatch = /data-decision="([^"]+)"/.exec(chunk);
+          if (decMatch) {
+            row._decisionId = decMatch[1];
+            const dec = makeNode("div");
+            dec.dataset.decision = decMatch[1];
+            dec.parentElement = row;
+            dec.parentNode = row;
+            if (chunk.includes("decision-wrap is-receded") || chunk.includes("is-receded")) dec.classList.add("is-receded");
+            const inp = makeNode("input");
+            inp.dataset.inlineInput = decMatch[1];
+            inp.parentElement = dec;
+            inp.parentNode = dec;
+            row._decEl = dec;
+            row._inlineInp = inp;
+          }
+          this._children.push(row);
+        }
+      },
+      scrollTop: 0, scrollHeight: 600, clientHeight: 600, offsetWidth: 260,
+      selectedOptions: [],
+      addEventListener(ev, fn) {
+        const k = `${this.id}:${ev}`;
+        if (!elListeners.has(k)) elListeners.set(k, []);
+        elListeners.get(k).push(fn);
+      },
+      removeEventListener() {},
+      append(...nodes) { for (const n of nodes) this.appendChild(n); },
+      appendChild(n) {
+        if (!n || typeof n !== "object") return n;
+        n.remove?.();
+        n.parentElement = this;
+        n.parentNode = this;
+        this._children.push(n);
+        return n;
+      },
+      insertBefore(n, ref) {
+        if (!n || typeof n !== "object") return n;
+        n.remove?.();
+        n.parentElement = this;
+        n.parentNode = this;
+        const idx = this._children.indexOf(ref);
+        if (idx >= 0) this._children.splice(idx, 0, n);
+        else this._children.push(n);
+        return n;
+      },
+      after() {},
+      remove() {
+        const p = this.parentElement;
+        if (p?._children) {
+          const i = p._children.indexOf(this);
+          if (i >= 0) p._children.splice(i, 1);
+        }
+        this.parentElement = null;
+        this.parentNode = null;
+      },
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      insertAdjacentHTML() {},
+      setAttribute() {}, removeAttribute() {},
+      focus() { ctx.document.activeElement = this; },
+      select() {}, click() {}, scrollTo() {},
+      getBoundingClientRect() { return { left: 0, top: 100, right: 900, bottom: 140, width: 80, height: 32 }; },
+      querySelector(sel) {
+        const mDec = /^\.decision-wrap\[data-decision="([^"]+)"\]$/.exec(sel);
+        if (mDec) {
+          const r = this._children.find((c) => c._decisionId === mDec[1]);
+          return r?._decEl || null;
+        }
+        const mInp = /input\[data-inline-input="([^"]+)"\]/.exec(sel);
+        if (mInp) {
+          const r = this._children.find((c) => c._decisionId === mInp[1]);
+          return r?._inlineInp || null;
+        }
+        if (sel === ".reply-opts" || sel === ".reply-inline-send") return null;
+        return getEl(sel);
+      },
+      querySelectorAll(sel) {
+        if (sel === "input[data-inline-input]") {
+          return this._children.map((c) => c._inlineInp).filter(Boolean);
+        }
+        return [];
+      },
+      closest(sel) {
+        if (sel === "input[data-inline-input]" && this.dataset?.inlineInput) return this;
+        return null;
+      },
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+    };
+    node.parentElement = node;
+    node.parentNode = node;
+    return node;
+  }
+
+  const els = new Map();
+  const getEl = (s) => {
+    if (!els.has(s)) els.set(s, makeNode("div", s));
+    return els.get(s);
+  };
+
+  class MockEventSource {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSED = 2;
+    constructor(url) {
+      this.url = url;
+      this.readyState = MockEventSource.OPEN;
+      this.closed = false;
+      this._listeners = new Map();
+      this.onopen = null;
+      this.onerror = null;
+      esList.push(this);
+    }
+    addEventListener(name, fn) {
+      if (!this._listeners.has(name)) this._listeners.set(name, []);
+      this._listeners.get(name).push(fn);
+    }
+    emit(name, data) {
+      for (const fn of (this._listeners.get(name) || [])) fn({ data });
+    }
+    close() {
+      this.closed = true;
+      this.readyState = MockEventSource.CLOSED;
+    }
+  }
+
+  const ctx = {
+    console,
+    Date: FakeDate,
+    setTimeout: (fn) => { Promise.resolve().then(fn); return 1; },
+    clearTimeout() {},
+    setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
+    clearInterval() {},
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    cancelAnimationFrame() {},
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, CSS: { escape: (s) => s },
+    innerWidth: 1280, innerHeight: 800, isSecureContext: true,
+    navigator: { platform: "MacIntel", userAgent: "iPhone", clipboard: { writeText: async () => {} } },
+    localStorage: { getItem: () => null, setItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    location: {
+      href: "https://101.200.80.58/#/collie",
+      origin: "https://101.200.80.58",
+      pathname: "/",
+      search: "",
+      hash: "#/collie",
+      hostname: "101.200.80.58",
+      protocol: "https:",
+      replace(h) { this.hash = h; },
+      reload() {},
+    },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    MutationObserver: class { observe() {} },
+    EventSource: MockEventSource,
+    Event: class { constructor(t) { this.type = t; } },
+    dispatchEvent() {},
+    addEventListener(ev, fn) {
+      if (!winListeners.has(ev)) winListeners.set(ev, []);
+      winListeners.get(ev).push(fn);
+    },
+    document: {
+      hidden: false, title: "Collie", body: makeNode("body", "body"), documentElement: makeNode("html", "html"), activeElement: null,
+      hasFocus: () => true,
+      getElementById: (id) => getEl("#" + id),
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      createElement: (t) => makeNode(t),
+      addEventListener(ev, fn) {
+        if (!docListeners.has(ev)) docListeners.set(ev, []);
+        docListeners.get(ev).push(fn);
+      },
+    },
+    fetch: async (u) => {
+      const s = String(u);
+      if (s.includes("/api/super") && !s.includes("/api/super/")) {
+        superFetchCount++;
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => JSON.parse(JSON.stringify(superSnapshot)) };
+      }
+      if (s.includes("/api/state")) {
+        stateFetchCount++;
+        return {
+          ok: true, status: 200, headers: { get: () => "" },
+          json: async () => ({ ok: true, machines: [{ id: "mac", name: "Mac", os: "darwin/arm64", online: true, agents: ["codex"] }], agents: [], shells: [], projects: [], session_meta: {} }),
+        };
+      }
+      return {
+        ok: true, status: 200, headers: { get: () => "" },
+        json: async () => ({ ok: true, sessions: [], hubs: [], results: [], machines: [] }),
+      };
+    },
+  };
+  ctx.window = ctx;
+  ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+  vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+  vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+  vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+  const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
+  const appJS = '/* Collie — web console + super-agent for herdr. No build step, no framework. */\n(() => {\n  "use strict";\n'
+    + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
+    + "})();\n";
+  vm.runInContext(appJS, ctx, { filename: "web/app.js" });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const fireDoc = (ev, payload = {}) => { for (const fn of (docListeners.get(ev) || [])) fn(payload); };
+  const fireWin = (ev, payload = {}) => { for (const fn of (winListeners.get(ev) || [])) fn(payload); };
+  const runWatchdog = () => { for (const it of intervals) if (it.ms === 15000) it.fn(); };
+
+  if (esList.length !== 1) throw new Error(`Expected 1 initial SSE connection, got ${esList.length}`);
+  const es0 = esList[0];
+
+  // 4a. Named `ping` refreshes activity timestamp and prevents false watchdog reconnect.
+  nowMs += 25000;
+  es0.emit("ping", "{}");
+  nowMs += 20000; // 45s since connect, only 20s since ping (< 35s threshold)
+  runWatchdog();
+  if (esList.length !== 1 || es0.closed) {
+    throw new Error("Expected named SSE ping event to refresh lastSSEActivityAt and prevent zombie reconnect");
+  }
+
+  // 4b. de1d819 send receipt & queue state + de08d54 --opt inline focus & IME preservation across zombie SSE recovery.
+  const threadEl = getEl("#super-thread");
+  if (!threadEl.innerHTML.includes("Hub 已收件 · 排队中")) {
+    throw new Error("Expected de1d819 queued receipt to render before SSE drop");
+  }
+  // Open inline input on e2, focus it, and enter Chinese IME composition.
+  const toggleBtn = { dataset: { toggleInline: "e2" } };
+  for (const fn of (elListeners.get("#super-thread:click") || [])) {
+    await fn({ preventDefault() {}, target: { closest: (s) => s === "[data-toggle-inline]" ? toggleBtn : null } });
+  }
+  const activeInp = threadEl.querySelector('input[data-inline-input="e2"]');
+  if (!activeInp) throw new Error("Expected live inline decision input for e2 in #super-thread");
+  activeInp.focus();
+  activeInp.value = "先只跑息肉";
+  for (const fn of (elListeners.get("#super-thread:compositionstart") || [])) {
+    fn({ target: activeInp });
+  }
+
+  // Simulate error drop -> receipt shows · 等待同步, then fake-online zombie socket (readyState still OPEN, silent > 35s).
+  es0.readyState = MockEventSource.OPEN;
+  await es0.onerror();
+  if (getEl("#conn").className !== "conn off") {
+    throw new Error("Expected #conn to turn off on SSE error");
+  }
+  // Next snapshot after recovery delivers u1 and adds a new Collie note (forcing DOM patch around active inline row).
+  superSnapshot = {
+    ...superSnapshot,
+    queued: 0,
+    queued_router: 0,
+    delivery: { u1: "delivered" },
+    entries: [
+      ...superSnapshot.entries,
+      { id: "e3", role: "event", tone: "info", text: "心跳恢复后补齐的轨迹", at: isoAt() },
+    ],
+  };
+  const prevSupFetches = superFetchCount;
+  const prevStateFetches = stateFetchCount;
+
+  nowMs += 36000; // > 35s silent while readyState is still OPEN (fake-online zombie)
+  runWatchdog();
+  await new Promise((r) => setTimeout(r, 30));
+
+  if (!es0.closed || esList.length !== 2) {
+    throw new Error(`Expected watchdog to close zombie OPEN SSE and create 1 new connection (closed=${es0.closed}, count=${esList.length})`);
+  }
+  if (superFetchCount <= prevSupFetches || stateFetchCount <= prevStateFetches) {
+    throw new Error("Expected SSE recovery to reconcile /api/super and /api/state snapshots");
+  }
+  const es1 = esList[1];
+  es1.onopen?.();
+  if (getEl("#conn").className !== "conn on") {
+    throw new Error("Expected #conn to restore to on after new SSE onopen");
+  }
+  // Verify de08d54: active inline input was preserved in place with focus & IME value intact!
+  if (ctx.document.activeElement !== activeInp || activeInp.value !== "先只跑息肉" || !threadEl.contains(activeInp)) {
+    throw new Error("Regression (de08d54): SSE reconnect + snapshot reconciliation disrupted active --opt inline input focus or IME value");
+  }
+  // Verify de1d819: u1 receipt updated cleanly without · 等待同步 once connected!
+  const beforeRowsHTML = threadEl._children.map((c) => c.outerHTML).join("");
+  if (!beforeRowsHTML.includes("已交给 Collie") || beforeRowsHTML.includes("等待同步")) {
+    throw new Error("Regression (de1d819): expected reconciled delivery receipt '已交给 Collie' without '等待同步' after SSE recovery");
+  }
+
+  // 4c. Mobile foreground resume burst (pageshow persisted + visibilitychange + focus + online within 20ms)
+  //     must coalesce into a SINGLE new SSE connection and close the previous one.
+  nowMs += 5000;
+  fireWin("pageshow", { persisted: true });
+  nowMs += 5;
+  ctx.document.hidden = false;
+  fireDoc("visibilitychange");
+  nowMs += 5;
+  fireWin("focus");
+  nowMs += 5;
+  fireWin("online");
+  await new Promise((r) => setTimeout(r, 30));
+  if (!es1.closed || esList.length !== 3) {
+    throw new Error(`Expected burst-coalesced single SSE reconnect on pageshow+visibility+focus+online, got count=${esList.length}`);
+  }
+
+  // 4d. Returning from background after >= 20s triggers stale foreground recovery.
+  const es2 = esList[2];
+  nowMs += 4000;
+  ctx.document.hidden = true;
+  fireDoc("visibilitychange");
+  nowMs += 25000;
+  ctx.document.hidden = false;
+  fireDoc("visibilitychange");
+  await new Promise((r) => setTimeout(r, 30));
+  if (!es2.closed || esList.length !== 4) {
+    throw new Error(`Expected visibilitychange after 25s background to recycle stale SSE, got count=${esList.length}`);
+  }
+}
+
+await runSSERecoveryTests();
+console.log("Frontend runtime smoke test passed (login + #/collie + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54).");

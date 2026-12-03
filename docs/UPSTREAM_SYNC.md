@@ -26,7 +26,8 @@
 
 | 模块 / 能力 | 上游参考 | 状态 | 本地 Commit | Win 适配与自研备注 |
 | :--- | :--- | :--- | :--- | :--- |
-| **运行中 Worker 连续缺席判定与无名 pane 核对** | `e1fd1c8` (`v0.3.33`，仅 Worker 生命周期部分) | 已移植 (P1) | `fix(super): debounce worker exits on confirmed machine snapshots` | 保留 `49fd27f` 的首轮保护；只统计所属节点成功返回的快照，连续 3 次缺席才通知退出，找回即清零。按含机器后缀的 pane ID 核对归属、agent、workspace、会话与 Windows 路径；只有目录等弱证据时保留待发消息。显式停止与休眠 GC 走原有独立流程。 |
+| **命名 SSE `ping` 心跳 + 前台/静默假在线自动恢复** | `5eb412c` (`v0.3.33`，仅 SSE 心跳与前端重连部分) | 已移植 (P2) | `fix(sse): emit named ping heartbeat and recover stale foreground streams` | `server.go` 的 `sseWriter.comment()` 改为发送命名 `event: ping\ndata: {}\n\n`（覆盖全部 SSE 端点）；`web/js/00-core-api-auth.js` 追踪最后一次 SSE 活动时间（含 `ping`/`super`/`state`/`onopen`），通过 15s watchdog（35s 静默判定假在线）以及 `visibilitychange`/`pageshow`/`focus`/`online` 主动安全关闭旧连接并重建单一 `EventSource`（带 3s 节流与 500ms 突发合并防并发重复连接），恢复后防重入补齐 `/api/super` + `/api/state` 快照，完整兼容 `de1d819` 发送回执与 `de08d54` `--opt` 行内输入焦点/中文 IME 保护。 |
+| **运行中 Worker 连续缺席判定与无名 pane 核对** | `e1fd1c8` (`v0.3.33`，仅 Worker 生命周期部分) | 已移植 (P1) | `e6d66d7` | 保留 `49fd27f` 的首轮保护；只统计所属节点成功返回的快照，连续 3 次缺席才通知退出，找回即清零。按含机器后缀的 pane ID 核对归属、agent、workspace、会话与 Windows 路径；只有目录等弱证据时保留待发消息。显式停止与休眠 GC 走原有独立流程。 |
 | **零构建前端虚拟合并** | `web/bundle.go`、`web/embed.go` (`v0.3.35`) | 已完成 (Phase 0) | `eb5d0ab` | 拆分为 7 个 JS + 6 个 CSS 语义模块，保留 Alpine Slate 风格与 `scripts/check-web.mjs` 冒烟测试，无 `vendor/` 与 `avatars/` |
 | **配额采集超时分层与失败保底缓存** | `quota.go` 采集调度思想 (`v0.3.35`) | 已完成 (Phase 0) | `9300745` | 与自研 `RetrieveUserQuotaSummary` 共享配额池合并收口；`agy` 40s / `codex` 35s / `claude` 15s；瞬态失败保留 2h 内 `stale` 快照不刷白；Windows `codex app-server` 超时经 `stopProcess` (`taskkill /T /F`) 清理防孤儿进程 |
 | **Codex 主脑启动就绪校验 + 退役 Gemini CLI** | 自研 (`fe91135`) | 已完成 (Phase 0) | `df02518` | `brain_start.go` 启动就绪检查；聚焦 Claude Code / Codex / Antigravity 三大主力 |

@@ -1102,4 +1102,4 @@ func (s *sseWriter) send(event string, data []byte) error {
 	return nil
 }
 
-func (s *sseWriter) comment() { fmt.Fprint(s.w, ": ping\n\n"); s.f.Flush() }
+func (s *sseWriter) comment() { fmt.Fprint(s.w, "event: ping\ndata: {}\n\n"); s.f.Flush() }
