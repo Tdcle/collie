@@ -132,6 +132,10 @@ func progressHash(screen string) string {
 // ---------------------------------------------------------------- outbox & notifications
 
 func (sp *Super) queueNotifyLocked(role, text, tone string, re *Quote, check bool, opts ...string) {
+	sp.queueNotifyEntryLocked("", role, text, tone, re, check, opts...)
+}
+
+func (sp *Super) queueNotifyEntryLocked(entryID, role, text, tone string, re *Quote, check bool, opts ...string) {
 	if sp.st.Settings.NotifyWebhook == "" && !sp.st.Settings.NotifyLark {
 		return
 	}
@@ -141,29 +145,59 @@ func (sp *Super) queueNotifyLocked(role, text, tone string, re *Quote, check boo
 	hash := "/#/collie"
 	btnLabel := "打开 Collie 对话"
 	needsYou := tone == "blocked" || len(opts) > 0 || check
+	topic, workerLabel := "", ""
+	external := false
 	if re != nil && re.Worker != "" {
-		if w := sp.st.Workers[re.Worker]; w != nil && w.PaneID != "" && !w.Ended {
-			hash = "/#/p/" + url.PathEscape(w.PaneID)
-			if tone == "blocked" {
-				btnLabel = "前往处理待确认提问"
-			} else {
-				btnLabel = "打开该任务会话"
+		if w := sp.st.Workers[re.Worker]; w != nil {
+			topic = w.Topic
+			workerLabel = w.Label
+			if w.PaneID != "" && !w.Ended {
+				hash = "/#/p/" + url.PathEscape(w.PaneID)
+				if tone == "blocked" {
+					btnLabel = "前往处理待确认提问"
+				} else {
+					btnLabel = "打开该任务会话"
+				}
 			}
 		}
 	} else if needsYou {
 		btnLabel = "前往处理确认"
 	}
-	sp.notifyBuf = append(sp.notifyBuf, notice{tone: tone, text: text, re: re, options: opts, check: check, hash: hash, btnLabel: btnLabel})
+	if role == "collie" && len(sp.lastRouter) > 0 {
+		for _, t := range sp.lastRouter {
+			if t != nil && strings.HasPrefix(t.Source, "webhook:") {
+				external = true
+				break
+			}
+		}
+	}
+	sp.notifyBuf = append(sp.notifyBuf, notice{
+		entryID:     entryID,
+		tone:        tone,
+		text:        text,
+		re:          re,
+		options:     opts,
+		check:       check,
+		topic:       topic,
+		workerLabel: workerLabel,
+		hash:        hash,
+		btnLabel:    btnLabel,
+		external:    external,
+	})
 }
 
 type notice struct {
-	tone, text string
-	re         *Quote
-	options    []string
-	check      bool
-	title      string
-	hash       string
-	btnLabel   string
+	entryID     string
+	tone, text  string
+	re          *Quote
+	options     []string
+	check       bool
+	title       string
+	topic       string
+	workerLabel string
+	hash        string
+	btnLabel    string
+	external    bool // true when triggered by an external source (webhook/non-Web), exempting 75s Web-active suppression
 }
 
 func (q *Quote) line() string {
@@ -253,6 +287,7 @@ func (sp *Super) Dismiss(id string) {
 	if id == "" {
 		return
 	}
+	now := time.Now()
 	sp.mu.Lock()
 	if sp.st.Dismissed == nil {
 		sp.st.Dismissed = map[string]bool{}
@@ -260,6 +295,13 @@ func (sp *Super) Dismiss(id string) {
 	changed := !sp.st.Dismissed[id]
 	if changed {
 		sp.st.Dismissed[id] = true
+		for _, e := range sp.st.Entries {
+			if e != nil && e.ID == id && e.Pick == nil {
+				e.Pick = &DecisionPick{State: PickStateDismissed, At: now}
+				break
+			}
+		}
+		sp.dropNotifyBufLocked(map[string]bool{id: true})
 		sp.changed()
 	}
 	hasDB := sp.db != nil
@@ -271,58 +313,7 @@ func (sp *Super) Dismiss(id string) {
 
 // pendingLocked computes unanswered --opt and --check Collie messages in chat:main.
 func (sp *Super) pendingLocked(now time.Time) []PendingItem {
-	es := sp.st.Entries
-	var out []PendingItem
-	for i, e := range es {
-		if e.Role != "collie" || (e.Thread != "" && e.Thread != mainThread) || e.ID == "" {
-			continue
-		}
-		if len(e.Options) == 0 && !e.Check {
-			continue
-		}
-		if sp.st.Dismissed[e.ID] {
-			continue
-		}
-		if !now.IsZero() && !e.At.IsZero() && now.Sub(e.At) > pendingMaxAge {
-			continue
-		}
-		opts := cleanOptions(e.Options)
-		if len(opts) == 0 && !e.Check {
-			continue
-		}
-		resolved, otherCollie := false, false
-		for j := i + 1; j < len(es); j++ {
-			next := es[j]
-			if next.Thread != "" && next.Thread != mainThread {
-				continue
-			}
-			switch next.Role {
-			case "user":
-				reID := ""
-				if next.Re != nil {
-					reID = next.Re.Entry
-				}
-				if reID == e.ID || (reID == "" && !otherCollie) {
-					resolved = true
-				}
-			case "collie":
-				otherCollie = true
-			}
-			if resolved {
-				break
-			}
-		}
-		if !resolved {
-			out = append(out, PendingItem{
-				ID:      e.ID,
-				At:      e.At,
-				Summary: pendingSummary(e.Text, opts),
-				Options: opts,
-				Check:   len(opts) == 0 && e.Check,
-			})
-		}
-	}
-	return out
+	return sp.pendingForThreadLocked(mainThread, now)
 }
 
 var (
@@ -445,6 +436,22 @@ func (sp *Super) notifyBaseURLLocked() string {
 	return strings.TrimRight(sp.seenURL, "/")
 }
 
+// filterNoticesForDelivery applies the 75s Web-active suppression while
+// exempting notices triggered by external sources (n.external == true) so
+// webhook/external replies always reach Lark/Feishu even while the Web UI is open.
+func filterNoticesForDelivery(notices []notice, looking bool) []notice {
+	if !looking {
+		return notices
+	}
+	var kept []notice
+	for _, n := range notices {
+		if n.external {
+			kept = append(kept, n)
+		}
+	}
+	return kept
+}
+
 func (sp *Super) sendNotifications() {
 	sp.mu.Lock()
 	if len(sp.notifyBuf) == 0 || time.Since(sp.notifyAt) < 20*time.Second {
@@ -457,7 +464,8 @@ func (sp *Super) sendNotifications() {
 	base := sp.notifyBaseURLLocked()
 	sp.notifyBuf, sp.notifyAt = nil, time.Now()
 	sp.mu.Unlock()
-	if looking {
+	notices = filterNoticesForDelivery(notices, looking)
+	if len(notices) == 0 {
 		return
 	}
 	if toLark {

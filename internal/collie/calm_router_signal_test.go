@@ -60,7 +60,11 @@ func newMockHerdrEnv(t *testing.T, panes []mockHerdrPane) (*Server, *Super, *moc
 	if err != nil {
 		t.Fatalf("newSuper: %v", err)
 	}
-	t.Cleanup(func() { sp.db.Close() })
+	t.Cleanup(func() {
+		sp.cancelRouterRetry()
+		sp.cancelAllWorkerRetries()
+		sp.db.Close()
+	})
 	srv.sup = sp
 	return srv, sp, mock
 }

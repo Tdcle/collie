@@ -349,7 +349,7 @@ func (sp *Super) addEntryFullLocked(role, thread, text, ref, tone string, re *Qu
 	e := &Entry{ID: sp.st.nextID("e"), Role: role, Thread: thread, Text: text, At: time.Now(), Ref: ref, Tone: tone, Re: re, Options: opts, Check: check}
 	sp.st.Entries = append(sp.st.Entries, e)
 	if role == "collie" || tone == "blocked" || tone == "error" {
-		sp.queueNotifyLocked(role, text, tone, re, check, opts...)
+		sp.queueNotifyEntryLocked(e.ID, role, text, tone, re, check, opts...)
 	}
 	sp.changed()
 	return e
@@ -390,6 +390,9 @@ func (sp *Super) ReplyWithInterim(thread, text, reID string, options []string, c
 	e := sp.addEntryFullLocked("collie", thread, text, "", "", re, opts, check && len(opts) == 0)
 	if interim && len(opts) == 0 && !e.Check {
 		e.Interim = true
+	}
+	if len(e.Options) > 0 {
+		sp.supersedeDuplicatesOnWriteLocked(e)
 	}
 	sp.routerStep = ""
 	sp.routerRetries = 0

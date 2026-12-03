@@ -29,6 +29,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("POST /api/super/say", s.superSay)
 	api("POST /api/super/reply", s.superReply)
 	api("POST /api/super/dismiss", s.superDismiss)
+	api("POST /api/super/dismiss-all", s.superDismissAll)
 	api("POST /api/super/spawn", s.superSpawn)
 	api("POST /api/super/send", s.superSend)
 	api("OPTIONS /api/super/send", func(w http.ResponseWriter, r *http.Request) {
@@ -281,6 +282,7 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 	sp.mu.Lock()
 	re := sp.collieQuoteLocked(body.Re)
 	e := sp.addEntryReLocked("user", mainThread, body.Text, "", "", re)
+	sp.resolvePendingOnUserMessageLocked(e)
 	text := body.Text
 	if re != nil { // which of your messages they mean: Collie need not guess
 		text = "[In reply to what you said earlier: \"" + clip(re.Text, 300) + "\"]\n" + text
@@ -442,6 +444,15 @@ func (s *Server) superDismiss(w http.ResponseWriter, r *http.Request) {
 	}
 	s.sup.Dismiss(id)
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) superDismissAll(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Thread string `json:"thread,omitempty"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	ids := s.sup.DismissAll(body.Thread)
+	writeJSON(w, 200, map[string]any{"ok": true, "dismissed": ids})
 }
 
 // replyLen is a reply's length as people read it: each Chinese/Japanese/Korean

@@ -70,6 +70,24 @@ type Worker struct {
 	// Session is its agent's conversation id, kept after it stops so a later
 	// `spawn --resume` can carry on where it left off.
 	Session string `json:"session,omitempty"`
+	Topic   string `json:"topic,omitempty"`
+	Label   string `json:"label,omitempty"`
+}
+
+const (
+	PickStatePicked     = "picked"
+	PickStateCustom     = "custom"
+	PickStateDismissed  = "dismissed"
+	PickStateSuperseded = "superseded"
+	PickStateReceded    = "receded"
+)
+
+// DecisionPick records how a pending --opt or --check entry was resolved.
+type DecisionPick struct {
+	State  string    `json:"state"`            // picked | custom | dismissed | superseded | receded
+	Choice string    `json:"choice,omitempty"` // matched option label when state == "picked"
+	At     time.Time `json:"at"`
+	By     string    `json:"by,omitempty"` // resolving entry ID (user reply or newer superseding card)
 }
 
 // Entry is one line of the human-facing super-agent conversation.
@@ -81,6 +99,7 @@ type Entry struct {
 	At     time.Time `json:"at"`
 	Ref    string    `json:"ref,omitempty"`
 	Tone   string    `json:"tone,omitempty"` // event flavour: spawn | done | blocked | info | error
+	Topic  string    `json:"topic,omitempty"`
 	// What a reply is about, when Collie said (collie reply --re): copied at
 	// the time, so it still reads right after the original is trimmed away.
 	Re *Quote `json:"re,omitempty"`
@@ -90,6 +109,8 @@ type Entry struct {
 	Check bool `json:"check,omitempty"`
 	// Marked by Collie (--interim) for brief dispatch/progress updates that fold once the final summary lands.
 	Interim bool `json:"interim,omitempty"`
+	// DecisionPick records how an --opt or --check card left pending.
+	Pick *DecisionPick `json:"pick,omitempty"`
 }
 
 // A Quote is what a reply answers: a message of yours, a worker's work, a timer.

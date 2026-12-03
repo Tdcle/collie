@@ -105,6 +105,7 @@ func TestWorkerErrorRetryAndQuotaHealthSuppression(t *testing.T) {
 		// Seed hubQuotaState marking codex on local hub as exhausted.
 		hubQuotaState.Lock()
 		prevMap := hubQuotaState.lastMap
+		prevAt := hubQuotaState.at
 		if hubQuotaState.lastMap == nil {
 			hubQuotaState.lastMap = map[string]MachineQuota{}
 		}
@@ -113,10 +114,12 @@ func TestWorkerErrorRetryAndQuotaHealthSuppression(t *testing.T) {
 				{Kind: "codex", Status: "exhausted", Note: "0% remaining"},
 			},
 		}
+		hubQuotaState.at = time.Now()
 		hubQuotaState.Unlock()
 		t.Cleanup(func() {
 			hubQuotaState.Lock()
 			hubQuotaState.lastMap = prevMap
+			hubQuotaState.at = prevAt
 			hubQuotaState.Unlock()
 		})
 		_ = srv

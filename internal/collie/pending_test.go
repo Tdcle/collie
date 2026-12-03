@@ -99,14 +99,14 @@ func TestPendingResolutionDismissAndPersistence(t *testing.T) {
 		t.Fatalf("expected 2 pending items [e1, e2], got %#v", pend)
 	}
 
-	// 3. Unquoted user message right after e2 resolves e2, while e1 stays pending
-	// because another collie message (e2) intervened!
+	// 3. Quoted user reply to e2 (--check) resolves e2, while e1 stays pending.
 	sp.mu.Lock()
-	sp.addEntryLocked("user", mainThread, "方案没问题，继续", "", "")
+	u := sp.addEntryReLocked("user", mainThread, "方案没问题，继续", "", "", &Quote{Entry: e2.ID, Who: "Collie", Text: e2.Text})
+	sp.resolvePendingOnUserMessageLocked(u)
 	pend = sp.pendingLocked(time.Now())
 	sp.mu.Unlock()
 	if len(pend) != 1 || pend[0].ID != e1.ID {
-		t.Fatalf("expected only e1 pending after unquoted user reply to e2, got %#v", pend)
+		t.Fatalf("expected only e1 pending after quoted user reply to e2, got %#v", pend)
 	}
 
 	// 4. Dismissing e1 persists across reload from SQLite.
@@ -175,7 +175,7 @@ func TestLarkCardNeedsYouWithOptions(t *testing.T) {
 		btnLabel: "前往处理确认",
 	}}
 	card := larkCard(ns, "https://101.200.80.58")
-	if !strings.Contains(card, `"template":"orange"`) || !strings.Contains(card, "Collie · 需要你") || !strings.Contains(card, "「停掉」") {
+	if !strings.Contains(card, `"template":"orange"`) || !strings.Contains(card, `"title":{"content":"需要你"`) || !strings.Contains(card, `"subtitle":{"content":"要先停掉测试容器吗？"`) || !strings.Contains(card, "「停掉」") {
 		t.Fatalf("unexpected larkCard output: %s", card)
 	}
 }
