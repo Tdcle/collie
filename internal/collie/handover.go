@@ -147,7 +147,7 @@ This turn is for the files alone: edit them, then stop. Your next session handle
 	if machine != "" {
 		_, _ = sp.pushRouterToNode(ctx, machine)
 	}
-	if err := sp.s.herdr.Prompt(ctx, routerName, prompt); err != nil {
+	if err := sp.s.herdr.Prompt(ctx, a.Pane, prompt); err != nil {
 		log.Printf("handover prompt: %v", err)
 		return
 	}

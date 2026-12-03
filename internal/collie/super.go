@@ -586,6 +586,7 @@ func (w *Worker) observedStatus(raw string) string {
 func (sp *Super) tick(parent context.Context) {
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
+	snapshotAt := time.Now()
 	live, ok := sp.liveAgents(ctx)
 	if !ok {
 		return // herdr unavailable; keep everything queued
@@ -639,8 +640,13 @@ func (sp *Super) tick(parent context.Context) {
 			continue
 		}
 		a, alive := live[w.Name]
-		if w.FirstTurn == "queued" && w.PaneID == "" && (!alive || a.Kind == "") {
-			continue // startAgent is still opening the pane
+		if !alive || a.Kind == "" {
+			// A new remote pane can appear as a bare shell while its CLI loads.
+			// A snapshot taken before spawn cannot establish a subsequent exit.
+			if snapshotAt.Before(w.CreatedAt) || (w.FirstTurn == "queued" &&
+				(w.PaneID == "" || now.Sub(w.CreatedAt) < 45*time.Second)) {
+				continue
+			}
 		}
 		if !alive {
 			if sp.isWorkerGCClosingLocked(w.Name) {
@@ -928,6 +934,9 @@ func (sp *Super) tick(parent context.Context) {
 			}
 			continue
 		}
+		if a.Kind == "" {
+			continue
+		}
 		if target == routerName && a.Status == "blocked" {
 			sp.trustOwnDir(ctx, a.Pane)
 		}
@@ -948,7 +957,7 @@ func (sp *Super) tick(parent context.Context) {
 				continue
 			}
 		}
-		sp.deliver(ctx, target, list)
+		sp.deliver(ctx, target, a.Pane, list)
 	}
 
 	if a, ok := live[routerName]; ok && (a.Status == "done" || a.Status == "idle") {
@@ -1077,7 +1086,7 @@ func replace(list []string, from, to string) []string {
 }
 
 // deliver submits pending triggers for one session as a single prompt.
-func (sp *Super) deliver(ctx context.Context, target string, list []*Trigger) {
+func (sp *Super) deliver(ctx context.Context, target, pane string, list []*Trigger) {
 	if target == routerName {
 		list = routerBatchForDelivery(list, time.Now(), maxDeliverBatchSize)
 	} else {
@@ -1140,11 +1149,9 @@ func (sp *Super) deliver(ctx context.Context, target string, list []*Trigger) {
 			b.WriteString(indent(text, "  "))
 			b.WriteString("\n")
 		}
-		if pane := sp.s.herdr.paneOfName(ctx, routerName); pane != "" {
-			if _, m := split(pane); m != "" {
-				sp.writeMessages()
-				_, _ = sp.pushRouterToNode(ctx, m)
-			}
+		if _, m := split(pane); m != "" {
+			sp.writeMessages()
+			_, _ = sp.pushRouterToNode(ctx, m)
 		}
 		b.WriteString("\nReply via `collie reply` (`--interim` for brief dispatch/progress acks). IMPORTANT: For any substantive answer, explanation, or result report, DO NOT output flat plain-text walls — pass rich Markdown via `collie reply - <<'EOF'`: highlight core conclusions & key numbers with `**bold**`, separate sections with `###` headings or `- ` bullet points, and ALWAYS format multi-row comparisons as standard GFM tables (`| 列1 | 列2 |` + `|---|---|`, using ASCII `|`, never bare `｜`).")
 	} else {
@@ -1161,7 +1168,7 @@ func (sp *Super) deliver(ctx context.Context, target string, list []*Trigger) {
 		}
 	}
 
-	err := sp.s.herdr.Prompt(ctx, target, b.String())
+	err := sp.s.herdr.Prompt(ctx, pane, b.String())
 	var he *HerdrError
 	if err != nil && errors.As(err, &he) && (he.Code == "agent_blocked" || he.Code == "agent_not_ready") {
 		return

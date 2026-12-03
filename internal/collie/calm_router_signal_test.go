@@ -389,6 +389,34 @@ func TestRouterBatchForDeliveryPriorityAndAntiStarvation(t *testing.T) {
 	})
 }
 
+func TestWorkerFailureReachesSelectedRouterWithDuplicateName(t *testing.T) {
+	panes := []mockHerdrPane{{name: routerName, paneID: "w0:p0", wsID: "w0", kind: "codex", status: "idle"}}
+	srv, sp, hub := newMockHerdrEnv(t, panes)
+	win, _, node := newMockHerdrEnv(t, panes)
+	srv.herdr.attach(&Machine{ID: "win", Name: "Win", Online: true, conn: win.herdr.local.conn})
+	trigger := sp.Ingest("worker", mainThread, "check", "worker check failed to start", "", routerName, "check")
+	sp.tick(context.Background())
+	if trigger.Status != "delivered" || len(hub.prompts) != 1 || len(node.prompts) != 0 {
+		t.Fatalf("status=%q hub prompts=%d node prompts=%d", trigger.Status, len(hub.prompts), len(node.prompts))
+	}
+}
+
+func TestWorkerMissingDuringColdStart(t *testing.T) {
+	_, sp, mock := newMockHerdrEnv(t, []mockHerdrPane{{name: routerName, paneID: "w0:p0", wsID: "w0", kind: "agy", status: "idle"}})
+	w := &Worker{Name: "cold", Kind: "agy", PaneID: "w1:p1", WorkspaceID: "w1", Status: "waiting",
+		CreatedAt: time.Now().Add(-12 * time.Second), FirstTurn: "queued", Thread: mainThread}
+	sp.st.Workers[w.Name] = w
+	sp.tick(context.Background())
+	if w.Ended || len(mock.closedWS) != 0 {
+		t.Fatal("closed worker before its CLI finished loading")
+	}
+	w.CreatedAt = time.Now().Add(-time.Minute)
+	sp.tick(context.Background())
+	if !w.Ended {
+		t.Fatal("missing worker survived the startup deadline")
+	}
+}
+
 func TestRouterTransientCancelSilentQuickRetry(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

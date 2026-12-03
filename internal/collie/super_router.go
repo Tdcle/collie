@@ -727,7 +727,7 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 				sp.routerRetries++
 				wait := waits[n]
 				log.Printf("router %s error (%d/%d), retrying silently in %s: %s", class.logLabel(), sp.routerRetries, len(waits), wait, msg)
-				sp.scheduleRouterRetryLocked(wait, wasChat)
+				sp.scheduleRouterRetryLocked(wait, wasChat, pane)
 				sp.mu.Unlock()
 				return
 			}
@@ -810,7 +810,7 @@ func (sp *Super) cancelRouterRetry() {
 	sp.mu.Unlock()
 }
 
-func (sp *Super) scheduleRouterRetryLocked(wait time.Duration, wasChat bool) {
+func (sp *Super) scheduleRouterRetryLocked(wait time.Duration, wasChat bool, pane string) {
 	if wait < 0 {
 		wait = 0
 	}
@@ -823,14 +823,14 @@ func (sp *Super) scheduleRouterRetryLocked(wait time.Duration, wasChat bool) {
 	sp.routerRetryWasChat = wasChat
 	sp.routerRetryNextAt = time.Now().Add(wait)
 	sp.routerRetryTimer = time.AfterFunc(wait, func() {
-		sp.runRouterRetry(gen, wasChat)
+		sp.runRouterRetry(gen, wasChat, pane)
 	})
 	sp.wakeSubscribersLocked()
 }
 
 // runRouterRetry nudges Collie to carry on after a transient error, unless
 // another turn, reply, or restart has already superseded it.
-func (sp *Super) runRouterRetry(gen uint64, wasChat bool) {
+func (sp *Super) runRouterRetry(gen uint64, wasChat bool, pane string) {
 	sp.mu.Lock()
 	if sp.routerRetryGen != gen {
 		sp.mu.Unlock()
@@ -861,7 +861,7 @@ func (sp *Super) runRouterRetry(gen uint64, wasChat bool) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := srv.herdr.Prompt(ctx, routerName, routerRetryPrompt); err != nil {
+	if err := srv.herdr.Prompt(ctx, pane, routerRetryPrompt); err != nil {
 		log.Printf("router retry: %v", err)
 		sp.mu.Lock()
 		if sp.routerRetryGen == gen {
