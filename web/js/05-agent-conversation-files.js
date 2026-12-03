@@ -1277,6 +1277,104 @@
   });
 
   // Minimal, safe Markdown: escape first, then add a little structure.
+  const ICON_STEP_DONE = '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6.2 5 8.7 9.5 3.6"/></svg>';
+  const ICON_STEP_ERR = '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 3.1v3.4"/><circle cx="6" cy="9" r=".8" fill="currentColor" stroke="none"/></svg>';
+  const CALLOUT_META = {
+    NOTE: { cls: "is-note", label: "说明", icon: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>' },
+    TIP: { cls: "is-tip", label: "提示", icon: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.2 1 2h6c0-.8.4-1.5 1-2A7 7 0 0 0 12 2Z"/></svg>' },
+    IMPORTANT: { cls: "is-important", label: "重要", icon: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M12 7.5v4M12 14.5h.01"/></svg>' },
+    WARNING: { cls: "is-warn", label: "注意", icon: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4 3 20h18L12 4Z"/><path d="M12 10v4.5M12 17.5h.01"/></svg>' },
+    CAUTION: { cls: "is-caution", label: "风险", icon: '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.86 2h8.28L22 7.86v8.28L16.14 22H7.86L2 16.14V7.86L7.86 2Z"/><path d="M12 8v5M12 16.5h.01"/></svg>' },
+  };
+  const DETAILS_OPEN_ATTR = `(?:\\s+open(?:\\s*=\\s*(?:&quot;(?:open)?&quot;|&#39;(?:open)?&#39;|open)?)?)?`;
+  const DETAILS_OPEN_RE = new RegExp(`^\\s*&lt;details(${DETAILS_OPEN_ATTR})\\s*&gt;(?:\\s*&lt;summary&gt;([\\s\\S]*?)&lt;\\/summary&gt;(?:\\s*(.*))?)?\\s*$`, "i");
+  const DETAILS_CLOSE_RE = /^\s*&lt;\/details&gt;\s*$/i;
+  const SUMMARY_LINE_RE = /^\s*&lt;summary&gt;([\s\S]*?)&lt;\/summary&gt;\s*$/i;
+  const DETAILS_INLINE_RE = new RegExp(`^\\s*&lt;details(${DETAILS_OPEN_ATTR})\\s*&gt;\\s*(?:&lt;summary&gt;([\\s\\S]*?)&lt;\\/summary&gt;)?\\s*([\\s\\S]*?)&lt;\\/details&gt;\\s*$`, "i");
+
+  function parseMetricsBlock(raw) {
+    const items = [];
+    for (const rawLine of String(raw || "").split("\n")) {
+      const line = rawLine.trim().replace(/^[-*•]\s+/, "").replace(/｜/g, "|");
+      if (!line) continue;
+      if (/^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$/.test(line)) continue;
+      let label = "", value = "", delta = "";
+      if (line.includes("|")) {
+        const parts = line.replace(/^\|/, "").replace(/\|$/, "").split(/(?<!\\)\|/).map((s) => s.trim().replace(/\\\|/g, "|"));
+        if (parts.length < 2) continue;
+        label = parts[0];
+        value = parts[1];
+        delta = parts.slice(2).filter(Boolean).join(" · ");
+      } else {
+        const cm = line.match(/^([^:：]+?)\s*[:：]\s*(.+)$/);
+        if (!cm) continue;
+        label = cm[1].trim();
+        value = cm[2].trim();
+      }
+      if (!label || !value) continue;
+      items.push({ label, value, delta });
+    }
+    return items.length ? items : null;
+  }
+  function classifyMetricDelta(delta) {
+    const d = String(delta || "").trim();
+    if (!d) return "";
+    if (/^(?:[+↑▲↗])/.test(d)) return "is-pos";
+    if (/^(?:[-−↓▼↘])/.test(d)) return "is-neg";
+    return "";
+  }
+  function renderMetricsBlock(raw) {
+    const items = parseMetricsBlock(raw);
+    if (!items) return "";
+    const n = items.length;
+    const cols = n <= 4 ? n : (n <= 6 ? 3 : 4);
+    const body = items.map((it) => {
+      const tone = classifyMetricDelta(it.delta);
+      const deltaHtml = it.delta
+        ? `<dd class="md-metric-delta${tone ? " " + tone : ""}">${esc(it.delta)}</dd>`
+        : "";
+      return `<div class="md-metric"><dt class="md-metric-label">${esc(it.label)}</dt><dd class="md-metric-val">${esc(it.value)}</dd>${deltaHtml}</div>`;
+    }).join("");
+    return `<div class="md-metrics" role="region" aria-label="核心指标" data-cols="${cols}" data-count="${n}"><dl class="md-metrics-grid">${body}</dl></div>`;
+  }
+  function parseStepsBlock(raw) {
+    const items = [];
+    for (const rawLine of String(raw || "").split("\n")) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const m = line.match(/^(?:(?:[-*•]|\d+[.)])\s+)?\[([xX~*! ])\]\s+(.+)$/);
+      if (!m) continue;
+      const sig = m[1];
+      const status = (sig === "x" || sig === "X") ? "done"
+        : (sig === "~" || sig === "*") ? "active"
+        : sig === "!" ? "error"
+        : "todo";
+      const rest = m[2].trim().replace(/｜/g, "|");
+      const parts = rest.split(/(?<!\\)\|/).map((s) => s.trim().replace(/\\\|/g, "|"));
+      const title = parts[0] || "";
+      const note = parts.slice(1).filter(Boolean).join(" · ");
+      if (!title) continue;
+      items.push({ status, title, note });
+    }
+    return items.length ? items : null;
+  }
+  function renderStepsBlock(raw, inlineFn = null) {
+    const items = parseStepsBlock(raw);
+    if (!items) return "";
+    const fmt = (s) => (typeof inlineFn === "function" ? inlineFn(esc(s)) : esc(s));
+    const statusLabel = { done: "已完成", active: "进行中", error: "阻塞或失败", todo: "待办" };
+    const lis = items.map((it) => {
+      const icon = it.status === "done"
+        ? ICON_STEP_DONE
+        : it.status === "error"
+          ? ICON_STEP_ERR
+          : '<span class="md-step-dot" aria-hidden="true"></span>';
+      const noteHtml = it.note ? `<div class="md-step-note">${fmt(it.note)}</div>` : "";
+      return `<li class="md-step is-${it.status}"><span class="md-step-node" role="img" aria-label="${esc(statusLabel[it.status])}">${icon}</span><div class="md-step-body"><div class="md-step-title">${fmt(it.title)}</div>${noteHtml}</div></li>`;
+    }).join("");
+    return `<ol class="md-steps" aria-label="执行步骤">${lis}</ol>`;
+  }
+
   const mdCache = new Map();
   function md(src) {
     const key = String(src || "");
@@ -1291,22 +1389,6 @@
   function mdRender(src) {
     const blocks = [];
     const inlineMath = [];
-    let text = String(src || "").replace(/[\u0000\u0001\u0003\u0004]/g, "").replace(/```([^\n`]*)\n([\s\S]*?)(```|$)/g, (_, lang, code) => {
-      const raw = code.replace(/\n$/, "");
-      const tag = (lang || "").trim().split(/\s+/)[0];
-      const detected = HL.detectCodeLang(lang, false);
-      const label = detected ? detected.label : (tag || "code");
-      const rendered = detected ? HL.highlightCode(raw, detected.id) : esc(raw);
-      blocks.push(`<div class="codeblock"><div class="code-bar"><span class="code-lang">${esc(label)}</span><button type="button" class="code-copy" data-copy-code>${ICON_COPY}<span>复制</span></button></div><pre><code${detected ? ` data-lang="${esc(detected.id)}"` : ""}>${rendered}</code></pre></div>`);
-      return `\u0000${blocks.length - 1}\u0000`;
-    });
-    text = MATH.extractMathSegments(
-      text,
-      (html) => blocks.push(html) - 1,
-      (html) => inlineMath.push(html) - 1,
-      ICON_COPY
-    );
-    text = esc(text);
     const URL_RE = /(?<![="'>\w\/])https?:\/\/[^\s<>"，。；：、！？）」』】（「『【]+/g;
     const trimBalancedURL = (raw) => {
       let u = raw, tail = "";
@@ -1402,10 +1484,39 @@
         })
         .replace(/\u0001(\d+)\u0001/g, (_, i) => spans[+i]);
     };
-    const out = [];
-    let list = null, para = [];
-    const flushPara = () => { if (para.length) { out.push(`<p>${para.map(inline).join("<br>")}</p>`); para = []; } };
-    const flushList = () => { if (list) { out.push(`<${list.tag}${list.start > 1 ? ` start="${list.start}"` : ""}>${list.items.map((x) => `<li>${inline(x)}</li>`).join("")}</${list.tag}>`); list = null; } };
+
+    let text = String(src || "").replace(/\r\n?/g, "\n").replace(/[\u0000\u0001\u0003\u0004]/g, "").replace(/```([^\n`]*)\n([\s\S]*?)(```|$)/g, (_, lang, code) => {
+      const raw = code.replace(/\n$/, "");
+      const tag = (lang || "").trim().split(/[\s{:]/)[0];
+      const fenceTag = tag.toLowerCase().replace(/^language-/, "");
+      if (fenceTag === "metrics" && raw.trim()) {
+        const mHtml = renderMetricsBlock(raw);
+        if (mHtml) {
+          blocks.push(mHtml);
+          return `\u0000${blocks.length - 1}\u0000`;
+        }
+      }
+      if (fenceTag === "steps" && raw.trim()) {
+        const sHtml = renderStepsBlock(raw, inline);
+        if (sHtml) {
+          blocks.push(sHtml);
+          return `\u0000${blocks.length - 1}\u0000`;
+        }
+      }
+      const detected = HL.detectCodeLang(lang, false);
+      const label = detected ? detected.label : (tag || "code");
+      const rendered = detected ? HL.highlightCode(raw, detected.id) : esc(raw);
+      blocks.push(`<div class="codeblock"><div class="code-bar"><span class="code-lang">${esc(label)}</span><button type="button" class="code-copy" data-copy-code>${ICON_COPY}<span>复制</span></button></div><pre><code${detected ? ` data-lang="${esc(detected.id)}"` : ""}>${rendered}</code></pre></div>`);
+      return `\u0000${blocks.length - 1}\u0000`;
+    });
+    text = MATH.extractMathSegments(
+      text,
+      (html) => blocks.push(html) - 1,
+      (html) => inlineMath.push(html) - 1,
+      ICON_COPY
+    );
+    text = esc(text);
+
     // A GFM table (with |---| separator) OR a compact pipe-delimited table
     // (ASCII `|` or fullwidth `｜`, >=2 aligned rows with matching column counts).
     const hasPipe = (row) => row.includes("|") || row.includes("｜");
@@ -1415,73 +1526,171 @@
       const nr = normPipes(row);
       return nr.includes("|") && /^\s*\|?\s*:?[-—–]{2,}:?\s*(\|\s*:?[-—–]{2,}:?\s*)*\|?\s*$/.test(nr) && /[-—–]/.test(nr);
     };
-    const isCompactTableRun = (startIdx) => {
-      const r0 = lines[startIdx];
-      if (!hasPipe(r0) || /^\s*(?:[-*•>]|```|\d+[.)]\s)/.test(r0)) return 0;
-      const c0 = cells(r0);
-      if (c0.length < 2 || c0.some((c) => !c || c.length > 72)) return 0;
-      let count = 1;
-      for (let k = startIdx + 1; k < lines.length; k++) {
-        const rk = lines[k];
-        if (!rk.trim() || !hasPipe(rk)) break;
-        const ck = cells(rk);
-        if (ck.length !== c0.length || ck.some((c) => c.length > 96)) break;
-        count++;
+    const renderQuoteBlock = (qLines, depth = 0) => {
+      const first = (qLines[0] || "").trim();
+      const cm = first.match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s+(.*))?$/i);
+      const groupParas = (arr) => {
+        const parts = [];
+        let cur = [];
+        for (const q of arr) {
+          if (!q.trim()) { if (cur.length) { parts.push(`<p>${cur.map(inline).join("<br>")}</p>`); cur = []; } }
+          else cur.push(q);
+        }
+        if (cur.length) parts.push(`<p>${cur.map(inline).join("<br>")}</p>`);
+        return parts.join("");
+      };
+      if (cm) {
+        const kind = cm[1].toUpperCase();
+        const meta = CALLOUT_META[kind] || CALLOUT_META.NOTE;
+        const customTitle = (cm[2] || "").trim();
+        const headHtml = customTitle ? inline(customTitle) : esc(meta.label);
+        let bodyStart = 1;
+        while (bodyStart < qLines.length && !qLines[bodyStart].trim()) bodyStart++;
+        const bodyLines = qLines.slice(bodyStart);
+        const bodyHtml = bodyLines.length
+          ? (depth < 3 ? parseBlockLines(bodyLines, depth + 1) : groupParas(bodyLines))
+          : "";
+        return `<div class="md-callout ${meta.cls}" data-callout="${kind.toLowerCase()}" role="note"><div class="md-callout-head">${meta.icon}<span>${headHtml}</span></div>${bodyHtml ? `<div class="md-callout-body">${bodyHtml}</div>` : ""}</div>`;
       }
-      return (c0.length >= 3 && count >= 2) || (c0.length === 2 && count >= 3) ? count : 0;
+      const inner = depth < 3 ? parseBlockLines(qLines, depth + 1) : groupParas(qLines);
+      return `<blockquote>${inner}</blockquote>`;
     };
-    const lines = text.split("\n");
-    for (let li = 0; li < lines.length; li++) {
-      const line = lines[li];
-      let m;
-      if (hasPipe(line) && li + 1 < lines.length && isSep(lines[li + 1])) {
-        flushPara(); flushList();
-        const head = cells(line);
-        const align = cells(lines[li + 1]).map((c) => c.endsWith(":") ? (c.startsWith(":") ? "center" : "right") : "");
-        const td = (tag, c, k) => `<${tag}${align[k] ? ` style="text-align:${align[k]}"` : ""}>${inline(c)}</${tag}>`;
-        let body = "";
-        li += 2;
-        while (li < lines.length && hasPipe(lines[li]) && lines[li].trim()) {
-          const r = cells(lines[li]);
-          body += `<tr>${head.map((_, k) => td("td", r[k] || "", k)).join("")}</tr>`;
-          li++;
+    const parseBlockLines = (lines, depth = 0) => {
+      const out = [];
+      let list = null, para = [];
+      const flushPara = () => { if (para.length) { out.push(`<p>${para.map(inline).join("<br>")}</p>`); para = []; } };
+      const flushList = () => { if (list) { out.push(`<${list.tag}${list.start > 1 ? ` start="${list.start}"` : ""}>${list.items.map((x) => `<li>${inline(x)}</li>`).join("")}</${list.tag}>`); list = null; } };
+      const isCompactTableRun = (startIdx) => {
+        const r0 = lines[startIdx];
+        if (!hasPipe(r0) || /^\s*(?:[-*•>]|```|\d+[.)]\s)/.test(r0)) return 0;
+        const c0 = cells(r0);
+        if (c0.length < 2 || c0.some((c) => !c || c.length > 72)) return 0;
+        let count = 1;
+        for (let k = startIdx + 1; k < lines.length; k++) {
+          const rk = lines[k];
+          if (!rk.trim() || !hasPipe(rk)) break;
+          const ck = cells(rk);
+          if (ck.length !== c0.length || ck.some((c) => c.length > 96)) break;
+          count++;
         }
-        li--;
-        out.push(`<div class="md-table"><table><thead><tr>${head.map((c, k) => td("th", c, k)).join("")}</tr></thead><tbody>${body}</tbody></table></div>`);
-        continue;
-      }
-      const compactRows = isCompactTableRun(li);
-      if (compactRows >= 2) {
-        flushPara(); flushList();
-        const head = cells(line);
-        const td = (tag, c) => `<${tag}>${inline(c)}</${tag}>`;
-        let body = "";
-        for (let k = 1; k < compactRows; k++) {
-          const r = cells(lines[li + k]);
-          body += `<tr>${head.map((_, colIdx) => td("td", r[colIdx] || "")).join("")}</tr>`;
+        return (c0.length >= 3 && count >= 2) || (c0.length === 2 && count >= 3) ? count : 0;
+      };
+      for (let li = 0; li < lines.length; li++) {
+        const line = lines[li];
+        let m;
+        // Safe whitelist <details>/<summary> (already HTML-escaped, zero extra attributes)
+        if (depth < 2 && (m = line.match(DETAILS_INLINE_RE))) {
+          flushPara(); flushList();
+          const isOpen = !!m[1];
+          const rawSum = (m[2] || "").trim().replace(/^#{1,6}\s+/, "");
+          const sumHtml = rawSum ? inline(rawSum) : "展开详情";
+          const innerBody = (m[3] || "").trim();
+          const bodyHtml = innerBody ? parseBlockLines([innerBody], depth + 1) : "";
+          out.push(`<details class="md-fold"${isOpen ? " open" : ""}><summary>${sumHtml}</summary><div class="md-fold-body">${bodyHtml}</div></details>`);
+          continue;
         }
-        li += compactRows - 1;
-        out.push(`<div class="md-table"><table><thead><tr>${head.map((c) => td("th", c)).join("")}</tr></thead><tbody>${body}</tbody></table></div>`);
-        continue;
+        if (depth < 2 && (m = line.match(DETAILS_OPEN_RE)) && !(m[3] || "").includes("&lt;/details&gt;")) {
+          const isOpen = !!m[1];
+          const inlineSum = m[2];
+          const inlineLead = (m[3] || "").trim();
+          let nest = 1, closeIdx = -1;
+          for (let j = li + 1; j < lines.length; j++) {
+            if (DETAILS_INLINE_RE.test(lines[j])) continue;
+            if (DETAILS_OPEN_RE.test(lines[j])) nest++;
+            else if (DETAILS_CLOSE_RE.test(lines[j])) {
+              nest--;
+              if (nest === 0) { closeIdx = j; break; }
+            }
+          }
+          if (closeIdx > li) {
+            flushPara(); flushList();
+            const innerLines = lines.slice(li + 1, closeIdx);
+            let sumHtml = "展开详情";
+            let bodyLines = innerLines;
+            if (inlineSum !== undefined) {
+              const rawSum = inlineSum.trim().replace(/^#{1,6}\s+/, "");
+              if (rawSum) sumHtml = inline(rawSum);
+              if (inlineLead) bodyLines = [inlineLead, ...innerLines];
+            } else {
+              let bodyStart = 0;
+              while (bodyStart < innerLines.length && !innerLines[bodyStart].trim()) bodyStart++;
+              if (bodyStart < innerLines.length) {
+                const sm = innerLines[bodyStart].match(SUMMARY_LINE_RE);
+                if (sm) {
+                  const rawSum = (sm[1] || "").trim().replace(/^#{1,6}\s+/, "");
+                  if (rawSum) sumHtml = inline(rawSum);
+                  bodyStart++;
+                }
+              }
+              bodyLines = innerLines.slice(bodyStart);
+            }
+            const bodyHtml = parseBlockLines(bodyLines, depth + 1);
+            out.push(`<details class="md-fold"${isOpen ? " open" : ""}><summary>${sumHtml}</summary><div class="md-fold-body">${bodyHtml}</div></details>`);
+            li = closeIdx;
+            continue;
+          }
+        }
+        if (hasPipe(line) && li + 1 < lines.length && isSep(lines[li + 1])) {
+          flushPara(); flushList();
+          const head = cells(line);
+          const align = cells(lines[li + 1]).map((c) => c.endsWith(":") ? (c.startsWith(":") ? "center" : "right") : "");
+          const td = (tag, c, k) => `<${tag}${align[k] ? ` style="text-align:${align[k]}"` : ""}>${inline(c)}</${tag}>`;
+          let body = "";
+          li += 2;
+          while (li < lines.length && hasPipe(lines[li]) && lines[li].trim()) {
+            const r = cells(lines[li]);
+            body += `<tr>${head.map((_, k) => td("td", r[k] || "", k)).join("")}</tr>`;
+            li++;
+          }
+          li--;
+          out.push(`<div class="md-table"><table><thead><tr>${head.map((c, k) => td("th", c, k)).join("")}</tr></thead><tbody>${body}</tbody></table></div>`);
+          continue;
+        }
+        const compactRows = isCompactTableRun(li);
+        if (compactRows >= 2) {
+          flushPara(); flushList();
+          const head = cells(line);
+          const td = (tag, c) => `<${tag}>${inline(c)}</${tag}>`;
+          let body = "";
+          for (let k = 1; k < compactRows; k++) {
+            const r = cells(lines[li + k]);
+            body += `<tr>${head.map((_, colIdx) => td("td", r[colIdx] || "")).join("")}</tr>`;
+          }
+          li += compactRows - 1;
+          out.push(`<div class="md-table"><table><thead><tr>${head.map((c) => td("th", c)).join("")}</tr></thead><tbody>${body}</tbody></table></div>`);
+          continue;
+        }
+        if (/^\u0000\d+\u0000$/.test(line.trim())) { flushPara(); flushList(); out.push(line.trim()); continue; }
+        if (/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) { flushPara(); flushList(); out.push("<hr>"); continue; }
+        if ((m = line.match(/^(#{1,4})\s+(.*)$/))) { flushPara(); flushList(); const h = Math.min(m[1].length + 1, 4); out.push(`<h${h}>${inline(m[2])}</h${h}>`); continue; }
+        if ((m = line.match(/^\s*[-*•]\s+(.*)$/)) || (m = line.match(/^\s*\d+[.)]\s+(.*)$/))) {
+          const tag = /^\s*\d/.test(line) ? "ol" : "ul";
+          flushPara();
+          // "2." after a few bullets carries on the numbering, as the agent wrote it.
+          if (!list || list.tag !== tag) { flushList(); list = { tag, items: [], start: parseInt(line) || 1 }; }
+          list.items.push(m[1]);
+          continue;
+        }
+        if ((m = line.match(/^&gt;\s?(.*)$/))) {
+          flushPara(); flushList();
+          const qLines = [m[1]];
+          while (li + 1 < lines.length) {
+            const qm = lines[li + 1].match(/^&gt;\s?(.*)$/);
+            if (!qm) break;
+            qLines.push(qm[1]);
+            li++;
+          }
+          out.push(renderQuoteBlock(qLines, depth));
+          continue;
+        }
+        if (!line.trim()) { flushPara(); flushList(); continue; }
+        flushList();
+        para.push(line);
       }
-      if (/^\u0000\d+\u0000$/.test(line.trim())) { flushPara(); flushList(); out.push(line.trim()); continue; }
-      if (/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) { flushPara(); flushList(); out.push("<hr>"); continue; }
-      if ((m = line.match(/^(#{1,4})\s+(.*)$/))) { flushPara(); flushList(); const h = Math.min(m[1].length + 1, 4); out.push(`<h${h}>${inline(m[2])}</h${h}>`); continue; }
-      if ((m = line.match(/^\s*[-*•]\s+(.*)$/)) || (m = line.match(/^\s*\d+[.)]\s+(.*)$/))) {
-        const tag = /^\s*\d/.test(line) ? "ol" : "ul";
-        flushPara();
-        // "2." after a few bullets carries on the numbering, as the agent wrote it.
-        if (!list || list.tag !== tag) { flushList(); list = { tag, items: [], start: parseInt(line) || 1 }; }
-        list.items.push(m[1]);
-        continue;
-      }
-      if ((m = line.match(/^&gt;\s?(.*)$/))) { flushPara(); flushList(); out.push(`<blockquote>${inline(m[1])}</blockquote>`); continue; }
-      if (!line.trim()) { flushPara(); flushList(); continue; }
-      flushList();
-      para.push(line);
-    }
-    flushPara(); flushList();
-    return out.join("")
+      flushPara(); flushList();
+      return out.join("");
+    };
+    return parseBlockLines(text.split("\n"), 0)
       .replace(/\u0000(\d+)\u0000/g, (_, n) => blocks[+n])
       .replace(/\u0003(\d+)\u0003/g, (_, n) => inlineMath[+n]);
   }
