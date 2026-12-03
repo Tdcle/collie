@@ -30,7 +30,18 @@
   // Messages waiting for Collie itself (an older hub only counts them all).
   const routerQueued = () => sup.queued_router ?? sup.queued;
   // Messages you sent that the hub's stream hasn't shown yet.
-  const pendingSays = [];
+  // Keep only unresolved POSTs in this tab. Reloading never replays a request.
+  let pendingSays = [];
+  try {
+    pendingSays = JSON.parse(sessionStorage.getItem("collie.outbox") || "[]")
+      .filter((m) => m.body?.client_id && typeof m.text === "string")
+      .map((m) => ({ ...m, phase: "uncertain" }));
+  } catch {}
+  function saveOutbox() {
+    try {
+      sessionStorage.setItem("collie.outbox", JSON.stringify(pendingSays.filter((m) => !m.id)));
+    } catch {}
+  }
   // Items dismissed locally via × or 已看 before the hub's next stream frame lands.
   const dismissedLocal = new Set();
   // Optimistic local picks for --opt cards before the hub's next stream frame lands.
@@ -49,8 +60,8 @@
   function optimisticallyResolved(id, list = chatEntries()) {
     if (dismissedLocal.has(id) || pickedReplyOpts.has(id)) return true;
     if (!pendingSays.length) return false;
-    if (pendingSays.some((m) => m.re?.entry === id)) return true;
-    if (!pendingSays.some((m) => !m.re?.entry)) return false;
+    if (pendingSays.some((m) => m.phase !== "uncertain" && m.re?.entry === id)) return true;
+    if (!pendingSays.some((m) => m.phase !== "uncertain" && !m.re?.entry)) return false;
     const idx = list.findIndex((e) => e.id === id);
     if (idx < 0) return false;
     for (let j = idx + 1; j < list.length; j++) {
@@ -60,7 +71,7 @@
   }
   function optimisticallyReceded(id, list = chatEntries()) {
     if (!id || dismissedLocal.has(id) || pickedReplyOpts.has(id)) return false;
-    if (!pendingSays.some((m) => !m.re?.entry)) return false;
+    if (!pendingSays.some((m) => m.phase !== "uncertain" && !m.re?.entry)) return false;
     const idx = list.findIndex((e) => e.id === id);
     if (idx < 0) return false;
     const e = list[idx];
@@ -85,10 +96,10 @@
     const opts = Array.isArray(e.options) ? e.options.filter((o) => typeof o === "string" && o.trim()) : [];
     for (let j = idx + 1; j < allEntries.length; j++) {
       const nxt = allEntries[j];
-      if (nxt.role === "user" && nxt.re?.entry === e.id) {
+      if (nxt.role === "user" && nxt.phase !== "uncertain" && nxt.re?.entry === e.id) {
         const txt = String(nxt.text || "").trim();
         const hit = opts.find((o) => o === txt);
-        return { state: hit ? "picked" : "custom", text: hit || txt, at: nxt.at || "", sending: !!nxt.pending };
+        return { state: hit ? "picked" : "custom", text: hit || txt, at: nxt.at || "", sending: nxt.phase === "sending" };
       }
     }
     return null;
@@ -192,7 +203,11 @@
   let older = [], olderMore = null, olderBusy = false, superScrollRAF = 0;
   function chatEntries() {
     const have = new Set(sup.entries.map((e) => e.id));
-    for (let i = pendingSays.length - 1; i >= 0; i--) if (pendingSays[i].id && have.has(pendingSays[i].id)) pendingSays.splice(i, 1);
+    if (pendingSays.length) {
+      const clients = new Set(sup.entries.map((e) => e.client_id).filter(Boolean));
+      const keep = pendingSays.filter((m) => !have.has(m.id) && !clients.has(m.body.client_id));
+      if (keep.length !== pendingSays.length) { pendingSays = keep; saveOutbox(); }
+    }
     const old = older.length ? older.filter((e) => !have.has(e.id)) : [];
     return old.length || pendingSays.length ? [...old, ...sup.entries, ...pendingSays] : sup.entries;
   }
@@ -320,7 +335,8 @@
       whereEl.hidden = whereSep.hidden = !showWhere;
     }
     const st = $("#router-status");
-    const showLive = !r.replied && (r.status === "working" || r.status === "starting" || r.status === "dreaming" || pendingSays.length > 0);
+    const connected = liveEv?.readyState === EventSource.OPEN;
+    const showLive = connected && !r.replied && ["working", "starting", "dreaming"].includes(r.status);
     st.className = "status " + collieDot(r.status);
     syncComposerBtn($("#super-composer"));
     st.innerHTML = `<span class="dot ${esc(collieDot(r.status))}"></span>${esc(r.replied ? "在收尾" : collieStatus(r.status))}`;
@@ -380,6 +396,15 @@
       let prev = "", lastAt = 0;
       let lastUser = "", sinceUser = 0, lastEvent = "", lastCollie = "", sinceCollie = 0, lastQuoted = "";
       const allEntries = chatEntries();
+      // Only the most recent human turn can carry a live waiting label.
+      // A quoted answer to an earlier turn does not settle that newer turn.
+      let waitingID = "";
+      for (const item of allEntries) {
+        if (item.thread && item.thread !== "chat:main") continue;
+        if (item.role === "user") waitingID = item.id;
+        else if (item.role === "collie" && !item.interim && (!item.re || item.re.entry === waitingID)) waitingID = "";
+        else if (item.role === "event" && ((item.tone === "error" && item.ref === ROUTER) || item.text === "已按你的指令中止当前编排")) waitingID = "";
+      }
       const pendIds = new Set(activePending().map((p) => p.id));
       const entryPending = (idx, id) => {
         if (!id) return false;
@@ -466,7 +491,6 @@
         return `<a class="re" ${attr} title="${esc(q.text)}"><span class="re-who">${esc(q.who)}</span>${esc(plainLine(q.text))}</a>`;
       };
       const EV_BADGE = { spawn: "派出", done: "回报", blocked: "待确认", error: "异常" };
-      const routerWorkingNow = !r.replied && (r.status === "working" || r.status === "starting" || r.status === "dreaming" || pendingSays.length > 0);
       // Sync user-expanded collie-proc drawers currently in DOM before rebuilding
       if (box.querySelectorAll) {
         for (const d of box.querySelectorAll("details.collie-proc")) {
@@ -662,7 +686,17 @@
           html += maybeTimeSep(e);
           const at = +new Date(e.at) || 0;
           prev = prevRole = "user";
-          html += `<div class="mine"><div class="msg user" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${quote(e)}${userText(e.text, "s:" + (e.id || vi))}</div>${mineActs(e, at)}</div>`;
+          const delivery = sup.delivery?.[e.id];
+          let receipt = "";
+          if (e.phase === "sending") receipt = "正在发送…";
+          else if (e.phase === "uncertain") receipt = `收件未确认 <button type="button" data-retry-say="${esc(e.body.client_id)}">重试</button>`;
+          else if (e.phase || e.client_id || delivery) {
+            receipt = delivery === "delivered" ? "已交给 Collie" : delivery === "ignored" ? "已停止投递" : "Hub 已收件";
+            if (delivery === "queued") receipt += sup.paused ? " · 已暂停投递" : " · 排队中";
+            if (connected && delivery === "delivered" && e.id === waitingID && r.alive && !r.replied) receipt += " · 等待回复";
+            if (!connected) receipt += " · 等待同步";
+          }
+          html += `<div class="mine"><div class="msg user" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${quote(e)}${userText(e.text, "s:" + (e.id || vi))}</div>${receipt ? `<small class="send-state">${receipt}</small>` : ""}${mineActs(e, at)}</div>`;
           lastUser = e.id; sinceUser = 0; lastEvent = ""; sinceCollie++; lastQuoted = "";
           vi++;
           continue;
@@ -714,14 +748,14 @@
       }
       // Any trailing process items after the last formal conclusion are still in flight: keep visible!
       flushUnanchoredProc(procBuf, true);
-      if (routerWorkingNow) {
+      if (showLive) {
         const stepTxt = (r.activity || "").trim();
         const liveLabel = r.status === "starting"
           ? "正在唤醒 Collie…"
           : r.status === "dreaming"
             ? "Collie 正在整理记忆，完成后自动醒来…"
             : (stepTxt || "Collie 正在思考与编排…");
-        const dotSt = collieDot(r.status === "idle" && pendingSays.length ? "working" : r.status);
+        const dotSt = collieDot(r.status);
         html += `<div class="collie-live"><span class="avatar"><img src="/icon.svg" alt=""></span><div class="collie-live-pill"><span class="dot ${esc(dotSt)}"></span><span>${esc(liveLabel)}</span></div></div>`;
       }
     }
@@ -1215,28 +1249,15 @@
     const sendModel = sendKind ? (ov?.model || "") : "";
     const sendEffort = sendKind ? (ov?.effort || "") : "";
     const hasOverride = Boolean(sendMachine || sendKind || sendModel || sendEffort);
-    // Your message shows at once; the hub's copy takes its place when it arrives.
-    const mine = { id: "", role: "user", text, at: new Date().toISOString(), pending: true, re };
+    const clientID = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+    const body = { client_id: clientID, text, re: re?.entry || "", machine: sendMachine,
+      kind: sendKind, model: sendModel, effort: sendEffort, override: hasOverride };
+    const mine = { id: "", role: "user", text, at: new Date().toISOString(), re, body };
     pendingSays.push(mine);
-    renderSide();
-    renderSuper(true);
-    let r;
     try {
-      r = await api("/api/super/say", { body: {
-        text,
-        re: re?.entry || "",
-        machine: sendMachine,
-        kind: sendKind,
-        model: sendModel,
-        effort: sendEffort,
-        override: hasOverride,
-      } });
+      await postSay(mine);
     } catch (err) {
-      const idx = pendingSays.indexOf(mine);
-      if (idx >= 0) pendingSays.splice(idx, 1);
       if (restoreRe && re && !replyTo) setReply(chatEntries().find((x) => x.id === re.entry));
-      renderSide();
-      renderSuper(true);
       throw err;
     }
     // Single-use override: reset back to automatic dispatch right after sending!
@@ -1245,18 +1266,52 @@
       target = null;
       renderTarget();
     }
-    // The hub's copy may already be here (its push beat the reply): swap now.
-    mine.id = r?.entry || "";
-    if (!mine.id || sup.entries.some((e) => e.id === mine.id)) {
-      const idx = pendingSays.indexOf(mine);
-      if (idx >= 0) pendingSays.splice(idx, 1);
+    return mine.phase !== "uncertain";
+  }
+
+  async function postSay(mine) {
+    if (mine.phase === "sending") return;
+    mine.phase = "sending";
+    saveOutbox();
+    renderSide();
+    pendingScrollRestore = null;
+    renderSuper(true);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30000);
+    try {
+      const r = await api("/api/super/say", { body: mine.body, signal: controller.signal });
+      if (!r.entry) throw new Error("缺少收件回执");
+      mine.id = r.entry;
+      mine.phase = "received";
+    } catch (err) {
+      // The stream can prove acceptance even when the HTTP response is lost.
+      if (!pendingSays.includes(mine)) return;
+      if (err.status >= 400 && err.status < 500) {
+        pendingSays = pendingSays.filter((m) => m !== mine);
+        throw new Error("发送失败：" + err.message);
+      }
+      mine.phase = "uncertain";
+    } finally {
+      clearTimeout(timer);
+      saveOutbox();
       renderSide();
-      renderSuper(true);
+      if (view === "collie") renderSuper();
     }
-    if (!sup.router?.alive) toast("正在唤醒 Collie…");
   }
 
   $("#super-thread").addEventListener("click", async (ev) => {
+    const retry = ev.target.closest("[data-retry-say]");
+    if (retry) {
+      const mine = pendingSays.find((m) => m.body.client_id === retry.dataset.retrySay);
+      if (mine) {
+        try { await postSay(mine); }
+        catch (err) {
+          if (!$("#super-input").value) { $("#super-input").value = mine.text; $("#super-input").dispatchEvent(new Event("input")); }
+          toast(err.message, "attn");
+        }
+      }
+      return;
+    }
     const gotoNew = ev.target.closest("[data-superseded-goto]");
     if (gotoNew) {
       ev.preventDefault();
@@ -1297,7 +1352,8 @@
     pickedReplyOpts.set(id, { state: "picked", text, at: new Date().toISOString(), sending: true });
     const e = chatEntries().find((x) => x.id === id);
     try {
-      await sendSuper(text, e ? { entry: e.id, who: "Collie", text: e.text } : { entry: id, who: "Collie", text: "" }, false);
+      const received = await sendSuper(text, e ? { entry: e.id, who: "Collie", text: e.text } : { entry: id, who: "Collie", text: "" }, false);
+      if (!received) { pickedReplyOpts.delete(id); renderSuper(); return; }
       const curPick = pickedReplyOpts.get(id);
       if (curPick) curPick.sending = false;
     } catch (err) {
@@ -1339,7 +1395,8 @@
     const hitOpt = opts.find((o) => o === text);
     pickedReplyOpts.set(id, { state: hitOpt ? "picked" : "custom", text, at: new Date().toISOString(), sending: true });
     try {
-      await sendSuper(text, e ? { entry: e.id, who: "Collie", text: e.text } : { entry: id, who: "Collie", text: "" }, false);
+      const received = await sendSuper(text, e ? { entry: e.id, who: "Collie", text: e.text } : { entry: id, who: "Collie", text: "" }, false);
+      if (!received) { pickedReplyOpts.delete(id); renderSuper(); return; }
       const curPick = pickedReplyOpts.get(id);
       if (curPick) curPick.sending = false;
     } catch (err) {

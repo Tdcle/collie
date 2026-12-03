@@ -117,7 +117,7 @@
     if (r.hub) headers.Authorization = "Bearer " + r.hub.token;
     const res = await fetch(r.url, {
       method: opts.body ? "POST" : (opts.method || "GET"),
-      headers, body: r.body,
+      headers, body: r.body, signal: opts.signal,
       credentials: r.hub ? "omit" : "same-origin",
     });
     if (!r.hub) noteBuild(res.headers.get("X-Collie-Web"));
@@ -125,9 +125,9 @@
     try { data = await res.json(); } catch {}
     if (res.status === 401) {
       if (r.hub) throw new Error(`${r.hub.name} 不认这个浏览器了，在「设备」里重新添加它`);
-      showLogin(); throw new Error("unauthorized");
+      showLogin(); throw Object.assign(new Error("请重新登录后发送"), { status: 401 });
     }
-    if (!res.ok) throw new Error(data.error || res.statusText);
+    if (!res.ok) throw Object.assign(new Error(data.error || res.statusText), { status: res.status });
     return r.hub ? tagIds(data, r.hub.key) : data;
   }
   // EventSource can't set headers: a remote hub takes its token in the URL.
@@ -299,7 +299,11 @@
       boot();
     } catch (err) { $("#login-error").textContent = /^[A-Z2-7]{8}$/i.test(v) ? err.message : "令牌不对"; }
   });
-  $("#logout")?.addEventListener("click", async () => { await fetch("/api/logout", { method: "POST" }); location.reload(); });
+  $("#logout")?.addEventListener("click", async () => {
+    await fetch("/api/logout", { method: "POST" });
+    try { sessionStorage.removeItem("collie.outbox"); } catch {}
+    location.reload();
+  });
 
   // ───────────────────────────── live state
   let state = { ok: false, agents: [], shells: [] };
@@ -373,13 +377,16 @@
   let current = null;  // pane id when view === "pane"
 
   function connect() {
+    liveEv?.close();
     const ev = new EventSource("/api/events");
     ev.addEventListener("super", (e) => {
+      if (ev !== liveEv) return;
       sup = normSup(JSON.parse(e.data));
       renderSide();
       if (view === "collie") renderSuper();
     });
     ev.addEventListener("state", (e) => {
+      if (ev !== liveEv) return;
       localState = JSON.parse(e.data);
       const next = mergedState();
       notifyTransitions(next);
@@ -390,7 +397,9 @@
     });
     ev.onopen = () => $("#conn").className = "conn on";
     ev.onerror = async () => {
+      if (ev !== liveEv) return;
       $("#conn").className = "conn off";
+      if (view === "collie") renderSuper();
       try { await api("/api/session"); } catch {}
       // A restart can answer with an error status, which closes the stream
       // for good; open a new one or the page silently goes stale.

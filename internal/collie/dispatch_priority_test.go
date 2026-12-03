@@ -8,6 +8,43 @@ import (
 	"testing"
 )
 
+func TestBrowserSayReceiptSurvivesRetry(t *testing.T) {
+	dir := t.TempDir()
+	srv := &Server{herdr: newHerdr("", "hub", dir), home: dir}
+	sp, err := newSuper(srv, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sp.db.Close()
+	srv.sup = sp
+	send := func(key string) string {
+		t.Helper()
+		data, _ := json.Marshal(map[string]string{"text": "same text", "client_id": key})
+		w := httptest.NewRecorder()
+		srv.superSay(w, httptest.NewRequest("POST", "/api/super/say", bytes.NewReader(data)))
+		var result struct{ Entry string }
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || w.Code != 200 || result.Entry == "" {
+			t.Fatalf("send: %d %s", w.Code, w.Body.String())
+		}
+		return result.Entry
+	}
+	a, b := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	first := send(a)
+	if send(a) != first || send(b) == first || len(sp.st.Triggers) != 2 {
+		t.Fatal("a retry must reuse its receipt; a new send of the same text must enqueue separately")
+	}
+	if got := srv.superState(t.Context()).Delivery[first]; got != "queued" {
+		t.Fatalf("queued entry receipt: %q", got)
+	}
+	if err := sp.flush(); err != nil {
+		t.Fatal(err)
+	}
+	sp.st.Entries = nil // original has left the in-memory window
+	if send(a) != first || len(sp.st.Triggers) != 2 {
+		t.Fatal("retry of an archived entry enqueued another trigger")
+	}
+}
+
 func TestDispatchPriorityAndProjectAwareness(t *testing.T) {
 	dir := t.TempDir()
 	srv := &Server{herdr: newHerdr("", "hub", dir), home: dir}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -94,6 +95,7 @@ type routerView struct {
 }
 
 type superView struct {
+	Delivery map[string]string `json:"delivery,omitempty"` // human entry ID -> router trigger status
 	Router  routerView `json:"router"`
 	Entries []*Entry   `json:"entries"`
 	Earlier bool       `json:"earlier,omitempty"` // older chat than Entries: /api/super/earlier
@@ -201,7 +203,17 @@ func (s *Server) superState(ctx context.Context) superView {
 	v.Workers = append(v.Workers, endedWorkers...)
 	sort.Slice(v.Workers, func(i, j int) bool { return v.Workers[i].CreatedAt.After(v.Workers[j].CreatedAt) })
 	v.Follow = sp.followLocked()
+	v.Delivery = make(map[string]string)
+	visible := make(map[string]bool)
+	for _, e := range v.Entries {
+		if e.Role == "user" {
+			visible[e.ID] = true
+		}
+	}
 	for _, t := range sp.st.Triggers {
+		if t.Source == "chat" && visible[t.Ref] {
+			v.Delivery[t.Ref] = t.Status
+		}
 		if t.Status == "queued" {
 			v.Queued++
 			if len(t.Targets) == 0 || slices.Contains(t.Targets, routerName) {
@@ -252,6 +264,7 @@ func (s *Server) superEvents(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 	var body struct {
+		ClientID string `json:"client_id"`
 		Text     string `json:"text"`
 		Machine  string `json:"machine"`  // one-off dispatch computer override; "" = auto
 		Kind     string `json:"kind"`     // one-off dispatch agent override; "" = auto
@@ -280,8 +293,39 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 
 	sp := s.sup
 	sp.mu.Lock()
+	if body.ClientID != "" {
+		key, err := hex.DecodeString(body.ClientID)
+		if err != nil || len(key) != 16 {
+			sp.mu.Unlock()
+			writeJSON(w, 400, map[string]any{"error": "发送标识无效"})
+			return
+		}
+		// A retry may arrive before the periodic flush, or after the original
+		// entry has left the in-memory window. Serialize both lookups with ingest.
+		var id string
+		for _, entry := range sp.st.Entries {
+			if entry.ClientID == body.ClientID {
+				id = entry.ID
+				break
+			}
+		}
+		if id == "" {
+			err = sp.db.QueryRowContext(r.Context(), `SELECT id FROM entries WHERE json_extract(data,'$.client_id') = ? LIMIT 1`, body.ClientID).Scan(&id)
+			if err != nil && err != sql.ErrNoRows {
+				sp.mu.Unlock()
+				writeJSON(w, 503, map[string]any{"error": "暂时无法核对收件记录"})
+				return
+			}
+		}
+		if id != "" {
+			sp.mu.Unlock()
+			writeJSON(w, 200, map[string]any{"entry": id})
+			return
+		}
+	}
 	re := sp.collieQuoteLocked(body.Re)
 	e := sp.addEntryReLocked("user", mainThread, body.Text, "", "", re)
+	e.ClientID = body.ClientID
 	sp.resolvePendingOnUserMessageLocked(e)
 	text := body.Text
 	if re != nil { // which of your messages they mean: Collie need not guess

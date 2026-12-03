@@ -92,6 +92,7 @@ type DecisionPick struct {
 
 // Entry is one line of the human-facing super-agent conversation.
 type Entry struct {
+	ClientID string `json:"client_id,omitempty"` // correlates a browser send with its HTTP receipt and stream echo
 	ID     string    `json:"id"`
 	Role   string    `json:"role"` // user | collie | event
 	Thread string    `json:"thread"`

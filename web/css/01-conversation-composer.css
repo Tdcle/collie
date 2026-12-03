@@ -547,6 +547,8 @@ a.url:hover { text-decoration-color: currentColor; }
 }
 #v-collie .say:hover .msg-acts, #v-collie .msg.show-time .msg-acts { opacity: 1; pointer-events: auto; }
 #v-collie .mine { display: flex; flex-direction: column; align-items: flex-end; align-self: stretch; }
+#v-collie .send-state { margin-top: 3px; color: var(--fg-3); font-size: 12px; }
+#v-collie .send-state button { color: var(--signal); text-decoration: underline; }
 #v-collie .mine .msg-acts { justify-content: flex-end; margin: 3px -6px -26px 0; }
 #v-collie .say:has(+ .say.cont) .msg-acts { margin-bottom: 0; }
 #v-collie .mine .msg-acts .t { margin: 0 6px 0 0; }

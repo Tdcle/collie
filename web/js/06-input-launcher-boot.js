@@ -504,6 +504,13 @@
     let running = Boolean(form._sending);
     let rawShellReady = false;
     if (form.id === "super-composer") {
+      if (form._sending) {
+        btn.classList.remove("is-stop");
+        btn.type = "submit";
+        btn.disabled = true;
+        btn.title = "正在发送";
+        return;
+      }
       if (sup.router?.alive && (sup.router.status === "working" || sup.router.status === "starting")) running = true;
     } else if (form.id === "x-composer") {
       if (!running && extCur && !extCur.startsWith("h:")) {
@@ -576,8 +583,11 @@
       });
       syncComposerBtn(form);
 
+      const preparing = form.id === "super-composer" && hasFiles ? $("#super-preparing") : null;
+      if (preparing) preparing.hidden = false;
       try {
         const text = await withFiles(form, rawDraft);
+        if (preparing) preparing.hidden = true;
         await send(text);
         form._filesHidden = false;
         form._clearFiles?.();
@@ -590,6 +600,7 @@
         if (!input.value) { input.value = rawDraft; grow(input); }
         toast(err.message, "attn");
       } finally {
+        if (preparing) preparing.hidden = true;
         form._sending = false;
         syncComposerBtn(form);
       }
