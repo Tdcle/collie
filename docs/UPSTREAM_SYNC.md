@@ -26,6 +26,7 @@
 
 | 模块 / 能力 | 上游参考 | 状态 | 本地 Commit | Win 适配与自研备注 |
 | :--- | :--- | :--- | :--- | :--- |
+| **运行中 Worker 连续缺席判定与无名 pane 核对** | `e1fd1c8` (`v0.3.33`，仅 Worker 生命周期部分) | 已移植 (P1) | `fix(super): debounce worker exits on confirmed machine snapshots` | 保留 `49fd27f` 的首轮保护；只统计所属节点成功返回的快照，连续 3 次缺席才通知退出，找回即清零。按含机器后缀的 pane ID 核对归属、agent、workspace、会话与 Windows 路径；只有目录等弱证据时保留待发消息。显式停止与休眠 GC 走原有独立流程。 |
 | **零构建前端虚拟合并** | `web/bundle.go`、`web/embed.go` (`v0.3.35`) | 已完成 (Phase 0) | `eb5d0ab` | 拆分为 7 个 JS + 6 个 CSS 语义模块，保留 Alpine Slate 风格与 `scripts/check-web.mjs` 冒烟测试，无 `vendor/` 与 `avatars/` |
 | **配额采集超时分层与失败保底缓存** | `quota.go` 采集调度思想 (`v0.3.35`) | 已完成 (Phase 0) | `9300745` | 与自研 `RetrieveUserQuotaSummary` 共享配额池合并收口；`agy` 40s / `codex` 35s / `claude` 15s；瞬态失败保留 2h 内 `stale` 快照不刷白；Windows `codex app-server` 超时经 `stopProcess` (`taskkill /T /F`) 清理防孤儿进程 |
 | **Codex 主脑启动就绪校验 + 退役 Gemini CLI** | 自研 (`fe91135`) | 已完成 (Phase 0) | `df02518` | `brain_start.go` 启动就绪检查；聚焦 Claude Code / Codex / Antigravity 三大主力 |

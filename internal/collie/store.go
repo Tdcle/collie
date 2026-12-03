@@ -72,6 +72,8 @@ type Worker struct {
 	Session string `json:"session,omitempty"`
 	Topic   string `json:"topic,omitempty"`
 	Label   string `json:"label,omitempty"`
+
+	missedSnapshots int // consecutive successful polls missing this worker, scoped to its incarnation
 }
 
 const (

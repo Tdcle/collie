@@ -26,6 +26,7 @@ type mockHerdrPane struct {
 type mockHerdrEnv struct {
 	mu           sync.Mutex
 	panes        []mockHerdrPane
+	agentListOverride any
 	prompts      []struct{ target, text string }
 	closedWS     []string
 	closedPanes  []string
@@ -111,6 +112,9 @@ func (m *mockHerdrEnv) handle(method string, params map[string]any) (any, *Herdr
 	defer m.mu.Unlock()
 	switch method {
 	case "agent.list":
+		if m.agentListOverride != nil {
+			return m.agentListOverride, nil
+		}
 		agents := make([]map[string]any, 0, len(m.panes))
 		for _, p := range m.panes {
 			if p.kind == "" {
@@ -406,11 +410,19 @@ func TestWorkerMissingDuringColdStart(t *testing.T) {
 	w := &Worker{Name: "cold", Kind: "agy", PaneID: "w1:p1", WorkspaceID: "w1", Status: "waiting",
 		CreatedAt: time.Now().Add(-12 * time.Second), FirstTurn: "queued", Thread: mainThread}
 	sp.st.Workers[w.Name] = w
-	sp.tick(context.Background())
-	if w.Ended || len(mock.closedWS) != 0 {
+	for range 3 {
+		sp.tick(context.Background())
+	}
+	if w.Ended || w.missedSnapshots != 0 || len(mock.closedWS) != 0 {
 		t.Fatal("closed worker before its CLI finished loading")
 	}
 	w.CreatedAt = time.Now().Add(-time.Minute)
+	for n := 1; n < 3; n++ {
+		sp.tick(context.Background())
+		if w.Ended || w.missedSnapshots != n {
+			t.Fatalf("post-grace poll %d: ended=%v misses=%d", n, w.Ended, w.missedSnapshots)
+		}
+	}
 	sp.tick(context.Background())
 	if !w.Ended {
 		t.Fatal("missing worker survived the startup deadline")

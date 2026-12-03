@@ -523,52 +523,122 @@ func sessionID(kind, value string) string {
 }
 
 func (sp *Super) liveAgents(ctx context.Context) (map[string]liveAgent, bool) {
+	snap, ok := sp.liveSnapshot(ctx)
+	return snap.live, ok
+}
+
+type agentSnapshot struct {
+	live     map[string]liveAgent
+	present  map[string]bool // corroborated, but without a session or launch binding for delivery
+	answered map[string]bool
+}
+
+func (sp *Super) liveSnapshot(ctx context.Context) (agentSnapshot, bool) {
 	if sp.s == nil || sp.s.herdr == nil {
-		return nil, false
+		return agentSnapshot{}, false
 	}
-	list, err := sp.s.herdr.Agents(ctx)
-	if err != nil {
-		return nil, false
+	evidence := agentListEvidence{answered: map[string]bool{}, inferred: map[string]bool{}}
+	raw, err := sp.s.herdr.fanOut(ctx, "agent.list", &evidence)
+	var list struct {
+		Agents []Agent `json:"agents"`
+	}
+	if err != nil || json.Unmarshal(raw, &list) != nil {
+		return agentSnapshot{}, false
 	}
 	sp.mu.Lock()
+	defer sp.mu.Unlock()
 	preferRouterM := sp.routerActiveMachine
 	if preferRouterM == "" {
 		preferRouterM = sp.st.Settings.RouterMachine
 	}
-	sp.mu.Unlock()
 
 	m := map[string]liveAgent{}
-	for _, a := range list {
-		if a.Name == nil {
+	unnamed := map[string]Agent{}
+	count := map[string]int{}
+	for _, a := range list.Agents {
+		count[a.PaneID]++
+	}
+	for _, a := range list.Agents {
+		if a.PaneID == "" || count[a.PaneID] != 1 {
+			continue // conflicting observations cannot establish ownership
+		}
+		name := deref(a.Name)
+		w := sp.st.Workers[name]
+		if name == "" || (w != nil && evidence.inferred[a.PaneID]) {
+			unnamed[a.PaneID] = a
 			continue
 		}
-		tTitle := strings.TrimSpace(a.TerminalTitle)
-		if idx := strings.Index(tTitle, " | "); idx > 0 {
-			tTitle = strings.TrimSpace(tTitle[:idx])
+		if w != nil && machineOf(a.PaneID) != workerMachineID(w) {
+			continue
 		}
-		tTitle = strings.TrimSpace(liveBullet.ReplaceAllString(tTitle, ""))
-		la := liveAgent{Pane: a.PaneID, Status: a.AgentStatus, Ready: a.Ready, Kind: deref(a.Agent), Title: tTitle}
-		if a.Session != nil {
-			la.Session = sessionID(a.Session.Kind, a.Session.Value)
-		}
-		if *a.Name == routerName {
-			// If the Router's CLI exited back to a shell (Kind == ""), do NOT
-			// consider Collie alive! Only workers keep Kind == "" entries briefly
-			// so workerDead can inspect their screen tail.
+		la := observedAgent(a)
+		if name == routerName {
+			// A shell is not a live router. Workers have separate shell checks.
 			if la.Kind == "" {
 				continue
 			}
-			if prev, exists := m[routerName]; exists {
-				_, prevM := split(prev.Pane)
-				_, curM := split(la.Pane)
-				if prevM == preferRouterM && curM != preferRouterM {
-					continue
-				}
+			if prev, exists := m[name]; exists && machineOf(prev.Pane) == preferRouterM && machineOf(la.Pane) != preferRouterM {
+				continue
 			}
 		}
-		m[*a.Name] = la
+		m[name] = la
 	}
-	return m, true
+	present := map[string]bool{}
+	owners := map[string]int{}
+	for _, w := range sp.st.Workers {
+		if !w.Ended && !w.Stopped {
+			owners[w.PaneID]++
+		}
+	}
+	for name, w := range sp.st.Workers {
+		if _, named := m[name]; named || w.Ended || w.Stopped {
+			continue
+		}
+		a, ok := unnamed[w.PaneID]
+		if !ok || owners[w.PaneID] != 1 || workerMachineID(w) != machineOf(a.PaneID) || (deref(a.Name) != "" && deref(a.Name) != name) {
+			continue
+		}
+		if la := observedAgent(a); matchesUnnamedWorker(w, a, la) {
+			if deref(a.Name) == name || (w.Session != "" && w.Session == la.Session) {
+				m[name] = la
+			} else {
+				present[name] = true
+			}
+		}
+	}
+	return agentSnapshot{live: m, present: present, answered: evidence.answered}, true
+}
+
+func matchesUnnamedWorker(w *Worker, a Agent, la liveAgent) bool {
+	if la.Kind == "" || canonicalSessionKind(w.Kind) != canonicalSessionKind(la.Kind) {
+		return false
+	}
+	if w.WorkspaceID != "" && a.WorkspaceID != "" && w.WorkspaceID != a.WorkspaceID {
+		return false
+	}
+	cwd := deref(a.Cwd)
+	if cwd != "" && w.Cwd != "" && !samePath(cwd, w.Cwd) {
+		return false
+	}
+	if la.Session != "" && w.Session != "" {
+		return la.Session == w.Session
+	}
+	// ConPTY may omit session IDs. Workspace and cwd corroborate a continuous
+	// observation, but cannot prove continuity once the pane has disappeared.
+	return w.missedSnapshots == 0 && w.WorkspaceID != "" && w.WorkspaceID == a.WorkspaceID && cwd != "" && samePath(w.Cwd, cwd)
+}
+
+func observedAgent(a Agent) liveAgent {
+	tTitle := strings.TrimSpace(a.TerminalTitle)
+	if idx := strings.Index(tTitle, " | "); idx > 0 {
+		tTitle = strings.TrimSpace(tTitle[:idx])
+	}
+	tTitle = strings.TrimSpace(liveBullet.ReplaceAllString(tTitle, ""))
+	la := liveAgent{Pane: a.PaneID, Status: a.AgentStatus, Ready: a.Ready, Kind: deref(a.Agent), Title: tTitle}
+	if a.Session != nil {
+		la.Session = sessionID(a.Session.Kind, a.Session.Value)
+	}
+	return la
 }
 
 // A worker waiting for its brief has no task progress yet. The separate live
@@ -587,11 +657,12 @@ func (sp *Super) tick(parent context.Context) {
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
 	snapshotAt := time.Now()
-	live, ok := sp.liveAgents(ctx)
+	snap, ok := sp.liveSnapshot(ctx)
 	if !ok {
 		return // herdr unavailable; keep everything queued
 	}
 	now := time.Now()
+	live := snap.live
 
 	type finished struct {
 		w           *Worker
@@ -623,10 +694,15 @@ func (sp *Super) tick(parent context.Context) {
 	}
 	// 2. Worker lifecycle → triggers for the router.
 	for _, w := range sp.st.Workers {
+		if w.Stopped {
+			delete(live, w.Name)
+			continue
+		}
 		if w.Hibernating {
-			if !sp.isWorkerGCClosingLocked(w.Name) {
+			w.missedSnapshots = 0
+			if !sp.isWorkerGCClosingLocked(w.Name) && snap.answered[workerMachineID(w)] {
 				_, alive := live[w.Name]
-				reconcile = append(reconcile, gcReconcile{name: w.Name, alive: alive})
+				reconcile = append(reconcile, gcReconcile{name: w.Name, alive: alive || snap.present[w.Name]})
 			}
 			continue
 		}
@@ -640,6 +716,14 @@ func (sp *Super) tick(parent context.Context) {
 			continue
 		}
 		a, alive := live[w.Name]
+		if snap.present[w.Name] {
+			w.missedSnapshots = 0
+			delete(sp.noAgent, w.Name)
+			continue
+		}
+		if alive {
+			w.missedSnapshots = 0
+		}
 		if !alive || a.Kind == "" {
 			// A new remote pane can appear as a bare shell while its CLI loads.
 			// A snapshot taken before spawn cannot establish a subsequent exit.
@@ -649,10 +733,15 @@ func (sp *Super) tick(parent context.Context) {
 			}
 		}
 		if !alive {
-			if sp.isWorkerGCClosingLocked(w.Name) {
+			if sp.isWorkerGCClosingLocked(w.Name) || !snap.answered[workerMachineID(w)] {
 				continue
 			}
 			if w.Status != "starting" && w.Status != "failed" {
+				w.missedSnapshots++
+				if w.missedSnapshots < 3 {
+					continue
+				}
+				w.missedSnapshots = 0
 				sp.cancelWorkerRetryLocked(w.Name)
 				delete(sp.noAgent, w.Name)
 				delete(sp.workerAskedAt, w.Name)
@@ -662,7 +751,9 @@ func (sp *Super) tick(parent context.Context) {
 						t.Status = "ignored"
 					}
 				}
-				dead = append(dead, w)
+				// Its old pane/workspace IDs may already belong to another user.
+				sp.ingestLocked("worker", w.Thread, w.Name, fmt.Sprintf("worker %s exited (its herdr pane is gone).", w.Name), "", "", w.Name)
+				sp.addEntryLocked("event", w.Thread, w.Name+" 已退出", w.Name, "info")
 				sp.changed()
 			}
 			continue
@@ -929,8 +1020,8 @@ func (sp *Super) tick(parent context.Context) {
 		if !alive {
 			if target == routerName {
 				sp.ensureRouter(ctx)
-			} else {
-				sp.rerouteToRouter(target, list)
+			} else if !snap.present[target] {
+				sp.rerouteToRouter(target, list, snap.answered)
 			}
 			continue
 		}
@@ -971,7 +1062,7 @@ func (sp *Super) tick(parent context.Context) {
 	sp.watchdog(ctx, live, routerAlive)
 	sp.watchStandaloneSessions(ctx)
 	sp.checkQuotaAlerts(ctx)
-	sp.maybeRunWorkerGC(parent, live, nil, now)
+	sp.maybeRunWorkerGC(parent, live, snap.answered, now)
 }
 
 func fromHuman(list []*Trigger) []*Trigger {
@@ -1055,11 +1146,12 @@ func routerBatchForDelivery(list []*Trigger, now time.Time, maxBatch int) []*Tri
 	return out
 }
 
-func (sp *Super) rerouteToRouter(target string, list []*Trigger) {
+func (sp *Super) rerouteToRouter(target string, list []*Trigger, answered map[string]bool) {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	w := sp.st.Workers[target]
-	if w != nil && !w.Ended && (w.Status == "starting" || time.Since(w.CreatedAt) < 2*time.Minute) {
+	if w != nil && !w.Ended && (w.Status == "starting" || time.Since(w.CreatedAt) < 2*time.Minute ||
+		w.missedSnapshots > 0 || !answered[workerMachineID(w)]) {
 		return
 	}
 	for _, t := range list {
@@ -1252,12 +1344,6 @@ func (sp *Super) workerDead(ctx context.Context, w *Worker) {
 	log.Printf("worker %s: no agent in its pane %s (status=%s); why=%q", w.Name, w.PaneID, w.Status, why)
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
-	if tail == "" && w.Status == "gone" {
-		sp.ingestLocked("worker", w.Thread, w.Name, fmt.Sprintf("worker %s exited (its herdr pane is gone).", w.Name), "", "", w.Name)
-		sp.addEntryLocked("event", w.Thread, w.Name+" 已退出", w.Name, "info")
-		sp.changed()
-		return
-	}
 	w.Status = "failed"
 	sp.st.recordWorkerStart(w, "failed", firstNonEmpty(why, firstLine(tail)))
 	if why != "" {

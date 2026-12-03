@@ -433,7 +433,7 @@ func (h *Herdr) Call(ctx context.Context, method string, params any, out any) er
 func (h *Herdr) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	switch method {
 	case "workspace.list", "pane.list", "agent.list":
-		return h.fanOut(ctx, method)
+		return h.fanOut(ctx, method, nil)
 	}
 	p := map[string]any{}
 	if params != nil {
@@ -521,9 +521,16 @@ func (h *Herdr) paneOfName(ctx context.Context, name string) string {
 	return h.names[name]
 }
 
+// agentListEvidence preserves the source of names and the machines that
+// actually answered this particular poll, before lists and caches are merged.
+type agentListEvidence struct {
+	answered map[string]bool
+	inferred map[string]bool // pane name supplied by the launch cache
+}
+
 // fanOut runs a list call on every online machine and merges the results.
 // The hub's machine failing is reported only when nothing else answered.
-func (h *Herdr) fanOut(ctx context.Context, method string) (json.RawMessage, error) {
+func (h *Herdr) fanOut(ctx context.Context, method string, evidence *agentListEvidence) (json.RawMessage, error) {
 	key := map[string]string{"workspace.list": "workspaces", "pane.list": "panes", "agent.list": "agents"}[method]
 	ms := h.Machines()
 	type res struct {
@@ -553,7 +560,14 @@ func (h *Herdr) fanOut(ctx context.Context, method string) (json.RawMessage, err
 				raw = suffixIDs(raw, m.ID)
 			}
 			var body map[string][]json.RawMessage
-			json.Unmarshal(raw, &body)
+			if err := json.Unmarshal(raw, &body); err != nil {
+				ch <- res{id: m.ID, err: err}
+				return
+			}
+			if method == "agent.list" && body[key] == nil {
+				ch <- res{id: m.ID, err: errors.New("agent.list response missing agents array")}
+				return
+			}
 			ch <- res{id: m.ID, items: body[key]}
 		}(m)
 	}
@@ -570,6 +584,9 @@ func (h *Herdr) fanOut(ctx context.Context, method string) (json.RawMessage, err
 			continue
 		}
 		ok++
+		if evidence != nil {
+			evidence.answered[r.id] = true
+		}
 		byMachine[r.id] = r.items
 	}
 	h.mu.Lock()
@@ -600,6 +617,9 @@ func (h *Herdr) fanOut(ctx context.Context, method string) (json.RawMessage, err
 			pane, _ := a["pane_id"].(string)
 			name, _ := a["name"].(string)
 			if name == "" && h.named[pane] != "" {
+				if evidence != nil {
+					evidence.inferred[pane] = true
+				}
 				name = h.named[pane]
 				a["name"] = name
 				merged[i], _ = json.Marshal(a)
