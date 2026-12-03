@@ -125,6 +125,16 @@ func TestAgyPartialQuota(t *testing.T) {
 	}
 }
 
+func TestAgyCLIQuota(t *testing.T) {
+	q := parseAgyCLIQuota([]byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0},{"id":"gemini-5h","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0.512}]}]}}}`))
+	if q.Status != "ok" || q.Source != agyQuotaSummarySource || len(q.Buckets) != 3 || q.Buckets[0].RemainingPct != 0 || q.Buckets[1].ResetsAt != "" || q.Buckets[2].RemainingPct != 51.2 {
+		t.Fatalf("CLI quota: %+v", q)
+	}
+	if q := parseAgyCLIQuota([]byte(`{"status":"ERROR"}`)); q.Status != "error" || len(q.Buckets) > 0 {
+		t.Fatalf("failed CLI response: %+v", q)
+	}
+}
+
 func TestAgyDispatchHonorsSharedGroups(t *testing.T) {
 	makeQuota := func(partnerFraction string) AgentQuota {
 		return parseAgyQuota(nil, json.RawMessage(`{"response":{"groups":[

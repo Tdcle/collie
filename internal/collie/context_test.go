@@ -27,6 +27,19 @@ func TestContextUsage(t *testing.T) {
 	}
 }
 
+func TestCompactingScreen(t *testing.T) {
+	for _, line := range []string{"• Compacting context (2s · esc to interrupt)", "✻ Auto-compacting conversation…", "⠋ Summarizing conversation history…"} {
+		if !compactingScreen(line + "\r\n› \r\n  gpt · 62% context left") {
+			t.Errorf("missed active status %q", line)
+		}
+	}
+	for _, line := range []string{"• Context compacted", "› Compacting context", "• Compacting context is optional", "compacting context", "Working (esc to interrupt)", "• Compacting context (1s • esc to interrupt)\n• Context compacted · 3s", "✻ Compacting context…\n✻ Thinking…"} {
+		if compactingScreen(line) {
+			t.Errorf("mistook %q for compaction", line)
+		}
+	}
+}
+
 func TestCollieBody(t *testing.T) {
 	logged := "Another Claude session sent a message:\n" + peerEnvelope("只回复两个字：收到啦") + "\n\nThis came from another Claude session — not the user."
 	if b, ok := collieBody(logged); !ok || b != "只回复两个字：收到啦" {

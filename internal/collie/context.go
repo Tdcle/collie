@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 )
@@ -42,6 +44,10 @@ type usageMark struct {
 // contextUsage returns the latest usage in a transcript; claudeWindow is the
 // window to assume for Claude (its logs don't say).
 func contextUsage(path, format string, claudeWindow int) ctxUsage {
+	if format == "agy" {
+		// The meter commits to SQLite independently of transcript writes.
+		return agyUsage(path)
+	}
 	fi, err := os.Stat(path)
 	if err != nil {
 		return ctxUsage{}
@@ -66,9 +72,6 @@ func contextUsage(path, format string, claudeWindow int) ctxUsage {
 }
 
 func readUsage(path, format string, size int64) ctxUsage {
-	if format == "agy" {
-		return agyUsage(path)
-	}
 	f, err := os.Open(path)
 	if err != nil {
 		return ctxUsage{}
@@ -112,6 +115,7 @@ func readUsage(path, format string, size int64) ctxUsage {
 				continue
 			}
 			var e struct {
+				Type    string `json:"type"`
 				Payload struct {
 					Type string `json:"type"`
 					Info *struct {
@@ -122,7 +126,7 @@ func readUsage(path, format string, size int64) ctxUsage {
 					} `json:"info"`
 				} `json:"payload"`
 			}
-			if json.Unmarshal(line, &e) != nil || e.Payload.Type != "token_count" || e.Payload.Info == nil {
+			if json.Unmarshal(line, &e) != nil || e.Type != "event_msg" || e.Payload.Type != "token_count" || e.Payload.Info == nil {
 				continue
 			}
 			if e.Payload.Info.Last.Total > 0 {
@@ -131,6 +135,21 @@ func readUsage(path, format string, size int64) ctxUsage {
 		}
 	}
 	return last
+}
+
+var compactStatus = regexp.MustCompile(`(?i)^(?:(?:auto[- ]?)?compacting(?: (?:the |conversation )?(?:context|conversation|history))?|summarizing (?:conversation|context)(?: history)?|正在压缩上下文)(?:[.…. ]*|[.…. ]*\([^)]*\))$`)
+
+func compactingScreen(screen string) bool {
+	for _, line := range bottomNonEmptyLines(stripANSICodes(screen), 8) {
+		label := strings.TrimSpace(liveBullet.ReplaceAllString(line, ""))
+		if strings.HasPrefix(strings.ToLower(label), "context compacted") {
+			return false
+		}
+		if liveSpinner.MatchString(line) || liveHint.MatchString(line) {
+			return compactStatus.MatchString(label)
+		}
+	}
+	return false
 }
 
 // agyUsage: Antigravity keeps no usage in its transcript; its conversation

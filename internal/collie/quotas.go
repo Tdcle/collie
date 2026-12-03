@@ -331,13 +331,8 @@ func (s *Server) collectClusterQuotas(parent context.Context, fresh bool) ([]Mac
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			hCtx := parent
-			var cancel context.CancelFunc
-			if len(paired) > 0 {
-				hCtx, cancel = context.WithTimeout(parent, 2200*time.Millisecond)
-				defer cancel()
-			}
-			mq := s.localMachineQuota(hCtx, fresh)
+			// A paired node does not shorten the local CLI's collection budget.
+			mq := s.localMachineQuota(parent, fresh)
 			mq.ID = "hub"
 			if mq.Name == "" {
 				mq.Name = "Hub"
@@ -1574,6 +1569,95 @@ type agyModelConfig struct {
 }
 
 func (s *Server) collectAgyQuota(ctx context.Context) AgentQuota {
+	if bin := findBin("agy", s.home); bin != "" {
+		cmd := exec.CommandContext(ctx, bin, "usage", "--json")
+		hideCmd(cmd)
+		cmd.WaitDelay = 500 * time.Millisecond
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		err := cmd.Run()
+		if ctx.Err() != nil {
+			return AgentQuota{Kind: "agy", Status: "error", Note: "读取 Antigravity CLI 额度超时", UpdatedAt: time.Now()}
+		}
+		if err == nil {
+			return parseAgyCLIQuota(stdout.Bytes())
+		}
+		diag := strings.ToLower(stderr.String() + "\n" + stdout.String())
+		q := AgentQuota{Kind: "agy", Provider: "Google", Source: "cli", Status: "error", Note: "读取 Antigravity CLI 额度失败", UpdatedAt: time.Now()}
+		switch {
+		case strings.Contains(diag, "api key"), strings.Contains(diag, "api_key"):
+			q.Status, q.Note = "api_key", "API Key 计费，无订阅额度窗口"
+		case strings.Contains(diag, "not logged in"), strings.Contains(diag, "unauthenticated"):
+			q.Status, q.Note = "unauthed", "此电脑的 Antigravity CLI 尚未登录"
+		case strings.Contains(diag, "unknown command"), strings.Contains(diag, "unknown subcommand"), strings.Contains(diag, "flag provided but not defined"):
+			// Older CLIs expose /usage only in print mode.
+			legacy := exec.CommandContext(ctx, bin, "-p", "/usage", "--output-format", "json")
+			hideCmd(legacy)
+			legacy.WaitDelay = 500 * time.Millisecond
+			if data, err := legacy.Output(); err == nil {
+				return parseAgyCLIQuota(data)
+			}
+			return s.collectAgyDesktopQuota(ctx)
+		}
+		return q
+	}
+	return s.collectAgyDesktopQuota(ctx)
+}
+
+type agyQuotaBucket struct {
+	ID                string   `json:"bucketId"`
+	DisplayName       string   `json:"displayName"`
+	Window            string   `json:"window"`
+	RemainingFraction *float64 `json:"remainingFraction"`
+	ResetTime         string   `json:"resetTime"`
+	Disabled          bool     `json:"disabled"`
+}
+
+type agyQuotaGroup struct {
+	DisplayName string           `json:"displayName"`
+	Buckets     []agyQuotaBucket `json:"buckets"`
+}
+
+func parseAgyCLIQuota(data []byte) AgentQuota {
+	q := AgentQuota{Kind: "agy", Provider: "Google", Status: "error", Source: "cli", UpdatedAt: time.Now(), Note: "Antigravity CLI 未返回额度明细"}
+	var env struct {
+		Status  string `json:"status"`
+		Command struct {
+			Name string `json:"name"`
+			Data struct {
+				Groups []struct {
+					Name    string `json:"name"`
+					Buckets []struct {
+						ID        string   `json:"id"`
+						Name      string   `json:"name"`
+						Window    string   `json:"window"`
+						Remaining *float64 `json:"remaining_fraction"`
+						Reset     string   `json:"reset_time"`
+						Disabled  bool     `json:"disabled"`
+					} `json:"buckets"`
+				} `json:"groups"`
+			} `json:"data"`
+		} `json:"command"`
+	}
+	if json.Unmarshal(data, &env) != nil || env.Status != "SUCCESS" || env.Command.Name != "usage" || len(env.Command.Data.Groups) == 0 {
+		return q
+	}
+	var groups []agyQuotaGroup
+	for _, g := range env.Command.Data.Groups {
+		group := agyQuotaGroup{DisplayName: g.Name}
+		for _, b := range g.Buckets {
+			if b.Reset == "1970-01-01T00:00:00Z" {
+				b.Reset = ""
+			}
+			group.Buckets = append(group.Buckets, agyQuotaBucket{ID: b.ID, DisplayName: b.Name, Window: b.Window, RemainingFraction: b.Remaining, ResetTime: b.Reset, Disabled: b.Disabled})
+		}
+		groups = append(groups, group)
+	}
+	q.Status, q.Note = "ok", ""
+	return agySharedQuota(q, groups)
+}
+
+func (s *Server) collectAgyDesktopQuota(ctx context.Context) AgentQuota {
 	q := AgentQuota{Kind: "agy", Provider: "Google", UpdatedAt: time.Now()}
 	ls := agyDesktopServer()
 	if ls == nil {
@@ -1628,17 +1712,7 @@ func parseAgyQuota(status, summary json.RawMessage) AgentQuota {
 
 	var usage struct {
 		Response struct {
-			Groups []struct {
-				DisplayName string `json:"displayName"`
-				Buckets     []struct {
-					ID                string   `json:"bucketId"`
-					DisplayName       string   `json:"displayName"`
-					Window            string   `json:"window"`
-					RemainingFraction *float64 `json:"remainingFraction"`
-					ResetTime         string   `json:"resetTime"`
-					Disabled          bool     `json:"disabled"`
-				} `json:"buckets"`
-			} `json:"groups"`
+			Groups []agyQuotaGroup `json:"groups"`
 		} `json:"response"`
 	}
 	if json.Unmarshal(summary, &usage) != nil || len(usage.Response.Groups) == 0 {
@@ -1654,11 +1728,15 @@ func parseAgyQuota(status, summary json.RawMessage) AgentQuota {
 		return q
 	}
 
+	return agySharedQuota(q, usage.Response.Groups)
+}
+
+func agySharedQuota(q AgentQuota, groups []agyQuotaGroup) AgentQuota {
 	q.Source = agyQuotaSummarySource
 	allGroupsExhausted := true
 	var missing []string
 	seen := make(map[string]bool)
-	for _, group := range usage.Response.Groups {
+	for _, group := range groups {
 		groupName := group.DisplayName
 		switch strings.ToLower(groupName) {
 		case "gemini models":

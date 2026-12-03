@@ -1532,6 +1532,8 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 		tr                *transcript
 		lastLive, lastLog string
 		lastMeta          string
+		usage             ctxUsage
+		usageAt           time.Time
 		beat              = time.Now()
 		ms                msgSync
 	)
@@ -1564,8 +1566,9 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if err == nil && kind != "" {
-			if next := s.transcriptFor(id, id, info.Agent, cache); next != tr && next != nil {
-				tr, lastLog = next, ""
+			if next := s.transcriptFor(id, id, info.Agent, cache); next != tr {
+				tr, lastLog, lastLive = next, "", ""
+				usage, usageAt = ctxUsage{}, time.Time{}
 				if !send("reset", map[string]any{}) {
 					cancel()
 					return
@@ -1603,6 +1606,23 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 
 		// Live card: progress + live streaming assistant bubble while working, the question while blocked.
 		live := map[string]any{"status": status}
+		if kind != "" && tr != nil {
+			if time.Since(usageAt) >= 2*time.Second {
+				window := 0
+				if tr.format == "claude" {
+					var args []string
+					if run, ok := s.herdr.Run(id); ok && run[0] != "" {
+						args = []string{"--model", run[0]}
+					}
+					window = s.claudeWindow(args)
+				}
+				usage = contextUsage(tr.path, tr.format, window)
+				usageAt = time.Now()
+			}
+			if usage.Window > 0 && usage.Used > 0 {
+				live["context"] = usage
+			}
+		}
 		if status == "blocked" {
 			if res, e := s.herdr.Read(ctx, id, "detection", "text", 0); e == nil {
 				live["approval"] = parseApproval(res.Text)
@@ -1613,6 +1633,9 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 			// 2) Long multi-paragraph answers never push the leading `• ` bullet out of range mid-stream;
 			// 3) Terminal 88-col soft wraps reflow cleanly without mid-word breaks!
 			if res, e := s.herdr.Read(ctx, id, "recent_unwrapped", "ansi", 140); e == nil {
+				if compactingScreen(res.Text) {
+					live["compacting"] = true
+				}
 				tail, metaStr, streaming, streamPhase := activityLine(res.Text)
 				if streaming != "" {
 					alreadyFlushed := false

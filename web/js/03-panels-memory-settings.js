@@ -1030,10 +1030,16 @@
           const activeList = ts.filter((t) => t.enabled);
           const endedList = ts.filter((t) => !t.enabled);
           const endedOpen = !!document.querySelector("details[data-ended-timers]")?.open;
+          const openIDs = new Set([...document.querySelectorAll("details[data-timer-id][open]")].map(el => el.dataset.timerId));
           const rowHTML = (t) => `<li class="row">
             <span class="badge ${t.enabled ? "queued" : "ignored"}">${t.enabled ? "启用中" : "已结束"}</span>
-            <div><div class="meta"><b title="${esc(t.spec)}">${esc(describeSpec(t.spec))}</b><span>→ ${esc(t.target || "Collie")}</span>${t.enabled ? `<span>下次触发：${when(t.next_run)}</span>` : t.last_run ? `<span>上次执行：${when(t.last_run)}</span>` : ""}${t.owner ? `<span>${t.owner === "you" ? "手动创建" : esc(t.owner) + " 创建"}</span>` : ""}</div>
-            <div class="text">${esc(t.text)}</div></div>
+            <details class="tm-detail" data-timer-id="${esc(t.id)}" ${openIDs.has(t.id) ? "open" : ""}>
+              <summary><b>${esc(t.id)} · ${esc(describeSpec(t.spec))}</b> → ${esc(t.target || "Collie")}${t.enabled ? ` · 下次 ${esc(when(t.next_run))}` : ""}<span class="text">${esc(t.text)}</span></summary>
+              <div class="meta"><span>规则 <code>${esc(t.spec)}</code></span><span>目标 ${esc(t.target || "Collie")}</span>
+                <span>下次触发 ${t.enabled ? esc(fullTime(t.next_run)) : "已结束"}</span>${t.last_run ? `<span>上次执行 ${esc(fullTime(t.last_run))}</span>` : ""}
+                ${t.thread ? `<span>对话 ${esc(t.thread)}</span>` : ""}${t.owner ? `<span>${t.owner === "you" ? "手动创建" : esc(t.owner) + " 创建"}</span>` : ""}</div>
+              <div class="tm-prompt">${esc(t.text)}</div>
+            </details>
             <button class="btn ghost small" data-del-timer="${esc(t.id)}">删除</button></li>`;
           let out = activeList.length ? `<ul class="rows">${activeList.map(rowHTML).join("")}</ul>` : "";
           if (endedList.length) {

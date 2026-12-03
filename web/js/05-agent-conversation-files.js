@@ -165,6 +165,7 @@
   // ───────────────────────────── one agent: conversation
   let showRaw = false;
   function resetChat() {
+    showWorkerContext({});
     $("#thread").innerHTML = "";
     $("#thread").classList.remove("asking");
     $("#live").hidden = true;
@@ -184,7 +185,8 @@
     stream.addEventListener("messages", (e) => alive() && drawThread(JSON.parse(e.data)));
     stream.addEventListener("log", (e) => alive() && drawFallback(JSON.parse(e.data).text));
     stream.addEventListener("live", (e) => alive() && drawLive(JSON.parse(e.data)));
-    stream.addEventListener("gone", () => { $("#gone").hidden = false; closeStream(); });
+    stream.addEventListener("gone", () => { if (alive()) { showWorkerContext({}); $("#gone").hidden = false; closeStream(); } });
+    stream.onerror = () => { if (alive()) showWorkerContext({}); };
   }
   // Threads on a .viewer.chatbg scroll the viewer around them.
   const scroller = (el) => el.closest(".viewer.chatbg") || el;
@@ -611,7 +613,16 @@
   }
 
   let lastLive = null;
+  function showWorkerContext(live) {
+    const el = $("#d-context"), u = live.context;
+    const measured = u?.window > 0 && u.used > 0;
+    const ratio = measured ? `上下文 ${Math.min(100, Math.floor(100 * u.used / u.window))}%` : "";
+    el.textContent = [ratio, live.compacting && "正在压缩上下文"].filter(Boolean).join(" · ");
+    el.title = measured ? `${u.used.toLocaleString()} / ${u.window.toLocaleString()} tokens` : "";
+    el.hidden = !el.textContent;
+  }
   function drawLive(l) {
+    showWorkerContext(l);
     const prevLiveSt = lastLive?.status;
     const prevStream = (lastLive?.stream_phase || "") + "|" + (lastLive?.streaming || "");
     lastLive = l;
