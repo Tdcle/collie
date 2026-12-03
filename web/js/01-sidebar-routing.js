@@ -116,6 +116,7 @@
     return days === 0 ? hm : days === 1 ? "明天 " + hm : `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
   }
   function renderSide() {
+    quotaUI.syncTarget();
     const allMachines = (state.machines || [{ id: "", name: "本机", local: true, online: state.ok }]);
     const workMachines = allMachines.filter((m) => !isAgentlessHub(m));
     const countMachines = workMachines.length ? workMachines : allMachines;

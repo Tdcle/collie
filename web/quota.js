@@ -5,10 +5,41 @@
   "use strict";
 
   function initQuotaUI(deps) {
-    const { $, api, toast, esc, hhmm, osGlyph, GLYPHS, AGENT_LABEL, getHubs, tagged } = deps;
+    const { $, api, toast, esc, hhmm, osGlyph, GLYPHS, AGENT_LABEL, getHubs, tagged, quotaTarget, modelsFor } = deps;
     const quotaBtn = $("#quota-btn"), quotaPill = $("#quota-pill"), quotaDot = $("#quota-dot"), quotaPop = $("#quota-pop");
     let quotaData = { machines: [], updated_at: null };
     let quotaLoading = false, quotaFetchedAt = 0, quotaMachineTab = "all";
+    let targetKey, target;
+
+    function syncTarget(refreshDefault = false) {
+      const t = quotaTarget();
+      const key = JSON.stringify(t);
+      if (key === targetKey && !(refreshDefault && t && !t.model)) return;
+      targetKey = key;
+      target = t && { ...t, kind: t.kind === "antigravity" ? "agy" : t.kind };
+      renderQuotaBtn();
+      renderQuotaPop();
+      if (target && !target.model) {
+        const pending = target;
+        modelsFor(target.kind, target.machine).then(info => {
+          if (target !== pending || !info.default) return;
+          target.model = info.default;
+          renderQuotaBtn();
+          renderQuotaPop();
+        });
+      }
+    }
+
+    function currentQuota() {
+      const machine = target && quotaData.machines.find(m => m.id === (target.machine || "hub"));
+      const agent = machine?.agents?.find(a => a.kind === target.kind);
+      const model = (target?.model || agent?.model || "").toLowerCase();
+      const ids = agent?.summary_buckets || {};
+      const word = model.split(/[^a-z0-9]+/).find(w => Object.hasOwn(ids, w));
+      const id = ids[model] || ids[word] || ids["*"];
+      const bucket = agent?.buckets?.find(b => b.id === id);
+      return { machine, agent, bucket };
+    }
 
     function formatResetEta(iso) {
       if (!iso) return "";
@@ -36,42 +67,20 @@
 
     function renderQuotaBtn() {
       if (!quotaBtn || !quotaPill) return;
-      const ms = quotaData.machines || [];
-      let minPct = Infinity, hasIssue = false, issueLabel = "";
-      for (const m of ms) {
-        if (!m.online) continue;
-        for (const a of (m.agents || [])) {
-          if (a.status === "exhausted" || a.balance_ok === false) {
-            hasIssue = true;
-            if (!issueLabel && a.balance) issueLabel = a.balance.replace(/\s+/g, "");
-          }
-          for (const b of (a.buckets || [])) {
-            if (typeof b.remaining_pct === "number" && b.remaining_pct < minPct) {
-              minPct = b.remaining_pct;
-            }
-          }
-        }
-      }
-      if (Number.isFinite(minPct)) {
-        const rounded = Math.round(minPct);
-        quotaPill.hidden = false;
-        quotaPill.textContent = `${rounded}%`;
-        const tone = rounded <= 12 ? "danger" : rounded <= 30 ? "warn" : "";
-        quotaPill.className = "hq-pill" + (tone ? " " + tone : "");
-        if (quotaDot) quotaDot.hidden = !(hasIssue && rounded > 12);
-        quotaBtn.title = hasIssue
-          ? `模型剩余用量：最低 ${rounded}%（另有账户余额不足或已耗尽，点击查看各电脑详情）`
-          : `模型剩余用量：当前最低剩余 ${rounded}%（点击按电脑与 Agent 查看）`;
-      } else if (hasIssue) {
-        quotaPill.hidden = false;
-        quotaPill.textContent = issueLabel || "不足";
-        quotaPill.className = "hq-pill danger";
-        if (quotaDot) quotaDot.hidden = true;
-        quotaBtn.title = "部分模型账户余额不足或配额已用尽（点击查看详情）";
-      } else {
-        quotaPill.hidden = true;
-        if (quotaDot) quotaDot.hidden = true;
-      }
+      const { machine, agent, bucket } = currentQuota();
+      const exhausted = agent?.balance_ok === false || (!bucket && agent?.status === "exhausted");
+      const value = bucket ? `${bucket.remaining_pct}%` : agent?.balance || (exhausted ? "不足" : "");
+      const tone = exhausted ? "danger" : bucket ? pctTone(bucket.remaining_pct) : "";
+      quotaPill.hidden = !value;
+      quotaPill.textContent = value;
+      quotaPill.className = "hq-pill" + (tone ? " " + tone : "");
+      const otherIssue = quotaData.machines.some(m => m.online && m.agents?.some(a =>
+        a !== agent && (a.status === "exhausted" || a.balance_ok === false)));
+      if (quotaDot) quotaDot.hidden = !otherIssue;
+      const details = [machine?.name, target?.model || AGENT_LABEL[target?.kind], bucket?.label,
+        bucket ? "剩余 " + value : value || "配额待确认", agent?.stale || machine?.cached ? "缓存快照" : "",
+        otherIssue ? "其他账户额度不足" : ""];
+      quotaBtn.title = details.filter(Boolean).join(" · ") + "（点击查看各池详情）";
     }
 
     function positionQuotaPop() {
@@ -88,6 +97,7 @@
     function renderQuotaPop() {
       if (!quotaPop || quotaPop.hidden) return;
       const ms = quotaData.machines || [];
+      const selected = currentQuota().bucket;
       if (quotaMachineTab !== "all" && !ms.some((m) => (m.id || "hub") === quotaMachineTab)) {
         quotaMachineTab = "all";
       }
@@ -134,7 +144,7 @@
                       const pctStr = Number.isInteger(rem) ? `${rem}%` : `${rem.toFixed(1)}%`;
                       return `<div class="qp-bucket">
                         <div class="qp-b-top">
-                          <span class="qp-b-label" title="${esc(b.model || b.label)}">${esc(b.label)}</span>
+                          <span class="qp-b-label" title="${esc(b.model || b.label)}">${esc(b.label)}${b === selected ? " · 当前模型" : ""}</span>
                           <span class="qp-b-meta">
                             ${eta ? `<span class="qp-b-reset">${esc(eta)}</span>` : ""}
                             <span class="qp-b-pct${tone ? " " + tone : ""}">剩余 ${pctStr}</span>
@@ -188,12 +198,13 @@
           try {
             const hr = await api(`/api/quotas${fresh ? "?fresh=1" : ""}`, { hub: h });
             for (const hm of (hr.machines || [])) {
-              list.push({ ...hm, id: tagged(hm.id || "hub", h.key), name: `${hm.name || h.name} (${h.name})` });
+              list.push({ ...hm, id: tagged(hm.id === "hub" ? "" : hm.id, h.key), name: `${hm.name || h.name} (${h.name})` });
             }
           } catch {}
         }
         quotaData = { machines: list, updated_at: r.updated_at || new Date().toISOString() };
         quotaFetchedAt = Date.now();
+        syncTarget(true);
         renderQuotaBtn();
       } catch (e) {
         if (fresh) toast(e.message, "attn");
@@ -241,7 +252,7 @@
     });
     addEventListener("resize", positionQuotaPop);
 
-    return { loadQuotas, toggleQuotaPop, renderQuotaBtn, renderQuotaPop };
+    return { loadQuotas, toggleQuotaPop, syncTarget };
   }
 
   window.CollieQuota = { initQuotaUI };

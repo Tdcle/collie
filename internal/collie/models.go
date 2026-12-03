@@ -263,10 +263,9 @@ func claudeModelList(ctx context.Context, bin string) []ModelOpt {
 	return nil
 }
 
-func (s *Server) codexModels(ctx context.Context, info *ModelInfo) {
-	home := s.codexHome()
+func (s *Server) codexConfigDefaults() (model, effort string) {
 	// The configured default (config.toml's top-level model / model_reasoning_effort).
-	if b, err := os.ReadFile(filepath.Join(home, "config.toml")); err == nil {
+	if b, err := os.ReadFile(filepath.Join(s.codexHome(), "config.toml")); err == nil {
 		for _, l := range strings.Split(string(b), "\n") {
 			l = strings.TrimSpace(l)
 			if strings.HasPrefix(l, "[") {
@@ -279,12 +278,17 @@ func (s *Server) codexModels(ctx context.Context, info *ModelInfo) {
 			v = strings.Trim(strings.TrimSpace(v), `"'`)
 			switch strings.TrimSpace(k) {
 			case "model":
-				info.Default = v
+				model = v
 			case "model_reasoning_effort":
-				info.DefaultEffort = v
+				effort = v
 			}
 		}
 	}
+	return model, effort
+}
+
+func (s *Server) codexModels(ctx context.Context, info *ModelInfo) {
+	info.Default, info.DefaultEffort = s.codexConfigDefaults()
 	bin := findBin("codex", s.home)
 	if bin != "" {
 		codexModelList(ctx, bin, info)

@@ -763,13 +763,28 @@
   applyLook();
 
   // ───────────────────────────── Top-Right Model Quota Popover (delegated to web/quota.js)
+  function quotaTarget() {
+    const r = sup.router;
+    if (view === "pane" || view === "ext") {
+      const a = view === "pane" ? find(current) : extCur?.startsWith("h:")
+        ? hist.find(x => x.id === extCur.slice(2)) : ext.find(x => x.id === extCur);
+      if (!a?.kind) return null;
+      if (!r?.pane_id || a.pane_id !== r.pane_id) {
+        const worker = view === "pane" && sup.workers.find(w => w.pane_id === a.pane_id && !w.ended);
+        return { machine: a.machine, kind: a.kind, model: a.run?.[0] ?? worker?.run?.[0] ?? worker?.model ?? "" };
+      }
+    }
+    if (!r?.kind) return null;
+    return { machine: routerModelMachine(r), kind: r.kind, model: r.model };
+  }
+
   let quotaTimer = null;
   const quotaUI = window.CollieQuota
     ? window.CollieQuota.initQuotaUI({
         $, api, toast, esc, hhmm, osGlyph, GLYPHS, AGENT_LABEL,
-        getHubs: () => hubs, tagged,
+        getHubs: () => hubs, tagged, quotaTarget, modelsFor,
       })
-    : { loadQuotas: async () => {}, toggleQuotaPop: () => {}, renderQuotaBtn: () => {}, renderQuotaPop: () => {} };
+    : { loadQuotas: async () => {}, toggleQuotaPop: () => {}, syncTarget: () => {} };
   const loadQuotas = (fresh = false) => quotaUI.loadQuotas(fresh);
   const toggleQuotaPop = (open) => quotaUI.toggleQuotaPop(open);
 

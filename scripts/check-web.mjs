@@ -7,6 +7,7 @@ import vm from "node:vm";
 
 function runScenario(authed, initHash = "#/collie?quotas=1") {
   const listeners = new Map();
+  let onSuper;
   const makeEl = (id = "") => {
     const el = {
       id, hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false,
@@ -65,7 +66,10 @@ function runScenario(authed, initHash = "#/collie?quotas=1") {
     history: { replaceState() {} },
     matchMedia: () => ({ matches: false, addEventListener() {} }),
     MutationObserver: class { observe() {} },
-    EventSource: class { addEventListener() {} close() {} },
+    EventSource: class {
+      addEventListener(name, fn) { if (name === "super") onSuper = fn; }
+      close() {}
+    },
     Event: class { constructor(t) { this.type = t; } },
     dispatchEvent() {},
     addEventListener() {},
@@ -89,7 +93,11 @@ function runScenario(authed, initHash = "#/collie?quotas=1") {
             updated_at: new Date().toISOString(),
             machines: [{
               id: "mac", name: "Mac", os: "darwin/arm64", online: true,
-              agents: [{ kind: "codex", status: "ok", provider: "OpenAI", plan: "Pro Lite", reset_credits: 2, buckets: [{ id: "w", label: "每周额度", remaining_pct: 100 }] }],
+              agents: [{ kind: "agy", status: "ok",
+                summary_buckets: { gemini: "g", claude: "p", gpt: "p" },
+                buckets: [{ id: "g", label: "Gemini · 每周额度", remaining_pct: 79 },
+                  { id: "p", label: "Claude / GPT · 每周额度", remaining_pct: 17.4 }],
+              }],
             }],
           }),
         };
@@ -134,7 +142,7 @@ function runScenario(authed, initHash = "#/collie?quotas=1") {
         return {
           ok: true, status: 200, headers: { get: () => "" },
           json: async () => ({
-            router: { alive: true, status: "idle", kind: "codex", machine: "mac" },
+            router: { alive: true, status: "idle", kind: "agy", model: "gemini-4-neon", machine: "mac" },
             entries: [
               { id: "e1", role: "user", text: "看看上游新更新了什么，还有 https://arxiv.org/abs/2405.06803 这篇：\n第1行\n第2行\n第3行\n第4行\n第5行\n第6行\n第7行\n\n参考链接：\n- [Comparing main...lihuanyu0w0:collie:main · Tdcle/collie](https://github.com/Tdcle/collie/compare/main...lihuanyu0w0%3Acollie%3Amain)", at: now },
               { id: "e1a", role: "collie", interim: true, text: "已派 **sfd-eval** 去拉取对比，跑完向你汇总。", at: now },
@@ -201,7 +209,7 @@ function runScenario(authed, initHash = "#/collie?quotas=1") {
     + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
     + "})();\n";
   vm.runInContext(appJS, ctx, { filename: "web/app.js" });
-  return { getEl, listeners };
+  return { getEl, listeners, updateRouter: router => onSuper({ data: JSON.stringify({ router, workers: [], entries: [] }) }) };
 }
 
 // 1. Unauthenticated visitor must see #login!
@@ -316,5 +324,11 @@ if (skillsHTML.includes("mem-bento") || skillsHTML.includes("mem-flow-svg")) {
 }
 if (!skillsHTML.includes("collie-resume-sidebar") || !skillsHTML.includes("Collie 中枢自用 Skill") || !skillsHTML.includes("续派到原侧栏会话")) {
   throw new Error("Expected #/memory skills tab to render Hub-managed collie-resume-sidebar skill details");
+}
+const pill = auth.getEl("#quota-pill");
+if (pill.hidden || pill.textContent !== "79%") throw new Error("Expected Gemini quota on first render");
+for (const [model, value] of [["claude-opus", "17.4%"], ["unknown", ""], ["gemini-4-neon", "79%"]]) {
+  auth.updateRouter({ alive: true, status: "idle", kind: "agy", machine: "mac", model });
+  if (pill.textContent !== value || pill.hidden !== !value) throw new Error("Wrong quota after switch to " + model);
 }
 console.log("Frontend runtime smoke test passed (login + #/collie + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas).");

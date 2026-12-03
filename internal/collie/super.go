@@ -1634,7 +1634,7 @@ func (sp *Super) List() string {
 			results = append(results, desc+")")
 		}
 		b.WriteString(firstNonEmpty(strings.Join(results, "; "), "unknown"))
-		if q := sp.s.machineQuotaBrief(m.ID); q != "" {
+		if q := sp.s.machineQuotaBrief(m.ID, sp.quotaModelsLocked(m.ID, st.Agents)); q != "" {
 			fmt.Fprintf(&b, "  quotas=%s", q)
 		}
 		fmt.Fprintf(&b, "  home=%s\n", m.Home)

@@ -2,7 +2,7 @@
   let superSig = "";
   const expandedEvents = new Set();
   const routerModelMachine = (r) => {
-    if (r?.machine) return r.machine;
+    if (r?.machine || r?.alive) return r.machine || "";
     const ms = runnableMachines();
     const rk = r?.kind === "antigravity" ? "agy" : r?.kind || "claude";
     return ms.find((m) => !m.agents || m.agents.includes(rk))?.id || ms[0]?.id || "";
@@ -1040,6 +1040,7 @@
       const shouldRestart = !!(sup.router?.alive || sup.router?.status === "failed");
       const res = await api("/api/super/settings", { body: { settings: next, restart: shouldRestart } });
       sup.router = { ...sup.router, kind: next.router_kind, machine: next.router_machine || sup.router?.machine || "", model: next.router_model, effort: next.router_effort, pending: false };
+      quotaUI.syncTarget();
       $("#router-model")._key = "";
       renderSuper(true);
       renderTarget(true);

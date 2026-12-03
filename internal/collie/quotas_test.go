@@ -169,6 +169,40 @@ func TestAgyDispatchHonorsSharedGroups(t *testing.T) {
 	}
 }
 
+func TestModelQuotaSummary(t *testing.T) {
+	for _, tc := range []struct {
+		kind    string
+		buckets []QuotaBucket
+		models  map[string]string
+	}{
+		{"agy", []QuotaBucket{
+			{ID: "3p-weekly", Label: "Claude / GPT · 每周额度", RemainingPct: 17.4},
+			{ID: "gemini-weekly", Label: "Gemini · 每周额度", RemainingPct: 79},
+			{ID: "gemini-5h", Label: "Gemini · 5 小时窗口", RemainingPct: 97.5},
+		}, map[string]string{"gemini-4-neon-medium": "gemini-weekly", "Claude Opus": "3p-weekly", "gpt-oss": "3p-weekly", "unknown": ""}},
+		{"codex", []QuotaBucket{
+			{ID: "codex-primary", RemainingPct: 88},
+			{ID: "codex_spark-primary", Model: "gpt-5.3-codex-spark", RemainingPct: 0},
+		}, map[string]string{"gpt-6.2-astra": "codex-primary", "gpt-5.3-codex-spark": "codex_spark-primary"}},
+		{"claude", []QuotaBucket{
+			{ID: "five_hour", RemainingPct: 60},
+			{ID: "seven_day_sonnet", RemainingPct: 22},
+			{ID: "seven_day_opus", RemainingPct: 95},
+		}, map[string]string{"claude-opus": "five_hour", "claude-sonnet-4": "seven_day_sonnet", "": "five_hour"}},
+	} {
+		a := AgentQuota{Kind: tc.kind, Buckets: tc.buckets}
+		for model, want := range tc.models {
+			got := ""
+			if b := quotaSummaryBucket(a, model); b != nil {
+				got = b.ID
+			}
+			if got != want {
+				t.Errorf("%s model %q: got %q, want %q", tc.kind, model, got, want)
+			}
+		}
+	}
+}
+
 func TestParseAgyQuotaAndGatewayBalance(t *testing.T) {
 	agyRaw := json.RawMessage(`{
 		"userStatus": {

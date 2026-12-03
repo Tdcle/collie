@@ -47,9 +47,11 @@ type AgentQuota struct {
 	ResetCredits int           `json:"reset_credits,omitempty"`
 	Note         string        `json:"note,omitempty"`
 	Buckets      []QuotaBucket `json:"buckets,omitempty"`
-	Source       string        `json:"source,omitempty"`
-	Stale        bool          `json:"stale,omitempty"`
-	UpdatedAt    time.Time     `json:"updated_at"`
+	// Model slug or family -> limiting bucket ID. "*" denotes a shared limit.
+	SummaryBuckets map[string]string `json:"summary_buckets,omitempty"`
+	Source         string            `json:"source,omitempty"`
+	Stale          bool              `json:"stale,omitempty"`
+	UpdatedAt      time.Time         `json:"updated_at"`
 }
 
 // MachineQuota groups all installed agents' quotas for one computer.
@@ -234,6 +236,10 @@ func (s *Server) localMachineQuota(parent context.Context, fresh bool) MachineQu
 			if prev, ok := prevByKind[k]; ok {
 				q = mergeStaleAgentQuota(prev, q, now)
 			}
+			if k == "codex" {
+				q.Model, _ = s.codexConfigDefaults()
+			}
+			q.SummaryBuckets = quotaSummaryBuckets(q)
 			results[idx] = q
 		}(i, kind)
 	}
@@ -270,7 +276,38 @@ func (s *Server) localMachineQuota(parent context.Context, fresh bool) MachineQu
 func (s *Server) listQuotas(w http.ResponseWriter, r *http.Request) {
 	fresh := r.URL.Query().Get("fresh") != ""
 	out, at := s.collectClusterQuotas(r.Context(), fresh)
-	writeJSON(w, 200, map[string]any{"machines": out, "updated_at": at})
+	reply := map[string]any{"machines": out, "updated_at": at}
+	q := r.URL.Query()
+	machine, kind, model := q.Get("machine"), q.Get("kind"), q.Get("model")
+	if kind == "" && s.sup != nil {
+		// The collected windows are cacheable. Resolve the running Router at
+		// response time so a model switch does not wait for a new quota probe.
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		live, _ := s.sup.liveAgents(ctx)
+		cancel()
+		if router, ok := live[routerName]; ok {
+			_, machine = split(router.Pane)
+			kind = router.Kind
+			s.sup.mu.Lock()
+			model = s.sup.st.Settings.RouterModel
+			if run := s.sup.routerRunLocked(); run != nil {
+				model = run[0]
+			}
+			s.sup.mu.Unlock()
+		}
+	}
+	for _, m := range out {
+		if m.ID != firstNonEmpty(machine, "hub") {
+			continue
+		}
+		for _, a := range m.Agents {
+			if a.Kind == kinds[kind] {
+				reply["summary"] = map[string]any{"machine": m.ID, "kind": a.Kind, "model": firstNonEmpty(model, a.Model), "bucket": quotaSummaryBucket(a, model)}
+				break
+			}
+		}
+	}
+	writeJSON(w, 200, reply)
 }
 
 func (s *Server) collectClusterQuotas(parent context.Context, fresh bool) ([]MachineQuota, time.Time) {
@@ -376,6 +413,10 @@ func (s *Server) collectClusterQuotas(parent context.Context, fresh bool) ([]Mac
 			}
 			if online && s.herdr != nil {
 				if mq, err := s.fetchRemoteQuota(parent, d.ID, fresh); err == nil {
+					for i := range mq.Agents {
+						// Nodes predating summary_buckets still supply the raw windows.
+						mq.Agents[i].SummaryBuckets = quotaSummaryBuckets(mq.Agents[i])
+					}
 					mq.ID = d.ID
 					mq.Name = d.Name
 					if mq.OS == "" {
@@ -537,9 +578,127 @@ func (s *Server) isAgentUnusableForDispatch(machineID, kind string) (bool, strin
 	return false, ""
 }
 
+// quotaSummaryBuckets compares windows only when they constrain the same model.
+func quotaSummaryBuckets(a AgentQuota) map[string]string {
+	best := map[string]QuotaBucket{}
+	add := func(key string, b QuotaBucket) {
+		if prev, ok := best[key]; !ok || b.RemainingPct < prev.RemainingPct {
+			best[key] = b
+		}
+	}
+	for _, b := range a.Buckets {
+		switch a.Kind {
+		case "agy":
+			group, _, _ := strings.Cut(strings.ToLower(b.Label), " · ")
+			switch {
+			case strings.Contains(group, "gemini"):
+				add("gemini", b)
+			case strings.Contains(group, "claude"), strings.Contains(group, "gpt"):
+				add("claude", b)
+				add("gpt", b)
+			default:
+				add(strings.ToLower(firstNonEmpty(b.Model, group)), b)
+			}
+		case "claude":
+			family, specific := strings.CutPrefix(b.ID, "seven_day_")
+			if specific {
+				add(family, b)
+			} else {
+				add("*", b)
+			}
+		case "codex":
+			pool := strings.TrimSuffix(strings.TrimSuffix(b.ID, "-primary"), "-secondary")
+			switch {
+			case pool == "codex", b.ID == "primary", b.ID == "secondary":
+				add("*", b)
+			case b.Model != "":
+				add(strings.ToLower(b.Model), b)
+			case pool == "codex_spark":
+				add("spark", b)
+			}
+		}
+	}
+	// Claude's account-wide windows apply alongside its per-family windows.
+	if shared, ok := best["*"]; ok && a.Kind == "claude" {
+		for family := range best {
+			add(family, shared)
+		}
+	}
+	ids := make(map[string]string, len(best))
+	for key, b := range best {
+		ids[key] = b.ID
+	}
+	return ids
+}
+
+// A machine can run several sessions of one CLI. Prefer its live Router,
+// otherwise show a model-specific percentage only if the sessions agree.
+func (sp *Super) quotaModelsLocked(machine string, agents []AgentView) map[string]string {
+	models := map[string]string{}
+	var router *AgentView
+	for i := range agents {
+		a := &agents[i]
+		if a.Machine != machine || !a.IsAgent {
+			continue
+		}
+		kind := kinds[a.Kind]
+		model := ""
+		if a.Run != nil {
+			model = a.Run[0]
+		} else if w := sp.st.Workers[a.Name]; w != nil && w.PaneID == a.PaneID {
+			model = w.Model
+			if w.Run != nil {
+				model = w.Run[0]
+			}
+		}
+		if prev, seen := models[kind]; seen && prev != model {
+			model = ""
+		}
+		models[kind] = model
+		if a.Name == routerName && firstNonEmpty(machine, "hub") == firstNonEmpty(sp.routerActiveMachine, firstNonEmpty(sp.st.Settings.RouterMachine, "hub")) {
+			router = a
+		}
+	}
+	if router != nil {
+		model := sp.st.Settings.RouterModel
+		if run := sp.routerRunLocked(); run != nil {
+			model = run[0]
+		}
+		models[kinds[router.Kind]] = model
+	}
+	return models
+}
+
+func quotaSummaryBucket(a AgentQuota, model string) *QuotaBucket {
+	ids := a.SummaryBuckets
+	if ids == nil {
+		ids = quotaSummaryBuckets(a)
+	}
+	model = strings.ToLower(firstNonEmpty(model, a.Model))
+	id := ids[model]
+	if id == "" {
+		for _, word := range strings.FieldsFunc(model, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+		}) {
+			if id = ids[word]; id != "" {
+				break
+			}
+		}
+	}
+	if id == "" {
+		id = ids["*"]
+	}
+	for i := range a.Buckets {
+		if id != "" && a.Buckets[i].ID == id {
+			return &a.Buckets[i]
+		}
+	}
+	return nil
+}
+
 // machineQuotaBrief formats a compact one-line quota summary for `collie list`
 // so Collie's Router sees live remaining quotas and arrears before dispatching.
-func (s *Server) machineQuotaBrief(machineID string) string {
+func (s *Server) machineQuotaBrief(machineID string, models map[string]string) string {
 	if s == nil {
 		return ""
 	}
@@ -556,21 +715,16 @@ func (s *Server) machineQuotaBrief(machineID string) string {
 	}
 	var parts []string
 	for _, a := range mq.Agents {
+		bucket := quotaSummaryBucket(a, models[a.Kind])
 		switch {
-		case a.Status == "exhausted" || (a.BalanceOK != nil && !*a.BalanceOK):
+		case (a.Status == "exhausted" && bucket == nil) || (a.BalanceOK != nil && !*a.BalanceOK):
 			if a.Balance != "" {
 				parts = append(parts, fmt.Sprintf("%s=UNAVAILABLE(%s)", a.Kind, a.Balance))
 			} else {
 				parts = append(parts, fmt.Sprintf("%s=EXHAUSTED", a.Kind))
 			}
-		case len(a.Buckets) > 0:
-			minRem := a.Buckets[0].RemainingPct
-			for _, b := range a.Buckets[1:] {
-				if b.RemainingPct < minRem {
-					minRem = b.RemainingPct
-				}
-			}
-			parts = append(parts, fmt.Sprintf("%s=%.0f%%", a.Kind, minRem))
+		case bucket != nil:
+			parts = append(parts, fmt.Sprintf("%s=%s%%", a.Kind, strconv.FormatFloat(bucket.RemainingPct, 'f', -1, 64)))
 		case a.Balance != "":
 			parts = append(parts, fmt.Sprintf("%s=%s", a.Kind, strings.ReplaceAll(a.Balance, " ", "")))
 		case a.Status == "api_key":
@@ -1235,6 +1389,7 @@ func (s *Server) collectClaudeQuota(ctx context.Context) AgentQuota {
 	oauthTok, subType := s.readClaudeOAuthToken(ctx, cfg)
 	if oauthTok != "" {
 		if uq, err := fetchAnthropicOAuthUsage(ctx, oauthTok, subType); err == nil {
+			uq.Model = cfgModel
 			return uq
 		} else {
 			q.Status = "error"
