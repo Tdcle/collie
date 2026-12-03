@@ -33,14 +33,17 @@
 | **Worker 稳定性三件套（API 退避重试 / 存活校验与 `agent_name_taken` 重绑 / 空闲无损休眠 GC）** | `worker_error.go`、`worker_liveness.go`、`worker_gc.go` (`v0.3.35`) | 已完成 (Phase 1A) | `c0eaf79` | `worker_error.go` 联动自研 `isAgentUnusableForDispatch` 配额健康度（硬配额错误直接失败不重试）；`worker_liveness.go` 补齐 `cmd`/`powershell`/`pwsh` `.exe`、`PS C:\...>` / `C:\...>` 裸壳识别与 `samePath()` 路径比对；`worker_gc.go` 通过 herdr Named Pipe 无弹窗关闭空闲 workspace 并保留 session 随时可 `--resume` |
 | **Session Guard 跨节点防串线 + Agy 汇报尾流 Drain** | `session_guard.go`、`agy.go`、`chat.go`、`superapi.go` (`v0.3.35`) | 已完成 (Phase 1A) | `c2e96db` | 显式绑定 pane ↔ session ID 并通过 `POST /api/node/pane-context` 同步跨节点排除表；`normGuardPath()` 经 `winClean()` + 大小写不敏感归一化 Windows 路径；`superStop` 对刚汇报的 `agy` Worker 执行 `waitForPostReportDrain` 防长回复被 `Esc` 截断 |
 | **Smart Pending 自动退场 + 重复 `--opt` 覆盖 + 飞书卡片层级升级** | `smart_pending.go`、`dup_opts.go`、`lark.go`、`feishu_card_sanitize.go` (`v0.3.35`) | 已完成 (Phase 1A) | `4b9acd6` | 引用回复直关卡片、5 分钟内紧邻未引用回复柔和退场（`receded`，仍可点）、重复同类 `--opt` 自动 `superseded` 并链式压缩；`lark.go` 去冗余 `Collie · ` 前缀、主题提权标题、首句/Worker 作副标题并剥离裸 IPv6；外部来源免 75s Web 活跃抑制；保持 `lark-cli` 单向推送（含 Windows `hideCmd`）零新增 Go 依赖 |
+| **前端原生 Rich Blocks + Router 提示词升级** | `web/js/19-markdown-visuals.js`、`web/css/06-rich-rendering-motion.css`、`cli.go` (`v0.3.35`) | 已完成 (Phase 1B) | `37122f3` | 纯原生 JS/CSS 写入 `web/js/05-agent-conversation-files.js`、`web/css/00-tokens-layout.css`、`web/css/01-conversation-composer.css`：支持 fenced `steps` 流程时间轴、`metrics` 指标条、GitHub 5 级 Callout（`NOTE/TIP/IMPORTANT/WARNING/CAUTION`）与安全白名单 `<details><summary>` 折叠块；同步升级 `routerDoc` 提示词；零重型第三方 vendor（不引 mermaid/katex/xterm） |
+| **对话框派活卡片展开/收起交互** | `web/js/04-collie-chat.js`、`web/css/01-conversation-composer.css` (`v0.3.35`) | 已完成 (Phase 1B) | `830ecbd` | 对话流派活（`spawn`）与长轨迹事件默认单行收起，补齐 `展开/收起` 按钮与内联 `.ev-detail` 元信息/任务摘要面板，点击 `会话 →` 直达会话不冲突，保持 Alpine Slate 轨迹轴整洁不刷屏 |
+| **`--opt` 选项胶囊 + 自由输入 + `smart_pending` / `dup_opts` 交互收口** | `web/js/04-collie-chat.js`、`web/css/06-rich-rendering-motion.css` (`v0.3.35`) | 已完成 (Phase 1B) | `1168e17` | 底部清晰一键选项胶囊 + 内联「补充一句」自由输入框 + 可展开 `<details class="reply-receipt">` 决策回执；完整对接 Phase 1A `receded` 柔和退场（仍可点）、`superseded` 自动收起与「查看新提问 →」直跳、以及多条待确认 `全部略过`（`POST /api/super/dismiss-all`） |
 
 ---
 
-## 3. 计划移植清单（Phase 1B+）
+## 3. 计划移植清单（Phase 2+）
 
 | 阶段 | 模块 / 能力 | 上游参考文件 | 关键 Win 适配点 |
 | :---: | :--- | :--- | :--- |
-| **Phase 1B** | **前端 Rich Blocks + 派活折叠 + `--opt` 交互升级** | `web/js/*.js`、`web/css/*.css` | 保持 Alpine Slate 零构建、无重型 vendor；对接 Phase 1A 新增的 `Entry.Pick`（`picked`/`custom`/`dismissed`/`superseded`/`receded`）与 `POST /api/super/dismiss-all` |
+| **Phase 2** | **Windows 原生实测切回主力 + 定期巡检** | `scripts/check-upstream.sh` | Windows 编译运行实测验收，按需挂周期巡检 |
 | **Phase 3** | **抽屉 50:50 宽屏分栏 / 移动端防抖 / 大视频直下** | `files.go`、局部 CSS | 保持 Alpine Slate 视觉克制，按需摘取 |
 
 ---
