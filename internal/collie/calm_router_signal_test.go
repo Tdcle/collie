@@ -24,13 +24,13 @@ type mockHerdrPane struct {
 }
 
 type mockHerdrEnv struct {
-	mu           sync.Mutex
-	panes        []mockHerdrPane
+	mu                sync.Mutex
+	panes             []mockHerdrPane
 	agentListOverride any
-	prompts      []struct{ target, text string }
-	closedWS     []string
-	closedPanes  []string
-	sentKeys     []struct {
+	prompts           []struct{ target, text string }
+	closedWS          []string
+	closedPanes       []string
+	sentKeys          []struct {
 		paneID string
 		keys   []string
 	}
@@ -134,7 +134,7 @@ func (m *mockHerdrEnv) handle(method string, params map[string]any) (any, *Herdr
 			}
 			agents = append(agents, a)
 		}
-		return map[string]any{"agents": agents}, nil
+		return map[string]any{"type": "agent.list", "agents": agents}, nil
 	case "pane.list":
 		panes := make([]map[string]any, 0, len(m.panes))
 		for _, p := range m.panes {
@@ -153,7 +153,7 @@ func (m *mockHerdrEnv) handle(method string, params map[string]any) (any, *Herdr
 			}
 			panes = append(panes, item)
 		}
-		return map[string]any{"panes": panes}, nil
+		return map[string]any{"type": "pane.list", "panes": panes}, nil
 	case "workspace.list":
 		seen := map[string]bool{}
 		wss := make([]map[string]any, 0)
@@ -172,7 +172,7 @@ func (m *mockHerdrEnv) handle(method string, params map[string]any) (any, *Herdr
 				"pane_count":   1,
 			})
 		}
-		return map[string]any{"workspaces": wss}, nil
+		return map[string]any{"type": "workspace.list", "workspaces": wss}, nil
 	case "pane.get":
 		pid, _ := params["pane_id"].(string)
 		for _, p := range m.panes {

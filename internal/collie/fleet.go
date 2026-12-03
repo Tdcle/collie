@@ -559,16 +559,17 @@ func (h *Herdr) fanOut(ctx context.Context, method string, evidence *agentListEv
 			if m.ID != "" {
 				raw = suffixIDs(raw, m.ID)
 			}
-			var body map[string][]json.RawMessage
+			var body map[string]json.RawMessage
 			if err := json.Unmarshal(raw, &body); err != nil {
 				ch <- res{id: m.ID, err: err}
 				return
 			}
-			if method == "agent.list" && body[key] == nil {
-				ch <- res{id: m.ID, err: errors.New("agent.list response missing agents array")}
+			var items []json.RawMessage
+			if err := json.Unmarshal(body[key], &items); err != nil || items == nil {
+				ch <- res{id: m.ID, err: fmt.Errorf("%s response missing valid %s array", method, key)}
 				return
 			}
-			ch <- res{id: m.ID, items: body[key]}
+			ch <- res{id: m.ID, items: items}
 		}(m)
 	}
 	merged := []json.RawMessage{}

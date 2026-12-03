@@ -2,6 +2,7 @@ package collie
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
 	"net/url"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // readFile lets the web app preview or download a file an agent mentions or
@@ -54,7 +56,7 @@ func attachmentDisposition(p string) string {
 	if fallback == "" {
 		fallback = "download"
 	}
-	return `attachment; filename="` + fallback + `"; filename*=UTF-8''` + url.PathEscape(name)
+	return `attachment; filename="` + fallback + `"; filename*=UTF-8''` + strings.ReplaceAll(url.QueryEscape(name), "+", "%20")
 }
 
 func classifyArtifactExt(p string) string {
@@ -64,6 +66,8 @@ func classifyArtifactExt(p string) string {
 		return "image"
 	case "pdf":
 		return "pdf"
+	case "mp4", "mov", "webm", "m4v":
+		return "video"
 	case "md", "markdown":
 		return "markdown"
 	case "csv", "tsv":
@@ -77,6 +81,24 @@ func classifyArtifactExt(p string) string {
 	default:
 		return ""
 	}
+}
+
+// A browser on another hub cannot attach its bearer header to a native download.
+// Accept it in a form body, then route only the authenticated GET to the node.
+func (s *Server) browserDownload(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	if err := r.ParseForm(); err != nil {
+		writeJSON(w, 400, map[string]any{"error": "无效下载请求"})
+		return
+	}
+	q := url.Values{"download": {"1"}, "path": {r.PostForm.Get("path")}, "machine": {r.PostForm.Get("machine")}}
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, "/api/file?"+q.Encode(), nil)
+	if err != nil {
+		writeJSON(w, 400, map[string]any{"error": "无效下载请求"})
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+r.PostForm.Get("token"))
+	s.auth(s.routed(s.readFile)).ServeHTTP(w, req)
 }
 
 func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
@@ -108,12 +130,8 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		writeJSON(w, 400, map[string]any{"error": err.Error()})
 		return
-	case fi.IsDir():
-		writeJSON(w, 400, map[string]any{"error": "这是一个文件夹"})
-		return
-	}
-	if isDownload && fi.Size() > fileArtifactMax {
-		writeJSON(w, 413, map[string]any{"error": "文件超过 100 MB，无法通过网页直接下载"})
+	case !fi.Mode().IsRegular():
+		writeJSON(w, 400, map[string]any{"error": "仅支持普通文件"})
 		return
 	}
 	f, err := os.Open(p)
@@ -123,7 +141,17 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 
+	fi, err = f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		writeJSON(w, 400, map[string]any{"error": "无法读取普通文件"})
+		return
+	}
 	extKind := classifyArtifactExt(p)
+	video := extKind == "video" && classifyArtifactExt(raw) == "video"
+	if isDownload && fi.Size() > fileArtifactMax && !video {
+		writeJSON(w, 413, map[string]any{"error": "文件超过 100 MB，无法通过网页直接下载"})
+		return
+	}
 
 	if q.Get("meta") == "1" {
 		kind := extKind
@@ -156,7 +184,25 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 		h.Set("X-File-Kind", "download")
 		h.Set("X-File-Size", strconv.FormatInt(fi.Size(), 10))
 		h.Set("X-File-Path", url.PathEscape(s.tilde(p)))
-		io.Copy(w, io.LimitReader(f, fileArtifactMax))
+		// A tunnel FIN closes the read half. A write waiting for yamux's
+		// receive window still needs a deadline to wake up on cancellation.
+		ctrl := http.NewResponseController(w)
+		done := make(chan struct{})
+		stop := context.AfterFunc(r.Context(), func() {
+			defer close(done)
+			ctrl.SetWriteDeadline(time.Now())
+		})
+		defer func() {
+			if !stop() {
+				<-done
+			}
+		}()
+		io.CopyN(w, f, fi.Size())
+		return
+	}
+
+	if video {
+		writeJSON(w, 400, map[string]any{"error": "请下载视频原件"})
 		return
 	}
 
@@ -262,7 +308,11 @@ func (s *Server) tryRemoteDownloadFile(w http.ResponseWriter, r *http.Request, r
 			h.Set("Cache-Control", "no-store")
 		}
 		w.WriteHeader(resp.StatusCode)
-		io.Copy(w, io.LimitReader(resp.Body, fileArtifactMax+4096))
+		if resp.StatusCode == http.StatusOK && classifyArtifactExt(rawPath) == "video" {
+			io.Copy(w, resp.Body)
+		} else {
+			io.Copy(w, io.LimitReader(resp.Body, fileArtifactMax+4096))
+		}
 		return true
 	}
 	return false

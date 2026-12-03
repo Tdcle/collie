@@ -1,13 +1,140 @@
 package collie
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"io"
+	"mime"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/fstest"
+	"time"
+
+	"github.com/hashicorp/yamux"
 )
+
+func TestVideoOriginalAcrossHub(t *testing.T) {
+	node := &Server{home: t.TempDir(), node: true}
+	name := "视频 +样本.MP4"
+	p := filepath.Join(node.home, name)
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("end"), fileArtifactMax+1); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	src, err := os.Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := sha256.New()
+	size, err := io.Copy(expected, src)
+	src.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan struct{}, 1)
+	left, right := net.Pipe()
+	nodeTunnel, err := yamux.Server(left, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nodeTunnel.Close()
+	hubTunnel, err := yamux.Client(right, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hubTunnel.Close()
+	ns := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" || r.ContentLength > 0 {
+			t.Error("hub forwarded browser credentials or form body")
+		}
+		node.readFile(w, r)
+		done <- struct{}{}
+	})}
+	go ns.Serve(nodeTunnel)
+	defer ns.Close()
+	tr := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		return hubTunnel.Open()
+	}}
+	defer tr.CloseIdleConnections()
+	hub := &Server{home: t.TempDir(), token: "test-only", web: fstest.MapFS{}}
+	hub.herdr = newHerdr("", "hub", hub.home)
+	hub.herdr.attach(&Machine{ID: "win", Online: true, client: &http.Client{Transport: tr}})
+	hs := httptest.NewServer(hub.Routes())
+	defer hs.Close()
+	link := hs.URL + "/api/file?download=1&path=" + url.QueryEscape("~/"+name)
+	resp, err := http.Get(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 401 {
+		t.Fatalf("unauthenticated GET: %d", resp.StatusCode)
+	}
+	for _, mode := range []string{"fallback", "explicit", "remote-form", "cancel-fallback", "cancel-explicit"} {
+		t.Run(mode, func(t *testing.T) {
+			u := link
+			if mode == "explicit" || mode == "cancel-explicit" {
+				u += "&machine=win"
+			}
+			req, err := http.NewRequest("GET", u, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.AddCookie(&http.Cookie{Name: cookieName, Value: hub.token})
+			var resp *http.Response
+			if mode == "remote-form" {
+				resp, err = http.PostForm(hs.URL+"/api/file/download", url.Values{"token": {hub.token}, "machine": {"win"}, "path": {"~/" + name}})
+			} else {
+				resp, err = http.DefaultClient.Do(req)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			_, params, err := mime.ParseMediaType(resp.Header.Get("Content-Disposition"))
+			if resp.StatusCode != 200 || resp.ContentLength != size || err != nil || params["filename"] != name {
+				t.Fatalf("download: %d length=%d disposition=%v", resp.StatusCode, resp.ContentLength, params)
+			}
+			if strings.HasPrefix(mode, "cancel-") {
+				resp.Body.Close()
+			} else {
+				h := sha256.New()
+				n, err := io.Copy(h, resp.Body)
+				if err != nil || n != size || !bytes.Equal(h.Sum(nil), expected.Sum(nil)) {
+					t.Fatalf("corrupt download: %d, %v", n, err)
+				}
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("node file stream still open")
+			}
+		})
+	}
+	if err := os.Rename(p, p+".zip"); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	node.readFile(rec, httptest.NewRequest("GET", "/api/file?download=1&path="+url.QueryEscape("~/"+name+".zip"), nil))
+	if rec.Code != 413 {
+		t.Fatalf("oversized archive: %d", rec.Code)
+	}
+}
 
 func TestReadFileHTMLSandboxAndAttachmentDisposition(t *testing.T) {
 	dir := t.TempDir()

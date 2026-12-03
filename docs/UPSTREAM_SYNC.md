@@ -26,6 +26,7 @@
 
 | 模块 / 能力 | 上游参考 | 状态 | 本地 Commit | Win 适配与自研备注 |
 | :--- | :--- | :--- | :--- | :--- |
+| **大视频原件流式下载** | `3c55fbc` (`v0.3.35` / PR #13) | 已移植 (P5) | `feat(files): stream original video downloads through the hub` | MP4、MOV、WebM、M4V 普通文件可超过 100 MiB。文件侧栏仅读元数据，原件由浏览器原生下载；指定节点和 Hub 自动查找均支持流式转发。 |
 | **侧栏批量发现 Codex 进程** | `f4ac7a0` (`v0.2.82`) | 已移植 (P4) | `perf(external): index Codex rollouts once per discovery pass` | 每轮扫描一次 rollout，按工作目录索引最新记录。Windows 兼容大小写、分隔符和 UNC 路径。沿用上游同目录匹配规则，每个进程独立校验启动前 5 秒的修改时间下限。 |
 | **独立 Antigravity CLI 历史会话发现与续接** | `6ddde76` (`v0.2.85`) | 已移植 (P3) | `feat(agy): discover and resume standalone CLI history on its owning node` | 以 transcript 修改时间筛选最近 7 天、最多 20 条，按节点和原始会话 ID 去重。原节点复核工作目录及原生 .db/.pb 数据后才允许续接，支持 Windows 盘符和本机 file URI。复用原有 pane 会话绑定，保留 `3430995` 的免桌面配额和上下文读数。 |
 | **命名 SSE `ping` 心跳 + 前台/静默假在线自动恢复** | `5eb412c` (`v0.3.33`，仅 SSE 心跳与前端重连部分) | 已移植 (P2) | `fix(sse): emit named ping heartbeat and recover stale foreground streams` | `server.go` 的 `sseWriter.comment()` 改为发送命名 `event: ping\ndata: {}\n\n`（覆盖全部 SSE 端点）；`web/js/00-core-api-auth.js` 追踪最后一次 SSE 活动时间（含 `ping`/`super`/`state`/`onopen`），通过 15s watchdog（35s 静默判定假在线）以及 `visibilitychange`/`pageshow`/`focus`/`online` 主动安全关闭旧连接并重建单一 `EventSource`（带 3s 节流与 500ms 突发合并防并发重复连接），恢复后防重入补齐 `/api/super` + `/api/state` 快照，完整兼容 `de1d819` 发送回执与 `de08d54` `--opt` 行内输入焦点/中文 IME 保护。 |

@@ -10,7 +10,7 @@
   // already linked inline via Markdown `[label](path)` or `<a class="fpath">`!
   const ARTIFACT_EXTS = new Set([
     "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "tsv",
-    "zip", "tar", "gz", "tgz", "7z", "rar"
+    "zip", "tar", "gz", "tgz", "7z", "rar", "mp4", "mov", "webm", "m4v"
   ]);
 
   const BADGE_META = {
@@ -44,7 +44,9 @@
   // Matches unlinked spaced paths (`C:\Users\26422\Documents\SFD-Net 2\summary.csv` or `<C:/path with spaces/report.pdf>`)
   // while skipping files already wrapped in clickable Markdown `[label](path)` links!
   const ANGLE_FILE_RE = /(?<!\]\()<(?:file:\/\/\/?)?((?:~[\\/]|\/|[A-Za-z]:[\\/])[^>#\r\n]+\.([A-Za-z0-9]{1,8}))(?:#[^>\r\n]*)?>/gi;
-  const SPACED_WIN_UNIX_RE = /(?:^|[\s(（"':：])((?:~[\\/]|\/(?:Users|home|root|tmp|var|opt|private)[\\/]|[A-Za-z]:[\\/])[^\r\n`"'<>|*?]+\.(?:pdf|docx?|xlsx?|pptx?|csv|tsv|zip|tar|tgz|gz|7z|rar))(?=$|[\s)）"'，。,;；])/gim;
+  const SPACED_WIN_UNIX_RE = /(?:^|[\s(（"':：])((?:~[\\/]|\/(?:Users|home|root|tmp|var|opt|private)[\\/]|[A-Za-z]:[\\/])[^\r\n`"'<>|*?]+\.(?:pdf|docx?|xlsx?|pptx?|csv|tsv|zip|tar|tgz|gz|7z|rar|mp4|mov|webm|m4v))(?=$|[\s)）"'，。,;；])/gim;
+
+  const isVideoPath = (p) => /\.(?:mp4|mov|webm|m4v)$/i.test(String(p).trim());
 
   function extOf(p) {
     const clean = String(p || "").split(/[?#]/)[0];
@@ -151,6 +153,40 @@
     async function downloadArtifact(path, knownMachine, triggerBtn) {
       if (triggerBtn) { triggerBtn.disabled = true; triggerBtn.classList.add("busy"); }
       try {
+        if (isVideoPath(path)) {
+          let machine = knownMachine;
+          if (machine === undefined) {
+            const file = await deps.findFile(path);
+            if (!file) throw new Error("在连接的电脑上未找到该文件");
+            machine = file.machine;
+          }
+          const query = new URLSearchParams({ path, machine: machine || "", download: "1" });
+          const r = routeReq("/api/file?" + query);
+          if (r.hub) {
+            const dest = new URL(r.url);
+            const form = document.createElement("form");
+            form.method = "post";
+            form.action = dest.origin + dest.pathname + "/download";
+            for (const [name, value] of Object.entries({ path: dest.searchParams.get("path"), machine: dest.searchParams.get("machine"), token: r.hub.token })) {
+              const input = document.createElement("input");
+              input.type = "hidden";
+              input.name = name;
+              input.value = value;
+              form.append(input);
+            }
+            document.body.append(form);
+            form.submit();
+            form.remove();
+          } else {
+            const a = document.createElement("a");
+            a.href = r.url;
+            a.download = path.split(/[\\/]/).pop();
+            document.body.append(a);
+            a.click();
+            a.remove();
+          }
+          return;
+        }
         const tries = knownMachine !== undefined ? [knownMachine] : fileTries();
         let blob = null, finalName = path.split(/[\\/]/).pop() || "download";
         for (const m of tries) {
@@ -307,15 +343,15 @@
         }
       }
 
-      if (f.kind === "office" || f.kind === "archive" || f.kind === "binary") {
+      if (f.kind === "video" || f.kind === "office" || f.kind === "archive" || f.kind === "binary") {
         if (headSetter) headSetter((BADGE_META[ext]?.badge) || "", "", false);
-        const typeDesc = f.kind === "office" ? "Office 文档（Word / Excel / PPT）" : f.kind === "archive" ? "压缩归档包" : "二进制文件";
-        const canDl = f.size > 0 && f.size <= FILE_DL_MAX;
+        const typeDesc = f.kind === "video" ? "视频原件" : f.kind === "office" ? "Office 文档（Word / Excel / PPT）" : f.kind === "archive" ? "压缩归档包" : "二进制文件";
+        const canDl = f.kind === "video" || (f.size > 0 && f.size <= FILE_DL_MAX);
         body.innerHTML = `<div class="fv-binary-card">
           <div class="fv-bin-badge">${esc((BADGE_META[ext]?.badge) || ext.toUpperCase() || "FILE")}</div>
           <h4>${esc(path.split(/[\\/]/).pop() || path)}</h4>
           <p class="muted">${typeDesc} · ${fmtSize(f.size)}${where ? " · 位于 " + esc(machineName(f.machine)) : ""}</p>
-          ${canDl ? `<button type="button" class="btn primary" data-fv-dl-btn>一键下载到本机打开</button>` : `<p class="muted">文件体积超过 100 MB 在线下载限制</p>`}
+          ${canDl ? `<button type="button" class="btn primary" data-fv-dl-btn>下载原件</button>` : `<p class="muted">文件体积超过 100 MB 在线下载限制</p>`}
         </div>`;
         bindDl();
         return true;
@@ -356,7 +392,7 @@
         const p = card.dataset.artOpen;
         const ext = extOf(p);
         const meta = BADGE_META[ext];
-        if (meta && !meta.canPreview) {
+        if (isVideoPath(p) || (meta && !meta.canPreview)) {
           downloadArtifact(p, undefined, card.querySelector("[data-art-dl]"));
         } else {
           deps.openFile(p);
@@ -367,5 +403,5 @@
     return { artifactsIn, downloadArtifact, renderRichFilePane, extOf, FILE_DL_MAX };
   }
 
-  window.CollieArtifacts = { initArtifacts };
+  window.CollieArtifacts = { initArtifacts, isVideoPath };
 })();

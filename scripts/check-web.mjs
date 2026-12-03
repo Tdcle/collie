@@ -4,6 +4,46 @@
 // pending confirmation bar, offline syntax highlighting, and quota popover.
 import fs from "node:fs";
 import vm from "node:vm";
+import assert from "node:assert/strict";
+
+// The browser owns the original transfer. Stub only metadata and native
+// navigation so an accidental fetch/blob path fails this check.
+{
+  let clicked, submitted;
+  const document = {
+    body: { append() {} }, addEventListener() {},
+    createElement: () => ({
+      fields: {}, remove() {}, click() { clicked = this; }, submit() { submitted = this; },
+      append(input) { this.fields[input.name] = input.value; },
+    }),
+  };
+  const ctx = { document, window: {}, URL, URLSearchParams };
+  vm.runInNewContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx);
+  const path = "~/临时 视频.MP4";
+  for (const ext of ["mp4", "MOV", "webm", "m4v"]) assert(ctx.window.CollieArtifacts.isVideoPath("样本." + ext));
+  assert(!ctx.window.CollieArtifacts.isVideoPath("样本.mp4.zip"));
+  const deps = {
+    findFile: async () => ({ kind: "video", machine: "win", size: 105000000 }),
+    routeReq: url => ({ url }), toast: msg => { throw new Error(msg); },
+    esc: String, tilde: String, fmtSize: String, getMachinesCount: () => 1,
+  };
+  const ui = ctx.window.CollieArtifacts.initArtifacts(deps);
+  await ui.downloadArtifact(path);
+  const q = new URL(clicked.href, "https://hub.example").searchParams;
+  assert.equal(q.get("path"), path);
+  assert.equal(q.get("machine"), "win");
+  assert.equal(q.get("download"), "1");
+  const body = { querySelector: () => null };
+  await ui.renderRichFilePane(path, await deps.findFile(), null, { body, pathEl: {} });
+  assert.match(body.innerHTML, /下载原件/);
+  const remote = ctx.window.CollieArtifacts.initArtifacts({ ...deps, routeReq: url => ({
+    url: "https://remote.example" + url, hub: { token: "test-only" },
+  }) });
+  await remote.downloadArtifact(path, "win");
+  assert.equal(submitted.method, "post");
+  assert.equal(submitted.action, "https://remote.example/api/file/download");
+  assert.deepEqual(submitted.fields, { machine: "win", path, token: "test-only" });
+}
 
 function runScenario(authed, initHash = "#/collie?quotas=1") {
   const listeners = new Map();

@@ -779,12 +779,14 @@
   }
   async function fetchFile(path, machine) {
     const clean = String(path || "").split(/[?#]/)[0];
-    const asParam = IMG_EXT.test(clean) ? "&as=image" : /\.pdf$/i.test(clean) ? "&as=pdf" : "";
+    const video = window.CollieArtifacts.isVideoPath(path);
+    const asParam = video ? "&meta=1" : IMG_EXT.test(clean) ? "&as=image" : /\.pdf$/i.test(clean) ? "&as=pdf" : "";
     const q = `/api/file?path=${encodeURIComponent(path)}${machine ? "&machine=" + encodeURIComponent(machine) : ""}${asParam}`;
     const r = routeReq(q);
     const res = await fetch(r.url, { headers: r.hub ? { Authorization: "Bearer " + r.hub.token } : {}, credentials: r.hub ? "omit" : "same-origin" });
     if (res.status === 404) return null;
     if (!res.ok) { let e = {}; try { e = await res.json(); } catch {} throw new Error(e.error || "打不开这个文件"); }
+    if (video) return { ...await res.json(), machine };
     return { kind: res.headers.get("X-File-Kind"), size: +res.headers.get("X-File-Size") || 0,
       path: decodeURIComponent(res.headers.get("X-File-Path") || path), blob: await res.blob(), machine };
   }
@@ -1013,7 +1015,7 @@
     if (!f) { body.innerHTML = `<p class="fv-note">在${tries.length > 1 ? "各台电脑" : "这台电脑"}上都没找到这个文件。</p>`; return; }
     currentOpenFile = { path: path, displayPath: f.path || path, machine: f.machine };
     const dlBtn = $("#fv-dl"), wideBtn = $("#fv-wide");
-    if (dlBtn) dlBtn.hidden = !(f.size >= 0 && f.size <= FILE_DL_MAX);
+    if (dlBtn) dlBtn.hidden = f.kind !== "video" && !(f.size >= 0 && f.size <= FILE_DL_MAX);
     if (wideBtn) { wideBtn.hidden = false; wideBtn.href = wideFileHash(path, f.machine || ""); }
     if (fileUrl) { URL.revokeObjectURL(fileUrl); fileUrl = ""; }
     if (f.kind === "image") {
@@ -1066,7 +1068,7 @@
     if (!f) { body.innerHTML = `<p class="fv-note">在${tries.length > 1 ? "各台电脑" : "这台电脑"}上都没找到这个文件。</p>`; return; }
     wideOpenFile = { path, machine: f.machine };
     const dlBtn = $("#rv-dl");
-    if (dlBtn) dlBtn.hidden = !(f.size >= 0 && f.size <= FILE_DL_MAX);
+    if (dlBtn) dlBtn.hidden = f.kind !== "video" && !(f.size >= 0 && f.size <= FILE_DL_MAX);
     if (wideFileUrl) { URL.revokeObjectURL(wideFileUrl); wideFileUrl = ""; }
     if (f.kind === "image") {
       const ext = path.split(".").pop().toLowerCase();
