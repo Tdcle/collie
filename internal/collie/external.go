@@ -231,9 +231,19 @@ func (s *Server) externalSessions() []*External {
 		return []*External{}
 	}
 	var cands []*proc
+	listed := map[string]bool{}
 	for _, p := range ps {
 		kind := externalKinds[p.name]
-		if kind == "" || p.tty == "" || strings.HasPrefix(p.tty, "?") || isDesktopOrHelperProc(kind, p.args) {
+		if kind == "" || isDesktopOrHelperProc(kind, p.args) {
+			continue
+		}
+		// Even a wrapper child or a herdr process can own a CLI transcript.
+		if kind == "agy" {
+			if id := agyConversationArg(p.args); conversationRe.MatchString(id) {
+				listed[sessionExcludeKey(kind, id)] = true
+			}
+		}
+		if p.tty == "" || strings.HasPrefix(p.tty, "?") {
 			continue
 		}
 		// One agent can be a wrapper plus its real process; keep the outer one.
@@ -303,11 +313,10 @@ func (s *Server) externalSessions() []*External {
 		list = append(list, e)
 	}
 	// The desktop apps' conversations, running or resting (desktop.go).
-	listed := map[string]bool{}
 	for _, e := range list {
 		e.CanTakeOver = e.Session != ""
 		if e.Session != "" {
-			listed[e.Session] = true
+			listed[sessionExcludeKey(e.Kind, e.Session)] = true
 		}
 	}
 	list = append(list, s.desktopSessions(regs, listed, now)...)
@@ -404,14 +413,9 @@ func (s *Server) locateExternal(e *External, p *proc) {
 		}
 	case "agy":
 		brain := filepath.Join(s.agyCLIHome(), "brain")
-		for i, a := range p.args {
-			if (a == "--conversation" || a == "-c") && i+1 < len(p.args) && conversationRe.MatchString(p.args[i+1]) {
-				f := filepath.Join(brain, p.args[i+1], ".system_generated", "logs", "transcript.jsonl")
-				if isFile(f) {
-					e.Session, e.path, e.format = p.args[i+1], f, "agy"
-					return
-				}
-			}
+		if id := agyConversationArg(p.args); conversationRe.MatchString(id) {
+			e.Session, e.path, e.format = id, s.agyTranscriptByID(brain, id), "agy"
+			return
 		}
 		if e.Cwd == "" {
 			return
@@ -926,9 +930,23 @@ func (s *Server) takeOverExternal(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "invalid model or effort"})
 		return
 	}
-	e := s.externalByID(r.PathValue("id"))
+	id := r.PathValue("id")
+	if strings.HasPrefix(id, "ag-cli-") {
+		if _, busy := s.agyResuming.LoadOrStore(id, true); busy {
+			writeJSON(w, 409, map[string]any{"error": "正在恢复这个会话"})
+			return
+		}
+		defer s.agyResuming.Delete(id)
+		s.invalidateExternalCaches()
+		defer s.invalidateExternalCaches()
+	}
+	e := s.externalByID(id)
 	if e == nil {
 		writeJSON(w, 404, map[string]any{"error": "这个会话已经结束了"})
+		return
+	}
+	if e.App == appAgyCLI && !e.CanTakeOver {
+		writeJSON(w, 409, map[string]any{"error": e.ReadOnly})
 		return
 	}
 	if e.Session == "" || e.Cwd == "" {
@@ -955,7 +973,13 @@ func (s *Server) takeOverExternal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cwd := s.expand(e.Cwd)
-	if !isDir(cwd) {
+	if e.App == appAgyCLI {
+		cwd = e.Cwd
+		if issue := s.agyCLIResumeIssue(e.Session, cwd); issue != "" {
+			writeJSON(w, 409, map[string]any{"error": issue})
+			return
+		}
+	} else if !isDir(cwd) {
 		cwd = s.home
 	}
 	externalCache.Lock()
@@ -979,6 +1003,11 @@ func (s *Server) takeOverExternal(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
 	pane, ws, err := s.startAgent(ctx, "", kinds[e.Kind], name, cwd, label, args)
+	var he *HerdrError
+	if err != nil && !(errors.As(err, &he) && he.Code == "agent_not_ready") {
+		fail(w, err)
+		return
+	}
 	if pane != "" {
 		local, _ := split(pane)
 		s.herdr.RememberSession(local, e.Session)
@@ -987,11 +1016,6 @@ func (s *Server) takeOverExternal(w http.ResponseWriter, r *http.Request) {
 		s.herdr.RememberRun(pane, body.Model, body.Effort)
 	} else if pane != "" && e.Run != nil {
 		s.herdr.RememberRun(pane, e.Run[0], e.Run[1])
-	}
-	var he *HerdrError
-	if err != nil && !(errors.As(err, &he) && he.Code == "agent_not_ready") {
-		fail(w, err)
-		return
 	}
 	var warn string
 	if p := strings.TrimSpace(body.Prompt); p != "" && pane != "" {

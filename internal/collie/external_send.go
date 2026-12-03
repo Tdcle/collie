@@ -1093,7 +1093,7 @@ func (s *Server) interruptExternal(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	case "agy":
-		if e.desktop && e.Session != "" {
+		if e.App == appAgy && e.Session != "" {
 			if err := s.agyAppInterrupt(ctx, e.Session); err != nil {
 				fail(w, err)
 				return

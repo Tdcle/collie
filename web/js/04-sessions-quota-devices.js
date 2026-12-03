@@ -576,12 +576,14 @@
 
     const busyElsewhere = !!(e.live && !e.can_send && (e.status === "working" || e.status === "blocked"));
     const extWorkingNow = !!(on && !gone && e.live && e.status === "working");
-    const canChat = !!(on && !busyElsewhere && (e.can_send || e.can_take_over || e.session));
+    const cliHistory = e.app === "Antigravity CLI";
+    const canChat = !!(on && !busyElsewhere && (e.can_send || e.can_take_over || (!cliHistory && e.session)));
     $("#x-composer").hidden = false;
     $("#x-input").disabled = !canChat;
     $("#x-input").placeholder = !on ? `${machineName(e.machine)} 当前离线，上线后可直接继续对话…`
       : busyElsewhere ? (e.status === "blocked" ? `正在 ${e.app || "原窗口"} 等待确认（当前回合仍由桌面端持有，可在桌面端直接回复，或等当前回合停下后在此回复）…` : `正在 ${e.app || "原窗口"} 中执行，当前步骤完成后即可直接发消息…`)
       : extWorkingNow ? (e.kind === "codex" ? "任务执行中，可直接输入补充指令插话（实时注入当前回合）…" : "任务执行中，可直接输入补充消息（自动排队跟进）…")
+      : cliHistory && !canChat ? e.read_only || "只能查看历史记录"
       : "输入消息继续对话…";
     $("#x-hint").textContent = canChat && e.machine ? machineName(e.machine) : "";
     syncComposerBtn($("#x-composer"));

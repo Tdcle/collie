@@ -2,6 +2,7 @@ package collie
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"io"
@@ -26,17 +27,18 @@ import (
 
 var agyIndex struct {
 	sync.Mutex
-	at time.Time
-	ws map[string][]string // conversation id → workspace paths
+	at   time.Time
+	root string
+	ws   map[string][]string // conversation id → workspace paths
 }
 
 func agyWorkspaces(root string) map[string][]string {
 	agyIndex.Lock()
 	defer agyIndex.Unlock()
-	if time.Since(agyIndex.at) < 3*time.Second && agyIndex.ws != nil {
+	if agyIndex.root == root && time.Since(agyIndex.at) < 3*time.Second && agyIndex.ws != nil {
 		return agyIndex.ws
 	}
-	agyIndex.at = time.Now()
+	agyIndex.root, agyIndex.at = root, time.Now()
 	m := map[string][]string{}
 	path := filepath.Join(root, "conversation_summaries.db")
 	if !isFile(path) {
@@ -49,7 +51,8 @@ func agyWorkspaces(root string) map[string][]string {
 		return m
 	}
 	defer db.Close()
-	rows, err := db.Query(`SELECT conversation_id, workspace_uris FROM conversation_summaries WHERE last_modified_time > ?`,
+	rows, err := db.Query(`SELECT conversation_id, workspace_uris FROM conversation_summaries
+		WHERE last_modified_time > ? OR COALESCE(last_modified_time, '') < '0002-01-01'`,
 		time.Now().Add(-48*time.Hour).UTC().Format("2006-01-02 15:04:05"))
 	if err != nil {
 		agyIndex.ws = m
@@ -64,7 +67,9 @@ func agyWorkspaces(root string) map[string][]string {
 		var uris []string
 		json.Unmarshal([]byte(raw), &uris)
 		for _, u := range uris {
-			m[id] = append(m[id], uriToPath(u))
+			if p := agyCLIWorkspace(u); p != "" {
+				m[id] = append(m[id], p)
+			}
 		}
 	}
 	agyIndex.ws = m
@@ -285,4 +290,121 @@ func (s *Server) agyCLIHome() string {
 		return d
 	}
 	return filepath.Join(s.home, ".gemini", "antigravity")
+}
+
+// A pane may own an agy conversation even when its process command line
+// doesn't expose the ID. Only ask this node; pane IDs repeat across nodes.
+func (s *Server) listActiveAgyPanes(listed map[string]bool) {
+	if s.herdr == nil || s.herdr.local == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	raw, err := s.herdr.local.conn.call(ctx, "agent.list", nil)
+	var list struct{ Agents []Agent }
+	if err != nil || json.Unmarshal(raw, &list) != nil {
+		return
+	}
+	for _, a := range list.Agents {
+		if canonicalSessionKind(deref(a.Agent)) != "agy" {
+			continue
+		}
+		id := s.herdr.SessionOf(a.PaneID)
+		if a.Session != nil && a.Session.Value != "" {
+			if a.Session.Kind == "path" {
+				if sid := agySessionIDFromPath(a.Session.Value); sid != "" {
+					id = sid
+				}
+			} else {
+				id = a.Session.Value
+			}
+		}
+		if id != "" {
+			listed[sessionExcludeKey("agy", id)] = true
+		}
+	}
+}
+
+// recentAgyCLI uses transcript mtimes because the summary may have a zero
+// timestamp even after the first message. Only the standalone CLI store counts.
+func (s *Server) recentAgyCLI(listed map[string]bool, now time.Time) []desktopRow {
+	root := filepath.Join(s.home, ".gemini", "antigravity-cli")
+	brain := filepath.Join(root, "brain")
+	entries, _ := os.ReadDir(brain)
+	cutoff := now.Add(-desktopWindow)
+	var candidates []desktopRow
+	for _, entry := range entries {
+		id := entry.Name()
+		if !entry.IsDir() || !conversationRe.MatchString(id) || listed[sessionExcludeKey("agy", id)] {
+			continue
+		}
+		d := desktopRow{id: "ag-cli-" + id, kind: "agy", app: appAgyCLI, session: id, format: "agy"}
+		for _, name := range []string{"transcript.jsonl", "transcript_full.jsonl"} {
+			path := filepath.Join(brain, id, ".system_generated", "logs", name)
+			if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 && fi.ModTime().After(d.updated) {
+				d.path, d.updated = path, fi.ModTime()
+			}
+		}
+		if d.path != "" && !d.updated.Before(cutoff) {
+			candidates = append(candidates, d)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].updated.After(candidates[j].updated) })
+	var meta *sql.Stmt
+	if index := filepath.Join(root, "conversation_summaries.db"); isFile(index) {
+		db, err := sql.Open("sqlite", sqliteURI(index, "mode=ro&_pragma=busy_timeout(2000)"))
+		if err != nil {
+			return nil
+		}
+		defer db.Close()
+		meta, err = db.Prepare(`SELECT title, preview, workspace_uris, nesting_depth, killed
+			FROM conversation_summaries WHERE conversation_id = ?`)
+		if err != nil {
+			return nil
+		}
+		defer meta.Close()
+	}
+	var rows []desktopRow
+	for _, d := range candidates {
+		if meta != nil {
+			var title, preview, raw sql.NullString
+			var depth, killed int
+			err := meta.QueryRow(d.session).Scan(&title, &preview, &raw, &depth, &killed)
+			if (err != nil && err != sql.ErrNoRows) || depth != 0 || killed != 0 {
+				continue
+			}
+			d.title = messageTitle(title.String)
+			if d.title == "" {
+				d.title = messageTitle(preview.String)
+			}
+			var uris []string
+			if json.Unmarshal([]byte(raw.String), &uris) == nil && len(uris) > 0 {
+				d.cwd = agyCLIWorkspace(uris[0])
+			}
+		}
+		if d.title == "" {
+			d.title = firstUserLine(d.path, d.format)
+		}
+		rows = append(rows, d)
+		if len(rows) == desktopMax {
+			break
+		}
+	}
+	return rows
+}
+
+func (s *Server) agyCLIResumeIssue(id, cwd string) string {
+	if !filepath.IsAbs(cwd) || !isDir(cwd) {
+		return "原工作目录不可用，可以在这里查看历史记录"
+	}
+	base := filepath.Join(s.home, ".gemini", "antigravity-cli", "conversations", id)
+	for _, ext := range []string{".db", ".pb"} {
+		if fi, err := os.Stat(base + ext); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
+			return ""
+		}
+	}
+	return "只找到了聊天记录，缺少恢复会话所需的数据"
 }

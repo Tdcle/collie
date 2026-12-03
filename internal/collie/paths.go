@@ -273,6 +273,30 @@ func uriToPath(u string) string {
 	return strings.TrimSuffix(p, "/")
 }
 
+// agyCLIWorkspace accepts absolute local paths and local file URIs. Decode
+// only URI paths (exactly once), never a raw filesystem path or a remote host.
+func agyCLIWorkspace(raw string) string {
+	p := raw
+	if strings.HasPrefix(strings.ToLower(raw), "file:") {
+		u, err := url.Parse(raw)
+		if err != nil || u.Opaque != "" || u.User != nil || (u.Host != "" && !strings.EqualFold(u.Host, "localhost")) ||
+			u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || !strings.HasPrefix(u.Path, "/") {
+			return ""
+		}
+		p = u.Path
+		if len(p) >= 3 && isAlpha(p[1]) && p[2] == ':' {
+			p = p[1:]
+		}
+	}
+	if len(p) >= 3 && isAlpha(p[0]) && p[1] == ':' && (p[2] == '/' || p[2] == '\\') {
+		return winClean(p)
+	}
+	if strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//") && !strings.Contains(p, `\`) {
+		return p
+	}
+	return ""
+}
+
 // sqliteURI builds a SQLite "file:" URI safe on both Unix and Windows.
 func sqliteURI(p, query string) string {
 	s := stripExtendedPrefix(p)

@@ -1126,11 +1126,7 @@ func (s *Server) findTranscript(kind, sessKind, value, pane, cwd string) (path, 
 	case "agy":
 		brain := filepath.Join(s.agyCLIHome(), "brain")
 		if value != "" {
-			for _, b := range []string{brain, filepath.Join(s.home, ".gemini", "antigravity", "brain")} {
-				if p := filepath.Join(b, value, ".system_generated", "logs", "transcript.jsonl"); isFile(p) {
-					return p, "agy"
-				}
-			}
+			return s.agyTranscriptByID(brain, value), "agy"
 		}
 		return s.guessAgy(brain, pane, cwd), "agy"
 	case "gemini":

@@ -39,6 +39,7 @@ type Server struct {
 	publicURLs []string // hub only: addresses given with -url, shown first
 
 	startMu          sync.Mutex
+	agyResuming      sync.Map                    // CLI history IDs being resumed on this node
 	started          map[string]time.Time        // pane → when Collie started an agent there
 	paneSessions     map[string]paneBoundSession // pane → explicit bound session ID
 	panePrompts      map[string]string           // pane → initial prompt for disambiguation

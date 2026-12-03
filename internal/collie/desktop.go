@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,6 +45,7 @@ const (
 	appClaude = "Claude 桌面版"
 	appCodex  = "Codex 桌面版"
 	appAgy    = "Antigravity 桌面版"
+	appAgyCLI = "Antigravity CLI"
 )
 
 // desktopRow is one conversation as an app's index lists it.
@@ -93,6 +95,20 @@ func forgetDesktopRows() {
 // now: Claude desktop processes (regs) and terminal agents already listed.
 func (s *Server) desktopSessions(regs map[int]*claudeReg, listed map[string]bool, now time.Time) []*External {
 	rows, appUp, winUp := s.desktopRows()
+	if isDir(filepath.Join(s.home, ".gemini", "antigravity-cli", "brain")) {
+		s.listActiveAgyPanes(listed)
+	}
+	if cli := s.recentAgyCLI(listed, now); len(cli) > 0 {
+		rows = slices.Clone(rows) // the desktop cache is shared between requests
+		for _, d := range cli {
+			i := slices.IndexFunc(rows, func(r desktopRow) bool { return r.app == appAgy && r.session == d.session })
+			if i < 0 {
+				rows = append(rows, d)
+			} else if app := rows[i]; !app.running && !app.waiting && (app.path == "" || !app.updated.After(d.updated)) {
+				rows[i] = d
+			}
+		}
+	}
 	bySession := map[string]*claudeReg{}
 	for _, r := range regs {
 		if strings.HasPrefix(r.Entrypoint, "claude-desktop") {
@@ -101,7 +117,7 @@ func (s *Server) desktopSessions(regs map[int]*claudeReg, listed map[string]bool
 	}
 	var out []*External
 	for _, d := range rows {
-		if listed[d.session] {
+		if listed[sessionExcludeKey(d.kind, d.session)] {
 			continue
 		}
 		e := &External{ID: d.id, Kind: d.kind, Cwd: d.cwd, App: d.app, Started: d.created, Session: d.session, Title: d.title, Updated: d.updated, Run: d.run, path: d.path, format: d.format, desktop: true}
@@ -146,6 +162,11 @@ func (s *Server) desktopSessions(regs map[int]*claudeReg, listed map[string]bool
 				_ = winUp
 			}
 		case "agy":
+			if d.app == appAgyCLI {
+				e.ReadOnly = s.agyCLIResumeIssue(d.session, d.cwd)
+				e.CanTakeOver = e.ReadOnly == ""
+				break
+			}
 			e.Live = d.running || d.waiting
 			if d.running {
 				e.Status = "working"
@@ -162,7 +183,7 @@ func (s *Server) desktopSessions(regs map[int]*claudeReg, listed map[string]bool
 	}
 	// Desktop processes the index does not know yet (just created) still show.
 	for pid, r := range regs {
-		if !strings.HasPrefix(r.Entrypoint, "claude-desktop") || listed[r.SessionID] || rowsHave(rows, r.SessionID) {
+		if !strings.HasPrefix(r.Entrypoint, "claude-desktop") || listed[sessionExcludeKey("claude", r.SessionID)] || rowsHave(rows, "claude", r.SessionID) {
 			continue
 		}
 		e := &External{ID: fmt.Sprintf("claude-%d", pid), Kind: "claude", PID: pid, Cwd: r.Cwd, App: appClaude, Session: r.SessionID, reg: r, Live: true, desktop: true, Started: now}
@@ -179,9 +200,9 @@ func (s *Server) desktopSessions(regs map[int]*claudeReg, listed map[string]bool
 	return out
 }
 
-func rowsHave(rows []desktopRow, session string) bool {
+func rowsHave(rows []desktopRow, kind, session string) bool {
 	for _, d := range rows {
-		if d.session == session {
+		if d.kind == kind && d.session == session {
 			return true
 		}
 	}
