@@ -321,6 +321,10 @@ func (sp *Super) flush() error {
 	if !sp.dirty {
 		return nil
 	}
+	return sp.saveLocked()
+}
+
+func (sp *Super) saveLocked() error {
 	if err := saveState(sp.db, sp.st, sp.deletedTimers); err != nil {
 		log.Printf("save state: %v", err)
 		return err

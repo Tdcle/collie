@@ -49,6 +49,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("GET /api/super/triggers", s.superTriggers)
 	api("GET /api/super/timers", s.superTimers)
 	api("POST /api/super/timers", s.superAddTimer)
+	api("PATCH /api/super/timers/{id}", s.superUpdateTimer)
 	api("POST /api/super/timers/{id}/delete", s.superDeleteTimer)
 	api("GET /api/super/settings", s.superSettings)
 	api("POST /api/super/settings", s.superSaveSettings)
@@ -1193,10 +1194,12 @@ func (s *Server) superTimers(w http.ResponseWriter, r *http.Request) {
 
 // sortedTimers returns enabled timers ordered by soonest NextRun, followed by
 // ended timers ordered by most recent LastRun (ties broken by ID).
-func sortedTimers(in []*Timer) []*Timer {
-	out := make([]*Timer, len(in))
-	copy(out, in)
-	slices.SortStableFunc(out, func(a, b *Timer) int {
+func sortedTimers(in []*Timer) []Timer {
+	out := make([]Timer, len(in))
+	for i, t := range in {
+		out[i] = *t
+	}
+	slices.SortStableFunc(out, func(a, b Timer) int {
 		if a.Enabled != b.Enabled {
 			if a.Enabled {
 				return -1
@@ -1264,9 +1267,102 @@ func (s *Server) superAddTimer(w http.ResponseWriter, r *http.Request) {
 	t := &Timer{ID: sp.st.nextID("m"), Spec: strings.TrimSpace(body.Spec), Thread: body.Thread, Target: body.Target,
 		Text: body.Text, NextRun: next, Enabled: true, Owner: body.Owner}
 	sp.st.Timers = append(sp.st.Timers, t)
+	created := *t
 	sp.changed()
 	sp.mu.Unlock()
-	writeJSON(w, 200, t)
+	writeJSON(w, 200, created)
+}
+
+// Apply edits to a copy so validation and persistence failures cannot leave a
+// partially edited timer for the scheduler to pick up.
+func applyTimerPatch(t Timer, patch map[string]any, now time.Time) (Timer, error) {
+	if len(patch) == 0 {
+		return t, errors.New("provide text, spec or enabled")
+	}
+	previousSpec, wasEnabled := t.Spec, t.Enabled
+	for key, value := range patch {
+		switch key {
+		case "text":
+			text, ok := value.(string)
+			if !ok || strings.TrimSpace(text) == "" {
+				return t, errors.New("text must be a non-empty string")
+			}
+			t.Text = strings.TrimSpace(text)
+		case "spec":
+			spec, ok := value.(string)
+			if !ok {
+				return t, errors.New("spec must be a string")
+			}
+			spec = strings.TrimSpace(spec)
+			// Creation historically accepts trailing words. New edits must
+			// describe exactly one complete expression.
+			f := strings.Fields(spec)
+			if len(f) > 3 || (len(f) == 3 && f[0] != "weekly" && f[0] != "at") {
+				return t, errors.New("unexpected extra words in timer spec")
+			}
+			t.Spec = spec
+		case "enabled":
+			enabled, ok := value.(bool)
+			if !ok {
+				return t, errors.New("enabled must be a boolean")
+			}
+			t.Enabled = enabled
+		default:
+			return t, fmt.Errorf("unknown timer field %q", key)
+		}
+	}
+	reschedule := t.Spec != previousSpec || (t.Enabled && !wasEnabled)
+	if _, supplied := patch["spec"]; supplied || reschedule {
+		next, err := parseSpec(t.Spec, now)
+		if err != nil {
+			return t, err
+		}
+		if reschedule {
+			t.NextRun = next
+		}
+	}
+	if !t.Enabled {
+		t.NextRun = time.Time{}
+	}
+	return t, nil
+}
+
+func (s *Server) superUpdateTimer(w http.ResponseWriter, r *http.Request) {
+	var patch map[string]any
+	if !decode(w, r, &patch) {
+		return
+	}
+	updated, status, err := s.sup.updateTimer(r.PathValue("id"), patch)
+	if err != nil {
+		writeJSON(w, status, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, status, struct {
+		Timer
+		Owner string `json:"owner"`
+	}{updated, updated.Owner})
+}
+
+func (sp *Super) updateTimer(id string, patch map[string]any) (Timer, int, error) {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	for i, current := range sp.st.Timers {
+		if current.ID != id {
+			continue
+		}
+		updated, err := applyTimerPatch(*current, patch, time.Now())
+		if err != nil {
+			return Timer{}, http.StatusBadRequest, err
+		}
+		sp.st.Timers[i] = &updated
+		if err := sp.saveLocked(); err != nil {
+			sp.st.Timers[i] = current
+			return Timer{}, http.StatusInternalServerError, errors.New("could not save timer")
+		}
+		sp.wakeSubscribersLocked()
+		return updated, http.StatusOK, nil
+	}
+	return Timer{}, http.StatusNotFound, fmt.Errorf("no timer %s", id)
 }
 
 func (s *Server) superDeleteTimer(w http.ResponseWriter, r *http.Request) {
