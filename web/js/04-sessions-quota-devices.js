@@ -720,9 +720,17 @@
   }
 
   // ───────────────────────────── preferences (per device, in localStorage)
+  const MOBILE_SCALES = ["100", "90", "82", "75"];
+  const SCALE_ICO = '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M19.5 19.5l-3.6-3.6M8.5 11h5"/></svg>';
+  const FS_ENTER_ICO = '<svg viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/></svg>';
+  const FS_EXIT_ICO = '<svg viewBox="0 0 24 24"><path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3"/></svg>';
   const prefs = {
     theme: () => store.get("theme", "system"),
     text: () => store.get("text", "normal"),
+    mobileScale: () => {
+      const v = String(store.get("mobileScale", "100"));
+      return MOBILE_SCALES.includes(v) ? v : "100";
+    },
     sendKey: () => store.get("sendKey", "enter"),
     notify: () => store.get("notify", true),
     fold: () => store.get("fold", true),
@@ -742,9 +750,10 @@
   }
   function applyLook() {
     const root = document.documentElement;
-    const t = prefs.theme(), x = prefs.text();
+    const t = prefs.theme(), x = prefs.text(), s = prefs.mobileScale();
     if (t === "system") delete root.dataset.theme; else root.dataset.theme = t;
     if (x === "normal") delete root.dataset.text; else root.dataset.text = x;
+    if (s === "100") delete root.dataset.mobileScale; else root.dataset.mobileScale = s;
     const dark = t === "dark" || (t === "system" && darkMQ.matches);
     $$('meta[name="theme-color"]').forEach((m) => { m.removeAttribute("media"); m.content = dark ? "#0d1016" : "#fcfcfd"; });
     const tb = $("#theme-btn");
@@ -752,9 +761,141 @@
       tb.innerHTML = THEME_ICONS[t] || THEME_ICONS.system;
       tb.title = `外观主题：${{ system: "跟随系统", light: "浅色模式", dark: "深色模式" }[t] || "跟随系统"}（点击切换）`;
     }
+    const sb = $("#mobile-scale-btn");
+    if (sb) {
+      const scaled = s !== "100";
+      sb.classList.toggle("is-scaled", scaled);
+      sb.innerHTML = scaled ? `${s}%` : SCALE_ICO;
+      sb.title = `视图缩放：${s}%（点击切换）`;
+    }
+    const sv = $("#mobile-scale-val");
+    if (sv) sv.textContent = s + "%";
+    $$("#mobile-scale-opts button[data-mscale]").forEach((b) => {
+      const on = b.dataset.mscale === s;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-checked", String(on));
+    });
     syncShortcutsUI();
     dispatchEvent(new Event("collie:theme"));
   }
+  function closeMobileScalePop() {
+    const pop = $("#mobile-scale-pop"), btn = $("#mobile-scale-btn");
+    if (pop) pop.hidden = true;
+    if (btn) {
+      btn.classList.remove("open");
+      btn.setAttribute("aria-expanded", "false");
+    }
+  }
+  function setMobileScale(next, silent = false) {
+    const v = MOBILE_SCALES.includes(String(next)) ? String(next) : "100";
+    store.set("mobileScale", v);
+    applyLook();
+    if (view === "settings" && settingsTab === "local") loadPanel("settings");
+    if (!silent) toast(`视图缩放：${v}%`);
+  }
+  $("#mobile-scale-btn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const pop = $("#mobile-scale-pop"), btn = $("#mobile-scale-btn");
+    if (!pop || !btn) return;
+    const open = pop.hidden;
+    if (open) toggleQuotaPop(false);
+    pop.hidden = !open;
+    btn.classList.toggle("open", open);
+    btn.setAttribute("aria-expanded", String(open));
+  });
+  $("#mobile-scale-opts")?.addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-mscale]");
+    if (!b) return;
+    setMobileScale(b.dataset.mscale);
+    closeMobileScalePop();
+  });
+  document.addEventListener("click", (e) => {
+    const pop = $("#mobile-scale-pop"), btn = $("#mobile-scale-btn");
+    if (!pop || pop.hidden) return;
+    if (pop.contains?.(e.target) || btn?.contains?.(e.target)) return;
+    closeMobileScalePop();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeMobileScalePop();
+  });
+  addEventListener("resize", closeMobileScalePop);
+
+  // Mobile fullscreen + immersive compact mode (native Fullscreen API with iOS Safari fallback)
+  let mobileImmersive = false;
+  let nativeFsActive = false;
+  const isNativeFullscreen = () => Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+  function syncMobileFullscreenUI() {
+    const on = mobileImmersive || isNativeFullscreen();
+    const root = document.documentElement;
+    if (on) root.dataset.mobileImmersive = "1"; else delete root.dataset.mobileImmersive;
+    const fb = $("#mobile-fs-btn");
+    if (fb) {
+      fb.classList.toggle("active", on);
+      fb.setAttribute("aria-pressed", String(on));
+      fb.innerHTML = on ? FS_EXIT_ICO : FS_ENTER_ICO;
+      fb.title = on ? "退出全屏 / 沉浸模式" : "全屏 / 沉浸模式";
+    }
+    if (on) {
+      const rp = $("#router-pop");
+      if (rp && !rp.hidden) {
+        rp.hidden = true;
+        $("#router-cfg-btn")?.classList.remove("open");
+      }
+    }
+    if (typeof setVH === "function") setVH();
+  }
+  function toggleMobileFullscreen(force) {
+    const cur = mobileImmersive || isNativeFullscreen();
+    const next = typeof force === "boolean" ? force : !cur;
+    closeMobileScalePop();
+    if (next) {
+      mobileImmersive = true;
+      syncMobileFullscreenUI();
+      const el = document.documentElement;
+      const req = el.requestFullscreen || el.webkitRequestFullscreen;
+      if (typeof req === "function") {
+        try {
+          const p = req.call(el);
+          if (p && typeof p.then === "function") {
+            p.then(() => { nativeFsActive = true; syncMobileFullscreenUI(); })
+              .catch(() => { toast("已开启沉浸模式（添加到主屏幕可隐藏地址栏）"); });
+          } else {
+            nativeFsActive = isNativeFullscreen();
+            syncMobileFullscreenUI();
+          }
+        } catch {
+          toast("已开启沉浸模式（添加到主屏幕可隐藏地址栏）");
+        }
+      } else {
+        toast("已开启沉浸模式（添加到主屏幕可隐藏地址栏）");
+      }
+    } else {
+      mobileImmersive = false;
+      nativeFsActive = false;
+      if (isNativeFullscreen()) {
+        const ex = document.exitFullscreen || document.webkitExitFullscreen;
+        if (typeof ex === "function") {
+          try { Promise.resolve(ex.call(document)).catch(() => {}); } catch {}
+        }
+      }
+      syncMobileFullscreenUI();
+    }
+  }
+  function onFullscreenChange() {
+    const fs = isNativeFullscreen();
+    if (fs) {
+      nativeFsActive = true;
+      mobileImmersive = true;
+    } else if (nativeFsActive) {
+      nativeFsActive = false;
+      mobileImmersive = false;
+    }
+    syncMobileFullscreenUI();
+  }
+  $("#mobile-fs-btn")?.addEventListener("click", () => toggleMobileFullscreen());
+  document.addEventListener("fullscreenchange", onFullscreenChange);
+  document.addEventListener("webkitfullscreenchange", onFullscreenChange);
+  syncMobileFullscreenUI();
   darkMQ.addEventListener("change", applyLook);
   $("#theme-btn")?.addEventListener("click", () => {
     const order = ["system", "light", "dark"];
@@ -810,6 +951,7 @@
         <div class="pref-list">
           ${row("外观主题", "跟随系统时，设备切换深浅色模式会自动同步", seg("theme", prefs.theme(), [["system", '<span class="theme-swatch system"></span>跟随系统'], ["light", '<span class="theme-swatch light"></span>浅色'], ["dark", '<span class="theme-swatch dark"></span>深色']]))}
           ${row("对话文字字号", "调整聊天正文与输入框的阅读字号", seg("text", prefs.text(), [["small", "紧凑"], ["normal", "标准"], ["large", "大字号"]]))}
+          ${row("手机端整体缩放", "在手机浏览器中缩小界面元素，单屏查看更多对话与表格内容", seg("mobileScale", prefs.mobileScale(), [["100", "100%"], ["90", "90%"], ["82", "82%"], ["75", "75%"]]))}
         </div>
       </section>
       <section class="card set-sec pref-sec">

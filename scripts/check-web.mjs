@@ -1776,4 +1776,245 @@ async function runTimerEditTests() {
 }
 
 await runTimerEditTests();
-console.log("Frontend runtime smoke test passed (login + #/collie + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker).");
+
+// 6. Mobile fullscreen / immersive mode & multi-step overall scale tests + CSS/HTML contracts.
+async function runMobileFullscreenScaleTests() {
+  function bootMobileEnv({ initScale = null, nativeFullscreen = true } = {}) {
+    const ls = new Map();
+    if (initScale !== null) ls.set("collie.mobileScale", JSON.stringify(initScale));
+    const elListeners = new Map();
+    const docListeners = new Map();
+    const winListeners = new Map();
+    const toasts = [];
+    let reqFsCalls = 0;
+    let exitFsCalls = 0;
+
+    const makeEl = (id = "") => {
+      const classes = new Set();
+      const attrs = new Map();
+      const el = {
+        id, hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false,
+        dataset: {},
+        style: { setProperty() {} },
+        classList: {
+          add(...cs) { cs.forEach((c) => classes.add(c)); },
+          remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+          toggle(c, force) {
+            const on = force === undefined ? !classes.has(c) : Boolean(force);
+            if (on) classes.add(c); else classes.delete(c);
+            return on;
+          },
+          contains(c) { return classes.has(c); },
+        },
+        children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 0, clientHeight: 600, offsetWidth: 260,
+        selectedOptions: [],
+        addEventListener(ev, fn) {
+          const k = `${id}:${ev}`;
+          if (!elListeners.has(k)) elListeners.set(k, []);
+          elListeners.get(k).push(fn);
+        },
+        removeEventListener() {},
+        append(child) {
+          if (id === "#toasts" && child?.textContent) toasts.push(child.textContent);
+        },
+        after() {}, remove() {}, insertAdjacentHTML() {},
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        getAttribute(k) { return attrs.get(k) ?? null; },
+        removeAttribute(k) { attrs.delete(k); },
+        focus() {}, select() {}, click() {}, scrollTo() {},
+        contains() { return false; },
+        getBoundingClientRect() { return { left: 0, top: 0, right: 375, bottom: 40, width: 80, height: 32 }; },
+        querySelector: (s) => getEl(s),
+        querySelectorAll: () => [],
+        closest: () => null,
+        showModal() { this.open = true; },
+        close() { this.open = false; },
+      };
+      el.parentElement = el;
+      el.parentNode = el;
+      return el;
+    };
+
+    const els = new Map();
+    const getEl = (s) => {
+      if (!els.has(s)) els.set(s, makeEl(s));
+      return els.get(s);
+    };
+
+    const scaleBtns = ["100", "90", "82", "75"].map((v) => {
+      const b = makeEl(`mscale-${v}`);
+      b.dataset.mscale = v;
+      return b;
+    });
+
+    const docEl = makeEl("html");
+    const doc = {
+      hidden: false, title: "Collie", body: makeEl("body"), documentElement: docEl, activeElement: null,
+      fullscreenElement: null,
+      hasFocus: () => true,
+      getElementById: (id) => getEl("#" + id),
+      querySelector: (s) => getEl(s),
+      querySelectorAll: (s) => s === "#mobile-scale-opts button[data-mscale]" ? scaleBtns : [],
+      createElement: (t) => makeEl(t),
+      addEventListener(ev, fn) {
+        if (!docListeners.has(ev)) docListeners.set(ev, []);
+        docListeners.get(ev).push(fn);
+      },
+    };
+    if (nativeFullscreen) {
+      docEl.requestFullscreen = async () => {
+        reqFsCalls++;
+        doc.fullscreenElement = docEl;
+      };
+      doc.exitFullscreen = async () => {
+        exitFsCalls++;
+        doc.fullscreenElement = null;
+      };
+    }
+
+    const ctx = {
+      console,
+      setTimeout: (fn) => { Promise.resolve().then(fn); return 1; },
+      clearTimeout() {},
+      setInterval: () => 1,
+      clearInterval() {},
+      requestAnimationFrame: (fn) => { fn(); return 1; },
+      cancelAnimationFrame() {},
+      URL, URLSearchParams, Blob, TextEncoder, TextDecoder, CSS: { escape: (s) => s },
+      innerWidth: 375, innerHeight: 812, isSecureContext: true,
+      navigator: { platform: "iPhone", userAgent: "Mobile", clipboard: { writeText: async () => {} } },
+      localStorage: {
+        getItem: (k) => ls.has(k) ? ls.get(k) : null,
+        setItem: (k, v) => { ls.set(k, String(v)); },
+      },
+      location: {
+        href: "https://101.200.80.58/#/collie",
+        origin: "https://101.200.80.58",
+        pathname: "/", search: "", hash: "#/collie", hostname: "101.200.80.58", protocol: "https:",
+        replace(h) { this.hash = h; }, reload() {},
+      },
+      history: { replaceState() {} },
+      matchMedia: (q) => ({ matches: q.includes("max-width: 760px"), addEventListener() {} }),
+      MutationObserver: class { observe() {} },
+      EventSource: class {
+        static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
+        constructor() { this.readyState = 1; }
+        addEventListener() {}
+        close() { this.readyState = 2; }
+      },
+      Event: class { constructor(t) { this.type = t; } },
+      dispatchEvent() {},
+      addEventListener(ev, fn) {
+        if (!winListeners.has(ev)) winListeners.set(ev, []);
+        winListeners.get(ev).push(fn);
+      },
+      document: doc,
+      fetch: async () => ({
+        ok: true, status: 200, headers: { get: () => "" },
+        json: async () => ({ ok: true, router: { alive: true, status: "idle" }, entries: [], pending: [], workers: [], machines: [], agents: [], shells: [], projects: [], sessions: [], hubs: [], results: [] }),
+      }),
+    };
+    ctx.window = ctx;
+    ctx.self = ctx;
+    vm.createContext(ctx);
+    vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+    vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+    vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+    vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+    const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
+    const appJS = '/* Collie */\n(() => {\n  "use strict";\n'
+      + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
+      + "})();\n";
+    vm.runInContext(appJS, ctx, { filename: "web/app.js" });
+    return {
+      ls, doc, docEl, getEl, scaleBtns, elListeners, docListeners, toasts,
+      getFsCalls: () => ({ reqFsCalls, exitFsCalls }),
+      fireEl: (id, ev, payload = {}) => { for (const fn of (elListeners.get(`${id}:${ev}`) || [])) fn(payload); },
+      fireDoc: (ev, payload = {}) => { for (const fn of (docListeners.get(ev) || [])) fn(payload); },
+    };
+  }
+
+  // 6a. Restores saved mobileScale ("82") on boot and supports switching 82% -> 75% -> 100% + Esc close.
+  const envA = bootMobileEnv({ initScale: "82", nativeFullscreen: true });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(envA.docEl.dataset.mobileScale, "82", "Expected saved mobileScale=82 to apply to html[data-mobile-scale]");
+  assert.equal(envA.getEl("#mobile-scale-btn").innerHTML, "82%", "Expected #mobile-scale-btn to show active scale 82%");
+  assert.equal(envA.getEl("#mobile-scale-btn").classList.contains("is-scaled"), true);
+  assert.equal(envA.getEl("#mobile-scale-val").textContent, "82%");
+  assert.equal(envA.scaleBtns.find((b) => b.dataset.mscale === "82").classList.contains("on"), true);
+
+  // Open scale popover -> pick 75%
+  envA.fireEl("#mobile-scale-btn", "click", { stopPropagation() {} });
+  assert.equal(envA.getEl("#mobile-scale-pop").hidden, false, "Clicking #mobile-scale-btn must open #mobile-scale-pop");
+  assert.equal(envA.getEl("#mobile-scale-btn").getAttribute("aria-expanded"), "true");
+  envA.fireEl("#mobile-scale-opts", "click", { target: { closest: (s) => s === "button[data-mscale]" ? { dataset: { mscale: "75" } } : null } });
+  assert.equal(envA.docEl.dataset.mobileScale, "75", "Selecting 75% must update html[data-mobile-scale]");
+  assert.equal(envA.ls.get("collie.mobileScale"), '"75"', "Selecting 75% must persist to localStorage");
+  assert.equal(envA.getEl("#mobile-scale-btn").innerHTML, "75%");
+  assert.equal(envA.getEl("#mobile-scale-pop").hidden, true, "Selecting scale must close popover");
+
+  // Reopen and close via Escape, then reset to 100%
+  envA.fireEl("#mobile-scale-btn", "click", { stopPropagation() {} });
+  assert.equal(envA.getEl("#mobile-scale-pop").hidden, false);
+  envA.fireDoc("keydown", { key: "Escape" });
+  assert.equal(envA.getEl("#mobile-scale-pop").hidden, true, "Escape must close #mobile-scale-pop");
+  envA.fireEl("#mobile-scale-opts", "click", { target: { closest: (s) => s === "button[data-mscale]" ? { dataset: { mscale: "100" } } : null } });
+  assert.equal(envA.docEl.dataset.mobileScale, undefined, "Selecting 100% must remove data-mobile-scale attribute");
+  assert.equal(envA.getEl("#mobile-scale-btn").classList.contains("is-scaled"), false);
+  assert(envA.getEl("#mobile-scale-btn").innerHTML.includes("<svg"), "Selecting 100% must restore scale SVG icon");
+
+  // 6b. Native Fullscreen API enter, fullscreenchange browser-exit sync, and button exit.
+  envA.getEl("#router-pop").hidden = false;
+  envA.fireEl("#mobile-fs-btn", "click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(envA.docEl.dataset.mobileImmersive, "1", "Entering fullscreen must enable data-mobile-immersive");
+  assert.equal(envA.getFsCalls().reqFsCalls, 1, "Expected native requestFullscreen() to be invoked");
+  assert.equal(envA.getEl("#mobile-fs-btn").getAttribute("aria-pressed"), "true");
+  assert.equal(envA.getEl("#router-pop").hidden, true, "Entering immersive mode must close open #router-pop");
+
+  // Simulate user exiting native fullscreen via browser gesture (fullscreenchange)
+  envA.doc.fullscreenElement = null;
+  envA.fireDoc("fullscreenchange");
+  assert.equal(envA.docEl.dataset.mobileImmersive, undefined, "Native fullscreen exit must also exit immersive compact mode");
+  assert.equal(envA.getEl("#mobile-fs-btn").getAttribute("aria-pressed"), "false");
+
+  // Enter again and exit via #mobile-fs-btn -> calls exitFullscreen()
+  envA.fireEl("#mobile-fs-btn", "click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(envA.docEl.dataset.mobileImmersive, "1");
+  envA.fireEl("#mobile-fs-btn", "click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(envA.getFsCalls().exitFsCalls, 1, "Expected exitFullscreen() when leaving native fullscreen via button");
+  assert.equal(envA.docEl.dataset.mobileImmersive, undefined);
+
+  // 6c. iOS Safari fallback (no Fullscreen API) toggles immersive compact mode cleanly with guidance toast.
+  const envIOS = bootMobileEnv({ initScale: null, nativeFullscreen: false });
+  await new Promise((r) => setTimeout(r, 20));
+  envIOS.fireEl("#mobile-fs-btn", "click");
+  assert.equal(envIOS.docEl.dataset.mobileImmersive, "1", "iOS fallback must activate data-mobile-immersive");
+  assert.equal(envIOS.getEl("#mobile-fs-btn").classList.contains("active"), true);
+  assert(envIOS.toasts.some((t) => t.includes("沉浸模式")), "iOS fallback must toast immersive mode hint");
+  envIOS.fireEl("#mobile-fs-btn", "click");
+  assert.equal(envIOS.docEl.dataset.mobileImmersive, undefined, "Second tap must exit iOS immersive fallback");
+  assert.equal(envIOS.getEl("#mobile-fs-btn").classList.contains("active"), false);
+
+  // 6d. HTML PWA meta & CSS contracts (desktop zero-regression, no transform:scale, 75% scale & immersive selectors).
+  const idxHtml = fs.readFileSync("web/index.html", "utf8");
+  assert(idxHtml.includes("viewport-fit=cover"), "Expected viewport-fit=cover in web/index.html");
+  assert(idxHtml.includes('name="mobile-web-app-capable" content="yes"'), "Expected mobile-web-app-capable meta in web/index.html");
+  assert(idxHtml.includes('name="apple-mobile-web-app-capable" content="yes"'), "Expected apple-mobile-web-app-capable meta in web/index.html");
+  assert(idxHtml.includes('id="mobile-fs-btn"') && idxHtml.includes('id="mobile-scale-btn"') && idxHtml.includes('id="mobile-scale-pop"'), "Expected mobile fullscreen and scale controls in web/index.html");
+  assert(idxHtml.includes('dataset.mobileScale'), "Expected pre-paint mobileScale restore script in web/index.html");
+
+  const mobileCss = fs.readFileSync("web/css/05-artifacts-reader-lightbox.css", "utf8");
+  assert(mobileCss.includes(".mobile-only, .mobile-scale-pop { display: none; }"), "Desktop must hide mobile-only fullscreen/scale controls by default");
+  assert(mobileCss.includes(':root[data-mobile-scale="90"] { --ms: 0.9; }')
+    && mobileCss.includes(':root[data-mobile-scale="82"] { --ms: 0.82; }')
+    && mobileCss.includes(':root[data-mobile-scale="75"] { --ms: 0.75; }'), "Expected 90%/82%/75% --ms scale variables in mobile CSS");
+  assert(!mobileCss.includes("transform: scale("), "Mobile scale CSS must NOT use transform: scale()");
+  assert(mobileCss.includes(':root[data-mobile-immersive="1"] #v-collie .router-pill')
+    && mobileCss.includes(':root[data-mobile-immersive="1"] #v-collie .d-meta'), "Immersive mode must hide Row 2 .router-pill and .d-meta on mobile");
+}
+
+await runMobileFullscreenScaleTests();
+console.log("Frontend runtime smoke test passed (login + #/collie + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale).");

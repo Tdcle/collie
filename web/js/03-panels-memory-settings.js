@@ -2037,7 +2037,7 @@
       } else {
         const key = prefBtn.closest("[data-pref]").dataset.pref, v = prefBtn.dataset.v;
         store.set(key, v);
-        if (key === "theme" || key === "text" || key === "sendKey") applyLook();
+        if (key === "theme" || key === "text" || key === "mobileScale" || key === "sendKey") applyLook();
       }
       loadPanel("settings");
       return;

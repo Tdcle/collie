@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="theme-color" content="#fcfcfd" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#0d1016" media="(prefers-color-scheme: dark)">
+  <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="Collie">
@@ -18,9 +19,10 @@
     // Apply this device's look before first paint (see 偏好设置).
     try {
       const g = (k) => JSON.parse(localStorage.getItem("collie." + k) || "null");
-      const t = g("theme"), x = g("text");
+      const t = g("theme"), x = g("text"), s = String(g("mobileScale") || "");
       if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
       if (x === "small" || x === "large") document.documentElement.dataset.text = x;
+      if (s === "90" || s === "82" || s === "75") document.documentElement.dataset.mobileScale = s;
     } catch {}
   </script>
 </head>
@@ -165,6 +167,12 @@
         <span class="hq-label">用量</span>
         <span class="hq-pill" id="quota-pill" hidden></span>
         <span class="hq-dot" id="quota-dot" hidden></span>
+      </button>
+      <button type="button" class="icon-btn mobile-only mobile-scale-btn" id="mobile-scale-btn" aria-expanded="false" aria-haspopup="true" title="缩放视图（缩小查看更多内容）">
+        <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M19.5 19.5l-3.6-3.6M8.5 11h5"/></svg>
+      </button>
+      <button type="button" class="icon-btn mobile-only mobile-fs-btn" id="mobile-fs-btn" aria-pressed="false" title="全屏 / 沉浸模式">
+        <svg viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
       </button>
       <button type="button" class="icon-btn" id="theme-btn" title="切换外观主题">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
@@ -683,6 +691,18 @@
 </dialog>
 
 <div class="quota-pop" id="quota-pop" hidden></div>
+<div class="mobile-scale-pop" id="mobile-scale-pop" role="dialog" aria-label="手机端视图缩放" hidden>
+  <div class="msp-head">
+    <span>视图缩放</span>
+    <span class="msp-val mono" id="mobile-scale-val">100%</span>
+  </div>
+  <div class="msp-seg" id="mobile-scale-opts" role="radiogroup" aria-label="缩放比例">
+    <button type="button" data-mscale="100" aria-checked="true">100%</button>
+    <button type="button" data-mscale="90" aria-checked="false">90%</button>
+    <button type="button" data-mscale="82" aria-checked="false">82%</button>
+    <button type="button" data-mscale="75" aria-checked="false">75%</button>
+  </div>
+</div>
 <div class="toasts" id="toasts"></div>
 
 <script src="/highlight.js"></script>

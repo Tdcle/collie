@@ -222,3 +222,175 @@ body.reader-mode .app { grid-template-columns: minmax(0, 1fr) !important; }
 .ilb-nav svg { width: 20px; height: 20px; stroke: currentColor; stroke-width: 2; fill: none; }
 .ilb-nav:hover { background: rgba(255, 255, 255, .2); border-color: rgba(255, 255, 255, .42); }
 .ilb-nav:active { transform: translateY(-50%) scale(.95); }
+
+/* ─── Mobile Fullscreen / Immersive & Overall Scale Mode ─── */
+.mobile-only, .mobile-scale-pop { display: none; }
+
+@media (max-width: 760px) {
+  .mobile-only { display: inline-grid; }
+  .top-tools { gap: 2px; padding-left: 0; border-left: 0; }
+  .head-status { padding: 0 6px; }
+  .head-quota { padding: 0 6px; gap: 3px; }
+  .mobile-scale-btn {
+    width: 28px; height: 28px; padding: 0;
+    font: 600 10.5px/1 var(--mono); font-variant-numeric: tabular-nums;
+  }
+  .mobile-scale-btn.is-scaled {
+    width: auto; min-width: 30px; padding: 0 5px;
+    color: var(--signal); background: var(--signal-soft);
+  }
+  .mobile-scale-btn.open, .mobile-fs-btn.active {
+    color: var(--signal); background: var(--signal-soft);
+  }
+
+  .mobile-scale-pop {
+    display: flex; flex-direction: column; gap: 8px;
+    position: fixed; top: calc(env(safe-area-inset-top) + 46px); right: 10px; z-index: 45;
+    width: min(232px, calc(100vw - 20px)); padding: 10px;
+    border-radius: 13px; border: 1px solid var(--line-2);
+    background: var(--surface); box-shadow: var(--shadow-lg);
+    animation: pick-in .12s ease-out;
+  }
+  .mobile-scale-pop[hidden] { display: none !important; }
+  .msp-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 2px; font-size: 12px; font-weight: 600; color: var(--fg-2);
+  }
+  .msp-val { font-size: 11.5px; color: var(--signal); font-variant-numeric: tabular-nums; }
+  .msp-seg {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px;
+    padding: 3px; border-radius: 9px; background: var(--bg-2); border: 1px solid var(--line);
+  }
+  .msp-seg button {
+    height: 30px; padding: 0; border: 0; border-radius: 7px; background: transparent;
+    font: 550 11.5px/1 var(--mono); color: var(--fg-2); font-variant-numeric: tabular-nums;
+    transition: background .12s, color .12s, box-shadow .12s;
+  }
+  .msp-seg button.on {
+    background: var(--surface); color: var(--signal); font-weight: 650; box-shadow: var(--shadow-xs);
+  }
+
+  /* Immersive compact mode (native fullscreen or iOS Safari fallback) */
+  :root[data-mobile-immersive="1"] #v-collie .router-pill,
+  :root[data-mobile-immersive="1"] #v-collie .d-meta,
+  :root[data-mobile-immersive="1"] #detail .d-meta,
+  :root[data-mobile-immersive="1"] #v-ext .d-meta,
+  :root[data-mobile-immersive="1"] #v-panel .d-meta,
+  :root[data-mobile-immersive="1"] #v-devices .d-meta,
+  :root[data-mobile-immersive="1"] #v-collie .d-head::after { display: none; }
+  :root[data-mobile-immersive="1"] .d-head,
+  :root[data-mobile-immersive="1"] #v-collie .d-head,
+  :root[data-mobile-immersive="1"] #detail .d-head,
+  :root[data-mobile-immersive="1"] #v-ext .d-head { padding: 4px 10px; min-height: 0; }
+  :root[data-mobile-immersive="1"] .crew { padding: 4px 10px; }
+  :root[data-mobile-immersive="1"] .thread { padding: 12px 12px 12px; }
+  :root[data-mobile-immersive="1"] .composer { padding: 4px 8px max(6px, env(safe-area-inset-bottom)); }
+  :root[data-mobile-immersive="1"] .composer textarea { min-height: 38px; padding: 8px 12px 3px; }
+  :root[data-mobile-immersive="1"] .cbar { padding: 2px 8px 6px; }
+  :root[data-mobile-immersive="1"] .router-pop { top: 44px; }
+
+  /* Overall mobile scale (layout & variable driven, zero transform: scale side effects) */
+  :root[data-mobile-scale="90"] { --ms: 0.9; }
+  :root[data-mobile-scale="82"] { --ms: 0.82; }
+  :root[data-mobile-scale="75"] { --ms: 0.75; }
+
+  :root[data-mobile-scale] body { font-size: calc(14px * var(--ms)); line-height: 1.48; }
+  :root[data-mobile-scale] .d-head { padding: calc(7px * var(--ms)) calc(10px * var(--ms)); gap: calc(6px * var(--ms)); }
+  :root[data-mobile-scale] #v-collie .d-head,
+  :root[data-mobile-scale] #detail .d-head,
+  :root[data-mobile-scale] #v-ext .d-head { padding: calc(7px * var(--ms)) calc(10px * var(--ms)) calc(8px * var(--ms)); column-gap: calc(6px * var(--ms)); }
+  :root[data-mobile-scale][data-mobile-immersive="1"] .d-head,
+  :root[data-mobile-scale][data-mobile-immersive="1"] #v-collie .d-head,
+  :root[data-mobile-scale][data-mobile-immersive="1"] #detail .d-head,
+  :root[data-mobile-scale][data-mobile-immersive="1"] #v-ext .d-head { padding: calc(4px * var(--ms)) calc(9px * var(--ms)); }
+  :root[data-mobile-scale] #v-collie .d-name > span:first-child,
+  :root[data-mobile-scale] .d-name { font-size: calc(15px * var(--ms)); }
+  :root[data-mobile-scale] #v-collie .router-pill { margin-top: calc(5px * var(--ms)); padding: calc(2.5px * var(--ms)) calc(7px * var(--ms)); font-size: calc(11px * var(--ms)); }
+  :root[data-mobile-scale] #v-collie .d-meta,
+  :root[data-mobile-scale] #detail .d-meta,
+  :root[data-mobile-scale] #v-ext .d-meta { margin-top: calc(5px * var(--ms)); font-size: calc(11.5px * var(--ms)); gap: calc(6px * var(--ms)); }
+  :root[data-mobile-scale] .d-meta .status { font-size: calc(11.5px * var(--ms)); }
+  :root[data-mobile-scale] .top-tools .icon-btn { width: calc(28px * var(--ms)); height: calc(28px * var(--ms)); }
+  :root[data-mobile-scale] .top-tools .mobile-scale-btn.is-scaled { width: auto; min-width: calc(30px * var(--ms)); padding: 0 calc(5px * var(--ms)); font-size: calc(10.5px * var(--ms)); }
+  :root[data-mobile-scale] .top-tools .icon-btn svg { width: calc(16px * var(--ms)); height: calc(16px * var(--ms)); }
+  :root[data-mobile-scale] .head-status,
+  :root[data-mobile-scale] .head-quota { height: calc(27px * var(--ms)); padding: 0 calc(6px * var(--ms)); font-size: calc(11.5px * var(--ms)); }
+  :root[data-mobile-scale] .crew { padding: calc(5px * var(--ms)) calc(10px * var(--ms)); gap: calc(5px * var(--ms)); }
+  :root[data-mobile-scale] .chip { padding: calc(4px * var(--ms)) calc(8px * var(--ms)); font-size: calc(11.5px * var(--ms)); }
+
+  :root[data-mobile-scale] .thread { padding: calc(15px * var(--ms)) calc(12px * var(--ms)) calc(14px * var(--ms)); }
+  :root[data-mobile-scale] .thread > * + * { margin-top: calc(16px * var(--ms)); }
+  :root[data-mobile-scale] .thread > .say.cont { margin-top: calc(8px * var(--ms)); }
+  :root[data-mobile-scale] .thread > .say + .event,
+  :root[data-mobile-scale] .thread > .mine + .event { margin-top: calc(12px * var(--ms)); }
+  :root[data-mobile-scale] .thread > .event + .say,
+  :root[data-mobile-scale] .thread > .event + .mine { margin-top: calc(14px * var(--ms)); }
+  :root[data-mobile-scale] .time-sep { margin: calc(14px * var(--ms)) 0 calc(6px * var(--ms)); font-size: calc(11px * var(--ms)); }
+
+  :root[data-mobile-scale] .say { grid-template-columns: calc(26px * var(--ms)) minmax(0, 1fr); gap: calc(10px * var(--ms)); }
+  :root[data-mobile-scale] .avatar { width: calc(26px * var(--ms)); height: calc(26px * var(--ms)); border-radius: calc(8px * var(--ms)); }
+  :root[data-mobile-scale] .avatar img { width: calc(18px * var(--ms)); height: calc(18px * var(--ms)); }
+  :root[data-mobile-scale] .msg { font-size: calc(var(--msg-fs-m, 15.5px) * var(--ms)); line-height: 1.56; }
+  :root[data-mobile-scale] .msg.user { padding: calc(9px * var(--ms)) calc(13px * var(--ms)); border-radius: calc(16px * var(--ms)) calc(16px * var(--ms)) 5px calc(16px * var(--ms)); line-height: 1.5; }
+  :root[data-mobile-scale] .msg.assistant p { margin: 0 0 calc(.78em * var(--ms)); }
+  :root[data-mobile-scale] .msg.assistant h2,
+  :root[data-mobile-scale] .msg.assistant h3,
+  :root[data-mobile-scale] .msg.assistant h4 { font-size: calc(15.5px * var(--ms)); margin: calc(1.15em * var(--ms)) 0 calc(.42em * var(--ms)); }
+  :root[data-mobile-scale] .msg.assistant ul,
+  :root[data-mobile-scale] .msg.assistant ol { margin: 0 0 calc(.78em * var(--ms)); padding-left: 1.25em; }
+  :root[data-mobile-scale] .msg.assistant li { margin: calc(.28em * var(--ms)) 0; }
+
+  :root[data-mobile-scale] .msg pre { padding: calc(10px * var(--ms)) calc(12px * var(--ms)); font-size: calc(12.5px * var(--ms)); line-height: 1.48; border-radius: calc(10px * var(--ms)); }
+  :root[data-mobile-scale] .codeblock { margin: calc(.35em * var(--ms)) 0 calc(.85em * var(--ms)); border-radius: calc(10px * var(--ms)); }
+  :root[data-mobile-scale] .codeblock .code-bar { padding: calc(5px * var(--ms)) calc(9px * var(--ms)); font-size: calc(11.5px * var(--ms)); }
+  :root[data-mobile-scale] .codeblock pre { padding: calc(10px * var(--ms)) calc(12px * var(--ms)); }
+  :root[data-mobile-scale] .md-table { margin: calc(10px * var(--ms)) 0; border-radius: calc(10px * var(--ms)); }
+  :root[data-mobile-scale] .md-table table { font-size: calc(13px * var(--ms)); line-height: 1.48; }
+  :root[data-mobile-scale] .md-table th { font-size: calc(12px * var(--ms)); }
+  :root[data-mobile-scale] .md-table th,
+  :root[data-mobile-scale] .md-table td { padding: calc(7px * var(--ms)) calc(11px * var(--ms)); min-width: 4em; }
+
+  :root[data-mobile-scale] .md-callout { margin: calc(8px * var(--ms)) 0 calc(10px * var(--ms)); padding: calc(6px * var(--ms)) calc(9px * var(--ms)); }
+  :root[data-mobile-scale] .md-callout-head { font-size: calc(12.5px * var(--ms)); }
+  :root[data-mobile-scale] .md-callout-body { font-size: calc(13.8px * var(--ms)); line-height: 1.55; }
+  :root[data-mobile-scale] details.md-fold > summary,
+  :root[data-mobile-scale] .md-fold-body { font-size: calc(13.2px * var(--ms)); }
+  :root[data-mobile-scale] .md-metrics { margin: calc(10px * var(--ms)) 0 calc(12px * var(--ms)); }
+  :root[data-mobile-scale] .md-metric-label,
+  :root[data-mobile-scale] .md-metric-delta { font-size: calc(12px * var(--ms)); }
+  :root[data-mobile-scale] .md-metric-val { font-size: calc(20px * var(--ms)); }
+  :root[data-mobile-scale] li.md-step { padding-bottom: calc(11px * var(--ms)); column-gap: calc(9px * var(--ms)); }
+  :root[data-mobile-scale] .md-step-title { font-size: calc(13.8px * var(--ms)); }
+  :root[data-mobile-scale] .md-step-note { font-size: calc(12.2px * var(--ms)); }
+
+  :root[data-mobile-scale] .event { padding: calc(4.5px * var(--ms)) 4px; font-size: calc(12.5px * var(--ms)); }
+  :root[data-mobile-scale] .event > .ev-row { gap: calc(5px * var(--ms)); }
+  :root[data-mobile-scale] .event .ev-badge { font-size: calc(10.5px * var(--ms)); padding: calc(2.5px * var(--ms)) calc(5.5px * var(--ms)); }
+  :root[data-mobile-scale] .event .ev-tail,
+  :root[data-mobile-scale] .event .ev-toggle { font-size: calc(11.5px * var(--ms)); }
+  :root[data-mobile-scale] .event .ev-detail { padding: calc(7px * var(--ms)) calc(9px * var(--ms)); }
+  :root[data-mobile-scale] .event .ev-detail-body { font-size: calc(12.5px * var(--ms)); }
+
+  :root[data-mobile-scale] .reply-opts { gap: calc(6px * var(--ms)); }
+  :root[data-mobile-scale] .reply-opt { min-block-size: calc(38px * var(--ms)); padding: calc(7px * var(--ms)) calc(12px * var(--ms)); font-size: calc(13.5px * var(--ms)); }
+  :root[data-mobile-scale] .reply-more-btn { min-block-size: calc(38px * var(--ms)); padding: 0 calc(11px * var(--ms)); font-size: calc(13px * var(--ms)); }
+  :root[data-mobile-scale] .reply-receipt > summary { font-size: calc(12.5px * var(--ms)); padding: calc(4px * var(--ms)) calc(10px * var(--ms)); }
+  :root[data-mobile-scale] .pending-bar { height: calc(34px * var(--ms)); }
+  :root[data-mobile-scale] .pending-main { font-size: calc(12.5px * var(--ms)); }
+
+  :root[data-mobile-scale] .composer { padding: calc(5px * var(--ms)) calc(10px * var(--ms)) max(calc(10px * var(--ms)), env(safe-area-inset-bottom)); }
+  :root[data-mobile-scale] .cbox { border-radius: calc(16px * var(--ms)); }
+  :root[data-mobile-scale] .composer textarea { min-height: calc(42px * var(--ms)); padding: calc(10px * var(--ms)) calc(13px * var(--ms)) calc(4px * var(--ms)); line-height: 1.45; }
+  :root[data-mobile-scale] .cbar { padding: calc(3px * var(--ms)) calc(8px * var(--ms)) calc(7px * var(--ms)); gap: calc(5px * var(--ms)); }
+  :root[data-mobile-scale] .cbar .icon-btn { width: calc(30px * var(--ms)); height: calc(30px * var(--ms)); }
+  :root[data-mobile-scale] .send { width: calc(32px * var(--ms)); height: calc(32px * var(--ms)); }
+
+  :root[data-mobile-scale] .item,
+  :root[data-mobile-scale] .nav-item { padding: calc(9px * var(--ms)) calc(9px * var(--ms)); gap: calc(8px * var(--ms)); }
+  :root[data-mobile-scale] .item .name,
+  :root[data-mobile-scale] .nav-item .name { font-size: calc(13.5px * var(--ms)); }
+  :root[data-mobile-scale] .item .sub,
+  :root[data-mobile-scale] .nav-item .sub { font-size: calc(11.5px * var(--ms)); }
+  :root[data-mobile-scale] .dock-btn { padding: calc(5px * var(--ms)) 2px calc(4px * var(--ms)); font-size: calc(11px * var(--ms)); }
+  :root[data-mobile-scale] .auto-body { padding: calc(12px * var(--ms)); }
+}
