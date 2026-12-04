@@ -666,7 +666,7 @@ tidies memory/. Its journal is in dreams/.
   may return a writer-lock error, which ` + "`send`" + ` reports explicitly.
   On a receipt-capable hub, send prints a receipt ID before submitting the message. After a timeout check
   ` + "`{{BIN}} receipt ID`" + ` and retry only with ` + "`{{BIN}} send --id ID SESSION \"same text\"`" + `.
-  An unconfirmed receipt may already have reached the session. An accepted receipt confirms submission only.
+  An unconfirmed receipt may already have reached the session. An accepted receipt confirms submission. On a watch-capable receiver the hub follows this dispatch and queues its terminal result on the originating thread.
 - ` + "`{{BIN}} answer WORKER CHOICE`" + ` — answer the dialog a worker is stuck on: the choice's
   number (as listed in the BLOCKED event), words of its label, or ` + "`esc`" + `.
 - ` + "`{{BIN}} subscribe WORKER THREAD`" + ` — route a thread's future events straight to that worker

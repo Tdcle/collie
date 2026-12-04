@@ -31,12 +31,14 @@ type sidebarSend struct {
 }
 
 type sendReceipt struct {
-	ID      string `json:"id"`
-	To      string `json:"to"`
-	Hash    string `json:"sha256"`
-	Preview string `json:"preview"`
-	Status  string `json:"status"`
-	Detail  string `json:"detail,omitempty"`
+	WatchState string         `json:"watch_state,omitempty"`
+	Watch      *sidebarAnchor `json:"watch,omitempty"`
+	ID         string         `json:"id"`
+	To         string         `json:"to"`
+	Hash       string         `json:"sha256"`
+	Preview    string         `json:"preview"`
+	Status     string         `json:"status"`
+	Detail     string         `json:"detail,omitempty"`
 }
 
 // "unrouted" has never been forwarded. "legacy" is a durable one-shot claim:
@@ -46,7 +48,7 @@ func (v sendReceipt) write(w http.ResponseWriter) {
 	case "legacy":
 		v.Detail = firstNonEmpty(v.Detail, "older node: one send reserved; receiver receipt unavailable")
 		v.Status = "unconfirmed"
-	case "unrouted":
+	case "unrouted", "managed":
 		v.Status = "unconfirmed"
 	}
 	writeJSON(w, 200, v)
@@ -75,6 +77,9 @@ func openSendReceipts(dir string) (*sql.DB, error) {
 	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS send_receipts (
 		id TEXT PRIMARY KEY, target TEXT NOT NULL, digest TEXT NOT NULL, preview TEXT NOT NULL,
 		status TEXT NOT NULL DEFAULT 'unconfirmed', detail TEXT NOT NULL DEFAULT '')`)
+	if err == nil {
+		_, err = db.Exec(sidebarWatchSchema)
+	}
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -85,6 +90,10 @@ func openSendReceipts(dir string) (*sql.DB, error) {
 // GET only reads/reconciles. PUT binds the ID at the hub, and at the receiving
 // machine only the INSERT winner may enter the underlying send operation.
 func (s *Server) sidebarReceipt(w http.ResponseWriter, r *http.Request) {
+	s.handleSidebarReceipt(w, r, false)
+}
+
+func (s *Server) handleSidebarReceipt(w http.ResponseWriter, r *http.Request, legacy bool) {
 	id := r.PathValue("id")
 	if !receiptID.MatchString(id) {
 		writeJSON(w, 400, map[string]string{"error": "invalid send receipt ID"})
@@ -95,9 +104,13 @@ func (s *Server) sidebarReceipt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.node && r.Method == http.MethodGet && r.URL.Query().Has("observe") {
+		s.observeReceipt(w, r, id)
+		return
+	}
 	var body sidebarSend
 	fresh := false
-	var hash string
+	var hash, managed string
 	if r.Method == "PUT" {
 		if !decode(w, r, &body) {
 			return
@@ -115,14 +128,20 @@ func (s *Server) sidebarReceipt(w http.ResponseWriter, r *http.Request) {
 		if machine != "" {
 			status = "unrouted"
 		}
-		res, err := s.receipts.Exec(`INSERT INTO send_receipts(id,target,digest,preview,status) VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING`,
-			id, body.To, hash, clip(oneLine(stripLeadingTriggerRef(body.Text)), 120), status)
+		// A managed pane has its own turn monitor. Resolve the alias before
+		// the durable claim so a concurrent replay cannot also forward it.
+		if s.sup != nil && strings.Contains(local, ":") {
+			managed = s.sup.workerByPane(body.To)
+			if managed != "" {
+				status = "managed"
+			}
+		}
+		won, err := s.claimSidebar(id, body, hash, status)
 		if err != nil {
 			fail(w, err)
 			return
 		}
-		n, _ := res.RowsAffected()
-		fresh = n == 1
+		fresh = won
 	}
 
 	v := sendReceipt{ID: id}
@@ -136,13 +155,41 @@ func (s *Server) sidebarReceipt(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	if v.Status == "accepted" {
+		if r.Method == http.MethodGet && !s.node {
+			err = s.receipts.QueryRow("SELECT state FROM sidebar_claims WHERE id=?", id).Scan(&v.WatchState)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				fail(w, err)
+				return
+			}
+		}
+		v.Watch, err = s.receiptAnchor(id)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+	}
 	if r.Method == "PUT" && (body.To != v.To || hash != v.Hash) {
 		writeJSON(w, 409, map[string]string{"error": "receipt ID already bound to different target or text"})
 		return
 	}
 	local, machine := split(v.To)
+	if fresh && v.Status == "managed" {
+		v.Status, v.Detail = "queued", s.sup.queueWorkerAt(managed, body.Text, body.Thread, body.To)
+		if v.Detail == "" {
+			v.Status, v.Detail = "rejected", "managed worker exited before queueing"
+		} else if err := s.sup.flush(); err != nil {
+			v.Status, v.Detail = "managed", err.Error()
+		}
+		if _, err := s.finishSidebar(v, "managed"); err != nil {
+			fail(w, err)
+			return
+		}
+		v.respond(w, legacy)
+		return
+	}
 	if (v.Status != "unconfirmed" && v.Status != "unrouted") || (machine == "" && !fresh) {
-		v.write(w)
+		v.respond(w, legacy)
 		return
 	}
 	if fresh && s.sup != nil {
@@ -151,21 +198,21 @@ func (s *Server) sidebarReceipt(w http.ResponseWriter, r *http.Request) {
 
 	before := v.Status
 	if machine == "" {
-		v.Status, v.Detail = s.submitSidebar(r.Context(), body)
+		v.Status, v.Detail, v.Watch = s.submitSidebar(r.Context(), body)
 	} else {
 		if before == "unrouted" && r.Method != "PUT" {
-			v.write(w)
+			v.respond(w, legacy)
 			return
 		}
 		m, err := s.herdr.machine(machine)
 		if err != nil {
 			v.Detail = err.Error()
-			v.write(w)
+			v.respond(w, legacy)
 			return
 		}
 		if m.client == nil {
 			v.Detail = "node API unavailable"
-			v.write(w)
+			v.respond(w, legacy)
 			return
 		}
 		if before == "unrouted" {
@@ -180,7 +227,7 @@ func (s *Server) sidebarReceipt(w http.ResponseWriter, r *http.Request) {
 			}
 			n, _ := res.RowsAffected()
 			if n == 0 { // another caller chose the route and owns the first attempt
-				v.write(w)
+				v.respond(w, legacy)
 				return
 			}
 			before = route
@@ -192,71 +239,74 @@ func (s *Server) sidebarReceipt(w http.ResponseWriter, r *http.Request) {
 			remote, err := remoteReceipt(r.Context(), m.client, r.Method, id, body)
 			if err != nil {
 				v.Detail = err.Error()
-				v.write(w)
+				v.respond(w, legacy)
 				return
 			}
 			if remote.ID != id || remote.To != local || remote.Hash != v.Hash {
 				v.Detail = "node receipt does not match this request"
-				v.write(w)
+				v.respond(w, legacy)
 				return
 			}
-			v.Status, v.Detail = remote.Status, remote.Detail
+			v.Status, v.Detail, v.Watch = remote.Status, remote.Detail, remote.Watch
 			if v.Status == "unconfirmed" {
-				v.write(w)
+				v.respond(w, legacy)
 				return
 			}
 		}
 	}
 
-	res, err := s.receipts.Exec(`UPDATE send_receipts SET status=?,detail=? WHERE id=? AND status=?`, v.Status, v.Detail, id, before)
+	won, err := s.finishSidebar(v, before)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	n, _ := res.RowsAffected()
-	if n == 1 && s.sup != nil && v.Status == "accepted" {
+	if won && s.sup != nil && v.Status == "accepted" {
 		if !strings.Contains(local, ":") {
 			s.sup.noteExternalSent(v.To)
 		}
-		s.sup.recordSidebarDispatch(v.To, v.Preview)
+		var thread string
+		_ = s.receipts.QueryRow("SELECT thread FROM sidebar_claims WHERE id=?", id).Scan(&thread)
+		s.sup.recordSidebarDispatch(v.To, v.Preview, thread)
 	}
-	v.write(w)
+	v.respond(w, legacy)
 }
 
 // Finish the receiver's attempt even if the CLI or tunnel disconnects.
-func (s *Server) submitSidebar(parent context.Context, body sidebarSend) (string, string) {
+func (s *Server) submitSidebar(parent context.Context, body sidebarSend) (string, string, *sidebarAnchor) {
 	// Preserve worker-first resolution for a local name that is also a sidebar ID.
 	if s.sup != nil {
 		if trigger := s.sup.queueWorker(body.To, body.Text, body.Thread); trigger != "" {
 			if err := s.sup.flush(); err != nil {
-				return "unconfirmed", err.Error()
+				return "unconfirmed", err.Error(), nil
 			}
-			return "queued", trigger
+			return "queued", trigger, nil
 		}
 	}
 	if !sidebarTarget(body.To) {
-		return "rejected", "no running worker or session named " + body.To
+		return "rejected", "no running worker or session named " + body.To, nil
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 30*time.Second)
 	defer cancel()
 	text := stripLeadingTriggerRef(body.Text)
 	if text == "" {
-		return "rejected", "empty prompt"
+		return "rejected", "empty prompt", nil
 	}
 	if strings.Contains(body.To, ":") {
+		anchor := s.paneAnchor(ctx, body.To, text)
 		if err := s.herdr.prompt(ctx, body.To, text, false); err != nil {
-			return "unconfirmed", err.Error()
+			return "unconfirmed", err.Error(), nil
 		}
-		return "accepted", ""
+		return "accepted", "", anchor
 	}
-	code, detail := s.sendExternalText(ctx, body.To, text, "", "")
+	anchor := new(sidebarAnchor)
+	code, detail := s.sendExternalText(ctx, body.To, text, "", "", anchor)
 	switch {
 	case code == 200:
-		return "accepted", detail
+		return "accepted", detail, anchor
 	case code >= 400 && code < 500:
-		return "rejected", detail
+		return "rejected", detail, nil
 	default:
-		return "unconfirmed", detail
+		return "unconfirmed", detail, nil
 	}
 }
 

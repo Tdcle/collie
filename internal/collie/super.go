@@ -280,7 +280,7 @@ func (sp *Super) friendlyTargetName(id string) string {
 	return id
 }
 
-func (sp *Super) recordSidebarDispatch(id, text string) {
+func (sp *Super) recordSidebarDispatch(id, text, thread string) {
 	if sp == nil {
 		return
 	}
@@ -303,7 +303,7 @@ func (sp *Super) recordSidebarDispatch(id, text string) {
 		}
 	}
 	sp.mu.Lock()
-	sp.addEntryLocked("event", mainThread, fmt.Sprintf("续派至 %s%s：%s", targetDisp, meta, clip(oneLine(text), 120)), refKey, "spawn")
+	sp.addEntryLocked("event", firstNonEmpty(thread,mainThread), fmt.Sprintf("续派至 %s%s：%s", targetDisp, meta, clip(oneLine(text), 120)), refKey, "spawn")
 	sp.mu.Unlock()
 }
 
@@ -476,6 +476,11 @@ func contains(list []string, v string) bool {
 // ---------------------------------------------------------------- run loop
 
 func (sp *Super) Run(ctx context.Context) {
+	if sp.s.receipts != nil {
+		done := make(chan struct{})
+		go func() { defer close(done); sp.runSidebarWatches(ctx) }()
+		defer func() { <-done }()
+	}
 	if err := sp.writeRouterFiles(); err != nil {
 		log.Printf("router files: %v", err)
 	}

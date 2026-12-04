@@ -851,7 +851,7 @@ func (c *codexApp) owner(thread string) (string, error) {
 
 // codexAppSend runs a turn in the App window that owns the thread. A thread
 // the App has not loaded is opened in it first (the App comes forward).
-func (s *Server) codexAppSend(ctx context.Context, thread, text string) error {
+func (s *Server) codexAppSend(ctx context.Context, thread, text string, watch *sidebarAnchor) error {
 	conn, err := dialLocalSocket(ctx, s.codexAppSock())
 	if err != nil {
 		return errCodexAppOffline
@@ -891,8 +891,15 @@ func (s *Server) codexAppSend(ctx context.Context, thread, text string) error {
 				"request": map[string]any{"threadId": thread, "clientUserMessageId": uuid4(), "input": input},
 			},
 		}
-		if _, err2 := c.request("thread-follower-steer-turn", steer, owner); err2 == nil {
-			err = nil
+		if steered, err2 := c.request("thread-follower-steer-turn", steer, owner); err2 == nil {
+			reply, err = steered, nil
+		}
+	}
+	if err == nil && watch != nil {
+		watch.Turn = codexReplyTurn(reply.Result)
+		if watch.Turn == "" {
+			response, _ := json.Marshal(reply.Response)
+			watch.Turn = codexReplyTurn(response)
 		}
 	}
 	forgetDesktopRows()

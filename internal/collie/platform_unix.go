@@ -74,6 +74,20 @@ func isFileLockedByOtherProcess(path string) bool {
 	return false
 }
 
+func sidebarProcess(ctx context.Context, pid int) (time.Time, string) {
+	if err := syscall.Kill(pid, 0); err != nil {
+		if err == syscall.ESRCH {
+			return time.Time{}, "missing"
+		}
+		return time.Time{}, ""
+	}
+	out, err := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "etime=").Output()
+	if err != nil || strings.TrimSpace(string(out)) == "" {
+		return time.Time{}, ""
+	}
+	return time.Now().Add(-parseEtime(strings.TrimSpace(string(out)))), "present"
+}
+
 func listProcs() (map[int]*proc, error) {
 	out, err := exec.Command("ps", "-axww", "-o", "pid=,ppid=,tty=,etime=,command=").Output()
 	if err != nil {

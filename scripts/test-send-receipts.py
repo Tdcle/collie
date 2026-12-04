@@ -30,6 +30,17 @@ def until(check, timeout=12):
 def run(root, stack, binary, old):
     counts = Counter()
     release = threading.Event()
+    router_messages = []
+    rollout = root / "isolated-rollout.jsonl"
+    rollout.touch()
+
+    def codex_record(payload, record_type):
+        with rollout.open("a") as f:
+            print(json.dumps({"type": record_type, "payload": payload}), file=f)
+
+    def codex_input(text):
+        codex_record({"type": "message", "role": "user",
+                      "content": [{"type": "input_text", "text": text}]}, "response_item")
     transcript = root / "node/.claude/projects/test/e2e.jsonl"
     transcript.parent.mkdir(parents=True)
     transcript.touch()
@@ -52,12 +63,19 @@ def run(root, stack, binary, old):
             method = data["method"]
             if method == "agent.prompt":
                 text = data["params"]["text"]
+                if data["params"]["target"] == "w0:p0":
+                    router_messages.append(text)
+                    self.wfile.write(json.dumps({"id": data["id"], "result": {}}).encode() + b"\n")
+                    return
                 assert data["params"]["target"] == "w1:p1"
                 counts[text] += 1
                 if text in ("lost-pane", "crash-window", "old-uncertain"):
                     release.wait(15)
             result = {"workspace.list": {"workspaces": []}, "agent.list": {"agents": []},
                       "pane.list": {"panes": []}}.get(method, {})
+            if method == "agent.list" and self.server.server_address == str(root / "hub.sock"):
+                result = {"agents": [{"name": "collie", "agent": "codex", "pane_id": "w0:p0",
+                                      "agent_status": "idle", "interactive_ready": True}]}
             try:
                 self.wfile.write(json.dumps({"id": data["id"], "result": result}).encode() + b"\n")
             except BrokenPipeError:
@@ -78,8 +96,8 @@ def run(root, stack, binary, old):
         db.execute("""CREATE TABLE threads (id, name, title, first_user_message, cwd, rollout_path,
                    created_at_ms, created_at, updated_at_ms, updated_at, originator, model,
                    reasoning_effort, archived, source)""")
-        db.execute("""INSERT INTO threads VALUES ('e2e-codex', 'test', '', '', ?, '', NULL, unixepoch(),
-                   NULL, unixepoch(), 'Codex Desktop', '', '', 0, 'vscode')""", (str(root),))
+        db.execute("""INSERT INTO threads VALUES ('e2e-codex', 'test', '', '', ?, ?, NULL, CAST(strftime('%s','now') AS INTEGER),
+                   NULL, CAST(strftime('%s','now') AS INTEGER), 'Codex Desktop', '', '', 0, 'vscode')""", (str(root), str(rollout)))
 
     class CodexApp(socketserver.StreamRequestHandler):
         def handle(self):
@@ -94,6 +112,10 @@ def run(root, stack, binary, old):
                     turn = params.get("turnStart") or params["turnSteer"]
                     text = turn["request"]["input"][0]["text"]
                     counts[text] += 1
+                    if text == "watch-restart":
+                        codex_record({"type": "task_started", "turn_id": "fixture-turn"}, "event_msg")
+                        codex_input(text)
+                        reply["result"] = {"turn": {"id": "fixture-turn"}}
                     if text in ("codex-backend-lost", "old-hub-backend-lost"):
                         return
                 raw = json.dumps(reply).encode()
@@ -182,6 +204,41 @@ def run(root, stack, binary, old):
         count(text)
 
     assert "different target or text" in cli("send", "--id", receipt["id"], pane, text, ok=False)
+    legacy_post = api("/api/super/send", {"to": pane, "text": "older-cli-post", "thread": "fixture-legacy"})
+    assert legacy_post["ok"] and legacy_post["pane_id"] == pane
+    assert cli("receipt", legacy_post["id"])["status"] == "accepted"
+    count("older-cli-post")
+
+    # Real CLI -> hub -> node -> mock desktop IPC. Kill only the isolated
+    # hub, append the final and a later manual turn, then witness Router input.
+    watched = cli("send", "--thread", "fixture-watch", codex, "watch-restart")
+    assert watched["watch"]["Turn"] == "fixture-turn", watched
+    hub.kill()
+    hub.wait()
+    addrfile.unlink()
+    codex_record({"type": "task_complete", "turn_id": "fixture-turn",
+                  "last_agent_message": "owned-final"}, "event_msg")
+    codex_input("manual-follow-up")
+    codex_record({"type": "task_complete", "turn_id": "manual",
+                  "last_agent_message": "private-manual-answer"}, "event_msg")
+    hub = start_hub(addr)
+    until(online, 30)
+    until(lambda: any("owned-final" in msg for msg in router_messages), 30)
+    assert cli("receipt", watched["id"])["watch_state"] == "completed"
+    codex_input("manual-after-detach")
+    codex_record({"type": "task_complete", "turn_id": "manual-two",
+                  "last_agent_message": "another-private-answer"}, "event_msg")
+    time.sleep(5)  # let the next four-second observation tick run
+    key = "sidebar-turn:" + watched["id"]
+    with sqlite3.connect(root / "hub/.collie/herd.db") as db:
+        matches = [row for row in db.execute("SELECT thread,data FROM triggers WHERE thread='fixture-watch'")
+                   if json.loads(row[1]).get("key") == key]
+        assert len(matches) == 1 and matches[0][0] == "fixture-watch", matches
+        assert "private-manual-answer" not in matches[0][1]
+    assert all("private-manual-answer" not in msg and "another-private-answer" not in msg for msg in router_messages)
+    assert sum("owned-final" in msg for msg in router_messages) == 1
+    count("watch-restart")
+    print("watch-restart: accepted, hub restarted, one owned final delivered to isolated Router", flush=True)
 
     v = cli("send", codex, "codex-backend-lost", ok=False)
     assert v["status"] == "unconfirmed"

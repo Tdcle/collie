@@ -441,16 +441,12 @@ func (s *Server) codexLoaded() (map[string]bool, error) {
 	return ids, nil
 }
 
-func (s *Server) codexSend(ctx context.Context, thread, text, model, effort string) error {
-	return s.codexDaemonSend(ctx, thread, text, model, effort, false)
-}
-
 // codexBgSend continues a Codex App thread in the shared daemon when nothing
 // else runs it: the new App keeps its own app-server private, so this is the
 // way in. The App locks only the thread it has open; the daemon takes the
 // lock for the turn and lets go about a minute after it ends.
 func (s *Server) codexBgSend(ctx context.Context, thread, text, model, effort string) error {
-	return s.codexDaemonSend(ctx, thread, text, model, effort, true)
+	return s.codexDaemonSend(ctx, thread, text, model, effort, true, nil)
 }
 
 var codexCollieStarted struct {
@@ -698,7 +694,7 @@ func (s *Server) watchCodexBgTurnCompletion(thread, path string, streamConn *cod
 	}()
 }
 
-func (s *Server) codexDaemonSend(ctx context.Context, thread, text, model, effort string, idle bool) error {
+func (s *Server) codexDaemonSend(ctx context.Context, thread, text, model, effort string, idle bool, watch *sidebarAnchor) error {
 	sock := s.codexDaemonSock()
 	if sock == "" {
 		return errors.New("这台电脑上没有运行 Codex 后台")
@@ -754,6 +750,10 @@ func (s *Server) codexDaemonSend(ctx context.Context, thread, text, model, effor
 		} `json:"thread"`
 	}
 	c.call("thread/read", map[string]any{"threadId": thread, "includeTurns": true}, &read)
+	if watch != nil && read.Thread.Path != "" {
+		// The daemon knows the actual resumed writer, including a new rollout segment.
+		watch.bind(read.Thread.Path)
+	}
 	running := ""
 	for _, t := range read.Thread.Turns {
 		if t.Status == "inProgress" {
@@ -762,6 +762,9 @@ func (s *Server) codexDaemonSend(ctx context.Context, thread, text, model, effor
 	}
 	input := []map[string]any{{"type": "text", "text": text, "text_elements": []any{}}}
 	if running != "" {
+		if watch != nil {
+			watch.Turn = running
+		}
 		noteCollieCodexTurn(thread)
 		if err := c.call("turn/steer", map[string]any{"threadId": thread, "input": input, "expectedTurnId": running}, nil); err != nil {
 			return err
@@ -776,10 +779,14 @@ func (s *Server) codexDaemonSend(ctx context.Context, thread, text, model, effor
 	if effort != "" {
 		turnParams["effort"] = effort
 	}
+	var started json.RawMessage
 	if !headless {
 		noteCollieCodexTurn(thread)
-		if err := c.call("turn/start", turnParams, nil); err != nil {
+		if err := c.call("turn/start", turnParams, &started); err != nil {
 			return err
+		}
+		if watch != nil {
+			watch.Turn = codexReplyTurn(started)
 		}
 		keepOpen = true
 		s.watchCodexBgTurnCompletion(thread, read.Thread.Path, c)
@@ -788,12 +795,15 @@ func (s *Server) codexDaemonSend(ctx context.Context, thread, text, model, effor
 	}
 	turnParams["approvalPolicy"] = "never"
 	noteCollieCodexTurn(thread)
-	if err := c.call("turn/start", turnParams, nil); err != nil {
+	if err := c.call("turn/start", turnParams, &started); err != nil {
 		return err
 	}
 	// Keep the thread loaded and the WebSocket open while its turn runs so
 	// token-by-token `item/agentMessage/delta` streaming, mid-turn steering
 	// (`turn/steer`) and interruption (`turn/interrupt`) all work seamlessly!
+	if watch != nil {
+		watch.Turn = codexReplyTurn(started)
+	}
 	keepOpen = true
 	s.watchCodexBgTurnCompletion(thread, read.Thread.Path, c)
 	s.invalidateExternalCaches()
@@ -984,7 +994,7 @@ func (s *Server) sendExternal(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &body) {
 		return
 	}
-	code, detail := s.sendExternalText(r.Context(), r.PathValue("id"), body.Text, body.Model, body.Effort)
+	code, detail := s.sendExternalText(r.Context(), r.PathValue("id"), body.Text, body.Model, body.Effort, nil)
 	if code >= 400 {
 		writeJSON(w, code, map[string]any{"error": detail})
 		return
@@ -996,7 +1006,7 @@ func (s *Server) sendExternal(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, code, result)
 }
 
-func (s *Server) sendExternalText(ctx context.Context, id, text, model, effort string) (int, string) {
+func (s *Server) sendExternalText(ctx context.Context, id, text, model, effort string, watch *sidebarAnchor) (int, string) {
 	if !modelNameRe.MatchString(model) || !modelNameRe.MatchString(effort) {
 		return 400, "invalid model or effort"
 	}
@@ -1016,6 +1026,9 @@ func (s *Server) sendExternalText(ctx context.Context, id, text, model, effort s
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	if watch != nil {
+		*watch = externalAnchor(e, text)
+	}
 	switch e.Kind {
 	case "claude":
 		reg := e.reg
@@ -1033,14 +1046,14 @@ func (s *Server) sendExternalText(ctx context.Context, id, text, model, effort s
 		var err error
 		switch e.via {
 		case "app":
-			err = s.codexAppSend(ctx, e.Session, text)
+			err = s.codexAppSend(ctx, e.Session, text, watch)
 			if (errors.Is(err, errCodexNotLoaded) || errors.Is(err, errCodexAppOffline)) && s.codexDaemonSock() != "" {
-				err = s.codexBgSend(ctx, e.Session, text, model, effort)
+				err = s.codexDaemonSend(ctx, e.Session, text, model, effort, true, watch)
 			}
 		case "bg":
-			err = s.codexBgSend(ctx, e.Session, text, model, effort)
+			err = s.codexDaemonSend(ctx, e.Session, text, model, effort, true, watch)
 		default:
-			err = s.codexSend(ctx, e.Session, text, model, effort)
+			err = s.codexDaemonSend(ctx, e.Session, text, model, effort, false, watch)
 		}
 		if err != nil {
 			return 502, err.Error()

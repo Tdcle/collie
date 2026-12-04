@@ -96,7 +96,7 @@ func TestRouterActivityNeverLeaksStaleTerminalTitleAndRecordsSidebarDispatch(t *
 		t.Fatalf("expected Interim=true")
 	}
 	sp.noteRouterStep("正在查看在线电脑与会话状态…")
-	sp.recordSidebarDispatch("cx-01a1fcb4@dv4gh6w2pm", "复现并修复重命名框自动退出问题")
+	sp.recordSidebarDispatch("cx-01a1fcb4@dv4gh6w2pm", "复现并修复重命名框自动退出问题", mainThread)
 
 	sp.mu.Lock()
 	defer sp.mu.Unlock()

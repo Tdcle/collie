@@ -636,10 +636,14 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 
 // Worker names take precedence when a local sidebar ID is also a worker name.
 func (sp *Super) queueWorker(to, text, thread string) string {
+	return sp.queueWorkerAt(to, text, thread, "")
+}
+
+func (sp *Super) queueWorkerAt(to, text, thread, pane string) string {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	wk := sp.st.Workers[to]
-	if wk == nil || wk.Ended {
+	if wk == nil || wk.Ended || (pane != "" && wk.PaneID != pane) {
 		return ""
 	}
 	if thread == "" {
@@ -649,6 +653,13 @@ func (sp *Super) queueWorker(to, text, thread string) string {
 }
 
 func (s *Server) superSend(w http.ResponseWriter, r *http.Request) {
+	if s.receipts != nil {
+		req := r.Clone(r.Context())
+		req.Method = http.MethodPut
+		req.SetPathValue("id", uuid4())
+		s.handleSidebarReceipt(w, req, true)
+		return
+	}
 	var body struct {
 		To     string `json:"to"`
 		Text   string `json:"text"`
@@ -682,7 +693,7 @@ func (s *Server) superSend(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 409, map[string]any{"error": err.Error()})
 			return
 		}
-		s.sup.recordSidebarDispatch(to, text)
+		s.sup.recordSidebarDispatch(to, text, body.Thread)
 		writeJSON(w, 200, map[string]any{"ok": true, "pane_id": to, "note": "delivered directly to existing pane session; run `collie show " + to + "` later to inspect its reply"})
 		return
 	}
@@ -706,7 +717,7 @@ func (s *Server) superSend(w http.ResponseWriter, r *http.Request) {
 			out, _ := io.ReadAll(resp.Body)
 			if resp.StatusCode < 300 && s.sup != nil {
 				s.sup.noteExternalSent(to)
-				s.sup.recordSidebarDispatch(to, text)
+				s.sup.recordSidebarDispatch(to, text, body.Thread)
 			}
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(resp.StatusCode)
@@ -720,7 +731,7 @@ func (s *Server) superSend(w http.ResponseWriter, r *http.Request) {
 		req.SetPathValue("id", local)
 		s.sendExternal(rec, req)
 		if rec.status < 300 && s.sup != nil {
-			s.sup.recordSidebarDispatch(to, text)
+			s.sup.recordSidebarDispatch(to, text, body.Thread)
 		}
 		return
 	}

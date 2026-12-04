@@ -146,6 +146,30 @@ func snapshotWinProcs() ([]windows.ProcessEntry32, error) {
 	return out, nil
 }
 
+func sidebarProcess(_ context.Context, pid int) (time.Time, string) {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err == windows.ERROR_INVALID_PARAMETER {
+		return time.Time{}, "missing"
+	}
+	if err != nil {
+		return time.Time{}, ""
+	}
+	defer windows.CloseHandle(h)
+	var code uint32
+	if windows.GetExitCodeProcess(h, &code) != nil {
+		return time.Time{}, ""
+	}
+	if code != stillActive {
+		return time.Time{}, "missing"
+	}
+	now := time.Now()
+	age := procCreationAge(h, now)
+	if age <= 0 {
+		return time.Time{}, ""
+	}
+	return now.Add(-age), "present"
+}
+
 func procCreationAge(h windows.Handle, now time.Time) time.Duration {
 	var ct, et, kt, ut windows.Filetime
 	if err := windows.GetProcessTimes(h, &ct, &et, &kt, &ut); err != nil {
