@@ -7,15 +7,18 @@
 
 .router-pill {
   display: inline-flex; align-items: center; gap: 5px; padding: 3.5px 8px 3.5px 9px;
+  min-width: 0; max-width: 100%; overflow: hidden;
   font: 550 11.5px/1 var(--mono); color: var(--fg-2); background: var(--bg-2);
   border: 1px solid var(--line-2); border-radius: 999px; cursor: pointer;
   transition: border-color .15s, background .15s, color .15s, box-shadow .15s;
 }
+.router-pill > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.router-pill > .rp-sep { flex: none; overflow: visible; }
 .router-pill:hover, .router-pill.open {
   color: var(--signal); border-color: color-mix(in srgb, var(--signal) 45%, var(--line-2));
   background: var(--signal-soft);
 }
-.router-pill svg { width: 13px; height: 13px; stroke: currentColor; stroke-width: 1.9; fill: none; opacity: .75; transition: transform .15s; }
+.router-pill svg { width: 13px; height: 13px; flex: none; stroke: currentColor; stroke-width: 1.9; fill: none; opacity: .75; transition: transform .15s; }
 .router-pill.open svg { transform: rotate(180deg); }
 .router-pill .rp-sep { opacity: .45; }
 
@@ -46,8 +49,8 @@
 .router-pop .rp-foot { display: flex; align-items: center; gap: 8px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); flex-wrap: wrap; }
 .router-pop .rp-foot .spacer { flex: 1; }
 .router-pop .rp-sync { display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--fg-2); cursor: pointer; }
-@media (max-width: 720px) {
-  .router-pop { left: 10px; right: 10px; top: 56px; }
+@media (max-width: 760px) {
+  .router-pop { left: 10px; right: 10px; top: 84px; }
   .router-pop .rp-grid, .router-pop .rp-grid.three { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 440px) {

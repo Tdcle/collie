@@ -548,7 +548,7 @@ kbd {
 .back { display: none; margin-left: -6px; }
 #detail .back, #v-ext .back { display: inline-grid; }
 .d-title { flex: 1; min-width: 0; }
-.d-name { display: flex; align-items: center; gap: 8px; font-weight: 650; font-size: 15.5px; letter-spacing: -.015em; }
+.d-name { display: flex; align-items: center; gap: 8px; min-width: 0; font-weight: 650; font-size: 15.5px; letter-spacing: -.015em; }
 .d-name > span:first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .d-name > .kind, .d-name > .tag { flex: none; }
 .kind { font: 500 11px/1 var(--mono); color: var(--fg-2); background: var(--bg-2); border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; }

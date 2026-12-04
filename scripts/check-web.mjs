@@ -1058,6 +1058,16 @@ async function runScrollAndWrapTests() {
   assert.match(cssAll, /\.msg\s+code\s*\{[^}]*overflow-wrap:\s*anywhere/, "Expected inline .msg code to wrap long Windows paths");
   assert.match(cssAll, /a\.fpath\s*\{[^}]*overflow-wrap:\s*anywhere/, "Expected a.fpath to wrap long Windows paths");
 
+  // 6a-2. Mobile header two-row anti-overlap & trajectory .event > .ev-row 4-col grid contracts.
+  assert.match(cssAll, /\.router-pill\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*overflow:\s*hidden/, "Expected .router-pill to clamp width and clip overflow safely");
+  assert.match(cssAll, /#v-collie\s+\.d-head,\s*#detail\s+\.d-head,\s*#v-ext\s+\.d-head\s*\{[^}]*flex-wrap:\s*wrap/, "Expected mobile .d-head across #v-collie/#detail/#v-ext to use two-row flex-wrap layout");
+  assert.match(cssAll, /#v-collie\s+\.router-pill\s*\{[^}]*order:\s*4;[^}]*min-width:\s*0/, "Expected #v-collie .router-pill on Row 2 with min-width:0 on mobile");
+  assert.match(cssAll, /#detail\s+\.d-meta,\s*#v-ext\s+\.d-meta\s*\{[^}]*flex:\s*1\s+0\s+100%/, "Expected #detail/#v-ext .d-meta to wrap cleanly onto Row 2 on mobile");
+  assert.match(cssAll, /\.event\s*>\s*\.ev-row\s*\{\s*grid-template-columns:\s*20px\s+auto\s+minmax\(0,\s*1fr\)\s+auto/, "Expected mobile .event > .ev-row to use 4-col grid so right-side status is never clipped");
+  assert(!/\.event\s*\{\s*grid-template-columns:/.test(cssAll), "Regression: mobile 4-col grid must target .event > .ev-row, not .event");
+  assert.match(cssAll, /\.event\s*\{\s*margin-inline:\s*0;/, "Expected mobile .event to remove negative margin-inline");
+  assert.match(cssAll, /\.crew\s*\{\s*padding:\s*6px\s+12px;/, "Expected compact mobile #crew padding");
+
   // 6b. Zero-build bundle module list check against web/bundle.go + assembled app.js syntax check.
   const bundleGo = fs.readFileSync("web/bundle.go", "utf8");
   for (const f of fs.readdirSync("web/js").filter((x) => x.endsWith(".js")).sort()) {
