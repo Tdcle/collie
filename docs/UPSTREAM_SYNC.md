@@ -26,6 +26,7 @@
 
 | 模块 / 能力 | 上游参考 | 状态 | 本地 Commit | Win 适配与自研备注 |
 | :--- | :--- | :--- | :--- | :--- |
+| **对话复制纯文本格式化（表格 / metrics / steps）** | `f89a210` | 已移植 | `fix(web): format markdown tables, metrics, and steps cleanly when copying replies` | 主对话消息 `[data-copy]` 对 Collie 回复调用 `markdownToChatPlainText()`，按列数/文本宽度将 Markdown 表格、fenced `metrics`/`steps` 转为整洁纯文本（兼顾全角 `｜`）；代码块 `[data-copy-code]`、公式 `[data-copy-tex]`、用户原文及 `#fv-copy`/`#rv-copy` 文件预览复制保持原文不变。 |
 | **Antigravity 长回复与历史翻页** | `fb1b88a` | 已移植 | `fix(agy): follow complete transcripts and keep paging cursors on their source` | 按已落盘的完整 JSONL 行数判断追平，切换后刷新会话与翻页游标。分页始终在生成游标的文件上计算并读取字节窗口。 |
 | **Worker 启动失败回收空工作区** | `704e256` | 已移植 | `fix(worker): reclaim empty workspaces after confirmed launch rejection` | 仅回收本次创建、已核实为空壳的工作区。按节点、pane 和会话复核同名绑定，启动被明确拒绝时保留原绑定，超时及等待授权时保留新工作区。 |
 | **大视频原件流式下载** | `3c55fbc` (`v0.3.35` / PR #13) | 已移植 (P5) | `feat(files): stream original video downloads through the hub` | MP4、MOV、WebM、M4V 普通文件可超过 100 MiB。文件侧栏仅读元数据，原件由浏览器原生下载；指定节点和 Hub 自动查找均支持流式转发。 |

@@ -1185,6 +1185,440 @@
     reportCopy(btn, await copyText(text));
   });
 
+  // Convert Markdown reply text into clean plain text suitable for pasting
+  // directly into external chat apps (Feishu / WeChat / docs).
+  // Code block copy buttons and file preview copy stay raw verbatim.
+  function markdownToChatPlainText(raw) {
+    const src = String(raw ?? "").replace(/\r\n?/g, "\n");
+    if (!src.trim()) return "";
+
+    function cleanInline(text, sharedSlots = null) {
+      let s = String(text || "");
+      const slots = sharedSlots || [];
+      const isRoot = !sharedSlots;
+      const hold = (val) => {
+        const id = slots.length;
+        slots.push(val);
+        return `\uE000${id}\uE001`;
+      };
+
+      // 1) Strip & protect inline code spans (`code` or ``code with ` tick``)
+      //    so underscores/asterisks inside code stay intact while backticks vanish.
+      s = s.replace(/(`+)([^\n`][\s\S]*?)\1/g, (_m, _ticks, inner) => {
+        let body = inner;
+        if (body.length >= 2 && body.startsWith(" ") && body.endsWith(" ") && /[^ ]/.test(body)) {
+          body = body.slice(1, -1);
+        }
+        return hold(body);
+      });
+
+      // 2) Convert Markdown images ![alt](url) and links [label](url) to
+      //    "label (url)" (deduplicating [url](url) -> url), handling balanced parens.
+      function replaceLinks(str) {
+        let out = "";
+        for (let i = 0; i < str.length; ) {
+          const isImg = str[i] === "!" && str[i + 1] === "[";
+          if (isImg || str[i] === "[") {
+            const labelStart = isImg ? i + 2 : i + 1;
+            let j = labelStart, brDepth = 1;
+            while (j < str.length && brDepth > 0) {
+              if (str[j] === "\\") { j += 2; continue; }
+              if (str[j] === "[") brDepth++;
+              else if (str[j] === "]") brDepth--;
+              if (brDepth > 0) j++;
+            }
+            if (brDepth === 0 && str[j + 1] === "(") {
+              const rawLabel = str.slice(labelStart, j);
+              let k = j + 2, pDepth = 1;
+              while (k < str.length && pDepth > 0) {
+                if (str[k] === "\\") { k += 2; continue; }
+                if (str[k] === "\n") break;
+                if (str[k] === "(") pDepth++;
+                else if (str[k] === ")") pDepth--;
+                if (pDepth > 0) k++;
+              }
+              if (pDepth === 0) {
+                const dest = str.slice(j + 2, k).trim();
+                const destMatch = dest.match(/^<([^>\n]+)>/) || dest.match(/^(\S+)/);
+                const url = destMatch ? destMatch[1] : dest;
+                if (url) {
+                  const rawLblTrim = rawLabel.trim();
+                  if (!rawLblTrim || rawLblTrim === url) {
+                    out += hold(url);
+                  } else {
+                    const cleanLbl = cleanInline(rawLabel, slots).trim();
+                    if (!cleanLbl || cleanLbl === url) out += hold(url);
+                    else out += `${cleanLbl} (${hold(url)})`;
+                  }
+                  i = k + 1;
+                  continue;
+                }
+              }
+            }
+          }
+          out += str[i++];
+        }
+        return out;
+      }
+      s = replaceLinks(s);
+
+      // 3) Unwrap Markdown autolinks (<https://...>) and protect bare URLs from emphasis rules.
+      s = s.replace(/<(https?:\/\/[^\s<>]+)>/g, (_m, u) => hold(u));
+      s = s.replace(/https?:\/\/[^\x00-\x20<>()\uE000\uE001\x7f-\uffff]+/g, (u) => hold(u));
+
+      // 4) Unescape backslash-escaped Markdown punctuation as literal characters.
+      s = s.replace(/\\([\\`*_{}[\]()#+\-.!~|<>])/g, (_m, ch) => hold(ch));
+
+      // 5) Strip light inline HTML (<br>, <details>, <summary>, <strong>, <mark>, <kbd>, etc.)
+      //    without disturbing <placeholders> or comparisons like a < b.
+      s = s.replace(/<br\s*\/?>/gi, "\n");
+      s = s.replace(/<\/?(?:details|summary|strong|em|b|i|code|del|s|mark|kbd)(?:\s[^>]*)?>/gi, "");
+
+      // 6) Strip bold / italic / strikethrough / highlight markers cleanly.
+      for (let pass = 0; pass < 3; pass++) {
+        const prev = s;
+        s = s.replace(/\*\*\*([^\s*](?:[^*\n]*?[^\s*])?)\*\*\*/g, "$1");
+        s = s.replace(/(^|[^\w])___([^\s_](?:[^_\n]*?[^\s_])?)___(?=$|[^\w])/g, "$1$2");
+        s = s.replace(/\*\*([^\s*](?:[^*\n]*?[^\s*])?)\*\*/g, "$1");
+        s = s.replace(/(^|[^\w])__([^\s_](?:[^_\n]*?[^\s_])?)__(?=$|[^\w])/g, "$1$2");
+        s = s.replace(/~~([^\s~](?:[^~\n]*?[^\s~])?)~~/g, "$1");
+        s = s.replace(/(?<![A-Za-z0-9_=])==(?![=\s])([^\n]*?(?<![=\s]))==(?![A-Za-z0-9_=])/g, "$1");
+        if (s === prev) break;
+      }
+      // Remove stray unclosed ** adjacent to whitespace/punctuation/CJK while keeping 2**10 intact.
+      s = s.replace(/(^|[^A-Za-z0-9])\*\*(?=\S)/g, "$1");
+      s = s.replace(/(?<=\S)\*\*(?=$|[^A-Za-z0-9])/g, "");
+      // Single * italic: preserve spacing/math like "2 * 3" and "2*3*4".
+      for (let pass = 0; pass < 2; pass++) {
+        const prev = s;
+        s = s.replace(/(?<![\d*])\*([^\s*](?:[^*\n]*?[^\s*])?)\*(?![\d*])/g, "$1");
+        if (s === prev) break;
+      }
+      // Single _ italic: strict non-word boundaries so snake_case_identifiers stay intact.
+      for (let pass = 0; pass < 2; pass++) {
+        const prev = s;
+        s = s.replace(/(^|[^\w])_([^\s_](?:[^_\n]*?[^\s_])?)_(?=$|[^\w])/g, "$1$2");
+        if (s === prev) break;
+      }
+
+      if (isRoot) {
+        for (let pass = 0; pass < 4 && s.includes("\uE000"); pass++) {
+          s = s.replace(/\uE000(\d+)\uE001/g, (_m, idx) => slots[Number(idx)] ?? "");
+        }
+      }
+      return s;
+    }
+
+    const lines = src.split("\n");
+    const out = [];
+    const isTableSep = (line) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(line);
+    const parseTableRow = (line) => {
+      const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+      return trimmed
+        .split(/(?<!\\)\|/)
+        .map((c) => cleanInline(c.replace(/\\\|/g, "|")).replace(/[ \t]*\n[ \t]*/g, "\n").trim());
+    };
+    const textWidth = (str) => {
+      let w = 0;
+      for (const ch of String(str || "")) {
+        const cp = ch.codePointAt(0);
+        w += (cp >= 0x1100 && (
+          cp <= 0x115f || cp === 0x2329 || cp === 0x232a ||
+          (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+          (cp >= 0xac00 && cp <= 0xd7a3) ||
+          (cp >= 0xf900 && cp <= 0xfaff) ||
+          (cp >= 0xfe10 && cp <= 0xfe6f) ||
+          (cp >= 0xff00 && cp <= 0xff60) ||
+          (cp >= 0xffe0 && cp <= 0xffe6) ||
+          (cp >= 0x20000 && cp <= 0x3fffd)
+        )) ? 2 : 1;
+      }
+      return w;
+    };
+    const indentRest = (val, pad) => String(val || "").replace(/\n/g, `\n${pad}`);
+    const hasSentencePunct = (str) => {
+      const noUrl = String(str || "").replace(/https?:\/\/\S+/g, "");
+      return /[。！？；，]/.test(noUrl) ||
+        /(?:,|;|[!?])(?:\s|$)/.test(noUrl) ||
+        /(?<![0-9.])\.(?:\s+|$)/.test(noUrl);
+    };
+    const isContrastHeaderPair = (a, b) => {
+      const x = String(a || "").trim();
+      const y = String(b || "").trim();
+      if (!x || !y) return false;
+      const leftRe = /^(?:改动?前|优化前|修改前|现状|原方案|旧方案|旧版|之前|优点|优势|正面|before|old|pros)(?:[\s（(].*)?$/i;
+      const rightRe = /^(?:改动?后|优化后|修改后|目标|新方案|新版|之后|缺点|劣势|不足|风险|反面|after|new|cons)(?:[\s（(].*)?$/i;
+      return leftRe.test(x) && rightRe.test(y);
+    };
+    const cleanLabelKey = (s) => String(s || "").replace(/[:：]+$/, "").trim();
+    const formatMetricsFence = (bodyLines) => {
+      const formatted = [];
+      for (const rawLine of bodyLines) {
+        const t = String(rawLine || "").trim().replace(/^[-*•]\s+/, "").replace(/｜/g, "|");
+        if (!t) continue;
+        if (/^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$/.test(t)) continue;
+        let label = "", value = "", delta = "";
+        if (t.includes("|")) {
+          const parts = t.replace(/^\|/, "").replace(/\|$/, "")
+            .split(/(?<!\\)\|/)
+            .map((s) => cleanInline(s.replace(/\\\|/g, "|")).replace(/[ \t]*\n[ \t]*/g, " ").trim());
+          if (parts.length < 2) continue;
+          label = cleanLabelKey(parts[0]);
+          value = parts[1];
+          delta = parts.slice(2).filter(Boolean).join(" · ");
+        } else {
+          const cm = t.match(/^([^:：]+?)\s*[:：]\s*(.+)$/);
+          if (!cm) continue;
+          label = cleanLabelKey(cleanInline(cm[1]).replace(/[ \t]*\n[ \t]*/g, " "));
+          value = cleanInline(cm[2]).replace(/[ \t]*\n[ \t]*/g, " ").trim();
+        }
+        if (!label || !value) continue;
+        formatted.push(delta ? `• ${label}：${value}（${delta}）` : `• ${label}：${value}`);
+      }
+      return formatted.length ? formatted : null;
+    };
+    const formatStepsFence = (bodyLines) => {
+      const formatted = [];
+      for (const rawLine of bodyLines) {
+        const t = String(rawLine || "").trim();
+        if (!t) continue;
+        const sm = t.match(/^(?:(?:[-*•]|\d+[.)])\s+)?\[([xX~*! ])\]\s+(.+)$/);
+        if (!sm) continue;
+        const sig = sm[1];
+        const mark = (sig === "x" || sig === "X") ? "✓" : sig === "!" ? "!" : "•";
+        const parts = sm[2].trim().replace(/｜/g, "|")
+          .split(/(?<!\\)\|/)
+          .map((s) => cleanInline(s.replace(/\\\|/g, "|")).replace(/[ \t]*\n[ \t]*/g, " ").trim());
+        const title = parts[0] || "";
+        const note = parts.slice(1).filter(Boolean).join(" · ");
+        if (!title) continue;
+        formatted.push(note ? `${mark} ${cleanLabelKey(title) || title}：${note}` : `${mark} ${title}`);
+      }
+      return formatted.length ? formatted : null;
+    };
+    const formatTableBlock = (headerCells, bodyRows) => {
+      let colCount = headerCells.length;
+      for (const row of bodyRows) {
+        if (row.length > colCount) colCount = row.length;
+      }
+      while (colCount > 0 && !headerCells[colCount - 1] && bodyRows.every((r) => !r[colCount - 1])) {
+        colCount--;
+      }
+      const headers = headerCells.slice(0, colCount).map(cleanLabelKey);
+      const rows = bodyRows.filter((r) => r.slice(0, colCount).some(Boolean));
+      const res = [];
+      if (!rows.length) {
+        const nonEmptyHead = headers.filter(Boolean);
+        if (nonEmptyHead.length) res.push(nonEmptyHead.join(" · "));
+        return res;
+      }
+      if (colCount <= 1) {
+        for (const r of rows) {
+          const val = r[0] || "";
+          if (val) res.push(`• ${indentRest(val, "  ")}`);
+        }
+        return res;
+      }
+      if (colCount === 2) {
+        const h0 = headers[0] || "";
+        const h1 = headers[1] || "";
+        const hasTwoHeaders = Boolean(h0 && h1);
+        const useLabeledTwoCol = hasTwoHeaders && (
+          isContrastHeaderPair(h0, h1) ||
+          rows.some((r) => {
+            const c0 = r[0] || "";
+            const c1 = r[1] || "";
+            const w0 = textWidth(c0);
+            const w1 = textWidth(c1);
+            return c0.includes("\n") || c1.includes("\n") ||
+              hasSentencePunct(c0) || hasSentencePunct(c1) ||
+              /(?:：|:\s)/.test(cleanLabelKey(c0).replace(/https?:\/\/\S+/g, "")) ||
+              w0 > 20 || w1 > 28 || (w0 + w1) > 38;
+          })
+        );
+        for (const r of rows) {
+          const c0 = r[0] || "";
+          const c1 = r[1] || "";
+          if (useLabeledTwoCol) {
+            if (c0 && c1) {
+              res.push(`• ${h0}：${indentRest(c0, "  ")}`);
+              res.push(`  ${h1}：${indentRest(c1, "    ")}`);
+            } else if (c0) {
+              res.push(`• ${h0}：${indentRest(c0, "  ")}`);
+            } else if (c1) {
+              res.push(`• ${h1}：${indentRest(c1, "  ")}`);
+            }
+          } else {
+            const c0Meaningful = Boolean(c0) && !/^[-—–]+$/.test(c0);
+            if (c0Meaningful && c1) {
+              if (c0.includes("\n") || c1.includes("\n")) {
+                res.push(`• ${indentRest(c0, "  ")}`);
+                res.push(`  ${h1 ? `${h1}：` : ""}${indentRest(c1, h1 ? "    " : "  ")}`);
+              } else {
+                res.push(`• ${cleanLabelKey(c0) || c0}：${c1}`);
+              }
+            } else if (c0Meaningful) {
+              res.push(`• ${indentRest(c0, "  ")}`);
+            } else if (c1) {
+              res.push(h1 ? `• ${h1}：${indentRest(c1, "  ")}` : `• ${indentRest(c1, "  ")}`);
+            }
+          }
+        }
+        return res;
+      }
+      // 3+ column tables: primary first column with labeled remaining non-empty columns.
+      for (const r of rows) {
+        const primary = r[0] || "";
+        const details = [];
+        for (let k = 1; k < colCount; k++) {
+          const val = r[k] || "";
+          if (!val) continue;
+          const hdr = headers[k] || "";
+          details.push({ hdr, val });
+        }
+        if (!details.length) {
+          if (primary) res.push(`• ${indentRest(primary, "  ")}`);
+          continue;
+        }
+        const detailPairs = details.map((d) => (d.hdr ? `${d.hdr}：${d.val}` : d.val));
+        const inlineLine = primary
+          ? `• ${primary}（${detailPairs.join("；")}）`
+          : `• ${detailPairs.join("；")}`;
+        const isLongRow =
+          primary.includes("\n") ||
+          hasSentencePunct(primary) ||
+          details.some((d) => d.val.includes("\n") || hasSentencePunct(d.val) || textWidth(d.val) > 24) ||
+          textWidth(inlineLine) > 58;
+        if (!isLongRow) {
+          res.push(inlineLine);
+        } else if (primary) {
+          res.push(`• ${indentRest(primary, "  ")}`);
+          for (const d of details) {
+            res.push(d.hdr ? `  ${d.hdr}：${indentRest(d.val, "    ")}` : `  ${indentRest(d.val, "  ")}`);
+          }
+        } else {
+          for (let di = 0; di < details.length; di++) {
+            const d = details[di];
+            const prefix = di === 0 ? "• " : "  ";
+            const contPad = d.hdr ? (di === 0 ? "  " : "    ") : "  ";
+            res.push(d.hdr ? `${prefix}${d.hdr}：${indentRest(d.val, contPad)}` : `${prefix}${indentRest(d.val, contPad)}`);
+          }
+        }
+      }
+      return res;
+    };
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+
+      // Fenced code blocks (backticks or tildes): format metrics/steps cleanly; preserve normal code verbatim.
+      const fm = line.match(/^( {0,3})(\x60{3,}|~{3,})(.*)$/);
+      if (fm && !(fm[2][0] === "\x60" && fm[3].includes("\x60"))) {
+        const fenceIndent = fm[1].length;
+        const fenceCh = fm[2][0];
+        const fenceLen = fm[2].length;
+        const fenceTag = String(fm[3] || "").trim().split(/[\s:{}]/)[0].toLowerCase().replace(/^language-/, "");
+        const closeRe = new RegExp(`^ {0,3}${fenceCh}{${fenceLen},}[ \\t]*$`);
+        const bodyLines = [];
+        let j = i + 1;
+        while (j < lines.length && !closeRe.test(lines[j])) {
+          let cl = lines[j];
+          if (fenceIndent > 0) {
+            let strip = 0;
+            while (strip < fenceIndent && strip < cl.length && cl[strip] === " ") strip++;
+            cl = cl.slice(strip);
+          }
+          bodyLines.push(cl);
+          j++;
+        }
+        let special = null;
+        if (fenceTag === "metrics") special = formatMetricsFence(bodyLines);
+        else if (fenceTag === "steps") special = formatStepsFence(bodyLines);
+        if (special) {
+          for (const fl of special) out.push(fl);
+        } else {
+          for (const bl of bodyLines) out.push(bl.replace(/[ \t]+$/, ""));
+        }
+        i = j;
+        continue;
+      }
+
+      // Standalone horizontal rules / thematic breaks (---, ***, ___, - - -, ===).
+      if (/^\s*(?:[-*_](?:\s*[-*_]){2,}|={3,})\s*$/.test(line)) {
+        out.push("");
+        continue;
+      }
+
+      // Markdown tables (header + separator + body rows).
+      if (line.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+        const headerCells = parseTableRow(line);
+        const bodyRows = [];
+        i += 2;
+        while (i < lines.length && lines[i].includes("|") && lines[i].trim() !== "") {
+          if (!isTableSep(lines[i])) {
+            const rowCells = parseTableRow(lines[i]);
+            if (rowCells.some(Boolean)) bodyRows.push(rowCells);
+          }
+          i++;
+        }
+        for (const tl of formatTableBlock(headerCells, bodyRows)) out.push(tl);
+        i--;
+        continue;
+      }
+
+      // Blockquotes and callout tags (> [!NOTE], > quote).
+      let work = line;
+      if (/^\s*>/.test(work)) {
+        work = work.replace(/^\s*(?:>[ \t]?)+/, "");
+        if (/^\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$/i.test(work)) continue;
+        work = work.replace(/^\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/i, "");
+      }
+
+      // Wrapper-only <details> / <summary> lines.
+      if (/^\s*<\/?(?:details|summary)(?:\s[^>]*)?>\s*$/i.test(work)) continue;
+      work = work.replace(/^\s*<summary(?:\s[^>]*)?>([\s\S]*?)<\/summary>\s*$/i, "$1");
+
+      // ATX headings (# Title ###) -> clean text.
+      const hm = work.match(/^\s{0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$/);
+      if (hm) {
+        out.push(cleanInline(hm[1]).replace(/[ \t]+$/, ""));
+        continue;
+      }
+
+      // Task list items (- [x] / - [ ]) -> ✓ / • with preserved indent.
+      const tm = work.match(/^([ \t]*)[-*+][ \t]+\[([ xX])\][ \t]+(.*)$/);
+      if (tm) {
+        const ind = tm[1].replace(/\t/g, "  ");
+        const mark = tm[2].toLowerCase() === "x" ? "✓ " : "• ";
+        out.push(ind + mark + cleanInline(tm[3]).replace(/[ \t]+$/, ""));
+        continue;
+      }
+
+      // Unordered list items (- / * / +) -> • with preserved indent.
+      const um = work.match(/^([ \t]*)[-*+][ \t]+(.*)$/);
+      if (um) {
+        const ind = um[1].replace(/\t/g, "  ");
+        out.push(ind + "• " + cleanInline(um[2]).replace(/[ \t]+$/, ""));
+        continue;
+      }
+
+      // Ordered list items (1. ...) -> preserve numbering, clean inline text.
+      const om = work.match(/^([ \t]*\d+[.)])[ \t]+(.*)$/);
+      if (om) {
+        const ind = om[1].replace(/\t/g, "  ");
+        out.push(ind + " " + cleanInline(om[2]).replace(/[ \t]+$/, ""));
+        continue;
+      }
+
+      out.push(cleanInline(work).replace(/[ \t]+$/, ""));
+    }
+
+    return out
+      .join("\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
+
   document.addEventListener("click", async (ev) => {
     const cm = ev.target.closest("[data-copy-tex]");
     if (cm) {
@@ -1212,7 +1646,10 @@
     const b = ev.target.closest("[data-copy]");
     if (!b) return;
     const e = chatEntries().find((x) => x.id === b.dataset.copy);
-    if (e) toast(await copyText(e.text) ? "已复制" : "复制失败", "");
+    if (e) {
+      const text = e.role === "user" ? e.text : (markdownToChatPlainText(e.text) || e.text);
+      toast(await copyText(text) ? "已复制" : "复制失败", "");
+    }
   });
   // A reply's quote of your message: take you to it.
   document.addEventListener("click", (e) => {

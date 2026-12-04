@@ -800,4 +800,246 @@ async function runSSERecoveryTests() {
 }
 
 await runSSERecoveryTests();
-console.log("Frontend runtime smoke test passed (login + #/collie + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54).");
+
+// 5. Plain-text copy for Markdown tables, fenced metrics/steps, while preserving codeblock & file-preview raw copy.
+async function runPlainTextCopyTests() {
+  let lastCopied = "";
+  const docListeners = new Map();
+  const elListeners = new Map();
+  const makeEl = (id = "") => {
+    const el = {
+      id, hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false,
+      dataset: {}, style: { setProperty() {} },
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 0, clientHeight: 600, offsetWidth: 260,
+      selectedOptions: [],
+      addEventListener(ev, fn) {
+        const k = `${id}:${ev}`;
+        if (!elListeners.has(k)) elListeners.set(k, []);
+        elListeners.get(k).push(fn);
+      },
+      removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+      setAttribute() {}, removeAttribute() {}, focus() {}, select() {}, click() {}, scrollTo() {},
+      getBoundingClientRect() { return { left: 0, top: 0, right: 900, bottom: 40, width: 80, height: 32 }; },
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      closest: () => null,
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+    };
+    el.parentElement = el;
+    el.parentNode = el;
+    return el;
+  };
+  const els = new Map();
+  const getEl = (s) => {
+    if (!els.has(s)) els.set(s, makeEl(s));
+    return els.get(s);
+  };
+  const now = new Date().toISOString();
+  const sampleEntries = [
+    { id: "u-raw", role: "user", text: "| 原始列 | 值 |\n| --- | --- |\n| **保留原样** | 1 |", at: now },
+    {
+      id: "c-short2", role: "collie", at: now,
+      text: "| 指标 | 数值 |\n| --- | ---: |\n| **QPS** | 12,400 |\n| 成功率： | 99.98% |\n| 耗时 | 约 1.5 天 |\n| 分支 | `fix/copy-plain-table` |\n| - | 兜底值 |\n| 仅首列 | |",
+    },
+    {
+      id: "c-long2", role: "collie", at: now,
+      text: "| 现状问题： | 优化方案： |\n| --- | --- |\n| 表格点复制后压成难看的 `A \\| B` 竖线串，手机上没法读。 | 按列数和文本宽度转为清晰的纯文本分段列表，彻底告别竖线拼接。 |\n| 支持换行<br>第二行说明 | 保留缩进<br>对齐清晰 |",
+    },
+    {
+      id: "c-contrast2", role: "collie", at: now,
+      text: "| 改动前 | 改动后 |\n| --- | --- |\n| 竖线拼接 | 分段列表 |",
+    },
+    {
+      id: "c-short3", role: "collie", at: now,
+      text: "| 服务 | 状态 | 延迟 |\n| --- | --- | ---: |\n| API Gateway | 正常 | 18ms |\n| Billing | 降级 | |\n| 仅主项 | | |\n| | 正常 | 12ms |",
+    },
+    {
+      id: "c-long3", role: "collie", at: now,
+      text: "| 模块 | 改动内容 | 风险与验证 |\n| --- | --- | --- |\n| `web/js/05-agent-conversation-files.js` | 重写表格与围栏的纯文本格式化逻辑，按列数自适应排版。 | 需通过现有前端回归测试。 |",
+    },
+    {
+      id: "c-headonly", role: "collie", at: now,
+      text: "| 维度 | 状态 | 延迟 |\n| --- | --- | --- |",
+    },
+    {
+      id: "c-metrics", role: "collie", at: now,
+      text: "```metrics\nTotal Records | 1.14M | +5,398\nError Rate | 0 ERROR | 18h clean\nBuild Time: 4.8s\n- 命中率｜98.5%\n```\n\n~~~metrics\nA：1\nB | 2 | ↑ 10%\n~~~\n\n```metrics\njust plain text without delimiters\n```",
+    },
+    {
+      id: "c-steps", role: "collie", at: now,
+      text: "```steps\n[x] Build artifacts | `web/app.js:120` synced\n[~] Verify views | ==mobile + desktop== via <kbd>⌘R</kbd>\n[*] Smoke test | check logs | no warnings\n[!] Blocked migration | waiting on schema lock\n[ ] Publish release | pending approval\n- [X] Done without note\n```\n\n~~~steps\nnot a step list\n~~~",
+    },
+    {
+      id: "c-code", role: "collie", at: now,
+      text: "使用 ```` ```metrics ```` 展示指标。\n\n```bash\necho a | grep b\n[x] raw | pipe\n```",
+    },
+  ];
+  const ctx = {
+    console,
+    setTimeout: (fn) => { Promise.resolve().then(fn); return 1; },
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    cancelAnimationFrame() {},
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, CSS: { escape: (s) => s },
+    innerWidth: 1280, innerHeight: 800, isSecureContext: true,
+    navigator: { platform: "Win32", clipboard: { writeText: async (t) => { lastCopied = String(t); } } },
+    localStorage: { getItem: () => null, setItem() {} },
+    location: {
+      href: "https://127.0.0.1/#/collie", origin: "https://127.0.0.1", pathname: "/", search: "",
+      hash: "#/collie", hostname: "127.0.0.1", protocol: "https:", replace(h) { this.hash = h; }, reload() {},
+    },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    MutationObserver: class { observe() {} },
+    EventSource: class {
+      static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
+      constructor() { this.readyState = 1; }
+      addEventListener() {}
+      close() { this.readyState = 2; }
+    },
+    Event: class { constructor(t) { this.type = t; } },
+    dispatchEvent() {},
+    addEventListener() {},
+    document: {
+      hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null,
+      hasFocus: () => true,
+      getElementById: (id) => getEl("#" + id),
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      createElement: (t) => makeEl(t),
+      addEventListener(ev, fn) {
+        if (!docListeners.has(ev)) docListeners.set(ev, []);
+        docListeners.get(ev).push(fn);
+      },
+    },
+    fetch: async (u) => {
+      if (String(u).includes("/api/super")) {
+        return {
+          ok: true, status: 200, headers: { get: () => "" },
+          json: async () => ({
+            router: { alive: true, status: "idle", kind: "codex", model: "gpt-5", machine: "win" },
+            entries: sampleEntries, pending: [], workers: [],
+          }),
+        };
+      }
+      return {
+        ok: true, status: 200, headers: { get: () => "" },
+        json: async () => ({ ok: true, machines: [], agents: [], shells: [], projects: [], sessions: [], hubs: [], results: [] }),
+      };
+    },
+  };
+  ctx.window = ctx;
+  ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+  vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+  vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+  vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+  const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
+  const appJS = '/* Collie */\n(() => {\n  "use strict";\n'
+    + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
+    + "})();\n";
+  vm.runInContext(appJS, ctx, { filename: "web/app.js" });
+  await new Promise((r) => setTimeout(r, 40));
+
+  async function clickCopyEntry(id) {
+    lastCopied = "";
+    const btn = { dataset: { copy: id } };
+    for (const fn of (docListeners.get("click") || [])) {
+      await fn({ target: { closest: (s) => (s === "[data-copy]" ? btn : null) } });
+    }
+    return lastCopied;
+  }
+
+  assert.equal(await clickCopyEntry("c-short2"), [
+    "• QPS：12,400",
+    "• 成功率：99.98%",
+    "• 耗时：约 1.5 天",
+    "• 分支：fix/copy-plain-table",
+    "• 数值：兜底值",
+    "• 仅首列",
+  ].join("\n"));
+
+  assert.equal(await clickCopyEntry("c-long2"), [
+    "• 现状问题：表格点复制后压成难看的 A | B 竖线串，手机上没法读。",
+    "  优化方案：按列数和文本宽度转为清晰的纯文本分段列表，彻底告别竖线拼接。",
+    "• 现状问题：支持换行",
+    "  第二行说明",
+    "  优化方案：保留缩进",
+    "    对齐清晰",
+  ].join("\n"));
+
+  assert.equal(await clickCopyEntry("c-contrast2"), "• 改动前：竖线拼接\n  改动后：分段列表");
+
+  assert.equal(await clickCopyEntry("c-short3"), [
+    "• API Gateway（状态：正常；延迟：18ms）",
+    "• Billing（状态：降级）",
+    "• 仅主项",
+    "• 状态：正常；延迟：12ms",
+  ].join("\n"));
+
+  assert.equal(await clickCopyEntry("c-long3"), [
+    "• web/js/05-agent-conversation-files.js",
+    "  改动内容：重写表格与围栏的纯文本格式化逻辑，按列数自适应排版。",
+    "  风险与验证：需通过现有前端回归测试。",
+  ].join("\n"));
+
+  assert.equal(await clickCopyEntry("c-headonly"), "维度 · 状态 · 延迟");
+
+  assert.equal(await clickCopyEntry("c-metrics"), [
+    "• Total Records：1.14M（+5,398）",
+    "• Error Rate：0 ERROR（18h clean）",
+    "• Build Time：4.8s",
+    "• 命中率：98.5%",
+    "",
+    "• A：1",
+    "• B：2（↑ 10%）",
+    "",
+    "just plain text without delimiters",
+  ].join("\n"));
+
+  assert.equal(await clickCopyEntry("c-steps"), [
+    "✓ Build artifacts：web/app.js:120 synced",
+    "• Verify views：mobile + desktop via ⌘R",
+    "• Smoke test：check logs · no warnings",
+    "! Blocked migration：waiting on schema lock",
+    "• Publish release：pending approval",
+    "✓ Done without note",
+    "",
+    "not a step list",
+  ].join("\n"));
+
+  assert.equal(await clickCopyEntry("c-code"), "使用 ```metrics 展示指标。\n\necho a | grep b\n[x] raw | pipe");
+
+  // User's own message stays raw verbatim.
+  assert.equal(await clickCopyEntry("u-raw"), "| 原始列 | 值 |\n| --- | --- |\n| **保留原样** | 1 |");
+
+  // Codeblock [data-copy-code] stays raw verbatim.
+  lastCopied = "";
+  const rawCode = "```metrics\nTotal | 100 | +10%\n```\necho a | grep b";
+  const codeBtn = {
+    classList: { add() {}, remove() {} },
+    querySelector: () => ({ textContent: "复制" }),
+    closest: (s) => (s === ".codeblock" ? { querySelector: () => ({ textContent: rawCode }) } : null),
+  };
+  for (const fn of (docListeners.get("click") || [])) {
+    await fn({ target: { closest: (s) => (s === "[data-copy-code]" ? codeBtn : null) } });
+  }
+  assert.equal(lastCopied, rawCode);
+
+  // File preview #fv-copy stays raw verbatim.
+  lastCopied = "";
+  const rawFileMd = "| ColA | ColB |\n| --- | --- |\n| 1 | 2 |\n```metrics\nA | 1\n```";
+  getEl("#fv-code-src").textContent = rawFileMd;
+  for (const fn of (elListeners.get("#fv-copy:click") || [])) {
+    await fn({ currentTarget: getEl("#fv-copy") });
+  }
+  assert.equal(lastCopied, rawFileMd);
+}
+
+await runPlainTextCopyTests();
+console.log("Frontend runtime smoke test passed (login + #/collie + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy).");
