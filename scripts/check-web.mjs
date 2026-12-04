@@ -1042,4 +1042,302 @@ async function runPlainTextCopyTests() {
 }
 
 await runPlainTextCopyTests();
-console.log("Frontend runtime smoke test passed (login + #/collie + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy).");
+
+// 6. Main chat anti-jump, tall-reply smart scroll, worker history anchoring, and long --opt/path/command wrapping.
+async function runScrollAndWrapTests() {
+  // 6a. CSS contract checks for long --opt wrapping and Windows long path/command wrapping.
+  const cssAll = fs.readdirSync("web/css").filter((f) => f.endsWith(".css")).sort()
+    .map((f) => fs.readFileSync("web/css/" + f, "utf8")).join("\n");
+  const optRule = cssAll.match(/\.reply-opt\s*\{[^}]+\}/)?.[0] || "";
+  assert.match(optRule, /white-space:\s*normal/, "Expected .reply-opt to allow multi-line wrapping");
+  assert.match(optRule, /overflow-wrap:\s*anywhere/, "Expected .reply-opt to wrap long unbroken tokens");
+  assert.match(optRule, /border-radius:\s*18px/, "Expected .reply-opt to use 18px radius for multi-line pills");
+  assert(!/white-space:\s*nowrap/.test(optRule), "Regression: .reply-opt must not force nowrap");
+  assert.match(cssAll, /\.tool\[open\]\s*>\s*summary\s+\.targ\s*\{[^}]*overflow-wrap:\s*anywhere/, "Expected expanded tool summary .targ to wrap long commands/paths");
+  assert.match(cssAll, /\.tool\s+pre\s*\{[^}]*overflow-wrap:\s*anywhere/, "Expected .tool pre to wrap long commands/paths");
+  assert.match(cssAll, /\.msg\s+code\s*\{[^}]*overflow-wrap:\s*anywhere/, "Expected inline .msg code to wrap long Windows paths");
+  assert.match(cssAll, /a\.fpath\s*\{[^}]*overflow-wrap:\s*anywhere/, "Expected a.fpath to wrap long Windows paths");
+
+  // 6b. Zero-build bundle module list check against web/bundle.go + assembled app.js syntax check.
+  const bundleGo = fs.readFileSync("web/bundle.go", "utf8");
+  for (const f of fs.readdirSync("web/js").filter((x) => x.endsWith(".js")).sort()) {
+    assert(bundleGo.includes(`"js/${f}"`), `web/bundle.go missing js/${f}`);
+  }
+  for (const f of fs.readdirSync("web/css").filter((x) => x.endsWith(".css")).sort()) {
+    assert(bundleGo.includes(`"css/${f}"`), `web/bundle.go missing css/${f}`);
+  }
+
+  // 6c. Runtime test for main chat anti-jump (scrolled-up anchor stability + tall-reply smart scroll)
+  //     and worker history scroll-up anchoring + reconnect _older preservation.
+  let onSuper, onPanePatch;
+  const scrollerListeners = new Map();
+  let anchorTopMap = new Map();
+  let tallReplyHeight = 900;
+  let pendingRAFs = [];
+
+  const makeEl = (id = "") => {
+    const el = {
+      id, hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false,
+      dataset: {}, style: { setProperty() {}, overflowAnchor: "" },
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 2000, clientHeight: 600, offsetWidth: 260,
+      selectedOptions: [], isConnected: true,
+      addEventListener(ev, fn) {
+        const k = `${id}:${ev}`;
+        if (!scrollerListeners.has(k)) scrollerListeners.set(k, []);
+        scrollerListeners.get(k).push(fn);
+      },
+      removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+      setAttribute() {}, removeAttribute() {}, focus() {}, select() {}, click() {}, scrollTo() {},
+      getBoundingClientRect() { return { left: 0, top: 0, right: 900, bottom: 600, width: 900, height: 600 }; },
+      querySelector(s) {
+        const dm = String(s).match(/\[data-id="([^"]+)"\]/);
+        if (dm) {
+          const mid = dm[1];
+          if (!anchorTopMap.has(mid)) return null;
+          return {
+            dataset: { id: mid },
+            classList: { add() {}, remove() {} },
+            getBoundingClientRect: () => ({
+              top: anchorTopMap.get(mid),
+              bottom: anchorTopMap.get(mid) + (mid === "e-tall" ? tallReplyHeight : 80),
+              height: mid === "e-tall" ? tallReplyHeight : 80,
+            }),
+          };
+        }
+        const am = String(s).match(/\[data-anchor-key="([^"]+)"\]/);
+        if (am) {
+          const ak = am[1];
+          if (!anchorTopMap.has(ak)) return null;
+          return {
+            dataset: { anchorKey: ak },
+            getBoundingClientRect: () => ({ top: anchorTopMap.get(ak), bottom: anchorTopMap.get(ak) + 80, height: 80 }),
+          };
+        }
+        return getEl(s);
+      },
+      querySelectorAll(s) {
+        if (s === "[data-id]" || s === "[data-anchor-key]") {
+          const prop = s === "[data-id]" ? "id" : "anchorKey";
+          const out = [];
+          for (const [k, top] of anchorTopMap.entries()) {
+            out.push({
+              dataset: { [prop]: k },
+              getBoundingClientRect: () => ({ top, bottom: top + 80, height: 80 }),
+            });
+          }
+          return out;
+        }
+        return [];
+      },
+      closest: (s) => (s === ".viewer.chatbg" ? el.parentElement : null),
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+    };
+    el.parentElement = el;
+    el.parentNode = el;
+    return el;
+  };
+  const els = new Map();
+  const getEl = (s) => {
+    if (!els.has(s)) els.set(s, makeEl(s));
+    return els.get(s);
+  };
+  const superScroller = makeEl("#super-scroller");
+  getEl("#super-thread").parentElement = superScroller;
+  const threadScroller = makeEl("#thread-scroller");
+  getEl("#thread").parentElement = threadScroller;
+
+  const now = new Date().toISOString();
+  let earlierCalls = 0;
+  const ctx = {
+    console,
+    setTimeout: (fn, ms = 0) => { if (ms <= 50) Promise.resolve().then(fn); return 1; },
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    requestAnimationFrame: (fn) => { pendingRAFs.push(fn); return pendingRAFs.length; },
+    cancelAnimationFrame(id) { if (id > 0 && pendingRAFs[id - 1]) pendingRAFs[id - 1] = null; },
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, CSS: { escape: (s) => s },
+    innerWidth: 390, innerHeight: 844, isSecureContext: true,
+    navigator: { platform: "Win32", clipboard: { writeText: async () => {} } },
+    localStorage: { getItem: () => null, setItem() {} },
+    location: {
+      href: "https://127.0.0.1/#/collie", origin: "https://127.0.0.1", pathname: "/", search: "",
+      hash: "#/collie", hostname: "127.0.0.1", protocol: "https:", replace(h) { this.hash = h; }, reload() {},
+    },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    MutationObserver: class { observe() {} },
+    EventSource: class {
+      static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
+      constructor(u) { this.url = String(u); this.readyState = 1; }
+      addEventListener(name, fn) {
+        if (name === "super") onSuper = fn;
+        if (name === "patch" && this.url.includes("/chat")) onPanePatch = fn;
+      }
+      close() { this.readyState = 2; }
+    },
+    Event: class { constructor(t) { this.type = t; } },
+    dispatchEvent() {},
+    addEventListener(ev, fn) {
+      if (!scrollerListeners.has(ev)) scrollerListeners.set(ev, []);
+      scrollerListeners.get(ev).push(fn);
+    },
+    document: {
+      hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null,
+      hasFocus: () => true,
+      getElementById: (id) => getEl("#" + id),
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      createElement: (t) => makeEl(t),
+      addEventListener() {},
+    },
+    fetch: async (u) => {
+      const url = String(u);
+      if (url.includes("/api/super")) {
+        return {
+          ok: true, status: 200, headers: { get: () => "" },
+          json: async () => ({
+            router: { alive: true, status: "idle", kind: "codex", model: "gpt-5", machine: "win" },
+            entries: [
+              { id: "e1", role: "user", text: "历史消息 1", at: now },
+              { id: "e2", role: "collie", text: "历史回复 2", at: now },
+            ],
+            pending: [], workers: [],
+          }),
+        };
+      }
+      if (url.includes("/earlier?before=")) {
+        earlierCalls++;
+        return {
+          ok: true, status: 200, headers: { get: () => "" },
+          json: async () => ({
+            earlier: 0,
+            messages: [
+              { kind: "user", text: "更早的问题 0" },
+              { kind: "assistant", text: "更早的回复 0" },
+            ],
+          }),
+        };
+      }
+      return {
+        ok: true, status: 200, headers: { get: () => "" },
+        json: async () => ({
+          ok: true,
+          machines: [{ id: "win", name: "Win", os: "windows/amd64", online: true, agents: ["codex"] }],
+          agents: [{ pane_id: "pane-1", name: "w1", kind: "codex", status: "idle", is_agent: true, cwd: "C:\\Users\\26422\\repo" }],
+          shells: [], projects: [], sessions: [], hubs: [], results: [],
+        }),
+      };
+    },
+  };
+  ctx.window = ctx;
+  ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+  vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+  vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+  vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+  const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
+  const appJS = '/* Collie */\n(() => {\n  "use strict";\n'
+    + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
+    + "})();\n";
+  new vm.Script(appJS, { filename: "web/app.js" });
+  vm.runInContext(appJS, ctx, { filename: "web/app.js" });
+  await new Promise((r) => setTimeout(r, 40));
+
+  // Case 1: Reader scrolled up reading e2 -> new SSE event must NOT yank reader to bottom.
+  superScroller.scrollHeight = 2000;
+  superScroller.clientHeight = 600;
+  superScroller.scrollTop = 300;
+  anchorTopMap = new Map([["e2", 40]]);
+  onSuper({
+    data: JSON.stringify({
+      router: { alive: true, status: "idle", kind: "codex", model: "gpt-5", machine: "win" },
+      entries: [
+        { id: "e1", role: "user", text: "历史消息 1", at: now },
+        { id: "e2", role: "collie", text: "历史回复 2", at: now },
+        { id: "e3", role: "event", tone: "info", text: "新到达的后台事件", at: now },
+      ],
+      pending: [], workers: [],
+    }),
+  });
+  assert.equal(superScroller.scrollTop, 300, "Scrolled-up reader must NOT be pulled to bottom on new event");
+
+  // Case 2: Reader at bottom -> tall new Collie reply brings its top into view instead of jumping to scrollHeight.
+  superScroller.scrollHeight = 2400;
+  superScroller.clientHeight = 600;
+  superScroller.scrollTop = 1790; // atBottom (< 80px from bottom)
+  anchorTopMap = new Map([["e-tall", 220]]);
+  onSuper({
+    data: JSON.stringify({
+      router: { alive: true, status: "idle", kind: "codex", model: "gpt-5", machine: "win" },
+      entries: [
+        { id: "e1", role: "user", text: "历史消息 1", at: now },
+        { id: "e2", role: "collie", text: "历史回复 2", at: now },
+        { id: "e-tall", role: "collie", text: "这是一条非常长的结论回复，高度超过一屏。", at: now },
+      ],
+      pending: [], workers: [],
+    }),
+  });
+  // Expected: curTop (1790) + (er.top 220 - sr.top 0) - 20 = 1990, clamped to maxTop (1800)
+  assert.equal(superScroller.scrollTop, 1800, "Tall reply while at bottom should align near reply top (clamped to maxTop) instead of raw scrollHeight");
+
+  // Case 3: Worker conversation renders data-anchor-key and preserves _older across same-transcript full-view reconnect.
+  ctx.location.hash = "#/p/pane-1";
+  for (const fn of (scrollerListeners.get("hashchange") || [])) fn();
+  await new Promise((r) => setTimeout(r, 30));
+  const th = getEl("#thread");
+  assert(onPanePatch, "Expected #/p/pane-1 to open worker chat EventSource and register patch listener");
+  onPanePatch({
+    data: JSON.stringify({
+      base: 2, from: 2, earlier: 2,
+      msgs: [
+        { kind: "user", text: "检查 C:\\Users\\26422\\Documents\\ChatGPT\\Collie\\web\\js\\05-agent-conversation-files.js" },
+        { kind: "assistant", text: "已完成检查" },
+      ],
+    }),
+  });
+  assert(th.innerHTML.includes("data-anchor-key="), "Expected worker conversation blocks to carry data-anchor-key");
+  // Simulate scrolled up & loadEarlier() with anchor shift (+140px from prepended earlier messages)
+  threadScroller.scrollHeight = 1600;
+  threadScroller.clientHeight = 600;
+  threadScroller.scrollTop = 20;
+  const akMatch = th.innerHTML.match(/data-anchor-key="([^"]+)"/);
+  assert(akMatch, "Expected at least one data-anchor-key");
+  const ak = akMatch[1];
+  th.childElementCount = 2;
+  anchorTopMap = new Map([[ak, 36]]);
+  let innerVal = th.innerHTML;
+  Object.defineProperty(th, "innerHTML", {
+    configurable: true,
+    get() { return innerVal; },
+    set(v) {
+      innerVal = v;
+      if (String(v).includes("更早的问题 0")) {
+        // Real browser layout: prepended earlier messages shift anchored block down by +140px.
+        anchorTopMap = new Map([[ak, 176]]);
+      }
+    },
+  });
+  await th._loadMore();
+  assert.equal(earlierCalls, 1, "Expected loadEarlier to fetch earlier page");
+  assert(th.innerHTML.includes("更早的问题 0"), "Expected earlier page messages to be prepended");
+  assert.equal(threadScroller.scrollTop, 160, "Expected loadEarlier to compensate scrollTop by +140px to keep visible anchor pinned");
+  // Simulate full-view SSE reconnect (from === base) overlapping existing live messages -> _older must be preserved!
+  onPanePatch({
+    data: JSON.stringify({
+      base: 2, from: 2, earlier: 2,
+      msgs: [
+        { kind: "user", text: "检查 C:\\Users\\26422\\Documents\\ChatGPT\\Collie\\web\\js\\05-agent-conversation-files.js" },
+        { kind: "assistant", text: "已完成检查" },
+        { kind: "assistant", text: "补充新消息" },
+      ],
+    }),
+  });
+  assert(th.innerHTML.includes("更早的问题 0") && th.innerHTML.includes("补充新消息"), "Reconnect of same transcript must preserve loaded _older history");
+}
+
+await runScrollAndWrapTests();
+console.log("Frontend runtime smoke test passed (login + #/collie + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap).");

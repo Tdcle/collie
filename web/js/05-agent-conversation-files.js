@@ -166,18 +166,21 @@
   let showRaw = false;
   function resetChat() {
     showWorkerContext({});
-    $("#thread").innerHTML = "";
-    $("#thread").classList.remove("asking");
+    const th = $("#thread");
+    cancelThreadScrollPin(th);
+    th.innerHTML = "";
+    th.classList.remove("asking");
     $("#live").hidden = true;
     $("#live").innerHTML = "";
-    $("#thread")._sig = ""; $("#thread")._msgs = null; $("#thread")._pending = null; $("#thread")._streaming = null; $("#thread")._blocks = null; $("#thread")._older = null; showRaw = false;
+    th._earlierIdentity = "";
+    th._sig = ""; th._msgs = null; th._pending = null; th._streaming = null; th._blocks = null; th._older = null; showRaw = false;
   }
   function openChat(id) {
     stream = openES(paneURL(id, "chat"));
     const alive = () => id === current && view === "pane";
     stream.addEventListener("reset", () => alive() && resetChat());
     const th = $("#thread");
-    resetEarlier(th, (c) => paneURL(id, "earlier") + "?before=" + c);
+    resetEarlier(th, (c) => paneURL(id, "earlier") + "?before=" + c, "p:" + id);
     th._redraw = () => alive() && drawThread(threadMsgs(th));
     if (!th._msgs) primeThread(th, "p:" + id);
     const showPane = (msgs) => { keepThread("p:" + id, msgs); drawThread(msgs); };
@@ -191,18 +194,210 @@
   // Threads on a .viewer.chatbg scroll the viewer around them.
   const scroller = (el) => el.closest(".viewer.chatbg") || el;
   const nearBottom = (el) => { const s = scroller(el); return s.scrollHeight - s.scrollTop - s.clientHeight < 80; };
+
+  // Deterministic content-based anchor key (independent of array index so prepending
+  // earlier history pages never invalidates keys).
+  function hashAnchorStr(s) {
+    let h = 2166136261 >>> 0;
+    const str = String(s || "");
+    const lim = Math.min(str.length, 240);
+    for (let i = 0; i < lim; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return h.toString(36) + ":" + str.length;
+  }
+  function makeAnchorKey(kind, text, counts) {
+    const base = kind + ":" + hashAnchorStr(text);
+    const n = (counts.get(base) || 0) + 1;
+    counts.set(base, n);
+    return n === 1 ? base : base + "#" + n;
+  }
+
+  // Batched read/write visible-anchor preservation & bounded async reconciliation
+  // for worker/external conversation scrollers. Yields immediately on any real user gesture.
+  function ensureThreadScrollGuard(sc) {
+    if (!sc || sc._threadGuardBound || typeof sc.addEventListener !== "function") return;
+    sc._threadGuardBound = true;
+    let lastST = sc.scrollTop || 0;
+    const abortByUser = () => {
+      sc._userGestureAt = Date.now();
+      const el = sc._activePinEl;
+      if (el) cancelThreadScrollPin(el);
+    };
+    for (const ev of ["wheel", "touchstart", "pointerdown"]) {
+      sc.addEventListener(ev, abortByUser, { passive: true });
+    }
+    sc.addEventListener("scroll", () => {
+      const curST = sc.scrollTop || 0;
+      const moved = Math.abs(curST - lastST) > 1;
+      const movedUp = curST < lastST - 1;
+      lastST = curST;
+      if (!moved || Date.now() <= (sc._progScrollUntil || 0)) return;
+      const el = sc._activePinEl;
+      if (!el?._scrollPin) return;
+      if (el._scrollPin.mode === "bottom" && movedUp) {
+        abortByUser();
+      } else if (el._scrollPin.mode === "anchor") {
+        // Distinguish real user scroll from native browser overflow-anchor shift.
+        const resolved = resolveThreadAnchor(el, sc, el._scrollPin.anchors);
+        if (resolved && typeof resolved.node.getBoundingClientRect === "function" && typeof sc.getBoundingClientRect === "function") {
+          const curRelTop = resolved.node.getBoundingClientRect().top - sc.getBoundingClientRect().top;
+          if (Math.abs(curRelTop - resolved.anchor.relTop) <= 4) return;
+        }
+        abortByUser();
+      }
+    }, { passive: true });
+    sc.addEventListener("load", () => {
+      const el = sc._activePinEl;
+      if (el?._scrollPin) reconcileThreadScrollPin(el);
+    }, { capture: true, passive: true });
+  }
+  function cancelThreadScrollPin(el) {
+    const pin = el?._scrollPin;
+    if (!pin) return;
+    if (pin.raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(pin.raf);
+    for (const t of (pin.timers || [])) clearTimeout(t);
+    if (pin.sc && pin.sc._activePinEl === el) pin.sc._activePinEl = null;
+    el._scrollPin = null;
+  }
+  function captureThreadAnchor(el, sc) {
+    if (!el || !sc) return null;
+    const prevST = sc.scrollTop || 0;
+    const prevSH = sc.scrollHeight || 0;
+    const anchors = [];
+    if (typeof el.querySelectorAll === "function" && typeof sc.getBoundingClientRect === "function") {
+      const sr = sc.getBoundingClientRect();
+      const nodes = el.querySelectorAll("[data-anchor-key]");
+      for (const n of nodes) {
+        const key = n.dataset?.anchorKey;
+        if (!key || typeof n.getBoundingClientRect !== "function") continue;
+        const nr = n.getBoundingClientRect();
+        if (nr.bottom < sr.top - 4) continue;
+        anchors.push({ key, relTop: nr.top - sr.top });
+        if (anchors.length >= 3) break;
+      }
+    }
+    return { prevST, prevSH, anchors };
+  }
+  function resolveThreadAnchor(el, sc, anchors) {
+    if (!el || !sc || !anchors?.length || typeof el.querySelector !== "function") return null;
+    for (const anchor of anchors) {
+      const node = el.querySelector(`[data-anchor-key="${CSS.escape(anchor.key)}"]`);
+      if (node) return { node, anchor };
+    }
+    return null;
+  }
+  function applyThreadAnchor(el, sc, snap) {
+    if (!el || !sc || !snap) return false;
+    let targetST = null;
+    const resolved = resolveThreadAnchor(el, sc, snap.anchors);
+    if (resolved && typeof resolved.node.getBoundingClientRect === "function" && typeof sc.getBoundingClientRect === "function") {
+      const curRelTop = resolved.node.getBoundingClientRect().top - sc.getBoundingClientRect().top;
+      const delta = curRelTop - resolved.anchor.relTop;
+      targetST = Math.abs(delta) > 0.5 ? Math.max(0, (sc.scrollTop || 0) + delta) : (sc.scrollTop || 0);
+    } else {
+      const dSH = (sc.scrollHeight || 0) - snap.prevSH;
+      if (Math.abs(dSH) > 0.5) targetST = Math.max(0, snap.prevST + dSH);
+    }
+    if (targetST !== null && Math.abs(targetST - (sc.scrollTop || 0)) > 0.5) {
+      const prevOA = sc.style ? sc.style.overflowAnchor : "";
+      if (sc.style) sc.style.overflowAnchor = "none";
+      sc._progScrollUntil = Math.max(sc._progScrollUntil || 0, Date.now() + 140);
+      sc.scrollTop = targetST;
+      if (sc.style) sc.style.overflowAnchor = prevOA;
+      return true;
+    }
+    return false;
+  }
+  function reconcileThreadScrollPin(el) {
+    const pin = el?._scrollPin;
+    if (!pin) return false;
+    const sc = pin.sc;
+    if (!sc || el.isConnected === false || sc.isConnected === false) {
+      cancelThreadScrollPin(el);
+      return false;
+    }
+    if (sc._userGestureAt && sc._userGestureAt > pin.armedAt) {
+      cancelThreadScrollPin(el);
+      return false;
+    }
+    if (pin.mode === "anchor") {
+      applyThreadAnchor(el, sc, pin);
+      pin.prevST = sc.scrollTop || 0;
+      pin.prevSH = sc.scrollHeight || 0;
+      return true;
+    }
+    if (pin.mode === "bottom") {
+      sc._progScrollUntil = Math.max(sc._progScrollUntil || 0, Date.now() + 140);
+      sc.scrollTop = sc.scrollHeight;
+      syncAllJumpBtns();
+      return true;
+    }
+    return false;
+  }
+  function armThreadAnchorReconcile(el, sc, snap) {
+    if (!el || !sc || !snap) return;
+    cancelThreadScrollPin(el);
+    ensureThreadScrollGuard(sc);
+    const pin = {
+      mode: "anchor",
+      sc,
+      anchors: snap.anchors || [],
+      prevST: sc.scrollTop || 0,
+      prevSH: sc.scrollHeight || 0,
+      armedAt: Date.now(),
+      raf: 0,
+      timers: [],
+    };
+    el._scrollPin = pin;
+    sc._activePinEl = el;
+    const step = () => {
+      if (el._scrollPin !== pin) return;
+      reconcileThreadScrollPin(el);
+    };
+    if (typeof requestAnimationFrame === "function") {
+      pin.raf = requestAnimationFrame(() => {
+        if (el._scrollPin !== pin) return;
+        step();
+        pin.raf = requestAnimationFrame(() => { pin.raf = 0; step(); });
+      });
+    }
+    for (const ms of [120, 280]) {
+      pin.timers.push(setTimeout(step, ms));
+    }
+    pin.timers.push(setTimeout(() => { if (el._scrollPin === pin) cancelThreadScrollPin(el); }, 420));
+  }
+
   const stick = (el, was) => {
     const s = scroller(el);
     const curKey = routeKeyFor(view, view === "ext" ? extCur : current);
     if (pendingScrollRestore && pendingScrollRestore.key === curKey && pendingScrollRestore.until > Date.now()) {
+      cancelThreadScrollPin(el);
+      s._progScrollUntil = Math.max(s._progScrollUntil || 0, Date.now() + 140);
       s.scrollTop = pendingScrollRestore.top;
       pendingScrollRestore = null;
       syncAllJumpBtns();
       return;
     }
     if (!was) { syncAllJumpBtns(); return; }
+    cancelThreadScrollPin(el);
+    ensureThreadScrollGuard(s);
+    const pin = { mode: "bottom", sc: s, armedAt: Date.now(), raf: 0, timers: [] };
+    el._scrollPin = pin;
+    s._activePinEl = el;
+    s._progScrollUntil = Math.max(s._progScrollUntil || 0, Date.now() + 140);
     s.scrollTop = s.scrollHeight;
-    requestAnimationFrame(() => { s.scrollTop = s.scrollHeight; syncAllJumpBtns(); }); // after images and code lay out
+    if (typeof requestAnimationFrame === "function") {
+      pin.raf = requestAnimationFrame(() => {
+        pin.raf = 0;
+        if (el._scrollPin !== pin) return;
+        reconcileThreadScrollPin(el);
+        cancelThreadScrollPin(el);
+      });
+    } else {
+      cancelThreadScrollPin(el);
+    }
   };
 
   // Scroll-to-bottom buttons & scroll tracking across all conversation scrollers.
@@ -228,8 +423,13 @@
   function applyPatch(el, p) {
     let list = el._msgs, base = el._base;
     if (!list || p.from === p.base || p.from < base || p.from > base + list.length) {
+      // On full-view reconnect of the same transcript, preserve already-loaded _older
+      // pages when the new window continues or overlaps the previous live window.
+      const prevFirst = list?.[0];
+      const nextMsgs = p.msgs || [];
+      const sameTranscript = !!(el._older?.length && prevFirst && nextMsgs.some((m) => m.kind === prevFirst.kind && m.text === prevFirst.text));
       list = []; base = p.from;
-      el._older = null; // a fresh view: what was loaded before may not join it
+      if (!sameTranscript) el._older = null;
     }
     list = list.slice(0, p.from - base).concat(p.msgs);
     if (p.base > base) {
@@ -288,19 +488,28 @@
     return base;
   };
   const earlierCursor = (el) => (el._older ? el._olderEarlier : el._liveEarlier) || 0;
-  function resetEarlier(el, url) {
+  function resetEarlier(el, url, identity = "") {
+    if (identity && el._earlierIdentity === identity && el._earlierURL) {
+      el._earlierURL = url;
+      el._loadMore = url && (() => { el._earlierFailed = false; if (earlierCursor(el) > 0) return loadEarlier(el); });
+      return;
+    }
+    el._earlierIdentity = identity || "";
     el._older = null; el._olderEarlier = 0; el._liveEarlier = 0; el._earlierURL = url;
-    el._loadMore = url && (() => { el._earlierFailed = false; if (earlierCursor(el) > 0) loadEarlier(el); });
+    el._loadMore = url && (() => { el._earlierFailed = false; if (earlierCursor(el) > 0) return loadEarlier(el); });
   }
 
   // Scrolled to the top of a conversation: fetch the page before the oldest
-  // message shown, keeping the reader's place.
+  // message shown, keeping the reader's place via visible-message anchoring.
   async function loadEarlier(el) {
     if (el._loadingEarlier || !el._earlierURL) return;
     const cursor = earlierCursor(el);
     if (!cursor) return;
+    const s = scroller(el);
+    const preBusySnap = captureThreadAnchor(el, s);
     el._loadingEarlier = true;
     el._redraw?.();
+    if (preBusySnap) applyThreadAnchor(el, s, preBusySnap);
     try {
       const r = await api(el._earlierURL(cursor));
       if (el._earlierURL && earlierCursor(el) === cursor) {
@@ -311,10 +520,14 @@
       el._earlierFailed = true; // scrolling up tries again; nothing loops on its own
       toast(err.message, "attn");
     }
+    const snap = captureThreadAnchor(el, s);
     el._loadingEarlier = false;
-    const s = scroller(el), fromBottom = s.scrollHeight - s.scrollTop;
-    el._redraw?.();
-    s.scrollTop = s.scrollHeight - fromBottom;
+    el._restoringEarlier = true;
+    try { el._redraw?.(); } finally { el._restoringEarlier = false; }
+    if (snap) {
+      applyThreadAnchor(el, s, snap);
+      armThreadAnchorReconcile(el, s, snap);
+    }
   }
   // Any conversation scrolled to its top brings in the page before: each
   // thread says how (_loadMore), this one listener notices.
@@ -417,19 +630,21 @@
   }
 
   function drawThread(msgs, el = $("#thread"), empty = "还没有对话。发一条消息开始吧。") {
-    // Just opened: start at the latest message.
-    const was = el._fresh || nearBottom(el) || !el.childElementCount;
+    // Just opened: start at the latest message; never stick to bottom during loadEarlier().
+    const was = !el._loadingEarlier && !el._restoringEarlier && (el._fresh || nearBottom(el) || !el.childElementCount);
     if (msgs.length) el._fresh = false;
     const open = new Set($$("details.tool[open], details.toolrun[open], details.turn-proc[open]", el).map((d) => d.dataset.i));
     if (!msgs.length) { el.innerHTML = `<div class="thread-empty">${empty}</div>`; el._sig = ""; el._blocks = null; return; }
     const threadWorking = isThreadActivelyWorking(el);
     const blocks = [];
+    const anchorCounts = new Map();
     let html = "", i = 0;
     const cut = () => { if (html) { blocks.push(html); html = ""; } };
 
     const emitAsk = (m, idx) => {
+      const ak = makeAnchorKey("ask", (m.name || "") + "|" + (m.text || m.input || ""), anchorCounts);
       if (m.name === "recap") {
-        html += `<div class="recap-note">${esc(m.input)}</div>`;
+        html += `<div class="recap-note" data-anchor-key="${esc(ak)}">${esc(m.input)}</div>`;
         cut();
         return;
       }
@@ -448,7 +663,7 @@
             ? `<div class="where">${form && !form.querySelector("textarea")?.disabled ? "在下方输入框直接回复即可继续" : "可在电脑端 Codex 直接回答，或等当前后台步骤停下后在此回复"}</div>`
             : el.id === "thread" ? "" : `<div class="where">在电脑上的会话里回答</div>`)
         : "";
-      html += `<div class="ask-card ${isOpen ? "open" : ""}">`
+      html += `<div class="ask-card ${isOpen ? "open" : ""}" data-anchor-key="${esc(ak)}">`
         + (m.input ? `<div class="recap">${esc(m.input)}</div>` : "")
         + `<div class="q"><span class="dot ${isOpen ? "blocked" : "unknown"}"></span>${esc(m.text)}</div>`
         + (opts ? `<div class="opts">${opts}</div>` : "")
@@ -459,8 +674,10 @@
 
     const flushProcessGroup = (procItems, startIdx, isLiveGroup) => {
       if (!procItems.length) return;
+      const procSig = procItems.map((x) => `${x.m.kind}:${x.m.name || ""}:${String(x.m.input || x.m.text || "").slice(0, 40)}`).join("|");
+      const ak = makeAnchorKey("proc", procSig, anchorCounts);
       if (isLiveGroup || !prefs.fold()) {
-        html += `<div class="turn-live-proc">${renderProcessItemsHTML(procItems, open)}</div>`;
+        html += `<div class="turn-live-proc" data-anchor-key="${esc(ak)}">${renderProcessItemsHTML(procItems, open)}</div>`;
         cut();
         return;
       }
@@ -473,7 +690,7 @@
       if (noteCount) metaParts.push(`${noteCount} 段思路`);
       if (toolList.length) metaParts.push(`${toolList.length} 个工具调用${toolNames ? "（" + toolNames + "）" : ""}`);
       const subSummary = metaParts.join(" · ");
-      html += `<details class="turn-proc" data-i="${key}" ${open.has(key) ? "open" : ""}>`
+      html += `<details class="turn-proc" data-i="${key}" data-anchor-key="${esc(ak)}" ${open.has(key) ? "open" : ""}>`
         + `<summary><svg class="tp-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg><span class="tp-title">思考与执行过程</span>`
         + (subSummary ? `<span class="tp-sub">${esc(subSummary)}${errs ? ` · <b class="errs">${errs} 个出错</b>` : ""}</span>` : "")
         + `</summary><div class="turn-proc-body">${renderProcessItemsHTML(procItems, open)}</div></details>`;
@@ -483,8 +700,9 @@
     while (i < msgs.length) {
       if (msgs[i].kind === "user") {
         const m = msgs[i];
-        const uKey = `t:${i}:${(m.text || "").length}:${String(m.text || "").slice(0, 20)}`;
-        html += `<div class="msg user${m.pending ? " pending" : ""}">${userText(m.text, uKey)}</div>`;
+        const ak = makeAnchorKey("u", m.text, anchorCounts);
+        const uKey = `t:${ak}`;
+        html += `<div class="msg user${m.pending ? " pending" : ""}" data-anchor-key="${esc(ak)}">${userText(m.text, uKey)}</div>`;
         cut();
         i++;
         continue;
@@ -559,7 +777,8 @@
         const rendered = md(mk.text);
         const extraImgs = imagesIn(mk.text);
         const extraArts = mk.streaming ? "" : artifactsIn(mk.text, rendered);
-        html += `<div class="msg assistant${mk.streaming ? " streaming" : ""}">${rendered}${extraImgs}${extraArts}</div>`;
+        const ak = makeAnchorKey("a", mk.text, anchorCounts);
+        html += `<div class="msg assistant${mk.streaming ? " streaming" : ""}" data-anchor-key="${esc(ak)}">${rendered}${extraImgs}${extraArts}</div>`;
         cut();
       }
       flushProcessGroup(procBuf, procStart, segWorking);
@@ -568,6 +787,9 @@
     if (el._loadingEarlier) blocks.unshift(`<div class="earlier-row">加载中…</div>`);
     const sig = blocks.join("");
     if (sig === el._sig) return;
+    const sc = scroller(el);
+    // Batched read phase BEFORE DOM write when scrolled up reading history.
+    const preAnchor = (!was && !el._loadingEarlier && !el._restoringEarlier) ? captureThreadAnchor(el, sc) : null;
     el._sig = sig;
     const old = el._blocks;
     if (old && el.children.length === old.length && el.lastElementChild === el._last) {
@@ -581,7 +803,13 @@
       el.innerHTML = sig;
     }
     el._blocks = blocks; el._last = el.lastElementChild;
-    stick(el, was);
+    if (was) {
+      stick(el, true);
+    } else {
+      if (preAnchor) applyThreadAnchor(el, sc, preAnchor);
+      if (el._scrollPin?.mode === "anchor") reconcileThreadScrollPin(el);
+      syncAllJumpBtns();
+    }
     // Too short to scroll, with more before it: there is no top to scroll
     // to, so bring the earlier page in now.
     if (el._earlierURL && !el._loadingEarlier && !el._earlierFailed && earlierCursor(el) > 0) {

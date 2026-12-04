@@ -98,7 +98,8 @@
   }
   async function openHist(hid) {
     const el = $("#x-thread");
-    resetEarlier(el, null); el._msgs = null;
+    cancelThreadScrollPin(el);
+    resetEarlier(el, null, ""); el._msgs = null;
     primeThread(el, "h:" + hid);
     if (!hist.some((h) => h.id === hid)) await loadHistory();
     renderHistHead(hid);
@@ -109,7 +110,7 @@
       if (h.machine) q.set("machine", h.machine);
       const r = await api("/api/transcript?" + q);
       if (view === "ext" && extCur === "h:" + hid) {
-        resetEarlier(el, (c) => `/api/transcript?${q}&before=${c}`);
+        resetEarlier(el, (c) => `/api/transcript?${q}&before=${c}`, "h:" + hid);
         el._msgs = r.messages || []; el._liveEarlier = r.earlier || 0;
         keepThread("h:" + hid, el._msgs);
         el._redraw = () => { if (view === "ext" && extCur === "h:" + hid) drawThread(threadMsgs(el), el, "这个会话没有消息。"); };
@@ -655,10 +656,11 @@
     extCur = id;
     if (id.startsWith("h:")) return openHist(id.slice(2));
     const el = $("#x-thread");
+    cancelThreadScrollPin(el);
     el._msgs = null;
     el._streaming = null;
     primeThread(el, "x:" + id);
-    resetEarlier(el, (c) => `/api/external/${encodeURIComponent(id)}/earlier?before=${c}`);
+    resetEarlier(el, (c) => `/api/external/${encodeURIComponent(id)}/earlier?before=${c}`, "x:" + id);
     extSoonN = 0;
     if (!ext.some((e) => e.id === id)) await loadExternal();
     renderExtHead();

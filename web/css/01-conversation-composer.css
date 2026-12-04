@@ -26,7 +26,7 @@
   box-shadow: var(--shadow-xs);
   padding: 10.5px 16px; border-radius: 18px 18px 5px 18px; white-space: normal; line-height: 1.62;
 }
-.msg.user .u-prose { white-space: pre-wrap; word-break: break-word; }
+.msg.user .u-prose { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
 .msg.user .u-fold-body { transition: max-height .18s ease; }
 .msg.user .u-fold:not(.expanded) .u-fold-body {
   max-height: 8.15em;
@@ -65,6 +65,7 @@
   font: .86em var(--mono);
   background: var(--bg-2); border: 1px solid var(--line);
   padding: .1em .38em; border-radius: 5px;
+  overflow-wrap: anywhere; word-break: break-word;
 }
 .msg.user code { background: rgba(255, 255, 255, .13); border-color: rgba(255, 255, 255, .16); color: inherit; }
 .msg pre {
@@ -72,7 +73,7 @@
   background: var(--code-bg); color: var(--code-fg); border: 1px solid var(--line); border-radius: 11px;
   font: 12.5px/1.58 var(--mono);
 }
-.msg pre code { background: none; border: 0; padding: 0; font-size: inherit; tab-size: inherit; }
+.msg pre code { background: none; border: 0; padding: 0; font-size: inherit; tab-size: inherit; overflow-wrap: normal; word-break: normal; }
 
 /* ─── LaTeX / MathML Core Equations ─── */
 math {
@@ -593,15 +594,16 @@ a.url:hover { text-decoration-color: currentColor; }
 /* Quick-reply choices under a Collie question: first is the recommended pick. */
 .decision-wrap { margin: 4px 0 6px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px; min-width: 0; max-width: 100%; }
 .decision-wrap > .reply-opts { margin: 0; }
-.reply-opts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0 4px; }
+.reply-opts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0 4px; min-width: 0; max-width: 100%; overflow: visible; }
 .thumbs + .decision-wrap, .artifact-cards + .decision-wrap,
 .thumbs + .reply-opts, .artifact-cards + .reply-opts { margin-top: 10px; }
 .reply-opt {
+  flex: 0 1 auto;
   display: inline-flex; align-items: center; justify-content: center;
-  min-block-size: 32px; min-inline-size: 32px; max-inline-size: 100%;
-  padding: 5px 13px; border: 1px solid var(--line-2); border-radius: 999px;
-  background: var(--surface); color: var(--fg-2); font-size: 13px; line-height: 1.4;
-  text-align: left; overflow-wrap: break-word; cursor: pointer;
+  min-block-size: 32px; min-inline-size: 32px; max-inline-size: 100%; min-width: 0; height: auto;
+  padding: 6px 14px; border: 1px solid var(--line-2); border-radius: 18px;
+  background: var(--surface); color: var(--fg-2); font-size: 13px; line-height: 1.35;
+  text-align: left; white-space: normal; overflow-wrap: anywhere; word-break: break-word; cursor: pointer;
   transition: background .14s, border-color .14s, color .14s, transform .1s, opacity .14s;
 }
 .reply-opt:first-child {
@@ -746,8 +748,20 @@ a.url:hover { text-decoration-color: currentColor; }
 .reply-ack svg { width: 13px; height: 13px; stroke-width: 1.9; }
 .reply-ack:hover { background: var(--bg-2); border-color: var(--fg-3); color: var(--fg); }
 .reply-ack:active { transform: scale(.98); }
+@media (max-width: 640px) {
+  .reply-opt {
+    max-inline-size: 100%;
+    min-width: 0;
+    height: auto;
+    text-align: left;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.35;
+    border-radius: 18px;
+  }
+}
 @media (pointer: coarse) {
-  .reply-opt { min-block-size: 42px; min-inline-size: 42px; padding: 8px 16px; font-size: 14px; }
+  .reply-opt { min-block-size: 42px; min-inline-size: 42px; padding: 9px 15px; border-radius: 18px; font-size: 14px; line-height: 1.35; }
   .reply-more-btn { min-block-size: 42px; padding: 0 13px; font-size: 13.5px; }
   .reply-inline { min-block-size: 42px; padding: 4px 6px 4px 14px; }
   .reply-ack { min-block-size: 36px; padding: 6px 13px 6px 11px; font-size: 13px; }
@@ -886,10 +900,12 @@ a.event:hover, .event.expandable:hover { background: var(--bg-2); border-color: 
 }
 
 /* Tool step runs inside agent conversations */
-.tools { display: flex; flex-direction: column; gap: 1px; align-self: stretch; }
+.tools { display: flex; flex-direction: column; gap: 1px; align-self: stretch; min-width: 0; max-width: 100%; }
+.tool { min-width: 0; max-width: 100%; }
 .tool summary {
   display: flex; align-items: center; gap: 8px; padding: 4px 8px; margin: 0 -8px;
   border-radius: 8px; cursor: pointer; list-style: none; color: var(--fg-3); font-size: 12.5px; line-height: 1.55;
+  min-width: 0; max-width: calc(100% + 16px);
   transition: background .1s;
 }
 .tool summary::-webkit-details-marker { display: none; }
@@ -898,15 +914,18 @@ a.event:hover, .event.expandable:hover { background: var(--bg-2); border-color: 
 .tool.err summary::before { background: var(--err); }
 .tool.pending summary::before { background: none; box-shadow: inset 0 0 0 1.5px var(--signal); }
 .tool .tname { font-weight: 600; color: var(--fg-2); flex: none; font-family: var(--mono); font-size: 12px; }
-.tool .targ { font: 12px var(--mono); color: var(--fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.tool .targ { font: 12px var(--mono); color: var(--fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1 1 auto; }
+.tool[open] > summary { align-items: flex-start; }
+.tool[open] > summary::before { margin-top: 7px; }
+.tool[open] > summary .targ { white-space: pre-wrap; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; word-break: break-word; }
 .tool pre {
-  margin: 4px 0 8px 13px; padding: 10px 12px; max-height: 280px; overflow: auto;
+  margin: 4px 0 8px 13px; padding: 10px 12px; max-height: 280px; max-width: 100%; min-width: 0; overflow: auto;
   background: var(--bg-2); border: 1px solid var(--line); border-radius: 9px;
-  font: 12px/1.52 var(--mono); color: var(--fg-2); white-space: pre-wrap; word-break: break-word;
+  font: 12px/1.52 var(--mono); color: var(--fg-2); white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
 }
 .termcard {
-  margin: 0; padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--term-bg);
-  font: 12.5px/1.6 var(--mono); color: var(--term-fg); white-space: pre-wrap; word-break: break-word;
+  margin: 0; padding: 14px 16px; max-width: 100%; min-width: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--term-bg);
+  font: 12.5px/1.6 var(--mono); color: var(--term-fg); white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
 }
 .fallback-note { font-size: 12px; color: var(--fg-3); text-align: center; }
 
@@ -924,7 +943,7 @@ a.event:hover, .event.expandable:hover { background: var(--bg-2); border-color: 
 }
 .live-working .dot { margin-top: 5px; }
 .live-working .meta { flex: none; font: 11px/18px var(--mono); color: var(--fg-3); font-variant-numeric: tabular-nums; }
-.live-working pre { margin: 0; flex: 1; min-width: 0; font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow: hidden; max-height: 4.5em; }
+.live-working pre { margin: 0; flex: 1; min-width: 0; font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; overflow: hidden; max-height: 4.5em; }
 
 /* ─── approval: a calm decision sheet ─── */
 .ask {
@@ -942,8 +961,8 @@ a.event:hover, .event.expandable:hover { background: var(--bg-2); border-color: 
 .ask-q .ctx { margin-top: 8px; max-height: 32vh; overflow: auto; color: var(--fg-2); font-size: 13.5px; line-height: 1.65; overflow-wrap: anywhere; }
 .ask-q .ctx p { margin: 0 0 6px; text-wrap: pretty; }
 .ask-q .ctx p:last-child, .ask-q .ctx pre:last-child { margin-bottom: 0; }
-.ask-q .ctx-code { margin: 4px 0 8px; padding: 8px 11px; border-radius: 8px; background: var(--bg-2); border: 1px solid var(--line); font: 12.5px/1.5 var(--mono); color: var(--fg); white-space: pre-wrap; word-break: break-all; }
-.ask-raw { margin: 0 16px 12px; padding: 10px 12px; max-height: 30vh; overflow: auto; border-radius: 10px; background: var(--term-bg); border: 1px solid var(--line); font: 12px/1.5 var(--mono); white-space: pre-wrap; word-break: break-word; }
+.ask-q .ctx-code { margin: 4px 0 8px; padding: 8px 11px; border-radius: 8px; background: var(--bg-2); border: 1px solid var(--line); font: 12.5px/1.5 var(--mono); color: var(--fg); white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
+.ask-raw { margin: 0 16px 12px; padding: 10px 12px; max-height: 30vh; overflow: auto; border-radius: 10px; background: var(--term-bg); border: 1px solid var(--line); font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
 .choices { border-top: 1px solid var(--line); }
 .choice {
   display: flex; align-items: center; gap: 12px; width: 100%; padding: 12.5px 16px; text-align: left;

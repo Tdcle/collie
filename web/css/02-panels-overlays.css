@@ -350,6 +350,7 @@ a.fpath {
   text-underline-offset: 3px;
   text-decoration-thickness: 1px;
   cursor: pointer;
+  overflow-wrap: anywhere;
   word-break: break-word;
   transition: color .12s, text-decoration-color .12s;
 }
@@ -540,13 +541,13 @@ dialog.sheet.launch-sheet { width: min(560px, 94vw); }
 .toolrun .n { color: var(--fg-2); font-weight: 550; flex: none; }
 .toolrun .targ { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .toolrun .errs { color: var(--err); font-weight: 600; }
-.toolrun-body { padding-left: 14px; border-left: 1.5px solid var(--line); margin: 2px 0 2px 3px; }
+.toolrun-body { padding-left: 14px; border-left: 1.5px solid var(--line); margin: 2px 0 2px 3px; min-width: 0; max-width: 100%; }
 
 /* Codex-App-style collapsible reasoning & execution process */
 .msg-note {
-  display: grid; gap: 6px; padding: 3px 0 3px 12px; margin: 2px 0;
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 3px 0 3px 12px; margin: 2px 0;
   border-left: 2px solid color-mix(in srgb, var(--fg-3) 34%, transparent);
-  color: var(--fg-2); font-size: 13.5px; line-height: 1.62;
+  color: var(--fg-2); font-size: 13.5px; line-height: 1.62; min-width: 0; max-width: 100%; overflow-wrap: anywhere;
 }
 .msg-note.reasoning { color: var(--fg-3); font-size: 13px; }
 .msg-note p { margin: 0; }
@@ -555,6 +556,7 @@ dialog.sheet.launch-sheet { width: min(560px, 94vw); }
 .turn-proc {
   margin: 2px 0 6px; border-radius: 12px;
   border: 1px solid transparent;
+  min-width: 0; max-width: 100%;
   transition: background .15s, border-color .15s;
 }
 .turn-proc[open] {
@@ -579,6 +581,7 @@ dialog.sheet.launch-sheet { width: min(560px, 94vw); }
 .turn-proc-body {
   display: flex; flex-direction: column; gap: 8px;
   padding: 10px 14px 12px;
+  min-width: 0; max-width: 100%;
 }
 .collie-proc { margin-left: 41px; }
 .collie-proc + .say { margin-top: 10px; }
@@ -593,6 +596,7 @@ dialog.sheet.launch-sheet { width: min(560px, 94vw); }
 }
 .turn-live-proc {
   display: flex; flex-direction: column; gap: 8px;
+  min-width: 0; max-width: 100%;
   padding: 2px 0 4px;
 }
 

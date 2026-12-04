@@ -296,14 +296,99 @@
     const old = older.length ? older.filter((e) => !have.has(e.id)) : [];
     return old.length || pendingSays.length ? [...old, ...sup.entries, ...pendingSays] : sup.entries;
   }
+  // Visible-message scroll anchor for main Collie chat:
+  // keeps scrolled-up readers pinned to their exact message across SSE redraws,
+  // chrome strip height changes (#crew / #pending-wrap), and loadOlder() prepends.
+  let superUserScrolledAt = 0;
+  let superProgScrollUntil = 0;
+  function markSuperProgScroll(ms = 140) {
+    superProgScrollUntil = Math.max(superProgScrollUntil, Date.now() + ms);
+  }
+  function bindSuperScrollGuard() {
+    const sc = $("#super-thread")?.parentElement;
+    if (!sc || sc._superGuardBound || typeof sc.addEventListener !== "function") return;
+    sc._superGuardBound = true;
+    let lastST = sc.scrollTop || 0;
+    const abortProg = () => {
+      superUserScrolledAt = Date.now();
+      if (typeof cancelAnimationFrame === "function" && superScrollRAF) {
+        cancelAnimationFrame(superScrollRAF);
+        superScrollRAF = 0;
+      }
+    };
+    for (const ev of ["wheel", "touchstart", "pointerdown"]) {
+      sc.addEventListener(ev, abortProg, { passive: true });
+    }
+    sc.addEventListener("scroll", () => {
+      const curST = sc.scrollTop || 0;
+      const movedUp = curST < lastST - 1;
+      lastST = curST;
+      if (movedUp && Date.now() > superProgScrollUntil) abortProg();
+    }, { passive: true });
+  }
+  bindSuperScrollGuard();
+
+  function captureSuperAnchor(box, sc) {
+    if (!box || !sc) return null;
+    const prevST = sc.scrollTop || 0;
+    const prevSH = sc.scrollHeight || 0;
+    const anchors = [];
+    if (typeof box.querySelectorAll === "function" && typeof sc.getBoundingClientRect === "function") {
+      const sr = sc.getBoundingClientRect();
+      const nodes = box.querySelectorAll("[data-id]");
+      for (const n of nodes) {
+        const id = n.dataset?.id;
+        if (!id || typeof n.getBoundingClientRect !== "function") continue;
+        const nr = n.getBoundingClientRect();
+        if (nr.bottom < sr.top - 4) continue;
+        anchors.push({ id, relTop: nr.top - sr.top });
+        if (anchors.length >= 3) break;
+      }
+    }
+    return { prevST, prevSH, anchors };
+  }
+  function restoreSuperAnchor(box, sc, snap) {
+    if (!box || !sc || !snap) return false;
+    let targetST = null;
+    if (snap.anchors?.length && typeof box.querySelector === "function" && typeof sc.getBoundingClientRect === "function") {
+      const sr = sc.getBoundingClientRect();
+      for (const a of snap.anchors) {
+        const node = box.querySelector(`[data-id="${CSS.escape(a.id)}"]`);
+        if (!node || typeof node.getBoundingClientRect !== "function") continue;
+        const nr = node.getBoundingClientRect();
+        const delta = (nr.top - sr.top) - a.relTop;
+        if (Math.abs(delta) > 0.5) targetST = Math.max(0, (sc.scrollTop || 0) + delta);
+        else targetST = sc.scrollTop || 0;
+        break;
+      }
+    }
+    if (targetST === null) {
+      const dSH = (sc.scrollHeight || 0) - snap.prevSH;
+      if (Math.abs(dSH) > 0.5) targetST = Math.max(0, snap.prevST + dSH);
+    }
+    if (targetST !== null && Math.abs(targetST - (sc.scrollTop || 0)) > 0.5) {
+      const prevOA = sc.style ? sc.style.overflowAnchor : "";
+      if (sc.style) sc.style.overflowAnchor = "none";
+      markSuperProgScroll(120);
+      sc.scrollTop = targetST;
+      if (sc.style) sc.style.overflowAnchor = prevOA;
+      return true;
+    }
+    return false;
+  }
+
   // More before what is shown? Until asked, guess from a full page.
   const canLoadOlder = () => olderMore ?? !!sup.earlier;
   async function loadOlder(keepPos = true) {
     const first = chatEntries().find((e) => e.id);
     if (olderBusy || !first) return false;
     olderBusy = true;
+    const box = $("#super-thread");
+    const scroller = box.parentElement;
+    const preBusySnap = keepPos ? captureSuperAnchor(box, scroller) : null;
     renderSuper();
-    const scroller = $("#super-thread").parentElement, fromBottom = scroller.scrollHeight - scroller.scrollTop;
+    if (keepPos && preBusySnap) restoreSuperAnchor(box, scroller, preBusySnap);
+    const snap = keepPos ? captureSuperAnchor(box, scroller) : null;
     let added = false;
     try {
       const r = await api(`/api/super/earlier?before=${encodeURIComponent(first.id)}`);
@@ -317,9 +402,19 @@
     } catch (e) { olderMore = false; toast(e.message, "attn"); }
     olderBusy = false;
     renderSuper();
-    if (keepPos) {
-      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(superScrollRAF);
-      scroller.scrollTop = scroller.scrollHeight - fromBottom; // stay where you were reading
+    if (keepPos && snap) {
+      if (typeof cancelAnimationFrame === "function" && superScrollRAF) {
+        cancelAnimationFrame(superScrollRAF);
+        superScrollRAF = 0;
+      }
+      restoreSuperAnchor(box, scroller, snap);
+      const startedAt = Date.now();
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          if (superUserScrolledAt > startedAt) return;
+          restoreSuperAnchor(box, scroller, snap);
+        });
+      }
     }
     return added;
   }
@@ -391,6 +486,7 @@
 
   function renderSuper(force) {
     const r = sup.router || {};
+    let newestCollieId = "";
     if (!superPrimed && sup.entries.length) {
       for (const e of sup.entries) { if (e.id) seenSuperIds.add(e.id); }
       superPrimed = true;
@@ -402,6 +498,7 @@
           if (e.role === "collie") newestCollie = e;
         }
       }
+      if (newestCollie?.id) newestCollieId = newestCollie.id;
       if (newestCollie && view === "collie" && (newestCollie.text || "").length > 16 && typeof window.requestAnimationFrame === "function") {
         if (superStream?.timer) clearInterval(superStream.timer);
         superStream = {
@@ -460,13 +557,14 @@
       const tip = [STATUS_LABEL[workerStatus(w)] || workerStatus(w), w.task || ""].filter(Boolean).join(" · ");
       return `<span class="chip-wrap"><a class="chip" ${pane ? `href="#/p/${encodeURIComponent(pane)}"` : ""} title="${esc(tip)}"><span class="dot ${esc(workerStatus(w))}"></span>${esc(w.name)}${wWhere}<span class="k">${esc(KIND_LABEL[w.kind] || w.kind)}</span></a><button type="button" class="chip-stop" data-stop-worker="${esc(w.name)}" title="停止 ${esc(w.name)}">×</button></span>`;
     }).join("") : "";
+    const box = $("#super-thread");
+    const scroller = box.parentElement;
+    bindSuperScrollGuard();
+    const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+    const preAnchor = (!atBottom && !force) ? captureSuperAnchor(box, scroller) : null;
     const crewChanged = crewHTML !== prevCrewSig;
     prevCrewSig = crewHTML;
     $("#crew").innerHTML = crewHTML;
-
-    const box = $("#super-thread");
-    const scroller = box.parentElement;
-    const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
     let html = "", prevRole = "";
     if (!sup.entries.length && !pendingSays.length) {
       html = `<div class="hello"><img src="/icon.svg" alt="">
@@ -884,20 +982,54 @@
     const jumping = flashEntry.until > Date.now();
     const restoring = pendingScrollRestore && pendingScrollRestore.key === "collie" && pendingScrollRestore.until > Date.now();
     if (restoring) {
+      markSuperProgScroll(120);
       scroller.scrollTop = pendingScrollRestore.top;
       pendingScrollRestore = null;
     } else if ((atBottom && !jumping) || force) {
-      scroller.scrollTop = scroller.scrollHeight;
-      const set = scroller.scrollTop;
-      if (typeof requestAnimationFrame === "function") {
-        if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(superScrollRAF);
-        superScrollRAF = requestAnimationFrame(() => {
-          if (scroller.scrollTop === set && scroller.scrollHeight > scroller.clientHeight) {
-            scroller.scrollTop = scroller.scrollHeight;
+      // Smart tall-reply scroll: when a new Collie reply is taller than the viewport
+      // while the reader was at the bottom, bring the top of the reply into view
+      // instead of yanking past the opening conclusion.
+      let handledTallReply = false;
+      if (!force && newestCollieId && scroller.clientHeight > 0
+        && typeof box.querySelector === "function"
+        && typeof scroller.getBoundingClientRect === "function") {
+        const tailEl = box.querySelector(`.msg[data-id="${CSS.escape(newestCollieId)}"]`);
+        if (tailEl && typeof tailEl.getBoundingClientRect === "function") {
+          const sr = scroller.getBoundingClientRect();
+          const er = tailEl.getBoundingClientRect();
+          if (er.height > scroller.clientHeight * 0.85) {
+            const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+            const wantTop = Math.max(0, Math.min(maxTop, (scroller.scrollTop || 0) + (er.top - sr.top) - 20));
+            if (typeof cancelAnimationFrame === "function" && superScrollRAF) {
+              cancelAnimationFrame(superScrollRAF);
+              superScrollRAF = 0;
+            }
+            markSuperProgScroll(140);
+            scroller.scrollTop = wantTop;
+            handledTallReply = true;
           }
-          syncJumpBtn(scroller, $("#super-jump"));
-        });
+        }
       }
+      if (!handledTallReply) {
+        const armedAt = Date.now();
+        markSuperProgScroll(140);
+        scroller.scrollTop = scroller.scrollHeight;
+        const set = scroller.scrollTop;
+        if (typeof requestAnimationFrame === "function") {
+          if (typeof cancelAnimationFrame === "function" && superScrollRAF) cancelAnimationFrame(superScrollRAF);
+          superScrollRAF = requestAnimationFrame(() => {
+            superScrollRAF = 0;
+            if (superUserScrolledAt > armedAt) return;
+            if (scroller.scrollTop === set && scroller.scrollHeight > scroller.clientHeight) {
+              markSuperProgScroll(120);
+              scroller.scrollTop = scroller.scrollHeight;
+            }
+            syncJumpBtn(scroller, $("#super-jump"));
+          });
+        }
+      }
+    } else if (!jumping && preAnchor) {
+      restoreSuperAnchor(box, scroller, preAnchor);
     }
     syncJumpBtn(scroller, $("#super-jump"));
   }
@@ -1140,7 +1272,7 @@
       sup.router = { ...sup.router, kind: next.router_kind, machine: next.router_machine || sup.router?.machine || "", model: next.router_model, effort: next.router_effort, pending: false };
       quotaUI.syncTarget();
       $("#router-model")._key = "";
-      renderSuper(true);
+      renderSuper();
       renderTarget(true);
       toggleRouterPop(false);
       toast(res.restarted ? "已切换，Collie 正在用新配置重启" : "已切换 Collie 的模型配置");
