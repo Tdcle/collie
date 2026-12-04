@@ -2,6 +2,7 @@ package collie
 
 import (
 	"context"
+	"encoding/json"
 	"log"
 	"os"
 	"regexp"
@@ -27,7 +28,6 @@ type startAgentAnchor struct {
 	paneID    string
 	wsID      string
 	sessionID string
-	resume    bool
 }
 
 var (
@@ -400,27 +400,6 @@ func parseNameTakenCandidates(msg, machine string) []nameTakenCandidate {
 	return out
 }
 
-func appendUniqueWorkspace(list []string, wsIDs ...string) []string {
-	out := append([]string(nil), list...)
-	for _, ws := range wsIDs {
-		ws = strings.TrimSpace(ws)
-		if ws == "" {
-			continue
-		}
-		exists := false
-		for _, prev := range out {
-			if prev == ws {
-				exists = true
-				break
-			}
-		}
-		if !exists {
-			out = append(out, ws)
-		}
-	}
-	return out
-}
-
 // sameCleanPath delegates to self-developed samePath() in paths.go so Windows
 // drive-letter casing, forward/backslash normalization, and \\?\ prefixes are
 // handled consistently everywhere.
@@ -438,16 +417,98 @@ func candidateMatchesAnchor(cand nameTakenCandidate, candKind, candSession, want
 	if candKind != "" && wantKind != "" && canonicalSessionKind(candKind) != canonicalSessionKind(wantKind) {
 		return false
 	}
-	if anchor.paneID != "" && cand.PaneID == anchor.paneID {
+	if cand.Cwd != "" && wantCwd != "" && !sameCleanPath(cand.Cwd, wantCwd) {
+		return false
+	}
+	if anchor.paneID != "" && cand.PaneID == anchor.paneID && (anchor.wsID == "" || anchor.wsID == cand.WorkspaceID) {
 		return true
 	}
 	if anchor.sessionID != "" && candSession != "" && candSession == anchor.sessionID {
 		return true
 	}
-	if anchor.resume && (cand.Cwd == "" || wantCwd == "" || sameCleanPath(cand.Cwd, wantCwd)) {
+	return false
+}
+
+func launchTimedOut(he *HerdrError) bool {
+	msg := strings.ToLower(he.Message)
+	return he.Code != "invalid_agent_timeout" && (strings.Contains(he.Code, "timeout") || strings.Contains(msg, "timed out") || strings.Contains(msg, "deadline exceeded") || strings.Contains(msg, "timeout"))
+}
+
+// Only explicit launch rejections authorize reclaiming a newly allocated shell.
+// A transport failure or timeout can arrive after the command started.
+func rejectedAgentStart(he *HerdrError) bool {
+	if he == nil || launchTimedOut(he) {
+		return false
+	}
+	switch he.Code {
+	case "agent_name_taken", "invalid_agent_name", "invalid_agent_argument", "invalid_agent_timeout", "unsupported_agent_kind",
+		"agent_start_input_failed", "agent_start_failed", "agent_pane_not_found", "agent_pane_unavailable":
 		return true
 	}
 	return false
+}
+
+// Require the owning node's response. An empty aggregate can also mean that
+// another node answered while the owner was offline.
+func (s *Server) launchAgents(ctx context.Context, machine string) ([]Agent, bool) {
+	ev := agentListEvidence{answered: map[string]bool{}, inferred: map[string]bool{}}
+	raw, err := s.herdr.fanOut(ctx, "agent.list", &ev)
+	var list struct{ Agents []Agent }
+	if err != nil || !ev.answered[machine] || json.Unmarshal(raw, &list) != nil {
+		return nil, false
+	}
+	return list.Agents, true
+}
+
+// A workspace.close removes every pane. Check for splits, session bindings,
+// and a live TUI before closing even when agent.start explicitly rejected it.
+func (s *Server) closeEmptyLaunchWorkspace(ctx context.Context, machine, pane, ws string) bool {
+	if pane == "" || ws == "" || machineOf(pane) != machine || machineOf(ws) != machine || s.herdr.SessionOf(pane) != "" {
+		return false
+	}
+	s.startMu.Lock()
+	bound := s.paneSessions[pane].Session
+	s.startMu.Unlock()
+	if bound != "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	agents, ok := s.launchAgents(ctx, machine)
+	if !ok {
+		return false
+	}
+	for _, a := range agents {
+		if a.PaneID == pane || a.WorkspaceID == ws {
+			return false
+		}
+	}
+	panes, err := s.herdr.PanesOnMachine(ctx, machine)
+	if err != nil {
+		return false
+	}
+	found := false
+	for _, p := range panes {
+		if p.WorkspaceID != ws {
+			continue
+		}
+		if p.ID != pane || found || deref(p.Agent) != "" || deref(p.DisplayAgent) != "" || isActiveAgentStatus(p.AgentStatus) || titleLooksLikeAgent(deref(p.Title), "") {
+			return false
+		}
+		found = true
+	}
+	if !found {
+		return false
+	}
+	screen, err := s.herdr.Read(ctx, pane, "detection", "text", 0)
+	if err != nil || !screenLooksLikeBareShell(screen.Text) {
+		return false
+	}
+	if err := s.herdr.Call(ctx, "workspace.close", map[string]any{"workspace_id": ws}, nil); err != nil {
+		log.Printf("close empty launch workspace %s: %v", ws, err)
+		return false
+	}
+	return true
 }
 
 // resolveAgentNameTaken inspects `agent_name_taken` candidates returned by
@@ -461,13 +522,17 @@ func (s *Server) resolveAgentNameTaken(ctx context.Context, machine, herdrKind, 
 		return "", "", false, false
 	}
 	candidates := parseNameTakenCandidates(he.Message, machine)
-	agents, _ := s.herdr.Agents(ctx)
+	agents, ok := s.launchAgents(ctx, machine)
+	if !ok {
+		return "", "", false, false
+	}
+	useListedNames := len(candidates) == 0
 	agentByPane := make(map[string]Agent, len(agents))
 	for _, a := range agents {
 		if a.PaneID != "" {
 			agentByPane[a.PaneID] = a
 		}
-		if len(candidates) == 0 && a.Name != nil && *a.Name == name && machineOf(a.PaneID) == machine {
+		if useListedNames && a.Name != nil && *a.Name == name && machineOf(a.PaneID) == machine {
 			if a.PaneID == newPaneID || a.WorkspaceID == newWSID {
 				continue
 			}
@@ -483,101 +548,63 @@ func (s *Server) resolveAgentNameTaken(ctx context.Context, machine, herdrKind, 
 		return "", "", false, false
 	}
 
+	panes, err := s.herdr.PanesOnMachine(ctx, machine)
+	if err != nil {
+		return "", "", false, false
+	}
 	paneByID := map[string]Pane{}
-	panesListed := false
-	if panes, err := s.herdr.PanesOnMachine(ctx, machine); err == nil {
-		panesListed = true
-		for _, p := range panes {
-			paneByID[p.ID] = p
-		}
+	for _, p := range panes {
+		paneByID[p.ID] = p
 	}
 
 	now := time.Now()
-	var deadWS []string
-	var hasUnrelatedLive bool
+	var stale []nameTakenCandidate
 	for _, c := range candidates {
+		if (c.PaneID != "" && machineOf(c.PaneID) != machine) || (c.WorkspaceID != "" && machineOf(c.WorkspaceID) != machine) {
+			return "", "", false, false
+		}
 		if (c.PaneID != "" && c.PaneID == newPaneID) || (c.WorkspaceID != "" && c.WorkspaceID == newWSID) {
 			continue
 		}
-		var candKind, candSession, candTitle string
+		p, ok := paneByID[c.PaneID]
+		if !ok || p.WorkspaceID == "" || (c.WorkspaceID != "" && c.WorkspaceID != p.WorkspaceID) || p.WorkspaceID == newWSID {
+			return "", "", false, false
+		}
+		c.WorkspaceID = p.WorkspaceID
+		c.Cwd = firstNonEmpty(deref(p.Cwd), c.Cwd)
+		candKind, candTitle := deref(p.Agent), deref(p.Title)
+		candSession := s.herdr.SessionOf(c.PaneID)
 		if ag, ok := agentByPane[c.PaneID]; ok {
-			if c.WorkspaceID == "" {
-				c.WorkspaceID = ag.WorkspaceID
+			if (ag.Name != nil && *ag.Name != name) || (ag.WorkspaceID != "" && c.WorkspaceID != ag.WorkspaceID) {
+				return "", "", false, false
 			}
-			if c.Cwd == "" {
-				c.Cwd = deref(ag.Cwd)
-			}
-			candKind = deref(ag.Agent)
+			c.Cwd = firstNonEmpty(c.Cwd, deref(ag.Cwd))
+			candKind = firstNonEmpty(deref(ag.Agent), candKind)
+			candTitle = firstNonEmpty(candTitle, ag.TerminalTitle)
 			if ag.Session != nil {
 				candSession = sessionID(ag.Session.Kind, ag.Session.Value)
 			}
-			candTitle = ag.TerminalTitle
 		}
-		paneExists := true
-		if panesListed && c.PaneID == "" && c.WorkspaceID != "" {
-			for _, p := range paneByID {
-				if p.WorkspaceID == c.WorkspaceID {
-					c.PaneID = p.ID
-					break
-				}
-			}
-		}
-		if panesListed && c.PaneID != "" {
-			if p, ok := paneByID[c.PaneID]; ok {
-				if c.WorkspaceID == "" {
-					c.WorkspaceID = p.WorkspaceID
-				}
-				if c.Cwd == "" {
-					c.Cwd = deref(p.Cwd)
-				}
-				if candKind == "" {
-					candKind = deref(p.Agent)
-				}
-				if pt := strings.TrimSpace(deref(p.Title)); pt != "" {
-					candTitle = pt
-				}
-			} else {
-				paneExists = false
-			}
-		}
-
-		alive := false
-		if paneExists && c.PaneID != "" {
-			if isActiveAgentStatus(c.Status) && candKind != "" {
-				alive = true
-			} else {
-				checkSess := candSession
-				if checkSess == "" && (anchor.paneID == "" || c.PaneID == anchor.paneID) {
-					checkSess = anchor.sessionID
-				}
-				alive, _ = s.checkPaneLiveness(ctx, c.PaneID, firstNonEmpty(candKind, herdrKind), checkSess, firstNonEmpty(c.Cwd, cwd), candTitle, now.Add(-60*time.Second))
-			}
+		alive := isActiveAgentStatus(c.Status) && candKind != ""
+		if !alive {
+			alive, _ = s.checkPaneLiveness(ctx, c.PaneID, firstNonEmpty(candKind, herdrKind), candSession, firstNonEmpty(c.Cwd, cwd), candTitle, now.Add(-60*time.Second))
 		}
 		if alive {
 			if candidateMatchesAnchor(c, candKind, candSession, herdrKind, cwd, anchor) {
 				return c.PaneID, c.WorkspaceID, true, false
 			}
-			hasUnrelatedLive = true
-			continue
+			return "", "", false, false
 		}
-		if c.WorkspaceID != "" && c.WorkspaceID != newWSID {
-			deadWS = appendUniqueWorkspace(deadWS, c.WorkspaceID)
-		}
+		stale = append(stale, c)
 	}
-	if hasUnrelatedLive || len(deadWS) == 0 {
+	if len(stale) == 0 {
 		return "", "", false, false
 	}
 
 	closedAny := false
-	for _, ws := range deadWS {
-		closeCtx, closeCancel := context.WithTimeout(ctx, 5*time.Second)
-		cerr := s.herdr.Call(closeCtx, "workspace.close", map[string]any{"workspace_id": ws}, nil)
-		closeCancel()
-		if cerr == nil || isHerdrNotFoundErr(cerr) {
+	for _, c := range stale {
+		if s.closeEmptyLaunchWorkspace(ctx, machine, c.PaneID, c.WorkspaceID) {
 			closedAny = true
-			log.Printf("startAgent %s: closed stale agent_name_taken workspace %s", name, ws)
-		} else {
-			log.Printf("startAgent %s: failed to close stale workspace %s: %v", name, ws, cerr)
 		}
 	}
 	if closedAny {

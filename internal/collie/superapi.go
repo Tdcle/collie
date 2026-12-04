@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -611,7 +612,17 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 	select {
 	case err := <-started:
 		if err != nil {
-			writeJSON(w, 502, map[string]any{"error": "worker " + wk.Name + " failed to start: " + err.Error()})
+			res := map[string]any{"error": "worker " + wk.Name + " failed to start: " + err.Error()}
+			code := http.StatusBadGateway
+			var he *HerdrError
+			if errors.As(err, &he) {
+				res["code"] = he.Code
+				if he.Code == "agent_name_taken" {
+					code = http.StatusConflict
+					res["candidates"] = parseNameTakenCandidates(he.Message, wk.Machine)
+				}
+			}
+			writeJSON(w, code, res)
 			return
 		}
 		status = "started"

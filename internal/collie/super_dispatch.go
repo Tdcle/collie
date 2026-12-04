@@ -278,9 +278,18 @@ func (sp *Super) Spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		sp.mu.Unlock()
 		return nil, nil, fmt.Errorf("invalid worker name %q", name)
 	}
-	if w := sp.st.Workers[name]; w != nil && !w.Ended {
+	previous := sp.st.Workers[name]
+	if previous != nil && !previous.Ended {
 		sp.mu.Unlock()
 		return nil, nil, fmt.Errorf("worker %s already exists", name)
+	}
+	anchor := startAgentAnchor{sessionID: resume}
+	var previousSession string
+	if previous != nil && previous.Machine == m.ID && kinds[previous.Kind] == kinds[kind] &&
+		(previous.PaneID == "" || machineOf(previous.PaneID) == m.ID) && (previous.WorkspaceID == "" || machineOf(previous.WorkspaceID) == m.ID) {
+		previousSession = previous.Session
+		anchor.paneID, anchor.wsID = previous.PaneID, previous.WorkspaceID
+		anchor.sessionID = firstNonEmpty(resume, previousSession)
 	}
 	dir := expandIn(m.Home, cwd)
 	if m.Local && !isDir(dir) {
@@ -347,14 +356,10 @@ func (sp *Super) Spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		if kinds[kind] == "claude" {
 			args = append(args, "--allowedTools", strings.Join(collieAllow(bin), ","))
 		}
-		anchor := startAgentAnchor{
-			paneID:    w.PaneID,
-			wsID:      w.WorkspaceID,
-			sessionID: resume,
-			resume:    resume != "",
-		}
-		pane, ws, err := sp.s.startAgentWithAnchor(ctx, m.ID, kinds[kind], name, dir, name, args, anchor)
-		if pane != "" {
+		pane, ws, err := sp.s.startAgentWithAnchor(ctx, m.ID, kinds[kind], name, dir, name, args, &anchor)
+		var he *HerdrError
+		blocked := errors.As(err, &he) && he.Code == "agent_not_ready"
+		if pane != "" && (err == nil || blocked) {
 			sp.s.herdr.RememberRun(pane, model, effort)
 			if spawnedFresh {
 				sp.s.markCollieWorkerSession(kind, m.ID, resume, "p:"+pane)
@@ -362,9 +367,12 @@ func (sp *Super) Spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		}
 		sp.mu.Lock()
 		w.PaneID, w.WorkspaceID = pane, ws
-		var he *HerdrError
-		blocked := err != nil && errors.As(err, &he) && he.Code == "agent_not_ready"
 		if err != nil && !blocked {
+			if anchor.paneID != "" || anchor.wsID != "" {
+				w.PaneID, w.WorkspaceID, w.Session = anchor.paneID, anchor.wsID, previousSession
+			} else if w.Session == "" && pane == "" {
+				w.Session = previousSession
+			}
 			w.Status, w.Ended, w.Note = "failed", true, err.Error()
 			sp.st.recordWorkerStart(w, "failed", w.Note)
 			sp.addEntryLocked("event", thread, name+" 启动失败："+err.Error(), name, "error")
@@ -373,6 +381,9 @@ func (sp *Super) Spawn(kind, cwd, task, thread, name, by, machine, model, effort
 				sp.Ingest("worker", thread, name, fmt.Sprintf("worker %s failed to start: %v", name, err), "", "", name)
 			}
 			return
+		}
+		if w.Session == "" && pane != "" && pane == anchor.paneID {
+			w.Session = previousSession
 		}
 		w.Status = "waiting"
 		sp.st.recordWorkerStart(w, "started", "")

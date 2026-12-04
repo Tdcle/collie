@@ -190,7 +190,7 @@ func TestWorkerLivenessWindowsShellsAndNameTaken(t *testing.T) {
 
 	// 3. candidateMatchesAnchor uses samePath() for Windows case/slash normalization.
 	cand := nameTakenCandidate{PaneID: "w1:p1", WorkspaceID: "w1", Cwd: `c:/users/26422/Documents/Collie/`}
-	if !candidateMatchesAnchor(cand, "codex", "", "codex", `C:\Users\26422\Documents\Collie`, startAgentAnchor{resume: true}) {
+	if !candidateMatchesAnchor(cand, "codex", "", "codex", `C:\Users\26422\Documents\Collie`, startAgentAnchor{paneID: cand.PaneID, wsID: cand.WorkspaceID}) {
 		t.Fatalf("candidateMatchesAnchor failed Windows path normalization via samePath()")
 	}
 
@@ -203,7 +203,7 @@ func TestWorkerLivenessWindowsShellsAndNameTaken(t *testing.T) {
 	// Alive original pane -> lossless rebind.
 	rebindPane, rebindWS, rebound, retry := srv.resolveAgentNameTaken(
 		ctx, "", "codex", "wk-alive", `C:\Users\dev\repo`, "w9:p1", "w9",
-		startAgentAnchor{paneID: "w1:p1", wsID: "w1", sessionID: "sess-1", resume: true},
+		startAgentAnchor{paneID: "w1:p1", wsID: "w1", sessionID: "sess-1"},
 		&HerdrError{Code: "agent_name_taken", Message: `wk-alive is already used; candidates: pane_id=w1:p1 workspace_id=w1 status=idle cwd=C:\Users\dev\repo`},
 	)
 	if !rebound || retry || rebindPane != "w1:p1" || rebindWS != "w1" {

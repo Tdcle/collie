@@ -61,6 +61,8 @@ func newMockHerdrEnv(t *testing.T, panes []mockHerdrPane) (*Server, *Super, *moc
 	if err != nil {
 		t.Fatalf("newSuper: %v", err)
 	}
+	// A worker tick must not start the nightly dream on the test host's clock.
+	sp.st.Settings.DreamAt = "off"
 	t.Cleanup(func() {
 		sp.cancelRouterRetry()
 		sp.cancelAllWorkerRetries()
@@ -111,6 +113,13 @@ func (m *mockHerdrEnv) handle(method string, params map[string]any) (any, *Herdr
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	switch method {
+	case "workspace.create":
+		p := mockHerdrPane{paneID: "new:p1", wsID: "new", status: "unknown", screen: "PS C:\\repo> "}
+		m.panes = append(m.panes, p)
+		return map[string]any{"workspace": map[string]string{"workspace_id": p.wsID}, "root_pane": map[string]string{"pane_id": p.paneID}}, nil
+	case "agent.start":
+		name, _ := params["name"].(string)
+		return map[string]any{"ok": true}, m.startErr[name]
 	case "agent.list":
 		if m.agentListOverride != nil {
 			return m.agentListOverride, nil

@@ -766,10 +766,10 @@ func ensureNonBlockingAgentArgs(herdrKind string, args []string) []string {
 // startAgent creates a workspace in cwd and starts a herdr agent in its pane.
 // An "agent_not_ready" error means the agent is up but sitting on a dialog.
 func (s *Server) startAgent(ctx context.Context, machine, herdrKind, name, cwd, label string, args []string) (paneID, wsID string, err error) {
-	return s.startAgentWithAnchor(ctx, machine, herdrKind, name, cwd, label, args, startAgentAnchor{})
+	return s.startAgentWithAnchor(ctx, machine, herdrKind, name, cwd, label, args, nil)
 }
 
-func (s *Server) startAgentWithAnchor(ctx context.Context, machine, herdrKind, name, cwd, label string, args []string, anchor startAgentAnchor) (paneID, wsID string, err error) {
+func (s *Server) startAgentWithAnchor(ctx context.Context, machine, herdrKind, name, cwd, label string, args []string, worker *startAgentAnchor) (paneID, wsID string, err error) {
 	if err := s.agentMissing(machine, herdrKind); err != nil {
 		return "", "", err
 	}
@@ -786,6 +786,13 @@ func (s *Server) startAgentWithAnchor(ctx context.Context, machine, herdrKind, n
 		params["args"] = args
 	}
 	nameTakenRetried := false
+	var anchor startAgentAnchor
+	if worker != nil {
+		anchor = *worker
+	}
+	closeNewShell := func() bool {
+		return ctx.Err() == nil && paneID != anchor.paneID && wsID != anchor.wsID && s.closeEmptyLaunchWorkspace(ctx, machine, paneID, wsID)
+	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		err = s.herdr.Call(ctx, "agent.start", params, nil)
@@ -794,9 +801,7 @@ func (s *Server) startAgentWithAnchor(ctx context.Context, machine, herdrKind, n
 			nameTakenRetried = true
 			rebindPane, rebindWS, rebound, retryStart := s.resolveAgentNameTaken(ctx, machine, herdrKind, name, cwd, paneID, wsID, anchor, he)
 			if rebound {
-				closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				_ = s.herdr.Call(closeCtx, "workspace.close", map[string]any{"workspace_id": wsID}, nil)
-				closeCancel()
+				closeNewShell()
 				s.markStarted(rebindPane)
 				s.herdr.Remember(rebindPane, name)
 				return rebindPane, rebindWS, nil
@@ -805,13 +810,21 @@ func (s *Server) startAgentWithAnchor(ctx context.Context, machine, herdrKind, n
 				continue
 			}
 		}
-		if err == nil || !errors.As(err, &he) || routingTimeout(err.Error()) || he.Code == "agent_not_ready" || time.Now().After(deadline) ||
-			strings.Contains(he.Code, "name") {
+		if err == nil || !errors.As(err, &he) || launchTimedOut(he) || he.Code == "agent_not_ready" || he.Code == "agent_blocked" ||
+			he.Code == "agent_launch_pending" || he.Code == "agent_start_transport_failed" || ctx.Err() != nil || time.Now().After(deadline) {
+			break
+		}
+		if rejectedAgentStart(he) && he.Code != "agent_pane_unavailable" {
 			break
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
 	var he *HerdrError
+	// These IDs still belong to workspace.create. A successful rebind has
+	// already returned above, so it can never enter failed-launch cleanup.
+	if worker != nil && errors.As(err, &he) && rejectedAgentStart(he) && closeNewShell() {
+		return "", "", err
+	}
 	if err == nil || (errors.As(err, &he) && he.Code == "agent_not_ready") {
 		s.markStarted(paneID)
 		s.herdr.Remember(paneID, name)
