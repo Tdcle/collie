@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -122,6 +123,19 @@ func TestAgyPartialQuota(t *testing.T) {
 				t.Fatalf("unexpected quota: %+v", q)
 			}
 		})
+	}
+}
+
+func TestAgyQuotaCommandDisablesAutoUpdate(t *testing.T) {
+	const key = "AGY_CLI_DISABLE_AUTO_UPDATE"
+	t.Setenv(key, "false")
+	cmd := agyQuotaCommand(t.Context(), "agy", "usage", "--json")
+	env := cmd.Environ()
+	if !slices.Contains(env, key+"=true") || slices.Contains(env, key+"=false") {
+		t.Fatal("quota command did not override the inherited updater setting")
+	}
+	if os.Getenv(key) != "false" {
+		t.Fatal("quota command changed the parent process environment")
 	}
 }
 

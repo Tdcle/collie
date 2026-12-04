@@ -1723,11 +1723,18 @@ type agyModelConfig struct {
 	} `json:"quotaInfo"`
 }
 
+func agyQuotaCommand(ctx context.Context, bin string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, bin, args...)
+	// A background quota poll must not start agy's detached updater.
+	cmd.Env = append(os.Environ(), "AGY_CLI_DISABLE_AUTO_UPDATE=true")
+	hideCmd(cmd)
+	cmd.WaitDelay = 500 * time.Millisecond
+	return cmd
+}
+
 func (s *Server) collectAgyQuota(ctx context.Context) AgentQuota {
 	if bin := findBin("agy", s.home); bin != "" {
-		cmd := exec.CommandContext(ctx, bin, "usage", "--json")
-		hideCmd(cmd)
-		cmd.WaitDelay = 500 * time.Millisecond
+		cmd := agyQuotaCommand(ctx, bin, "usage", "--json")
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &stdout, &stderr
 		err := cmd.Run()
@@ -1746,9 +1753,7 @@ func (s *Server) collectAgyQuota(ctx context.Context) AgentQuota {
 			q.Status, q.Note = "unauthed", "此电脑的 Antigravity CLI 尚未登录"
 		case strings.Contains(diag, "unknown command"), strings.Contains(diag, "unknown subcommand"), strings.Contains(diag, "flag provided but not defined"):
 			// Older CLIs expose /usage only in print mode.
-			legacy := exec.CommandContext(ctx, bin, "-p", "/usage", "--output-format", "json")
-			hideCmd(legacy)
-			legacy.WaitDelay = 500 * time.Millisecond
+			legacy := agyQuotaCommand(ctx, bin, "-p", "/usage", "--output-format", "json")
 			if data, err := legacy.Output(); err == nil {
 				return parseAgyCLIQuota(data)
 			}
