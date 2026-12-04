@@ -26,6 +26,7 @@
 
 | 模块 / 能力 | 上游参考 | 状态 | 本地 Commit | Win 适配与自研备注 |
 | :--- | :--- | :--- | :--- | :--- |
+| **Antigravity 长回复与历史翻页** | `fb1b88a` | 已移植 | `fix(agy): follow complete transcripts and keep paging cursors on their source` | 按已落盘的完整 JSONL 行数判断追平，切换后刷新会话与翻页游标。分页始终在生成游标的文件上计算并读取字节窗口。 |
 | **Worker 启动失败回收空工作区** | `704e256` | 已移植 | `fix(worker): reclaim empty workspaces after confirmed launch rejection` | 仅回收本次创建、已核实为空壳的工作区。按节点、pane 和会话复核同名绑定，启动被明确拒绝时保留原绑定，超时及等待授权时保留新工作区。 |
 | **大视频原件流式下载** | `3c55fbc` (`v0.3.35` / PR #13) | 已移植 (P5) | `feat(files): stream original video downloads through the hub` | MP4、MOV、WebM、M4V 普通文件可超过 100 MiB。文件侧栏仅读元数据，原件由浏览器原生下载；指定节点和 Hub 自动查找均支持流式转发。 |
 | **侧栏批量发现 Codex 进程** | `f4ac7a0` (`v0.2.82`) | 已移植 (P4) | `perf(external): index Codex rollouts once per discovery pass` | 每轮扫描一次 rollout，按工作目录索引最新记录。Windows 兼容大小写、分隔符和 UNC 路径。沿用上游同目录匹配规则，每个进程独立校验启动前 5 秒的修改时间下限。 |

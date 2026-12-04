@@ -110,6 +110,63 @@ func agySessionIDFromPath(path string) string {
 	return ""
 }
 
+// Agy writes the same JSONL records to both logs, clipping fields in the
+// compact copy. Byte sizes and rendered message counts cannot measure lag:
+// one full reply can dwarf the compact log, and some records render nothing.
+type agyLogProgress struct {
+	size, lines int64
+	mtime       time.Time
+}
+
+func (p *agyLogProgress) count(path string, fi os.FileInfo) (int64, bool) {
+	if fi.Size() == p.size && fi.ModTime().Equal(p.mtime) {
+		return p.lines, true
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+	start, lines := p.size, p.lines
+	if fi.Size() <= start {
+		start, lines = 0, 0 // truncated or rewritten in place
+	}
+	buf := make([]byte, 64<<10)
+	r := io.NewSectionReader(f, start, fi.Size()-start)
+	for remaining := r.Size(); remaining > 0; {
+		n, err := io.ReadFull(r, buf[:min(int64(len(buf)), remaining)])
+		if err != nil {
+			return 0, false
+		}
+		lines += int64(bytes.Count(buf[:n], []byte{'\n'}))
+		remaining -= int64(n)
+	}
+	p.size, p.lines, p.mtime = fi.Size(), lines, fi.ModTime()
+	return lines, true
+}
+
+// Called only for compact paths. Once promoted, a live reader stays on full.
+func (t *transcript) agyReadPath() string {
+	full := filepath.Join(filepath.Dir(t.path), "transcript_full.jsonl")
+	fi, err := os.Stat(full)
+	if err != nil || !fi.Mode().IsRegular() {
+		return t.path
+	}
+	ci, err := os.Stat(t.path)
+	if os.IsNotExist(err) {
+		return full
+	}
+	if err != nil || !ci.Mode().IsRegular() {
+		return t.path
+	}
+	compactLines, ok := t.compactProgress.count(t.path, ci)
+	fullLines, fullOK := t.fullProgress.count(full, fi)
+	if ok && fullOK && fullLines >= compactLines && (fullLines > 0 || ci.Size() == 0 && fi.Size() == 0) {
+		return full
+	}
+	return t.path
+}
+
 func readLastNonEmptyLine(path string) ([]byte, time.Time, bool) {
 	f, err := os.Open(path)
 	if err != nil {

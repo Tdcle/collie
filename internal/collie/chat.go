@@ -51,6 +51,7 @@ type transcript struct {
 	limit     int64 // stop reading here (0: at the end)
 
 	workerBrief string // most recent dispatch header, even after older messages are trimmed
+	compactProgress, fullProgress agyLogProgress
 }
 
 const (
@@ -60,13 +61,22 @@ const (
 )
 
 func newTranscript(path, format string) *transcript {
-	if format == "agy" {
-		// transcript.jsonl cuts long messages ("<truncated 3142 bytes>");
-		// Antigravity keeps the whole of them, line for line, next to it.
-		if full := strings.TrimSuffix(path, "transcript.jsonl") + "transcript_full.jsonl"; full != path && isFile(full) {
-			path = full
-		}
+	t := transcriptAtPath(path, format)
+	if format == "agy" && filepath.Base(path) == "transcript_full.jsonl" {
+		t.path = filepath.Join(filepath.Dir(path), "transcript.jsonl")
 	}
+	if t.isCompactAgy() {
+		t.path = t.agyReadPath()
+	}
+	return t
+}
+
+func (t *transcript) isCompactAgy() bool {
+	return t.format == "agy" && filepath.Base(t.path) == "transcript.jsonl"
+}
+
+// A byte window is meaningful only within the file it was calculated for.
+func transcriptAtPath(path, format string) *transcript {
 	return &transcript{path: path, format: format, tools: map[string]*Message{}}
 }
 
@@ -92,6 +102,20 @@ func clip(s string, n int) string {
 // update reads any complete lines appended since the last call. It reports
 // whether the conversation changed.
 func (t *transcript) update() bool {
+	if t.limit == 0 && t.isCompactAgy() {
+		if path := t.agyReadPath(); path != t.path {
+			next := transcriptAtPath(path, t.format)
+			next.openTail()
+			if next.offset > 0 && (len(t.msgs) == 0 || len(next.msgs) > 0) {
+				*t = *next
+				return true
+			}
+		}
+	}
+	return t.readAppended()
+}
+
+func (t *transcript) readAppended() bool {
 	f, err := os.Open(t.path)
 	if err != nil {
 		return false
@@ -103,7 +127,7 @@ func (t *transcript) update() bool {
 	}
 	if fi.Size() < t.offset { // rewritten
 		anc, pfx := t.ancestors, t.prefix
-		*t = *newTranscript(t.path, t.format)
+		*t = *transcriptAtPath(t.path, t.format)
 		t.ancestors, t.prefix = anc, pfx
 	}
 	f.Seek(t.offset, io.SeekStart)
@@ -144,14 +168,14 @@ func (t *transcript) openTail() {
 	}
 	anc := t.ancestors
 	for win := int64(1 << 20); ; win *= 4 {
-		*t = *newTranscript(t.path, t.format)
+		*t = *transcriptAtPath(t.path, t.format)
 		t.ancestors = anc
 		if win >= fi.Size() {
-			t.update()
+			t.readAppended()
 			break
 		}
 		t.offset, t.partial = fi.Size()-win, true
-		t.update()
+		t.readAppended()
 		if len(t.msgs) >= maxMessages/2 {
 			break
 		}
@@ -178,6 +202,7 @@ func (t *transcript) openTail() {
 // is not sent again on every line.
 type msgSync struct {
 	sent map[int]string // position → the message as last sent
+	path string
 }
 
 type msgPatch struct {
@@ -198,7 +223,7 @@ func (m *msgSync) patch(t *transcript) *msgPatch {
 		enc[i] = string(b)
 	}
 	from := base + len(view)
-	if m.sent == nil {
+	if m.sent == nil || m.path != t.path {
 		from = base
 	} else {
 		for i, s := range enc {
@@ -213,6 +238,7 @@ func (m *msgSync) patch(t *transcript) *msgPatch {
 			}
 		}
 	}
+	m.path = t.path
 	m.sent = make(map[int]string, len(enc))
 	for i, s := range enc {
 		m.sent[base+i] = s
@@ -261,27 +287,47 @@ func (t *transcript) earlierCursor() int64 {
 		return 0
 	}
 	if view[0].at > 0 {
-		return view[0].at
+		return t.pageCursor(view[0].at)
 	}
 	return 0
+}
+
+// Keep outstanding compact cursors usable if full appears between HTTP
+// requests. The tag and byte offset fit exactly in a JavaScript Number.
+const compactAgyCursor int64 = 1 << 52
+
+func (t *transcript) pageCursor(offset int64) int64 {
+	if offset > 0 && t.isCompactAgy() {
+		return offset | compactAgyCursor
+	}
+	return offset
 }
 
 // earlierMessages reads the messages whose lines start before `before`: the
 // last `want` of them, and the cursor for the ones before those (0: none).
 // It reads a little past `before` too, so a tool call there gets its output.
 func earlierMessages(path, format string, before int64, want int) ([]*Message, int64) {
+	if format == "agy" && (filepath.Base(path) == "transcript.jsonl" || filepath.Base(path) == "transcript_full.jsonl") {
+		if before&compactAgyCursor != 0 {
+			before &^= compactAgyCursor
+			path = filepath.Join(filepath.Dir(path), "transcript.jsonl")
+		} else if full := filepath.Join(filepath.Dir(path), "transcript_full.jsonl"); isFile(full) {
+			path = full
+		}
+	}
 	fi, err := os.Stat(path)
-	if err != nil || before <= 0 {
+	if err != nil || before <= 0 || fi.Size() == 0 {
 		return nil, 0
 	}
-	end := min(fi.Size(), before+1<<20)
+	before = min(before, fi.Size())
+	end := before + min(fi.Size()-before, 1<<20)
 	for win := int64(4 << 20); ; win *= 4 {
-		t := newTranscript(path, format)
+		t := transcriptAtPath(path, format)
 		if start := before - win; start > 0 {
 			t.offset, t.partial = start, true
 		}
 		t.limit = end
-		t.update()
+		t.readAppended()
 		all := t.msgs
 		if len(t.pendingImgs) > 0 {
 			all = append(append([]*Message(nil), t.msgs...), &Message{Kind: "assistant", Text: strings.Join(t.pendingImgs, "\n"), at: t.lineAt})
@@ -296,11 +342,11 @@ func earlierMessages(path, format string, before int64, want int) ([]*Message, i
 		top := t.began == 0
 		if len(keep) > want {
 			keep = keep[len(keep)-want:]
-			return keep, keep[0].at
+			return keep, t.pageCursor(keep[0].at)
 		}
 		if top {
 			if t.dropped > 0 && len(keep) > 0 {
-				return keep, keep[0].at
+				return keep, t.pageCursor(keep[0].at)
 			}
 			return keep, 0
 		}
