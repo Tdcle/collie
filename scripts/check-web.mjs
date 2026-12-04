@@ -79,6 +79,14 @@ function runScenario(authed, initHash = "#/collie?quotas=1") {
     if (!els.has(s)) els.set(s, makeEl(s));
     return els.get(s);
   };
+  const timerFormEl = getEl("#timer-form");
+  timerFormEl.dataset.mode = "weekdays";
+  timerFormEl.clock = { value: "09:00" };
+  timerFormEl.every_n = { value: "2" };
+  timerFormEl.every_u = { value: "h" };
+  timerFormEl.at = { value: "" };
+  timerFormEl.text = { value: "" };
+  timerFormEl.target = { selectedOptions: [{ textContent: "Collie" }] };
 
   const ctx = {
     console,
@@ -836,6 +844,14 @@ async function runPlainTextCopyTests() {
     if (!els.has(s)) els.set(s, makeEl(s));
     return els.get(s);
   };
+  const timerFormEl = getEl("#timer-form");
+  timerFormEl.dataset.mode = "weekdays";
+  timerFormEl.clock = { value: "09:00" };
+  timerFormEl.every_n = { value: "2" };
+  timerFormEl.every_u = { value: "h" };
+  timerFormEl.at = { value: "" };
+  timerFormEl.text = { value: "" };
+  timerFormEl.target = { selectedOptions: [{ textContent: "Collie" }] };
   const now = new Date().toISOString();
   const sampleEntries = [
     { id: "u-raw", role: "user", text: "| 原始列 | 值 |\n| --- | --- |\n| **保留原样** | 1 |", at: now },
@@ -1153,6 +1169,14 @@ async function runScrollAndWrapTests() {
     if (!els.has(s)) els.set(s, makeEl(s));
     return els.get(s);
   };
+  const timerFormEl = getEl("#timer-form");
+  timerFormEl.dataset.mode = "weekdays";
+  timerFormEl.clock = { value: "09:00" };
+  timerFormEl.every_n = { value: "2" };
+  timerFormEl.every_u = { value: "h" };
+  timerFormEl.at = { value: "" };
+  timerFormEl.text = { value: "" };
+  timerFormEl.target = { selectedOptions: [{ textContent: "Collie" }] };
   const superScroller = makeEl("#super-scroller");
   getEl("#super-thread").parentElement = superScroller;
   const threadScroller = makeEl("#thread-scroller");
@@ -1350,4 +1374,278 @@ async function runScrollAndWrapTests() {
 }
 
 await runScrollAndWrapTests();
-console.log("Frontend runtime smoke test passed (login + #/collie + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap).");
+
+// 5. Scheduled timers (#/timers): single-line collapsed default, click-to-expand inline edit,
+//    PATCH /api/super/timers/{id} save/error preservation, polling guard, and mobile CSS overflow guards.
+async function runTimerEditTests() {
+  const listeners = new Map();
+  const intervals = [];
+  const makeEl = (id = "") => {
+    const el = {
+      id, hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false, disabled: false,
+      className: "",
+      dataset: {}, style: { setProperty() {} },
+      classList: {
+        _set: new Set(),
+        add(...cs) { cs.forEach((c) => this._set.add(c)); },
+        remove(...cs) { cs.forEach((c) => this._set.delete(c)); },
+        toggle(c, on) { if (on === undefined) { if (this._set.has(c)) this._set.delete(c); else this._set.add(c); } else if (on) this._set.add(c); else this._set.delete(c); },
+        contains(c) { return this._set.has(c); },
+      },
+      children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 120, clientHeight: 600, offsetWidth: 260,
+      selectedOptions: [],
+      addEventListener(ev, fn) {
+        const k = `${id}:${ev}`;
+        if (!listeners.has(k)) listeners.set(k, []);
+        listeners.get(k).push(fn);
+      },
+      removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+      setAttribute(k, v) { this[k] = v; }, removeAttribute() {}, focus() {}, select() {}, click() {},
+      scrollTo() {},
+      getBoundingClientRect() { return { left: 0, top: 0, right: 900, bottom: 40, width: 80, height: 32 }; },
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      closest: () => null,
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+    };
+    el.parentElement = el;
+    el.parentNode = el;
+    return el;
+  };
+  const els = new Map();
+  const getEl = (s) => {
+    if (!els.has(s)) els.set(s, makeEl(s));
+    return els.get(s);
+  };
+  const timerFormEl = getEl("#timer-form");
+  timerFormEl.dataset.mode = "weekdays";
+  timerFormEl.clock = { value: "09:00" };
+  timerFormEl.every_n = { value: "2" };
+  timerFormEl.every_u = { value: "h" };
+  timerFormEl.at = { value: "" };
+  timerFormEl.text = { value: "" };
+  timerFormEl.target = { selectedOptions: [{ textContent: "Collie" }] };
+
+  let timerGetCount = 0;
+  const patchCalls = [];
+  let failNextPatch = false;
+  let timersState = [
+    {
+      id: "m1",
+      spec: "daily 09:00",
+      text: "第一行：检查各台电脑上长耗时训练进展\n第二行：如果有报错或阻塞则汇总关键日志告诉我",
+      enabled: true,
+      next_run: "2026-12-05T01:00:00Z",
+      last_run: "2026-12-04T01:00:00Z",
+      thread: "chat:main",
+      owner: "you",
+      target: "",
+    },
+    {
+      id: "m2",
+      spec: "every 2h",
+      text: "已暂停的巡检任务",
+      enabled: false,
+      next_run: "0001-01-01T00:00:00Z",
+      thread: "chat:main",
+      owner: "collie",
+      target: "",
+    },
+  ];
+
+  const ctx = {
+    console,
+    confirm: () => true,
+    setTimeout: (fn) => { Promise.resolve().then(fn); return 1; },
+    clearTimeout() {},
+    setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
+    clearInterval() {},
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    cancelAnimationFrame() {},
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, CSS: { escape: (s) => s },
+    innerWidth: 1280, innerHeight: 800, isSecureContext: true,
+    navigator: { platform: "Win32", clipboard: { writeText: async () => {} } },
+    localStorage: { getItem: () => null, setItem() {} },
+    location: {
+      href: "https://101.200.80.58/#/timers",
+      origin: "https://101.200.80.58",
+      pathname: "/",
+      search: "",
+      hash: "#/timers",
+      hostname: "101.200.80.58",
+      protocol: "https:",
+      replace(h) { this.hash = h; },
+      reload() {},
+    },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    MutationObserver: class { observe() {} },
+    EventSource: class {
+      static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
+      constructor() { this.readyState = 1; }
+      addEventListener() {}
+      close() { this.readyState = 2; }
+    },
+    Event: class { constructor(t) { this.type = t; } },
+    dispatchEvent() {},
+    addEventListener() {},
+    document: {
+      hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null,
+      hasFocus: () => true,
+      getElementById: (id) => getEl("#" + id),
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      createElement: (t) => makeEl(t),
+      addEventListener() {},
+    },
+    fetch: async (u, init = {}) => {
+      const url = String(u);
+      const method = (init.method || "GET").toUpperCase();
+      if (url.includes("/api/super/timers/") && method === "PATCH") {
+        const id = decodeURIComponent(url.split("/api/super/timers/")[1]);
+        const body = JSON.parse(init.body || "{}");
+        patchCalls.push({ id, method, body });
+        if (failNextPatch) {
+          failNextPatch = false;
+          return {
+            ok: false, status: 400, statusText: "Bad Request", headers: { get: () => "" },
+            json: async () => ({ error: "unexpected extra words in timer spec" }),
+          };
+        }
+        const cur = timersState.find((x) => x.id === id);
+        const updated = {
+          ...cur,
+          spec: body.spec,
+          text: body.text,
+          enabled: body.enabled,
+          next_run: body.enabled ? "2026-12-06T02:30:00Z" : "0001-01-01T00:00:00Z",
+        };
+        timersState = timersState.map((x) => x.id === id ? updated : x);
+        return {
+          ok: true, status: 200, headers: { get: () => "" },
+          json: async () => updated,
+        };
+      }
+      if (url.includes("/api/super/timers") && method === "GET") {
+        timerGetCount++;
+        return {
+          ok: true, status: 200, headers: { get: () => "" },
+          json: async () => ({ timers: timersState }),
+        };
+      }
+      if (url.includes("/api/super")) {
+        return {
+          ok: true, status: 200, headers: { get: () => "" },
+          json: async () => ({ router: { alive: true, status: "idle", kind: "agy", model: "gemini-4-neon", machine: "win" }, entries: [], pending: [], workers: [] }),
+        };
+      }
+      return {
+        ok: true, status: 200, headers: { get: () => "" },
+        json: async () => ({ ok: true, machines: [], agents: [], shells: [], projects: [], sessions: [], hubs: [], results: [] }),
+      };
+    },
+  };
+  ctx.window = ctx;
+  ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+  vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+  vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+  vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+  const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
+  const appJS = '/* Collie */\n(() => {\n  "use strict";\n'
+    + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
+    + "})();\n";
+  vm.runInContext(appJS, ctx, { filename: "web/app.js" });
+  await new Promise((r) => setTimeout(r, 50));
+
+  const bodyEl = getEl("#panel-body");
+  const initialHTML = bodyEl.innerHTML;
+  assert(initialHTML.includes('data-timer-toggle="m1"'), "Expected #/timers to render clickable single-line timer row");
+  assert(initialHTML.includes('class="tm-summary-text"'), "Expected single-line truncated summary element .tm-summary-text");
+  assert(!initialHTML.includes('data-timer-detail="m1"'), "Expected timers to be collapsed by default (no .tm-detail-body)");
+  assert(!initialHTML.includes("0001"), "Paused timer with Go zero-time next_run must not render year 0001");
+
+  // Click row to expand m1
+  for (const fn of (listeners.get("#panel-body:click") || [])) {
+    await fn({ target: { closest: (s) => s === "[data-timer-toggle]" ? { dataset: { timerToggle: "m1" } } : null } });
+  }
+  const openHTML = bodyEl.innerHTML;
+  assert(openHTML.includes('data-timer-detail="m1"'), "Clicking timer row must expand .tm-detail-body");
+  assert(openHTML.includes('data-timer-edit="m1"'), "Expanded timer detail must include inline edit form");
+  assert(openHTML.includes('name="spec"') && openHTML.includes('value="daily 09:00"'), "Edit form must prefill spec");
+  assert(openHTML.includes('data-timer-enable-toggle="m1"'), "Edit form must include enable/pause switch");
+  assert(openHTML.includes("第二行：如果有报错或阻塞则汇总关键日志告诉我"), "Expanded textarea must show full multi-line prompt");
+
+  // Simulate user editing spec & text -> marks draft dirty, updates preview
+  const previewEl = { textContent: "" };
+  const msgEl = { hidden: true, className: "", textContent: "" };
+  const saveBtnEl = { disabled: false, textContent: "保存" };
+  const cancelBtnEl = { disabled: false };
+  const fakeEditForm = {
+    id: "",
+    dataset: { timerEdit: "m1" },
+    classList: { contains: (c) => c === "tm-edit-form" },
+    spec: { value: "weekdays 10:30" },
+    text: { value: "修改后的完整巡检提示词内容" },
+    querySelector: (s) => s === ".tm-spec-preview" ? previewEl
+      : s === ".tm-edit-msg" ? msgEl
+      : s === "[data-timer-save]" ? saveBtnEl
+      : s === "[data-timer-cancel]" ? cancelBtnEl : null,
+  };
+  for (const fn of (listeners.get("#panel-body:input") || [])) {
+    fn({ target: { name: "spec", value: "weekdays 10:30", closest: (s) => s === ".tm-edit-form" ? fakeEditForm : null } });
+    fn({ target: { name: "text", value: "修改后的完整巡检提示词内容", style: {}, scrollHeight: 100, closest: (s) => s === ".tm-edit-form" ? fakeEditForm : null } });
+  }
+  assert(previewEl.textContent.includes("工作日 10:30"), "Editing spec must update live Chinese preview");
+
+  // Polling tick while dirty must NOT refetch/overwrite user input
+  const pollBefore = timerGetCount;
+  const timerPoll = intervals.find((x) => x.ms === 8000);
+  assert(timerPoll, "Expected 8000ms timer refresh interval");
+  timerPoll.fn();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(timerGetCount, pollBefore, "Polling refresh must pause while user has unsaved timer edits");
+
+  // Submit form -> PATCH /api/super/timers/m1 succeeds and updates display
+  for (const fn of (listeners.get("#panel-body:submit") || [])) {
+    await fn({ preventDefault() {}, target: fakeEditForm });
+  }
+  assert.equal(patchCalls.length, 1, "Expected exactly 1 PATCH call on save");
+  assert.equal(patchCalls[0].id, "m1");
+  assert.equal(patchCalls[0].method, "PATCH");
+  assert.deepEqual(patchCalls[0].body, { spec: "weekdays 10:30", text: "修改后的完整巡检提示词内容", enabled: true });
+  const savedHTML = bodyEl.innerHTML;
+  assert(savedHTML.includes("工作日 10:30") && savedHTML.includes("修改后的完整巡检提示词内容"), "Saved timer must refresh row & detail from PATCH response");
+  assert(savedHTML.includes("已保存") && savedHTML.includes('data-timer-detail="m1"'), "Saved timer must stay expanded and show inline saved feedback");
+
+  // Backend 400 error -> inline error shown without losing user's edited draft
+  failNextPatch = true;
+  fakeEditForm.spec.value = "daily 09:00 extra";
+  fakeEditForm.text.value = "保留用户编辑内容";
+  for (const fn of (listeners.get("#panel-body:submit") || [])) {
+    await fn({ preventDefault() {}, target: fakeEditForm });
+  }
+  assert.equal(patchCalls.length, 2, "Expected second PATCH call for invalid spec test");
+  assert.equal(msgEl.hidden, false, "Backend 400 must show inline error banner");
+  assert(msgEl.className.includes("is-err") && msgEl.textContent.includes("unexpected extra words"), "Inline error banner must display backend 400 message");
+  assert.equal(saveBtnEl.disabled, false, "Save button must re-enable after 400 error");
+  assert.equal(fakeEditForm.spec.value, "daily 09:00 extra", "User draft spec must be preserved on error");
+  assert.equal(fakeEditForm.text.value, "保留用户编辑内容", "User draft text must be preserved on error");
+
+  // Cancel button collapses and discards draft
+  for (const fn of (listeners.get("#panel-body:click") || [])) {
+    await fn({ target: { closest: (s) => s === "[data-timer-cancel]" ? { dataset: { timerCancel: "m1" } } : null } });
+  }
+  assert(!bodyEl.innerHTML.includes('data-timer-detail="m1"'), "Cancel button must collapse timer detail panel");
+
+  // Mobile overflow CSS guards (375x812)
+  const quotaCss = fs.readFileSync("web/css/04-brain-trajectory-quota.css", "utf8");
+  assert(quotaCss.includes(".tm-row-head") && quotaCss.includes("minmax(0, 1fr)"), "Expected .tm-row-head grid with minmax(0, 1fr) to prevent mobile overflow");
+  assert(quotaCss.includes(".tm-summary-text") && quotaCss.includes("text-overflow: ellipsis"), "Expected .tm-summary-text single-line ellipsis");
+  assert(quotaCss.includes(".tm-next-prefix { display: none; }"), "Expected compact mobile rule hiding verbose next-run prefix under 520px");
+}
+
+await runTimerEditTests();
+console.log("Frontend runtime smoke test passed (login + #/collie + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers single-line/edit).");

@@ -11,6 +11,10 @@
   let memLastData = null;
   let settingsTab = store.get("settingsTab", "collie"); // "collie" | "local"
   const expandedTraceCards = new Set();
+  let timersData = [];
+  const expandedTimerIDs = new Set();
+  const timerDrafts = new Map(); // id -> { spec, text, enabled, dirty, saving, error, feedback }
+  let endedTimersOpen = false;
   let autoTimer;
 
   function memTabBadges(r) {
@@ -111,7 +115,9 @@
     }, 5000);
     if (which === "timers") autoTimer = setInterval(() => {
       const f = $("#timer-form");
-      if (!document.activeElement?.closest?.("#timer-form") && !f?.text?.value?.trim() && !(pickOpen && f?.contains(pickOpen))) loadPanel("timers");
+      const editingExisting = !!document.activeElement?.closest?.(".tm-edit-form")
+        || [...timerDrafts.values()].some((d) => d.dirty || d.saving);
+      if (!editingExisting && !document.activeElement?.closest?.("#timer-form") && !f?.text?.value?.trim() && !(pickOpen && f?.contains(pickOpen))) loadPanel("timers");
     }, 8000);
   }
 
@@ -147,9 +153,16 @@
         const r = await api("/api/super/timers");
         if (view !== "timers") return;
         const ts = r.timers || [];
+        timersData = ts;
         sup.timers = ts.filter((t) => t.enabled).length;
         renderSide();
-        const sig = JSON.stringify(ts.map((t) => [t.id, t.enabled, t.next_run, t.spec, t.text, t.target])) + "|" + sup.workers.filter((w) => !w.ended).map((w) => w.name).join(",");
+        const validIDs = new Set(ts.map((t) => t.id));
+        for (const id of [...expandedTimerIDs]) if (!validIDs.has(id)) expandedTimerIDs.delete(id);
+        for (const id of [...timerDrafts.keys()]) if (!validIDs.has(id)) timerDrafts.delete(id);
+        const editingExisting = !!document.activeElement?.closest?.(".tm-edit-form")
+          || [...timerDrafts.values()].some((d) => d.dirty || d.saving);
+        if (editingExisting) return;
+        const sig = timersSig(ts);
         if (sig !== body._timerSig) {
           body._timerSig = sig;
           body.innerHTML = timersHTML(ts);
@@ -980,10 +993,78 @@
     sum.classList.toggle("err", !!r.err);
   }
 
+  const hasValidTime = (t) => !!(t && !String(t).startsWith("0001-01-01") && !isNaN(new Date(t)));
+  function timerSpecPreview(spec) {
+    const raw = String(spec || "").trim();
+    if (!raw) return "支持：daily 09:00 · weekdays 09:00 · every 2h · in 30m";
+    const desc = describeSpec(raw);
+    return desc && desc !== raw ? `解析预览：${desc}` : "格式示例：daily 09:00 · weekdays 09:00 · every 2h · in 30m";
+  }
+  function getTimerDraft(t) {
+    const existing = timerDrafts.get(t.id);
+    if (existing && (existing.dirty || existing.saving || existing.error || existing.feedback)) return existing;
+    const fresh = { spec: t.spec || "", text: t.text || "", enabled: !!t.enabled, dirty: false, saving: false, error: "", feedback: "" };
+    timerDrafts.set(t.id, fresh);
+    return fresh;
+  }
+  function timerTextRows(text) {
+    const lines = String(text || "").split("\n");
+    const est = lines.reduce((n, l) => n + Math.max(1, Math.ceil(l.length / 42)), 0);
+    return Math.min(12, Math.max(3, est));
+  }
+  function autoSizeTimerTextarea(ta) {
+    if (!ta || !ta.style) return;
+    ta.style.height = "auto";
+    if (ta.scrollHeight > 0) ta.style.height = `${Math.min(360, Math.max(84, ta.scrollHeight))}px`;
+  }
+  function timersSig(ts) {
+    const drafts = [...timerDrafts.entries()].map(([id, d]) => [id, d.dirty, d.saving, d.error, d.feedback]);
+    return JSON.stringify(ts.map((t) => [t.id, t.enabled, t.next_run, t.last_run, t.spec, t.text, t.target, t.thread, t.owner]))
+      + "|" + [...expandedTimerIDs].sort().join(",")
+      + "|" + (endedTimersOpen ? "1" : "0")
+      + "|" + JSON.stringify(drafts)
+      + "|" + sup.workers.filter((w) => !w.ended).map((w) => w.name).join(",");
+  }
+  function rerenderTimers() {
+    const body = $("#panel-body");
+    if (!body || view !== "timers") return;
+    body._timerSig = timersSig(timersData);
+    body.innerHTML = timersHTML(timersData);
+  }
+  function renderTimerEditStatus(formEl, draft) {
+    if (!formEl) return;
+    const saveBtn = formEl.querySelector("[data-timer-save]");
+    const cancelBtn = formEl.querySelector("[data-timer-cancel]");
+    if (saveBtn) {
+      saveBtn.disabled = !!draft.saving;
+      saveBtn.textContent = draft.saving ? "保存中…" : "保存";
+    }
+    if (cancelBtn) cancelBtn.disabled = !!draft.saving;
+    const msgEl = formEl.querySelector(".tm-edit-msg");
+    if (msgEl) {
+      if (draft.error) {
+        msgEl.hidden = false;
+        msgEl.className = "tm-edit-msg is-err";
+        msgEl.textContent = draft.error;
+      } else if (draft.feedback) {
+        msgEl.hidden = false;
+        msgEl.className = "tm-edit-msg is-ok";
+        msgEl.textContent = draft.feedback;
+      } else {
+        msgEl.hidden = true;
+        msgEl.textContent = "";
+      }
+    }
+  }
+
   function timersHTML(ts) {
     const soon = new Date(Date.now() + 60 * 60 * 1000); soon.setMinutes(0);
-    setTimeout(() => { const f = $("#timer-form"); if (f) syncTimerForm(f); });
+    setTimeout(() => {
+      const f = $("#timer-form"); if (f) syncTimerForm(f);
+      $$(".tm-edit-textarea", $("#panel-body")).forEach(autoSizeTimerTextarea);
+    });
     const clockIco = '<svg viewBox="0 0 24 24"><circle cx="12" cy="13" r="8"/><path d="M12 9v4.2l2.8 1.8M9.5 2h5"/></svg>';
+    const chevIco = '<svg class="tm-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>';
     const activeCnt = ts.filter((t) => t.enabled).length;
     return `<div class="panel-banner">
         <span class="pb-ico">${clockIco}</span>
@@ -1029,21 +1110,63 @@
           }
           const activeList = ts.filter((t) => t.enabled);
           const endedList = ts.filter((t) => !t.enabled);
-          const endedOpen = !!document.querySelector("details[data-ended-timers]")?.open;
-          const openIDs = new Set([...document.querySelectorAll("details[data-timer-id][open]")].map(el => el.dataset.timerId));
-          const rowHTML = (t) => `<li class="row">
-            <span class="badge ${t.enabled ? "queued" : "ignored"}">${t.enabled ? "启用中" : "已结束"}</span>
-            <details class="tm-detail" data-timer-id="${esc(t.id)}" ${openIDs.has(t.id) ? "open" : ""}>
-              <summary><b>${esc(t.id)} · ${esc(describeSpec(t.spec))}</b> → ${esc(t.target || "Collie")}${t.enabled ? ` · 下次 ${esc(when(t.next_run))}` : ""}<span class="text">${esc(t.text)}</span></summary>
-              <div class="meta"><span>规则 <code>${esc(t.spec)}</code></span><span>目标 ${esc(t.target || "Collie")}</span>
-                <span>下次触发 ${t.enabled ? esc(fullTime(t.next_run)) : "已结束"}</span>${t.last_run ? `<span>上次执行 ${esc(fullTime(t.last_run))}</span>` : ""}
-                ${t.thread ? `<span>对话 ${esc(t.thread)}</span>` : ""}${t.owner ? `<span>${t.owner === "you" ? "手动创建" : esc(t.owner) + " 创建"}</span>` : ""}</div>
-              <div class="tm-prompt">${esc(t.text)}</div>
-            </details>
-            <button class="btn ghost small" data-del-timer="${esc(t.id)}">删除</button></li>`;
-          let out = activeList.length ? `<ul class="rows">${activeList.map(rowHTML).join("")}</ul>` : "";
+          const rowHTML = (t) => {
+            const isOpen = expandedTimerIDs.has(t.id);
+            const summaryText = String(t.text || "").replace(/\s+/g, " ").trim() || "（无内容）";
+            const specLabel = describeSpec(t.spec) || t.spec || "未设置";
+            const nextShort = t.enabled && hasValidTime(t.next_run) ? when(t.next_run) : "";
+            const draft = isOpen ? getTimerDraft(t) : null;
+            return `<li class="tm-item ${isOpen ? "is-open" : ""} ${t.enabled ? "" : "is-paused"}" data-timer-item="${esc(t.id)}">
+              <button type="button" class="tm-row-head" data-timer-toggle="${esc(t.id)}" aria-expanded="${isOpen ? "true" : "false"}">
+                <span class="tm-dot ${t.enabled ? "is-on" : "is-off"}" aria-hidden="true"></span>
+                <span class="tm-spec-pill" title="${esc(t.spec)}">${esc(specLabel)}</span>
+                <span class="tm-summary-text">${esc(summaryText)}</span>
+                <span class="tm-row-meta">${t.enabled
+                  ? (nextShort ? `<span class="tm-next"><span class="tm-next-prefix">下次 </span>${esc(nextShort)}</span>` : `<span class="tm-state-tag is-on">启用中</span>`)
+                  : `<span class="tm-state-tag is-paused">已暂停</span>`}</span>
+                ${chevIco}
+              </button>
+              ${isOpen ? `<div class="tm-detail-body" data-timer-detail="${esc(t.id)}">
+                <div class="tm-info-strip">
+                  <span><b>下次运行</b>${t.enabled && hasValidTime(t.next_run) ? esc(fullTime(t.next_run)) : "已暂停"}</span>
+                  <span><b>投递目标</b>${esc(t.target || "Collie")}</span>
+                  <span><b>归属</b>${t.owner === "you" ? "手动创建" : t.owner ? esc(t.owner) + " 创建" : "系统"}${t.thread ? ` · ${esc(t.thread)}` : ""}</span>
+                  ${hasValidTime(t.last_run) ? `<span><b>上次运行</b>${esc(fullTime(t.last_run))}</span>` : ""}
+                  <span class="tm-info-id"><b>编号</b><code>${esc(t.id)}</code></span>
+                </div>
+                <form class="tm-edit-form" data-timer-edit="${esc(t.id)}" novalidate>
+                  <div class="tm-edit-top">
+                    <label class="tm-edit-field tm-edit-spec">
+                      <span>调度规则</span>
+                      <input type="text" name="spec" value="${esc(draft.spec)}" placeholder="如 daily 09:00、weekdays 09:00、every 2h、in 30m" autocomplete="off" spellcheck="false">
+                      <small class="tm-spec-preview">${esc(timerSpecPreview(draft.spec))}</small>
+                    </label>
+                    <div class="tm-edit-switch-wrap">
+                      <span class="tm-edit-switch-lab">启用状态</span>
+                      <div class="tm-edit-switch-ctrl">
+                        <button type="button" class="switch" role="switch" aria-checked="${draft.enabled ? "true" : "false"}" data-timer-enable-toggle="${esc(t.id)}" title="切换启用或暂停"></button>
+                        <span class="tm-edit-switch-txt">${draft.enabled ? "启用中" : "已暂停"}</span>
+                      </div>
+                    </div>
+                  </div>
+                  <label class="tm-edit-field">
+                    <span>任务内容</span>
+                    <textarea name="text" class="tm-edit-textarea" rows="${timerTextRows(draft.text)}" placeholder="输入到点要执行的提醒或巡检内容">${esc(draft.text)}</textarea>
+                  </label>
+                  <div class="tm-edit-msg ${draft.error ? "is-err" : draft.feedback ? "is-ok" : ""}" role="${draft.error ? "alert" : "status"}" ${draft.error || draft.feedback ? "" : "hidden"}>${esc(draft.error || draft.feedback)}</div>
+                  <div class="tm-edit-actions">
+                    <button type="button" class="btn ghost small danger-ghost" data-del-timer="${esc(t.id)}" ${draft.saving ? "disabled" : ""}>删除</button>
+                    <span class="grow"></span>
+                    <button type="button" class="btn ghost small" data-timer-cancel="${esc(t.id)}" ${draft.saving ? "disabled" : ""}>取消</button>
+                    <button type="submit" class="btn primary small" data-timer-save="${esc(t.id)}" ${draft.saving ? "disabled" : ""}>${draft.saving ? "保存中…" : "保存"}</button>
+                  </div>
+                </form>
+              </div>` : ""}
+            </li>`;
+          };
+          let out = activeList.length ? `<ul class="tm-list">${activeList.map(rowHTML).join("")}</ul>` : "";
           if (endedList.length) {
-            out += `<details class="tm-ended" data-ended-timers ${endedOpen || !activeList.length ? "open" : ""}><summary>已结束的定时任务（${endedList.length}）</summary><ul class="rows">${endedList.map(rowHTML).join("")}</ul></details>`;
+            out += `<details class="tm-ended" data-ended-timers ${endedTimersOpen || !activeList.length ? "open" : ""}><summary>已暂停 / 已结束（${endedList.length}）</summary><ul class="tm-list">${endedList.map(rowHTML).join("")}</ul></details>`;
           }
           return out;
         })()}
@@ -1051,6 +1174,43 @@
   }
   // Timer form: mode, days, presets and quick times are buttons; everything re-describes the spec.
   $("#panel-body").addEventListener("click", (e) => {
+    const toggleRow = e.target.closest("[data-timer-toggle]");
+    if (toggleRow) {
+      const id = toggleRow.dataset.timerToggle;
+      if (expandedTimerIDs.has(id)) {
+        expandedTimerIDs.delete(id);
+      } else {
+        expandedTimerIDs.add(id);
+        const cur = timersData.find((x) => x.id === id);
+        if (cur && !timerDrafts.has(id)) getTimerDraft(cur);
+      }
+      rerenderTimers();
+      return;
+    }
+    const enableBtn = e.target.closest("[data-timer-enable-toggle]");
+    if (enableBtn) {
+      const id = enableBtn.dataset.timerEnableToggle;
+      const cur = timersData.find((x) => x.id === id) || { id };
+      const draft = getTimerDraft(cur);
+      draft.enabled = !draft.enabled;
+      draft.dirty = true;
+      draft.error = "";
+      draft.feedback = "";
+      enableBtn.setAttribute("aria-checked", draft.enabled ? "true" : "false");
+      const wrap = enableBtn.closest(".tm-edit-switch-ctrl");
+      const txt = wrap?.querySelector(".tm-edit-switch-txt");
+      if (txt) txt.textContent = draft.enabled ? "启用中" : "已暂停";
+      renderTimerEditStatus(enableBtn.closest(".tm-edit-form"), draft);
+      return;
+    }
+    const cancelBtn = e.target.closest("[data-timer-cancel]");
+    if (cancelBtn) {
+      const id = cancelBtn.dataset.timerCancel;
+      timerDrafts.delete(id);
+      expandedTimerIDs.delete(id);
+      rerenderTimers();
+      return;
+    }
     const presetBtn = e.target.closest("[data-tm-preset]");
     if (presetBtn) {
       const f = $("#timer-form");
@@ -1086,7 +1246,27 @@
     }
     syncTimerForm(f);
   });
-  $("#panel-body").addEventListener("input", (e) => { const f = e.target.closest("#timer-form"); if (f) syncTimerForm(f); });
+  $("#panel-body").addEventListener("input", (e) => {
+    const f = e.target.closest("#timer-form");
+    if (f) { syncTimerForm(f); return; }
+    const ef = e.target.closest(".tm-edit-form");
+    if (!ef) return;
+    const id = ef.dataset.timerEdit;
+    const cur = timersData.find((x) => x.id === id) || { id };
+    const draft = getTimerDraft(cur);
+    if (e.target.name === "spec") {
+      draft.spec = e.target.value;
+      const prev = ef.querySelector(".tm-spec-preview");
+      if (prev) prev.textContent = timerSpecPreview(draft.spec);
+    } else if (e.target.name === "text") {
+      draft.text = e.target.value;
+      autoSizeTimerTextarea(e.target);
+    }
+    draft.dirty = true;
+    draft.error = "";
+    draft.feedback = "";
+    renderTimerEditStatus(ef, draft);
+  });
   $("#panel-body").addEventListener("change", (e) => { const f = e.target.closest("#timer-form"); if (f) syncTimerForm(f); });
 
   function hooksHTML(r) {
@@ -1329,6 +1509,51 @@
         toast(`已添加：${describeSpec(r.spec)}`);
         $("#panel-body")._timerSig = "";
         loadPanel("timers");
+      } else if (f.classList.contains("tm-edit-form")) {
+        const id = f.dataset.timerEdit;
+        const cur = timersData.find((x) => x.id === id) || { id };
+        const draft = getTimerDraft(cur);
+        if (draft.saving) return;
+        if (f.spec) draft.spec = f.spec.value;
+        if (f.text) draft.text = f.text.value;
+        draft.saving = true;
+        draft.error = "";
+        draft.feedback = "";
+        renderTimerEditStatus(f, draft);
+        try {
+          const updated = await api(`/api/super/timers/${encodeURIComponent(id)}`, {
+            method: "PATCH",
+            body: {
+              spec: String(draft.spec || "").trim(),
+              text: String(draft.text || "").trim(),
+              enabled: !!draft.enabled,
+            },
+          });
+          const idx = timersData.findIndex((x) => x.id === id);
+          if (idx >= 0) timersData[idx] = updated;
+          else timersData.push(updated);
+          if (!updated.enabled) endedTimersOpen = true;
+          sup.timers = timersData.filter((x) => x.enabled).length;
+          renderSide();
+          expandedTimerIDs.add(id);
+          timerDrafts.set(id, {
+            spec: updated.spec || "",
+            text: updated.text || "",
+            enabled: !!updated.enabled,
+            dirty: false,
+            saving: false,
+            error: "",
+            feedback: "已保存",
+          });
+          rerenderTimers();
+          toast("定时任务已保存");
+        } catch (err) {
+          draft.saving = false;
+          draft.dirty = true;
+          draft.error = err.message || "保存失败";
+          draft.feedback = "";
+          renderTimerEditStatus(f, draft);
+        }
       } else if (f.id === "mem-new-note-form") {
         let slug = f.slug.value.trim().replace(/\.md$/i, "");
         if (!slug) { toast("请填写文件名标识", "attn"); return; }
@@ -1403,6 +1628,10 @@
   });
 
   $("#panel-body").addEventListener("toggle", (e) => {
+    if (e.target?.matches?.("details[data-ended-timers]")) {
+      endedTimersOpen = e.target.open;
+      return;
+    }
     if (e.target?.matches?.("details[data-mem-arch]")) {
       memArchOpen = e.target.open;
       store.set("memArchOpen", memArchOpen);
@@ -1666,9 +1895,18 @@
       return;
     }
     if (t.dataset.delTimer) {
-      await api(`/api/super/timers/${t.dataset.delTimer}/delete`, { method: "POST", body: {} }).catch((err) => toast(err.message));
-      $("#panel-body")._timerSig = "";
-      loadPanel("timers");
+      const id = t.dataset.delTimer;
+      const cur = timersData.find((x) => x.id === id);
+      const label = cur ? (describeSpec(cur.spec) || cur.spec || id) : id;
+      if (typeof confirm === "function" && !confirm(`确认删除定时任务「${label}」？`)) return;
+      try {
+        await api(`/api/super/timers/${encodeURIComponent(id)}/delete`, { method: "POST", body: {} });
+        expandedTimerIDs.delete(id);
+        timerDrafts.delete(id);
+        toast("已删除定时任务");
+        $("#panel-body")._timerSig = "";
+        loadPanel("timers");
+      } catch (err) { toast(err.message, "attn"); }
     } else if (t.dataset.copy) {
       await copy(t.dataset.copy); toast("已复制");
     } else if (t.dataset.presetSource) {

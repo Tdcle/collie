@@ -116,7 +116,7 @@
     const headers = opts.body ? { "Content-Type": "application/json" } : {};
     if (r.hub) headers.Authorization = "Bearer " + r.hub.token;
     const res = await fetch(r.url, {
-      method: opts.body ? "POST" : (opts.method || "GET"),
+      method: opts.method || (opts.body ? "POST" : "GET"),
       headers, body: r.body, signal: opts.signal,
       credentials: r.hub ? "omit" : "same-origin",
     });
