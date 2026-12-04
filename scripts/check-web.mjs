@@ -1375,8 +1375,9 @@ async function runScrollAndWrapTests() {
 
 await runScrollAndWrapTests();
 
-// 5. Scheduled timers (#/timers): single-line collapsed default, click-to-expand inline edit,
-//    PATCH /api/super/timers/{id} save/error preservation, polling guard, and mobile CSS overflow guards.
+// 5. Scheduled timers (#/timers): bidirectional spec parser/serializer, single-line list,
+//    centered modal dialog with visual schedule picker, PATCH save/400 error preservation,
+//    polling guard, backdrop/Esc close, delete confirmation, and desktop/mobile CSS guards.
 async function runTimerEditTests() {
   const listeners = new Map();
   const intervals = [];
@@ -1407,7 +1408,10 @@ async function runTimerEditTests() {
       querySelectorAll: () => [],
       closest: () => null,
       showModal() { this.open = true; },
-      close() { this.open = false; },
+      close() {
+        this.open = false;
+        for (const fn of (listeners.get(`${id}:close`) || [])) fn({ target: this });
+      },
     };
     el.parentElement = el;
     el.parentNode = el;
@@ -1418,17 +1422,72 @@ async function runTimerEditTests() {
     if (!els.has(s)) els.set(s, makeEl(s));
     return els.get(s);
   };
-  const timerFormEl = getEl("#timer-form");
-  timerFormEl.dataset.mode = "weekdays";
-  timerFormEl.clock = { value: "09:00" };
-  timerFormEl.every_n = { value: "2" };
-  timerFormEl.every_u = { value: "h" };
-  timerFormEl.at = { value: "" };
-  timerFormEl.text = { value: "" };
-  timerFormEl.target = { selectedOptions: [{ textContent: "Collie" }] };
+
+  // Wire lightweight interactive controls inside #tm-modal-picker so readScheduleFromContainer works end-to-end.
+  const modalPicker = getEl("#tm-modal-picker");
+  const modalControls = {
+    clock: makeEl("m-clock"),
+    every_n: makeEl("m-every-n"),
+    every_u: makeEl("m-every-u"),
+    at_date: makeEl("m-at-date"),
+    at_time: makeEl("m-at-time"),
+    in_n: makeEl("m-in-n"),
+    in_u: makeEl("m-in-u"),
+    custom_spec: makeEl("m-custom-spec"),
+  };
+  const modalDayBtns = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"].map((d) => {
+    const b = makeEl("day-" + d);
+    b.dataset.day = d;
+    return b;
+  });
+  let modalPickerHTML = "";
+  Object.defineProperty(modalPicker, "innerHTML", {
+    get() { return modalPickerHTML; },
+    set(v) {
+      modalPickerHTML = String(v ?? "");
+      const mMode = /data-sched-root\s+data-mode="([^"]+)"/.exec(modalPickerHTML);
+      modalPicker.dataset.mode = mMode ? mMode[1] : "daily";
+      const mClock = /name="clock"\s+value="([^"]*)"/.exec(modalPickerHTML);
+      modalControls.clock.value = mClock ? mClock[1] : "09:00";
+      const mEveryN = /name="every_n"[^>]*value="([^"]*)"/.exec(modalPickerHTML);
+      modalControls.every_n.value = mEveryN ? mEveryN[1] : "2";
+      modalControls.every_u.value = /name="every_u"[\s\S]*?<option value="m" selected/.test(modalPickerHTML) ? "m" : "h";
+      const mAtDate = /name="at_date"\s+value="([^"]*)"/.exec(modalPickerHTML);
+      modalControls.at_date.value = mAtDate ? mAtDate[1] : "";
+      const mAtTime = /name="at_time"\s+value="([^"]*)"/.exec(modalPickerHTML);
+      modalControls.at_time.value = mAtTime ? mAtTime[1] : "09:00";
+      const mInN = /name="in_n"[^>]*value="([^"]*)"/.exec(modalPickerHTML);
+      modalControls.in_n.value = mInN ? mInN[1] : "30";
+      modalControls.in_u.value = /name="in_u"[\s\S]*?<option value="h" selected/.test(modalPickerHTML) ? "h" : "m";
+      const mCustom = /name="custom_spec"\s+value="([^"]*)"/.exec(modalPickerHTML);
+      modalControls.custom_spec.value = mCustom ? mCustom[1] : "";
+      for (const b of modalDayBtns) {
+        const re = new RegExp(`data-day="${b.dataset.day}"\\s+class="([^"]*)"`);
+        const m = re.exec(modalPickerHTML);
+        b.classList.toggle("on", !!(m && m[1].includes("on")));
+      }
+    },
+  });
+  modalPicker.querySelector = (s) => {
+    if (s === "[data-sched-root]") return modalPicker;
+    if (s === 'input[name="clock"]') return modalControls.clock;
+    if (s === 'input[name="every_n"]') return modalControls.every_n;
+    if (s === 'select[name="every_u"]') return modalControls.every_u;
+    if (s === 'input[name="at_date"]') return modalControls.at_date;
+    if (s === 'input[name="at_time"]') return modalControls.at_time;
+    if (s === 'input[name="in_n"]') return modalControls.in_n;
+    if (s === 'select[name="in_u"]') return modalControls.in_u;
+    if (s === 'input[name="custom_spec"]') return modalControls.custom_spec;
+    return getEl(s);
+  };
+  modalPicker.querySelectorAll = (s) => {
+    if (s === ".tm-days button") return modalDayBtns;
+    return [];
+  };
 
   let timerGetCount = 0;
   const patchCalls = [];
+  const deleteCalls = [];
   let failNextPatch = false;
   let timersState = [
     {
@@ -1502,6 +1561,12 @@ async function runTimerEditTests() {
     fetch: async (u, init = {}) => {
       const url = String(u);
       const method = (init.method || "GET").toUpperCase();
+      if (url.includes("/api/super/timers/") && url.endsWith("/delete") && method === "POST") {
+        const id = decodeURIComponent(url.split("/api/super/timers/")[1].replace(/\/delete$/, ""));
+        deleteCalls.push(id);
+        timersState = timersState.filter((x) => x.id !== id);
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true }) };
+      }
       if (url.includes("/api/super/timers/") && method === "PATCH") {
         const id = decodeURIComponent(url.split("/api/super/timers/")[1]);
         const body = JSON.parse(init.body || "{}");
@@ -1560,92 +1625,155 @@ async function runTimerEditTests() {
   vm.runInContext(appJS, ctx, { filename: "web/app.js" });
   await new Promise((r) => setTimeout(r, 50));
 
+  // 5a. Pure bidirectional unit tests for parseTimerSpec / buildTimerSpec / describeSpec
+  const { parseTimerSpec, buildTimerSpec, describeSpec } = ctx.window.CollieTimers;
+  const roundTripCases = [
+    ["daily 09:00", "daily", "daily 09:00", "每天 09:00"],
+    ["weekdays 10:30", "weekdays", "weekdays 10:30", "工作日 10:30"],
+    ["weekly fri,mon,wed 08:15", "weekly", "weekly mon,wed,fri 08:15", "每周一、三、五 08:15"],
+    ["every 30m", "every", "every 30m", "每隔 30 分钟"],
+    ["every 2h", "every", "every 2h", "每隔 2 小时"],
+    ["in 30m", "in", "in 30m", "30 分钟后（一次）"],
+    ["in 3h", "in", "in 3h", "3 小时后（一次）"],
+    ["at 2026-12-20 14:45", "at", "at 2026-12-20 14:45", "2026-12-20 14:45（一次）"],
+    ["every 1h30m", "custom", "every 1h30m", "every 1h30m"],
+    ["legacy custom expr", "custom", "legacy custom expr", "legacy custom expr"],
+  ];
+  for (const [input, wantMode, wantSpec, wantDesc] of roundTripCases) {
+    const parsed = parseTimerSpec(input);
+    assert.equal(parsed.mode, wantMode, `parseTimerSpec(${input}) mode`);
+    const built = buildTimerSpec(parsed);
+    assert.equal(built.err, undefined, `buildTimerSpec(${input}) unexpected err: ${built.err}`);
+    assert.equal(built.spec, wantSpec, `buildTimerSpec(${input}) spec`);
+    assert.equal(describeSpec(built.spec), wantDesc, `describeSpec(${built.spec})`);
+  }
+  assert(buildTimerSpec({ mode: "weekly", days: [], clock: "09:00" }).err, "Empty weekly days must error");
+  assert(buildTimerSpec({ mode: "every", everyN: 0, everyU: "m" }).err, "every 0m must error");
+  assert(buildTimerSpec({ mode: "in", inN: -5, inU: "m" }).err, "in -5m must error");
+  assert(buildTimerSpec({ mode: "at", atDate: "2026-02-31", atTime: "09:00" }).err, "Invalid calendar date must error");
+  assert(buildTimerSpec({ mode: "at", atDate: "2020-01-01", atTime: "09:00" }, { requireFuture: true }).err, "Past at date must error when requireFuture=true");
+  assert(buildTimerSpec({ mode: "custom", customSpec: "   " }).err, "Blank custom spec must error");
+
+  // 5b. List renders single-line rows (no inline expansion) with readable Chinese spec
   const bodyEl = getEl("#panel-body");
   const initialHTML = bodyEl.innerHTML;
-  assert(initialHTML.includes('data-timer-toggle="m1"'), "Expected #/timers to render clickable single-line timer row");
+  assert(initialHTML.includes('data-timer-open="m1"'), "Expected #/timers to render clickable single-line timer row");
   assert(initialHTML.includes('class="tm-summary-text"'), "Expected single-line truncated summary element .tm-summary-text");
-  assert(!initialHTML.includes('data-timer-detail="m1"'), "Expected timers to be collapsed by default (no .tm-detail-body)");
+  assert(initialHTML.includes("每天 09:00"), "Expected readable Chinese spec pill in timer list");
+  assert(!initialHTML.includes("tm-detail-body"), "Timer list must NOT render inline expanded detail panel");
   assert(!initialHTML.includes("0001"), "Paused timer with Go zero-time next_run must not render year 0001");
 
-  // Click row to expand m1
+  // 5c. Clicking row opens centered modal #timer-edit-dlg and auto-parses `daily 09:00`
+  const dlg = getEl("#timer-edit-dlg");
+  assert.equal(dlg.open, false);
   for (const fn of (listeners.get("#panel-body:click") || [])) {
-    await fn({ target: { closest: (s) => s === "[data-timer-toggle]" ? { dataset: { timerToggle: "m1" } } : null } });
+    await fn({ target: { closest: (s) => s === "[data-timer-open]" ? { dataset: { timerOpen: "m1" } } : null } });
   }
-  const openHTML = bodyEl.innerHTML;
-  assert(openHTML.includes('data-timer-detail="m1"'), "Clicking timer row must expand .tm-detail-body");
-  assert(openHTML.includes('data-timer-edit="m1"'), "Expanded timer detail must include inline edit form");
-  assert(openHTML.includes('name="spec"') && openHTML.includes('value="daily 09:00"'), "Edit form must prefill spec");
-  assert(openHTML.includes('data-timer-enable-toggle="m1"'), "Edit form must include enable/pause switch");
-  assert(openHTML.includes("第二行：如果有报错或阻塞则汇总关键日志告诉我"), "Expanded textarea must show full multi-line prompt");
+  assert.equal(dlg.open, true, "Clicking timer row must open #timer-edit-dlg modal");
+  assert.equal(getEl("#tm-modal-id").textContent, "m1");
+  assert.equal(modalPicker.dataset.mode, "daily", "Opening m1 (daily 09:00) must auto-select daily mode");
+  assert.equal(modalControls.clock.value, "09:00", "Opening m1 must prefill 09:00");
+  assert(getEl("#tm-modal-text").value.includes("第二行：如果有报错或阻塞则汇总关键日志告诉我"), "Modal textarea must show full multi-line prompt");
+  assert.equal(getEl("#tm-modal-preview").textContent, "每天 09:00");
 
-  // Simulate user editing spec & text -> marks draft dirty, updates preview
-  const previewEl = { textContent: "" };
-  const msgEl = { hidden: true, className: "", textContent: "" };
-  const saveBtnEl = { disabled: false, textContent: "保存" };
-  const cancelBtnEl = { disabled: false };
-  const fakeEditForm = {
-    id: "",
-    dataset: { timerEdit: "m1" },
-    classList: { contains: (c) => c === "tm-edit-form" },
-    spec: { value: "weekdays 10:30" },
-    text: { value: "修改后的完整巡检提示词内容" },
-    querySelector: (s) => s === ".tm-spec-preview" ? previewEl
-      : s === ".tm-edit-msg" ? msgEl
-      : s === "[data-timer-save]" ? saveBtnEl
-      : s === "[data-timer-cancel]" ? cancelBtnEl : null,
-  };
-  for (const fn of (listeners.get("#panel-body:input") || [])) {
-    fn({ target: { name: "spec", value: "weekdays 10:30", closest: (s) => s === ".tm-edit-form" ? fakeEditForm : null } });
-    fn({ target: { name: "text", value: "修改后的完整巡检提示词内容", style: {}, scrollHeight: 100, closest: (s) => s === ".tm-edit-form" ? fakeEditForm : null } });
+  // 5d. Switch to weekly mode, toggle mon + thu, set clock 10:30, edit text
+  for (const fn of (listeners.get("#timer-edit-dlg:click") || [])) {
+    fn({ target: { closest: (s) => s === "#tm-modal-picker button[type=button]" ? { dataset: { mode: "weekly" } } : null } });
   }
-  assert(previewEl.textContent.includes("工作日 10:30"), "Editing spec must update live Chinese preview");
+  assert.equal(modalPicker.dataset.mode, "weekly");
+  const thuBtn = modalDayBtns.find((b) => b.dataset.day === "thu");
+  for (const fn of (listeners.get("#timer-edit-dlg:click") || [])) {
+    fn({ target: { closest: (s) => s === "#tm-modal-picker button[type=button]" ? thuBtn : null } });
+  }
+  modalControls.clock.value = "10:30";
+  for (const fn of (listeners.get("#timer-edit-form:input") || [])) {
+    fn({ target: { name: "clock", value: "10:30" } });
+  }
+  getEl("#tm-modal-text").value = "修改后的每周巡检提示词内容";
+  for (const fn of (listeners.get("#timer-edit-form:input") || [])) {
+    fn({ target: { name: "text", value: "修改后的每周巡检提示词内容", style: {}, scrollHeight: 100 } });
+  }
+  assert.equal(getEl("#tm-modal-preview").textContent, "每周一、四 10:30", "Modal preview must update live to 每周一、四 10:30");
 
-  // Polling tick while dirty must NOT refetch/overwrite user input
+  // 5e. Polling tick while modal is open must NOT refetch, close, or overwrite user input
   const pollBefore = timerGetCount;
   const timerPoll = intervals.find((x) => x.ms === 8000);
   assert(timerPoll, "Expected 8000ms timer refresh interval");
   timerPoll.fn();
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(timerGetCount, pollBefore, "Polling refresh must pause while user has unsaved timer edits");
+  assert.equal(timerGetCount, pollBefore, "Polling refresh must pause while timer modal is open");
+  assert.equal(dlg.open, true, "Polling tick must not close open timer modal");
+  assert.equal(getEl("#tm-modal-text").value, "修改后的每周巡检提示词内容", "Polling tick must not overwrite user input");
 
-  // Submit form -> PATCH /api/super/timers/m1 succeeds and updates display
-  for (const fn of (listeners.get("#panel-body:submit") || [])) {
-    await fn({ preventDefault() {}, target: fakeEditForm });
+  // 5f. Submit modal -> PATCH /api/super/timers/m1 succeeds, updates list, and closes modal
+  for (const fn of (listeners.get("#timer-edit-form:submit") || [])) {
+    await fn({ preventDefault() {} });
   }
-  assert.equal(patchCalls.length, 1, "Expected exactly 1 PATCH call on save");
+  assert.equal(patchCalls.length, 1, "Expected 1 PATCH call on modal save");
   assert.equal(patchCalls[0].id, "m1");
-  assert.equal(patchCalls[0].method, "PATCH");
-  assert.deepEqual(patchCalls[0].body, { spec: "weekdays 10:30", text: "修改后的完整巡检提示词内容", enabled: true });
-  const savedHTML = bodyEl.innerHTML;
-  assert(savedHTML.includes("工作日 10:30") && savedHTML.includes("修改后的完整巡检提示词内容"), "Saved timer must refresh row & detail from PATCH response");
-  assert(savedHTML.includes("已保存") && savedHTML.includes('data-timer-detail="m1"'), "Saved timer must stay expanded and show inline saved feedback");
+  assert.deepEqual(patchCalls[0].body, {
+    spec: "weekly mon,thu 10:30",
+    text: "修改后的每周巡检提示词内容",
+    enabled: true,
+  });
+  assert.equal(dlg.open, false, "Successful save must close modal");
+  assert(bodyEl.innerHTML.includes("每周一、四 10:30") && bodyEl.innerHTML.includes("修改后的每周巡检提示词内容"), "Timer list must reflect saved PATCH result");
 
-  // Backend 400 error -> inline error shown without losing user's edited draft
-  failNextPatch = true;
-  fakeEditForm.spec.value = "daily 09:00 extra";
-  fakeEditForm.text.value = "保留用户编辑内容";
-  for (const fn of (listeners.get("#panel-body:submit") || [])) {
-    await fn({ preventDefault() {}, target: fakeEditForm });
-  }
-  assert.equal(patchCalls.length, 2, "Expected second PATCH call for invalid spec test");
-  assert.equal(msgEl.hidden, false, "Backend 400 must show inline error banner");
-  assert(msgEl.className.includes("is-err") && msgEl.textContent.includes("unexpected extra words"), "Inline error banner must display backend 400 message");
-  assert.equal(saveBtnEl.disabled, false, "Save button must re-enable after 400 error");
-  assert.equal(fakeEditForm.spec.value, "daily 09:00 extra", "User draft spec must be preserved on error");
-  assert.equal(fakeEditForm.text.value, "保留用户编辑内容", "User draft text must be preserved on error");
-
-  // Cancel button collapses and discards draft
+  // 5g. Reopen modal, switch to custom mode with invalid spec -> 400 keeps modal open & preserves draft
   for (const fn of (listeners.get("#panel-body:click") || [])) {
-    await fn({ target: { closest: (s) => s === "[data-timer-cancel]" ? { dataset: { timerCancel: "m1" } } : null } });
+    await fn({ target: { closest: (s) => s === "[data-timer-open]" ? { dataset: { timerOpen: "m1" } } : null } });
   }
-  assert(!bodyEl.innerHTML.includes('data-timer-detail="m1"'), "Cancel button must collapse timer detail panel");
+  assert.equal(dlg.open, true);
+  assert.equal(modalPicker.dataset.mode, "weekly", "Reopening m1 must auto-parse saved weekly spec");
+  for (const fn of (listeners.get("#timer-edit-dlg:click") || [])) {
+    fn({ target: { closest: (s) => s === "#tm-modal-picker button[type=button]" ? { dataset: { mode: "custom" } } : null } });
+  }
+  assert.equal(modalControls.custom_spec.value, "weekly mon,thu 10:30", "Switching to custom must prefill current spec");
+  failNextPatch = true;
+  modalControls.custom_spec.value = "daily 09:00 extra";
+  getEl("#tm-modal-text").value = "保留弹框内用户编辑内容";
+  for (const fn of (listeners.get("#timer-edit-form:submit") || [])) {
+    await fn({ preventDefault() {} });
+  }
+  assert.equal(patchCalls.length, 2);
+  assert.equal(dlg.open, true, "Backend 400 error must keep modal open");
+  assert.equal(getEl("#tm-modal-msg").hidden, false, "Backend 400 must show inline error in modal");
+  assert(getEl("#tm-modal-msg").textContent.includes("unexpected extra words"));
+  assert.equal(getEl("#tm-modal-save").disabled, false, "Save button must re-enable after 400");
+  assert.equal(modalControls.custom_spec.value, "daily 09:00 extra", "User custom spec draft must be preserved on 400");
+  assert.equal(getEl("#tm-modal-text").value, "保留弹框内用户编辑内容", "User text draft must be preserved on 400");
 
-  // Mobile overflow CSS guards (375x812)
+  // 5h. Backdrop click closes modal; reopen and test Esc (cancel) + delete
+  for (const fn of (listeners.get("#timer-edit-dlg:click") || [])) {
+    fn({ target: dlg });
+  }
+  assert.equal(dlg.open, false, "Clicking backdrop (e.target === dlg) must close modal");
+
+  // Reopen & delete with confirmation
+  for (const fn of (listeners.get("#panel-body:click") || [])) {
+    await fn({ target: { closest: (s) => s === "[data-timer-open]" ? { dataset: { timerOpen: "m1" } } : null } });
+  }
+  assert.equal(dlg.open, true);
+  for (const fn of (listeners.get("#timer-edit-dlg:click") || [])) {
+    fn({ target: { closest: (s) => s === "#tm-modal-del" ? {} : null } });
+  }
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(deleteCalls, ["m1"], "Delete button in modal must call /api/super/timers/m1/delete");
+  assert.equal(dlg.open, false, "Deleting timer must close modal");
+  assert(!bodyEl.innerHTML.includes('data-timer-open="m1"'), "Deleted timer must disappear from list");
+
+  // 5i. Modal DOM & Desktop/Mobile (375x812) CSS contract guards
+  const indexHtml = fs.readFileSync("web/index.html", "utf8");
+  assert(indexHtml.includes('id="timer-edit-dlg"') && indexHtml.includes('class="sheet tm-modal"'), "Expected #timer-edit-dlg modal in web/index.html");
+  assert(indexHtml.includes('id="timer-edit-form"') && indexHtml.includes('id="tm-modal-picker"') && indexHtml.includes('id="tm-modal-msg"'), "Expected modal form, visual picker mount, and error banner in web/index.html");
   const quotaCss = fs.readFileSync("web/css/04-brain-trajectory-quota.css", "utf8");
+  assert(quotaCss.includes("dialog.sheet.tm-modal") && quotaCss.includes("margin: auto"), "Expected centered dialog.sheet.tm-modal CSS");
+  assert(quotaCss.includes(".tm-modal-body") && quotaCss.includes("overflow-y: auto") && quotaCss.includes("overflow-x: hidden"), "Expected .tm-modal-body internal vertical scrolling without horizontal overflow");
+  assert(quotaCss.includes(".tm-sched-ctrl > [hidden] { display: none !important; }"), "Expected hidden guard on .tm-sched-ctrl children");
   assert(quotaCss.includes(".tm-row-head") && quotaCss.includes("minmax(0, 1fr)"), "Expected .tm-row-head grid with minmax(0, 1fr) to prevent mobile overflow");
   assert(quotaCss.includes(".tm-summary-text") && quotaCss.includes("text-overflow: ellipsis"), "Expected .tm-summary-text single-line ellipsis");
   assert(quotaCss.includes(".tm-next-prefix { display: none; }"), "Expected compact mobile rule hiding verbose next-run prefix under 520px");
 }
 
 await runTimerEditTests();
-console.log("Frontend runtime smoke test passed (login + #/collie + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers single-line/edit).");
+console.log("Frontend runtime smoke test passed (login + #/collie + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker).");

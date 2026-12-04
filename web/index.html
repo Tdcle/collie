@@ -552,6 +552,49 @@
   </div>
 </dialog>
 
+<!-- ───────────── timer edit modal ───────────── -->
+<dialog class="sheet tm-modal" id="timer-edit-dlg" aria-labelledby="tm-modal-title">
+  <form id="timer-edit-form" novalidate>
+    <header class="sheet-head tm-modal-head">
+      <div class="tm-modal-title-wrap">
+        <h3 id="tm-modal-title">编辑定时任务</h3>
+        <span class="tm-modal-id mono" id="tm-modal-id"></span>
+      </div>
+      <button type="button" class="icon-btn" data-tm-close title="关闭（Esc）" aria-label="关闭">
+        <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </header>
+    <div class="sheet-body tm-modal-body">
+      <div class="tm-info-strip" id="tm-modal-meta"></div>
+      <div class="tm-modal-sec">
+        <div class="tm-modal-sec-head">
+          <span class="tm-modal-lab">执行时间</span>
+          <span class="tm-sched-preview" id="tm-modal-preview"></span>
+        </div>
+        <div id="tm-modal-picker"></div>
+      </div>
+      <div class="tm-modal-sec tm-modal-switch-row">
+        <span class="tm-modal-lab">启用状态</span>
+        <div class="tm-edit-switch-ctrl">
+          <button type="button" class="switch" role="switch" aria-checked="true" id="tm-modal-enable" title="切换启用或暂停"></button>
+          <span class="tm-edit-switch-txt" id="tm-modal-enable-txt">启用中</span>
+        </div>
+      </div>
+      <label class="tm-edit-field">
+        <span>任务内容</span>
+        <textarea name="text" id="tm-modal-text" class="tm-edit-textarea" rows="4" placeholder="输入到点要执行的提醒或巡检内容"></textarea>
+      </label>
+      <div class="tm-edit-msg" id="tm-modal-msg" role="alert" hidden></div>
+    </div>
+    <footer class="sheet-foot tm-modal-foot">
+      <button type="button" class="btn ghost small danger-ghost" id="tm-modal-del">删除</button>
+      <span class="grow"></span>
+      <button type="button" class="btn small" data-tm-close id="tm-modal-cancel">取消</button>
+      <button type="submit" class="btn primary small" id="tm-modal-save">保存</button>
+    </footer>
+  </form>
+</dialog>
+
 <!-- ───────────── rename dialog (device or session) ───────────── -->
 <dialog class="sheet mini-sheet" id="rename-dlg">
   <form method="dialog" id="rename-form">

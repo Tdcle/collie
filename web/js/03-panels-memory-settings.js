@@ -12,8 +12,8 @@
   let settingsTab = store.get("settingsTab", "collie"); // "collie" | "local"
   const expandedTraceCards = new Set();
   let timersData = [];
-  const expandedTimerIDs = new Set();
-  const timerDrafts = new Map(); // id -> { spec, text, enabled, dirty, saving, error, feedback }
+  let timerModalId = "";
+  let timerModalState = null; // { id, sched, text, enabled, saving, error }
   let endedTimersOpen = false;
   let autoTimer;
 
@@ -115,9 +115,7 @@
     }, 5000);
     if (which === "timers") autoTimer = setInterval(() => {
       const f = $("#timer-form");
-      const editingExisting = !!document.activeElement?.closest?.(".tm-edit-form")
-        || [...timerDrafts.values()].some((d) => d.dirty || d.saving);
-      if (!editingExisting && !document.activeElement?.closest?.("#timer-form") && !f?.text?.value?.trim() && !(pickOpen && f?.contains(pickOpen))) loadPanel("timers");
+      if (!isTimerModalOpen() && !document.activeElement?.closest?.("#timer-form") && !f?.text?.value?.trim() && !(pickOpen && f?.contains(pickOpen))) loadPanel("timers");
     }, 8000);
   }
 
@@ -156,12 +154,7 @@
         timersData = ts;
         sup.timers = ts.filter((t) => t.enabled).length;
         renderSide();
-        const validIDs = new Set(ts.map((t) => t.id));
-        for (const id of [...expandedTimerIDs]) if (!validIDs.has(id)) expandedTimerIDs.delete(id);
-        for (const id of [...timerDrafts.keys()]) if (!validIDs.has(id)) timerDrafts.delete(id);
-        const editingExisting = !!document.activeElement?.closest?.(".tm-edit-form")
-          || [...timerDrafts.values()].some((d) => d.dirty || d.saving);
-        if (editingExisting) return;
+        if (isTimerModalOpen()) return;
         const sig = timersSig(ts);
         if (sig !== body._timerSig) {
           body._timerSig = sig;
@@ -936,93 +929,292 @@
       </div>`;
   }
 
-  // ───────────────────────────── timers: picked, not typed
+  // ───────────────────────────── timers: visual schedule picker + modal editor
   const WEEK = [["mon", "一"], ["tue", "二"], ["wed", "三"], ["thu", "四"], ["fri", "五"], ["sat", "六"], ["sun", "日"]];
+  const WEEK_ORDER = WEEK.map((w) => w[0]);
+  const WEEK_SET = new Set(WEEK_ORDER);
   const UNIT = { m: "分钟", h: "小时" };
+  const SCHED_MODES = [
+    ["daily", "每天"],
+    ["weekdays", "工作日"],
+    ["weekly", "每周"],
+    ["every", "每隔"],
+    ["at", "指定时间"],
+    ["in", "稍后一次"],
+  ];
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const isClockStr = (s) => /^([01]\d|2[0-3]):([0-5]\d)$/.test(String(s || ""));
+  function isDateStr(s) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || ""));
+    if (!m) return false;
+    const y = +m[1], mo = +m[2], d = +m[3];
+    const dt = new Date(y, mo - 1, d);
+    return dt.getFullYear() === y && dt.getMonth() + 1 === mo && dt.getDate() === d;
+  }
+  function defaultAtParts(now = new Date()) {
+    const soon = new Date(now.getTime() + 60 * 60 * 1000);
+    soon.setMinutes(0, 0, 0);
+    return {
+      atDate: `${soon.getFullYear()}-${pad2(soon.getMonth() + 1)}-${pad2(soon.getDate())}`,
+      atTime: `${pad2(soon.getHours())}:${pad2(soon.getMinutes())}`,
+    };
+  }
   // describeSpec turns "weekly mon,thu 09:00" into "每周一、四 09:00".
   function describeSpec(spec) {
-    const f = String(spec || "").trim().split(/\s+/);
+    const raw = String(spec || "").trim();
+    if (!raw) return "";
+    const f = raw.split(/\s+/);
     const dur = (d) => {
       const m = /^(\d+(?:\.\d+)?)([mhs])$/.exec(d || "");
-      if (!m) return d;
+      if (!m) return d || "";
       const n = +m[1];
       if (m[2] === "h" && n >= 24 && n % 24 === 0) return `${n / 24} 天`;
       if (m[2] === "m" && n >= 60 && n % 60 === 0) return `${n / 60} 小时`;
       return `${n} ${UNIT[m[2]] || "秒"}`;
     };
     switch (f[0]) {
-      case "daily": return `每天 ${f[1]}`;
-      case "weekdays": return `工作日 ${f[1]}`;
-      case "weekly": return `每周${(f[1] || "").split(",").map((d) => (WEEK.find((w) => w[0] === d) || [, d])[1]).join("、")} ${f[2] || ""}`;
-      case "every": return `每隔 ${dur(f[1])}`;
-      case "in": return `${dur(f[1])}后（一次）`;
-      case "at": return `${f[1]} ${f[2] || ""}（一次）`;
+      case "daily": return f.length === 2 && isClockStr(f[1]) ? `每天 ${f[1]}` : raw;
+      case "weekdays": return f.length === 2 && isClockStr(f[1]) ? `工作日 ${f[1]}` : raw;
+      case "weekly": {
+        if (f.length !== 3 || !isClockStr(f[2])) return raw;
+        const parts = f[1].toLowerCase().split(",").map((x) => x.trim()).filter(Boolean);
+        if (!parts.length || parts.some((d) => !WEEK_SET.has(d))) return raw;
+        return `每周${parts.map((d) => WEEK.find((w) => w[0] === d)[1]).join("、")} ${f[2]}`;
+      }
+      case "every": return f.length === 2 && /^(\d+(?:\.\d+)?)([mhs])$/.test(f[1]) ? `每隔 ${dur(f[1])}` : raw;
+      case "in": return f.length === 2 && /^(\d+(?:\.\d+)?)([mhs])$/.test(f[1]) ? `${dur(f[1])}后（一次）` : raw;
+      case "at": return f.length === 3 && isDateStr(f[1]) && isClockStr(f[2]) ? `${f[1]} ${f[2]}（一次）` : raw;
     }
-    return spec;
+    return raw;
   }
-  const pad2 = (n) => String(n).padStart(2, "0");
-  const localStamp = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-  // The spec the timer form describes, or an error to show.
-  function timerSpec(f) {
-    const mode = f.dataset.mode, clock = f.clock.value;
-    if (["daily", "weekdays", "weekly"].includes(mode) && !/^\d\d:\d\d$/.test(clock)) return { err: "选一个时间" };
-    if (mode === "daily") return { spec: `daily ${clock}` };
-    if (mode === "weekdays") return { spec: `weekdays ${clock}` };
+  // parseTimerSpec decodes a backend timer spec into visual schedule picker state.
+  // Any valid or legacy expression outside the 6 structured modes falls back to "custom".
+  function parseTimerSpec(spec, now = new Date()) {
+    const defAt = defaultAtParts(now);
+    const base = {
+      mode: "daily",
+      clock: "09:00",
+      days: ["mon"],
+      everyN: 2,
+      everyU: "h",
+      atDate: defAt.atDate,
+      atTime: defAt.atTime,
+      inN: 30,
+      inU: "m",
+      customSpec: "",
+    };
+    const raw = String(spec || "").trim();
+    if (!raw) return base;
+    const f = raw.split(/\s+/);
+    if (f.length === 2 && f[0] === "daily" && isClockStr(f[1])) {
+      return { ...base, mode: "daily", clock: f[1] };
+    }
+    if (f.length === 2 && f[0] === "weekdays" && isClockStr(f[1])) {
+      return { ...base, mode: "weekdays", clock: f[1] };
+    }
+    if (f.length === 3 && f[0] === "weekly" && isClockStr(f[2])) {
+      const tokens = f[1].toLowerCase().split(",").map((x) => x.trim());
+      if (tokens.length && tokens.every((d) => WEEK_SET.has(d))) {
+        const set = new Set(tokens);
+        const days = WEEK_ORDER.filter((d) => set.has(d));
+        return { ...base, mode: "weekly", days, clock: f[2] };
+      }
+    }
+    if (f.length === 2 && f[0] === "every") {
+      const m = /^([1-9]\d*)([mh])$/.exec(f[1]);
+      if (m) return { ...base, mode: "every", everyN: +m[1], everyU: m[2] };
+    }
+    if (f.length === 2 && f[0] === "in") {
+      const m = /^([1-9]\d*)([mh])$/.exec(f[1]);
+      if (m) return { ...base, mode: "in", inN: +m[1], inU: m[2] };
+    }
+    if (f.length === 3 && f[0] === "at" && isDateStr(f[1]) && isClockStr(f[2])) {
+      return { ...base, mode: "at", atDate: f[1], atTime: f[2] };
+    }
+    return { ...base, mode: "custom", customSpec: raw };
+  }
+  // buildTimerSpec serializes visual picker state into a backend-legal spec string.
+  function buildTimerSpec(state, opts = {}) {
+    const mode = state?.mode || "daily";
+    if (mode === "daily" || mode === "weekdays") {
+      const clock = String(state?.clock || "").trim();
+      if (!isClockStr(clock)) return { err: "请选择执行时间" };
+      return { spec: `${mode} ${clock}` };
+    }
     if (mode === "weekly") {
-      const days = [...f.querySelectorAll(".tm-days button.on")].map((b) => b.dataset.day);
-      return days.length ? { spec: `weekly ${days.join(",")} ${clock}` } : { err: "选至少一天" };
+      const clock = String(state?.clock || "").trim();
+      if (!isClockStr(clock)) return { err: "请选择执行时间" };
+      const picked = new Set((state?.days || []).map((d) => String(d).toLowerCase()).filter((d) => WEEK_SET.has(d)));
+      const days = WEEK_ORDER.filter((d) => picked.has(d));
+      if (!days.length) return { err: "请至少选择一天" };
+      return { spec: `weekly ${days.join(",")} ${clock}` };
     }
     if (mode === "every") {
-      const n = Math.floor(+f.every_n.value);
-      if (!(n >= 1)) return { err: "间隔至少 1" };
-      const u = f.every_u.value;
-      return { spec: u === "d" ? `every ${n * 24}h` : `every ${n}${u}` };
+      const rawN = state?.everyN;
+      const n = Number(rawN);
+      if (rawN === "" || rawN === null || rawN === undefined || !Number.isInteger(n) || n < 1) {
+        return { err: "间隔数值需为大于等于 1 的整数" };
+      }
+      const u = String(state?.everyU || "");
+      if (u === "m" || u === "h") return { spec: `every ${n}${u}` };
+      if (u === "d") return { spec: `every ${n * 24}h` };
+      return { err: "请选择时间单位" };
     }
-    const at = f.at.value;
-    if (!at) return { err: "选一个日期和时间" };
-    if (new Date(at) <= new Date()) return { err: "这个时间已经过去了" };
-    return { spec: `at ${at.replace("T", " ")}` };
+    if (mode === "in") {
+      const rawN = state?.inN;
+      const n = Number(rawN);
+      if (rawN === "" || rawN === null || rawN === undefined || !Number.isInteger(n) || n < 1) {
+        return { err: "延时数值需为大于等于 1 的整数" };
+      }
+      const u = String(state?.inU || "");
+      if (u !== "m" && u !== "h") return { err: "请选择时间单位" };
+      return { spec: `in ${n}${u}` };
+    }
+    if (mode === "at") {
+      const date = String(state?.atDate || "").trim();
+      const time = String(state?.atTime || "").trim();
+      if (!isDateStr(date)) return { err: "请选择有效日期" };
+      if (!isClockStr(time)) return { err: "请选择有效时间" };
+      if (opts.requireFuture) {
+        const now = opts.now || new Date();
+        if (new Date(`${date}T${time}`) <= now) return { err: "所选时间已过，请选择未来的时间" };
+      }
+      return { spec: `at ${date} ${time}` };
+    }
+    if (mode === "custom") {
+      const raw = String(state?.customSpec || "").trim();
+      if (!raw) return { err: "请输入调度表达式" };
+      return { spec: raw };
+    }
+    return { err: "不支持的调度模式" };
+  }
+  window.CollieTimers = { parseTimerSpec, buildTimerSpec, describeSpec };
+
+  function schedulePickerHTML(state, opts = {}) {
+    const s = state || parseTimerSpec("");
+    const modes = opts.allowCustom ? [...SCHED_MODES, ["custom", "自定义"]] : SCHED_MODES;
+    const daySet = new Set(s.days || ["mon"]);
+    return `<div class="tm-sched" data-sched-root data-mode="${esc(s.mode)}">
+      <div class="seg tm-mode">${modes.map(([m, l]) => `<button type="button" data-mode="${m}" class="${s.mode === m ? "on" : ""}">${l}</button>`).join("")}</div>
+      <div class="tm-sched-ctrl">
+        <div class="tm-days" data-show="weekly" ${s.mode === "weekly" ? "" : "hidden"}>${WEEK.map(([d, l]) => `<button type="button" data-day="${d}" class="${daySet.has(d) ? "on" : ""}">${l}</button>`).join("")}</div>
+        <div class="tm-clock-wrap" data-show="daily weekdays weekly" ${["daily", "weekdays", "weekly"].includes(s.mode) ? "" : "hidden"}>
+          <input type="time" name="clock" value="${esc(s.clock || "09:00")}">
+        </div>
+        <div class="tm-every" data-show="every" ${s.mode === "every" ? "" : "hidden"}>
+          <span class="tm-inline-txt">每隔</span>
+          <input type="number" name="every_n" min="1" step="1" value="${esc(s.everyN ?? 2)}">
+          <select name="every_u" data-title="时间单位"><option value="m" ${s.everyU === "m" ? "selected" : ""}>分钟</option><option value="h" ${s.everyU !== "m" ? "selected" : ""}>小时</option></select>
+        </div>
+        <div class="tm-at" data-show="at" ${s.mode === "at" ? "" : "hidden"}>
+          <input type="date" name="at_date" value="${esc(s.atDate || "")}">
+          <input type="time" name="at_time" value="${esc(s.atTime || "09:00")}">
+          <button type="button" class="chip-btn" data-at-quick="am">明早 9 点</button>
+          <button type="button" class="chip-btn" data-at-quick="eve">今晚 8 点</button>
+        </div>
+        <div class="tm-in" data-show="in" ${s.mode === "in" ? "" : "hidden"}>
+          <input type="number" name="in_n" min="1" step="1" value="${esc(s.inN ?? 30)}">
+          <select name="in_u" data-title="时间单位"><option value="m" ${s.inU !== "h" ? "selected" : ""}>分钟</option><option value="h" ${s.inU === "h" ? "selected" : ""}>小时</option></select>
+          <span class="tm-inline-txt">后执行一次</span>
+          <button type="button" class="chip-btn" data-in-quick="15|m">15 分钟</button>
+          <button type="button" class="chip-btn" data-in-quick="30|m">30 分钟</button>
+          <button type="button" class="chip-btn" data-in-quick="1|h">1 小时</button>
+        </div>
+        ${opts.allowCustom ? `<div class="tm-custom" data-show="custom" ${s.mode === "custom" ? "" : "hidden"}>
+          <input type="text" name="custom_spec" value="${esc(s.customSpec || "")}" placeholder="例如 daily 09:00、every 2h、in 30m" autocomplete="off" spellcheck="false">
+        </div>` : ""}
+      </div>
+    </div>`;
+  }
+  function readScheduleFromContainer(root, fallback) {
+    const base = fallback || parseTimerSpec("");
+    if (!root) return base;
+    const schedEl = root.querySelector?.("[data-sched-root]") || root;
+    const mode = schedEl?.dataset?.mode || root.dataset?.mode || base.mode || "daily";
+    const clockEl = root.clock || root.querySelector?.('input[name="clock"]');
+    const everyNEl = root.every_n || root.querySelector?.('input[name="every_n"]');
+    const everyUEl = root.every_u || root.querySelector?.('select[name="every_u"]');
+    const atDateEl = root.at_date || root.querySelector?.('input[name="at_date"]');
+    const atTimeEl = root.at_time || root.querySelector?.('input[name="at_time"]');
+    const inNEl = root.in_n || root.querySelector?.('input[name="in_n"]');
+    const inUEl = root.in_u || root.querySelector?.('select[name="in_u"]');
+    const customEl = root.custom_spec || root.querySelector?.('input[name="custom_spec"]');
+    const dayBtns = [...(root.querySelectorAll?.(".tm-days button") || [])];
+    const days = dayBtns.length
+      ? dayBtns.filter((b) => b.classList?.contains?.("on")).map((b) => b.dataset.day)
+      : (base.days || ["mon"]);
+    return {
+      mode,
+      clock: clockEl ? clockEl.value : base.clock,
+      days,
+      everyN: everyNEl ? everyNEl.value : base.everyN,
+      everyU: everyUEl ? everyUEl.value : base.everyU,
+      atDate: atDateEl ? atDateEl.value : base.atDate,
+      atTime: atTimeEl ? atTimeEl.value : base.atTime,
+      inN: inNEl ? inNEl.value : base.inN,
+      inU: inUEl ? inUEl.value : base.inU,
+      customSpec: customEl ? customEl.value : base.customSpec,
+    };
+  }
+  function syncScheduleVisibility(root, mode) {
+    if (!root) return;
+    const schedEl = root.querySelector?.("[data-sched-root]");
+    if (schedEl) schedEl.dataset.mode = mode;
+    if (root.dataset) root.dataset.mode = mode;
+    root.querySelectorAll?.(".tm-mode button").forEach((b) => b.classList.toggle("on", b.dataset.mode === mode));
+    root.querySelectorAll?.("[data-show]").forEach((el) => {
+      el.hidden = !String(el.dataset.show || "").split(" ").includes(mode);
+    });
+  }
+  function applyQuickAt(root, which) {
+    const now = new Date();
+    const d = new Date(now.getTime());
+    if (which === "am") {
+      d.setDate(d.getDate() + 1);
+      d.setHours(9, 0, 0, 0);
+    } else if (which === "eve") {
+      d.setHours(20, 0, 0, 0);
+      if (d <= now) d.setDate(d.getDate() + 1);
+    }
+    const dateStr = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    const timeStr = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    const dateEl = root.at_date || root.querySelector?.('input[name="at_date"]');
+    const timeEl = root.at_time || root.querySelector?.('input[name="at_time"]');
+    if (dateEl) dateEl.value = dateStr;
+    if (timeEl) timeEl.value = timeStr;
+  }
+  function applyQuickIn(root, specStr) {
+    const [n, u] = String(specStr || "").split("|");
+    const nEl = root.in_n || root.querySelector?.('input[name="in_n"]');
+    const uEl = root.in_u || root.querySelector?.('select[name="in_u"]');
+    if (nEl && n) nEl.value = n;
+    if (uEl && u) { uEl.value = u; syncPick(uEl); }
   }
   function syncTimerForm(f) {
-    const mode = f.dataset.mode;
-    f.querySelectorAll(".tm-mode button").forEach((b) => b.classList.toggle("on", b.dataset.mode === mode));
-    f.querySelectorAll("[data-show]").forEach((el) => { el.hidden = !el.dataset.show.split(" ").includes(mode); });
-    const r = timerSpec(f), target = f.target.selectedOptions[0]?.textContent || "Collie";
-    const sum = f.querySelector(".tm-sum");
-    sum.textContent = r.err ? r.err : `${describeSpec(r.spec)} · 交给 ${target.replace(/（.*）/, "")}`;
-    sum.classList.toggle("err", !!r.err);
+    if (!f) return;
+    const sched = readScheduleFromContainer(f);
+    syncScheduleVisibility(f, sched.mode);
+    const r = buildTimerSpec(sched, { requireFuture: true });
+    const target = f.target?.selectedOptions?.[0]?.textContent || "Collie";
+    const sum = f.querySelector?.(".tm-sum");
+    if (sum) {
+      sum.textContent = r.err ? r.err : `${describeSpec(r.spec)} · 交给 ${target.replace(/（.*）/, "")}`;
+      sum.classList?.toggle("err", !!r.err);
+    }
   }
 
   const hasValidTime = (t) => !!(t && !String(t).startsWith("0001-01-01") && !isNaN(new Date(t)));
-  function timerSpecPreview(spec) {
-    const raw = String(spec || "").trim();
-    if (!raw) return "支持：daily 09:00 · weekdays 09:00 · every 2h · in 30m";
-    const desc = describeSpec(raw);
-    return desc && desc !== raw ? `解析预览：${desc}` : "格式示例：daily 09:00 · weekdays 09:00 · every 2h · in 30m";
-  }
-  function getTimerDraft(t) {
-    const existing = timerDrafts.get(t.id);
-    if (existing && (existing.dirty || existing.saving || existing.error || existing.feedback)) return existing;
-    const fresh = { spec: t.spec || "", text: t.text || "", enabled: !!t.enabled, dirty: false, saving: false, error: "", feedback: "" };
-    timerDrafts.set(t.id, fresh);
-    return fresh;
-  }
-  function timerTextRows(text) {
-    const lines = String(text || "").split("\n");
-    const est = lines.reduce((n, l) => n + Math.max(1, Math.ceil(l.length / 42)), 0);
-    return Math.min(12, Math.max(3, est));
+  function isTimerModalOpen() {
+    return !!(timerModalId || $("#timer-edit-dlg")?.open);
   }
   function autoSizeTimerTextarea(ta) {
     if (!ta || !ta.style) return;
     ta.style.height = "auto";
-    if (ta.scrollHeight > 0) ta.style.height = `${Math.min(360, Math.max(84, ta.scrollHeight))}px`;
+    if (ta.scrollHeight > 0) ta.style.height = `${Math.min(320, Math.max(92, ta.scrollHeight))}px`;
   }
   function timersSig(ts) {
-    const drafts = [...timerDrafts.entries()].map(([id, d]) => [id, d.dirty, d.saving, d.error, d.feedback]);
     return JSON.stringify(ts.map((t) => [t.id, t.enabled, t.next_run, t.last_run, t.spec, t.text, t.target, t.thread, t.owner]))
-      + "|" + [...expandedTimerIDs].sort().join(",")
       + "|" + (endedTimersOpen ? "1" : "0")
-      + "|" + JSON.stringify(drafts)
       + "|" + sup.workers.filter((w) => !w.ended).map((w) => w.name).join(",");
   }
   function rerenderTimers() {
@@ -1031,37 +1223,94 @@
     body._timerSig = timersSig(timersData);
     body.innerHTML = timersHTML(timersData);
   }
-  function renderTimerEditStatus(formEl, draft) {
-    if (!formEl) return;
-    const saveBtn = formEl.querySelector("[data-timer-save]");
-    const cancelBtn = formEl.querySelector("[data-timer-cancel]");
+  function renderTimerModalStatus() {
+    const st = timerModalState;
+    const saveBtn = $("#tm-modal-save");
+    const cancelBtn = $("#tm-modal-cancel");
+    const delBtn = $("#tm-modal-del");
+    const msgEl = $("#tm-modal-msg");
     if (saveBtn) {
-      saveBtn.disabled = !!draft.saving;
-      saveBtn.textContent = draft.saving ? "保存中…" : "保存";
+      saveBtn.disabled = !!st?.saving;
+      saveBtn.textContent = st?.saving ? "保存中…" : "保存";
     }
-    if (cancelBtn) cancelBtn.disabled = !!draft.saving;
-    const msgEl = formEl.querySelector(".tm-edit-msg");
+    if (cancelBtn) cancelBtn.disabled = !!st?.saving;
+    if (delBtn) delBtn.disabled = !!st?.saving;
     if (msgEl) {
-      if (draft.error) {
+      if (st?.error) {
         msgEl.hidden = false;
         msgEl.className = "tm-edit-msg is-err";
-        msgEl.textContent = draft.error;
-      } else if (draft.feedback) {
-        msgEl.hidden = false;
-        msgEl.className = "tm-edit-msg is-ok";
-        msgEl.textContent = draft.feedback;
+        msgEl.textContent = st.error;
       } else {
         msgEl.hidden = true;
         msgEl.textContent = "";
       }
     }
   }
+  function syncTimerModalPreview() {
+    const st = timerModalState;
+    const prevEl = $("#tm-modal-preview");
+    if (!st || !prevEl) return;
+    const r = buildTimerSpec(st.sched, { requireFuture: false });
+    if (r.err) {
+      prevEl.textContent = r.err;
+      prevEl.className = "tm-sched-preview is-err";
+    } else {
+      prevEl.textContent = describeSpec(r.spec) || r.spec;
+      prevEl.className = "tm-sched-preview";
+    }
+  }
+  function openTimerModal(id) {
+    const t = timersData.find((x) => x.id === id);
+    const dlg = $("#timer-edit-dlg");
+    if (!t || !dlg) return;
+    const sched = parseTimerSpec(t.spec);
+    timerModalId = t.id;
+    timerModalState = {
+      id: t.id,
+      sched,
+      text: t.text || "",
+      enabled: !!t.enabled,
+      saving: false,
+      error: "",
+    };
+    const idEl = $("#tm-modal-id");
+    if (idEl) idEl.textContent = t.id;
+    const metaEl = $("#tm-modal-meta");
+    if (metaEl) {
+      metaEl.innerHTML = [
+        `<span><b>下次运行</b>${t.enabled && hasValidTime(t.next_run) ? esc(fullTime(t.next_run)) : "已暂停"}</span>`,
+        `<span><b>投递目标</b>${esc(t.target || "Collie")}</span>`,
+        `<span><b>归属</b>${t.owner === "you" ? "手动创建" : t.owner ? esc(t.owner) + " 创建" : "系统"}${t.thread ? ` · ${esc(t.thread)}` : ""}</span>`,
+        hasValidTime(t.last_run) ? `<span><b>上次运行</b>${esc(fullTime(t.last_run))}</span>` : "",
+      ].filter(Boolean).join("");
+    }
+    const pickerEl = $("#tm-modal-picker");
+    if (pickerEl) pickerEl.innerHTML = schedulePickerHTML(sched, { allowCustom: true });
+    const enBtn = $("#tm-modal-enable");
+    const enTxt = $("#tm-modal-enable-txt");
+    if (enBtn) enBtn.setAttribute("aria-checked", timerModalState.enabled ? "true" : "false");
+    if (enTxt) enTxt.textContent = timerModalState.enabled ? "启用中" : "已暂停";
+    const ta = $("#tm-modal-text");
+    if (ta) {
+      ta.value = timerModalState.text;
+      setTimeout(() => autoSizeTimerTextarea(ta));
+    }
+    syncTimerModalPreview();
+    renderTimerModalStatus();
+    if (!dlg.open) dlg.showModal();
+  }
+  function closeTimerModal(force = false) {
+    if (!force && timerModalState?.saving) return;
+    const dlg = $("#timer-edit-dlg");
+    timerModalId = "";
+    timerModalState = null;
+    if (dlg?.open) dlg.close();
+  }
 
   function timersHTML(ts) {
-    const soon = new Date(Date.now() + 60 * 60 * 1000); soon.setMinutes(0);
+    const initSched = parseTimerSpec("weekdays 09:00");
     setTimeout(() => {
       const f = $("#timer-form"); if (f) syncTimerForm(f);
-      $$(".tm-edit-textarea", $("#panel-body")).forEach(autoSizeTimerTextarea);
     });
     const clockIco = '<svg viewBox="0 0 24 24"><circle cx="12" cy="13" r="8"/><path d="M12 9v4.2l2.8 1.8M9.5 2h5"/></svg>';
     const chevIco = '<svg class="tm-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>';
@@ -1080,19 +1329,12 @@
           <span>常用模板：</span>
           <button type="button" class="tm-preset-btn" data-tm-preset="weekdays|09:00||检查各台电脑上进行中任务的进展，有卡住或报错的汇总告诉我">+ 工作日 09:00 晨间巡检</button>
           <button type="button" class="tm-preset-btn" data-tm-preset="every||2h|检查当前运行中的长耗时训练或构建任务是否正常，无异常则无需打扰">+ 每 2 小时检查长任务</button>
-          <button type="button" class="tm-preset-btn" data-tm-preset="once||30|提醒我查看刚才派发任务的最新进展与结果">+ 30 分钟后提醒跟进</button>
+          <button type="button" class="tm-preset-btn" data-tm-preset="in||30m|提醒我查看刚才派发任务的最新进展与结果">+ 30 分钟后提醒跟进</button>
         </div>
         <form class="form tm-form" id="timer-form" data-mode="weekdays">
-          <div class="tm-row"><span class="tm-lab">触发频率</span>
-            <div class="seg tm-mode">${[["daily", "每天"], ["weekdays", "工作日"], ["weekly", "每周"], ["every", "每隔"], ["once", "单次"]].map(([m, l]) => `<button type="button" data-mode="${m}">${l}</button>`).join("")}</div>
-          </div>
-          <div class="tm-row tm-when">
+          <div class="tm-row tm-sched-row">
             <span class="tm-lab">执行时间</span>
-            <div class="tm-days" data-show="weekly">${WEEK.map(([d, l], i) => `<button type="button" data-day="${d}" class="${i === 0 ? "on" : ""}">${l}</button>`).join("")}</div>
-            <input type="time" name="clock" value="09:00" data-show="daily weekdays weekly">
-            <span class="tm-every" data-show="every"><input type="number" name="every_n" min="1" value="2"><select name="every_u" data-title="时间单位"><option value="m">分钟</option><option value="h" selected>小时</option><option value="d">天</option></select></span>
-            <span class="tm-once" data-show="once"><input type="datetime-local" name="at" value="${localStamp(soon)}">
-              ${[["30 分钟后", 30], ["1 小时后", 60], ["明早 9 点", "am"]].map(([l, v]) => `<button type="button" class="chip-btn" data-at="${v}">${l}</button>`).join("")}</span>
+            ${schedulePickerHTML(initSched, { allowCustom: false })}
           </div>
           <label class="tm-text"><span class="tm-lab">指令内容</span><textarea name="text" rows="2" placeholder="例如：检查各个项目任务的进展，有卡住或需要我确认的汇总告诉我" required></textarea></label>
           <div class="tm-foot">
@@ -1111,13 +1353,11 @@
           const activeList = ts.filter((t) => t.enabled);
           const endedList = ts.filter((t) => !t.enabled);
           const rowHTML = (t) => {
-            const isOpen = expandedTimerIDs.has(t.id);
             const summaryText = String(t.text || "").replace(/\s+/g, " ").trim() || "（无内容）";
             const specLabel = describeSpec(t.spec) || t.spec || "未设置";
             const nextShort = t.enabled && hasValidTime(t.next_run) ? when(t.next_run) : "";
-            const draft = isOpen ? getTimerDraft(t) : null;
-            return `<li class="tm-item ${isOpen ? "is-open" : ""} ${t.enabled ? "" : "is-paused"}" data-timer-item="${esc(t.id)}">
-              <button type="button" class="tm-row-head" data-timer-toggle="${esc(t.id)}" aria-expanded="${isOpen ? "true" : "false"}">
+            return `<li class="tm-item ${t.enabled ? "" : "is-paused"}" data-timer-item="${esc(t.id)}">
+              <button type="button" class="tm-row-head" data-timer-open="${esc(t.id)}">
                 <span class="tm-dot ${t.enabled ? "is-on" : "is-off"}" aria-hidden="true"></span>
                 <span class="tm-spec-pill" title="${esc(t.spec)}">${esc(specLabel)}</span>
                 <span class="tm-summary-text">${esc(summaryText)}</span>
@@ -1126,42 +1366,6 @@
                   : `<span class="tm-state-tag is-paused">已暂停</span>`}</span>
                 ${chevIco}
               </button>
-              ${isOpen ? `<div class="tm-detail-body" data-timer-detail="${esc(t.id)}">
-                <div class="tm-info-strip">
-                  <span><b>下次运行</b>${t.enabled && hasValidTime(t.next_run) ? esc(fullTime(t.next_run)) : "已暂停"}</span>
-                  <span><b>投递目标</b>${esc(t.target || "Collie")}</span>
-                  <span><b>归属</b>${t.owner === "you" ? "手动创建" : t.owner ? esc(t.owner) + " 创建" : "系统"}${t.thread ? ` · ${esc(t.thread)}` : ""}</span>
-                  ${hasValidTime(t.last_run) ? `<span><b>上次运行</b>${esc(fullTime(t.last_run))}</span>` : ""}
-                  <span class="tm-info-id"><b>编号</b><code>${esc(t.id)}</code></span>
-                </div>
-                <form class="tm-edit-form" data-timer-edit="${esc(t.id)}" novalidate>
-                  <div class="tm-edit-top">
-                    <label class="tm-edit-field tm-edit-spec">
-                      <span>调度规则</span>
-                      <input type="text" name="spec" value="${esc(draft.spec)}" placeholder="如 daily 09:00、weekdays 09:00、every 2h、in 30m" autocomplete="off" spellcheck="false">
-                      <small class="tm-spec-preview">${esc(timerSpecPreview(draft.spec))}</small>
-                    </label>
-                    <div class="tm-edit-switch-wrap">
-                      <span class="tm-edit-switch-lab">启用状态</span>
-                      <div class="tm-edit-switch-ctrl">
-                        <button type="button" class="switch" role="switch" aria-checked="${draft.enabled ? "true" : "false"}" data-timer-enable-toggle="${esc(t.id)}" title="切换启用或暂停"></button>
-                        <span class="tm-edit-switch-txt">${draft.enabled ? "启用中" : "已暂停"}</span>
-                      </div>
-                    </div>
-                  </div>
-                  <label class="tm-edit-field">
-                    <span>任务内容</span>
-                    <textarea name="text" class="tm-edit-textarea" rows="${timerTextRows(draft.text)}" placeholder="输入到点要执行的提醒或巡检内容">${esc(draft.text)}</textarea>
-                  </label>
-                  <div class="tm-edit-msg ${draft.error ? "is-err" : draft.feedback ? "is-ok" : ""}" role="${draft.error ? "alert" : "status"}" ${draft.error || draft.feedback ? "" : "hidden"}>${esc(draft.error || draft.feedback)}</div>
-                  <div class="tm-edit-actions">
-                    <button type="button" class="btn ghost small danger-ghost" data-del-timer="${esc(t.id)}" ${draft.saving ? "disabled" : ""}>删除</button>
-                    <span class="grow"></span>
-                    <button type="button" class="btn ghost small" data-timer-cancel="${esc(t.id)}" ${draft.saving ? "disabled" : ""}>取消</button>
-                    <button type="submit" class="btn primary small" data-timer-save="${esc(t.id)}" ${draft.saving ? "disabled" : ""}>${draft.saving ? "保存中…" : "保存"}</button>
-                  </div>
-                </form>
-              </div>` : ""}
             </li>`;
           };
           let out = activeList.length ? `<ul class="tm-list">${activeList.map(rowHTML).join("")}</ul>` : "";
@@ -1172,43 +1376,11 @@
         })()}
       </div>`;
   }
-  // Timer form: mode, days, presets and quick times are buttons; everything re-describes the spec.
+  // Timer list & create form interactions
   $("#panel-body").addEventListener("click", (e) => {
-    const toggleRow = e.target.closest("[data-timer-toggle]");
-    if (toggleRow) {
-      const id = toggleRow.dataset.timerToggle;
-      if (expandedTimerIDs.has(id)) {
-        expandedTimerIDs.delete(id);
-      } else {
-        expandedTimerIDs.add(id);
-        const cur = timersData.find((x) => x.id === id);
-        if (cur && !timerDrafts.has(id)) getTimerDraft(cur);
-      }
-      rerenderTimers();
-      return;
-    }
-    const enableBtn = e.target.closest("[data-timer-enable-toggle]");
-    if (enableBtn) {
-      const id = enableBtn.dataset.timerEnableToggle;
-      const cur = timersData.find((x) => x.id === id) || { id };
-      const draft = getTimerDraft(cur);
-      draft.enabled = !draft.enabled;
-      draft.dirty = true;
-      draft.error = "";
-      draft.feedback = "";
-      enableBtn.setAttribute("aria-checked", draft.enabled ? "true" : "false");
-      const wrap = enableBtn.closest(".tm-edit-switch-ctrl");
-      const txt = wrap?.querySelector(".tm-edit-switch-txt");
-      if (txt) txt.textContent = draft.enabled ? "启用中" : "已暂停";
-      renderTimerEditStatus(enableBtn.closest(".tm-edit-form"), draft);
-      return;
-    }
-    const cancelBtn = e.target.closest("[data-timer-cancel]");
-    if (cancelBtn) {
-      const id = cancelBtn.dataset.timerCancel;
-      timerDrafts.delete(id);
-      expandedTimerIDs.delete(id);
-      rerenderTimers();
+    const openRow = e.target.closest("[data-timer-open]");
+    if (openRow) {
+      openTimerModal(openRow.dataset.timerOpen);
       return;
     }
     const presetBtn = e.target.closest("[data-tm-preset]");
@@ -1216,58 +1388,204 @@
       const f = $("#timer-form");
       if (!f) return;
       const [mode, clock, extra, text] = presetBtn.dataset.tmPreset.split("|");
-      f.dataset.mode = mode;
-      if (clock) f.clock.value = clock;
+      syncScheduleVisibility(f, mode);
+      if (clock && f.clock) f.clock.value = clock;
       if (mode === "every" && extra) {
-        const m = /^(\d+)([mhd])$/.exec(extra);
-        if (m) { f.every_n.value = m[1]; f.every_u.value = m[2]; syncPick(f.every_u); }
-      } else if (mode === "once" && extra) {
-        const d = new Date(Date.now() + (+extra || 30) * 60000);
-        f.at.value = localStamp(d);
+        const m = /^(\d+)([mh])$/.exec(extra);
+        if (m) {
+          if (f.every_n) f.every_n.value = m[1];
+          if (f.every_u) { f.every_u.value = m[2]; syncPick(f.every_u); }
+        }
+      } else if (mode === "in" && extra) {
+        const m = /^(\d+)([mh])$/.exec(extra);
+        if (m) {
+          if (f.in_n) f.in_n.value = m[1];
+          if (f.in_u) { f.in_u.value = m[2]; syncPick(f.in_u); }
+        }
       }
-      f.text.value = text || "";
+      if (f.text) f.text.value = text || "";
       syncTimerForm(f);
-      f.text.focus();
+      f.text?.focus();
       return;
     }
     const f = e.target.closest("#timer-form");
     if (!f) return;
     const b = e.target.closest("button[type=button]");
     if (!b) return;
-    if (b.dataset.mode) f.dataset.mode = b.dataset.mode;
-    if (b.dataset.day) {
-      b.classList.toggle("on");
-    }
-    if (b.dataset.at) {
-      let d = new Date();
-      if (b.dataset.at === "am") { d.setDate(d.getDate() + 1); d.setHours(9, 0, 0, 0); }
-      else d = new Date(d.getTime() + +b.dataset.at * 60000);
-      f.at.value = localStamp(d);
-    }
+    if (b.dataset.mode) syncScheduleVisibility(f, b.dataset.mode);
+    if (b.dataset.day) b.classList.toggle("on");
+    if (b.dataset.atQuick) applyQuickAt(f, b.dataset.atQuick);
+    if (b.dataset.inQuick) applyQuickIn(f, b.dataset.inQuick);
     syncTimerForm(f);
   });
   $("#panel-body").addEventListener("input", (e) => {
     const f = e.target.closest("#timer-form");
-    if (f) { syncTimerForm(f); return; }
-    const ef = e.target.closest(".tm-edit-form");
-    if (!ef) return;
-    const id = ef.dataset.timerEdit;
-    const cur = timersData.find((x) => x.id === id) || { id };
-    const draft = getTimerDraft(cur);
-    if (e.target.name === "spec") {
-      draft.spec = e.target.value;
-      const prev = ef.querySelector(".tm-spec-preview");
-      if (prev) prev.textContent = timerSpecPreview(draft.spec);
-    } else if (e.target.name === "text") {
-      draft.text = e.target.value;
-      autoSizeTimerTextarea(e.target);
-    }
-    draft.dirty = true;
-    draft.error = "";
-    draft.feedback = "";
-    renderTimerEditStatus(ef, draft);
+    if (f) syncTimerForm(f);
   });
-  $("#panel-body").addEventListener("change", (e) => { const f = e.target.closest("#timer-form"); if (f) syncTimerForm(f); });
+  $("#panel-body").addEventListener("change", (e) => {
+    const f = e.target.closest("#timer-form");
+    if (f) syncTimerForm(f);
+  });
+
+  // Timer edit modal interactions (backdrop click, Esc, visual picker, PATCH save, delete)
+  const timerDlg = $("#timer-edit-dlg");
+  const timerEditForm = $("#timer-edit-form");
+  timerDlg?.addEventListener("click", (e) => {
+    if (e.target === timerDlg) {
+      closeTimerModal();
+      return;
+    }
+    if (e.target.closest("[data-tm-close]")) {
+      closeTimerModal();
+      return;
+    }
+    if (e.target.closest("#tm-modal-enable") && timerModalState) {
+      timerModalState.enabled = !timerModalState.enabled;
+      timerModalState.error = "";
+      const enBtn = $("#tm-modal-enable");
+      const enTxt = $("#tm-modal-enable-txt");
+      if (enBtn) enBtn.setAttribute("aria-checked", timerModalState.enabled ? "true" : "false");
+      if (enTxt) enTxt.textContent = timerModalState.enabled ? "启用中" : "已暂停";
+      renderTimerModalStatus();
+      return;
+    }
+    if (e.target.closest("#tm-modal-del") && timerModalState && !timerModalState.saving) {
+      const id = timerModalState.id;
+      const cur = timersData.find((x) => x.id === id);
+      const label = cur ? (describeSpec(cur.spec) || cur.spec || id) : id;
+      if (typeof confirm === "function" && !confirm(`确认删除定时任务「${label}」？`)) return;
+      (async () => {
+        timerModalState.saving = true;
+        timerModalState.error = "";
+        renderTimerModalStatus();
+        try {
+          await api(`/api/super/timers/${encodeURIComponent(id)}/delete`, { method: "POST", body: {} });
+          timersData = timersData.filter((x) => x.id !== id);
+          sup.timers = timersData.filter((x) => x.enabled).length;
+          renderSide();
+          closeTimerModal(true);
+          toast("已删除定时任务");
+          rerenderTimers();
+        } catch (err) {
+          if (timerModalState) {
+            timerModalState.saving = false;
+            timerModalState.error = err.message || "删除失败";
+            renderTimerModalStatus();
+          }
+        }
+      })();
+      return;
+    }
+    const b = e.target.closest("#tm-modal-picker button[type=button]");
+    if (b && timerModalState) {
+      const pickerEl = $("#tm-modal-picker");
+      if (b.dataset.mode) {
+        const nextMode = b.dataset.mode;
+        if (nextMode === "custom" && timerModalState.sched.mode !== "custom") {
+          const built = buildTimerSpec(timerModalState.sched, { requireFuture: false });
+          if (built.spec) {
+            timerModalState.sched.customSpec = built.spec;
+            const cInp = pickerEl?.querySelector('input[name="custom_spec"]');
+            if (cInp) cInp.value = built.spec;
+          }
+        }
+        syncScheduleVisibility(pickerEl, nextMode);
+        timerModalState.sched = { ...readScheduleFromContainer(pickerEl, timerModalState.sched), mode: nextMode };
+      } else if (b.dataset.day) {
+        b.classList.toggle("on");
+        timerModalState.sched = readScheduleFromContainer(pickerEl, timerModalState.sched);
+      } else if (b.dataset.atQuick) {
+        applyQuickAt(pickerEl, b.dataset.atQuick);
+        timerModalState.sched = readScheduleFromContainer(pickerEl, timerModalState.sched);
+      } else if (b.dataset.inQuick) {
+        applyQuickIn(pickerEl, b.dataset.inQuick);
+        timerModalState.sched = readScheduleFromContainer(pickerEl, timerModalState.sched);
+      }
+      timerModalState.error = "";
+      syncTimerModalPreview();
+      renderTimerModalStatus();
+    }
+  });
+  timerDlg?.addEventListener("cancel", (e) => {
+    if (timerModalState?.saving) { e.preventDefault(); return; }
+    timerModalId = "";
+    timerModalState = null;
+  });
+  timerDlg?.addEventListener("close", () => {
+    timerModalId = "";
+    timerModalState = null;
+    if (view === "timers") rerenderTimers();
+  });
+  timerEditForm?.addEventListener("input", (e) => {
+    if (!timerModalState) return;
+    if (e.target.name === "text") {
+      timerModalState.text = e.target.value;
+      autoSizeTimerTextarea(e.target);
+    } else {
+      timerModalState.sched = readScheduleFromContainer($("#tm-modal-picker"), timerModalState.sched);
+      syncTimerModalPreview();
+    }
+    timerModalState.error = "";
+    renderTimerModalStatus();
+  });
+  timerEditForm?.addEventListener("change", (e) => {
+    if (!timerModalState || e.target.name === "text") return;
+    timerModalState.sched = readScheduleFromContainer($("#tm-modal-picker"), timerModalState.sched);
+    timerModalState.error = "";
+    syncTimerModalPreview();
+    renderTimerModalStatus();
+  });
+  timerEditForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!timerModalState || timerModalState.saving) return;
+    const pickerEl = $("#tm-modal-picker");
+    timerModalState.sched = readScheduleFromContainer(pickerEl, timerModalState.sched);
+    const ta = $("#tm-modal-text");
+    if (ta) timerModalState.text = ta.value;
+    const built = buildTimerSpec(timerModalState.sched, { requireFuture: false });
+    if (built.err) {
+      timerModalState.error = built.err;
+      syncTimerModalPreview();
+      renderTimerModalStatus();
+      return;
+    }
+    const cleanText = String(timerModalState.text || "").trim();
+    if (!cleanText) {
+      timerModalState.error = "请填写任务内容";
+      renderTimerModalStatus();
+      ta?.focus();
+      return;
+    }
+    const id = timerModalState.id;
+    timerModalState.saving = true;
+    timerModalState.error = "";
+    renderTimerModalStatus();
+    try {
+      const updated = await api(`/api/super/timers/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: {
+          spec: built.spec,
+          text: cleanText,
+          enabled: !!timerModalState.enabled,
+        },
+      });
+      const idx = timersData.findIndex((x) => x.id === id);
+      if (idx >= 0) timersData[idx] = updated;
+      else timersData.push(updated);
+      if (!updated.enabled) endedTimersOpen = true;
+      sup.timers = timersData.filter((x) => x.enabled).length;
+      renderSide();
+      closeTimerModal(true);
+      rerenderTimers();
+      toast("定时任务已保存");
+    } catch (err) {
+      if (timerModalState) {
+        timerModalState.saving = false;
+        timerModalState.error = err.message || "保存失败";
+        renderTimerModalStatus();
+      }
+    }
+  });
 
   function hooksHTML(r) {
     const base = location.origin + "/hooks/";
@@ -1503,57 +1821,12 @@
     const f = e.target;
     try {
       if (f.id === "timer-form") {
-        const r = timerSpec(f);
+        const r = buildTimerSpec(readScheduleFromContainer(f), { requireFuture: true });
         if (r.err) { toast(r.err, "attn"); return; }
         await api("/api/super/timers", { body: { spec: r.spec, text: f.text.value, target: f.target.value, owner: "you" } });
         toast(`已添加：${describeSpec(r.spec)}`);
         $("#panel-body")._timerSig = "";
         loadPanel("timers");
-      } else if (f.classList.contains("tm-edit-form")) {
-        const id = f.dataset.timerEdit;
-        const cur = timersData.find((x) => x.id === id) || { id };
-        const draft = getTimerDraft(cur);
-        if (draft.saving) return;
-        if (f.spec) draft.spec = f.spec.value;
-        if (f.text) draft.text = f.text.value;
-        draft.saving = true;
-        draft.error = "";
-        draft.feedback = "";
-        renderTimerEditStatus(f, draft);
-        try {
-          const updated = await api(`/api/super/timers/${encodeURIComponent(id)}`, {
-            method: "PATCH",
-            body: {
-              spec: String(draft.spec || "").trim(),
-              text: String(draft.text || "").trim(),
-              enabled: !!draft.enabled,
-            },
-          });
-          const idx = timersData.findIndex((x) => x.id === id);
-          if (idx >= 0) timersData[idx] = updated;
-          else timersData.push(updated);
-          if (!updated.enabled) endedTimersOpen = true;
-          sup.timers = timersData.filter((x) => x.enabled).length;
-          renderSide();
-          expandedTimerIDs.add(id);
-          timerDrafts.set(id, {
-            spec: updated.spec || "",
-            text: updated.text || "",
-            enabled: !!updated.enabled,
-            dirty: false,
-            saving: false,
-            error: "",
-            feedback: "已保存",
-          });
-          rerenderTimers();
-          toast("定时任务已保存");
-        } catch (err) {
-          draft.saving = false;
-          draft.dirty = true;
-          draft.error = err.message || "保存失败";
-          draft.feedback = "";
-          renderTimerEditStatus(f, draft);
-        }
       } else if (f.id === "mem-new-note-form") {
         let slug = f.slug.value.trim().replace(/\.md$/i, "");
         if (!slug) { toast("请填写文件名标识", "attn"); return; }
@@ -1901,8 +2174,7 @@
       if (typeof confirm === "function" && !confirm(`确认删除定时任务「${label}」？`)) return;
       try {
         await api(`/api/super/timers/${encodeURIComponent(id)}/delete`, { method: "POST", body: {} });
-        expandedTimerIDs.delete(id);
-        timerDrafts.delete(id);
+        if (timerModalId === id) closeTimerModal(true);
         toast("已删除定时任务");
         $("#panel-body")._timerSig = "";
         loadPanel("timers");
