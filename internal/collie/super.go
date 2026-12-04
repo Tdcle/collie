@@ -364,7 +364,7 @@ const maxReplyOptions = 6
 func cleanOptions(raw []string) []string {
 	var out []string
 	for _, s := range raw {
-		s = clip(oneLine(s), 80)
+		s = oneLine(s)
 		if s == "" || slices.Contains(out, s) {
 			continue
 		}

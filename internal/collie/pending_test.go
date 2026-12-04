@@ -1,11 +1,48 @@
 package collie
 
 import (
+	"encoding/json"
+	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestLongReplyOptionsRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	srv := &Server{home: dir}
+	sp, err := newSuper(srv, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sp.db.Close()
+	srv.sup = sp
+
+	const prefix = "把新方案发给「调研退化场景分割方向」更新协议与实验矩阵，并同步给"
+	want := []string{prefix + "负责数据标注的同事", prefix + "负责模型验证的同事"}
+	body, err := parseReply([]string{"--opt", want[0], "--opt", want[1], "请选择接收人"}, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, _ := sp.Reply(mainThread, body["text"].(string), "", body["options"].([]string), false)
+	pending := sp.pendingLocked(time.Now())
+	if len(pending) != 1 || !slices.Equal(pending[0].Options, want) {
+		t.Fatalf("pending options: got %#v, want %q", pending, want)
+	}
+
+	// The history endpoint flushes to SQLite and reads the persisted entries back.
+	rec := httptest.NewRecorder()
+	srv.superEarlier(rec, httptest.NewRequest("GET", "/api/super/earlier?before=e999", nil))
+	var history superView
+	if err := json.Unmarshal(rec.Body.Bytes(), &history); err != nil {
+		t.Fatal(err)
+	}
+	if len(history.Entries) != 1 || history.Entries[0].ID != e.ID || !slices.Equal(history.Entries[0].Options, want) {
+		t.Fatalf("unexpected history response: %s", rec.Body.String())
+	}
+}
 
 func TestParseReplyOptionsAndCheck(t *testing.T) {
 	body, err := parseReply([]string{"--re", "t42", "--opt", "停掉它", "--opt", "不用", "要不要先停掉服务？"}, nil, true)
