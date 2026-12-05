@@ -64,7 +64,7 @@
     try { hist = (await api("/api/history")).sessions || []; } catch { return; }
     hist = hist.concat(...await fromHubs("/api/history", "hist"));
     renderSide();
-    if (view === "collie") renderSuper();
+    if (view === "collie") scheduleSuperRender();
     if (view === "ext" && extCur?.startsWith("h:")) renderHistHead(extCur.slice(2));
   }
   const ago = (t) => {
@@ -97,11 +97,25 @@
     renderExtChips(h?.kind, h?.machine, null, canResume && !h?.hub, "h:" + hid);
   }
   async function openHist(hid) {
+    const gen = ++extStreamGen;
     const el = $("#x-thread");
     cancelThreadScrollPin(el);
-    resetEarlier(el, null, ""); el._msgs = null;
-    primeThread(el, "h:" + hid);
+    cancelScheduledThreadDraw(el);
+    cancelScheduledThreadScroll(el);
+    const key = "h:" + hid;
+    const same = el._threadKey === key && !!el._msgs && el.childElementCount > 0;
+    if (!same) {
+      el._threadKey = key;
+      resetEarlier(el, null, "");
+      el._msgs = null;
+      el._streaming = null;
+      el._pendingReset = false;
+      primeThread(el, key);
+    } else {
+      el._pendingReset = false;
+    }
     if (!hist.some((h) => h.id === hid)) await loadHistory();
+    if (gen !== extStreamGen || view !== "ext" || extCur !== key) return;
     renderHistHead(hid);
     const h = hist.find((x) => x.id === hid);
     if (!h) { el.innerHTML = ""; return; }
@@ -109,15 +123,15 @@
       const q = new URLSearchParams({ kind: h.kind, session: h.session, cwd: h.cwd });
       if (h.machine) q.set("machine", h.machine);
       const r = await api("/api/transcript?" + q);
-      if (view === "ext" && extCur === "h:" + hid) {
-        resetEarlier(el, (c) => `/api/transcript?${q}&before=${c}`, "h:" + hid);
+      if (gen === extStreamGen && view === "ext" && extCur === key) {
+        resetEarlier(el, (c) => `/api/transcript?${q}&before=${c}`, key);
         el._msgs = r.messages || []; el._liveEarlier = r.earlier || 0;
-        keepThread("h:" + hid, el._msgs);
-        el._redraw = () => { if (view === "ext" && extCur === "h:" + hid) drawThread(threadMsgs(el), el, "这个会话没有消息。"); };
+        keepThread(key, el._msgs);
+        el._redraw = () => { if (gen === extStreamGen && view === "ext" && extCur === key) drawThread(threadMsgs(el), el, "这个会话没有消息。"); };
         el._redraw();
       }
     } catch (err) {
-      if (view === "ext" && extCur === "h:" + hid) el.innerHTML = `<div class="thread-empty">${esc(err.message)}</div>`;
+      if (gen === extStreamGen && view === "ext" && extCur === key) el.innerHTML = `<div class="thread-empty">${esc(err.message)}</div>`;
     }
   }
   const RESUME = { claude: (s) => ["--resume", s], codex: (s) => ["resume", s], agy: (s) => ["--conversation", s] };
@@ -650,41 +664,67 @@
     const e = ext.find((x) => x.id === extCur);
     return e?.hub ? tagged(e.machine || "", e.hub) : e?.machine || "";
   });
-  function closeExt() { extStream?.close(); extStream = null; }
+  let extStreamGen = 0;
+  function closeExt() {
+    extStreamGen++;
+    extStream?.close();
+    extStream = null;
+    const el = $("#x-thread");
+    cancelScheduledThreadDraw(el);
+    cancelScheduledThreadScroll(el);
+  }
   async function openExt(id) {
     closeExt();
     extCur = id;
     if (id.startsWith("h:")) return openHist(id.slice(2));
+    const gen = ++extStreamGen;
     const el = $("#x-thread");
     cancelThreadScrollPin(el);
-    el._msgs = null;
-    el._streaming = null;
-    primeThread(el, "x:" + id);
-    resetEarlier(el, (c) => `/api/external/${encodeURIComponent(id)}/earlier?before=${c}`, "x:" + id);
+    const key = "x:" + id;
+    const same = el._threadKey === key && !!el._msgs && el.childElementCount > 0;
+    if (!same) {
+      el._threadKey = key;
+      el._msgs = null;
+      el._streaming = null;
+      el._pendingReset = false;
+      primeThread(el, key);
+    } else {
+      el._pendingReset = false;
+    }
+    resetEarlier(el, (c) => `/api/external/${encodeURIComponent(id)}/earlier?before=${c}`, key);
     extSoonN = 0;
     if (!ext.some((e) => e.id === id)) await loadExternal();
+    if (gen !== extStreamGen || view !== "ext" || extCur !== id) return;
     renderExtHead();
-    const mine = () => view === "ext" && extCur === id;
     // The stream drops when the hub restarts or the computer reconnects:
     // try again in a moment, keeping what is on screen.
     let tries = 0;
     const connect = () => {
+      if (gen !== extStreamGen || view !== "ext" || extCur !== id) return;
       const es = extStream = openES(`/api/external/${encodeURIComponent(id)}/chat`);
+      const mine = () => gen === extStreamGen && es === extStream && view === "ext" && extCur === id;
+      es.addEventListener("reset", () => {
+        if (!mine()) return;
+        el._pendingReset = true;
+        el._streaming = null;
+      });
       es.addEventListener("meta", (ev) => {
+        if (!mine()) return;
         tries = 0; extSoonN = 0;
         if (!ext.some((e) => e.id === id)) loadExternal();
-        if (mine() && !JSON.parse(ev.data).structured) el.innerHTML = `<div class="thread-empty">还没有找到这个会话的记录。</div>`;
+        if (!JSON.parse(ev.data).structured) el.innerHTML = `<div class="thread-empty">还没有找到这个会话的记录。</div>`;
       });
-      const show = (msgs) => { keepThread("x:" + id, msgs); if (mine()) { drawThread(msgs, el, "这个会话还没有消息。"); extWorking(); } };
-      el._redraw = () => show(threadMsgs(el));
+      const show = (msgs) => { keepThread(key, msgs); if (mine()) { drawThread(msgs, el, "这个会话还没有消息。"); extWorking(); } };
+      el._redraw = () => { if (mine()) show(threadMsgs(el)); };
       es.addEventListener("patch", (ev) => mine() && show(applyPatch(el, JSON.parse(ev.data))));
       es.addEventListener("streaming", (ev) => {
         if (!mine()) return;
         const d = JSON.parse(ev.data);
         el._streaming = d && d.text ? { text: d.text, phase: d.phase || "final_answer" } : null;
-        if (el._redraw) el._redraw();
+        scheduleThreadDraw(el, () => { if (mine() && el._redraw) el._redraw(); });
       });
       es.addEventListener("status", (ev) => {
+        if (!mine()) return;
         const st = JSON.parse(ev.data);
         if (!st.live || st.status !== "working") el._streaming = null;
         const cur = ext.find((x) => x.id === id);
@@ -693,16 +733,20 @@
           cur.status = st.status || "";
           if (typeof st.can_send === "boolean") cur.can_send = st.can_send;
           renderExt();
-          if (mine()) {
-            renderExtHead();
-            if (el._redraw) el._redraw();
-          }
+          renderExtHead();
+          scheduleThreadDraw(el, () => { if (mine() && el._redraw) el._redraw(); });
         }
       });
-      es.addEventListener("messages", (ev) => { el._msgs = null; el._older = null; show(JSON.parse(ev.data)); }); // an older computer
-      es.addEventListener("gone", () => { closeExt(); if (mine()) renderExtHead(true); });
+      es.addEventListener("messages", (ev) => {
+        if (!mine()) return;
+        el._pendingReset = false;
+        el._msgs = null;
+        el._older = null;
+        show(JSON.parse(ev.data));
+      }); // an older computer
+      es.addEventListener("gone", () => { if (!mine()) return; closeExt(); renderExtHead(true); });
       es.onerror = () => {
-        if (es.readyState !== EventSource.CLOSED || extStream !== es || !mine()) return;
+        if (es.readyState !== EventSource.CLOSED || !mine()) return;
         const curE = ext.find((x) => x.id === id);
         if (curE && !extOnline(curE)) {
           if (!el.querySelector(".msg")) {

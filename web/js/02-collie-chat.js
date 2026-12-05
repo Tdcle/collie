@@ -465,26 +465,55 @@
   let superPrimed = false;
   const seenSuperIds = new Set();
   const openSuperProcs = new Set();
-  let superStream = null; // { id, full, pos, timer }
+  let superRenderRAF = 0;
+  let superRenderQueued = false;
+  let superRenderPendingOpts = null;
 
-  function stepSuperStream() {
-    if (!superStream) return;
-    const step = Math.max(10, Math.ceil(superStream.full.length / 22));
-    let next = Math.min(superStream.full.length, superStream.pos + step);
-    // Avoid splitting UTF-16 surrogate pairs
-    if (next < superStream.full.length) {
-      const code = superStream.full.charCodeAt(next - 1);
-      if (code >= 0xD800 && code <= 0xDBFF) next++;
+  function cancelScheduledSuperRender() {
+    if (superRenderRAF && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(superRenderRAF);
     }
-    superStream.pos = next;
-    if (superStream.pos >= superStream.full.length) {
-      clearInterval(superStream.timer);
-      superStream = null;
+    superRenderRAF = 0;
+    superRenderQueued = false;
+    superRenderPendingOpts = null;
+  }
+
+  function scheduleSuperRender(opts) {
+    if (opts && typeof opts === "object") {
+      superRenderPendingOpts = {
+        forceDom: !!(superRenderPendingOpts?.forceDom || opts.forceDom),
+        onRouteEnter: !!(superRenderPendingOpts?.onRouteEnter || opts.onRouteEnter),
+        scrollBottom: !!(superRenderPendingOpts?.scrollBottom || opts.scrollBottom),
+      };
     }
-    if (view === "collie") renderSuper();
+    if (typeof requestAnimationFrame !== "function") {
+      const o = superRenderPendingOpts;
+      superRenderPendingOpts = null;
+      if (view === "collie") renderSuper(o);
+      return;
+    }
+    if (superRenderQueued) return;
+    superRenderQueued = true;
+    const id = requestAnimationFrame(() => {
+      superRenderRAF = 0;
+      superRenderQueued = false;
+      const o = superRenderPendingOpts;
+      superRenderPendingOpts = null;
+      if (view === "collie") renderSuper(o);
+    });
+    if (superRenderQueued) superRenderRAF = id;
   }
 
   function renderSuper(force) {
+    const queuedOpts = superRenderPendingOpts;
+    cancelScheduledSuperRender();
+    const rawOpts = typeof force === "object" && force
+      ? force
+      : { forceDom: !!force, scrollBottom: !!force };
+    const forceDom = !!(rawOpts.forceDom || queuedOpts?.forceDom);
+    const onRouteEnter = !!(rawOpts.onRouteEnter || queuedOpts?.onRouteEnter);
+    const scrollBottom = !!(rawOpts.scrollBottom || queuedOpts?.scrollBottom);
+
     const r = sup.router || {};
     let newestCollieId = "";
     if (!superPrimed && sup.entries.length) {
@@ -499,15 +528,6 @@
         }
       }
       if (newestCollie?.id) newestCollieId = newestCollie.id;
-      if (newestCollie && view === "collie" && (newestCollie.text || "").length > 16 && typeof window.requestAnimationFrame === "function") {
-        if (superStream?.timer) clearInterval(superStream.timer);
-        superStream = {
-          id: newestCollie.id,
-          full: newestCollie.text,
-          pos: Math.min(newestCollie.text.length, 12),
-          timer: setInterval(stepSuperStream, 28),
-        };
-      }
     }
     $("#router-kind").textContent = KIND_LABEL[r.kind] || r.kind || "claude";
     const whereEl = $("#router-where"), whereSep = $("#router-where-sep");
@@ -561,10 +581,12 @@
     const scroller = box.parentElement;
     bindSuperScrollGuard();
     const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
-    const preAnchor = (!atBottom && !force) ? captureSuperAnchor(box, scroller) : null;
+    const preAnchor = (!atBottom && !forceDom && !scrollBottom && !onRouteEnter) ? captureSuperAnchor(box, scroller) : null;
     const crewChanged = crewHTML !== prevCrewSig;
-    prevCrewSig = crewHTML;
-    $("#crew").innerHTML = crewHTML;
+    if (crewChanged) {
+      prevCrewSig = crewHTML;
+      $("#crew").innerHTML = crewHTML;
+    }
     let html = "", prevRole = "";
     if (!sup.entries.length && !pendingSays.length) {
       html = `<div class="hello"><img src="/icon.svg" alt="">
@@ -697,11 +719,9 @@
 
       const renderCollieSay = (e, ei, cont, inDrawer = false) => {
         const at = +new Date(e.at) || 0;
-        const isStreamingThis = Boolean(superStream && superStream.id === e.id && superStream.pos < superStream.full.length);
-        const shownText = isStreamingThis ? superStream.full.slice(0, superStream.pos) : e.text;
-        const rendered = md(shownText);
-        const tailExtras = isStreamingThis ? "" : `${imagesIn(e.text)}${artifactsIn(e.text, rendered)}${replyOpts(e, ei)}${msgActs(e, at)}`;
-        const resHTML = `<div class="say${cont ? " cont" : ""}${inDrawer ? " in-proc" : ""}"><span class="avatar">${cont ? "" : `<img src="/icon.svg" alt="">`}</span><div class="msg assistant${isStreamingThis ? " streaming" : ""}" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${quote(e)}${rendered}${tailExtras}</div></div>`;
+        const rendered = md(e.text);
+        const tailExtras = `${imagesIn(e.text)}${artifactsIn(e.text, rendered)}${replyOpts(e, ei)}${msgActs(e, at)}`;
+        const resHTML = `<div class="say${cont ? " cont" : ""}${inDrawer ? " in-proc" : ""}"><span class="avatar">${cont ? "" : `<img src="/icon.svg" alt="">`}</span><div class="msg assistant" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${quote(e)}${rendered}${tailExtras}</div></div>`;
         sinceUser++; lastEvent = ""; lastCollie = e.id; sinceCollie = 0;
         return resHTML;
       };
@@ -961,7 +981,7 @@
     if (olderBusy) html = `<div class="earlier-row">加载中…</div>` + html;
     const activeInline = activeInlineDecisionInput(box);
     let preservedActiveInline = false;
-    if (html !== superSig || force) {
+    if (html !== superSig || forceDom) {
       superSig = html;
       if (activeInline && patchSuperAroundActiveInline(box, scroller, html, activeInline)) {
         preservedActiveInline = true;
@@ -972,7 +992,7 @@
       if (flashEntry.until > Date.now() && flashEntry.id) {
         box.querySelector(`.msg[data-id="${CSS.escape(flashEntry.id)}"]`)?.classList.add("flash");
       }
-    } else if (!crewChanged) {
+    } else if (!crewChanged && !onRouteEnter && !scrollBottom) {
       return;
     }
     if (preservedActiveInline || (activeInline && openInlineDecisionId === activeInline.dataset?.inlineInput)) {
@@ -985,12 +1005,12 @@
       markSuperProgScroll(120);
       scroller.scrollTop = pendingScrollRestore.top;
       pendingScrollRestore = null;
-    } else if ((atBottom && !jumping) || force) {
+    } else if ((atBottom && !jumping) || scrollBottom || (onRouteEnter && !jumping)) {
       // Smart tall-reply scroll: when a new Collie reply is taller than the viewport
       // while the reader was at the bottom, bring the top of the reply into view
       // instead of yanking past the opening conclusion.
       let handledTallReply = false;
-      if (!force && newestCollieId && scroller.clientHeight > 0
+      if (!scrollBottom && newestCollieId && scroller.clientHeight > 0
         && typeof box.querySelector === "function"
         && typeof scroller.getBoundingClientRect === "function") {
         const tailEl = box.querySelector(`.msg[data-id="${CSS.escape(newestCollieId)}"]`);
@@ -1044,9 +1064,9 @@
     let a = null;
     try { const r = await api(paneURL(pane, "ask")); a = r.asking ? r.approval : null; } catch { a = prev?.a || null; }
     superAsks.set(pane, { at: Date.now(), a });
-    if (JSON.stringify(a) !== JSON.stringify(prev?.a ?? null) && view === "collie") renderSuper();
+    if (JSON.stringify(a) !== JSON.stringify(prev?.a ?? null) && view === "collie") scheduleSuperRender();
   }
-  setInterval(() => { if (view === "collie" && state.agents.some((x) => x.status === "blocked")) renderSuper(); }, 4000);
+  setInterval(() => { if (view === "collie" && state.agents.some((x) => x.status === "blocked")) scheduleSuperRender(); }, 4000);
   function superAskHTML(a, agent) {
     const { q, blocks } = readDialog(a.question);
     const body = blocks.map((b) => b.code ? `<pre class="ctx-code">${esc(b.text)}</pre>` : `<p>${esc(b.text)}</p>`).join("");
@@ -1506,7 +1526,7 @@
     saveOutbox();
     renderSide();
     pendingScrollRestore = null;
-    renderSuper(true);
+    renderSuper({ scrollBottom: true });
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 30000);
     try {

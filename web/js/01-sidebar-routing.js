@@ -393,23 +393,29 @@
     renderSide();
     const saved = scrollByRoute.get(routeKeyFor(next, id));
     pendingScrollRestore = saved && !saved.atBottom ? { key: routeKeyFor(next, id), top: saved.top, until: Date.now() + 1200 } : null;
-    if (next === "collie") { renderSuper(true); renderTarget(true); if (!narrow()) $("#super-input").focus(); }
+    if (next === "collie") { renderSuper({ onRouteEnter: true }); renderTarget(true); if (!narrow()) $("#super-input").focus(); }
     if (PANEL_VIEWS.has(next)) openPanel(next);
     if (next === "devices") openDevices();
     if (next === "ext") openExt(id);
     if (next === "file") openWideFile(hQuery?.get("path") || "", hQuery?.get("machine") || "");
     if (next === "pane") {
       $("#gone").hidden = true;
-      resetChat();
+      const th = $("#thread");
+      if (!(th._threadKey === "p:" + id && th._msgs && th.childElementCount > 0)) {
+        resetChat();
+      }
       renderHead();
       openStream();
       if (!narrow()) $("#input").focus();
     }
     booted = true;
     requestAnimationFrame(() => {
-      if (pendingScrollRestore && pendingScrollRestore.key === routeKeyFor(view, view === "ext" ? extCur : current)) {
-        const sc = viewScroller(view);
+      const sc = viewScroller(view);
+      const curKey = routeKeyFor(view, view === "ext" ? extCur : current);
+      if (pendingScrollRestore && pendingScrollRestore.key === curKey) {
         if (sc) sc.scrollTop = pendingScrollRestore.top;
+      } else if (saved?.atBottom && (view === "pane" || view === "ext") && sc && sc.scrollHeight > sc.clientHeight) {
+        sc.scrollTop = sc.scrollHeight;
       }
       syncAllJumpBtns();
     });

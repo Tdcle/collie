@@ -155,12 +155,74 @@
 
   // ───────────────────────────── one agent: pure chat stream
   let stream = null;
+  let paneStreamGen = 0;
   function openStream() {
     $("#viewer").dataset.mode = "chat";
     $("#detail").classList.add("chat-mode");
     openChat(current);
   }
-  function closeStream() { stream?.close(); stream = null; }
+  function closeStream() {
+    paneStreamGen++;
+    stream?.close();
+    stream = null;
+    const th = $("#thread");
+    cancelScheduledThreadDraw(th);
+    cancelScheduledThreadScroll(th);
+  }
+
+  function cancelScheduledThreadDraw(el) {
+    if (!el) return;
+    if (el._drawRAF && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(el._drawRAF);
+    }
+    el._drawRAF = 0;
+    el._drawQueued = false;
+    el._drawFn = null;
+  }
+  function scheduleThreadDraw(el, fn) {
+    if (!el || typeof fn !== "function") return;
+    el._drawFn = fn;
+    if (typeof requestAnimationFrame !== "function") {
+      const run = el._drawFn;
+      el._drawFn = null;
+      run();
+      return;
+    }
+    if (el._drawQueued) return;
+    el._drawQueued = true;
+    const id = requestAnimationFrame(() => {
+      el._drawRAF = 0;
+      el._drawQueued = false;
+      const run = el._drawFn;
+      el._drawFn = null;
+      if (run) run();
+    });
+    if (el._drawQueued) el._drawRAF = id;
+  }
+  function cancelScheduledThreadScroll(el) {
+    if (!el) return;
+    if (el._scrollRAF && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(el._scrollRAF);
+    }
+    el._scrollRAF = 0;
+    el._scrollQueued = false;
+  }
+  function scheduleThreadScroll(el, was) {
+    if (!el) return;
+    if (!was) { syncAllJumpBtns(); return; }
+    if (typeof requestAnimationFrame !== "function") {
+      stick(el, true);
+      return;
+    }
+    if (el._scrollQueued) return;
+    el._scrollQueued = true;
+    const id = requestAnimationFrame(() => {
+      el._scrollRAF = 0;
+      el._scrollQueued = false;
+      stick(el, true);
+    });
+    if (el._scrollQueued) el._scrollRAF = id;
+  }
 
   // ───────────────────────────── one agent: conversation
   let showRaw = false;
@@ -168,28 +230,56 @@
     showWorkerContext({});
     const th = $("#thread");
     cancelThreadScrollPin(th);
+    cancelScheduledThreadDraw(th);
+    cancelScheduledThreadScroll(th);
     th.innerHTML = "";
     th.classList.remove("asking");
     $("#live").hidden = true;
     $("#live").innerHTML = "";
+    $("#live")._html = "";
+    th._threadKey = "";
+    th._pendingReset = false;
     th._earlierIdentity = "";
     th._sig = ""; th._msgs = null; th._pending = null; th._streaming = null; th._blocks = null; th._older = null; showRaw = false;
   }
+  function markPendingChatReset(th) {
+    if (!th) return;
+    th._pendingReset = true;
+    th._streaming = null;
+    showWorkerContext({});
+  }
   function openChat(id) {
-    stream = openES(paneURL(id, "chat"));
-    const alive = () => id === current && view === "pane";
-    stream.addEventListener("reset", () => alive() && resetChat());
+    const gen = ++paneStreamGen;
+    const es = openES(paneURL(id, "chat"));
+    stream = es;
+    const alive = () => gen === paneStreamGen && es === stream && id === current && view === "pane";
     const th = $("#thread");
-    resetEarlier(th, (c) => paneURL(id, "earlier") + "?before=" + c, "p:" + id);
+    const key = "p:" + id;
+    const keepExisting = th._threadKey === key && !!th._msgs && th.childElementCount > 0;
+    th._threadKey = key;
+    th._pendingReset = false;
+    if (!keepExisting) th._streaming = null;
+    es.addEventListener("reset", () => alive() && markPendingChatReset(th));
+    resetEarlier(th, (c) => paneURL(id, "earlier") + "?before=" + c, key);
     th._redraw = () => alive() && drawThread(threadMsgs(th));
-    if (!th._msgs) primeThread(th, "p:" + id);
-    const showPane = (msgs) => { keepThread("p:" + id, msgs); drawThread(msgs); };
-    stream.addEventListener("patch", (e) => alive() && showPane(applyPatch(th, JSON.parse(e.data))));
-    stream.addEventListener("messages", (e) => alive() && drawThread(JSON.parse(e.data)));
-    stream.addEventListener("log", (e) => alive() && drawFallback(JSON.parse(e.data).text));
-    stream.addEventListener("live", (e) => alive() && drawLive(JSON.parse(e.data)));
-    stream.addEventListener("gone", () => { if (alive()) { showWorkerContext({}); $("#gone").hidden = false; closeStream(); } });
-    stream.onerror = () => { if (alive()) showWorkerContext({}); };
+    if (!keepExisting && !th._msgs) primeThread(th, key);
+    const showPane = (msgs) => { keepThread(key, msgs); drawThread(msgs); };
+    es.addEventListener("patch", (e) => alive() && showPane(applyPatch(th, JSON.parse(e.data))));
+    es.addEventListener("messages", (e) => {
+      if (!alive()) return;
+      th._pendingReset = false;
+      th._msgs = null;
+      th._older = null;
+      drawThread(JSON.parse(e.data));
+    });
+    es.addEventListener("log", (e) => {
+      if (!alive()) return;
+      th._pendingReset = false;
+      drawFallback(JSON.parse(e.data).text);
+    });
+    es.addEventListener("live", (e) => alive() && drawLive(JSON.parse(e.data)));
+    es.addEventListener("gone", () => { if (alive()) { th._pendingReset = false; showWorkerContext({}); $("#gone").hidden = false; closeStream(); } });
+    es.onerror = () => { if (alive()) showWorkerContext({}); };
   }
   // Threads on a .viewer.chatbg scroll the viewer around them.
   const scroller = (el) => el.closest(".viewer.chatbg") || el;
@@ -421,8 +511,10 @@
   // from === base and carries the whole view; later ones replace the
   // messages from position `from` on, and `base` moves when old ones fall off.
   function applyPatch(el, p) {
+    const resetPending = !!el._pendingReset;
+    if (resetPending) el._pendingReset = false;
     let list = el._msgs, base = el._base;
-    if (!list || p.from === p.base || p.from < base || p.from > base + list.length) {
+    if (!list || resetPending || p.from === p.base || p.from < base || p.from > base + list.length) {
       // On full-view reconnect of the same transcript, preserve already-loaded _older
       // pages when the new window continues or overlaps the previous live window.
       const prevFirst = list?.[0];
@@ -630,6 +722,8 @@
   }
 
   function drawThread(msgs, el = $("#thread"), empty = "还没有对话。发一条消息开始吧。") {
+    cancelScheduledThreadDraw(el);
+    cancelScheduledThreadScroll(el);
     // Just opened: start at the latest message; never stick to bottom during loadEarlier().
     const was = !el._loadingEarlier && !el._restoringEarlier && (el._fresh || nearBottom(el) || !el.childElementCount);
     if (msgs.length) el._fresh = false;
@@ -861,10 +955,8 @@
     if (th) {
       th._streaming = nextText ? { text: nextText, phase: nextPhase } : null;
     }
-    if (prevLiveSt !== l.status || prevStream !== nextStream) {
-      if (prevLiveSt !== l.status) syncComposerBtn($("#composer"));
-      if (th?._redraw) th._redraw();
-    }
+    const needRedraw = prevLiveSt !== l.status || prevStream !== nextStream;
+    if (prevLiveSt !== l.status) syncComposerBtn($("#composer"));
     $("#thread").classList.toggle("asking", l.status === "blocked" && !!l.approval);
     const box = $("#live");
     const was = nearBottom(th);
@@ -877,7 +969,8 @@
     }
     // Live updates arrive every second (the agent's clock ticks); redrawing
     // an unchanged card would replay its entrance and make it jump.
-    if (html !== box._html) {
+    const liveCardChanged = html !== box._html;
+    if (liveCardChanged) {
       box._html = html;
       box.innerHTML = html;
     }
@@ -885,7 +978,13 @@
     const meta = box.querySelector(".live-working .meta");
     if (meta && meta.textContent !== (l.meta || "")) meta.textContent = l.meta || "";
     box.hidden = !html;
-    stick(th, was);
+    if (needRedraw) {
+      scheduleThreadDraw(th, () => {
+        if (th._redraw) th._redraw();
+      });
+    } else if (liveCardChanged && was) {
+      scheduleThreadScroll(th, true);
+    }
   }
 
   // Terminal dialogs arrive hard-wrapped at the terminal's width. Rebuild the

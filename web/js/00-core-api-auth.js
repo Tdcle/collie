@@ -423,7 +423,7 @@
         if (changed) {
           renderSide();
           if (view === "pane") renderHead();
-          if (view === "collie") renderSuper();
+          if (view === "collie") scheduleSuperRender();
         }
         loadExternal();
       } finally {
@@ -486,18 +486,18 @@
       state = next;
       renderSide();
       if (view === "pane") renderHead();
-      if (view === "collie") renderSuper();
+      if (view === "collie") scheduleSuperRender();
     });
     ev.onopen = () => {
       if (ev !== liveEv) return;
       lastSSEActivityAt = Date.now();
       $("#conn").className = "conn on";
-      if (view === "collie") renderSuper();
+      if (view === "collie") scheduleSuperRender();
     };
     ev.onerror = async () => {
       if (ev !== liveEv) return;
       $("#conn").className = "conn off";
-      if (view === "collie") renderSuper();
+      if (view === "collie") scheduleSuperRender();
       try { await api("/api/session"); } catch {}
       // A restart can answer with an error status, which closes the stream
       // for good; open a new one or the page silently goes stale.
