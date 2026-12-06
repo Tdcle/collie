@@ -111,7 +111,7 @@ func (sp *Super) pendingForThreadLocked(thread string, now time.Time) []PendingI
 				resolved = true
 				break
 			}
-			if inReplyChain(reID, e.ID, parentOf) || inReplyChain(e.ID, reID, parentOf) {
+			if inReplyChain(reID, e.ID, parentOf) {
 				if eTopic == "" {
 					resolved = true
 					break

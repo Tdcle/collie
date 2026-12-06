@@ -181,3 +181,24 @@ func TestFeishuCardSanitizeHeaderHierarchyAndExternalBypass(t *testing.T) {
 		t.Fatalf("when looking=false, all notices should survive: got %d", len(keptAway))
 	}
 }
+
+func TestPendingUpstreamQuote(t *testing.T) {
+	_, sp, _ := newMockHerdrEnv(t, nil)
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	root := sp.addEntryLocked("collie", mainThread, "background", "", "")
+	card := sp.addEntryReLocked("collie", mainThread, "confirm?", "", "", &Quote{Entry: root.ID})
+	card.Check = true
+	userReply := func(id string) {
+		u := sp.addEntryReLocked("user", mainThread, "reply", "", "", &Quote{Entry: id})
+		sp.resolvePendingOnUserMessageLocked(u)
+	}
+	userReply(root.ID)
+	if got := sp.pendingLocked(time.Now()); len(got) != 1 || got[0].ID != card.ID {
+		t.Fatalf("quoting background hid child: %#v", got)
+	}
+	userReply(card.ID)
+	if got := sp.pendingLocked(time.Now()); len(got) != 0 || card.Pick == nil {
+		t.Fatalf("direct reply left pending: %#v", got)
+	}
+}
