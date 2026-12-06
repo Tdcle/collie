@@ -784,7 +784,12 @@
     }
     const st = $("#router-status");
     const connected = liveEv?.readyState === EventSource.OPEN;
-    const showLive = connected && !r.replied && ["working", "starting", "dreaming"].includes(r.status);
+    const hasChatEntries = Array.isArray(r.chat_entries);
+    const chatEntryIds = hasChatEntries ? new Set(r.chat_entries) : null;
+    const showLive = connected && !r.replied && (
+      r.status === "starting" || r.status === "dreaming" ||
+      (r.status === "working" && (!hasChatEntries || r.chat_entries.length > 0))
+    );
     st.className = "status " + collieDot(r.status);
     syncComposerBtn($("#super-composer"));
     st.innerHTML = `<span class="dot ${esc(collieDot(r.status))}"></span>${esc(r.replied ? "在收尾" : collieStatus(r.status))}`;
@@ -943,7 +948,15 @@
         if (q.entry) lastQuoted = q.entry;
         const pane = q.worker && paneOf(q.worker), past = q.worker && !pane ? workerHist(q.worker, e.at) : null;
         const attr = q.entry ? `href="#" data-goto="${esc(q.entry)}"` : pane ? `href="#/p/${encodeURIComponent(pane)}"` : past ? `href="#/h/${encodeURIComponent(past.id)}"` : "";
-        return `<a class="re" ${attr} title="${esc(q.text)}"><span class="re-who">${esc(q.who)}</span>${esc(plainLine(q.text))}</a>`;
+        let qText = String(q.text || "");
+        if (q.who === "你") {
+          const m = qText.match(/^(?:([\s\S]*)\r?\n)?附件：\r?\n[\s\S]*$/);
+          if (m) {
+            const head = (m[1] || "").trimEnd();
+            qText = head ? `${head} 📎` : "📎";
+          }
+        }
+        return `<a class="re" ${attr} title="${esc(qText)}"><span class="re-who">${esc(q.who)}</span>${esc(plainLine(qText))}</a>`;
       };
       const EV_BADGE = { spawn: "派出", done: "回报", blocked: "待确认", error: "异常" };
       // Sync user-expanded collie-proc drawers currently in DOM before rebuilding
@@ -1146,7 +1159,7 @@
           else if (e.phase || e.client_id || delivery) {
             receipt = delivery === "delivered" ? "已交给 Collie" : delivery === "ignored" ? "已停止投递" : "Hub 已收件";
             if (delivery === "queued") receipt += sup.paused ? " · 已暂停投递" : " · 排队中";
-            if (connected && delivery === "delivered" && e.id === waitingID && r.alive && !r.replied) receipt += " · 等待回复";
+            if (connected && delivery === "delivered" && e.id === waitingID && (!chatEntryIds || chatEntryIds.has(e.id)) && r.alive && !r.replied) receipt += " · 等待回复";
             if (!connected) receipt += " · 等待同步";
           }
           html += `<div class="mine"><div class="msg user" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${quote(e)}${userText(e.text, "s:" + (e.id || vi))}</div>${receipt ? `<small class="send-state">${receipt}</small>` : ""}${mineActs(e, at)}</div>`;
@@ -1215,15 +1228,17 @@
     // Everything waiting on the human, in one place, answerable right here.
     const needs = isDetached ? [] : state.agents.filter((a) => a.status === "blocked");
     if (needs.length) {
-      html += `<div class="needs">` + needs.map((a) => {
+      const needCards = needs.map((a) => {
         const got = superAsks.get(a.pane_id);
         if (!got || Date.now() - got.at > 4000) loadSuperAsk(a.pane_id);
         if (got?.a) return superAskHTML(got.a, a);
+        if (got?.ok) return "";
         return `<a class="need" href="#/p/${encodeURIComponent(a.pane_id)}">
         <span class="dot blocked"></span>
         <span class="body"><div class="name">${esc(title(a))} 等你确认</div><div class="sub">${esc(a.name === ROUTER ? "它停在一个对话框上，处理后才能继续" : (KIND_LABEL[a.kind] || a.kind) + " · " + tilde(a.cwd))}</div></span>
         <span class="go">处理 →</span></a>`;
-      }).join("") + `</div>`;
+      }).filter(Boolean);
+      if (needCards.length) html += `<div class="needs">${needCards.join("")}</div>`;
     }
     renderPendingBar();
     if (olderBusy) {
@@ -1318,16 +1333,23 @@
   }
   $("#super-thread")._loadMore = () => canLoadOlder() && !olderBusy && !olderFailed && !jumpBusy && Date.now() > jumpScrollUntil && loadOlder(true);
 
-  // The dialogs agents are stuck on, read from their screens (pane → {at, a}).
+  // The dialogs agents are stuck on, read from their screens (pane → {at, a, ok, loading}).
   const superAsks = new Map();
   async function loadSuperAsk(pane) {
     const prev = superAsks.get(pane);
     if (prev?.loading) return;
     superAsks.set(pane, { ...prev, at: Date.now(), loading: true });
-    let a = null;
-    try { const r = await api(paneURL(pane, "ask")); a = r.asking ? r.approval : null; } catch { a = prev?.a || null; }
-    superAsks.set(pane, { at: Date.now(), a });
-    if (JSON.stringify(a) !== JSON.stringify(prev?.a ?? null) && view === "collie") scheduleSuperRender();
+    let a = null, ok = false;
+    try {
+      const r = await api(paneURL(pane, "ask"));
+      ok = true;
+      a = r?.asking ? (r.approval || null) : null;
+    } catch {
+      a = prev?.a || null;
+      ok = Boolean(prev?.ok);
+    }
+    superAsks.set(pane, { at: Date.now(), a, ok });
+    if ((JSON.stringify(a) !== JSON.stringify(prev?.a ?? null) || ok !== Boolean(prev?.ok)) && view === "collie") scheduleSuperRender();
   }
   setInterval(() => { if (view === "collie" && state.agents.some((x) => x.status === "blocked")) scheduleSuperRender(); }, 4000);
   function superAskHTML(a, agent) {

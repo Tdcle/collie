@@ -415,7 +415,7 @@
     let attPaths = [];
     const attIdx = body.lastIndexOf("附件：\n");
     if (attIdx >= 0) {
-      attPaths = body.slice(attIdx + 4).split("\n").map((p) => p.trim()).filter(Boolean);
+      attPaths = [...new Set(body.slice(attIdx + 4).split("\n").map((p) => p.trim()).filter(Boolean))];
       body = body.slice(0, attIdx).trimEnd();
     }
     const cardLinks = [];

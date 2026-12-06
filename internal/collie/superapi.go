@@ -87,6 +87,7 @@ type routerView struct {
 	Handover bool `json:"handover,omitempty"`
 	Dreaming bool `json:"dreaming,omitempty"`
 	// It has already replied this turn, and is only wrapping up (memory…).
+	ChatEntries []string `json:"chat_entries"` // human entries delivered in the active main-chat turn
 	Replied  bool   `json:"replied,omitempty"`
 	Activity string `json:"activity,omitempty"`
 	// The model and effort it runs with ("" = the agent's own default), and
@@ -160,6 +161,14 @@ func (s *Server) superState(ctx context.Context) superView {
 			_, v.Router.Machine = split(a.Pane)
 			if a.Status == "blocked" {
 				v.Router.Status = "blocked"
+			}
+		}
+	}
+	v.Router.ChatEntries = []string{}
+	if !sp.routerAskedAt.IsZero() && sp.routerAskedChat {
+		for _, t := range sp.lastRouter {
+			if t != nil && t.Source == "chat" && normalizeThreadID(t.Thread) == mainThread && t.Ref != "" {
+				v.Router.ChatEntries = append(v.Router.ChatEntries, t.Ref)
 			}
 		}
 	}

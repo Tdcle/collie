@@ -343,6 +343,7 @@ func pendingSummary(text string, opts []string) string {
 }
 
 func humanText(t string) string {
+	t = strings.ReplaceAll(t, "\r\n", "\n")
 	if i := strings.Index(t, "\n\n[The human picked"); i >= 0 {
 		t = t[:i]
 	}
