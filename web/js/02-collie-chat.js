@@ -139,10 +139,10 @@
   const ICON_RECEIPT_CHK = `<svg class="rr-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`;
   const ICON_EDIT_MINI = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
   const ICON_SEND_MINI = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>`;
-  let pendingOpen = false, pendingBarSig = "", pendingListSig = "", flashEntry = { id: "", until: 0 }, jumpSeq = 0;
+  let pendingOpen = false, pendingBarSig = "", pendingListSig = "", flashEntry = { id: "", until: 0 }, jumpSeq = 0, jumpBusy = false, jumpScrollUntil = 0;
   let prevCrewSig = "";
 
-  function optimisticallyResolved(id, list = chatEntries()) {
+  function optimisticallyResolved(id, list = liveEntries()) {
     if (dismissedLocal.has(id) || pickedReplyOpts.has(id)) return true;
     if (!pendingSays.length) return false;
     if (pendingSays.some((m) => m.phase !== "uncertain" && m.re?.entry === id)) return true;
@@ -154,7 +154,7 @@
     }
     return true;
   }
-  function optimisticallyReceded(id, list = chatEntries()) {
+  function optimisticallyReceded(id, list = liveEntries()) {
     if (!id || dismissedLocal.has(id) || pickedReplyOpts.has(id)) return false;
     if (!pendingSays.some((m) => m.phase !== "uncertain" && !m.re?.entry)) return false;
     const idx = list.findIndex((e) => e.id === id);
@@ -192,7 +192,7 @@
   function activePending() {
     const list = sup.pending || [];
     if (!list.length) return [];
-    const entries = pendingSays.length ? chatEntries() : sup.entries;
+    const entries = pendingSays.length ? liveEntries() : sup.entries;
     return list.filter((p) => p?.id && !optimisticallyResolved(p.id, entries));
   }
   function renderPendingBar() {
@@ -285,8 +285,31 @@
 
   // Older chat, loaded a page at a time when you ask: the hub only sends the
   // latest 200 lines. olderMore: whether there is more before that.
-  let older = [], olderMore = null, olderBusy = false, superScrollRAF = 0;
-  function chatEntries() {
+  // Long-distance jumps load a bounded bidirectional anchorWindow around a target id.
+  let older = [], olderMore = null, olderBusy = false, olderFailed = false;
+  let anchorWindow = null; // null | { entries: [], more: boolean, moreNewer: boolean }
+  let newerBusy = false, newerFailed = false;
+  let superWindowGen = 0, olderReqId = 0, newerReqId = 0;
+  let prevSupTail = [];
+  let superScrollRAF = 0;
+
+  function syncOlderAcrossTailSlide() {
+    const next = sup.entries;
+    if (next === prevSupTail) return;
+    const prev = prevSupTail;
+    prevSupTail = next;
+    if (!older.length || !prev.length || !next.length) return;
+    const firstNextId = next[0]?.id;
+    if (!firstNextId || prev[0]?.id === firstNextId) return;
+    const idx = prev.findIndex((e) => e.id === firstNextId);
+    if (idx > 0) {
+      const olderIds = new Set(older.map((e) => e.id).filter(Boolean));
+      const dropped = prev.slice(0, idx).filter((e) => !e.id || !olderIds.has(e.id));
+      if (dropped.length) older = [...older, ...dropped];
+    }
+  }
+  function liveEntries() {
+    syncOlderAcrossTailSlide();
     const have = new Set(sup.entries.map((e) => e.id));
     if (pendingSays.length) {
       const clients = new Set(sup.entries.map((e) => e.client_id).filter(Boolean));
@@ -296,9 +319,55 @@
     const old = older.length ? older.filter((e) => !have.has(e.id)) : [];
     return old.length || pendingSays.length ? [...old, ...sup.entries, ...pendingSays] : sup.entries;
   }
+  function chatEntries() {
+    const live = liveEntries();
+    return anchorWindow ? anchorWindow.entries : live;
+  }
+  const isSuperDetached = () => !!anchorWindow;
+  function reconcileAnchorWithLive() {
+    if (!anchorWindow) return false;
+    const liveIds = new Set(sup.entries.map((e) => e.id).filter(Boolean));
+    const overlapIdx = anchorWindow.entries.findIndex((e) => e.id && liveIds.has(e.id));
+    if (overlapIdx < 0 && anchorWindow.moreNewer) return false;
+    older = overlapIdx >= 0
+      ? anchorWindow.entries.slice(0, overlapIdx).filter((e) => !e.id || !liveIds.has(e.id))
+      : anchorWindow.entries.filter((e) => !e.id || !liveIds.has(e.id));
+    olderMore = anchorWindow.more;
+    for (const e of older) {
+      if (e.id) seenSuperIds.add(e.id);
+    }
+    anchorWindow = null;
+    newerBusy = false;
+    newerFailed = false;
+    return true;
+  }
+  function returnToLiveTail({ scrollBottom = true, cancelJump = true, keepOlder = false, render = true } = {}) {
+    if (cancelJump) ++jumpSeq;
+    ++superWindowGen;
+    ++olderReqId;
+    ++newerReqId;
+    jumpBusy = false;
+    olderBusy = false;
+    newerBusy = false;
+    olderFailed = false;
+    newerFailed = false;
+    anchorWindow = null;
+    if (!keepOlder) {
+      older = [];
+      olderMore = null;
+    }
+    pendingScrollRestore = null;
+    if (scrollBottom) {
+      flashEntry = { id: "", until: 0 };
+      jumpScrollUntil = 0;
+    }
+    if (render && view === "collie") {
+      renderSuper({ forceDom: true, scrollBottom });
+    }
+  }
   // Visible-message scroll anchor for main Collie chat:
   // keeps scrolled-up readers pinned to their exact message across SSE redraws,
-  // chrome strip height changes (#crew / #pending-wrap), and loadOlder() prepends.
+  // chrome strip height changes (#crew / #pending-wrap), and loadOlder()/loadNewer() updates.
   let superUserScrolledAt = 0;
   let superProgScrollUntil = 0;
   function markSuperProgScroll(ms = 140) {
@@ -311,6 +380,7 @@
     let lastST = sc.scrollTop || 0;
     const abortProg = () => {
       superUserScrolledAt = Date.now();
+      jumpScrollUntil = 0;
       if (typeof cancelAnimationFrame === "function" && superScrollRAF) {
         cancelAnimationFrame(superScrollRAF);
         superScrollRAF = 0;
@@ -324,6 +394,20 @@
       const movedUp = curST < lastST - 1;
       lastST = curST;
       if (movedUp && Date.now() > superProgScrollUntil) abortProg();
+      if (curST > 60) olderFailed = false;
+      const distFromBottom = (sc.scrollHeight || 0) - curST - (sc.clientHeight || 0);
+      if (distFromBottom > 100) newerFailed = false;
+      if (
+        canLoadNewer() &&
+        !newerBusy &&
+        !newerFailed &&
+        !jumpBusy &&
+        Date.now() > jumpScrollUntil &&
+        (sc.scrollHeight || 0) > (sc.clientHeight || 0) + 100 &&
+        distFromBottom < 80
+      ) {
+        loadNewer(true);
+      }
     }, { passive: true });
   }
   bindSuperScrollGuard();
@@ -377,31 +461,65 @@
     return false;
   }
 
-  // More before what is shown? Until asked, guess from a full page.
-  const canLoadOlder = () => olderMore ?? !!sup.earlier;
+  // More before/after what is shown? Until asked, guess older from a full page.
+  const canLoadOlder = () => anchorWindow ? !!anchorWindow.more : (olderMore ?? !!sup.earlier);
+  const canLoadNewer = () => anchorWindow ? !!anchorWindow.moreNewer : false;
+
   async function loadOlder(keepPos = true) {
-    const first = chatEntries().find((e) => e.id);
-    if (olderBusy || !first) return false;
+    if (olderBusy || jumpBusy) return false;
+    const wGen = superWindowGen;
+    const list = anchorWindow ? anchorWindow.entries : liveEntries();
+    const first = list.find((e) => e.id);
+    if (!first || !canLoadOlder()) return false;
+    const reqId = ++olderReqId;
     olderBusy = true;
+    olderFailed = false;
     const box = $("#super-thread");
     const scroller = box.parentElement;
     const preBusySnap = keepPos ? captureSuperAnchor(box, scroller) : null;
-    renderSuper();
+    renderSuper({ preservePos: true });
     if (keepPos && preBusySnap) restoreSuperAnchor(box, scroller, preBusySnap);
-    const snap = keepPos ? captureSuperAnchor(box, scroller) : null;
     let added = false;
     try {
       const r = await api(`/api/super/earlier?before=${encodeURIComponent(first.id)}`);
-      const batch = r.entries || [];
-      if (batch.length) {
-        for (const be of batch) { if (be.id) seenSuperIds.add(be.id); }
-        older = [...batch, ...older];
-        added = true;
+      if (reqId !== olderReqId || wGen !== superWindowGen) return false;
+      const batch = Array.isArray(r?.entries) ? r.entries : [];
+      if (anchorWindow) {
+        if (batch.length) {
+          const have = new Set(anchorWindow.entries.map((e) => e.id).filter(Boolean));
+          const add = batch.filter((e) => !e.id || !have.has(e.id));
+          if (add.length) {
+            anchorWindow.entries = [...add, ...anchorWindow.entries];
+            if (anchorWindow.entries.length > 360) {
+              anchorWindow.entries.length = 360;
+              anchorWindow.moreNewer = true;
+            }
+            added = true;
+          }
+        }
+        anchorWindow.more = batch.length ? !!r.more : false;
+      } else {
+        if (batch.length) {
+          const have = new Set(older.map((e) => e.id).filter(Boolean));
+          const add = batch.filter((e) => !e.id || !have.has(e.id));
+          for (const be of add) { if (be.id) seenSuperIds.add(be.id); }
+          if (add.length) {
+            older = [...add, ...older];
+            added = true;
+          }
+        }
+        olderMore = batch.length ? !!r.more : false;
       }
-      olderMore = batch.length ? !!r.more : false;
-    } catch (e) { olderMore = false; toast(e.message, "attn"); }
-    olderBusy = false;
-    renderSuper();
+    } catch (e) {
+      if (reqId !== olderReqId || wGen !== superWindowGen) return false;
+      olderFailed = true;
+      toast(e.message, "attn");
+    } finally {
+      if (reqId === olderReqId) olderBusy = false;
+    }
+    if (reqId !== olderReqId || wGen !== superWindowGen) return false;
+    const snap = keepPos ? captureSuperAnchor(box, scroller) : null;
+    renderSuper({ preservePos: true });
     if (keepPos && snap) {
       if (typeof cancelAnimationFrame === "function" && superScrollRAF) {
         cancelAnimationFrame(superScrollRAF);
@@ -411,56 +529,178 @@
       const startedAt = Date.now();
       if (typeof requestAnimationFrame === "function") {
         requestAnimationFrame(() => {
-          if (superUserScrolledAt > startedAt) return;
+          if (superUserScrolledAt > startedAt || wGen !== superWindowGen) return;
           restoreSuperAnchor(box, scroller, snap);
         });
       }
     }
     return added;
   }
+
+  async function loadNewer(keepPos = true) {
+    if (newerBusy || jumpBusy || !anchorWindow || !canLoadNewer()) return false;
+    const wGen = superWindowGen;
+    let last = null;
+    for (let i = anchorWindow.entries.length - 1; i >= 0; i--) {
+      if (anchorWindow.entries[i]?.id) { last = anchorWindow.entries[i]; break; }
+    }
+    if (!last) return false;
+    const reqId = ++newerReqId;
+    newerBusy = true;
+    newerFailed = false;
+    const box = $("#super-thread");
+    const scroller = box.parentElement;
+    const preBusySnap = keepPos ? captureSuperAnchor(box, scroller) : null;
+    renderSuper({ preservePos: true });
+    if (keepPos && preBusySnap) restoreSuperAnchor(box, scroller, preBusySnap);
+    let added = false;
+    try {
+      const r = await api(`/api/super/earlier?after=${encodeURIComponent(last.id)}`);
+      if (reqId !== newerReqId || wGen !== superWindowGen || !anchorWindow) return false;
+      const batch = Array.isArray(r?.entries) ? r.entries : [];
+      if (batch.length) {
+        const have = new Set(anchorWindow.entries.map((e) => e.id).filter(Boolean));
+        const add = batch.filter((e) => !e.id || !have.has(e.id));
+        if (add.length) {
+          anchorWindow.entries = [...anchorWindow.entries, ...add];
+          if (anchorWindow.entries.length > 360) {
+            anchorWindow.entries = anchorWindow.entries.slice(-360);
+            anchorWindow.more = true;
+          }
+          added = true;
+        }
+      }
+      anchorWindow.moreNewer = batch.length ? !!r.more_newer : false;
+      reconcileAnchorWithLive();
+    } catch (e) {
+      if (reqId !== newerReqId || wGen !== superWindowGen) return false;
+      newerFailed = true;
+      toast(e.message, "attn");
+    } finally {
+      if (reqId === newerReqId) newerBusy = false;
+    }
+    if (reqId !== newerReqId || wGen !== superWindowGen) return false;
+    const snap = keepPos ? captureSuperAnchor(box, scroller) : null;
+    renderSuper({ preservePos: true });
+    if (keepPos && snap) {
+      if (typeof cancelAnimationFrame === "function" && superScrollRAF) {
+        cancelAnimationFrame(superScrollRAF);
+        superScrollRAF = 0;
+      }
+      restoreSuperAnchor(box, scroller, snap);
+      const startedAt = Date.now();
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          if (superUserScrolledAt > startedAt || wGen !== superWindowGen) return;
+          restoreSuperAnchor(box, scroller, snap);
+        });
+      }
+    }
+    return added;
+  }
+
   async function jumpToEntry(id) {
     if (!id) return;
     const seq = ++jumpSeq;
     pendingOpen = false;
     renderPendingBar();
+    pendingScrollRestore = null;
+
     const sel = `#v-collie .msg[data-id="${CSS.escape(id)}"]`;
-    let m = document.querySelector(sel);
-    let guards = 0;
-    while (!m && canLoadOlder() && guards++ < 25) {
-      while (olderBusy) await new Promise((r) => setTimeout(r, 35));
-      if (seq !== jumpSeq) return;
-      m = document.querySelector(sel);
-      if (m) break;
-      const ok = await loadOlder(false);
-      if (seq !== jumpSeq) return;
-      m = document.querySelector(sel);
-      if (!ok) break;
-    }
-    if (!m) { toast("这条消息太早了，已经不在这里"); return; }
-    const foldedProc = m.closest?.("details.collie-proc");
-    if (foldedProc && !foldedProc.open) {
-      foldedProc.open = true;
-      if (foldedProc.dataset?.procId) openSuperProcs.add(foldedProc.dataset.procId);
-    }
-    if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(superScrollRAF);
-    const sc = $("#super-thread").parentElement;
-    const sr = sc.getBoundingClientRect(), mr = m.getBoundingClientRect();
-    const want = Math.max(0, Math.min(sc.scrollHeight - sc.clientHeight, sc.scrollTop + (mr.top - sr.top) - Math.max(24, (sc.clientHeight - mr.height) / 2)));
-    const dist = want - sc.scrollTop;
-    if (Math.abs(dist) > sc.clientHeight * 2.2) {
-      sc.scrollTop = want - Math.sign(dist) * sc.clientHeight * 0.9;
-    }
-    flashEntry = { id, until: Date.now() + 1650 };
-    m.classList.remove("flash");
-    void m.offsetWidth;
-    m.classList.add("flash");
-    if (typeof sc.scrollTo === "function") sc.scrollTo({ top: want, behavior: "smooth" });
-    else sc.scrollTop = want;
-    setTimeout(() => {
-      if (flashEntry.id === id && Date.now() >= flashEntry.until) {
-        document.querySelector(sel)?.classList.remove("flash");
+    const scrollToTarget = (m) => {
+      const foldedProc = m.closest?.("details.collie-proc");
+      if (foldedProc && !foldedProc.open) {
+        foldedProc.open = true;
+        if (foldedProc.dataset?.procId) openSuperProcs.add(foldedProc.dataset.procId);
       }
-    }, 1700);
+      if (typeof cancelAnimationFrame === "function" && superScrollRAF) {
+        cancelAnimationFrame(superScrollRAF);
+        superScrollRAF = 0;
+      }
+      const sc = $("#super-thread").parentElement;
+      const sr = sc.getBoundingClientRect(), mr = m.getBoundingClientRect();
+      const want = Math.max(0, Math.min(sc.scrollHeight - sc.clientHeight, sc.scrollTop + (mr.top - sr.top) - Math.max(24, (sc.clientHeight - mr.height) / 2)));
+      const dist = want - sc.scrollTop;
+      const smooth = typeof sc.scrollTo === "function";
+      const guardMs = smooth ? 700 : 140;
+      markSuperProgScroll(guardMs);
+      jumpScrollUntil = Date.now() + guardMs;
+      if (Math.abs(dist) > sc.clientHeight * 2.2) {
+        sc.scrollTop = want - Math.sign(dist) * sc.clientHeight * 0.9;
+      }
+      flashEntry = { id, until: Date.now() + 1650 };
+      m.classList.remove("flash");
+      void m.offsetWidth;
+      m.classList.add("flash");
+      if (smooth) sc.scrollTo({ top: want, behavior: "smooth" });
+      else sc.scrollTop = want;
+      syncJumpBtn(sc, $("#super-jump"));
+      setTimeout(() => {
+        if (flashEntry.id === id && Date.now() >= flashEntry.until) {
+          document.querySelector(sel)?.classList.remove("flash");
+        }
+      }, 1700);
+    };
+
+    let m = document.querySelector(sel);
+    if (!m && chatEntries().some((e) => e.id === id)) {
+      flashEntry = { id, until: Date.now() + 1650 };
+      renderSuper({ forceDom: true });
+      m = document.querySelector(sel);
+    }
+    if (m) {
+      jumpBusy = false;
+      scrollToTarget(m);
+      return;
+    }
+
+    if (anchorWindow && liveEntries().some((e) => e.id === id)) {
+      flashEntry = { id, until: Date.now() + 1650 };
+      returnToLiveTail({ scrollBottom: false, cancelJump: false, keepOlder: true });
+      m = document.querySelector(sel);
+      if (m) {
+        scrollToTarget(m);
+        return;
+      }
+    }
+
+    jumpBusy = true;
+    try {
+      const r = await api(`/api/super/earlier?around=${encodeURIComponent(id)}`);
+      if (seq !== jumpSeq || view !== "collie") return;
+      const batch = Array.isArray(r?.entries) ? r.entries : [];
+      if (!batch.length || !batch.some((e) => e.id === id)) {
+        toast("这条消息太早了，已经不在这里");
+        return;
+      }
+      ++superWindowGen;
+      ++olderReqId;
+      ++newerReqId;
+      olderBusy = false;
+      newerBusy = false;
+      olderFailed = false;
+      newerFailed = false;
+      anchorWindow = {
+        entries: batch,
+        more: !!r.more,
+        moreNewer: !!r.more_newer,
+      };
+      reconcileAnchorWithLive();
+      flashEntry = { id, until: Date.now() + 1650 };
+      renderSuper({ forceDom: true, preservePos: true });
+      m = document.querySelector(sel);
+      if (!m) {
+        toast("这条消息太早了，已经不在这里");
+        return;
+      }
+      scrollToTarget(m);
+    } catch (err) {
+      if (seq !== jumpSeq) return;
+      if (err?.status === 404) toast("这条消息太早了，已经不在这里");
+      else toast(err?.message || "加载消息失败", "attn");
+    } finally {
+      if (seq === jumpSeq) jumpBusy = false;
+    }
   }
   let superPrimed = false;
   const seenSuperIds = new Set();
@@ -484,6 +724,7 @@
         forceDom: !!(superRenderPendingOpts?.forceDom || opts.forceDom),
         onRouteEnter: !!(superRenderPendingOpts?.onRouteEnter || opts.onRouteEnter),
         scrollBottom: !!(superRenderPendingOpts?.scrollBottom || opts.scrollBottom),
+        preservePos: !!(superRenderPendingOpts?.preservePos || opts.preservePos),
       };
     }
     if (typeof requestAnimationFrame !== "function") {
@@ -513,6 +754,11 @@
     const forceDom = !!(rawOpts.forceDom || queuedOpts?.forceDom);
     const onRouteEnter = !!(rawOpts.onRouteEnter || queuedOpts?.onRouteEnter);
     const scrollBottom = !!(rawOpts.scrollBottom || queuedOpts?.scrollBottom);
+    const preservePos = !!(rawOpts.preservePos || queuedOpts?.preservePos);
+
+    reconcileAnchorWithLive();
+    const isDetached = !!anchorWindow;
+    const jumpScrolling = Date.now() < jumpScrollUntil;
 
     const r = sup.router || {};
     let newestCollieId = "";
@@ -581,14 +827,15 @@
     const scroller = box.parentElement;
     bindSuperScrollGuard();
     const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
-    const preAnchor = (!atBottom && !forceDom && !scrollBottom && !onRouteEnter) ? captureSuperAnchor(box, scroller) : null;
+    const preAnchor = (!forceDom && !scrollBottom && !onRouteEnter && !jumpScrolling && (!atBottom || isDetached || preservePos)) ? captureSuperAnchor(box, scroller) : null;
     const crewChanged = crewHTML !== prevCrewSig;
     if (crewChanged) {
       prevCrewSig = crewHTML;
       $("#crew").innerHTML = crewHTML;
     }
+    const allEntries = chatEntries();
     let html = "", prevRole = "";
-    if (!sup.entries.length && !pendingSays.length) {
+    if (!allEntries.length) {
       html = `<div class="hello"><img src="/icon.svg" alt="">
         <h3>一个总控台，调度所有电脑上的 Agent</h3>
         <p>直接把目标告诉 Collie。它会结合长期记忆理解上下文、拆解子任务，在你的 Mac、Windows 或开发机上并行调度 Claude、Codex 与 Antigravity，只在需要你拍板或验收时汇报。</p>
@@ -600,21 +847,22 @@
     } else {
       let prev = "", lastAt = 0;
       let lastUser = "", sinceUser = 0, lastEvent = "", lastCollie = "", sinceCollie = 0, lastQuoted = "";
-      const allEntries = chatEntries();
       // Only the most recent human turn can carry a live waiting label.
       // A quoted answer to an earlier turn does not settle that newer turn.
       let waitingID = "";
-      for (const item of allEntries) {
-        if (item.thread && item.thread !== "chat:main") continue;
-        if (item.role === "user") waitingID = item.id;
-        else if (item.role === "collie" && !item.interim && (!item.re || item.re.entry === waitingID)) waitingID = "";
-        else if (item.role === "event" && ((item.tone === "error" && item.ref === ROUTER) || item.text === "已按你的指令中止当前编排")) waitingID = "";
+      if (!isDetached) {
+        for (const item of allEntries) {
+          if (item.thread && item.thread !== "chat:main") continue;
+          if (item.role === "user") waitingID = item.id;
+          else if (item.role === "collie" && !item.interim && (!item.re || item.re.entry === waitingID)) waitingID = "";
+          else if (item.role === "event" && ((item.tone === "error" && item.ref === ROUTER) || item.text === "已按你的指令中止当前编排")) waitingID = "";
+        }
       }
       const pendIds = new Set(activePending().map((p) => p.id));
       const entryPending = (idx, id) => {
         if (!id) return false;
         if (sup.hasPending) return pendIds.has(id);
-        if (dismissedLocal.has(id)) return false;
+        if (isDetached || dismissedLocal.has(id)) return false;
         let otherCollie = false;
         for (let j = idx + 1; j < allEntries.length; j++) {
           const next = allEntries[j];
@@ -953,7 +1201,7 @@
       }
       // Any trailing process items after the last formal conclusion are still in flight: keep visible!
       flushUnanchoredProc(procBuf, true);
-      if (showLive) {
+      if (!isDetached && showLive) {
         const stepTxt = (r.activity || "").trim();
         const liveLabel = r.status === "starting"
           ? "正在唤醒 Collie…"
@@ -965,7 +1213,7 @@
       }
     }
     // Everything waiting on the human, in one place, answerable right here.
-    const needs = state.agents.filter((a) => a.status === "blocked");
+    const needs = isDetached ? [] : state.agents.filter((a) => a.status === "blocked");
     if (needs.length) {
       html += `<div class="needs">` + needs.map((a) => {
         const got = superAsks.get(a.pane_id);
@@ -978,7 +1226,16 @@
       }).join("") + `</div>`;
     }
     renderPendingBar();
-    if (olderBusy) html = `<div class="earlier-row">加载中…</div>` + html;
+    if (olderBusy) {
+      html = `<div class="earlier-row">加载中…</div>` + html;
+    } else if (isDetached && canLoadOlder()) {
+      html = `<div class="earlier-row"><button type="button" class="btn ghost small" data-load-older>加载更早消息</button></div>` + html;
+    }
+    if (newerBusy) {
+      html += `<div class="earlier-row">加载中…</div>`;
+    } else if (isDetached) {
+      html += `<div class="earlier-row">${canLoadNewer() ? `<button type="button" class="btn ghost small" data-load-newer>加载后续消息</button>` : ""}<button type="button" class="btn ghost small" data-return-live>回到最新对话 ↓</button></div>`;
+    }
     const activeInline = activeInlineDecisionInput(box);
     let preservedActiveInline = false;
     if (html !== superSig || forceDom) {
@@ -993,6 +1250,7 @@
         box.querySelector(`.msg[data-id="${CSS.escape(flashEntry.id)}"]`)?.classList.add("flash");
       }
     } else if (!crewChanged && !onRouteEnter && !scrollBottom) {
+      syncJumpBtn(scroller, $("#super-jump"));
       return;
     }
     if (preservedActiveInline || (activeInline && openInlineDecisionId === activeInline.dataset?.inlineInput)) {
@@ -1005,7 +1263,9 @@
       markSuperProgScroll(120);
       scroller.scrollTop = pendingScrollRestore.top;
       pendingScrollRestore = null;
-    } else if ((atBottom && !jumping) || scrollBottom || (onRouteEnter && !jumping)) {
+    } else if (jumpScrolling) {
+      // Preserve smooth scroll animation triggered by jumpToEntry().
+    } else if (!isDetached && !preservePos && ((atBottom && !jumping) || scrollBottom || (onRouteEnter && !jumping))) {
       // Smart tall-reply scroll: when a new Collie reply is taller than the viewport
       // while the reader was at the bottom, bring the top of the reply into view
       // instead of yanking past the opening conclusion.
@@ -1048,12 +1308,15 @@
           });
         }
       }
+    } else if (isDetached && onRouteEnter && !jumping && scrollByRoute.get("collie")?.atBottom) {
+      markSuperProgScroll(140);
+      scroller.scrollTop = scroller.scrollHeight;
     } else if (!jumping && preAnchor) {
       restoreSuperAnchor(box, scroller, preAnchor);
     }
     syncJumpBtn(scroller, $("#super-jump"));
   }
-  $("#super-thread")._loadMore = () => canLoadOlder() && loadOlder();
+  $("#super-thread")._loadMore = () => canLoadOlder() && !olderBusy && !olderFailed && !jumpBusy && Date.now() > jumpScrollUntil && loadOlder(true);
 
   // The dialogs agents are stuck on, read from their screens (pane → {at, a}).
   const superAsks = new Map();
@@ -1094,6 +1357,23 @@
   });
 
   $("#super-thread").addEventListener("click", (e) => {
+    if (e.target.closest("[data-load-older]")) {
+      e.preventDefault();
+      olderFailed = false;
+      loadOlder(true);
+      return;
+    }
+    if (e.target.closest("[data-load-newer]")) {
+      e.preventDefault();
+      newerFailed = false;
+      loadNewer(true);
+      return;
+    }
+    if (e.target.closest("[data-return-live]")) {
+      e.preventDefault();
+      returnToLiveTail({ scrollBottom: true });
+      return;
+    }
     const idea = e.target.closest("[data-idea]")?.dataset.idea;
     if (idea) { $("#super-input").value = idea; grow($("#super-input")); syncComposerBtn($("#super-composer")); $("#super-input").focus(); return; }
     const evToggle = e.target.closest(".ev-toggle[data-ev-toggle]");
@@ -1525,7 +1805,13 @@
     mine.phase = "sending";
     saveOutbox();
     renderSide();
-    pendingScrollRestore = null;
+    if (anchorWindow) {
+      returnToLiveTail({ scrollBottom: true, cancelJump: true, render: false });
+    } else {
+      ++jumpSeq;
+      jumpBusy = false;
+      pendingScrollRestore = null;
+    }
     renderSuper({ scrollBottom: true });
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 30000);

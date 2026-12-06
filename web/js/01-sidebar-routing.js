@@ -312,7 +312,13 @@
   function syncJumpBtn(sc, btn) {
     if (!sc || !btn) return;
     const dist = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
-    btn.hidden = !(sc.clientHeight > 0 && dist > 160);
+    const detached = btn.id === "super-jump" && typeof isSuperDetached === "function" && isSuperDetached();
+    btn.hidden = !(sc.clientHeight > 0 && (dist > 160 || detached));
+    if (btn.id === "super-jump") {
+      const lbl = detached ? "回到最新对话" : "回到底部";
+      btn.setAttribute("aria-label", lbl);
+      btn.title = lbl;
+    }
   }
   function syncAllJumpBtns() {
     syncJumpBtn($("#super-thread")?.parentElement, $("#super-jump"));

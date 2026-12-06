@@ -499,6 +499,10 @@
     }, { passive: true });
     btn.addEventListener("click", () => {
       pendingScrollRestore = null;
+      if (btn.id === "super-jump" && typeof isSuperDetached === "function" && isSuperDetached()) {
+        returnToLiveTail({ scrollBottom: true });
+        return;
+      }
       sc.scrollTo({ top: sc.scrollHeight, behavior: "smooth" });
       setTimeout(() => syncJumpBtn(sc, btn), 260);
     });

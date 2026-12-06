@@ -1520,23 +1520,63 @@ func (s *Server) superTestNotify(w http.ResponseWriter, r *http.Request) {
 // superEarlier is Collie's chat before a given entry, a page at a time,
 // oldest first: what the page shows when you scroll back past what it has.
 func (s *Server) superEarlier(w http.ResponseWriter, r *http.Request) {
-	before := idNum(r.URL.Query().Get("before"))
-	if before <= 0 {
-		writeJSON(w, 400, map[string]any{"error": "before?"})
+	q := r.URL.Query()
+	mode, raw := "before", q.Get("before")
+	for _, key := range []string{"around", "after"} {
+		if q.Has(key) {
+			if raw != "" {
+				writeJSON(w, 400, map[string]string{"error": "one history cursor required"})
+				return
+			}
+			mode, raw = key, q.Get(key)
+		}
+	}
+	n := idNum(raw)
+	if n <= 0 || raw != fmt.Sprintf("e%d", n) {
+		writeJSON(w, 400, map[string]string{"error": "invalid entry cursor"})
 		return
 	}
 	sp := s.sup
-	sp.flush() // what memory has but the DB not yet
+	sp.flush()
 	const page = 120
-	es := entryHistory(sp.db, mainThread, before, page+1)
-	more := len(es) > page
-	if more {
-		es = es[:page]
+	limit := page
+	if mode == "around" {
+		limit = page / 2
 	}
-	for i, j := 0, len(es)-1; i < j; i, j = i+1, j-1 {
-		es[i], es[j] = es[j], es[i]
+	var entries []*Entry
+	var more, newer bool
+	if mode != "after" {
+		entries = entryHistory(sp.db, mainThread, n, limit+1)
+		more = len(entries) > limit
+		if more {
+			entries = entries[:limit]
+		}
+		slices.Reverse(entries)
 	}
-	writeJSON(w, 200, map[string]any{"entries": es, "more": more})
+	if mode != "before" {
+		// Include the exact anchor in the forward half, but exclude an after cursor.
+		start := n
+		if mode == "around" {
+			start--
+		}
+		var next []*Entry
+		err := loadRows(sp.db, `SELECT data FROM entries WHERE thread = ? AND n > ? ORDER BY n ASC LIMIT ?`,
+			func(e *Entry) { next = append(next, e) }, mainThread, start, limit+1)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		if mode == "around" && (len(next) == 0 || next[0].ID != raw) {
+			writeJSON(w, 404, map[string]string{"error": "找不到这条消息"})
+			return
+		}
+		newer = len(next) > limit
+		if newer {
+			next = next[:limit]
+		}
+		entries = append(entries, next...)
+	}
+	writeJSON(w, 200, map[string]any{"entries": entries, "more": more, "more_newer": newer})
 }
 
 // superLark says whom the hub's lark-cli would write to.

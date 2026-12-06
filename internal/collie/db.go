@@ -26,6 +26,7 @@ CREATE INDEX IF NOT EXISTS triggers_thread ON triggers(thread, n);
 CREATE TABLE IF NOT EXISTS threads  (id TEXT PRIMARY KEY, last_at INTEGER NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS workers  (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS entries  (id TEXT PRIMARY KEY, n INTEGER NOT NULL, at INTEGER NOT NULL, thread TEXT NOT NULL, data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS entries_thread_n ON entries(thread, n);
 CREATE INDEX IF NOT EXISTS entries_client_id ON entries(json_extract(data,'$.client_id')) WHERE json_extract(data,'$.client_id') IS NOT NULL;
 CREATE TABLE IF NOT EXISTS timers   (id TEXT PRIMARY KEY, data TEXT NOT NULL);
 `
