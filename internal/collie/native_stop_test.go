@@ -60,3 +60,14 @@ func TestNativeStopRequiresMatchingSession(t *testing.T) {
 		t.Fatalf("owned stop: %+v", got)
 	}
 }
+
+func TestNativeStopOnFastIdleToDone(t *testing.T) {
+	const stop = "■ exceeded retry limit, last status: 429 Too Many Requests"
+	_, sp, _ := newMockHerdrEnv(t, []mockHerdrPane{{name: "fast", paneID: "w:p", wsID: "w", kind: "codex", session: "owned", status: "done", screen: stop}})
+	w := &Worker{Name: "fast", PaneID: "w:p", WorkspaceID: "w", Kind: "codex", Session: "owned", Status: "idle", CreatedAt: time.Now()}
+	sp.st.Workers[w.Name] = w
+	sp.tick(context.Background())
+	if w.Status != "error" || w.RetryCount != 0 {
+		t.Fatalf("fast transition: %s %s", w.Status, w.LastError)
+	}
+}

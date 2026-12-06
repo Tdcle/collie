@@ -678,6 +678,7 @@ func (sp *Super) tick(parent context.Context) {
 		blocked     bool
 		fromWorking bool
 		fromWaiting bool
+		nativeOnly  bool
 	}
 	type noAgentCheck struct {
 		w *Worker
@@ -883,6 +884,9 @@ func (sp *Super) tick(parent context.Context) {
 					t := now
 					w.IdleSince = &t
 				}
+			case a.Status == "done" && (prev == "idle" || prev == "starting"):
+				fin = append(fin, finished{w: w, nativeOnly: true})
+
 			}
 		} else if !asked.IsZero() && (a.Status == "done" || a.Status == "idle") && now.Sub(asked) >= 5*time.Second {
 			delete(sp.workerAskedAt, w.Name)
@@ -992,6 +996,19 @@ func (sp *Super) tick(parent context.Context) {
 		sp.mu.Unlock()
 	}
 	for _, f := range fin {
+		if f.nativeOnly {
+			sp.mu.Lock()
+			w := *f.w
+			sp.mu.Unlock()
+			if msg := sp.nativeWorkerStop(ctx, &w); msg != "" {
+				sp.mu.Lock()
+				if sp.st.Workers[w.Name] == f.w && !f.w.Ended && f.w.Status == "done" && f.w.Session == w.Session && f.w.PaneID == w.PaneID {
+					sp.failWorkerAPIErrorLocked(f.w, msg, "", 0)
+				}
+				sp.mu.Unlock()
+			}
+			continue
+		}
 		sp.workerSettled(ctx, f.w, f.blocked, f.fromWorking, f.fromWaiting)
 	}
 	for _, w := range dead {
