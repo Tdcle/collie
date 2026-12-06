@@ -248,4 +248,14 @@ func TestCodexStreamDeltaCapture(t *testing.T) {
 	}
 }
 
-
+func TestLiveApprovalRetractsAfterMenuDisappears(t *testing.T) {
+	menu := "Allow command?\n› 1. Yes\n  2. No\nEnter choose · Esc cancel"
+	if liveApproval(menu) == nil {
+		t.Fatal("expected a live approval")
+	}
+	for _, screen := range []string{"Loading workspace", "• Done", menu + "\na\nb\nc\nd\ne"} {
+		if got := liveApproval(screen); got != nil {
+			t.Fatalf("stale approval on %q", screen)
+		}
+	}
+}

@@ -1573,6 +1573,7 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 	var (
 		tr                *transcript
 		lastLive, lastLog string
+		lastApproval      *Approval
 		lastMeta          string
 		usage             ctxUsage
 		usageAt           time.Time
@@ -1637,12 +1638,14 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
-		} else if res, e := s.herdr.Read(ctx, id, "recent_unwrapped", "text", 400); e == nil && res.Text != lastLog {
-			// No transcript (plain shell, unknown agent): fall back to the terminal log.
-			lastLog = res.Text
-			if !send("log", map[string]any{"text": res.Text}) {
-				cancel()
-				return
+		} else if kind == "" && s.herdr.namedFor(id) == "" {
+			if res, e := s.herdr.Read(ctx, id, "recent_unwrapped", "text", 400); e == nil && res.Text != lastLog {
+				// Only an unmanaged shell can use the plain log fallback.
+				lastLog = res.Text
+				if !send("log", map[string]any{"text": res.Text}) {
+					cancel()
+					return
+				}
 			}
 		}
 
@@ -1665,9 +1668,15 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 				live["context"] = usage
 			}
 		}
+		if status != "blocked" {
+			lastApproval = nil
+		}
 		if status == "blocked" {
 			if res, e := s.herdr.Read(ctx, id, "detection", "text", 0); e == nil {
-				live["approval"] = parseApproval(res.Text)
+				lastApproval = liveApproval(res.Text)
+			}
+			if lastApproval != nil {
+				live["approval"] = lastApproval
 			}
 		} else if status == "working" {
 			// Read `recent_unwrapped` in `ansi` mode (140 logical lines) so:
@@ -1797,11 +1806,12 @@ func (s *Server) paneAsk(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	if !screenAsks(res.Text) {
+	approval := liveApproval(res.Text)
+	if approval == nil {
 		writeJSON(w, 200, map[string]any{"asking": false})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"asking": true, "approval": parseApproval(res.Text)})
+	writeJSON(w, 200, map[string]any{"asking": true, "approval": approval})
 }
 
 func formatMessageSummary(m *Message) string {

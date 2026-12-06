@@ -857,8 +857,15 @@ func (h *Herdr) ScreenAsks(ctx context.Context, pane string) bool {
 // over a status line is neither, and nor is a dialog an agent quoted in its
 // transcript, which has more conversation and the input box below it.
 func screenAsks(screen string) bool {
+	return liveApproval(screen) != nil
+}
+
+func liveApproval(screen string) *Approval {
 	a := parseApproval(screen)
-	return len(a.Choices) >= 2 && (a.Hint != "" || a.Choices[0].Text != "") && a.after <= maxBelowMenu
+	if len(a.Choices) >= 2 && (a.Hint != "" || a.Choices[0].Text != "") && a.after <= maxBelowMenu {
+		return &a
+	}
+	return nil
 }
 
 // maxBelowMenu: a live dialog has at most a footer or status line or two
