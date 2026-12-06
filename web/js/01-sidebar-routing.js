@@ -367,12 +367,20 @@
       else next = h.slice(2).split("/")[0];
     }
     if (next && next !== "file") store.set("last", hPath);
+    const rawEntry = next === "collie" ? (hQuery?.get("entry") || "") : "";
+    const jumpEntry = /^e[1-9][0-9]*$/.test(rawEntry) ? rawEntry : "";
+    if (jumpEntry) {
+      hQuery.delete("entry");
+      const restQ = hQuery.toString();
+      replaceHash(restQ ? `${hPath}?${restQ}` : hPath);
+    }
     if (hQuery?.get("quotas") === "1") {
       replaceHash(hPath);
       setTimeout(() => { toggleQuotaPop(true); loadQuotas(true); }, 80);
     }
     if (next === view && id === (next === "ext" ? extCur : current)) {
       if (subTab && PANEL_VIEWS.has(next)) openPanel(next);
+      if (jumpEntry) jumpToEntry(jumpEntry);
       return;
     }
     saveCurrentScroll();
@@ -398,8 +406,8 @@
     if (slot && topTools && topTools.parentNode !== slot) slot.append(topTools);
     renderSide();
     const saved = scrollByRoute.get(routeKeyFor(next, id));
-    pendingScrollRestore = saved && !saved.atBottom ? { key: routeKeyFor(next, id), top: saved.top, until: Date.now() + 1200 } : null;
-    if (next === "collie") { renderSuper({ onRouteEnter: true }); renderTarget(true); if (!narrow()) $("#super-input").focus(); }
+    pendingScrollRestore = !jumpEntry && saved && !saved.atBottom ? { key: routeKeyFor(next, id), top: saved.top, until: Date.now() + 1200 } : null;
+    if (next === "collie") { renderSuper({ onRouteEnter: !jumpEntry, preservePos: !!jumpEntry }); renderTarget(true); if (!narrow()) $("#super-input").focus(); }
     if (PANEL_VIEWS.has(next)) openPanel(next);
     if (next === "devices") openDevices();
     if (next === "ext") openExt(id);
@@ -425,6 +433,7 @@
       }
       syncAllJumpBtns();
     });
+    if (jumpEntry) jumpToEntry(jumpEntry);
   }
   addEventListener("popstate", route);
   addEventListener("hashchange", route);

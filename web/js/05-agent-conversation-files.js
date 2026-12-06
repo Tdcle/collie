@@ -2015,6 +2015,7 @@
   document.addEventListener("click", (e) => {
     const a = e.target.closest("a.re[data-goto]");
     if (!a) return;
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
     jumpToEntry(a.dataset.goto);
   });
