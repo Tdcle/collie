@@ -639,26 +639,31 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 	case <-time.After(8 * time.Second):
 	}
 	res := map[string]any{"worker": wk.Name, "kind": wk.Kind, "status": status, "thread": wk.Thread,
-		"note": "its agent is starting; you will get a [collie] event when it reports, finishes, gets blocked or fails. Tell the human it is on its way, not that it is done"}
+		"note": "worker launch requested; task delivery is pending. Report progress after the worker responds. A disconnect or launch failure will be reported to this thread"}
 	writeJSON(w, 202, res)
 }
 
 // Worker names take precedence when a local sidebar ID is also a worker name.
-func (sp *Super) queueWorker(to, text, thread string) string {
+func (sp *Super) queueWorker(to, text, thread string) (string, error) {
 	return sp.queueWorkerAt(to, text, thread, "")
 }
 
-func (sp *Super) queueWorkerAt(to, text, thread, pane string) string {
+func (sp *Super) queueWorkerAt(to, text, thread, pane string) (string, error) {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	wk := sp.st.Workers[to]
 	if wk == nil || wk.Ended || (pane != "" && wk.PaneID != pane) {
-		return ""
+		return "", nil
+	}
+	if machine := workerMachineID(wk); machine != "" {
+		if _, err := sp.s.herdr.machine(machine); err != nil {
+			return "", err
+		}
 	}
 	if thread == "" {
 		thread = wk.Thread
 	}
-	return sp.ingestLocked("router", thread, routerName, text, "", to, "").ID
+	return sp.ingestLocked("router", thread, routerName, text, "", to, "").ID, nil
 }
 
 func (s *Server) superSend(w http.ResponseWriter, r *http.Request) {
@@ -683,7 +688,10 @@ func (s *Server) superSend(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "target and text are required"})
 		return
 	}
-	if id := s.sup.queueWorker(to, body.Text, body.Thread); id != "" {
+	if id, err := s.sup.queueWorker(to, body.Text, body.Thread); err != nil {
+		writeJSON(w, 409, map[string]string{"error": err.Error()})
+		return
+	} else if id != "" {
 		writeJSON(w, 202, map[string]any{"trigger": id, "note": "queued; delivered when the worker is free"})
 		return
 	}

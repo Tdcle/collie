@@ -662,7 +662,43 @@ func (w *Worker) observedStatus(raw string) string {
 	return raw
 }
 
+// Connectivity is known independently of agent.list, even on a relay-only Hub.
+func (sp *Super) reconcileWorkerConnections() {
+	if sp.s == nil || sp.s.herdr == nil {
+		return
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	for _, w := range sp.st.Workers {
+		machine := workerMachineID(w)
+		if machine == "" || w.Ended || w.Stopped || w.Hibernating {
+			continue
+		}
+		_, err := sp.s.herdr.machine(machine)
+		offline := err != nil
+		if offline == w.MachineOffline {
+			continue
+		}
+		w.MachineOffline = offline
+		sp.changed()
+		if !offline {
+			continue
+		}
+		switch w.Status {
+		case "starting", "waiting", "working", "retrying", "blocked":
+		default:
+			if sp.workerAskedAt[w.Name].IsZero() && w.FirstTurn != "queued" && w.FirstTurn != "delivered" {
+				continue
+			}
+		}
+		message := fmt.Sprintf("%s 所在电脑 %s 已离线，任务进度无法确认。重连后会继续核对原任务。", w.Name, machine)
+		sp.addEntryLocked("event", w.Thread, message, w.Name, "error")
+		sp.ingestLocked("system", w.Thread, w.Name, message, "", routerName, w.Name)
+	}
+}
+
 func (sp *Super) tick(parent context.Context) {
+	sp.reconcileWorkerConnections()
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
 	snapshotAt := time.Now()

@@ -54,6 +54,7 @@ type Worker struct {
 	Note       string     `json:"note,omitempty"`
 	LastError  string     `json:"last_error,omitempty"`
 	RetryCount int        `json:"retry_count,omitempty"`
+	MachineOffline bool `json:"machine_offline,omitempty"`
 	FirstTurn  string     `json:"first_turn,omitempty"` // queued, delivered, or reported (until its pane settles)
 	LastReport string     `json:"last_report,omitempty"`
 	ReportAt   time.Time  `json:"report_at,omitempty"`

@@ -284,7 +284,13 @@ func nodeSession(ctx context.Context, cfg nodeConfig, name, hostname, home, bin,
 	hs := &http.Server{Handler: api, ReadHeaderTimeout: 10 * time.Second}
 	go hs.Serve(ln)
 	defer hs.Close()
-	go func() { <-ctx.Done(); sess.Close() }()
+	go func() {
+		select {
+		case <-ctx.Done():
+			sess.Close()
+		case <-sess.CloseChan():
+		}
+	}()
 
 	for {
 		st, err := sess.Accept()

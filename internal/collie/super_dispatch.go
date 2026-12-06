@@ -313,7 +313,7 @@ func (sp *Super) Spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	if !m.Local {
 		where = " @ " + m.Name
 	}
-	verb := "派出"
+	verb := "正在启动"
 	if resume != "" {
 		verb = "续上"
 	}

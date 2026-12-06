@@ -198,9 +198,10 @@
     const r = sup.router || {};
     const active = sup.workers.filter((w) => !w.ended);
     const running = active.filter(workerBusy).length;
+    const offline = active.filter((w) => w.machine_offline).length;
     const f = sup.follow;
     const stText = r.replied ? "在收尾" : collieStatus(r.status);
-    $("#nav-collie-sub").textContent = stText + (running ? ` · ${running} 个任务在跑` : active.length ? ` · 派出 ${active.length} 个` : f?.next ? ` · ${whenShort(f.next)} 跟进` : "");
+    $("#nav-collie-sub").textContent = stText + (running ? ` · ${running} 个任务在跑` : offline ? ` · ${offline} 个任务的电脑离线` : active.length ? ` · 派出 ${active.length} 个` : f?.next ? ` · ${whenShort(f.next)} 跟进` : "");
     $("#nav-collie-sub").title = f?.next ? `Collie 计划下次跟进：${whenShort(f.next)} · ${f.next_text || ""}` : "";
     $("#nav-collie-dot").className = "dot " + collieDot(r.status);
     const np = $("#nav-pending");

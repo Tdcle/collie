@@ -175,8 +175,11 @@ func (s *Server) handleSidebarReceipt(w http.ResponseWriter, r *http.Request, le
 	}
 	local, machine := split(v.To)
 	if fresh && v.Status == "managed" {
-		v.Status, v.Detail = "queued", s.sup.queueWorkerAt(managed, body.Text, body.Thread, body.To)
-		if v.Detail == "" {
+		v.Status = "queued"
+		v.Detail, err = s.sup.queueWorkerAt(managed, body.Text, body.Thread, body.To)
+		if err != nil {
+			v.Status, v.Detail = "rejected", err.Error()
+		} else if v.Detail == "" {
 			v.Status, v.Detail = "rejected", "managed worker exited before queueing"
 		} else if err := s.sup.flush(); err != nil {
 			v.Status, v.Detail = "managed", err.Error()
@@ -275,7 +278,9 @@ func (s *Server) handleSidebarReceipt(w http.ResponseWriter, r *http.Request, le
 func (s *Server) submitSidebar(parent context.Context, body sidebarSend) (string, string, *sidebarAnchor) {
 	// Preserve worker-first resolution for a local name that is also a sidebar ID.
 	if s.sup != nil {
-		if trigger := s.sup.queueWorker(body.To, body.Text, body.Thread); trigger != "" {
+		if trigger, err := s.sup.queueWorker(body.To, body.Text, body.Thread); err != nil {
+			return "rejected", err.Error(), nil
+		} else if trigger != "" {
 			if err := s.sup.flush(); err != nil {
 				return "unconfirmed", err.Error(), nil
 			}

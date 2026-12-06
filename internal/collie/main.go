@@ -90,7 +90,11 @@ func serve() {
 	if hn := srv.auths.HubName(); hn != "" {
 		srv.herdr.RenameMachine("hub", hn)
 	}
-	srv.herdr.onChange = sup.changed
+	srv.herdr.onChange = func() {
+		sup.mu.Lock()
+		defer sup.mu.Unlock()
+		sup.changed()
+	}
 	loadAgentNames(sup.db, srv.herdr)
 	loadAgentRuns(sup.db, srv.herdr)
 	srv.pruneOrphanMachineState()

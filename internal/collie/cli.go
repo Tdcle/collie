@@ -630,7 +630,7 @@ tidies memory/. Its journal is in dreams/.
   (a todo for them, an open question, a report or issue awaiting sign-off), add ` + "`--check`" + `
   so it stays in their pending reminder; leave ` + "`--check`" + ` off for plain updates or closed items.
 - ` + "`{{BIN}} spawn [--cwd DIR] [--machine M] [--kind K] [--model ID] [--effort E] [--arg FLAG]... [--thread T] [--name N] \"task brief\"`" + `
-  starts a worker in the background and returns at once. Defaults: kind {{WKIND}}, cwd {{WCWD}}.
+  requests a worker launch. Wait for the spawn result before announcing it. Starting or started only confirms launch progress. A queued brief still awaits delivery. Report an offline event on the original thread and check the existing worker after reconnect before retrying. Defaults: kind {{WKIND}}, cwd {{WCWD}}.
   ` + "`{{BIN}} list`" + ` shows connected computers, pinned ` + "`projects:`" + ` (name → computer, online status, agent, cwd), workers, threads and timers.
   Follow this 4-tier dispatch priority strictly:
   1. **Message & Project affinity (highest)**: When the human names a computer, a path, or a project

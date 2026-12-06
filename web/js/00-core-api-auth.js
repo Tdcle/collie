@@ -58,7 +58,7 @@
   const KIND_LABEL = { claude: "claude", codex: "codex", agy: "antigravity", antigravity: "antigravity", gemini: "gemini" };
   const STATUS_LABEL = {
     idle: "空闲", working: "工作中", waiting: "在等后台任务", blocked: "等你确认", done: "已完成", unknown: "运行中", shell: "终端",
-    asleep: "休眠中", starting: "启动中", gone: "已退出", failed: "启动失败",
+    offline: "电脑离线", asleep: "休眠中", starting: "启动中", gone: "已退出", failed: "启动失败",
   };
   const ROUTER = "collie";
   // Collie is one conversation to the human; the session behind it is an
@@ -635,7 +635,7 @@
   const paneOf = (name) => state.agents.find((a) => a.name === name)?.pane_id;
   // A worker's status as the sidebar shows it (which knows when it waits on
   // background work), else as Collie last saw it.
-  const workerStatus = (w) => (!w.ended && state.agents.find((a) => a.name === w.name)?.status) || w.status;
+  const workerStatus = (w) => (!w.ended && w.machine_offline && "offline") || (!w.ended && state.agents.find((a) => a.name === w.name)?.status) || w.status;
   const workerBusy = (w) => !w.ended && ["working", "starting", "waiting"].includes(workerStatus(w));
   const find = (id) => state.agents.find((a) => a.pane_id === id) || state.shells.find((a) => a.pane_id === id);
   // What to call an agent: the session's own title; a handle like "agy-1" says

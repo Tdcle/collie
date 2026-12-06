@@ -174,3 +174,27 @@ func TestUnnamedObservationCannotRedirectBrief(t *testing.T) {
 		t.Fatal("ambiguous pane ownership was accepted")
 	}
 }
+
+func TestWorkerDisconnectNotifiesThreadAndRejectsSend(t *testing.T) {
+	s, sp, _ := newMockHerdrEnv(t, nil)
+	w := snapshotWorker(sp, "win")
+	w.Thread = "job"
+	sp.reconcileWorkerConnections()
+	sp.reconcileWorkerConnections()
+	if !w.MachineOffline || w.Ended || len(sp.st.Triggers) != 1 || sp.st.Triggers[0].Thread != "job" || sp.st.Triggers[0].Targets[0] != routerName {
+		t.Fatalf("disconnected worker=%+v triggers=%+v", w, sp.st.Triggers)
+	}
+	for _, pane := range []string{"", w.PaneID} {
+		if id, err := sp.queueWorkerAt(w.Name, "continue", "", pane); err == nil || id != "" {
+			t.Fatalf("offline send: id=%q err=%v", id, err)
+		}
+	}
+	s.herdr.attach(&Machine{ID: "win", Online: true})
+	sp.reconcileWorkerConnections()
+	if w.MachineOffline || len(sp.st.Triggers) != 1 {
+		t.Fatal("reconnect failed to restore original worker")
+	}
+	if id, err := sp.queueWorker(w.Name, "continue", ""); id == "" || err != nil {
+		t.Fatalf("reconnected send: id=%q err=%v", id, err)
+	}
+}
