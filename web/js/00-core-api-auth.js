@@ -124,10 +124,10 @@
     let data = {};
     try { data = await res.json(); } catch {}
     if (res.status === 401) {
-      if (r.hub) throw new Error(`${r.hub.name} 不认这个浏览器了，在「设备」里重新添加它`);
-      showLogin(); throw Object.assign(new Error("请重新登录后发送"), { status: 401 });
+      if (r.hub) throw Object.assign(new Error(`${r.hub.name} 不认这个浏览器了，在「设备」里重新添加它`), { status: 401, code: data?.code || "" });
+      showLogin(); throw Object.assign(new Error("请重新登录后发送"), { status: 401, code: data?.code || "" });
     }
-    if (!res.ok) throw Object.assign(new Error(data.error || res.statusText), { status: res.status });
+    if (!res.ok) throw Object.assign(new Error(data?.error || res.statusText), { status: res.status, code: data?.code || "" });
     return r.hub ? tagIds(data, r.hub.key) : data;
   }
   // EventSource can't set headers: a remote hub takes its token in the URL.

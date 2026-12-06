@@ -3,6 +3,7 @@ package collie
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"sort"
@@ -252,8 +253,15 @@ func (s *Server) paneEarlier(w http.ResponseWriter, r *http.Request) {
 	var info struct {
 		Agent agentDetail `json:"agent"`
 	}
-	if err := s.herdr.Call(ctx, "agent.get", map[string]any{"target": id}, &info); err != nil || info.Agent.Agent == nil {
-		writeJSON(w, 404, map[string]any{"error": "这个窗格里没有 agent"})
+	if err := s.herdr.Call(ctx, "agent.get", map[string]any{"target": id}, &info); err != nil {
+		var he *HerdrError
+		if !errors.As(err, &he) || (he.Code != "pane_not_found" && he.Code != "agent_not_found" && he.Code != "not_found") {
+			fail(w, err)
+			return
+		}
+	}
+	if info.Agent.Agent == nil {
+		writeJSON(w, 404, map[string]any{"error": "这个窗格里没有 agent", "code": "pane_agent_gone"})
 		return
 	}
 	tr := s.transcriptFor(id, id, info.Agent, map[string]*transcript{})

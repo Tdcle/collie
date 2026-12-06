@@ -152,8 +152,11 @@ func (t *transcript) readAppended() bool {
 		changed = t.line(line) || changed
 	}
 	if len(t.msgs) > maxMessages*2 && t.limit == 0 { // a bounded read keeps all it reads
-		t.dropped += len(t.msgs) - maxMessages
-		t.msgs = append([]*Message(nil), t.msgs[len(t.msgs)-maxMessages:]...)
+		start := turnTailStart(t.msgs)
+		if start > 0 {
+			t.dropped += start
+			t.msgs = append([]*Message(nil), t.msgs[start:]...)
+		}
 	}
 	return changed
 }
@@ -177,6 +180,9 @@ func (t *transcript) openTail() {
 		t.offset, t.partial = fi.Size()-win, true
 		t.readAppended()
 		if len(t.msgs) >= maxMessages/2 {
+			if win < 4<<20 && t.dropped == 0 && len(t.msgs) < maxTurnTail && !hasTurnStart(t.msgs) {
+				continue
+			}
 			break
 		}
 	}
@@ -366,24 +372,43 @@ func (t *transcript) line(line []byte) bool {
 	return t.claudeLine(line)
 }
 
+const maxTurnTail = 240
+
+func hasTurnStart(msgs []*Message) bool {
+	for _, m := range msgs {
+		if m.Kind == "user" {
+			return true
+		}
+	}
+	return false
+}
+
+// A single tool-heavy turn may extend beyond the usual 60-message window.
+func turnTailStart(msgs []*Message) int {
+	start := max(0, len(msgs)-maxMessages)
+	if start == 0 || hasTurnStart(msgs[start:]) {
+		return start
+	}
+	for i := start - 1; i >= max(0, len(msgs)-maxTurnTail); i-- {
+		if msgs[i].Kind == "user" {
+			return i
+		}
+	}
+	return start
+}
+
 func (t *transcript) view() []*Message {
 	msgs := t.msgs
 	if len(t.pendingImgs) > 0 {
 		msgs = append(append([]*Message(nil), t.msgs...), &Message{Kind: "assistant", Text: strings.Join(t.pendingImgs, "\n"), at: t.lineAt})
 	}
 	if len(t.prefix) == 0 {
-		if len(msgs) > maxMessages {
-			return msgs[len(msgs)-maxMessages:]
-		}
-		return msgs
+		return msgs[turnTailStart(msgs):]
 	}
 	all := make([]*Message, 0, len(t.prefix)+len(msgs))
 	all = append(all, t.prefix...)
 	all = append(all, msgs...)
-	if len(all) > maxMessages {
-		return all[len(all)-maxMessages:]
-	}
-	return all
+	return all[turnTailStart(all):]
 }
 
 var msgImageRefRe = regexp.MustCompile(`(?i)\.(?:png|jpe?g|gif|webp|svg|bmp)\b`)

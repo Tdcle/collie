@@ -240,6 +240,10 @@
     th._threadKey = "";
     th._pendingReset = false;
     th._earlierIdentity = "";
+    th._earlierGen = (th._earlierGen || 0) + 1;
+    th._earlierGone = false;
+    th._earlierFailed = false;
+    th._loadingEarlier = false;
     th._sig = ""; th._msgs = null; th._pending = null; th._streaming = null; th._blocks = null; th._older = null; showRaw = false;
   }
   function markPendingChatReset(th) {
@@ -585,22 +589,35 @@
   };
   const earlierCursor = (el) => (el._older ? el._olderEarlier : el._liveEarlier) || 0;
   function resetEarlier(el, url, identity = "") {
-    if (identity && el._earlierIdentity === identity && el._earlierURL) {
+    const nextIdentity = identity || "";
+    const makeLoadMore = () => url && (() => {
+      if (el._earlierGone) return;
+      el._earlierFailed = false;
+      if (earlierCursor(el) > 0) return loadEarlier(el);
+    });
+    if (nextIdentity && el._earlierIdentity === nextIdentity && el._earlierURL) {
       el._earlierURL = url;
-      el._loadMore = url && (() => { el._earlierFailed = false; if (earlierCursor(el) > 0) return loadEarlier(el); });
+      el._loadMore = makeLoadMore();
       return;
     }
-    el._earlierIdentity = identity || "";
+    el._earlierIdentity = nextIdentity;
+    el._earlierGen = (el._earlierGen || 0) + 1;
+    el._earlierGone = false;
+    el._earlierFailed = false;
+    el._loadingEarlier = false;
     el._older = null; el._olderEarlier = 0; el._liveEarlier = 0; el._earlierURL = url;
-    el._loadMore = url && (() => { el._earlierFailed = false; if (earlierCursor(el) > 0) return loadEarlier(el); });
+    el._loadMore = makeLoadMore();
   }
 
   // Scrolled to the top of a conversation: fetch the page before the oldest
   // message shown, keeping the reader's place via visible-message anchoring.
   async function loadEarlier(el) {
-    if (el._loadingEarlier || !el._earlierURL) return;
+    if (el._loadingEarlier || el._earlierGone || !el._earlierURL) return;
     const cursor = earlierCursor(el);
     if (!cursor) return;
+    const reqGen = el._earlierGen || 0;
+    const reqIdentity = el._earlierIdentity || "";
+    const isStale = () => reqGen !== (el._earlierGen || 0) || (el._earlierIdentity || "") !== reqIdentity || !el._earlierURL;
     const s = scroller(el);
     const preBusySnap = captureThreadAnchor(el, s);
     el._loadingEarlier = true;
@@ -608,14 +625,22 @@
     if (preBusySnap) applyThreadAnchor(el, s, preBusySnap);
     try {
       const r = await api(el._earlierURL(cursor));
-      if (el._earlierURL && earlierCursor(el) === cursor) {
+      if (isStale()) return;
+      if (earlierCursor(el) === cursor) {
         el._older = (r.messages || []).concat(el._older || []);
         el._olderEarlier = r.earlier || 0;
       }
     } catch (err) {
-      el._earlierFailed = true; // scrolling up tries again; nothing loops on its own
-      toast(err.message, "attn");
+      if (isStale()) return;
+      if (err?.status === 404 && err?.code === "pane_agent_gone") {
+        el._earlierGone = true;
+        el._earlierFailed = true;
+      } else {
+        el._earlierFailed = true; // scrolling up tries again; nothing loops on its own
+        toast(err.message, "attn");
+      }
     }
+    if (isStale()) return;
     const snap = captureThreadAnchor(el, s);
     el._loadingEarlier = false;
     el._restoringEarlier = true;
@@ -684,11 +709,12 @@
     return false;
   }
 
-  function renderToolRunHTML(run, start, open) {
+  function renderToolRunHTML(run, start, open, endedHistory = false) {
     const row = (t, k) => {
-      const cls = t.error ? "err" : (t.output ? "" : "pending");
+      const noOutputEnded = endedHistory && !t.error && !t.output;
+      const cls = t.error ? "err" : (t.output || noOutputEnded ? "" : "pending");
       return `<details class="tool ${cls}" data-i="${k}" ${open.has(String(k)) ? "open" : ""}>`
-        + `<summary><span class="tname">${esc(t.name)}</span><span class="targ">${esc(t.input)}</span></summary>`
+        + `<summary><span class="tname">${esc(t.name)}</span><span class="targ">${esc(t.input)}</span>${noOutputEnded ? `<span class="tstate" style="flex:none;font-size:11.5px;white-space:nowrap">已结束（无输出记录）</span>` : ""}</summary>`
         + (t.output ? `<pre>${esc(t.output)}</pre>` : "") + `</details>`;
     };
     if (run.length <= 3 || !prefs.fold()) {
@@ -703,7 +729,7 @@
       + `</details>${row(run[run.length - 1], start + run.length - 1)}</div>`;
   }
 
-  function renderProcessItemsHTML(procItems, open) {
+  function renderProcessItemsHTML(procItems, open, endedHistory = false) {
     let out = "", p = 0;
     while (p < procItems.length) {
       if (procItems[p].m.kind === "tool") {
@@ -713,7 +739,7 @@
           run.push(procItems[p].m);
           p++;
         }
-        out += renderToolRunHTML(run, procItems[s].idx, open);
+        out += renderToolRunHTML(run, procItems[s].idx, open, endedHistory);
       } else {
         const pm = procItems[p].m;
         const rCls = (pm.phase === "reasoning" ? " reasoning" : "") + (pm.streaming ? " streaming" : "");
@@ -734,6 +760,8 @@
     const open = new Set($$("details.tool[open], details.toolrun[open], details.turn-proc[open]", el).map((d) => d.dataset.i));
     if (!msgs.length) { el.innerHTML = `<div class="thread-empty">${empty}</div>`; el._sig = ""; el._blocks = null; return; }
     const threadWorking = isThreadActivelyWorking(el);
+    const convKey = el?._threadKey || el?._earlierIdentity || (el?.id === "x-thread" ? extCur : "") || "";
+    const endedHistory = typeof convKey === "string" && convKey.startsWith("h:");
     const blocks = [];
     const anchorCounts = new Map();
     let html = "", i = 0;
@@ -775,7 +803,7 @@
       const procSig = procItems.map((x) => `${x.m.kind}:${x.m.name || ""}:${String(x.m.input || x.m.text || "").slice(0, 40)}`).join("|");
       const ak = makeAnchorKey("proc", procSig, anchorCounts);
       if (isLiveGroup || !prefs.fold()) {
-        html += `<div class="turn-live-proc" data-anchor-key="${esc(ak)}">${renderProcessItemsHTML(procItems, open)}</div>`;
+        html += `<div class="turn-live-proc" data-anchor-key="${esc(ak)}">${renderProcessItemsHTML(procItems, open, endedHistory)}</div>`;
         cut();
         return;
       }
@@ -791,7 +819,7 @@
       html += `<details class="turn-proc" data-i="${key}" data-anchor-key="${esc(ak)}" ${open.has(key) ? "open" : ""}>`
         + `<summary><svg class="tp-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg><span class="tp-title">思考与执行过程</span>`
         + (subSummary ? `<span class="tp-sub">${esc(subSummary)}${errs ? ` · <b class="errs">${errs} 个出错</b>` : ""}</span>` : "")
-        + `</summary><div class="turn-proc-body">${renderProcessItemsHTML(procItems, open)}</div></details>`;
+        + `</summary><div class="turn-proc-body">${renderProcessItemsHTML(procItems, open, endedHistory)}</div></details>`;
       cut();
     };
 
@@ -910,9 +938,10 @@
     }
     // Too short to scroll, with more before it: there is no top to scroll
     // to, so bring the earlier page in now.
-    if (el._earlierURL && !el._loadingEarlier && !el._earlierFailed && earlierCursor(el) > 0) {
+    if (el._earlierURL && !el._loadingEarlier && !el._earlierFailed && !el._earlierGone && earlierCursor(el) > 0) {
       const s = scroller(el);
-      if (s.scrollHeight <= s.clientHeight + 100) setTimeout(() => loadEarlier(el));
+      const gen = el._earlierGen || 0;
+      if (s.scrollHeight <= s.clientHeight + 100) setTimeout(() => { if ((el._earlierGen || 0) === gen) loadEarlier(el); });
     }
   }
 
