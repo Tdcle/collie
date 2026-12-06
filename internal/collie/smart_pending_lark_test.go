@@ -202,3 +202,19 @@ func TestPendingUpstreamQuote(t *testing.T) {
 		t.Fatalf("direct reply left pending: %#v", got)
 	}
 }
+
+func TestFeishuSubtitleOnlyAddsMetadata(t *testing.T) {
+	n := notice{text: "正文第一句。", re: &Quote{Text: "引用第一句"}}
+	for _, label := range []string{"", "正文第一句", "引用第一句"} {
+		n.workerLabel = label
+		_, sub := feishuCardHeaderFields([]notice{n}, "Collie", "default")
+		if sub != "" {
+			t.Fatalf("label %q produced repeated subtitle %q", label, sub)
+		}
+	}
+	batch := []notice{n, n}
+	_, sub := feishuCardHeaderFields(batch, "Collie", "default")
+	if sub == "" || sub != feishuBatchSummary(batch) {
+		t.Fatalf("batch subtitle = %q", sub)
+	}
+}

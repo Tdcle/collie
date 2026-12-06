@@ -212,7 +212,7 @@ func TestLarkCardNeedsYouWithOptions(t *testing.T) {
 		btnLabel: "前往处理确认",
 	}}
 	card := larkCard(ns, "https://101.200.80.58")
-	if !strings.Contains(card, `"template":"orange"`) || !strings.Contains(card, `"title":{"content":"需要你"`) || !strings.Contains(card, `"subtitle":{"content":"要先停掉测试容器吗？"`) || !strings.Contains(card, "「停掉」") {
+	if !strings.Contains(card, `"template":"orange"`) || !strings.Contains(card, `"title":{"content":"需要你"`) || strings.Contains(card, `"subtitle"`) || !strings.Contains(card, `"summary":{"content":`) || !strings.Contains(card, "「停掉」") {
 		t.Fatalf("unexpected larkCard output: %s", card)
 	}
 }
