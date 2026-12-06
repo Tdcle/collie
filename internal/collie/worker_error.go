@@ -293,10 +293,16 @@ func (sp *Super) workerAgentError(ctx context.Context, w *Worker, summary string
 // known to be hard-exhausted / in arrears / unauthenticated, Retryable is
 // downgraded to false so we fail fast instead of wasting backoff retries.
 func (sp *Super) detectWorkerAPIError(ctx context.Context, w *Worker, summary string) workerAPIError {
+	if w == nil {
+		return workerAPIError{}
+	}
+	if msg := sp.nativeWorkerStop(ctx, w); msg != "" {
+		return workerAPIError{Message: msg}
+	}
 	var apiErr workerAPIError
-	if msg := workerSummaryError(summary); msg != "" {
+	if msg := workerSummaryError(summary); msg != "" && nativeStopMessage(w.Kind, msg) == "" {
 		apiErr = classifyWorkerAPIError(msg)
-	} else if msg := sp.workerAgentError(ctx, w, summary); msg != "" {
+	} else if msg := sp.workerAgentError(ctx, w, summary); msg != "" && nativeStopMessage(w.Kind, msg) == "" {
 		apiErr = classifyWorkerAPIError(msg)
 	}
 	if apiErr.Message != "" && apiErr.Retryable && w != nil && sp != nil && sp.s != nil {

@@ -182,6 +182,14 @@ func (m *mockHerdrEnv) handle(method string, params map[string]any) (any, *Herdr
 			})
 		}
 		return map[string]any{"type": "workspace.list", "workspaces": wss}, nil
+	case "agent.get":
+		target, _ := params["target"].(string)
+		for _, p := range m.panes {
+			if p.session != "" && (target == p.paneID || target == p.name) {
+				return map[string]any{"agent": map[string]any{"agent": p.kind, "agent_status": p.status, "agent_session": map[string]string{"kind": "id", "value": p.session}}}, nil
+			}
+		}
+		return nil, &HerdrError{Code: "not_found", Message: "no agent session"}
 	case "pane.get":
 		pid, _ := params["pane_id"].(string)
 		for _, p := range m.panes {

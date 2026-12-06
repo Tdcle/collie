@@ -1346,7 +1346,7 @@ func (sp *Super) workerDead(ctx context.Context, w *Worker) {
 	if w.WorkspaceID != "" {
 		_ = sp.s.herdr.Call(ctx, "workspace.close", map[string]any{"workspace_id": w.WorkspaceID}, nil)
 	}
-	why := deathReason(tail)
+	why := firstNonEmpty(nativeScreenStop(w.Kind, tail), deathReason(tail))
 	if len([]rune(why)) > 200 {
 		why = string([]rune(why)[:200]) + "…"
 	}

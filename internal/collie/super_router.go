@@ -690,6 +690,7 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 		return
 	}
 	wasChat := sp.routerAskedChat
+	kind := sp.st.Settings.RouterKind
 	sp.routerAskedAt = time.Time{}
 	sp.routerAskedChat = false
 	sp.lastRouter = nil
@@ -718,8 +719,12 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 	if err != nil {
 		return
 	}
-	if msg := routerScreenError(rr.Text); msg != "" {
-		class := classifyRouterTurnError(msg)
+	msg := routerScreenError(rr.Text)
+	class := classifyRouterTurnError(msg)
+	if stop := nativeScreenStop(kind, rr.Text); stop != "" {
+		msg, class = stop, routerErrPermanent
+	}
+	if msg != "" {
 		sp.mu.Lock()
 		if class != routerErrPermanent {
 			waits := sp.routerRetryScheduleLocked(class)
