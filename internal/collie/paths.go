@@ -252,6 +252,9 @@ func samePath(a, b string) bool {
 }
 
 func posixPathKey(p string) string {
+	if p == "" {
+		return ""
+	}
 	return path.Clean(strings.TrimSuffix(p, "/"))
 }
 

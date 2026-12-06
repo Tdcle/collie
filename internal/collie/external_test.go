@@ -106,11 +106,19 @@ func TestExternalCodexRolloutScan(t *testing.T) {
 	oldest := now.Add(-time.Hour)
 	write("older", `C:\WORK\Repo`, now.Add(-time.Minute))
 	write("tie-a", `c:/work/repo/`, now)
+	// Glob visits sibling directories by name. Sorting joined path strings
+	// would put "03-extra/rollout-..." before "03/rollout-..." on both OSes.
+	dir += "-extra"
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
 	win := write("tie-z", `\\?\C:\Work\Repo`, now)
 	unix := write("unix", "/work/Repo", oldest.Add(-5*time.Second))
 	write("stale", "/other", oldest.Add(-6*time.Second))
 	unc := write("unc", "//HOST/Share/Σ", now)
 	backslash := write("backslash", `\\Server\Share\Docs`, now)
+	unknown := write("unknown", "", now)
+	dot := write("dot", ".", now.Add(time.Second))
 	tests := []struct {
 		cwd          string
 		start        time.Time
@@ -125,7 +133,8 @@ func TestExternalCodexRolloutScan(t *testing.T) {
 		{`\\host\share\ς`, now, unc, "unc"},
 		{"//server/share/docs", now, backslash, "backslash"},
 		{"/missing", now, "", ""},
-		{"", now, "", ""},
+		{"", now, unknown, "unknown"},
+		{".", now, dot, "dot"},
 	}
 	var sessions []*External
 	for i, tc := range tests {

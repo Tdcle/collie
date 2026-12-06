@@ -435,11 +435,12 @@ func (s *Server) locateExternal(e *External, p *proc) {
 type codexRollout struct {
 	path, id string
 	updated  time.Time
+	order    int
 }
 
 // Break mtime ties in glob order, as the original per-process search did.
 func (r codexRollout) newer(s codexRollout) bool {
-	return r.updated.After(s.updated) || (r.updated.Equal(s.updated) && r.path > s.path)
+	return r.updated.After(s.updated) || (r.updated.Equal(s.updated) && r.order > s.order)
 }
 
 type codexRolloutIndex struct {
@@ -453,16 +454,13 @@ func (s *Server) scanCodexRollouts(since time.Time) codexRolloutIndex {
 		asWindows: make(map[string]codexRollout),
 	}
 	files, _ := filepath.Glob(filepath.Join(s.codexHome(), "sessions", "*", "*", "*", "rollout-*.jsonl"))
-	for _, f := range files {
+	for i, f := range files {
 		fi, err := os.Stat(f)
 		if err != nil || fi.ModTime().Before(since) {
 			continue
 		}
 		id, cwd := codexMeta(f)
-		if cwd == "" {
-			continue
-		}
-		r := codexRollout{f, id, fi.ModTime()}
+		r := codexRollout{f, id, fi.ModTime(), i + 1}
 		win := windowsPathKey(cwd)
 		if r.newer(index.asWindows[win]) {
 			index.asWindows[win] = r
@@ -505,9 +503,6 @@ func locateExternalCodex(sessions []*External, scan func(time.Time) codexRollout
 	}
 	index := scan(oldest.Add(-slack))
 	for _, e := range sessions {
-		if e.Cwd == "" {
-			continue
-		}
 		if r := index.latest(e.Cwd); r.path != "" && !r.updated.Before(e.Started.Add(-slack)) {
 			e.path, e.format, e.Session, e.Updated = r.path, "codex", r.id, r.updated
 		}
