@@ -16,7 +16,8 @@ import (
 
 var nativeLoginTimeout = regexp.MustCompile(`(?i)^(?:(?:error|fatal)[:：] *)?(?:login reached its time limit|(?:login|authentication|oauth) (?:timed out|expired)|(?:your )?(?:login session|session|oauth token|access token|refresh token) (?:has )?expired|登录(?:已)?(?:超时|过期)|登录会话已过期)(?:[ .。·,:：-]+(?:please (?:run /login|log in again|sign in again)|请重新登录))?[.!。！]?$`)
 
-var exhaustedCodexRetry = regexp.MustCompile(`(?i)^exceeded retry limit, last status: [1-5][0-9]{2}(?: [a-z ]+)?[.]?$`)
+var exhaustedCodexRetry = regexp.MustCompile(`(?i)^exceeded retry limit(?:, last status: [1-5][0-9]{2}(?: [a-z ]+)?)?\.?$`)
+var codexContextLimit = regexp.MustCompile(`(?i)^(?:your input exceeds the context window\b|context_(?:length|window)_exceeded\b|this model['’]s maximum context length is \d+)`)
 
 func nativeStopMessage(kind, msg string) string {
 	kind = canonicalSessionKind(kind)
@@ -27,7 +28,7 @@ func nativeStopMessage(kind, msg string) string {
 		return clip(msg, 120) + " · 请在这台电脑上重新登录 " + kind
 	}
 	if kind == "codex" {
-		if exhaustedCodexRetry.MatchString(msg) {
+		if exhaustedCodexRetry.MatchString(msg) || codexContextLimit.MatchString(msg) {
 			return clip(msg, 200)
 		}
 		var v struct {
@@ -46,6 +47,9 @@ func nativeScreenStop(kind, screen string) string {
 	lines := scanWorkerScreenLines(strings.Split(screen, "\n"))
 	for _, ln := range slices.Backward(lines) {
 		l := ln.trimmed
+		if strings.HasPrefix(l, "? for shortcuts") || liveWorkedEnd.MatchString(l) {
+			continue
+		}
 		if ln.isTool || strings.HasPrefix(l, "• ") || strings.HasPrefix(l, "⏺ ") || strings.HasPrefix(l, "● ") {
 			return ""
 		}
@@ -58,6 +62,9 @@ func nativeScreenStop(kind, screen string) string {
 		banner := hasExplicitErrorPrefix(l)
 		if banner {
 			l = trimWorkerErrorLine(l)
+		}
+		if prefix, rest, ok := strings.Cut(l, ":"); ok && strings.EqualFold(prefix, "error") {
+			l, banner = strings.TrimSpace(rest), true
 		}
 		if banner || nativeLoginTimeout.MatchString(l) {
 			return nativeStopMessage(kind, l)
@@ -86,32 +93,56 @@ func codexRolloutStop(path string, since time.Time) string {
 	if err != nil {
 		return ""
 	}
-	lines := bytes.Split(b, []byte{'\n'})
-	for i := len(lines) - 1; i >= 0; i-- {
+	// Do not interpret a record until its newline has been written, even
+	// when its JSON body already parses.
+	last := bytes.LastIndexByte(b, '\n')
+	if last < 0 {
+		return ""
+	}
+	lines := bytes.Split(b[:last], []byte{'\n'})
+	if size > window {
+		lines = lines[1:] // the first record may start outside the window
+	}
+	var stop, turn string
+	for _, line := range lines {
 		var v struct {
 			Timestamp time.Time
 			Type      string
-			Payload   struct{ Type, Role, Message string }
+			Payload   struct {
+				Type, Role, Message string
+				Turn                string          `json:"turn_id"`
+				LastMessage         string          `json:"last_agent_message"`
+				ErrorInfo           json.RawMessage `json:"codex_error_info"`
+			}
 		}
-		if json.Unmarshal(lines[i], &v) != nil {
+		if json.Unmarshal(line, &v) != nil || v.Timestamp.IsZero() || v.Timestamp.Before(since) {
 			continue
-		}
-		if v.Timestamp.IsZero() || v.Timestamp.Before(since) {
-			return ""
 		}
 		if v.Type == "event_msg" {
 			switch v.Payload.Type {
+			case "task_started":
+				turn, stop = v.Payload.Turn, ""
+			case "user_message", "agent_message":
+				stop = ""
+			case "task_complete":
+				if v.Payload.LastMessage != "" && (v.Payload.Turn == "" || turn == "" || v.Payload.Turn == turn) {
+					stop = ""
+				}
 			case "error":
-				return nativeStopMessage("codex", strings.TrimSpace(v.Payload.Message))
-			case "task_started", "user_message", "agent_message":
-				return ""
+				if v.Payload.Turn != "" && turn != "" && v.Payload.Turn != turn {
+					continue
+				}
+				stop = nativeStopMessage("codex", strings.TrimSpace(v.Payload.Message))
+				if stop == "" && (string(v.Payload.ErrorInfo) == `"contextWindowExceeded"` || string(v.Payload.ErrorInfo) == `"context_window_exceeded"`) {
+					stop = "Codex context window exceeded"
+				}
 			}
 		}
 		if v.Type == "response_item" && v.Payload.Type == "message" {
-			return ""
+			stop = ""
 		}
 	}
-	return ""
+	return stop
 }
 
 func (s *Server) paneNativeStop(ctx context.Context, pane, kind, expected string, since time.Time) string {

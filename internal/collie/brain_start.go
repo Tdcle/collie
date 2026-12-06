@@ -36,6 +36,9 @@ func (sp *Super) waitCodexSession(parent context.Context, pane string) error {
 		a := info.Agent
 		screen, readErr := sp.s.herdr.Read(ctx, pane, "recent_unwrapped", "text", 60)
 		if readErr == nil {
+			if why := nativeScreenStop("codex", screen.Text); strings.Contains(why, "重新登录") {
+				return errors.New(why)
+			}
 			// A brand-new pane can still show its shell launcher while the
 			// agent is registering. PowerShell's "-ErrorAction" is not stderr.
 			if why := strings.TrimSpace(startupErrorLine.FindString(screen.Text)); why != "" && (routingTimeout(why) || err != nil || deref(a.Agent) == "") {

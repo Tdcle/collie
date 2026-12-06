@@ -15,6 +15,8 @@ func TestNativeStopEvidence(t *testing.T) {
 		{"agy", "Login reached its time limit · Please run /login", "重新登录"},
 		{"codex", "⚠ Your session has expired", "重新登录"},
 		{"codex", ctx, "context window"},
+		{"codex", "■ Your input exceeds the context window of this model.\n›\n? for shortcuts", "context window"},
+		{"codex", "Error: Exceeded retry limit", "retry limit"},
 		{"codex", "■ exceeded retry limit, last status: 429 Too Many Requests", "429"},
 		{"agy", ctx, ""}, {"codex", "› Please explain Login reached its time limit", ""},
 		{"codex", "• Your session has expired", ""}, {"codex", "└ Login reached its time limit", ""},
@@ -29,22 +31,41 @@ func TestNativeStopEvidence(t *testing.T) {
 
 func TestCodexRolloutStopBoundary(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "rollout.jsonl")
-	const failure = `{"timestamp":"2026-12-05T01:00:00Z","type":"event_msg","payload":{"type":"error","message":"exceeded retry limit, last status: 429 Too Many Requests"}}`
+	const retry = `{"timestamp":"2026-12-05T01:00:00Z","type":"event_msg","payload":{"type":"error","turn_id":"owned","message":"exceeded retry limit, last status: 429 Too Many Requests"}}`
+	const start = `{"timestamp":"2026-12-05T01:00:01Z","type":"event_msg","payload":{"type":"task_started","turn_id":"current"}}`
+	const limit = `{"timestamp":"2026-12-05T01:00:02Z","type":"event_msg","payload":{"type":"error","turn_id":"current","codex_error_info":"contextWindowExceeded"}}`
+	const prose = `{"timestamp":"2026-12-05T01:00:03Z","type":"response_item","payload":{"type":"message","role":"assistant","message":"Your input exceeds the context window"}}`
+	const stale = `{"timestamp":"2026-12-05T01:00:04Z","type":"event_msg","payload":{"type":"error","turn_id":"owned","message":"exceeded retry limit"}}`
 	at, _ := time.Parse(time.RFC3339, "2026-12-05T01:00:00Z")
 	for _, tc := range []struct {
-		suffix string
-		since  time.Time
-		want   bool
+		name, body string
+		since      time.Time
+		want       string
 	}{
-		{"", at, true}, {"", at.Add(time.Second), false},
-		{"\n" + `{"timestamp":"2026-12-05T01:00:01Z","type":"event_msg","payload":{"type":"task_started"}}`, at, false},
+		{"retry", retry + "\n", at, "429"},
+		{"partial record", retry, at, ""},
+		{"previous turn", retry + "\n", at.Add(time.Second), ""},
+		{"new turn", retry + "\n" + start + "\n", at, ""},
+		{"structured limit", start + "\n" + limit + "\n", at, "context window exceeded"},
+		{"later prose", start + "\n" + limit + "\n" + prose + "\n", at, ""},
+		{"foreign turn", start + "\n" + stale + "\n", at, ""},
 	} {
-		if err := os.WriteFile(path, []byte(failure+tc.suffix), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if got := codexRolloutStop(path, tc.since); (got != "") != tc.want {
-			t.Fatalf("stop = %q; want match %v", got, tc.want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(tc.body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if got := codexRolloutStop(path, tc.since); tc.want == "" && got != "" || !strings.Contains(got, tc.want) {
+				t.Fatalf("stop = %q; want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCodexStartupStopsAtLoginExpiry(t *testing.T) {
+	_, sp, mock := newMockHerdrEnv(t, []mockHerdrPane{{name: routerName, paneID: "w:p", kind: "codex", status: "idle", session: "fresh", screen: "■ Login timed out"}})
+	err := sp.waitCodexSession(t.Context(), "w:p")
+	if err == nil || !strings.Contains(err.Error(), "重新登录 codex") || len(mock.prompts) != 0 {
+		t.Fatalf("startup error = %v, prompt count = %d", err, len(mock.prompts))
 	}
 }
 
