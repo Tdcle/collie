@@ -1,6 +1,6 @@
 ---
 name: collie-dual-release
-description: 在 Tdcle/collie 单项上线或多项合批发布时使用。从本地 main 构建 Linux Hub 和 Windows wlc，部署后核对运行版本，通过真实 Chrome 双视口验收，再一次推送 origin/main。
+description: 在 Tdcle/collie 单项上线或多项合批发布时使用。从本地 main 构建双端，部署 Hub，经真实 Chrome 双视口验收后推送 origin/main，最后独立切换 Windows wlc 并核验。
 ---
 
 # Collie 双端发布
@@ -48,7 +48,7 @@ if ($LASTEXITCODE -ne 0) { throw 'wlc 编译失败' }
 if ((& $winBuild version) -ne "collie $version") { throw 'wlc 候选版本不符' }
 ```
 
-## 3. 部署并核验运行版本
+## 3. 部署 Hub 并核验运行版本
 
 **Linux Hub** 使用 SSH 别名 `collie-ecs`，系统级单元为 `collie-hub.service`。先用 `systemctl show collie-hub.service -p MainPID` 和 `readlink -f /proc/<MainPID>/exe` 确认运行路径为 `/root/.local/bin/collie`。上传到同目录临时文件，核对 SHA-256 后原子替换，仅重启 Hub。
 
@@ -64,21 +64,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Hub 校验、替换或重启失败' }
 
 绝不改动或重启 `collie-egress.service`，Mihomo 固定监听 `127.0.0.1:18793`。沿用现有 SSH 配置，绝不覆盖 `/root/.ssh/id_ed25519`。
 
-**Windows wlc** 使用当前用户的隐藏 daemon 和已有配对，登录自启由 HKCU Run 调用 `.collie\autostart-node.vbs`。在能跨节点断连继续执行的本机 PowerShell 中，先停 daemon 释放文件锁，再替换并启动。
-
-```powershell
-$bin = Join-Path $env:USERPROFILE '.local\bin\collie.exe'
-& $bin daemon stop node
-if ($LASTEXITCODE -ne 0) { throw 'wlc 停止失败' }
-Copy-Item -LiteralPath $winBuild -Destination $bin -Force -ErrorAction Stop
-if ((Get-FileHash $bin).Hash -ne (Get-FileHash $winBuild).Hash) { throw 'wlc 文件校验失败' }
-& $bin daemon start node --
-if ($LASTEXITCODE -ne 0) { throw 'wlc 启动失败' }
-& $bin daemon status node
-if ($LASTEXITCODE -ne 0) { throw 'wlc daemon 未运行' }
-```
-
-等待节点重连。在已登录的 Hub 打开「设备与节点」，检查 `GET /api/devices` 返回 200、`hub.version == $version`，且 `devices` 中 `id == "wlc"` 的记录同时满足 `online == true`、`version == $version`。记录完整候选 SHA 和两个运行版本。Hub 或 Win 均不留本地回滚备份目录；需要回滚时从 Git 历史取已验收提交，重新构建、部署并复验双端。
+在已登录的 Hub 打开「设备与节点」，用新请求确认 `GET /api/devices` 返回 200 且 `hub.version == $version`。此时 wlc 仍运行原版本，保留节点和 herdr 供 Chrome 验收使用。
 
 ## 4. 真实 Chrome 双视口验收
 
@@ -88,6 +74,39 @@ if ($LASTEXITCODE -ne 0) { throw 'wlc daemon 未运行' }
 2. 从对应按钮、菜单或实际深链触发本次变更的核心操作，核对结果和手机触控布局。合批时在两个视口逐项验证。
 3. 记录每个视口的入口、操作、结果及 Console 异常、失败请求。仅确认属于历史截图跨机回退查找的预期 404 可放行，记录对应请求；其他未解释的错误须定位并复验。
 
-## 5. 验收后推送
+## 5. 暂存 Win 候选、清理临时文件并推送
 
-回到本地 `main`，核对 `git rev-parse main` 仍为已验收的完整 `$sha`，重查远端基线和待推提交范围。全部通过后只执行一次 `git push origin main`，再用 `git ls-remote origin refs/heads/main` 核对远端完整 SHA 等于 `$sha`。推送被拒或 SHA 不符时停止并报告差异，禁止强推。清理本次临时 worktree、构建产物和残留上传临时文件；回报提交范围、双端运行版本、两个视口结果与远端 SHA。
+在运行中的 `collie.exe` 旁暂存同卷候选文件，记下 SHA-256。最终替换会消耗该文件。Hub 和 Win 均不留本地回滚备份。如需回滚，从 Git 历史取已验收提交重新构建、部署和复验双端。
+
+```powershell
+$winHash = (Get-FileHash -LiteralPath $winBuild -Algorithm SHA256 -ErrorAction Stop).Hash
+$pending = Join-Path $env:USERPROFILE ".local\bin\collie-$winHash.pending.exe"
+if (-not (Test-Path -LiteralPath $pending)) { [IO.File]::Copy($winBuild, $pending) }
+if ((Get-FileHash -LiteralPath $pending -ErrorAction Stop).Hash -ne $winHash) { throw 'Win 暂存文件校验失败' }
+```
+
+1. 回到本地 `main` 主工作区，用 `git worktree remove <本次临时目录>` 清理本次创建的 detached worktree，清理本次构建目录和残留的 Hub 上传临时文件。保留上述待替换文件。用 `git status --porcelain` 确认主工作区干净，遇到他人改动须保留并报告。
+2. 确认当前分支为 `main`、`git rev-parse HEAD` 等于已验收的完整 `$sha`。执行 `git fetch origin main`，重查远端基线和待推提交范围。通过后执行一次 `git push origin main`。若远端已对齐，直接核验即可。
+3. 用 `git ls-remote origin refs/heads/main` 核对远端完整 SHA 等于 `$sha`。清理、工作区或远端核验失败均在切换 Win 前停止，推送被拒时严禁强推。放弃本次切换时清理本次候选文件。
+4. 在可重连的发布线程记下提交范围、完整 SHA、目标 `$version`、Win 候选路径和 SHA-256、Hub 实际版本、双视口验收结果及已核对的远端 SHA，注明「待切换并核验 wlc」。完成交接后才能停 Win 进程。
+
+## 6. 最后切换 Windows wlc
+
+使用当前用户已有配对和 HKCU Run 自启配置。在主工作区用本机 WMI 启动[切换脚本](scripts/switch-wlc.ps1)。它在同一登录会话、独立于窗格的进程树中延迟执行 `collie.exe daemon stop node`、替换文件、`collie.exe daemon start node --` 和 `daemon status node`。窗格内直接停 daemon 可能因 Windows 的 `taskkill /T` 连带退出，普通 `Start-Process` 加隐藏窗口或延迟也不能保证脱离父进程树。
+
+```powershell
+$switchScript = (Resolve-Path -LiteralPath '.agents\skills\collie-dual-release\scripts\switch-wlc.ps1' -ErrorAction Stop).Path
+$shellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$session = (Get-Process -Id $PID).SessionId
+$command = '"{0}" -NoProfile -NonInteractive -WindowStyle Hidden -File "{1}" -Sha256 {2} -SessionId {3}' -f $shellExe, $switchScript, $winHash, $session
+$launch = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$command} -ErrorAction Stop
+if ($launch.ReturnValue -ne 0) { throw "WMI 启动失败 ($($launch.ReturnValue))" }
+```
+
+WMI 返回成功后等待重连并核验，勿重复投递切换命令。正常换版只需重启节点，现有 herdr 可继续使用。若节点停止时连带退出 herdr，Collie 在下次连接时会尝试拉起 `herdr server`。严禁在发布窗格按进程名批量终止 collie 或 herdr。
+
+**重连收尾。** Win 切换时发布助手窗格退出属预期中断。重连后由轻量核验助手读取上述交接记录，只做以下核验。**严禁整套重跑发布。**
+
+- 在已登录的 Hub 刷新「设备与节点」，等 wlc 重连后查看新返回的 `GET /api/devices`。须为 200，`hub.version` 与 `devices` 中 `id == "wlc"` 的 `version` 均等于交接的目标版本，且该节点 `online == true`。
+- 在本地 `main` 主工作区执行 `git fetch origin main`，核对 `git rev-parse HEAD`、`git rev-parse origin/main` 和交接的完整 SHA 三者一致，且 `git status --porcelain` 为空。通过后回报双端实际版本、节点在线状态及 SHA。
+- 若节点迟迟未上线或版本不符，报告实际值，从本机独立终端查候选文件旁的切换错误日志和 `~/.collie/node.log`，只处理失败的 Win 步骤。仓库状态不符则报告差异。不要再次推送或部署 Hub。
