@@ -99,7 +99,11 @@ $switchScript = (Resolve-Path -LiteralPath '.agents\skills\collie-dual-release\s
 $shellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $session = (Get-Process -Id $PID).SessionId
 $command = '"{0}" -NoProfile -NonInteractive -WindowStyle Hidden -File "{1}" -Sha256 {2} -SessionId {3}' -f $shellExe, $switchScript, $winHash, $session
-$launch = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$command} -ErrorAction Stop
+$startup = New-CimInstance -ClientOnly -CimClass (Get-CimClass Win32_ProcessStartup) -Property @{ShowWindow=[uint16]0}
+$launch = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+    CommandLine = $command
+    ProcessStartupInformation = $startup
+} -ErrorAction Stop
 if ($launch.ReturnValue -ne 0) { throw "WMI 启动失败 ($($launch.ReturnValue))" }
 ```
 
