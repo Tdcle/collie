@@ -451,6 +451,27 @@
       return `<ul class="mem-ins-list">${items}</ul>`;
     };
 
+    const renderSnapshot = (f) => {
+      const items = [];
+      let heading = "";
+      for (let line of f.text.split(/\r?\n/)) {
+        line = line.trim();
+        if (!line) continue;
+        if (!items.length && line.startsWith("# ")) {
+          heading = `<p>${esc(line.slice(2))}</p>`;
+          continue;
+        }
+        // Older snapshots flattened and clipped Markdown before saving it.
+        // A dangling fence belongs only to its own reply.
+        line = line.replace(/^-\s+/, "")
+          .replace(/(`{3,}|~{3,}).*?(?:\1|$)/g, "[代码块]")
+          .replace(/!?\[([^\]]+)\]\([^)]*(?:\)|$)/g, "$1")
+          .replace(/\*\*|__|~~|`/g, "");
+        items.push(`<li>${esc(line)}</li>`);
+      }
+      return heading + `<ul>${items.join("")}</ul>`;
+    };
+
     const card = (f, o = {}) => {
       const edit = !f.legacy && o.edit !== false;
       const seedOnly = isDefaultSeedText(f.name, f.text);
@@ -701,7 +722,7 @@
             <span class="mem-load-pill must">每次新会话必读（独立计费）</span>
             <span class="mem-src-pill">Hub 自动实时覆写最近 10 条正式回复，防止换会话重复汇报</span>
           </div>
-          <div class="card">${msgs.map((f) => card(f, { edit: false, open: false, label: "messages.md", sub: "点击展开查看 Hub 最近自动记录的 10 条主对话回复摘录" })).join("")}</div>
+          <div class="card">${msgs.map((f) => card(f, { edit: false, open: false, label: "messages.md", sub: "点击展开查看 Hub 最近自动记录的 10 条主对话回复摘录", customView: renderSnapshot })).join("")}</div>
         </div>` : ""}`;
     }
 

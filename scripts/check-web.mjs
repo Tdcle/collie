@@ -183,8 +183,8 @@ function runScenario(authed, initHash = "#/collie?quotas=1") {
             files: [
               { name: "instructions.md", size: 920, mod: now, text: "SFD-Net 返修优先续接原会话。见 notes/sfd-net.md。\n(inferred) 解释方法时先用同一张图讲流程。" },
               { name: "notes/index.md", size: 500, mod: now, text: "sfd-net.md — Windows 论文返修原会话与实验口径" },
-              { name: "notes/sfd-net.md", size: 2048, mod: now, text: "# SFD-Net 项目笔记\n\n详细数据与入口。" },
-              { name: "messages.md", size: 430, mod: now, text: "- 11-24 17:10 [chat:main] Hub 空间充足" },
+              { name: "notes/sfd-net.md", size: 2048, mod: now, text: "# SFD-Net 项目笔记\n\n**详细数据与入口**。" },
+              { name: "messages.md", size: 430, mod: now, text: "# Recent replies\n\n- 11-24 17:10 [chat:main] **已修复 `main`！ ```metrics 事件日 ...\n- 11-24 17:11 [chat:main] <保留> [日报](https://example.org/trunc…" },
             ],
           }),
         };
@@ -378,6 +378,15 @@ if (/\.item\.active\s*>\s*\.dot[^{]*\{[^}]*opacity:\s*0/.test(cssText)) {
 const memView = runScenario(true, "#/memory");
 await new Promise((r) => setTimeout(r, 50));
 const memHTML = memView.getEl("#panel-body").innerHTML;
+if (!memHTML.includes("<p>Recent replies</p><ul><li>11-24 17:10 [chat:main] 已修复 main！ [代码块]</li><li>11-24 17:11 [chat:main] &lt;保留&gt; 日报</li></ul>")) {
+  throw new Error("Expected independent, escaped plain-text replies in the legacy snapshot");
+}
+for (const fn of (memView.listeners.get("#panel-body:click") || [])) {
+  await fn({ target: { closest: (s) => s === "[data-mem-jump]" ? { dataset: { memJump: "notes" } } : null } });
+}
+if (!memView.getEl("#panel-body").innerHTML.includes("<strong>详细数据与入口</strong>")) {
+  throw new Error("Expected topic notes to retain Markdown formatting");
+}
 if (!memHTML.includes("mem-flow-svg") || !memHTML.includes("mem-ins-list") || !memHTML.includes("mem-infer-tag") || !memHTML.includes("data-mem-note=\"notes/sfd-net.md\"")) {
   throw new Error("Expected #/memory active tab to render SVG flowchart, compact instructions list, inferred tag, and clickable note links");
 }

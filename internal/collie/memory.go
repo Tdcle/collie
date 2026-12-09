@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -66,6 +67,44 @@ func (sp *Super) ensureMemory() {
 // not to repeat itself after a restart; older ones are in the chat history.
 const recentMessages = 10
 
+var (
+	snapshotPrefix = regexp.MustCompile(`^(?:>\s*|#{1,6}\s+|[-*+]\s+|\d+[.)]\s+)+`)
+	snapshotRule   = regexp.MustCompile(`^\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?$`)
+	snapshotLink   = regexp.MustCompile(`!?\[([^\]\n]*)\]\([^)\n]*\)`)
+	snapshotMarks  = strings.NewReplacer("**", "", "__", "", "~~", "", "`", "")
+)
+
+// Keep block boundaries until formatting has been removed. Otherwise a fence
+// opener and the next reply can look like a single Markdown block.
+func snapshotExcerpt(text string) string {
+	var parts []string
+	var fence string
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimLeft(strings.TrimSpace(line), "> \t")
+		if fence != "" {
+			if strings.HasPrefix(line, fence) && strings.Trim(line, fence[:1]) == "" {
+				fence = ""
+			}
+			continue
+		}
+		line = snapshotPrefix.ReplaceAllString(line, "")
+		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			fence = line[:len(line)-len(strings.TrimLeft(line, line[:1]))]
+			parts = append(parts, "[代码块]")
+			continue
+		}
+		if line == "" || snapshotRule.MatchString(line) {
+			continue
+		}
+		if strings.HasPrefix(line, "|") || strings.Contains(line, " | ") {
+			line = strings.ReplaceAll(strings.Trim(line, "|"), "|", " ")
+		}
+		line = snapshotLink.ReplaceAllString(line, "$1")
+		parts = append(parts, snapshotMarks.Replace(line))
+	}
+	return clip(oneLine(strings.Join(parts, " ")), 240)
+}
+
 // writeMessages records Collie's recent replies to the human.
 func (sp *Super) writeMessages() {
 	sp.mu.Lock()
@@ -73,7 +112,7 @@ func (sp *Super) writeMessages() {
 	for i := len(sp.st.Entries) - 1; i >= 0 && len(lines) < recentMessages; i-- {
 		e := sp.st.Entries[i]
 		if e.Role == "collie" {
-			lines = append(lines, fmt.Sprintf("- %s [%s] %s", e.At.Format("01-02 15:04"), e.Thread, clip(oneLine(e.Text), 240)))
+			lines = append(lines, fmt.Sprintf("- %s [%s] %s", e.At.Format("01-02 15:04"), e.Thread, snapshotExcerpt(e.Text)))
 		}
 	}
 	sp.mu.Unlock()
