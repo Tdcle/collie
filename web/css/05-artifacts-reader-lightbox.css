@@ -355,10 +355,13 @@ body.reader-mode .app { grid-template-columns: minmax(0, 1fr) !important; }
   :root[data-mobile-scale] .md-callout-body { font-size: calc(13.8px * var(--ms)); line-height: 1.55; }
   :root[data-mobile-scale] details.md-fold > summary,
   :root[data-mobile-scale] .md-fold-body { font-size: calc(13.2px * var(--ms)); }
-  :root[data-mobile-scale] .md-metrics { margin: calc(10px * var(--ms)) 0 calc(12px * var(--ms)); }
+  :root[data-mobile-scale] .md-metrics { margin: calc(10px * var(--ms)) 0 calc(12px * var(--ms)); border-radius: calc(10px * var(--ms)); }
+  :root[data-mobile-scale] .md-metric { padding: calc(8px * var(--ms)) calc(11px * var(--ms)); }
   :root[data-mobile-scale] .md-metric-label,
-  :root[data-mobile-scale] .md-metric-delta { font-size: calc(12px * var(--ms)); }
-  :root[data-mobile-scale] .md-metric-val { font-size: calc(20px * var(--ms)); }
+  :root[data-mobile-scale] .md-metric-delta { font-size: calc(11.5px * var(--ms)); }
+  :root[data-mobile-scale] .md-metrics[data-layout="kpi"] .md-metric-val { font-size: calc(16.5px * var(--ms)); }
+  :root[data-mobile-scale] .md-metrics[data-layout="compact"] .md-metric-val,
+  :root[data-mobile-scale] .md-metrics[data-layout="list"] .md-metric-val { font-size: calc(13.5px * var(--ms)); }
   :root[data-mobile-scale] li.md-step { padding-bottom: calc(11px * var(--ms)); column-gap: calc(9px * var(--ms)); }
   :root[data-mobile-scale] .md-step-title { font-size: calc(13.8px * var(--ms)); }
   :root[data-mobile-scale] .md-step-note { font-size: calc(12.2px * var(--ms)); }

@@ -203,7 +203,7 @@ function runScenario(authed, initHash = "#/collie?quotas=1") {
               {
                 id: "e2",
                 role: "collie",
-                text: "**结论：共 3 项核心更新**。\n\n```metrics\n通过率 | 99.44% | +2.1%\n耗时 | 4.2s | -18%\n```\n\n```steps\n[x] Phase 0 · 基线收口 | 拆分 web/ 模块\n[~] Phase 1B · 聊天交互升级 | 正在验证\n[ ] Phase 2 · 切换验收 | 待执行\n```\n\n> [!TIP]\n> 建议先跑通 `go test` 再推进下一步。\n\n<details>\n<summary>查看详细对比</summary>\n任务｜旧纯原型｜新纯原型｜原编码器\n息肉 357 张｜327｜355（99.44%）｜350\n超声视频 72 段｜70｜72（100%）｜71\n</details>\n\n推理时，若第 \\(d\\) 个域的距离为 \\(r_{d1},r_{d2},r_{d3}\\)，则按下式选域：\n\n\\[\na_d=\\frac{1}{3}\\sum_{j=1}^{3}\\frac{1}{r_{dj}+10^{-6}},\\qquad p_d=\\frac{a_d}{\\sum_b a_b},\\qquad \\hat d=\\arg\\max_d p_d.\n\\]\n\n[5090 完成记录](~/Documents/status_5090.json) · [逐轮数据快照](<C:/Users/26422/Documents/SFD-Net 2/epochs.csv>)\n行内代码路径 `~/reports/eval.html` 与 `C:\\Users\\26422\\SFD-Net 2\\fig1.png` 以及网址 `https://tailscale.com/download`\n离线汇总表见 C:\\Users\\26422\\Documents\\SFD-Net 2\\summary.csv\n```go\nfunc main() { return }\n```\n是否继续启动评估？",
+                text: "```metrics\n<metric-label> | <metric-value> | <metric-delta>\n```\n\n" + "**结论：共 3 项核心更新**。\n\n```metrics\n通过率 | 99.44% | +2.1%\n耗时 | 4.2s | -18%\n```\n\n```metrics\n目标分支 | origin/main (已同步)\n验收视口 | 桌面 1440px + 移动 390px\n```\n\n```metrics\n修改文件 | D:\\DeskBox\\文件夹\\大论文\\wlc_大论文v2.docx (4.91 MB)\n修改前备份 | D:\\DeskBox\\文件夹\\大论文\\backup\\wlc_大论文v2_收口对比口径与全稿体检前备份.docx\n公式与跨章校验 | 式 (5-1)–(5-20)、图表编号与跨章核心数值 100% 一致\n5090 D 参数消融 | 后台正常推进中（稍早 13:59 已完成 5/30 组）\n```\n\n```steps\n[x] Phase 0 · 基线收口 | 拆分 web/ 模块\n[~] Phase 1B · 聊天交互升级 | 正在验证\n[ ] Phase 2 · 切换验收 | 待执行\n```\n\n> [!TIP]\n> 建议先跑通 `go test` 再推进下一步。\n\n<details>\n<summary>查看详细对比</summary>\n任务｜旧纯原型｜新纯原型｜原编码器\n息肉 357 张｜327｜355（99.44%）｜350\n超声视频 72 段｜70｜72（100%）｜71\n</details>\n\n推理时，若第 \\(d\\) 个域的距离为 \\(r_{d1},r_{d2},r_{d3}\\)，则按下式选域：\n\n\\[\na_d=\\frac{1}{3}\\sum_{j=1}^{3}\\frac{1}{r_{dj}+10^{-6}},\\qquad p_d=\\frac{a_d}{\\sum_b a_b},\\qquad \\hat d=\\arg\\max_d p_d.\n\\]\n\n[5090 完成记录](~/Documents/status_5090.json) · [逐轮数据快照](<C:/Users/26422/Documents/SFD-Net 2/epochs.csv>)\n行内代码路径 `~/reports/eval.html` 与 `C:\\Users\\26422\\SFD-Net 2\\fig1.png` 以及网址 `https://tailscale.com/download`\n离线汇总表见 C:\\Users\\26422\\Documents\\SFD-Net 2\\summary.csv\n```go\nfunc main() { return }\n```\n是否继续启动评估？",
                 options: ["继续启动", "先不跑"],
                 at: now,
               },
@@ -319,6 +319,20 @@ if (!threadHTML.includes("reply-opts") || !threadHTML.includes('data-opt="继续
 }
 if (!threadHTML.includes('class="md-metrics"') || !threadHTML.includes('class="md-steps"') || !threadHTML.includes('class="md-callout is-tip"') || !threadHTML.includes('class="md-fold"')) {
   throw new Error("Expected Phase 1B Rich Blocks (metrics, steps, callout, details fold) in #super-thread");
+}
+if (!threadHTML.includes('data-layout="kpi" data-cols="2"') || !threadHTML.includes('data-layout="compact" data-cols="2"') || !threadHTML.includes('data-layout="list" data-cols="1"')) {
+  throw new Error("Expected adaptive metrics layouts (kpi, compact, list) in #super-thread");
+}
+if (!threadHTML.includes('class="md-metric-delta is-pos"') || !threadHTML.includes('class="md-metric-delta is-neg"')) {
+  throw new Error("Expected positive/negative delta highlight classes in metrics block");
+}
+for (const tag of ["metric-label", "metric-value", "metric-delta"]) {
+  if (!threadHTML.includes("&lt;" + tag + "&gt;") || threadHTML.includes("<" + tag + ">")) {
+    throw new Error("Expected metrics to escape markup in " + tag);
+  }
+}
+if (!threadHTML.includes('data-path="D:\\DeskBox\\文件夹\\大论文\\wlc_大论文v2.docx"')) {
+  throw new Error("Expected Chinese Windows file path inside metrics list block to render as clickable .fpath link");
 }
 if (!threadHTML.includes("is-dispatch expandable") || !threadHTML.includes('data-ev-toggle="e1b"') || !threadHTML.includes("拉取上游变更并执行完整评估脚本")) {
   throw new Error("Expected collapsible dispatch card with toggle and detail body for spawn event");

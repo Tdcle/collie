@@ -1116,7 +1116,7 @@
 
   // A file path in a message: ~/…, /…, or C:\… / C:/…, ending in a name with an extension.
   // It runs on escaped text, so it never meets a raw quote or tag.
-  const FILE_RE = /(^|[\s`(（：，、；>;])((?:(?:~|\/)[\w.\-+@%~\/\\]*|[A-Za-z]:[\\/][\w.\-+@%~\/\\]*)[\\/][\w.\-+@%~]+\.[A-Za-z0-9]{1,8})(?![\w\/\\])/g;
+  const FILE_RE = /(^|[\s`(（：，、；>;])((?:(?:~|\/)[\w.\-+@%~\u4e00-\u9fff\/\\]*|[A-Za-z]:[\\/][\w.\-+@%~\u4e00-\u9fff\/\\]*)[\\/][\w.\-+@%~\u4e00-\u9fff]+\.[A-Za-z0-9]{1,8})(?![\w\/\\])/g;
 
   // ───────────────────────────── file viewer & lightbox
   // A file an agent mentions opens here, read-only, from the computer it is on.
@@ -2134,19 +2134,63 @@
     if (/^(?:[-−↓▼↘])/.test(d)) return "is-neg";
     return "";
   }
-  function renderMetricsBlock(raw) {
+  function metricPlainText(raw) {
+    return String(raw || "")
+      .replace(/\[([^\]\n]+)\]\([^)\n]+\)/g, "$1")
+      .replace(/[`*_~]/g, "")
+      .trim();
+  }
+  function metricVisualWidth(plain) {
+    let w = 0;
+    for (const ch of plain) {
+      w += /[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]/.test(ch) ? 1.85 : 1;
+    }
+    return w;
+  }
+  function classifyMetricsLayout(items) {
+    const n = items.length;
+    const PATH_OR_URL_RE = /(?:https?:\/\/|[A-Za-z]:[\\/]|(?:^|[\s`(（])(?:~[\\/]|\/[\w.\-+@%~\u4e00-\u9fff]+[\\/]))/;
+    let maxValW = 0;
+    let sumValW = 0;
+    let maxLabelW = 0;
+    let maxDeltaW = 0;
+    let hasPathOrUrl = false;
+    let hasSentence = false;
+    for (const it of items) {
+      const valPlain = metricPlainText(it.value);
+      const valW = metricVisualWidth(valPlain);
+      const labelW = metricVisualWidth(metricPlainText(it.label));
+      const deltaW = metricVisualWidth(metricPlainText(it.delta));
+      if (valW > maxValW) maxValW = valW;
+      sumValW += valW;
+      if (labelW > maxLabelW) maxLabelW = labelW;
+      if (deltaW > maxDeltaW) maxDeltaW = deltaW;
+      if (PATH_OR_URL_RE.test(it.value) || PATH_OR_URL_RE.test(it.delta)) hasPathOrUrl = true;
+      if (/[。！？；]/.test(valPlain)) hasSentence = true;
+    }
+    const avgValW = n ? (sumValW / n) : 0;
+    if (hasPathOrUrl || hasSentence || maxValW > 30 || avgValW > 22 || maxLabelW > 24 || (n === 1 && maxValW > 16)) {
+      return { layout: "list", cols: 1 };
+    }
+    if (maxValW > 16 || maxDeltaW > 20 || maxLabelW > 18) {
+      return { layout: "compact", cols: n === 1 ? 1 : 2 };
+    }
+    return { layout: "kpi", cols: n <= 4 ? n : (n <= 6 ? 3 : 4) };
+  }
+  function renderMetricsBlock(raw, inline) {
     const items = parseMetricsBlock(raw);
     if (!items) return "";
     const n = items.length;
-    const cols = n <= 4 ? n : (n <= 6 ? 3 : 4);
+    const { layout, cols } = classifyMetricsLayout(items);
+    const fmt = (s) => inline(esc(s));
     const body = items.map((it) => {
       const tone = classifyMetricDelta(it.delta);
       const deltaHtml = it.delta
-        ? `<dd class="md-metric-delta${tone ? " " + tone : ""}">${esc(it.delta)}</dd>`
+        ? `<dd class="md-metric-delta${tone ? " " + tone : ""}">${fmt(it.delta)}</dd>`
         : "";
-      return `<div class="md-metric"><dt class="md-metric-label">${esc(it.label)}</dt><dd class="md-metric-val">${esc(it.value)}</dd>${deltaHtml}</div>`;
+      return `<div class="md-metric"><dt class="md-metric-label">${esc(it.label)}</dt><dd class="md-metric-val">${fmt(it.value)}</dd>${deltaHtml}</div>`;
     }).join("");
-    return `<div class="md-metrics" role="region" aria-label="核心指标" data-cols="${cols}" data-count="${n}"><dl class="md-metrics-grid">${body}</dl></div>`;
+    return `<div class="md-metrics" role="region" aria-label="核心指标" data-layout="${layout}" data-cols="${cols}" data-count="${n}"><dl class="md-metrics-grid">${body}</dl></div>`;
   }
   function parseStepsBlock(raw) {
     const items = [];
@@ -2301,7 +2345,7 @@
       const tag = (lang || "").trim().split(/[\s{:]/)[0];
       const fenceTag = tag.toLowerCase().replace(/^language-/, "");
       if (fenceTag === "metrics" && raw.trim()) {
-        const mHtml = renderMetricsBlock(raw);
+        const mHtml = renderMetricsBlock(raw, inline);
         if (mHtml) {
           blocks.push(mHtml);
           return `\u0000${blocks.length - 1}\u0000`;

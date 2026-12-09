@@ -261,24 +261,35 @@ details.md-fold[open] > summary::before { transform: rotate(90deg); }
 .md-fold-body > :first-child { margin-top: 0; }
 .md-fold-body > :last-child { margin-bottom: 0; }
 
-/* Frameless Native KPI Metrics Strip (```metrics) */
+/* Alpine Slate Adaptive Metrics Strip / Light Card / Key-Value List (```metrics) */
 .md-metrics {
-  --md-metric-pos: color-mix(in oklab, var(--ok) 88%, var(--fg-2));
-  --md-metric-neg: color-mix(in oklab, var(--err) 88%, var(--fg-2));
-  --md-metric-sub: color-mix(in oklab, var(--fg-2) 86%, var(--fg-3));
-  margin: 14px 0 18px;
-  padding: 2px 0;
-  border: 0;
-  background: transparent;
+  --md-metric-bg: color-mix(in oklab, var(--bg-2) 52%, var(--surface));
+  --md-metric-border: color-mix(in oklab, var(--line) 88%, transparent);
+  --md-metric-line: color-mix(in oklab, var(--line) 74%, transparent);
+  --md-metric-pos: color-mix(in oklab, var(--ok) 90%, var(--fg));
+  --md-metric-neg: color-mix(in oklab, var(--err) 90%, var(--fg));
+  --md-metric-sub: var(--fg-3);
+  margin: 12px 0 16px;
+  padding: 0;
+  border: 1px solid var(--md-metric-border);
+  border-radius: 10px;
+  background: var(--md-metric-bg);
+  overflow: hidden;
   min-width: 0;
   max-width: 100%;
   contain: layout style;
 }
+.md-metrics[data-layout="kpi"] { width: fit-content; }
+.md-metrics[data-layout="kpi"][data-cols="1"] { min-width: min(156px, 100%); }
+.md-metrics[data-layout="kpi"][data-cols="2"] { min-width: min(280px, 100%); }
+.md-metrics[data-layout="kpi"][data-cols="3"] { min-width: min(420px, 100%); }
+.md-metrics[data-layout="kpi"][data-cols="4"] { min-width: min(560px, 100%); }
+.md-metrics[data-layout="compact"],
+.md-metrics[data-layout="list"] { width: 100%; }
 .md-metrics-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
-  row-gap: 16px;
-  column-gap: 0;
+  gap: 0;
   margin: 0;
   padding: 0;
 }
@@ -290,56 +301,101 @@ details.md-fold[open] > summary::before { transform: rotate(90deg); }
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 2px 16px;
-  border-inline-start: 1px solid color-mix(in oklab, var(--line) 88%, transparent);
+  gap: 3px;
+  padding: 10px 16px;
+  border-inline-start: 1px solid var(--md-metric-line);
 }
-.md-metrics[data-cols="1"] .md-metric { padding-inline: 0; border-inline-start: 0; }
+.md-metrics[data-cols="1"] .md-metric { border-inline-start: 0; }
 .md-metrics[data-cols="2"] .md-metric:nth-child(2n + 1),
 .md-metrics[data-cols="3"] .md-metric:nth-child(3n + 1),
 .md-metrics[data-cols="4"] .md-metric:nth-child(4n + 1) {
-  padding-inline-start: 0;
   border-inline-start: 0;
-}
-.md-metrics[data-cols="2"] .md-metric:nth-child(2n),
-.md-metrics[data-cols="3"] .md-metric:nth-child(3n),
-.md-metrics[data-cols="4"] .md-metric:nth-child(4n),
-.md-metric:last-child {
-  padding-inline-end: 0;
 }
 .md-metrics[data-cols="2"] .md-metric:nth-child(n + 3),
 .md-metrics[data-cols="3"] .md-metric:nth-child(n + 4),
 .md-metrics[data-cols="4"] .md-metric:nth-child(n + 5) {
-  padding-top: 14px;
-  border-top: 1px solid color-mix(in oklab, var(--line) 72%, transparent);
+  border-top: 1px solid var(--md-metric-line);
+}
+.md-metrics[data-layout="compact"] .md-metric {
+  padding: 10px 14px;
+}
+.md-metrics[data-layout="compact"] .md-metric:last-child:nth-child(odd) {
+  grid-column: 1 / -1;
+}
+.md-metrics[data-layout="list"] .md-metrics-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+.md-metrics[data-layout="list"] .md-metric {
+  display: grid;
+  grid-template-columns: minmax(96px, 148px) minmax(0, 1fr);
+  column-gap: 14px;
+  row-gap: 2px;
+  align-items: baseline;
+  padding: 9px 14px;
+  border-inline-start: 0;
+}
+.md-metrics[data-layout="list"] .md-metric + .md-metric {
+  border-top: 1px solid var(--md-metric-line);
 }
 .md-metric-label {
   margin: 0;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
-  line-height: 1.35;
+  line-height: 1.4;
   color: var(--md-metric-sub);
   letter-spacing: .01em;
   overflow-wrap: break-word;
 }
+.md-metrics[data-layout="list"] .md-metric-label {
+  grid-column: 1;
+  font-size: 12px;
+  line-height: 1.5;
+}
 .md-metric-val {
   margin: 0;
-  font-size: 22px;
+  font-size: 17.5px;
   font-weight: 600;
-  line-height: 1.18;
+  line-height: 1.25;
   letter-spacing: -.015em;
   color: var(--fg);
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.md-metrics[data-layout="compact"] .md-metric-val {
+  font-size: 13.5px;
+  font-weight: 550;
+  line-height: 1.48;
+  letter-spacing: 0;
+}
+.md-metrics[data-layout="list"] .md-metric-val {
+  grid-column: 2;
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.5;
+  letter-spacing: 0;
+}
+.md-metric-val a.fpath,
+.md-metric-delta a.fpath {
+  font-weight: inherit;
+}
+.md-metric-val code,
+.md-metric-delta code {
+  font-size: .88em;
+  padding: .08em .34em;
 }
 .md-metric-delta {
   margin: 1px 0 0;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
-  line-height: 1.35;
+  line-height: 1.38;
   color: var(--md-metric-sub);
   font-variant-numeric: tabular-nums;
   overflow-wrap: break-word;
+}
+.md-metrics[data-layout="list"] .md-metric-delta {
+  grid-column: 2;
+  font-size: 12px;
 }
 .md-metric-delta.is-pos { color: var(--md-metric-pos); }
 .md-metric-delta.is-neg { color: var(--md-metric-neg); }
@@ -475,31 +531,46 @@ li.md-step.is-done:not(:last-child)::before { background: var(--line-2); }
   .md-callout { margin: 8px 0 12px; padding: 7px 10px 8px 11px; }
   details.md-fold { margin: 7px 0 11px; }
   .md-fold-body { margin-left: 5.5px; padding-left: 12px; }
-  .md-metrics { margin: 12px 0 16px; }
-  .md-metrics:is([data-cols="2"], [data-cols="3"], [data-cols="4"]) .md-metrics-grid {
+  .md-metrics { margin: 10px 0 14px; }
+  .md-metrics[data-layout="kpi"]:is([data-cols="2"], [data-cols="3"], [data-cols="4"]) {
+    width: 100%;
+    min-width: 0;
+  }
+  .md-metrics[data-layout="kpi"]:is([data-cols="2"], [data-cols="3"], [data-cols="4"]) .md-metrics-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    row-gap: 14px;
   }
-  .md-metrics:is([data-cols="2"], [data-cols="3"], [data-cols="4"]) .md-metric {
-    padding: 2px 12px;
+  .md-metrics[data-layout="kpi"]:is([data-cols="2"], [data-cols="3"], [data-cols="4"]) .md-metric {
+    padding: 9px 12px;
     border-top: 0;
-    border-inline-start: 1px solid color-mix(in oklab, var(--line) 88%, transparent);
+    border-inline-start: 1px solid var(--md-metric-line);
   }
-  .md-metrics:is([data-cols="2"], [data-cols="3"], [data-cols="4"]) .md-metric:nth-child(2n + 1) {
-    padding-inline-start: 0;
-    padding-inline-end: 12px;
+  .md-metrics[data-layout="kpi"]:is([data-cols="2"], [data-cols="3"], [data-cols="4"]) .md-metric:nth-child(2n + 1) {
     border-inline-start: 0;
   }
-  .md-metrics:is([data-cols="2"], [data-cols="3"], [data-cols="4"]) .md-metric:nth-child(2n) {
-    padding-inline-start: 12px;
-    padding-inline-end: 0;
-    border-inline-start: 1px solid color-mix(in oklab, var(--line) 88%, transparent);
+  .md-metrics[data-layout="kpi"]:is([data-cols="2"], [data-cols="3"], [data-cols="4"]) .md-metric:nth-child(n + 3) {
+    border-top: 1px solid var(--md-metric-line);
   }
-  .md-metrics:is([data-cols="2"], [data-cols="3"], [data-cols="4"]) .md-metric:nth-child(n + 3) {
-    padding-top: 12px;
-    border-top: 1px solid color-mix(in oklab, var(--line) 72%, transparent);
+  .md-metrics[data-layout="kpi"] .md-metric-val { font-size: 16.5px; }
+  .md-metrics[data-layout="compact"] .md-metrics-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
-  .md-metric-val { font-size: 20px; }
+  .md-metrics[data-layout="compact"] .md-metric {
+    padding: 8px 12px;
+    border-inline-start: 0;
+    border-top: 0;
+  }
+  .md-metrics[data-layout="compact"] .md-metric + .md-metric {
+    border-top: 1px solid var(--md-metric-line);
+  }
+  .md-metrics[data-layout="list"] .md-metric {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 2px;
+    padding: 8px 12px;
+  }
+  .md-metrics[data-layout="list"] .md-metric-val,
+  .md-metrics[data-layout="list"] .md-metric-delta {
+    grid-column: 1;
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   details.md-fold > summary::before { transition: none !important; }
