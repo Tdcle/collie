@@ -4,14 +4,20 @@ import (
 	"flag"
 	"fmt"
 	"net/url"
+	"os"
 	"strconv"
 )
 
 func cliProjectMemory(args []string) error {
+	const usage = "usage: collie project-memory propose|proposals|approve|reject|commit|revert|show|search [flags]"
 	if len(args) == 0 {
-		return fmt.Errorf("usage: collie project-memory propose|proposals|approve|reject|commit|revert|show|search [flags]")
+		return fmt.Errorf("%s", usage)
 	}
 	action := args[0]
+	if action == "-h" || action == "--help" {
+		fmt.Println(usage)
+		return nil
+	}
 	fs := flag.NewFlagSet("project-memory "+action, flag.ContinueOnError)
 	var c memoryCommand
 	var evidence flagList
@@ -25,6 +31,8 @@ func cliProjectMemory(args []string) error {
 		fs.Int64Var(&c.Base, "base-rev", 0, "expected current revision (0 for a new document)")
 		if action == "propose" {
 			fs.Var(&evidence, "evidence", "evidence pointer (repeatable)")
+			fs.StringVar(&c.Worker, "worker", os.Getenv("COLLIE_WORKER"), "source worker name (default: detected from the herdr pane)")
+			c.Pane = os.Getenv("HERDR_PANE_ID")
 		}
 		fs.StringVar(&c.Task, "task-id", "", "source task")
 	case "approve", "reject":
@@ -60,6 +68,10 @@ func cliProjectMemory(args []string) error {
 	}
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
+	}
+	if action == "propose" {
+		c.Attempt = firstNonEmpty(c.Attempt, os.Getenv("COLLIE_ATTEMPT_ID"))
+		c.Task = firstNonEmpty(c.Task, os.Getenv("COLLIE_TASK_ID"))
 	}
 	if action == "propose" || action == "commit" {
 		content, err := textArg(fs)

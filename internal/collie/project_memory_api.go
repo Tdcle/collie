@@ -7,12 +7,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 )
 
 const reviewGrantFile = ".collie-memory-review"
+
+var errMemoryPropose = errors.New("project memory propose requires a worker attempt identity; use commit for router/human updates")
 
 func (s *Server) reviewGrant(machine string) string {
 	mac := hmac.New(sha256.New, []byte(s.token))
@@ -50,6 +53,8 @@ type memoryCommand struct {
 	Base     int64    `json:"base_rev"`
 	Task     string   `json:"task_id"`
 	Attempt  string   `json:"attempt_id"`
+	Worker   string   `json:"worker,omitempty"`
+	Pane     string   `json:"pane,omitempty"`
 	Evidence []string `json:"evidence_refs"`
 	Proposal string   `json:"proposal_id"`
 	Revision string   `json:"rev_id"`
@@ -60,7 +65,7 @@ type memoryCommand struct {
 func memoryAPIError(w http.ResponseWriter, err error) {
 	code := 400
 	switch {
-	case errors.Is(err, errMemoryReview):
+	case errors.Is(err, errMemoryReview), errors.Is(err, errMemoryPropose):
 		code = 403
 	case errors.Is(err, sql.ErrNoRows):
 		code = 404
@@ -71,13 +76,50 @@ func memoryAPIError(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) memoryWorker(r *http.Request, c memoryCommand) (TaskAttempt, error) {
+	identityErr := errMemoryReview
+	if r.PathValue("action") == "propose" {
+		identityErr = errMemoryPropose
+	}
+	master, d := s.identity(r)
+	machine := ""
+	if !master {
+		if d == nil || d.Kind != "machine" {
+			return TaskAttempt{}, identityErr
+		}
+		machine = d.ID
+	}
+	pane := join(c.Pane, machine)
+	if c.Attempt == "" {
+		if r.PathValue("action") != "propose" {
+			return TaskAttempt{}, errors.New("--attempt-id is required to read project memory as a worker")
+		}
+		if pane == "" && c.Worker == "" && c.Task == "" {
+			return TaskAttempt{}, errors.New("cannot identify worker attempt; pass --attempt-id or --worker")
+		}
+		err := s.sup.db.QueryRowContext(r.Context(), `SELECT a.attempt_id FROM task_attempts a
+ JOIN tasks t ON t.task_id=a.task_id AND t.latest_attempt_id=a.attempt_id
+ WHERE a.machine=?1 AND a.ended_at=0 AND (?2='' OR a.pane_id=?2)
+ AND (?3='' OR a.worker_name=?3) AND (?4='' OR a.task_id=?4)
+ ORDER BY a.started_at DESC,a.rowid DESC LIMIT 1`, machine, pane, c.Worker, c.Task).Scan(&c.Attempt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return TaskAttempt{}, errors.New("no active attempt matches this worker, pane and task; check --worker or supply --attempt-id")
+		}
+		if err != nil {
+			return TaskAttempt{}, err
+		}
+	}
 	a, err := s.sup.ledger.GetAttempt(c.Attempt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return a, fmt.Errorf("unknown --attempt-id %q", c.Attempt)
+	}
 	if err != nil {
 		return a, err
 	}
-	master, d := s.identity(r)
-	if !(master && a.Machine == "" || d != nil && d.Kind == "machine" && a.Machine == d.ID) {
-		return a, errMemoryReview
+	if a.Machine != machine {
+		return a, identityErr
+	}
+	if pane != "" && a.PaneID != pane || c.Worker != "" && a.WorkerName != c.Worker {
+		return a, errors.New("attempt does not match this worker or pane; check --attempt-id")
 	}
 	t, err := s.sup.ledger.GetTask(a.TaskID)
 	if err != nil {
@@ -85,7 +127,7 @@ func (s *Server) memoryWorker(r *http.Request, c memoryCommand) (TaskAttempt, er
 	}
 	// Older tasks may lack a project_id. Resolve their recorded checkout and
 	// session using the same destination checks as a prompt delivery.
-	w := Worker{TaskID: a.TaskID, Machine: a.Machine, Kind: a.Engine, Session: a.NativeSessionID}
+	w := Worker{TaskID: a.TaskID, Machine: a.Machine, Kind: a.Engine, Session: a.NativeSessionID, Cwd: a.Cwd}
 	s.sup.mu.Lock()
 	if current := s.sup.st.Workers[a.WorkerName]; current != nil && current.AttemptID == a.AttemptID {
 		w = *current
@@ -113,12 +155,21 @@ func (s *Server) memoryAction(w http.ResponseWriter, r *http.Request) {
 	var err error
 	action := r.PathValue("action")
 	if action == "propose" {
+		// Hub workers share the master's transport token. Only a bound local
+		// worker pane distinguishes their CLI calls from the Hub router.
+		if reviewer {
+			master, _ := s.identity(r)
+			if !master || c.Pane == "" || s.sup.workerByPane(c.Pane) == "" {
+				memoryAPIError(w, errMemoryPropose)
+				return
+			}
+		}
 		a, e := s.memoryWorker(r, c)
 		if e != nil {
 			memoryAPIError(w, e)
 			return
 		}
-		edit.SourceTaskID = a.TaskID
+		edit.SourceTaskID, edit.SourceAttemptID = a.TaskID, a.AttemptID
 		if len(c.Evidence) == 0 {
 			memoryAPIError(w, errors.New("evidence_refs required"))
 			return

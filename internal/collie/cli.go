@@ -471,6 +471,10 @@ func cliReview(decision string, args []string) error {
 	fs := flag.NewFlagSet(decision, flag.ContinueOnError)
 	attempt := fs.String("attempt-id", "", "submitted attempt to review")
 	request := fs.String("request-id", "", "stable review request ID for retries")
+	var note string
+	if decision == "ledger accept" || decision == "accept" {
+		fs.StringVar(&note, "note", "", "note to record with acceptance")
+	}
 	var passed, failed multiFlag
 	fs.Var(&passed, "passed", "passed criterion ID (repeatable)")
 	fs.Var(&failed, "failed", "failed criterion as ID=evidence (repeatable)")
@@ -491,11 +495,11 @@ func cliReview(decision string, args []string) error {
 		}
 		checks = append(checks, ReportCheck{ID: id, Outcome: "failed", Evidence: evidence})
 	}
-	path := "/api/super/tasks/" + url.PathEscape(fs.Arg(0)) + "/" + decision
+	path := "/api/super/tasks/" + url.PathEscape(fs.Arg(0)) + "/" + strings.TrimPrefix(decision, "ledger ")
 	if decision == "ledger rework" {
 		path = "/api/super/ledger/rework"
 	}
-	b, err := cliCall("POST", path, map[string]any{"attempt_id": *attempt, "task_id": fs.Arg(0), "request_id": *request, "checks": checks})
+	b, err := cliCall("POST", path, map[string]any{"attempt_id": *attempt, "task_id": fs.Arg(0), "request_id": *request, "checks": checks, "note": note})
 	if err == nil {
 		printResult(b)
 	}
@@ -715,6 +719,7 @@ tidies memory/. Its journal is in dreams/.
   ` + "`{{BIN}} list`" + ` shows connected computers, pinned ` + "`projects:`" + ` (name → computer, online status, agent, cwd), workers, threads and timers.
   Supply repeatable --criterion ID=check at dispatch. Workers can attach file or commit pointers with report --artifact URI.
   Use spawn --review-of TASK to request an independent review on a fresh engine session.
+  When the submission passes review, run ledger accept --attempt-id ATTEMPT [--note TEXT] TASK to record acceptance for the first-pass metric.
   Use ledger rework --attempt-id ATTEMPT --failed ID=evidence [--passed ID] TASK after review. Preserve recorded passes on later rounds.
   When escalation_suggested is true, change the contract, choose another implementer or ask the human.
   Follow this 4-tier dispatch priority strictly:

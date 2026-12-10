@@ -86,6 +86,7 @@ func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		TaskID    string        `json:"task_id"`
 		Checks    []ReportCheck `json:"checks"`
+		Note      string        `json:"note"`
 		AttemptID string        `json:"attempt_id"`
 		RequestID string        `json:"request_id"`
 	}
@@ -121,7 +122,7 @@ func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 			id = fmt.Sprintf("%s/submission/%d", id, seq)
 		}
 	}
-	receipt, err := sp.ledger.Review("review/"+id, TaskReview{TaskID: target, AttemptID: body.AttemptID, Decision: decision, Checks: body.Checks})
+	receipt, err := sp.ledger.Review("review/"+id, TaskReview{TaskID: target, AttemptID: body.AttemptID, Decision: decision, Checks: body.Checks, Note: body.Note})
 	if err != nil {
 		runtimeHTTPError(w, err)
 		return

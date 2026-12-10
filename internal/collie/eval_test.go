@@ -389,3 +389,45 @@ func TestEvalCLIAndLedgerRoutes(t *testing.T) {
 		t.Fatal(events)
 	}
 }
+
+func TestLedgerAcceptCLI(t *testing.T) {
+	f := newRuntimeFixture(t)
+	id := submitForReview(t, f)
+	home := t.TempDir()
+	t.Setenv("COLLIE_HOME", home)
+	ts := httptest.NewServer(f.api)
+	defer ts.Close()
+	cfg, _ := json.Marshal(nodeConfig{Hub: ts.URL, Token: "fixture"})
+	if err := os.WriteFile(filepath.Join(home, "node.json"), cfg, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := cliLedger([]string{"accept", "--attempt-id", id, "--note", "verified both criteria", "task"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	task := ledgerOK[Task](t)(f.sp.ledger.GetTask("task"))
+	if task.ReviewState != ReviewAccepted {
+		t.Fatal(task)
+	}
+	var note string
+	if err := f.sp.db.QueryRow("SELECT json_extract(payload_json,'$.note') FROM task_events WHERE kind='reviewed' AND attempt_id=?", id).Scan(&note); err != nil || note != "verified both criteria" {
+		t.Fatal(note, err)
+	}
+	assertMetric(t, getEval(t, f.hub, ""), "delivery_first_pass_pct", "ok", 100)
+}
+
+func Example_commandGroupHelp() {
+	for _, cmd := range []string{"project-memory", "ledger"} {
+		for _, flag := range []string{"-h", "--help"} {
+			if err := cliCommands[cmd]([]string{flag}); err != nil {
+				panic(err)
+			}
+		}
+	}
+	// Output:
+	// usage: collie project-memory propose|proposals|approve|reject|commit|revert|show|search [flags]
+	// usage: collie project-memory propose|proposals|approve|reject|commit|revert|show|search [flags]
+	// usage: collie ledger events [--task TASK_ID] [--limit N] | accept --attempt-id ATTEMPT [--note TEXT] TASK | rework --attempt-id ATTEMPT [--passed ID] --failed ID=evidence TASK
+	// usage: collie ledger events [--task TASK_ID] [--limit N] | accept --attempt-id ATTEMPT [--note TEXT] TASK | rework --attempt-id ATTEMPT [--passed ID] --failed ID=evidence TASK
+}

@@ -55,11 +55,19 @@ func cliEval(args []string) error {
 }
 
 func cliLedger(args []string) error {
-	if len(args) > 0 && args[0] == "rework" {
-		return cliReview("ledger rework", args[1:])
+	const usage = "usage: collie ledger events [--task TASK_ID] [--limit N] | accept --attempt-id ATTEMPT [--note TEXT] TASK | rework --attempt-id ATTEMPT [--passed ID] --failed ID=evidence TASK"
+	if len(args) == 0 {
+		return fmt.Errorf("%s", usage)
 	}
-	if len(args) == 0 || args[0] != "events" {
-		return fmt.Errorf("usage: collie ledger events [--task TASK_ID] [--limit N] | rework --attempt-id ATTEMPT [--passed ID] --failed ID=evidence TASK")
+	switch args[0] {
+	case "-h", "--help":
+		fmt.Println(usage)
+		return nil
+	case "accept", "rework":
+		return cliReview("ledger "+args[0], args[1:])
+	case "events":
+	default:
+		return fmt.Errorf("%s", usage)
 	}
 	fs := flag.NewFlagSet("ledger events", flag.ContinueOnError)
 	task := fs.String("task", "", "filter by task ID")

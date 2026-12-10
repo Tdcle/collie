@@ -184,6 +184,7 @@ type TaskReview struct {
 	AttemptID string        `json:"attempt_id"`
 	Checks    []ReportCheck `json:"checks,omitempty"`
 	Decision  ReviewState   `json:"decision"`
+	Note      string        `json:"note,omitempty"`
 }
 
 func (l *TaskLedger) Review(key string, r TaskReview) (TaskReceipt, error) {

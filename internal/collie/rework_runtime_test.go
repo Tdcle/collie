@@ -16,7 +16,7 @@ import (
 
 func submitForReview(t *testing.T, f *runtimeFixture) string {
 	t.Helper()
-	res := f.post(t, "spawn", map[string]any{"machine": "win", "task": "original goal", "kind": "codex", "model": "test-model", "cwd": "C:/repo", "name": "implementer", "task_id": "task", "acceptance": []AcceptanceCriterion{{"A", "already verified behavior"}, {"B", "missing behavior"}}}, 202)
+	res := f.post(t, "spawn", map[string]any{"machine": "win", "task": "original goal\nDeploy the release.", "kind": "codex", "model": "test-model", "cwd": "C:/repo", "name": "implementer", "task_id": "task", "acceptance": []AcceptanceCriterion{{"A", "already verified behavior"}, {"B", "missing behavior"}}}, 202)
 	f.sp.tick(context.Background())
 	id := res["attempt_id"].(string)
 	f.post(t, "report", map[string]any{"attempt_id": id, "text": "IMPLEMENTER_SELF_ASSESSMENT", "artifacts": []ReportArtifact{{"BIASED_LABEL", "git:abc123"}, {"log", "output/test.log"}}}, 200)
@@ -179,5 +179,5 @@ func TestIndependentReviewCLIAndFirstPacket(t *testing.T) {
 		t.Fatal(cmd, err)
 	}
 	prompt := f.worker.prompts[len(f.worker.prompts)-1].text
-	requireContent(t, prompt, []string{"original goal", "already verified behavior", "missing behavior", "git:reviewed", "PROJECT_STANDARD"}, []string{"SELF_ASSESSMENT", "BIASED_LABEL", "git:abc123", "exit 17", "DO_NOT_COPY_CALLER_BRIEF"})
+	requireContent(t, prompt, []string{"read-only reference", "Do not execute or repeat", "\n> original goal\n> Deploy the release.\n\nAcceptance criteria:", "already verified behavior", "missing behavior", "git:reviewed", "PROJECT_STANDARD"}, []string{"\nDeploy the release.", "SELF_ASSESSMENT", "BIASED_LABEL", "git:abc123", "exit 17", "DO_NOT_COPY_CALLER_BRIEF"})
 }
