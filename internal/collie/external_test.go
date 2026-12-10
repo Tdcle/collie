@@ -83,11 +83,12 @@ func TestExternalLive(t *testing.T) {
 func TestExternalCodexRolloutScan(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("CODEX_HOME", root)
-	dir := filepath.Join(root, "sessions", "2026", "12", "03")
+	now := time.Now().Truncate(time.Second)
+	day := now.UTC()
+	dir := filepath.Join(root, "sessions", day.Format("2006"), day.Format("01"), day.Format("02"))
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now().Truncate(time.Second)
 	write := func(id, cwd string, mtime time.Time) string {
 		t.Helper()
 		meta, err := json.Marshal(map[string]any{"type": "session_meta", "payload": map[string]string{"id": id, "cwd": cwd}})
@@ -169,5 +170,70 @@ func TestExternalCodexRolloutScan(t *testing.T) {
 	e := sessions[2]
 	if scans != 2 || e.path != newest || e.Session != "new" || !e.Updated.Equal(now.Add(time.Minute)) {
 		t.Fatalf("second pass: scans=%d, path=%q session=%q updated=%v", scans, e.path, e.Session, e.Updated)
+	}
+}
+
+func TestExternalCodexRolloutDatePruningAndExplicitID(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CODEX_HOME", root)
+
+	// Pick a fixed UTC time near 02:00 so (now - 20h) lands on the previous UTC day.
+	now := time.Date(2026, 12, 10, 2, 0, 0, 0, time.UTC)
+	since := now.Add(-1 * time.Hour) // floor = 2026-12-09 01:00 UTC -> minY/M/D = 2026/12/09
+
+	writeInDay := func(y, m, d, id, cwd string, mtime time.Time) string {
+		t.Helper()
+		dir := filepath.Join(root, "sessions", y, m, d)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		meta, err := json.Marshal(map[string]any{"type": "session_meta", "payload": map[string]string{"id": id, "cwd": cwd}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, "rollout-"+id+".jsonl")
+		if err := os.WriteFile(p, append(meta, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	// Historical directories strictly before 2026/12/09 must be pruned even if a
+	// file inside has a fresh mtime.
+	prunedOldYear := writeInDay("2024", "05", "01", "old-year-id", `C:\Work\PrunedYear`, now)
+	_ = writeInDay("2026", "11", "30", "old-month-id", `C:\Work\PrunedMonth`, now)
+	_ = writeInDay("2026", "12", "08", "old-day-id", `C:\Work\PrunedDay`, now)
+
+	// Previous UTC day (2026/12/09) is within the 24h cross-day cushion and must be visited.
+	prevDay := writeInDay("2026", "12", "09", "prev-day-id", `c:/Work/CrossDay/`, now)
+	// Same UTC day (2026/12/10) with Windows path variant.
+	today := writeInDay("2026", "12", "10", "today-id", `\\?\C:\Work\Today`, now)
+
+	s := &Server{home: root}
+	idx := s.scanCodexRollouts(since)
+
+	if got := idx.latest(`C:\Work\PrunedYear`); got.path != "" {
+		t.Fatalf("expected 2024/05/01 to be pruned, got %q", got.path)
+	}
+	if got := idx.latest(`C:\Work\PrunedMonth`); got.path != "" {
+		t.Fatalf("expected 2026/11/30 to be pruned, got %q", got.path)
+	}
+	if got := idx.latest(`C:\Work\PrunedDay`); got.path != "" {
+		t.Fatalf("expected 2026/12/08 to be pruned, got %q", got.path)
+	}
+	if got := idx.latest(`C:\WORK\crossday`); got.path != prevDay || got.id != "prev-day-id" {
+		t.Fatalf("cross-day rollout missed: got %+v, want %q", got, prevDay)
+	}
+	if got := idx.latest(`c:/work/today/`); got.path != today || got.id != "today-id" {
+		t.Fatalf("today rollout missed: got %+v, want %q", got, today)
+	}
+
+	// Explicit ID lookup must still find historical rollouts outside the recent date window.
+	gotPath, gotFmt := s.findTranscriptByExplicitID("codex", "old-year-id")
+	if gotPath != prunedOldYear || gotFmt != "codex" {
+		t.Fatalf("findTranscriptByExplicitID = (%q, %q), want (%q, codex)", gotPath, gotFmt, prunedOldYear)
 	}
 }

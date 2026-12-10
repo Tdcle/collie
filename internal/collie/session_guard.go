@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -365,6 +366,165 @@ func (s *Server) collectExcludedSessions(kind, pane string) map[string]bool {
 	}
 
 	return out
+}
+
+// claimedSnapshot holds a point-in-time copy of claimed.m taken under a short
+// lock so transcript scanning and path normalization execute outside claimed.Lock().
+type claimedSnapshot struct {
+	pane       string
+	owned      []string        // paths currently owned by pane matching predicate
+	deadOwned  map[string]bool // owned paths already verified missing on disk
+	otherExact map[string]bool // exact paths owned by other panes
+	otherCanon map[string]bool // lazily computed normGuardPath() of otherExact
+	canonReady bool
+}
+
+func takeClaimedSnapshot(pane string, matchKind func(string) bool) *claimedSnapshot {
+	snap := &claimedSnapshot{
+		pane:       pane,
+		otherExact: map[string]bool{},
+	}
+	claimed.Lock()
+	for p, owner := range claimed.m {
+		if owner == pane {
+			if matchKind == nil || matchKind(p) {
+				snap.owned = append(snap.owned, p)
+			}
+		} else {
+			snap.otherExact[p] = true
+		}
+	}
+	claimed.Unlock()
+	if len(snap.owned) > 1 {
+		sort.Strings(snap.owned)
+	}
+	return snap
+}
+
+func (cs *claimedSnapshot) existingOwnedFile() string {
+	for _, p := range cs.owned {
+		if isFile(p) {
+			return p
+		}
+		if cs.deadOwned == nil {
+			cs.deadOwned = map[string]bool{}
+		}
+		cs.deadOwned[p] = true
+	}
+	return ""
+}
+
+func (cs *claimedSnapshot) ensureCanon() {
+	if cs.canonReady {
+		return
+	}
+	cs.canonReady = true
+	if len(cs.otherExact) == 0 {
+		return
+	}
+	cs.otherCanon = make(map[string]bool, len(cs.otherExact))
+	for p := range cs.otherExact {
+		if c := normGuardPath(p); c != "" {
+			cs.otherCanon[c] = true
+		}
+	}
+}
+
+func (cs *claimedSnapshot) isClaimedByOther(path string) bool {
+	if path == "" {
+		return false
+	}
+	if cs.otherExact[path] {
+		return true
+	}
+	if len(cs.otherExact) == 0 {
+		return false
+	}
+	cs.ensureCanon()
+	if c := normGuardPath(path); c != "" && cs.otherCanon[c] {
+		return true
+	}
+	return false
+}
+
+// claimBestCandidate atomically validates and claims the highest-ranked
+// candidate path for pane under a short claimed.Lock() with zero disk I/O
+// inside the lock. If a concurrent goroutine claimed candidates[0] first, it
+// falls through to the next available candidate (or returns an existing valid
+// claim for the same pane).
+func claimBestCandidate(pane string, matchKind func(string) bool, candidates []string, snap *claimedSnapshot) string {
+	if pane == "" || len(candidates) == 0 {
+		return ""
+	}
+	if snap == nil {
+		snap = &claimedSnapshot{pane: pane, otherExact: map[string]bool{}}
+	}
+	candCanon := make([]string, len(candidates))
+	for i, p := range candidates {
+		candCanon[i] = normGuardPath(p)
+	}
+	if len(snap.otherExact) > 0 {
+		snap.ensureCanon()
+	}
+
+	const maxAttempts = 8
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		var ownedCheck []string
+		var newOthers []string
+
+		claimed.Lock()
+		for p, owner := range claimed.m {
+			if owner == pane {
+				if (matchKind == nil || matchKind(p)) && !snap.deadOwned[p] {
+					ownedCheck = append(ownedCheck, p)
+				}
+			} else if !snap.otherExact[p] {
+				newOthers = append(newOthers, p)
+			}
+		}
+		if len(ownedCheck) == 0 && len(newOthers) == 0 {
+			for i, p := range candidates {
+				if owner, taken := claimed.m[p]; taken && owner != pane {
+					continue
+				}
+				if c := candCanon[i]; c != "" && snap.otherCanon[c] {
+					continue
+				}
+				claimed.m[p] = pane
+				claimed.Unlock()
+				return p
+			}
+			claimed.Unlock()
+			return ""
+		}
+		claimed.Unlock()
+
+		if len(ownedCheck) > 0 {
+			sort.Strings(ownedCheck)
+			for _, p := range ownedCheck {
+				if isFile(p) {
+					return p
+				}
+				if snap.deadOwned == nil {
+					snap.deadOwned = map[string]bool{}
+				}
+				snap.deadOwned[p] = true
+			}
+		}
+		if len(newOthers) > 0 {
+			if snap.otherCanon == nil {
+				snap.otherCanon = make(map[string]bool, len(newOthers))
+			}
+			for _, p := range newOthers {
+				snap.otherExact[p] = true
+				if c := normGuardPath(p); c != "" {
+					snap.otherCanon[c] = true
+				}
+			}
+			snap.canonReady = true
+		}
+	}
+	return ""
 }
 
 // isPathClaimedByOtherLocked reports whether path (or its normalized Windows /

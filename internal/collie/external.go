@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -438,9 +439,130 @@ type codexRollout struct {
 	order    int
 }
 
-// Break mtime ties in glob order, as the original per-process search did.
+// Break mtime ties in glob order (last lexicographical path wins), matching
+// the original per-process search even when walking in reverse-date order.
 func (r codexRollout) newer(s codexRollout) bool {
-	return r.updated.After(s.updated) || (r.updated.Equal(s.updated) && r.order > s.order)
+	if s.path == "" {
+		return r.path != ""
+	}
+	return r.updated.After(s.updated) || (r.updated.Equal(s.updated) && r.order < s.order)
+}
+
+func isASCIIFixedDigits(s string, n int) bool {
+	if len(s) != n {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func sortDirEntriesByName(entries []os.DirEntry) {
+	if len(entries) <= 1 {
+		return
+	}
+	sorted := true
+	for i := 1; i < len(entries); i++ {
+		if entries[i-1].Name() > entries[i].Name() {
+			sorted = false
+			break
+		}
+	}
+	if !sorted {
+		sort.Slice(entries, func(i, j int) bool {
+			return entries[i].Name() < entries[j].Name()
+		})
+	}
+}
+
+// walkCodexRolloutsRecent traverses <root>/sessions/YYYY/MM/DD/rollout-*.jsonl
+// in reverse lexicographical (newest-first) order using per-level ReadDir calls.
+// When since is non-zero, year/month/day directories strictly earlier than
+// (since - 24h) in UTC are skipped without descending into historical trees.
+// Returning false from fn stops the walk immediately.
+func walkCodexRolloutsRecent(root string, since time.Time, fn func(path string, entry os.DirEntry) bool) {
+	if root == "" || fn == nil {
+		return
+	}
+	sessionsRoot := filepath.Join(root, "sessions")
+	hasFloor := !since.IsZero()
+	var minY, minM, minD string
+	if hasFloor {
+		floor := since.UTC().Add(-24 * time.Hour)
+		minY = fmt.Sprintf("%04d", floor.Year())
+		minM = fmt.Sprintf("%02d", int(floor.Month()))
+		minD = fmt.Sprintf("%02d", floor.Day())
+	}
+
+	years, err := os.ReadDir(sessionsRoot)
+	if err != nil {
+		return
+	}
+	sortDirEntriesByName(years)
+	for yi := len(years) - 1; yi >= 0; yi-- {
+		ye := years[yi]
+		if !ye.IsDir() && ye.Type()&fs.ModeSymlink == 0 {
+			continue
+		}
+		yName := ye.Name()
+		if hasFloor && isASCIIFixedDigits(yName, 4) && yName < minY {
+			continue
+		}
+		yDir := filepath.Join(sessionsRoot, yName)
+		months, err := os.ReadDir(yDir)
+		if err != nil {
+			continue
+		}
+		sortDirEntriesByName(months)
+		for mi := len(months) - 1; mi >= 0; mi-- {
+			me := months[mi]
+			if !me.IsDir() && me.Type()&fs.ModeSymlink == 0 {
+				continue
+			}
+			mName := me.Name()
+			if hasFloor && yName == minY && isASCIIFixedDigits(mName, 2) && mName < minM {
+				continue
+			}
+			mDir := filepath.Join(yDir, mName)
+			days, err := os.ReadDir(mDir)
+			if err != nil {
+				continue
+			}
+			sortDirEntriesByName(days)
+			for di := len(days) - 1; di >= 0; di-- {
+				de := days[di]
+				if !de.IsDir() && de.Type()&fs.ModeSymlink == 0 {
+					continue
+				}
+				dName := de.Name()
+				if hasFloor && yName == minY && mName == minM && isASCIIFixedDigits(dName, 2) && dName < minD {
+					continue
+				}
+				dDir := filepath.Join(mDir, dName)
+				files, err := os.ReadDir(dDir)
+				if err != nil {
+					continue
+				}
+				sortDirEntriesByName(files)
+				for fi := len(files) - 1; fi >= 0; fi-- {
+					fe := files[fi]
+					if fe.IsDir() {
+						continue
+					}
+					name := fe.Name()
+					if !strings.HasPrefix(name, "rollout-") || !strings.HasSuffix(name, ".jsonl") {
+						continue
+					}
+					if !fn(filepath.Join(dDir, name), fe) {
+						return
+					}
+				}
+			}
+		}
+	}
 }
 
 type codexRolloutIndex struct {
@@ -453,14 +575,21 @@ func (s *Server) scanCodexRollouts(since time.Time) codexRolloutIndex {
 		windows:   make(map[string]codexRollout),
 		asWindows: make(map[string]codexRollout),
 	}
-	files, _ := filepath.Glob(filepath.Join(s.codexHome(), "sessions", "*", "*", "*", "rollout-*.jsonl"))
-	for i, f := range files {
-		fi, err := os.Stat(f)
+	order := 0
+	walkCodexRolloutsRecent(s.codexHome(), since, func(f string, d os.DirEntry) bool {
+		order++
+		var fi os.FileInfo
+		var err error
+		if d != nil && d.Type()&fs.ModeSymlink == 0 {
+			fi, err = d.Info()
+		} else {
+			fi, err = os.Stat(f)
+		}
 		if err != nil || fi.ModTime().Before(since) {
-			continue
+			return true
 		}
 		id, cwd := codexMeta(f)
-		r := codexRollout{f, id, fi.ModTime(), i + 1}
+		r := codexRollout{f, id, fi.ModTime(), order}
 		win := windowsPathKey(cwd)
 		if r.newer(index.asWindows[win]) {
 			index.asWindows[win] = r
@@ -472,7 +601,8 @@ func (s *Server) scanCodexRollouts(since time.Time) codexRolloutIndex {
 		if r.newer(byDir[key]) {
 			byDir[key] = r
 		}
-	}
+		return true
+	})
 	return index
 }
 

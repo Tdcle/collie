@@ -268,6 +268,11 @@ func agyPostReportReplyState(path string, reportAt time.Time) (settled, pending 
 	return false, false
 }
 
+func isAgyTranscriptPath(p string) bool {
+	base := filepath.Base(p)
+	return base == "transcript.jsonl" || base == "transcript_full.jsonl"
+}
+
 func (s *Server) guessAgy(brain, pane, cwd string) string {
 	if sess := s.boundSessionFor("agy", pane); sess != "" {
 		if p := s.agyTranscriptByID(brain, sess); p != "" {
@@ -276,14 +281,12 @@ func (s *Server) guessAgy(brain, pane, cwd string) string {
 		}
 	}
 	excluded := s.collectExcludedSessions("agy", pane)
-	claimed.Lock()
-	defer claimed.Unlock()
-	for p, owner := range claimed.m {
-		if owner == pane && isFile(p) {
-			return p
-		}
+
+	snap := takeClaimedSnapshot(pane, isAgyTranscriptPath)
+	if existing := snap.existingOwnedFile(); existing != "" {
+		return existing
 	}
-	if cwd == "" {
+	if cwd == "" || brain == "" {
 		return ""
 	}
 	since, known := s.startedAt(pane)
@@ -292,29 +295,32 @@ func (s *Server) guessAgy(brain, pane, cwd string) string {
 	}
 	index := agyWorkspaces(filepath.Dir(brain))
 
-	files, _ := filepath.Glob(filepath.Join(brain, "*", ".system_generated", "logs", "transcript.jsonl"))
 	type cand struct {
 		path string
 		born time.Time
 	}
 	var cs []cand
-	for _, f := range files {
-		if isPathClaimedByOtherLocked(f, pane) {
-			continue
-		}
-		dir := filepath.Dir(filepath.Dir(filepath.Dir(f)))
-		convID := filepath.Base(dir)
+	for convID, wss := range index {
 		if excluded[convID] {
 			continue
 		}
 		match := false
-		for _, w := range index[convID] {
+		for _, w := range wss {
 			if samePath(w, cwd) {
 				match = true
 				break
 			}
 		}
 		if !match {
+			continue
+		}
+		dir := filepath.Join(brain, convID)
+		f := filepath.Join(dir, ".system_generated", "logs", "transcript.jsonl")
+		if snap.isClaimedByOther(f) {
+			continue
+		}
+		fi, err := os.Stat(f)
+		if err != nil || !fi.Mode().IsRegular() {
 			continue
 		}
 		di, err := os.Stat(dir)
@@ -334,9 +340,17 @@ func (s *Server) guessAgy(brain, pane, cwd string) string {
 		return ""
 	}
 	// The earliest conversation after the start is the one the agent opened.
-	sort.Slice(cs, func(i, j int) bool { return cs[i].born.Before(cs[j].born) })
-	claimed.m[cs[0].path] = pane
-	return cs[0].path
+	sort.Slice(cs, func(i, j int) bool {
+		if !cs[i].born.Equal(cs[j].born) {
+			return cs[i].born.Before(cs[j].born)
+		}
+		return cs[i].path < cs[j].path
+	})
+	paths := make([]string, len(cs))
+	for i, c := range cs {
+		paths[i] = c.path
+	}
+	return claimBestCandidate(pane, isAgyTranscriptPath, paths, snap)
 }
 
 // agyCLIHome is where the agy CLI keeps its conversations. The desktop app
