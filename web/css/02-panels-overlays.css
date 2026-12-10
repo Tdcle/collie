@@ -533,12 +533,12 @@ dialog.sheet.launch-sheet { width: min(560px, 94vw); }
   }
   #v-collie .d-meta {
     order: 5; flex: 1 1 0; min-width: 0;
-    margin-top: 6px; gap: 8px; overflow: hidden;
+    margin-top: 3px; gap: 8px; overflow: hidden;
   }
   #v-collie #router-model { flex: 0 1 auto; min-width: 0; margin: 0; padding: 1px 4px; overflow: hidden; text-overflow: ellipsis; }
   #detail .d-meta, #v-ext .d-meta {
     order: 4; flex: 1 0 100%; width: 100%; min-width: 0;
-    margin-top: 5px; gap: 8px; overflow: hidden;
+    margin-top: 2px; gap: 8px; overflow: hidden;
   }
   .top-tools { gap: 3px; padding-left: 4px; }
   .top-tools .icon-btn { width: 28px; height: 28px; }

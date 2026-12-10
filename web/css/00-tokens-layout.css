@@ -531,7 +531,7 @@ kbd {
 @keyframes spin { to { transform: rotate(360deg); } }
 .dot.idle { background: var(--fg-3); opacity: .55; }
 @media (prefers-reduced-motion: reduce) { .dot.working::after, .dot.starting::after { animation: none; opacity: .75; } }
-.status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--fg-2); white-space: nowrap; flex: none; }
+.status { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--fg-2); white-space: nowrap; flex: none; }
 .status.blocked { color: var(--attn); font-weight: 600; }
 .status.failed { color: var(--err); font-weight: 500; }
 
@@ -553,7 +553,7 @@ kbd {
 .d-name > .kind, .d-name > .tag { flex: none; }
 .kind { font: 500 11px/1 var(--mono); color: var(--fg-2); background: var(--bg-2); border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; }
 .kind:empty { display: none; }
-.d-meta { display: flex; align-items: center; gap: 12px; margin-top: 3px; min-width: 0; overflow: hidden; font-size: 12px; font-variant-numeric: tabular-nums; }
+.d-meta { display: flex; align-items: center; gap: 12px; margin: 0 0 -3px; padding: 3px 0 3px 5px; min-width: 0; overflow: hidden; font-size: 12px; font-variant-numeric: tabular-nums; }
 .d-meta .mono { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .d-meta > * { white-space: nowrap; flex: none; }
 .d-meta > .mono { flex: 0 1 auto; min-width: 0; }
