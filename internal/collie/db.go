@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS project_memory_revisions (
  reason TEXT NOT NULL, created_at INTEGER NOT NULL, proposal_id TEXT, reverts_rev_id TEXT,
  UNIQUE(project_id,layer,slug,new_rev)
 );
+CREATE INDEX IF NOT EXISTS memory_task_source ON project_memory_revisions(project_id,source_task_id) WHERE layer='tasks';
 CREATE TABLE IF NOT EXISTS project_memory_proposals (
  proposal_id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL, layer TEXT NOT NULL, slug TEXT NOT NULL,
  base_rev INTEGER NOT NULL CHECK(base_rev >= 0), proposed_content TEXT NOT NULL CHECK(length(CAST(proposed_content AS BLOB)) <= 65536),

@@ -83,16 +83,18 @@ type ProjectMemoryReview struct {
 
 type ProjectMemoryDoc struct {
 	ProjectMemoryKey
-	RevisionID  string   `json:"rev_id"`
-	Evidence    []string `json:"evidence_refs,omitempty"`
-	Content     string   `json:"content"`
-	ContentHash string   `json:"content_hash"`
-	Rev         int64    `json:"rev"`
+	SourceTaskID    string   `json:"source_task_id,omitempty"`
+	SourceAttemptID string   `json:"source_attempt_id,omitempty"`
+	RevisionID      string   `json:"rev_id"`
+	Evidence        []string `json:"evidence_refs,omitempty"`
+	Content         string   `json:"content"`
+	ContentHash     string   `json:"content_hash"`
+	Rev             int64    `json:"rev"`
 }
 
 // ProjectMemoryDocs reads authoritative Markdown. Archive is opt-in.
 func (sp *Super) ProjectMemoryDocs(projectID string, includeArchive bool) ([]ProjectMemoryDoc, error) {
-	rows, err := sp.db.Query(`SELECT d.project_id,d.layer,d.slug,d.content,d.content_hash,d.rev,r.rev_id,coalesce(p.evidence_refs,'[]')
+	rows, err := sp.db.Query(`SELECT d.project_id,d.layer,d.slug,d.content,d.content_hash,d.rev,r.rev_id,r.source_task_id,r.source_attempt_id,coalesce(p.evidence_refs,'[]')
  FROM project_memory_docs d JOIN project_memory_revisions r ON (r.project_id,r.layer,r.slug,r.new_rev)=(d.project_id,d.layer,d.slug,d.rev)
  LEFT JOIN project_memory_proposals p ON p.proposal_id=r.proposal_id
  WHERE d.project_id=? AND (? OR d.layer!='archive') ORDER BY d.layer,d.slug`, projectID, includeArchive)
@@ -104,7 +106,7 @@ func (sp *Super) ProjectMemoryDocs(projectID string, includeArchive bool) ([]Pro
 	for rows.Next() {
 		var d ProjectMemoryDoc
 		var refs string
-		if err := rows.Scan(&d.ProjectID, &d.Layer, &d.Slug, &d.Content, &d.ContentHash, &d.Rev, &d.RevisionID, &refs); err != nil {
+		if err := rows.Scan(&d.ProjectID, &d.Layer, &d.Slug, &d.Content, &d.ContentHash, &d.Rev, &d.RevisionID, &d.SourceTaskID, &d.SourceAttemptID, &refs); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(refs), &d.Evidence); err != nil {
@@ -167,6 +169,17 @@ func (sp *Super) SubmitProposal(worker ProjectMemoryActor, edit ProjectMemoryEdi
 		return "", err
 	}
 	defer tx.Rollback()
+	id, err := insertMemoryProposal(tx, worker, edit, evidence)
+	if err != nil {
+		return "", err
+	}
+	if err = tx.Commit(); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+func insertMemoryProposal(tx *sql.Tx, worker ProjectMemoryActor, edit ProjectMemoryEdit, evidence []string) (string, error) {
 	if err := validateMemorySource(tx, edit, worker.Name); err != nil {
 		return "", err
 	}
@@ -179,9 +192,6 @@ func (sp *Super) SubmitProposal(worker ProjectMemoryActor, edit ProjectMemoryEdi
 	(proposal_id,project_id,layer,slug,base_rev,proposed_content,evidence_refs,status,author,source_task_id,source_attempt_id)
 	VALUES(?,?,?,?,?,?,?,'pending',?,?,?)`, id, edit.ProjectID, edit.Layer, edit.Slug, edit.BaseRev, edit.Content, string(refs), worker.Name, edit.SourceTaskID, edit.SourceAttemptID)
 	if err != nil {
-		return "", err
-	}
-	if err = tx.Commit(); err != nil {
 		return "", err
 	}
 	return id, nil
@@ -265,20 +275,41 @@ func (sp *Super) reviewProjectMemory(actor ProjectMemoryActor, review ProjectMem
 		return "", err
 	}
 	defer tx.Rollback()
-	if err = c.load(tx); err != nil {
+	id, err := applyMemoryChange(tx, actor, review, &c)
+	if err != nil {
 		return "", err
 	}
-	if err = c.validate(); err != nil {
+	// Prepare the complete read-only file before committing. SQLite is the
+	// durable commit point. A crash before rename is healed from docs on open.
+	dst, tmp, err := sp.stageProjectMemory(c.ProjectMemoryKey, c.Content)
+	if err != nil {
 		return "", err
 	}
-	if err = validateMemorySource(tx, c.ProjectMemoryEdit, ""); err != nil {
+	defer discardMemoryTemp(tmp)
+	if err = tx.Commit(); err != nil {
+		return "", err
+	}
+	if err = publishMemoryTemp(tmp, dst); err != nil {
+		return id, fmt.Errorf("project memory revision %s committed; projection pending: %w", id, err)
+	}
+	return id, nil
+}
+
+func applyMemoryChange(tx *sql.Tx, actor ProjectMemoryActor, review ProjectMemoryReview, c *memoryChange) (string, error) {
+	if err := c.load(tx); err != nil {
+		return "", err
+	}
+	if err := c.validate(); err != nil {
+		return "", err
+	}
+	if err := validateMemorySource(tx, c.ProjectMemoryEdit, ""); err != nil {
 		return "", err
 	}
 
 	var rev int64
 	var before string
 	beforeHash := memoryHash("")
-	err = tx.QueryRow("SELECT rev,content,content_hash FROM project_memory_docs WHERE project_id=? AND layer=? AND slug=?", c.ProjectID, c.Layer, c.Slug).Scan(&rev, &before, &beforeHash)
+	err := tx.QueryRow("SELECT rev,content,content_hash FROM project_memory_docs WHERE project_id=? AND layer=? AND slug=?", c.ProjectID, c.Layer, c.Slug).Scan(&rev, &before, &beforeHash)
 	if err != nil && err != sql.ErrNoRows {
 		return "", err
 	}
@@ -308,19 +339,6 @@ func (sp *Super) reviewProjectMemory(actor ProjectMemoryActor, review ProjectMem
 		if err != nil {
 			return "", err
 		}
-	}
-	// Prepare the complete read-only file before committing. SQLite is the
-	// durable commit point. A crash before rename is healed from docs on open.
-	dst, tmp, err := sp.stageProjectMemory(c.ProjectMemoryKey, c.Content)
-	if err != nil {
-		return "", err
-	}
-	defer discardMemoryTemp(tmp)
-	if err = tx.Commit(); err != nil {
-		return "", err
-	}
-	if err = publishMemoryTemp(tmp, dst); err != nil {
-		return id, fmt.Errorf("project memory revision %s committed; projection pending: %w", id, err)
 	}
 	return id, nil
 }

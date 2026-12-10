@@ -479,6 +479,10 @@ func (sp *Super) finishDream(ctx context.Context, d *dreamRun) {
 	ok := summary != ""
 	skills, fixes := "", ""
 	if ok {
+		if err := sp.archiveDreamChanges(); err != nil {
+			log.Printf("dream: project archive: %v", err)
+			summary += "（项目归档未完成，见 Hub 日志）"
+		}
 		sp.setLastDream(time.Now())
 		skills, fixes = dreamLine(journal, dreamSkillsPrefix), dreamLine(journal, dreamFixPrefix)
 	}
@@ -691,7 +695,7 @@ const dreamPrompt = `[collie] Dream. You are Collie's memory keeper, running whi
 - dreams/: earlier dream journals, if any.
 Run ` + "`{{BIN}} list`" + ` to see which agents and active timers are actually still around.
 {{MIGRATE}}
-Tidy memory/. Every session reads the up-front files Collie writes (instructions.md, notes/index.md, open tasks; messages.md is written by the hub and counted separately) before anything else, so each line there has to earn its place: keep them under ~{{BUDGET}} KB together, and smaller is better.
+Tidy global memory only. The Hub handles memory/projects/ from committed revisions. Leave its projections and proposals alone. Every session reads the up-front files Collie writes (instructions.md, notes/index.md, open tasks; messages.md is written by the hub and counted separately) before anything else, so each line there has to earn its place: keep them under ~{{BUDGET}} KB together, and smaller is better.
 1. Replace stale entries: tasks that are finished, abandoned or whose agents are gone go to tasks/done/ with a last line on how they ended; facts the logs show have changed get fixed.
 2. Rewrite instructions.md line by line. Each line is one rule or preference, at most about 80 Chinese characters: what to do, not why, not the incidents behind it, not the steps. Move the steps, examples, dates and history into the note the line points to ("见 notes/x.md"). Recurring automation that already has an active timer and its workflow in notes/ can be removed directly from instructions.md (exempt from rule 6): its schedule lives in the timer and its how-to in its note, not duplicated here. Merge lines that say the same thing.
 3. Look for patterns that only show across sessions: requests the human repeats, corrections they keep making, preferences they never stated outright, mistakes Collie made more than once. Write the ones that should change how Collie behaves into instructions.md (or a note), marked "(inferred)", in the same short form. Each is backed by the logs and seen more than once.

@@ -12,14 +12,15 @@ import (
 )
 
 type Metric struct {
-	ID          string   `json:"id"`
-	Label       string   `json:"label"`
-	Value       *float64 `json:"value"`
-	Display     string   `json:"display"`
-	Expected    string   `json:"expected"`
-	Status      string   `json:"status"`
-	SampleCount int      `json:"sample_count"`
-	Hint        string   `json:"hint"`
+	ID          string           `json:"id"`
+	Label       string           `json:"label"`
+	Value       *float64         `json:"value"`
+	Display     string           `json:"display"`
+	Expected    string           `json:"expected"`
+	Status      string           `json:"status"`
+	SampleCount int              `json:"sample_count"`
+	Engines     []engineDelivery `json:"engines,omitempty"`
+	Hint        string           `json:"hint"`
 }
 
 type evalSection struct {
@@ -137,7 +138,7 @@ func (s *Server) superEval(w http.ResponseWriter, req *http.Request) {
 	}
 	r := evalReport{Window: window, GeneratedAt: now, OverallStatus: "idle", Anomalies: []evalAnomaly{}, Sections: []evalSection{
 		{"dispatch", "调度闭环健康", true, []Metric{}}, {"runtime", "底层运行水位", true, []Metric{}},
-		{"memory", "记忆与注入效果", true, []Metric{}}, {"delivery", "模型交付与效率", false, []Metric{}},
+		{"memory", "记忆与注入效果", true, []Metric{}}, {"delivery", "模型交付与效率", true, []Metric{}},
 	}}
 	if err := r.readLedger(req.Context(), s.sup.db, since); err != nil {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
@@ -192,6 +193,9 @@ func (r *evalReport) readLedger(ctx context.Context, db *sql.DB, since int64) er
 	}
 	r.add(0, countMetric("duplicate_wakes", "重复唤醒", "按 duplicate_wake 的 source_key 核对重复投递的 outbox 记录。", duplicates, counterSamples(wakes+duplicates, n), 3), task)
 	if err := r.memoryMetrics(ctx, tx, since, now); err != nil {
+		return err
+	}
+	if err := r.deliveryMetrics(ctx, tx, since, now, n); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -260,7 +264,7 @@ func (r *evalReport) dispatchMetrics(ctx context.Context, tx *sql.Tx, since int6
 			d = times[rank(len(times), float64(p)/100)]
 		}
 		v := float64(d.ms) / 1000
-		r.add(0, metric(fmt.Sprintf("delivery_p%d_s", p), fmt.Sprintf("首轮投递 P%d", p), "<10s", "从派发到首次 attempt 确认收到首轮提示，检查启动与投递回执之间的延迟。", v, fmt.Sprintf("%.3fs", v), upperStatus(v, 10, 30), len(times)), d.task)
+		r.add(0, metric(fmt.Sprintf("delivery_p%d_s", p), fmt.Sprintf("首轮投递 P%d", p), "<25s", "从派发到首次 attempt 确认收到首轮提示，检查启动与投递回执之间的延迟。", v, fmt.Sprintf("%.3fs", v), upperStatus(v, 25, 45), len(times)), d.task)
 	}
 	return total, nil
 }

@@ -688,7 +688,7 @@ The human talks only to you; you keep the big picture and hand the work to worke
   agents read images and files by path.
 
 ## Memory
-Review project-scoped changes with collie project-memory proposals --status pending. Check the evidence and base revision, then approve or reject with --proposal-id and --reason. Inspect committed documents with show --project-id, and undo a still-current revision with revert --rev-id and --reason.
+Review project-scoped changes with collie project-memory proposals --status pending. Check the evidence and base revision, then approve or reject with --proposal-id and --reason. Dream archives current paragraphs marked [stale] or [过时] and task documents linked to accepted work. Find committed passages with collie project-memory search --project-id <id> --query <terms> (add --include-archive for history). Inspect committed documents with show --project-id, and undo a still-current revision with revert --rev-id and --reason.
 
 Your memory lives in memory/ (this directory). It is all you keep between sessions:
 Collie starts you in a fresh session when your context fills up, and each session

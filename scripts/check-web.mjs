@@ -169,7 +169,7 @@ function runScenario(authed, initHash = "#/collie?quotas=1") {
                 metrics: [
                   { id: "dispatch_first_success", label: "派发一次成功率", value: 100, display: "100.0% (5/5)", expected: "≥95%", status: "ok", sample_count: 5, hint: "按已有启动回执统计。" },
                   { id: "unconfirmed_tasks", label: "悬挂任务", value: isWarn ? 1 : 0, display: isWarn ? "1" : "0", expected: "= 0", status: isWarn ? "warn" : "ok", sample_count: 5, hint: "检查当前 attempt 的 start/deliver 回执与节点连接。" },
-                  { id: "delivery_p50_s", label: "首轮投递 P50", value: null, display: "—", expected: "<10s", status: "nodata", sample_count: 0, hint: "从派发到首次 attempt 确认收到首轮提示。" },
+                  { id: "delivery_p50_s", label: "首轮投递 P50", value: null, display: "—", expected: "<25s", status: "nodata", sample_count: 0, hint: "从派发到首次 attempt 确认收到首轮提示。" },
                 ],
               },
               {
@@ -179,8 +179,8 @@ function runScenario(authed, initHash = "#/collie?quotas=1") {
                   { id: "sse_active", label: "SSE 活跃连接数", value: 2, display: "2", expected: "观察值", status: "ok", sample_count: 1, hint: "当前 Hub 上已建立的事件流。" },
                 ],
               },
-              { id: "memory", label: "记忆与注入效果", active: false, metrics: [] },
-              { id: "delivery", label: "模型交付与效率", active: false, metrics: [] },
+              { id: "memory", label: "记忆与注入效果", active: true, metrics: [] },
+              { id: "delivery", label: "模型交付与效率", active: true, metrics: [{ id: "delivery_first_pass_pct", label: "首交验收通过率", display: "75.0% (3/4)", expected: "≥75%", status: "ok", sample_count: 4 }] },
             ],
             anomalies: isWarn ? [
               { id: "unconfirmed_tasks", severity: "warn", title: "悬挂任务", detail: "1（预期 = 0）。检查当前 attempt 的 start/deliver 回执与节点连接。", task_id: "t_42", cli_hint: "collie ledger events --task t_42" },
@@ -2089,7 +2089,8 @@ await runMobileFullscreenScaleTests();
   assert(evalHTML24.includes("调度闭环健康") && evalHTML24.includes("底层运行水位"), "Expected active sections in #/eval");
   assert(evalHTML24.includes("派发一次成功率") && evalHTML24.includes("100.0% (5/5)") && evalHTML24.includes("预期 ≥95%") && evalHTML24.includes("样本 5"), "Expected metric card with display, expected, and sample count");
   assert(evalHTML24.includes("eval-dot is-nodata") && evalHTML24.includes("—"), "Expected nodata metric dot and em-dash display");
-  assert(evalHTML24.includes("待后续阶段点亮：记忆与注入效果 · 模型交付与效率"), "Expected one-line inactive sections note");
+  assert(evalHTML24.includes("模型交付与效率") && evalHTML24.includes("75.0% (3/4)"), "Expected delivery metrics");
+  assert(!evalHTML24.includes("eval-future") && !evalHTML24.includes("待后续阶段点亮"), "All sections active should omit the future row");
   assert(evalHTML24.includes("eval-anomalies") && evalHTML24.includes("collie ledger events --task t_42") && evalHTML24.includes('data-eval-copy="collie ledger events --task t_42"'), "Expected anomaly summary with copyable cli_hint");
   assert(!evalHTML24.includes("trace-list") && !evalHTML24.includes("tc-steps"), "Expected zero timeline or raw event stream markup in #/eval");
 

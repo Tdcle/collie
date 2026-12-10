@@ -29,6 +29,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("GET /api/super", s.superSnapshot)
 	api("GET /api/super/events", s.superEvents)
 	api("GET /api/super/eval", s.superEval)
+	api("GET /api/super/project-memory/search", s.memorySearch)
 	api("GET /api/super/project-memory/show", s.memoryShow)
 	api("GET /api/super/project-memory/proposals", s.memoryProposals)
 	api("POST /api/super/project-memory/{action}", s.memoryAction)

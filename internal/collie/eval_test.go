@@ -75,8 +75,8 @@ func TestEvalIdleAndHealthy(t *testing.T) {
 	if r.Window != "24h" || r.OverallStatus != "idle" || len(r.Anomalies) != 0 {
 		t.Fatal(r)
 	}
-	for i, section := range r.Sections {
-		if section.Active != (i < 3) || section.Metrics == nil {
+	for _, section := range r.Sections {
+		if !section.Active || section.Metrics == nil {
 			t.Fatal(section)
 		}
 		for _, m := range section.Metrics {
@@ -96,7 +96,7 @@ func TestEvalIdleAndHealthy(t *testing.T) {
 	}
 	for _, section := range r.Sections {
 		for _, m := range section.Metrics {
-			if section.ID == "memory" {
+			if section.ID == "memory" || m.ID == "delivery_engine_breakdown" || m.ID == "delivery_first_pass_pct" || m.ID == "delivery_avg_rework_rounds" {
 				assertMetric(t, r, m.ID, "nodata", 0)
 				continue
 			}
@@ -119,12 +119,12 @@ func TestEvalWindowsAndAlerts(t *testing.T) {
 	for i := range 10 {
 		d := time.Second
 		if i == 9 {
-			d = 10 * time.Second
+			d = 25 * time.Second
 		}
 		evalTask(t, sp.ledger, fmt.Sprintf("task-%d", i), at, d, "confirmed")
 	}
 	evalTask(t, sp.ledger, "lost", at, -1, "unconfirmed")
-	evalTask(t, sp.ledger, "older", now.Add(-25*time.Hour), 30*time.Second, "confirmed")
+	evalTask(t, sp.ledger, "older", now.Add(-25*time.Hour), 45*time.Second, "confirmed")
 	evalTask(t, sp.ledger, "oldest", now.Add(-8*24*time.Hour), -1, "unconfirmed")
 	ok := ledgerOK[TaskReceipt](t)
 	q := ledgerRequest("q", "question", true)
@@ -163,7 +163,7 @@ func TestEvalWindowsAndAlerts(t *testing.T) {
 	assertMetric(t, r, "duplicate_wakes", "warn", 1)
 	assertMetric(t, r, "receipt_conflicts", "warn", 1)
 	assertMetric(t, r, "delivery_p50_s", "ok", 1)
-	assertMetric(t, r, "delivery_p95_s", "warn", 10)
+	assertMetric(t, r, "delivery_p95_s", "warn", 25)
 	assertMetric(t, r, "win_connections", "ok", 2)
 	assertMetric(t, r, "win_reconnects", "warn", 1)
 	assertMetric(t, r, "sqlite_flush_p95_ms", "warn", 20)
@@ -177,7 +177,7 @@ func TestEvalWindowsAndAlerts(t *testing.T) {
 			t.Fatal(r)
 		}
 		assertMetric(t, r, "sqlite_flush_p95_ms", "crit", 100)
-		assertMetric(t, r, "delivery_p95_s", "crit", 30)
+		assertMetric(t, r, "delivery_p95_s", "crit", 45)
 		m := assertMetric(t, r, "dispatch_first_success", "warn", 1100.0/float64(tc.count))
 		if m.SampleCount != tc.count {
 			t.Fatal(m)

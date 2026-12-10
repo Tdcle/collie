@@ -52,6 +52,7 @@ func (sp *Super) workerMemoryBinding(w *Worker) (ProjectBinding, error) {
 type memoryDelivery struct {
 	key, session, native string
 	first                bool
+	projectIntent        bool
 	ContextRequest
 }
 
@@ -68,6 +69,11 @@ func (sp *Super) memoryDelivery(target, pane, session string, list []*Trigger, w
 	if d.Router {
 		d.session = "router/" + pane + "/" + session
 		d.Binding, err = sp.routerMemoryBinding(list)
+		for _, tr := range list {
+			if tr.MemoryProject != "" || len(tr.MemoryHints) > 0 {
+				d.projectIntent = true
+			}
+		}
 	} else {
 		d.session = "worker/" + w.AttemptID
 		d.native = workerMemorySession(w)
@@ -81,6 +87,11 @@ func (sp *Super) memoryDelivery(target, pane, session string, list []*Trigger, w
 		}
 		d.Query = w.Task
 		d.Binding, err = sp.workerMemoryBinding(&w)
+		var machine Machine
+		if sp.s != nil {
+			machine = sp.s.projectMachine(w.Machine)
+		}
+		d.projectIntent = explicitProjectPath(w.Cwd, machine.Home)
 		if err == nil && w.TaskID != "" && first && d.Binding.ProjectID != "" {
 			var task Task
 			task, err = sp.ledger.GetTask(w.TaskID)
@@ -149,6 +160,7 @@ func (sp *Super) prepareMemory(d memoryDelivery) (ContextPacket, error) {
 		}
 	}
 	p := BuildContext(d.ContextRequest)
+	p.ProjectIntent = d.projectIntent || d.Binding.ProjectID != "" || d.Router && d.Binding.Ambiguous
 	versions := map[string]int64{}
 	for _, doc := range d.Documents {
 		versions[doc.Layer+"/"+doc.Slug] = doc.Rev
@@ -170,6 +182,36 @@ func (sp *Super) prepareMemory(d memoryDelivery) (ContextPacket, error) {
 
 func workerMemorySession(w Worker) string {
 	return canonicalSessionKey(w.Kind, w.Machine, w.Session)
+}
+
+// A default home or filesystem root alone carries no project intent. Recognize
+// common remote home layouts even when a disconnected node has no metadata.
+func explicitProjectPath(cwd, home string) bool {
+	win := isWindowsPath(cwd) || isWindowsPath(home) || strings.HasPrefix(cwd, "//")
+	if home == "" && strings.HasPrefix(strings.ReplaceAll(cwd, `\`, "/"), "~/") {
+		// Resolve a home-relative checkout against a synthetic root when
+		// older attempts have a cwd but no retained machine home.
+		home = "/home/user"
+	}
+	key := projectPathKey(cwd, home, win)
+	if key == "" || key == projectPathKey(home, home, win) {
+		return false
+	}
+	path := strings.ToLower(strings.TrimRight(key, "/"))
+	if path == "" || path == "/root" || (len(path) == 2 && path[1] == ':') {
+		return false
+	}
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if strings.HasPrefix(path, "//") && len(parts) <= 2 {
+		return false
+	}
+	if len(parts) == 2 && (parts[0] == "home" || parts[0] == "users") {
+		return false
+	}
+	if len(parts) == 3 && strings.HasSuffix(parts[0], ":") && parts[1] == "users" {
+		return false
+	}
+	return true
 }
 
 func (sp *Super) acknowledgeMemory(key, native string) error {

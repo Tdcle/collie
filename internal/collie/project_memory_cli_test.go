@@ -50,6 +50,15 @@ func TestProjectMemoryCLIAndReviewAuthorization(t *testing.T) {
 	a := f.spawn(t, "worker", "original")["attempt_id"].(string)
 	config("win-fixture")
 	cli("show", "--project-id", "project", "--attempt-id", a)
+	cli("search", "--project-id", "project", "--query", "old", "--include-archive", "--limit", "1", "--attempt-id", a)
+	if err := cliProjectMemory([]string{"search", "--project-id", "other", "--query", "old", "--attempt-id", a}); err == nil {
+		t.Fatal("foreign project search")
+	}
+	config("")
+	if err := cliProjectMemory([]string{"search", "--project-id", "project", "--query", "old"}); err == nil {
+		t.Fatal("unauthenticated search")
+	}
+	config("win-fixture")
 	cli("propose", "--project-id", "project", "--task-id", "task", "--attempt-id", a, "--base-rev", "1", "--evidence", "audit/12", "new")
 	if err := cliProjectMemory([]string{"show", "--project-id", "other", "--attempt-id", a}); err == nil {
 		t.Fatal("foreign document read")

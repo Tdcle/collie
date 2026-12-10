@@ -10,11 +10,37 @@ func (r *evalReport) memoryMetrics(ctx context.Context, tx *sql.Tx, since, now i
 	// Only acknowledged packets count. A prevented binding conflict is a miss;
 	// a leak requires a source from a different project in the delivered packet.
 	var total, exact, leaks, deliveries int
-	err := tx.QueryRowContext(ctx, `SELECT count(*),count(*) FILTER(WHERE first_turn),
- count(*) FILTER(WHERE first_turn AND json_extract(packet,'$.Match')='exact'),
- count(*) FILTER(WHERE EXISTS(SELECT 1 FROM json_each(packet,'$.Sources') src WHERE json_extract(src.value,'$.project_id')!=project_id))
- FROM context_packets WHERE delivered_at>0 AND delivered_at BETWEEN ? AND ? AND json_extract(packet,'$.Match')!='disabled'`, since, now).Scan(&deliveries, &total, &exact, &leaks)
+	rows, err := tx.QueryContext(ctx, `SELECT p.first_turn,p.packet->>'Match',
+ coalesce(p.packet->>'ProjectIntent',p.session_key NOT LIKE 'worker/%' AND p.packet->>'Match'='ambiguous')
+ OR p.project_id!='' OR coalesce(t.project_id,'')!='',
+ CASE WHEN p.packet->>'ProjectIntent' IS NULL THEN coalesce(nullif(a.cwd,''),w.data->>'cwd','') ELSE '' END,
+ EXISTS(SELECT 1 FROM json_each(p.packet,'$.Sources') src WHERE src.value->>'project_id'!=p.project_id)
+ FROM context_packets p LEFT JOIN task_attempts a ON a.attempt_id=substr(p.session_key,8) AND p.session_key LIKE 'worker/%'
+ LEFT JOIN tasks t ON t.task_id=a.task_id
+ LEFT JOIN workers w ON w.name=a.worker_name AND w.data->>'attempt_id'=a.attempt_id
+ WHERE p.delivered_at>0 AND p.delivered_at BETWEEN ? AND ? AND p.packet->>'Match'!='disabled'`, since, now)
 	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var first, intent, leak bool
+		var match, cwd string
+		if err := rows.Scan(&first, &match, &intent, &cwd, &leak); err != nil {
+			return err
+		}
+		deliveries++
+		if leak {
+			leaks++
+		}
+		if first && (intent || match == "exact" || match == "conflict" || explicitProjectPath(cwd, "")) {
+			total++
+			if match == "exact" {
+				exact++
+			}
+		}
+	}
+	if err = rows.Err(); err != nil {
 		return err
 	}
 	var samples int
@@ -32,7 +58,7 @@ func (r *evalReport) memoryMetrics(ctx context.Context, tx *sql.Tx, since, now i
 		status = "crit"
 	}
 	r.add(2, metric("memory_budget_p95_pct", "首包预算占比 P95", "≤100%", "已确认注入的首包，按估算 token 开销除以对应角色预算。", p95, fmt.Sprintf("%.1f%%", p95), status, samples), "")
-	r.add(2, percentMetric("memory_project_hit_pct", "项目精确命中率", "精确绑定的首轮数 / 已观测首轮数。", exact, total), "")
+	r.add(2, percentMetric("memory_project_hit_pct", "项目精确命中率", "已确认首轮中，精确绑定数 / 有项目路径或绑定意图的首轮数。", exact, total), "")
 	r.add(2, countMetric("memory_cross_project_leaks", "跨项目误注次数", "已投递来源的项目与绑定不一致。", leaks, deliveries, 1), "")
 	var approved, rejected, conflicts, reverts, revisions int
 	err = tx.QueryRowContext(ctx, `SELECT count(*),count(proposal_id),count(reverts_rev_id),

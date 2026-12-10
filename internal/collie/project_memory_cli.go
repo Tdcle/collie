@@ -4,18 +4,20 @@ import (
 	"flag"
 	"fmt"
 	"net/url"
+	"strconv"
 )
 
 func cliProjectMemory(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: collie project-memory propose|proposals|approve|reject|commit|revert|show [flags]")
+		return fmt.Errorf("usage: collie project-memory propose|proposals|approve|reject|commit|revert|show|search [flags]")
 	}
 	action := args[0]
 	fs := flag.NewFlagSet("project-memory "+action, flag.ContinueOnError)
 	var c memoryCommand
 	var evidence flagList
 	var archive bool
-	var status string
+	var status, query string
+	var limit int
 	switch action {
 	case "propose", "commit":
 		fs.StringVar(&c.Layer, "layer", "current", "current, conventions, decisions, tasks, archive")
@@ -29,6 +31,10 @@ func cliProjectMemory(args []string) error {
 		fs.StringVar(&c.Proposal, "proposal-id", "", "proposal under review")
 	case "revert":
 		fs.StringVar(&c.Revision, "rev-id", "", "revision to undo")
+	case "search":
+		fs.StringVar(&query, "query", "", "search committed passages")
+		fs.IntVar(&limit, "limit", 10, "maximum matching passages")
+		fs.BoolVar(&archive, "include-archive", false, "search archived passages")
 	case "show":
 		fs.BoolVar(&archive, "archive", false, "include archived documents")
 	case "proposals":
@@ -37,11 +43,11 @@ func cliProjectMemory(args []string) error {
 		return fmt.Errorf("unknown project-memory action %q", action)
 	}
 	switch action {
-	case "propose", "commit", "show", "proposals":
+	case "propose", "commit", "search", "show", "proposals":
 		fs.StringVar(&c.Project, "project-id", "", "registered project ID")
 	}
 	switch action {
-	case "propose", "commit", "show":
+	case "propose", "commit", "search", "show":
 		fs.StringVar(&c.Attempt, "attempt-id", "", "source worker attempt")
 	}
 	switch action {
@@ -66,9 +72,13 @@ func cliProjectMemory(args []string) error {
 		return fmt.Errorf("unexpected argument %q", fs.Arg(0))
 	}
 	path := "/api/super/project-memory/" + action
-	if action == "show" || action == "proposals" {
+	if action == "show" || action == "search" || action == "proposals" {
 		q := url.Values{"project_id": {c.Project}}
-		if archive {
+		if action == "search" {
+			q.Set("query", query)
+			q.Set("limit", strconv.Itoa(limit))
+			q.Set("include_archive", strconv.FormatBool(archive))
+		} else if archive {
 			q.Set("archive", "1")
 		}
 		if status != "" {

@@ -39,6 +39,7 @@ type ContextPacket struct {
 	AddedTokens, AddedBytes int // literal suffix only
 	Reasons                 []string
 	Match                   string
+	ProjectIntent           bool `json:"ProjectIntent"`
 	Conflict                bool
 }
 
@@ -167,7 +168,9 @@ func BuildContext(req ContextRequest) ContextPacket {
 			priority = 1
 		case "tasks":
 			priority = 2
-			content = "See memory/projects/" + id + "/tasks/" + d.Slug + ".md"
+			if content != "" {
+				content = "See memory/projects/" + id + "/tasks/" + d.Slug + ".md"
+			}
 		default:
 			continue
 		}

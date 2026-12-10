@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -163,19 +164,60 @@ func (s *Server) memoryAction(w http.ResponseWriter, r *http.Request) {
 	memoryAPIError(w, err)
 }
 
-func (s *Server) memoryShow(w http.ResponseWriter, r *http.Request) {
+func (s *Server) memoryReadProject(w http.ResponseWriter, r *http.Request) (string, bool) {
 	q := r.URL.Query()
 	project := q.Get("project_id")
 	if project == "" {
 		memoryAPIError(w, errors.New("project_id required"))
-		return
+		return "", false
 	}
 	if _, ok := s.memoryReviewer(r); !ok {
 		if _, err := s.memoryWorker(r, memoryCommand{Project: project, Attempt: q.Get("attempt_id")}); err != nil {
 			memoryAPIError(w, err)
+			return "", false
+		}
+	}
+	return project, true
+}
+
+func (s *Server) memorySearch(w http.ResponseWriter, r *http.Request) {
+	project, ok := s.memoryReadProject(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	limit := 10
+	if q.Has("limit") {
+		n, err := strconv.Atoi(q.Get("limit"))
+		if err != nil {
+			memoryAPIError(w, errors.New("invalid limit"))
+			return
+		}
+		limit = n
+	}
+	var archive bool
+	if q.Has("include_archive") {
+		var err error
+		archive, err = strconv.ParseBool(q.Get("include_archive"))
+		if err != nil {
+			memoryAPIError(w, err)
 			return
 		}
 	}
+	hits, err := s.sup.SearchProjectMemory(project, q.Get("query"), limit, archive)
+	if err != nil {
+		memoryAPIError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"matches": hits})
+}
+
+func (s *Server) memoryShow(w http.ResponseWriter, r *http.Request) {
+	project, ok := s.memoryReadProject(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
 	docs, err := s.sup.ProjectMemoryDocs(project, q.Get("archive") == "1")
 	if err != nil {
 		memoryAPIError(w, err)
