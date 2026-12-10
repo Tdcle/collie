@@ -63,7 +63,7 @@ func (sp *Super) machineCanRun(m *Machine, wantKind string, checkQuota ...bool) 
 	if have == nil {
 		return true, "codex"
 	}
-	for _, cand := range []string{"codex", "claude", "agy"} {
+	for _, cand := range []string{"codex", "claude", "agy", "pi"} {
 		if slices.Contains(have, cand) {
 			if strictQuota && sp.s != nil {
 				if bad, _ := sp.s.isAgentUnusableForDispatch(m.ID, cand); bad {
@@ -87,7 +87,7 @@ func (sp *Super) healthyFallbackKindOn(m *Machine, skipKind string) string {
 		have = localAgents(sp.s.home, false)
 	}
 	skipCanon := kinds[skipKind]
-	for _, cand := range []string{"codex", "claude", "agy"} {
+	for _, cand := range []string{"codex", "claude", "agy", "pi"} {
 		if cand == skipCanon || (have != nil && !slices.Contains(have, cand)) {
 			continue
 		}

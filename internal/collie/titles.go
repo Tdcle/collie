@@ -243,6 +243,14 @@ func (s *Server) localSessions(ctx context.Context) map[string]paneSession {
 				}
 			}
 			t = s.agyTitle(sess)
+		case "pi":
+			if p, _ := s.findTranscript("pi", "", sess, local, deref(a.Cwd)); p != "" {
+				if id, _, name := piSessionMeta(p); name != "" {
+					t = name
+				} else if t = firstUserLine(p, "pi"); t == "" && sess == "" {
+					sess = id
+				}
+			}
 		}
 		if t = cleanTitle(t); t == "" {
 			tt := a.TerminalTitle

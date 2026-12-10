@@ -66,7 +66,7 @@ type proc struct {
 }
 
 // externalKinds maps program names to agent kinds.
-var externalKinds = map[string]string{"claude": "claude", "codex": "codex", "agy": "agy", "antigravity": "agy"}
+var externalKinds = map[string]string{"claude": "claude", "codex": "codex", "agy": "agy", "antigravity": "agy", "pi": "pi", "pi-launcher": "pi"}
 
 func cleanProgBase(arg string) string {
 	n := strings.TrimPrefix(baseOfPath(arg), "-")
@@ -157,6 +157,8 @@ func isDesktopOrHelperProc(kind string, args []string) bool {
 		case kind == "codex" && (a == "app-server" || a == "mcp-server" || a == "exec" || a == "cloud" || a == "completion"):
 			return true
 		case kind == "claude" && (a == "-p" || a == "--print" || a == "--output-format" || strings.HasPrefix(a, "--output-format=") || a == "mcp"):
+			return true
+		case kind == "pi" && (a == "-p" || a == "--print" || a == "--list-models" || a == "--export" || a == "--mode" || strings.HasPrefix(a, "--mode=") || a == "auth" || a == "mcp" || a == "install" || a == "update"):
 			return true
 		case a == "--version" || a == "-v" || a == "-V" || a == "--help" || a == "-h":
 			return true
@@ -373,6 +375,8 @@ func (s *Server) reachable(e *External) {
 		default:
 			e.CanSend = true
 		}
+	case "pi":
+		e.ReadOnly = "Pi 不支持从外面发消息；要对话可以在 herdr 里接管"
 	default:
 		e.ReadOnly = "Antigravity 不支持从外面发消息；要对话可以在 herdr 里接管"
 	}
@@ -429,6 +433,24 @@ func (s *Server) locateExternal(e *External, p *proc) {
 				continue
 			}
 			e.Session, e.path, e.format, bestAt = id, f, "agy", fi.ModTime()
+		}
+	case "pi":
+		if id := piSessionArg(p.args); id != "" {
+			e.Session, e.format = id, "pi"
+			if f := s.findPiTranscriptByID(id); f != "" {
+				e.path = f
+				return
+			}
+		}
+		if slug := piCwdSlug(e.Cwd); slug != "" {
+			if f := newestSince(filepath.Join(piSessionsDir(s.home), slug, "*.jsonl"), since); f != "" {
+				e.path, e.format = f, "pi"
+				if id, _, _ := piSessionMeta(f); id != "" {
+					e.Session = id
+				} else {
+					e.Session = sessionID("path", f)
+				}
+			}
 		}
 	}
 }

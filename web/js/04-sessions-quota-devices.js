@@ -134,7 +134,7 @@
       if (gen === extStreamGen && view === "ext" && extCur === key) el.innerHTML = `<div class="thread-empty">${esc(err.message)}</div>`;
     }
   }
-  const RESUME = { claude: (s) => ["--resume", s], codex: (s) => ["resume", s], agy: (s) => ["--conversation", s] };
+  const RESUME = { claude: (s) => ["--resume", s], codex: (s) => ["resume", s], agy: (s) => ["--conversation", s], pi: (s) => ["--session", s] };
   const extDraftRun = new Map();
   let xChipSeq = 0;
   async function renderExtChips(kind, machine, baseRun, enabled, key) {

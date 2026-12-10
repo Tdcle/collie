@@ -226,6 +226,16 @@ func windowsDrives() []string { return nil }
 func codexDesktopProcRunning() bool { return false }
 
 func findBinPlatform(name, home string) string {
+	if name == "pi" {
+		if piDir := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR")); piDir != "" {
+			if p := filepath.Join(piDir, "bin", name); isFile(p) {
+				return p
+			}
+		}
+		if p := filepath.Join(home, ".pi", "agent", "bin", name); isFile(p) {
+			return p
+		}
+	}
 	for _, d := range []string{".local/bin", ".npm-global/bin", ".bun/bin", "bin"} {
 		if p := filepath.Join(home, d, name); isFile(p) {
 			return p

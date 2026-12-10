@@ -1431,7 +1431,7 @@
   });
 
   // Models and thinking efforts each agent offers, per computer (asked once per page).
-  const EFFORT_LABEL = { none: "关闭", minimal: "最低", low: "低", medium: "中", high: "高", xhigh: "很高", max: "最高", ultra: "极致" };
+  const EFFORT_LABEL = { off: "关闭", none: "关闭", minimal: "最低", low: "低", medium: "中", high: "高", xhigh: "很高", max: "最高", ultra: "极致" };
   const modelInfo = {};
   // agy models lists each available reasoning variant as its own launch ID.
   function agyCatalog(info) {
@@ -1520,10 +1520,10 @@
     const fillQuickKinds = () => {
       const selM = f.router_machine.value;
       const have = selM ? ms.find((m) => m.id === selM)?.agents
-        : ms.length ? [...new Set(ms.flatMap((m) => Array.isArray(m.agents) ? m.agents : ["claude", "codex", "agy"]))] : null;
+        : ms.length ? [...new Set(ms.flatMap((m) => Array.isArray(m.agents) ? m.agents : ["claude", "codex", "agy", "pi"]))] : null;
       const curK = f.router_kind.dataset.init ? f.router_kind.value : (s.router_kind || "claude");
       f.router_kind.dataset.init = "1";
-      f.router_kind.innerHTML = [["claude", "Claude", "claude"], ["codex", "Codex", "codex"], ["antigravity", "Antigravity", "agy"]].map(([k, l, g]) => {
+      f.router_kind.innerHTML = [["claude", "Claude", "claude"], ["codex", "Codex", "codex"], ["antigravity", "Antigravity", "agy"], ["pi", "Pi", "pi"]].map(([k, l, g]) => {
         const missing = Array.isArray(have) && !have.includes(g);
         return `<option value="${k}" data-glyph="${g}" ${missing ? 'data-sub="所选电脑未安装"' : ""} ${missing && k !== curK ? "disabled" : ""} ${k === curK ? "selected" : ""}>${l}</option>`;
       }).join("");
@@ -1680,7 +1680,7 @@
       cur.effort = "";
     }
     let kHtml = `<option value="" data-short="自动 Agent" data-sub="按项目配置或默认偏好自动选择" ${kVal === "" ? "selected" : ""}>自动选择 Agent</option>`;
-    kHtml += [["codex", "Codex"], ["claude", "Claude"], ["agy", "Antigravity"]].map(([k, l]) => {
+    kHtml += [["codex", "Codex"], ["claude", "Claude"], ["agy", "Antigravity"], ["pi", "Pi"]].map(([k, l]) => {
       const missing = Array.isArray(have) && !have.includes(k);
       const sub = [missing ? "该电脑未安装" : "", k === targetDefault.kind ? "默认偏好" : ""].filter(Boolean).join(" · ");
       return `<option value="${k}" data-glyph="${k}" data-short="${KIND_LABEL[k]}" ${sub ? `data-sub="${esc(sub)}"` : ""} ${missing ? "disabled" : ""} ${k === kVal ? "selected" : ""}>${l}</option>`;

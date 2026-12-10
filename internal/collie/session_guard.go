@@ -140,8 +140,41 @@ func agyConversationArg(args []string) string {
 	return ""
 }
 
+func piSessionArg(args []string) string {
+	for i, a := range args {
+		switch {
+		case a == "--session" || a == "--session-id":
+			if i+1 < len(args) {
+				v := strings.TrimSpace(args[i+1])
+				if v != "" && !strings.HasPrefix(v, "-") {
+					if strings.ContainsAny(v, `/\`) {
+						if id := sessionID("path", v); id != "" {
+							return id
+						}
+					}
+					if !strings.ContainsAny(v, "/*?[") {
+						return v
+					}
+				}
+			}
+		case strings.HasPrefix(a, "--session="), strings.HasPrefix(a, "--session-id="):
+			_, v, _ := strings.Cut(a, "=")
+			v = strings.TrimSpace(v)
+			if strings.ContainsAny(v, `/\`) {
+				if id := sessionID("path", v); id != "" {
+					return id
+				}
+			}
+			if v != "" && !strings.ContainsAny(v, "/*?[") {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
 // explicitSessionArg extracts any explicit session/conversation ID from CLI
-// arguments for claude, codex, or agy.
+// arguments for claude, codex, agy, or pi.
 func explicitSessionArg(kind string, args []string) string {
 	switch canonicalSessionKind(kind) {
 	case "claude":
@@ -158,6 +191,8 @@ func explicitSessionArg(kind string, args []string) string {
 		return ""
 	case "agy":
 		return agyConversationArg(args)
+	case "pi":
+		return piSessionArg(args)
 	}
 	return ""
 }
@@ -584,6 +619,10 @@ func (s *Server) findTranscriptByExplicitID(kind, id string) (path, format strin
 		brain := filepath.Join(s.agyCLIHome(), "brain")
 		if p := s.agyTranscriptByID(brain, id); p != "" {
 			return p, "agy"
+		}
+	case "pi":
+		if p := s.findPiTranscriptByID(id); p != "" {
+			return p, "pi"
 		}
 	}
 	return "", ""

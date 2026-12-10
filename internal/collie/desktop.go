@@ -46,6 +46,7 @@ const (
 	appCodex  = "Codex 桌面版"
 	appAgy    = "Antigravity 桌面版"
 	appAgyCLI = "Antigravity CLI"
+	appPiCLI  = "Pi CLI"
 )
 
 // desktopRow is one conversation as an app's index lists it.
@@ -79,6 +80,7 @@ func (s *Server) desktopRows() ([]desktopRow, bool, bool) {
 	rows = append(rows, s.claudeDesktopRows()...)
 	rows = append(rows, s.codexAppRows()...)
 	rows = append(rows, s.agyDesktopRows()...)
+	rows = append(rows, s.piCLIRows()...)
 	appUp := s.codexAppUp()
 	winUp := !appUp && runtime.GOOS == "windows" && codexDesktopProcRunning()
 	desktopCache.at, desktopCache.rows, desktopCache.app, desktopCache.winUp = time.Now(), rows, appUp, winUp
@@ -178,6 +180,8 @@ func (s *Server) desktopSessions(regs map[int]*claudeReg, listed map[string]bool
 			} else {
 				e.CanTakeOver = !e.Live && e.Session != "" && e.Cwd != ""
 			}
+		case "pi":
+			e.CanTakeOver = e.Session != "" && e.Cwd != ""
 		}
 		out = append(out, e)
 	}
@@ -1042,4 +1046,106 @@ func codexClient(originator, cwd string) string {
 		return "Codex 终端"
 	}
 	return originator + "（Codex）"
+}
+
+// piSessionMeta reads a Pi JSONL session's header (id, cwd) and latest
+// session_info display name, scanning at most the first 256 KB.
+func piSessionMeta(path string) (id, cwd, name string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", "", ""
+	}
+	defer f.Close()
+	r := bufio.NewReaderSize(f, 64<<10)
+	read := 0
+	for read < 256<<10 {
+		line, err := r.ReadBytes('\n')
+		if len(line) > 0 {
+			read += len(line)
+			var e struct {
+				Type string `json:"type"`
+				ID   string `json:"id"`
+				Cwd  string `json:"cwd"`
+				Name string `json:"name"`
+			}
+			if json.Unmarshal(line, &e) == nil {
+				switch e.Type {
+				case "session":
+					if id == "" {
+						id = strings.TrimSpace(e.ID)
+					}
+					if cwd == "" {
+						cwd = strings.TrimSpace(e.Cwd)
+					}
+				case "session_info":
+					if n := strings.TrimSpace(e.Name); n != "" {
+						name = n
+					}
+				}
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	if id == "" {
+		id = sessionID("path", path)
+	}
+	return id, cwd, name
+}
+
+// piCLIRows lists recent Pi CLI sessions stored under ~/.pi/agent/sessions/.
+func (s *Server) piCLIRows() []desktopRow {
+	root := piSessionsDir(s.home)
+	matches, _ := filepath.Glob(filepath.Join(root, "*", "*.jsonl"))
+	if len(matches) == 0 {
+		return nil
+	}
+	cutoff := time.Now().Add(-desktopWindow)
+	type cand struct {
+		path string
+		mod  time.Time
+	}
+	var cands []cand
+	for _, p := range matches {
+		fi, err := os.Stat(p)
+		if err != nil || !fi.Mode().IsRegular() || fi.ModTime().Before(cutoff) {
+			continue
+		}
+		cands = append(cands, cand{path: p, mod: fi.ModTime()})
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i].mod.After(cands[j].mod) })
+	var out []desktopRow
+	for _, c := range cands {
+		id, cwd, name := piSessionMeta(c.path)
+		if id == "" {
+			continue
+		}
+		if isWindowsPath(cwd) {
+			cwd = winClean(cwd)
+		}
+		title := cleanTitle(name)
+		if title == "" {
+			title = firstUserLine(c.path, "pi")
+		}
+		if title == "" || collieSession(title) {
+			continue
+		}
+		out = append(out, desktopRow{
+			id:      "pi-cli-" + id,
+			kind:    "pi",
+			app:     appPiCLI,
+			session: id,
+			title:   title,
+			cwd:     cwd,
+			path:    c.path,
+			format:  "pi",
+			created: c.mod,
+			updated: c.mod,
+		})
+		if len(out) >= desktopMax {
+			break
+		}
+	}
+	return out
 }

@@ -132,6 +132,34 @@ func readUsage(path, format string, size int64) ctxUsage {
 			if e.Payload.Info.Last.Total > 0 {
 				last = ctxUsage{Used: e.Payload.Info.Last.Total, Window: e.Payload.Info.Window}
 			}
+		case "pi":
+			if !bytes.Contains(line, []byte(`"usage"`)) {
+				continue
+			}
+			var e struct {
+				Type    string `json:"type"`
+				Message struct {
+					Role  string `json:"role"`
+					Usage *struct {
+						Input      int `json:"input"`
+						Output     int `json:"output"`
+						CacheRead  int `json:"cacheRead"`
+						CacheWrite int `json:"cacheWrite"`
+						Total      int `json:"totalTokens"`
+					} `json:"usage"`
+				} `json:"message"`
+			}
+			if json.Unmarshal(line, &e) != nil || e.Type != "message" || e.Message.Role != "assistant" || e.Message.Usage == nil {
+				continue
+			}
+			u := e.Message.Usage
+			n := u.Total
+			if n <= 0 {
+				n = u.Input + u.CacheRead + u.CacheWrite + u.Output
+			}
+			if n > 0 {
+				last.Used = n
+			}
 		}
 	}
 	return last

@@ -115,6 +115,7 @@ var agentDisplayOrder = map[string]int{
 	"codex":  0,
 	"claude": 1,
 	"agy":    2,
+	"pi":     3,
 }
 
 // nodeQuota serves GET /api/quota on a node (or local machine).

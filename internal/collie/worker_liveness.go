@@ -105,7 +105,7 @@ func titleLooksLikeAgent(title, workerKind string) bool {
 		return false
 	}
 	low := strings.ToLower(trimmed)
-	for _, prefix := range []string{"claude code", "antigravity", "openai codex", "codex cli"} {
+	for _, prefix := range []string{"claude code", "antigravity", "openai codex", "codex cli", "π ", "π-"} {
 		if strings.HasPrefix(low, prefix) {
 			return true
 		}
@@ -161,6 +161,9 @@ func agentTitleTokens(workerKind string) []string {
 		add("claude")
 	case "codex":
 		add("codex")
+	case "pi":
+		add("pi")
+		add("π")
 	default:
 		add(canon)
 	}

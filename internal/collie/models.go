@@ -54,6 +54,13 @@ func modelArgs(kind, model, effort string) []string {
 		if effort != "" {
 			a = append(a, "--effort", effort)
 		}
+	case "pi":
+		if model != "" {
+			a = append(a, "--model", model)
+		}
+		if effort != "" {
+			a = append(a, "--thinking", effort)
+		}
 	}
 	return a
 }
@@ -65,6 +72,8 @@ func bypassArgs(kind string) []string {
 		return []string{"--dangerously-skip-permissions"}
 	case "codex":
 		return []string{"--dangerously-bypass-approvals-and-sandbox"}
+	case "pi":
+		return []string{"--approve"}
 	}
 	return nil
 }
@@ -119,6 +128,8 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 			s.codexModels(ctx, info)
 		case "agy":
 			s.agyModels(ctx, info)
+		case "pi":
+			s.piModels(ctx, info)
 		}
 		if info.Models == nil {
 			info.Models = []ModelOpt{}
@@ -413,6 +424,117 @@ func (s *Server) agyModels(ctx context.Context, info *ModelInfo) {
 	for _, l := range strings.Split(string(out), "\n") {
 		if m := agyModelRe.FindStringSubmatch(strings.TrimSpace(l)); m != nil {
 			info.Models = append(info.Models, ModelOpt{ID: m[1], Label: m[2]})
+		}
+	}
+}
+
+var piThinkingLevels = []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+
+func piAgentDir(home string) string {
+	return envOr("PI_CODING_AGENT_DIR", filepath.Join(home, ".pi", "agent"))
+}
+
+func piSessionsDir(home string) string {
+	return envOr("PI_CODING_AGENT_SESSION_DIR", filepath.Join(piAgentDir(home), "sessions"))
+}
+
+// piCwdSlug mirrors Pi's session directory naming: strip leading separator and
+// replace '/', '\', and ':' with '-', wrapped in "--<slug>--".
+func piCwdSlug(cwd string) string {
+	s := strings.TrimSpace(cwd)
+	s = strings.TrimLeft(s, `/\`)
+	if s == "" {
+		return ""
+	}
+	r := strings.NewReplacer("/", "-", `\`, "-", ":", "-")
+	return "--" + r.Replace(s) + "--"
+}
+
+type piSettings struct {
+	DefaultProvider      string `json:"defaultProvider"`
+	DefaultModel         string `json:"defaultModel"`
+	DefaultThinkingLevel string `json:"defaultThinkingLevel"`
+}
+
+func (s *Server) readPiSettings() piSettings {
+	var cfg piSettings
+	if b, err := os.ReadFile(filepath.Join(piAgentDir(s.home), "settings.json")); err == nil {
+		_ = json.Unmarshal(b, &cfg)
+	}
+	return cfg
+}
+
+func parsePiModelList(out string) []ModelOpt {
+	var list []ModelOpt
+	seen := map[string]bool{}
+	for _, raw := range strings.Split(out, "\n") {
+		fields := strings.Fields(strings.TrimSpace(raw))
+		if len(fields) < 2 {
+			continue
+		}
+		if strings.EqualFold(fields[0], "provider") && strings.EqualFold(fields[1], "model") {
+			continue
+		}
+		provider, model := fields[0], fields[1]
+		if strings.HasPrefix(provider, "-") {
+			continue
+		}
+		id := model
+		if !strings.Contains(model, "/") {
+			id = provider + "/" + model
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		note := provider
+		if len(fields) >= 3 && fields[2] != "" && fields[2] != "-" {
+			note = provider + " · " + fields[2]
+		}
+		efforts := []string{}
+		if len(fields) >= 5 && strings.EqualFold(fields[4], "yes") {
+			efforts = append([]string(nil), piThinkingLevels...)
+		}
+		list = append(list, ModelOpt{ID: id, Label: model, Note: note, Efforts: efforts})
+	}
+	return list
+}
+
+func piModelsCommand(ctx context.Context, bin string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, bin, "--list-models", "--offline")
+	hideCmd(cmd)
+	cmd.WaitDelay = time.Second
+	return cmd
+}
+
+func (s *Server) piModels(ctx context.Context, info *ModelInfo) {
+	cfg := s.readPiSettings()
+	if cfg.DefaultModel != "" {
+		if cfg.DefaultProvider != "" && !strings.Contains(cfg.DefaultModel, "/") {
+			info.Default = cfg.DefaultProvider + "/" + cfg.DefaultModel
+		} else {
+			info.Default = cfg.DefaultModel
+		}
+	}
+	info.DefaultEffort = cfg.DefaultThinkingLevel
+	if bin := findBin("pi", s.home); bin != "" {
+		if out, err := piModelsCommand(ctx, bin).Output(); err == nil {
+			info.Models = parsePiModelList(string(out))
+		}
+	}
+	if info.Default != "" {
+		found := false
+		for _, m := range info.Models {
+			if m.ID == info.Default || m.Label == info.Default {
+				found = true
+				info.Default = m.ID
+				info.DefaultEfforts = m.Efforts
+				break
+			}
+		}
+		if !found {
+			info.Models = append([]ModelOpt{{ID: info.Default, Note: "当前默认", Efforts: append([]string(nil), piThinkingLevels...)}}, info.Models...)
+			info.DefaultEfforts = append([]string(nil), piThinkingLevels...)
 		}
 	}
 }

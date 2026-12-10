@@ -368,6 +368,8 @@ func (t *transcript) line(line []byte) bool {
 		return t.agyLine(line)
 	case "gemini":
 		return t.geminiLine(line)
+	case "pi":
+		return t.piLine(line)
 	}
 	return t.claudeLine(line)
 }
@@ -715,6 +717,129 @@ func (t *transcript) claudeLine(line []byte) bool {
 		}
 		t.lastID = e.Message.ID
 		return changed
+	}
+	return false
+}
+
+func (t *transcript) piLine(line []byte) bool {
+	var e struct {
+		Type    string `json:"type"`
+		Message struct {
+			Role       string          `json:"role"`
+			Content    json.RawMessage `json:"content"`
+			ToolCallID string          `json:"toolCallId"`
+			ToolName   string          `json:"toolName"`
+			IsError    bool            `json:"isError"`
+			Command    string          `json:"command"`
+			Output     string          `json:"output"`
+			ExitCode   *int            `json:"exitCode"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(line, &e) != nil || e.Type != "message" {
+		return false
+	}
+	switch e.Message.Role {
+	case "user":
+		if len(e.Message.Content) == 0 {
+			return false
+		}
+		var s string
+		if json.Unmarshal(e.Message.Content, &s) == nil {
+			if body, ok := collieBody(s); ok {
+				s = body
+			}
+			if noise(s) {
+				return false
+			}
+			t.add(&Message{Kind: "user", Text: strings.TrimSpace(s)})
+			t.lastID = ""
+			return true
+		}
+		var blocks []struct {
+			Type     string `json:"type"`
+			Text     string `json:"text"`
+			Data     string `json:"data"`
+			MimeType string `json:"mimeType"`
+		}
+		if json.Unmarshal(e.Message.Content, &blocks) != nil {
+			return false
+		}
+		var parts []string
+		for _, b := range blocks {
+			switch b.Type {
+			case "text":
+				txt := b.Text
+				if body, ok := collieBody(txt); ok {
+					txt = body
+				}
+				if !noise(txt) {
+					parts = append(parts, strings.TrimSpace(txt))
+				}
+			case "image":
+				if b.Data != "" {
+					parts = append(parts, imageToken(imageSource{Type: "base64", MediaType: b.MimeType, Data: b.Data}))
+				} else {
+					parts = append(parts, "[image]")
+				}
+			}
+		}
+		if len(parts) == 0 {
+			return false
+		}
+		t.add(&Message{Kind: "user", Text: strings.Join(parts, "\n")})
+		t.lastID = ""
+		return true
+	case "assistant":
+		if len(e.Message.Content) == 0 {
+			return false
+		}
+		var blocks []struct {
+			Type      string          `json:"type"`
+			Text      string          `json:"text"`
+			ID        string          `json:"id"`
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
+		}
+		if json.Unmarshal(e.Message.Content, &blocks) != nil {
+			return false
+		}
+		changed := false
+		for _, b := range blocks {
+			switch b.Type {
+			case "text":
+				if strings.TrimSpace(b.Text) == "" {
+					continue
+				}
+				t.add(&Message{Kind: "assistant", Text: b.Text})
+				changed = true
+			case "toolCall":
+				if b.Name == "" {
+					continue
+				}
+				m := &Message{Kind: "tool", Name: b.Name, Input: toolSummary(b.Name, b.Arguments)}
+				if b.ID != "" {
+					t.tools[b.ID] = m
+				}
+				t.add(m)
+				changed = true
+			}
+		}
+		t.lastID = ""
+		return changed
+	case "toolResult":
+		if m := t.tools[e.Message.ToolCallID]; m != nil {
+			m.Output = clip(textOf(e.Message.Content), maxOutput)
+			m.Error = e.Message.IsError
+			return true
+		}
+		return false
+	case "bashExecution":
+		if strings.TrimSpace(e.Message.Command) == "" {
+			return false
+		}
+		isErr := e.Message.ExitCode != nil && *e.Message.ExitCode != 0
+		t.add(&Message{Kind: "tool", Name: "bash", Input: strings.TrimSpace(e.Message.Command), Output: clip(e.Message.Output, maxOutput), Error: isErr})
+		return true
 	}
 	return false
 }
@@ -1143,9 +1268,26 @@ func newestRegularFile(paths []string) string {
 	return best
 }
 
+func (s *Server) findPiTranscriptByID(id string) string {
+	if id == "" || strings.ContainsAny(id, `/\*?[`) {
+		return ""
+	}
+	root := piSessionsDir(s.home)
+	var matches []string
+	for _, pat := range []string{
+		filepath.Join(root, "*", "*_"+id+".jsonl"),
+		filepath.Join(root, "*", id+".jsonl"),
+	} {
+		if m, _ := filepath.Glob(pat); len(m) > 0 {
+			matches = append(matches, m...)
+		}
+	}
+	return newestRegularFile(matches)
+}
+
 func (s *Server) findTranscript(kind, sessKind, value, pane, cwd string) (path, format string) {
 	format = kind
-	if kind != "codex" && kind != "agy" && kind != "gemini" {
+	if kind != "codex" && kind != "agy" && kind != "gemini" && kind != "pi" {
 		format = "claude"
 	}
 	if sessKind == "path" {
@@ -1223,6 +1365,19 @@ func (s *Server) findTranscript(kind, sessKind, value, pane, cwd string) (path, 
 				}
 				if best := newestRegularFile(matches); best != "" {
 					return best, "gemini"
+				}
+			}
+		}
+	case "pi":
+		if value != "" {
+			if p := s.findPiTranscriptByID(value); p != "" {
+				return p, "pi"
+			}
+		}
+		if slug := piCwdSlug(cwd); slug != "" {
+			if m, _ := filepath.Glob(filepath.Join(piSessionsDir(s.home), slug, "*.jsonl")); len(m) > 0 {
+				if best := newestRegularFile(m); best != "" {
+					return best, "pi"
 				}
 			}
 		}

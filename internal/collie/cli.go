@@ -250,7 +250,7 @@ func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 
 func cliSpawn(args []string) error {
 	fs := flag.NewFlagSet("spawn", flag.ExitOnError)
-	kind := fs.String("kind", "", "claude | codex | antigravity (default from settings)")
+	kind := fs.String("kind", "", "claude | codex | antigravity | pi (default from settings)")
 	cwd := fs.String("cwd", "", "working directory (default from settings)")
 	thread := fs.String("thread", mainThread, "thread this work belongs to")
 	name := fs.String("name", "", "worker name (default kind-N)")
