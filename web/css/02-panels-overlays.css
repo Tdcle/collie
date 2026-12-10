@@ -148,13 +148,14 @@ dialog.sheet {
   width: min(560px, calc(100vw - 32px)); max-height: calc(var(--vh) - 48px); padding: 0;
   border: 1px solid var(--line); border-radius: 20px; background: var(--surface); color: var(--fg); box-shadow: var(--shadow-lg);
 }
-dialog.sheet::backdrop { background: rgba(9, 13, 22, .38); backdrop-filter: blur(4px); }
+dialog.sheet::backdrop { background: rgba(9, 13, 22, .44); }
 dialog.sheet form { display: flex; flex-direction: column; max-height: inherit; }
-dialog.sheet[open] { display: flex; flex-direction: column; overflow: hidden; animation: pick-in .16s ease-out; }
+dialog.sheet[open] { display: flex; flex-direction: column; overflow: hidden; animation: sheet-in .12s ease-out; }
+@keyframes sheet-in { from { opacity: 0; transform: translateY(-4px); } }
 dialog.sheet > form { flex: 1 1 auto; min-height: 0; max-height: none; }
 .sheet-head { display: flex; align-items: center; justify-content: space-between; padding: 18px 20px 8px; }
 .sheet-head h3 { margin: 0; font-size: 17px; font-weight: 700; letter-spacing: -.018em; }
-.sheet-body { overflow: auto; flex: 1; min-height: 0; scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; }
+.sheet-body { overflow: auto; flex: 1; min-height: 0; contain: layout style; scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; }
 .sheet-note { margin: 0; padding: 0 20px 6px; font-size: 12.5px; line-height: 1.6; }
 .sheet .field { padding: 10px 20px; }
 
@@ -166,8 +167,8 @@ dialog.sheet > form { flex: 1 1 auto; min-height: 0; max-height: none; }
   background: var(--surface); color: var(--fg); box-shadow: var(--shadow-lg);
   overflow: hidden;
 }
-.cmdk::backdrop { background: rgba(9, 13, 22, .36); backdrop-filter: blur(4px); }
-dialog.cmdk[open] { display: flex; flex-direction: column; animation: pick-in .14s ease-out; }
+.cmdk::backdrop { background: rgba(9, 13, 22, .42); }
+dialog.cmdk[open] { display: flex; flex-direction: column; animation: sheet-in .12s ease-out; }
 .cmdk-box { display: flex; flex-direction: column; min-height: 0; max-height: inherit; }
 .cmdk-head {
   display: flex; align-items: center; gap: 10px; padding: 12px 14px 12px 16px;
@@ -304,8 +305,7 @@ dialog.img-lightbox {
 }
 dialog.img-lightbox[open] { display: flex; flex-direction: column; }
 dialog.img-lightbox::backdrop {
-  background: rgba(10, 12, 18, .82);
-  backdrop-filter: blur(8px);
+  background: rgba(10, 12, 18, .86);
 }
 .ilb-bar {
   flex: none; display: flex; align-items: center; justify-content: space-between; gap: 16px;
@@ -460,7 +460,7 @@ dialog.sheet.launch-sheet { width: min(560px, 94vw); }
 }
 .dtree-recent button:hover { border-color: var(--signal); color: var(--signal); background: var(--signal-soft); }
 
-.dtree-scroll { max-height: 224px; min-height: 128px; overflow: auto; padding: 5px 6px; background: var(--surface); }
+.dtree-scroll { max-height: 224px; min-height: 128px; overflow: auto; padding: 5px 6px; background: var(--surface); contain: layout style; }
 .dt-ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 1px; }
 .dt-ul.nested { margin-left: 15px; padding-left: 7px; border-left: 1px solid var(--line); }
 .dt-row {

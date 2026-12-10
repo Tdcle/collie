@@ -1076,15 +1076,15 @@
 
   let pickMachine = "";
   const recentKey = () => "recentDirs" + (pickMachine ? ":" + pickMachine : "");
-  function renderMachinePick() {
+  function renderMachinePick(silent = false) {
     const ms = runnableMachines(pickMachine);
     $("#l-machine-field").hidden = launchMode === "project-session" || ms.length < 2;
     if (launchMode !== "project-session" && !ms.some((m) => m.id === pickMachine)) pickMachine = ms[0]?.id || "";
     $("#l-machines").innerHTML = ms.map((m) => `<button type="button" class="${m.id === pickMachine ? "on" : ""}" data-m="${esc(m.id)}">
       ${osGlyph(m.os)}${esc(m.name)}${m.local ? "<small>hub</small>" : ""}</button>`).join("");
-    markKinds();
+    markKinds(silent);
   }
-  function markKinds() {
+  function markKinds(silent = false) {
     const have = (state.machines || []).find((m) => m.id === pickMachine)?.agents;
     for (const r of $$("input[name=kind]")) {
       const k = r.value === "antigravity" ? "agy" : r.value;
@@ -1098,17 +1098,23 @@
     }
     if ($("input[name=kind]:checked")?.disabled) {
       const first = $$("input[name=kind]").find((r) => !r.disabled);
-      if (first) { first.checked = true; first.dispatchEvent(new Event("change")); }
+      if (first) {
+        first.checked = true;
+        if (!silent) first.dispatchEvent(new Event("change"));
+      }
     }
   }
 
   // ── Multi-level Expandable Directory Tree (DirTree) ──
-  const treeCache = new Map();     // "machine::normKey" -> { path, display, parent, home, sep, drives, dirs }
-  const treeExpanded = new Set();  // set of normKeys currently expanded
+  const treeCache = new Map();        // "machine::normKey" -> { path, display, parent, home, sep, drives, dirs }
+  const treeMetaByMachine = new Map(); // machine -> { home, sep, drives }
+  const treeInFlight = new Map();     // "machine::normKey" -> Promise
+  const treeExpanded = new Set();     // set of normKeys currently expanded
   const treeLoading = new Set();
   let treeMeta = { home: "", sep: "/", drives: [] };
-  let treeRoot = "~";              // active top root path ("~", "/", or "C:\\", "D:\\")
+  let treeRoot = "~";                 // active top root path ("~", "/", or "C:\\", "D:\\")
   let treeReqSeq = 0;
+  let crumbsScrollRaf = 0;
 
   function treeNormKey(p) {
     let s = cleanPath(p || "").trim();
@@ -1143,18 +1149,28 @@
 
   async function fetchDirNode(p, force = false) {
     const raw = (p || "~").trim() || "~";
-    const prelimKey = pickMachine + "::" + treeNormKey(raw);
+    const machine = pickMachine;
+    const prelimKey = machine + "::" + treeNormKey(raw);
     if (!force && treeCache.has(prelimKey)) return treeCache.get(prelimKey);
-    const r = await api("/api/dirs?path=" + encodeURIComponent(raw) + (pickMachine ? "&machine=" + encodeURIComponent(pickMachine) : ""));
-    if (r.home) treeMeta.home = r.home;
-    if (r.sep) treeMeta.sep = r.sep;
-    if (Array.isArray(r.drives)) treeMeta.drives = r.drives;
-    const canonical = r.display && r.display.startsWith("~") ? r.display.replace(/\\/g, "/") : r.path;
-    const nk = treeNormKey(canonical);
-    const entry = { ...r, canonical, nk };
-    treeCache.set(pickMachine + "::" + nk, entry);
-    treeCache.set(prelimKey, entry);
-    return entry;
+    if (!force && treeInFlight.has(prelimKey)) return treeInFlight.get(prelimKey);
+    const req = (async () => {
+      const r = await api("/api/dirs?path=" + encodeURIComponent(raw) + (machine ? "&machine=" + encodeURIComponent(machine) : ""));
+      const meta = treeMetaByMachine.get(machine) || { home: "", sep: "/", drives: [] };
+      if (r.home) meta.home = r.home;
+      if (r.sep) meta.sep = r.sep;
+      if (Array.isArray(r.drives)) meta.drives = r.drives;
+      treeMetaByMachine.set(machine, meta);
+      if (machine === pickMachine) treeMeta = meta;
+      const canonical = r.display && r.display.startsWith("~") ? r.display.replace(/\\/g, "/") : r.path;
+      const nk = treeNormKey(canonical);
+      const entry = { ...r, canonical, nk };
+      treeCache.set(machine + "::" + nk, entry);
+      treeCache.set(prelimKey, entry);
+      return entry;
+    })();
+    treeInFlight.set(prelimKey, req);
+    try { return await req; }
+    finally { if (treeInFlight.get(prelimKey) === req) treeInFlight.delete(prelimKey); }
   }
 
   function inferRootAndChain(targetPath) {
@@ -1218,7 +1234,12 @@
         const isCur = idx === chain.length - 1;
         return `${idx ? '<span class="dt-sep">›</span>' : ""}<button type="button" class="dt-crumb ${isCur ? "cur" : ""}" data-crumb="${esc(cp)}">${esc(label)}</button>`;
       }).join("");
-      crumbsEl.scrollLeft = crumbsEl.scrollWidth;
+      if (!crumbsScrollRaf) {
+        crumbsScrollRaf = requestAnimationFrame(() => {
+          crumbsScrollRaf = 0;
+          if (crumbsEl) crumbsEl.scrollLeft = crumbsEl.scrollWidth;
+        });
+      }
     }
     const upBtn = $("#dir-up");
     if (upBtn) {
@@ -1272,20 +1293,35 @@
   async function navigateTreeTo(targetPath, { scrollIntoView = true } = {}) {
     const seq = ++treeReqSeq;
     const raw = (targetPath || "~").trim() || "~";
+    const prelim = inferRootAndChain(raw);
+    treeRoot = prelim.root;
+    for (const step of prelim.chain) treeExpanded.add(treeNormKey(step));
+    const rootKey = pickMachine + "::" + treeNormKey("~");
+    const rawKey = pickMachine + "::" + treeNormKey(raw);
+    const needInit = !treeCache.has(rootKey) || !treeCache.has(rawKey);
+    if (needInit) {
+      treeLoading.add(treeNormKey(prelim.root));
+      renderDirTreeDOM();
+    }
     try {
-      await fetchDirNode("~");
-      if (seq !== treeReqSeq) return;
-      const node = await fetchDirNode(raw);
+      const [, node] = raw === "~"
+        ? [null, await fetchDirNode("~")]
+        : await Promise.all([fetchDirNode("~"), fetchDirNode(raw)]);
+      treeLoading.delete(treeNormKey(prelim.root));
       if (seq !== treeReqSeq) return;
       const disp = node.display && node.display.startsWith("~") ? node.display : node.path;
       cwdInput.value = disp;
       if (launchMode === "project") suggestProjectNameFromCwd(disp);
       const { root, chain } = inferRootAndChain(disp);
       treeRoot = root;
+      const uncachedSteps = [];
       for (const step of chain) {
         const snk = treeNormKey(step);
         treeExpanded.add(snk);
-        await fetchDirNode(step).catch(() => {});
+        if (!treeCache.has(pickMachine + "::" + snk)) uncachedSteps.push(step);
+      }
+      if (uncachedSteps.length) {
+        await Promise.all(uncachedSteps.map((step) => fetchDirNode(step).catch(() => {})));
         if (seq !== treeReqSeq) return;
       }
       renderDirTreeDOM();
@@ -1295,6 +1331,7 @@
         });
       }
     } catch (err) {
+      treeLoading.delete(treeNormKey(prelim.root));
       if (seq !== treeReqSeq) return;
       renderDirTreeDOM();
       $("#launch-error").textContent = "读取目录失败：" + err.message;
@@ -1317,7 +1354,7 @@
   }
 
   function resetDir(initialPath) {
-    treeMeta = { home: "", sep: "/", drives: [] };
+    treeMeta = treeMetaByMachine.get(pickMachine) || { home: "", sep: "/", drives: [] };
     treeExpanded.clear();
     const recent = store.get(recentKey(), []);
     const start = initialPath || recent[0] || "~";
@@ -1347,6 +1384,9 @@
       if (treeExpanded.has(nk)) {
         treeExpanded.delete(nk);
         renderDirTreeDOM();
+      } else if (treeCache.has(pickMachine + "::" + nk)) {
+        treeExpanded.add(nk);
+        renderDirTreeDOM();
       } else {
         treeExpanded.add(nk);
         treeLoading.add(nk);
@@ -1365,10 +1405,12 @@
     if (launchMode === "project") suggestProjectNameFromCwd(p);
     if (!treeExpanded.has(nk)) {
       treeExpanded.add(nk);
-      treeLoading.add(nk);
-      renderDirTreeDOM();
-      await fetchDirNode(p).catch(() => {});
-      treeLoading.delete(nk);
+      if (!treeCache.has(pickMachine + "::" + nk)) {
+        treeLoading.add(nk);
+        renderDirTreeDOM();
+        await fetchDirNode(p).catch(() => {});
+        treeLoading.delete(nk);
+      }
     }
     renderDirTreeDOM();
   });
@@ -1445,9 +1487,10 @@
   $("#l-machines").addEventListener("click", (e) => {
     const b = e.target.closest("[data-m]");
     if (!b) return;
+    if (b.dataset.m === pickMachine) return;
     pickMachine = b.dataset.m;
     store.set("machine", pickMachine);
-    renderMachinePick();
+    renderMachinePick(true);
     resetDir();
     suggestName();
   });
@@ -1504,13 +1547,13 @@
       : typeof opts.machine === "string" ? opts.machine : defaultM;
 
     syncLaunchModeUI();
-    renderMachinePick();
+    renderMachinePick(true);
 
     const wantKind = editingProj?.kind || activeLaunchProj?.kind || store.get("kind", "claude");
     const kindVal = wantKind === "agy" ? "antigravity" : wantKind;
     const radio = $(`input[name=kind][value="${kindVal}"]`);
     if (radio && !radio.disabled) radio.checked = true;
-    markKinds();
+    markKinds(true);
 
     const presetModel = editingProj ? (editingProj.model || "") : activeLaunchProj?.model ? activeLaunchProj.model : undefined;
     const presetEffort = editingProj ? (editingProj.effort || "") : activeLaunchProj?.effort ? activeLaunchProj.effort : undefined;
