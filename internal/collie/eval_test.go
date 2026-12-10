@@ -204,6 +204,35 @@ func TestEvalWindowsAndAlerts(t *testing.T) {
 	assertMetric(t, getEval(t, s, ""), "win_online_pct", "crit", 0)
 }
 
+func TestEvalWindowsTunnelIdentity(t *testing.T) {
+	for _, tc := range []struct{ name, os, home string }{
+		{"short", "Win", ""},
+		{"node handshake", "windows/amd64", ""},
+		{"mixed case", " wInDoWs/arm64 ", ""},
+		{"drive home", "", `C:\Users\wlc`},
+		{"UNC home", "", `\\server\homes\wlc`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _ := newMockHerdrEnv(t, nil)
+			s.herdr.attach(&Machine{ID: "mac", OS: "darwin/arm64", Home: "/Users/win", Online: true})
+			win := &Machine{ID: "wlc", OS: tc.os, Home: tc.home, Online: true}
+			s.herdr.attach(win)
+			r := getEval(t, s, "?window=24h")
+			assertMetric(t, r, "win_online_pct", "ok", 100)
+			assertMetric(t, r, "win_connections", "ok", 1)
+			assertMetric(t, r, "win_reconnects", "ok", 0)
+
+			s.herdr.detach(win.ID, win)
+			assertMetric(t, getEval(t, s, "?window=24h"), "win_online_pct", "crit", 0)
+			s.herdr.attach(&Machine{ID: win.ID, OS: tc.os, Home: tc.home, Online: true})
+			r = getEval(t, s, "?window=24h")
+			assertMetric(t, r, "win_online_pct", "ok", 100)
+			assertMetric(t, r, "win_connections", "ok", 2)
+			assertMetric(t, r, "win_reconnects", "warn", 1)
+		})
+	}
+}
+
 func TestEvalRuntimeRetention(t *testing.T) {
 	var h flushHistory
 	now := time.Now()

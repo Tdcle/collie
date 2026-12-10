@@ -3,7 +3,6 @@ package collie
 import (
 	"fmt"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 )
@@ -77,7 +76,7 @@ func (s *Server) addRuntime(r *evalReport, since int64) {
 	online, total, connections, reconnects := 0, 0, 0, 0
 	if s.herdr != nil {
 		for _, m := range s.allMachines() {
-			if !m.Local && strings.EqualFold(m.OS, "windows") {
+			if !m.Local && m.isWindows() {
 				total++
 				if m.Online {
 					online++

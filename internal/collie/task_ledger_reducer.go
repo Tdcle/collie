@@ -98,8 +98,8 @@ func (l *TaskLedger) RecordNodeReceipt(key string, n NodeReceipt) (TaskReceipt, 
 	})
 }
 
-// Seq orders reports within an attempt. Superseded, finished and out-of-order
-// reports retain their original payload for audit without waking the thread.
+// Seq orders reports within an attempt. Until acceptance or replacement,
+// a worker can amend its submission, including one inferred from a native turn.
 func (l *TaskLedger) Report(p ReportPayloadV1) (TaskReceipt, error) {
 	pair, err := json.Marshal([2]string{p.AttemptID, p.EventID})
 	if err != nil {
@@ -122,7 +122,9 @@ func (l *TaskLedger) Report(p ReportPayloadV1) (TaskReceipt, error) {
 		if a.TaskID != p.TaskID {
 			return ErrTaskTransition
 		}
-		if !m.currentAttempt(p.AttemptID) {
+		canAmend := p.AttemptID == m.task.LatestAttemptID && !strings.HasPrefix(p.EventID, "native-") &&
+			(m.task.ReviewState == ReviewSubmitted || m.task.ReviewState == ReviewRework)
+		if !m.currentAttempt(p.AttemptID) && !canAmend {
 			m.auditOnly = true
 			return nil
 		}
@@ -141,7 +143,8 @@ func (l *TaskLedger) Report(p ReportPayloadV1) (TaskReceipt, error) {
 			}
 		}
 		if p.Kind == "progress" {
-			if _, err = m.tx.Exec(`UPDATE task_attempts SET status='running' WHERE attempt_id=?`, p.AttemptID); err != nil {
+			m.task.ReviewState = ReviewPending
+			if _, err = m.tx.Exec(`UPDATE task_attempts SET status='running',ended_at=0 WHERE attempt_id=?`, p.AttemptID); err != nil {
 				return err
 			}
 			return m.refreshSchedule()

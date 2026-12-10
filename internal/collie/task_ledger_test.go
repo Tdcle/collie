@@ -191,6 +191,79 @@ func TestTaskLedgerAttemptsReportsAndReview(t *testing.T) {
 	}
 }
 
+func TestTaskLedgerExplicitReportsAfterNativeResult(t *testing.T) {
+	l := testActiveLedger(t)
+	ok := ledgerOK[TaskReceipt](t)
+	events := func() []TaskEvent { return ledgerOK[[]TaskEvent](t)(l.TaskEvents("t")) }
+	pending := func() []TaskOutbox { return ledgerOK[[]TaskOutbox](t)(l.PendingOutbox(100)) }
+	p := ReportPayloadV1{TaskID: "t", AttemptID: "a", EventID: "native-middle", Seq: 1, Kind: "result", Summary: "running checks"}
+	ok(l.Report(p))
+	before := ledgerAxes(t, l, ScheduleTerminal, ReviewSubmitted)
+
+	for _, summary := range []string{"checks passed", "commit pushed"} {
+		p.Seq++
+		p.EventID, p.Summary = summary, summary
+		receipt := ok(l.Report(p))
+		history := events()
+		last := history[len(history)-1]
+		if last.EventID != p.EventID || last.AuditOnly {
+			t.Fatalf("explicit report missing or audit-only: %+v", last)
+		}
+		after := ledgerAxes(t, l, ScheduleTerminal, ReviewSubmitted)
+		if after.Revision != before.Revision+1 {
+			t.Fatalf("revision %d after explicit report, want %d", after.Revision, before.Revision+1)
+		}
+		before = after
+		items := pending()
+		wake := items[len(items)-1]
+		var payload ReportPayloadV1
+		if err := json.Unmarshal(wake.PayloadJSON, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if wake.OutboxID != receipt.ScopeKey || wake.ThreadID != "thread" || wake.EventKind != "report_result" || wake.Status != "pending" || !reflect.DeepEqual(payload, p) {
+			t.Fatalf("wrong wake for explicit report: %+v", wake)
+		}
+		if !reflect.DeepEqual(receipt, ok(l.Report(p))) || len(events()) != len(history) || !reflect.DeepEqual(pending(), items) {
+			t.Fatal("replaying an explicit report changed the receipt, history or pending wakes")
+		}
+	}
+
+	// A later native turn cannot replace the explicit result. Acceptance
+	// also closes the latest attempt to further explicit reports.
+	p.Seq, p.EventID = 4, "native-late"
+	ok(l.Report(p))
+	history := events()
+	if !history[len(history)-1].AuditOnly {
+		t.Fatal("late native report replaced an explicit result")
+	}
+	ok(l.Review("accept", TaskReview{"t", "a", ReviewAccepted}))
+	wakes := pending()
+	p.Seq, p.EventID = 5, "after-accept"
+	ok(l.Report(p))
+	history = events()
+	if !history[len(history)-1].AuditOnly || !reflect.DeepEqual(wakes, pending()) {
+		t.Fatal("post-accept report affected the accepted task")
+	}
+	ledgerAxes(t, l, ScheduleTerminal, ReviewAccepted)
+}
+
+func TestTaskLedgerExplicitBlockedAfterSubmission(t *testing.T) {
+	l := testActiveLedger(t)
+	ok := ledgerOK[TaskReceipt](t)
+	p := ReportPayloadV1{TaskID: "t", AttemptID: "a", EventID: "native-result", Seq: 1, Kind: "result"}
+	ok(l.Report(p))
+	p.EventID, p.Seq, p.Kind, p.Summary = "blocked", 2, "progress", "BLOCKED: need input"
+	ok(l.Report(p))
+	ledgerAxes(t, l, ScheduleBlocked, ReviewPending)
+	a := ledgerOK[TaskAttempt](t)(l.GetAttempt("a"))
+	if a.Status != "running" || a.EndedAt != 0 {
+		t.Fatalf("blocked attempt: %+v", a)
+	}
+	p.EventID, p.Seq, p.Kind, p.Summary = "final", 3, "result", "done"
+	ok(l.Report(p))
+	ledgerAxes(t, l, ScheduleTerminal, ReviewSubmitted)
+}
+
 func TestTaskLedgerReworkAndReportOrder(t *testing.T) {
 	l := testActiveLedger(t)
 	ok := ledgerOK[TaskReceipt](t)
@@ -209,7 +282,14 @@ func TestTaskLedgerReworkAndReportOrder(t *testing.T) {
 	}
 	ok(l.Review("client/review", TaskReview{"t", "a", ReviewRework}))
 	ledgerAxes(t, l, ScheduleQueued, ReviewRework)
+	p.Seq, p.EventID = 4, "amended-result"
+	ok(l.Report(p))
+	ledgerAxes(t, l, ScheduleTerminal, ReviewSubmitted)
+	ok(l.Review("client/review-amendment", TaskReview{"t", "a", ReviewRework}))
 	ok(l.StartAttempt("client/b", AttemptSpec{TaskID: "t", AttemptID: "b"}))
+	ledgerAxes(t, l, ScheduleStarting, ReviewPending)
+	p.Seq, p.EventID = 5, "superseded-amendment"
+	ok(l.Report(p))
 	ledgerAxes(t, l, ScheduleStarting, ReviewPending)
 }
 

@@ -322,9 +322,19 @@ func (h *Herdr) Machines() []Machine {
 	return append(out, rs...)
 }
 
+// Nodes advertise GOOS/GOARCH on the tunnel. Older machine records can
+// contain a short OS label or only a home directory.
+func (m *Machine) isWindows() bool {
+	osName, _, _ := strings.Cut(strings.TrimSpace(m.OS), "/")
+	if osName == "" {
+		return isWindowsPath(m.Home)
+	}
+	return strings.EqualFold(osName, "win") || strings.EqualFold(osName, "windows")
+}
+
 func (h *Herdr) attach(m *Machine) {
 	h.mu.Lock()
-	if strings.EqualFold(m.OS, "windows") {
+	if m.isWindows() {
 		h.winConnections.record(time.Now(), h.remote[m.ID] != nil)
 	}
 	if old := h.remote[m.ID]; old != nil && old.close != nil {
