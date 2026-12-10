@@ -35,13 +35,40 @@ CREATE INDEX IF NOT EXISTS entries_client_id ON entries(json_extract(data,'$.cli
 CREATE TABLE IF NOT EXISTS timers   (id TEXT PRIMARY KEY, data TEXT NOT NULL);
 `
 
+const projectMemorySchema = `
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS project_memory_docs (
+ project_id TEXT NOT NULL, layer TEXT NOT NULL CHECK(layer IN ('current','decisions','conventions','tasks','archive')),
+ slug TEXT NOT NULL, content TEXT NOT NULL CHECK(length(CAST(content AS BLOB)) <= 65536),
+ rev INTEGER NOT NULL CHECK(rev > 0), content_hash TEXT NOT NULL,
+ PRIMARY KEY(project_id,layer,slug)
+);
+CREATE TABLE IF NOT EXISTS project_memory_revisions (
+ rev_id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL, layer TEXT NOT NULL, slug TEXT NOT NULL,
+ base_rev INTEGER NOT NULL, new_rev INTEGER NOT NULL CHECK(new_rev = base_rev + 1),
+ before_hash TEXT NOT NULL, after_hash TEXT NOT NULL, before_content TEXT NOT NULL, after_content TEXT NOT NULL,
+ author TEXT NOT NULL, reviewer TEXT NOT NULL, source_task_id TEXT NOT NULL, source_attempt_id TEXT NOT NULL,
+ reason TEXT NOT NULL, created_at INTEGER NOT NULL, proposal_id TEXT, reverts_rev_id TEXT,
+ UNIQUE(project_id,layer,slug,new_rev)
+);
+CREATE TABLE IF NOT EXISTS project_memory_proposals (
+ proposal_id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL, layer TEXT NOT NULL, slug TEXT NOT NULL,
+ base_rev INTEGER NOT NULL CHECK(base_rev >= 0), proposed_content TEXT NOT NULL CHECK(length(CAST(proposed_content AS BLOB)) <= 65536),
+ evidence_refs TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('pending','approved','rejected')),
+ author TEXT NOT NULL, source_task_id TEXT NOT NULL, source_attempt_id TEXT NOT NULL,
+ reviewer TEXT, reason TEXT
+);
+CREATE INDEX IF NOT EXISTS project_memory_proposal_queue ON project_memory_proposals(project_id,status);
+COMMIT;
+`
+
 func openDB(path string) (*sql.DB, error) {
 	db, err := sql.Open("sqlite", sqliteURI(path, "_pragma=busy_timeout(5000)"))
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(schema + taskLedgerSchema + attemptReceiptSchema); err != nil {
+	if _, err := db.Exec(schema + taskLedgerSchema + attemptReceiptSchema + projectMemorySchema); err != nil {
 		db.Close()
 		return nil, err
 	}

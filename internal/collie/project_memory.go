@@ -1,0 +1,401 @@
+package collie
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+var (
+	ErrProjectMemoryConflict       = errors.New("project memory base revision conflict")
+	ErrProjectMemoryRevertConflict = errors.New("project memory has changed since the target revision")
+	ErrProjectMemoryReadOnly       = errors.New("project memory projection is read-only; submit a proposal for review")
+	errMemoryReview                = errors.New("project memory review requires a router or human identity")
+	memoryComponent                = regexp.MustCompile("^[a-z0-9][a-z0-9_-]{0,127}$")
+)
+
+// ProjectMemoryActor is supplied by a trusted caller, separately from the
+// proposed edit. In particular, proposal data never supplies a review role.
+type ProjectMemoryActor struct{ Role, Name string }
+
+func (a ProjectMemoryActor) canReview() bool {
+	return strings.TrimSpace(a.Name) != "" && (a.Role == "router" || a.Role == "human")
+}
+
+type ProjectMemoryKey struct{ ProjectID, Layer, Slug string }
+
+func (k ProjectMemoryKey) validate() error {
+	switch k.Layer {
+	case "current", "decisions", "conventions", "tasks", "archive":
+	default:
+		return fmt.Errorf("unknown project memory layer %q", k.Layer)
+	}
+	for _, component := range []string{k.ProjectID, k.Slug} {
+		if !memoryComponent.MatchString(component) || reservedMemoryName(component) {
+			return fmt.Errorf("invalid project memory path component %q", component)
+		}
+	}
+	return nil
+}
+
+func reservedMemoryName(s string) bool {
+	switch s {
+	case "aux", "con", "nul", "prn":
+		return true
+	}
+	return len(s) == 4 && (s[:3] == "com" || s[:3] == "lpt") && s[3] >= '0' && s[3] <= '9'
+}
+
+type ProjectMemoryEdit struct {
+	ProjectMemoryKey
+	BaseRev                                int64
+	Content, SourceTaskID, SourceAttemptID string
+}
+
+func (e ProjectMemoryEdit) validate() error {
+	if len(e.Content) > 64<<10 || !utf8.ValidString(e.Content) {
+		return errors.New("project memory must be UTF-8 and at most 64 KiB")
+	}
+	if e.BaseRev < 0 {
+		return errors.New("negative project memory base revision")
+	}
+	return e.ProjectMemoryKey.validate()
+}
+
+type ProjectMemoryReview struct {
+	Reason string
+	Force  bool
+}
+
+type ProjectMemoryDoc struct {
+	ProjectMemoryKey
+	Content, ContentHash string
+	Rev                  int64
+}
+
+// ProjectMemoryDocs reads authoritative Markdown. Archive is opt-in.
+func (sp *Super) ProjectMemoryDocs(projectID string, includeArchive bool) ([]ProjectMemoryDoc, error) {
+	rows, err := sp.db.Query("SELECT project_id,layer,slug,content,content_hash,rev FROM project_memory_docs WHERE project_id=? AND (? OR layer!='archive') ORDER BY layer,slug", projectID, includeArchive)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var docs []ProjectMemoryDoc
+	for rows.Next() {
+		var d ProjectMemoryDoc
+		if err := rows.Scan(&d.ProjectID, &d.Layer, &d.Slug, &d.Content, &d.ContentHash, &d.Rev); err != nil {
+			return nil, err
+		}
+		docs = append(docs, d)
+	}
+	return docs, rows.Err()
+}
+
+// Acquire the SQLite writer before reading a base revision (also works for
+// separate connections to the WAL, without a deferred read-to-write upgrade).
+func (sp *Super) beginProjectMemory() (*sql.Tx, error) {
+	tx, err := sp.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	if _, err = tx.Exec("UPDATE project_memory_docs SET rev=rev WHERE 0"); err != nil {
+		tx.Rollback()
+		return nil, err
+	}
+	return tx, nil
+}
+
+func validateMemorySource(tx *sql.Tx, e ProjectMemoryEdit, worker string) error {
+	var exists bool
+	err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM kv,json_each(kv.v) p WHERE kv.k='projects' AND json_extract(p.value,'$.id')=?)", e.ProjectID).Scan(&exists)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("unknown project ID %q", e.ProjectID)
+	}
+	if e.SourceTaskID != "" || e.SourceAttemptID != "" {
+		err = tx.QueryRow(`SELECT EXISTS(
+			SELECT 1 FROM tasks t WHERE task_id=? AND project_id IN ('',?)
+			AND (?='' OR EXISTS (
+				SELECT 1 FROM task_attempts a WHERE a.task_id=t.task_id AND a.attempt_id=?
+				AND (?='' OR a.worker_name=?))))`,
+			e.SourceTaskID, e.ProjectID, e.SourceAttemptID, e.SourceAttemptID, worker, worker).Scan(&exists)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return errors.New("invalid project memory source task or attempt")
+		}
+	}
+	return nil
+}
+
+func (sp *Super) SubmitProposal(worker ProjectMemoryActor, edit ProjectMemoryEdit, evidence []string) (string, error) {
+	if worker.Role != "worker" || strings.TrimSpace(worker.Name) == "" {
+		return "", errors.New("proposal requires a worker identity")
+	}
+	if err := edit.validate(); err != nil {
+		return "", err
+	}
+	tx, err := sp.beginProjectMemory()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	if err := validateMemorySource(tx, edit, worker.Name); err != nil {
+		return "", err
+	}
+	refs, err := json.Marshal(evidence)
+	if err != nil {
+		return "", err
+	}
+	id := newUUIDv4()
+	_, err = tx.Exec(`INSERT INTO project_memory_proposals
+	(proposal_id,project_id,layer,slug,base_rev,proposed_content,evidence_refs,status,author,source_task_id,source_attempt_id)
+	VALUES(?,?,?,?,?,?,?,'pending',?,?,?)`, id, edit.ProjectID, edit.Layer, edit.Slug, edit.BaseRev, edit.Content, string(refs), worker.Name, edit.SourceTaskID, edit.SourceAttemptID)
+	if err != nil {
+		return "", err
+	}
+	if err = tx.Commit(); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+func (sp *Super) RejectProposal(actor ProjectMemoryActor, id, reason string) error {
+	if !actor.canReview() {
+		return errMemoryReview
+	}
+	result, err := sp.db.Exec("UPDATE project_memory_proposals SET status='rejected',reviewer=?,reason=? WHERE proposal_id=? AND status='pending'", actor.Name, reason, id)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n != 1 {
+		return ErrProjectMemoryConflict
+	}
+	return err
+}
+
+type memoryChange struct {
+	ProjectMemoryEdit
+	author, proposalID, revertsID string
+	targetHash                    string
+}
+
+func (sp *Super) CommitProjectMemory(actor ProjectMemoryActor, edit ProjectMemoryEdit, review ProjectMemoryReview) (string, error) {
+	return sp.reviewProjectMemory(actor, review, memoryChange{ProjectMemoryEdit: edit, author: actor.Name})
+}
+func (sp *Super) ApproveProposal(actor ProjectMemoryActor, id string, review ProjectMemoryReview) (string, error) {
+	if id == "" {
+		return "", errors.New("missing proposal ID")
+	}
+	return sp.reviewProjectMemory(actor, review, memoryChange{proposalID: id})
+}
+func (sp *Super) RevertProjectMemory(actor ProjectMemoryActor, revID string, review ProjectMemoryReview) (string, error) {
+	if revID == "" {
+		return "", errors.New("missing revision ID")
+	}
+	return sp.reviewProjectMemory(actor, review, memoryChange{author: actor.Name, revertsID: revID})
+}
+
+func (c *memoryChange) load(tx *sql.Tx) error {
+	if c.proposalID != "" {
+		var status string
+		err := tx.QueryRow(`SELECT project_id,layer,slug,base_rev,proposed_content,author,source_task_id,source_attempt_id,status
+		FROM project_memory_proposals WHERE proposal_id=?`, c.proposalID).Scan(&c.ProjectID, &c.Layer, &c.Slug, &c.BaseRev, &c.Content, &c.author, &c.SourceTaskID, &c.SourceAttemptID, &status)
+		if err != nil {
+			return err
+		}
+		if status != "pending" {
+			return ErrProjectMemoryConflict
+		}
+	}
+	if c.revertsID != "" {
+		return tx.QueryRow(`SELECT project_id,layer,slug,new_rev,after_hash,before_content,source_task_id,source_attempt_id FROM project_memory_revisions WHERE rev_id=?`, c.revertsID).Scan(&c.ProjectID, &c.Layer, &c.Slug, &c.BaseRev, &c.targetHash, &c.Content, &c.SourceTaskID, &c.SourceAttemptID)
+	}
+	return nil
+}
+
+func memoryHash(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
+
+func (sp *Super) reviewProjectMemory(actor ProjectMemoryActor, review ProjectMemoryReview, c memoryChange) (string, error) {
+	if !actor.canReview() {
+		return "", errMemoryReview
+	}
+	sp.memoryMu.Lock()
+	defer sp.memoryMu.Unlock()
+	tx, err := sp.beginProjectMemory()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	if err = c.load(tx); err != nil {
+		return "", err
+	}
+	if err = c.validate(); err != nil {
+		return "", err
+	}
+	if err = validateMemorySource(tx, c.ProjectMemoryEdit, ""); err != nil {
+		return "", err
+	}
+
+	var rev int64
+	var before string
+	beforeHash := memoryHash("")
+	err = tx.QueryRow("SELECT rev,content,content_hash FROM project_memory_docs WHERE project_id=? AND layer=? AND slug=?", c.ProjectID, c.Layer, c.Slug).Scan(&rev, &before, &beforeHash)
+	if err != nil && err != sql.ErrNoRows {
+		return "", err
+	}
+	if c.revertsID != "" && (rev != c.BaseRev || beforeHash != c.targetHash) {
+		return "", ErrProjectMemoryRevertConflict
+	}
+	if rev != c.BaseRev {
+		return "", ErrProjectMemoryConflict
+	}
+	if c.Layer == "decisions" && !review.Force && !strings.HasPrefix(c.Content, before) {
+		return "", errors.New("decisions are append-only unless the reviewer explicitly forces replacement")
+	}
+
+	id, afterHash := newUUIDv4(), memoryHash(c.Content)
+	_, err = tx.Exec(`INSERT INTO project_memory_docs(project_id,layer,slug,content,rev,content_hash) VALUES(?,?,?,?,?,?)
+	ON CONFLICT(project_id,layer,slug) DO UPDATE SET content=excluded.content,rev=excluded.rev,content_hash=excluded.content_hash`, c.ProjectID, c.Layer, c.Slug, c.Content, rev+1, afterHash)
+	if err != nil {
+		return "", err
+	}
+	_, err = tx.Exec(`INSERT INTO project_memory_revisions(rev_id,project_id,layer,slug,base_rev,new_rev,before_hash,after_hash,before_content,after_content,author,reviewer,source_task_id,source_attempt_id,reason,created_at,proposal_id,reverts_rev_id)
+	VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULLIF(?,''),NULLIF(?,''))`, id, c.ProjectID, c.Layer, c.Slug, rev, rev+1, beforeHash, afterHash, before, c.Content, c.author, actor.Name, c.SourceTaskID, c.SourceAttemptID, review.Reason, time.Now().UnixMilli(), c.proposalID, c.revertsID)
+	if err != nil {
+		return "", err
+	}
+	if c.proposalID != "" {
+		_, err = tx.Exec("UPDATE project_memory_proposals SET status='approved',reviewer=?,reason=? WHERE proposal_id=?", actor.Name, review.Reason, c.proposalID)
+		if err != nil {
+			return "", err
+		}
+	}
+	// Prepare the complete read-only file before committing. SQLite is the
+	// durable commit point. A crash before rename is healed from docs on open.
+	dst, tmp, err := sp.stageProjectMemory(c.ProjectMemoryKey, c.Content)
+	if err != nil {
+		return "", err
+	}
+	defer discardMemoryTemp(tmp)
+	if err = tx.Commit(); err != nil {
+		return "", err
+	}
+	if err = publishMemoryTemp(tmp, dst); err != nil {
+		return id, fmt.Errorf("project memory revision %s committed; projection pending: %w", id, err)
+	}
+	return id, nil
+}
+
+func discardMemoryTemp(tmp string) {
+	if runtime.GOOS == "windows" {
+		_ = os.Chmod(tmp, 0600)
+	}
+	_ = os.Remove(tmp)
+}
+
+func publishMemoryTemp(tmp, dst string) error {
+	if runtime.GOOS == "windows" {
+		// MoveFileEx cannot replace a destination with FILE_ATTRIBUTE_READONLY.
+		if err := os.Chmod(dst, 0600); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		if runtime.GOOS == "windows" {
+			_ = os.Chmod(dst, 0400)
+		}
+		return err
+	}
+	return nil
+}
+
+func (sp *Super) stageProjectMemory(k ProjectMemoryKey, content string) (string, string, error) {
+	rel := filepath.Join("projects", k.ProjectID, k.Layer, k.Slug+".md")
+	dst := filepath.Join(sp.memDir(), rel)
+	if err := checkMemoryPath(sp.routerDir(), filepath.Join("memory", rel)); err != nil {
+		return "", "", err
+	}
+	if st, err := os.Stat(dst); err == nil && !st.Mode().IsRegular() {
+		return "", "", fmt.Errorf("invalid project memory projection %s", dst)
+	}
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", "", err
+	}
+	f, err := os.CreateTemp(dir, ".projection-*")
+	if err != nil {
+		return "", "", err
+	}
+	if _, err = f.WriteString(content); err == nil {
+		err = f.Chmod(0400)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		discardMemoryTemp(f.Name())
+		return "", "", err
+	}
+	return dst, f.Name(), nil
+}
+
+// Restore missing, stale or writable projections without creating revisions.
+func (sp *Super) rebuildProjectMemoryProjections() error {
+	sp.memoryMu.Lock()
+	defer sp.memoryMu.Unlock()
+	rows, err := sp.db.Query("SELECT project_id,layer,slug,content FROM project_memory_docs")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var failures []error
+	for rows.Next() {
+		var k ProjectMemoryKey
+		var content string
+		if err := rows.Scan(&k.ProjectID, &k.Layer, &k.Slug, &content); err != nil {
+			return err
+		}
+		if err := k.validate(); err != nil {
+			return err
+		}
+		rel := filepath.Join("memory", "projects", k.ProjectID, k.Layer, k.Slug+".md")
+		if err := checkMemoryPath(sp.routerDir(), rel); err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		dst := filepath.Join(sp.routerDir(), rel)
+		if st, err := os.Stat(dst); err == nil && st.Mode().IsRegular() && st.Size() == int64(len(content)) && st.Mode().Perm()&0222 == 0 {
+			if b, err := os.ReadFile(dst); err == nil && bytes.Equal(b, []byte(content)) {
+				continue
+			}
+		}
+		dst, tmp, err := sp.stageProjectMemory(k, content)
+		if err == nil {
+			err = publishMemoryTemp(tmp, dst)
+			discardMemoryTemp(tmp)
+		}
+		if err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(append(failures, rows.Err())...)
+}

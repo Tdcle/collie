@@ -2,10 +2,15 @@ package collie
 
 import (
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
+	"path"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -17,12 +22,12 @@ import (
 type Project struct {
 	ID        string    `json:"id"`
 	Name      string    `json:"name"`
-	Machine   string    `json:"machine"`           // "" = Hub, or node device ID
-	Cwd       string    `json:"cwd"`               // e.g. "~/maso/collie" or "D:\\Paper"
-	Roots     []string  `json:"roots,omitempty"`   // optional multi-root paths imported from host app
-	Kind      string    `json:"kind"`              // default agent kind: claude | codex | agy
-	Model     string    `json:"model,omitempty"`   // optional default model
-	Effort    string    `json:"effort,omitempty"`  // optional default effort
+	Machine   string    `json:"machine"`            // "" = Hub, or node device ID
+	Cwd       string    `json:"cwd"`                // e.g. "~/maso/collie" or "D:\\Paper"
+	Roots     []string  `json:"roots,omitempty"`    // optional multi-root paths imported from host app
+	Kind      string    `json:"kind"`               // default agent kind: claude | codex | agy
+	Model     string    `json:"model,omitempty"`    // optional default model
+	Effort    string    `json:"effort,omitempty"`   // optional default effort
 	HostApp   string    `json:"host_app,omitempty"` // e.g. "Codex 桌面版" when synced from host
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
@@ -41,13 +46,163 @@ func newProjectID() string {
 	return "prj_" + hex.EncodeToString(b[:])
 }
 
-func normProjectCwdKey(cwd string) string {
-	s := strings.TrimSpace(cwd)
-	s = strings.ReplaceAll(s, "\\", "/")
-	if len(s) > 1 {
-		s = strings.TrimRight(s, "/")
+// A binding uses stored task/session identities. Names are hints even when
+// only one project currently has that name. An empty Machine denotes the Hub.
+type ProjectBindingQuery struct {
+	ProjectID, TaskID, Kind, Session, Machine, Cwd, Alias string
+}
+
+type ProjectBinding struct {
+	ProjectID  string
+	Ambiguous  bool
+	Candidates []string
+}
+
+func bindingCandidates(ids []string, exact bool) ProjectBinding {
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	if exact && len(ids) == 1 {
+		return ProjectBinding{ProjectID: ids[0]}
 	}
-	return strings.ToLower(s)
+	return ProjectBinding{Ambiguous: len(ids) > 0, Candidates: ids}
+}
+
+// projectPathKey operates in the node's path namespace, regardless of the
+// Hub's OS. Relative paths and unexpanded homes cannot prove an identity.
+func projectPathKey(cwd, home string, windows bool) string {
+	if windows {
+		cwd = strings.ReplaceAll(stripExtendedPrefix(cwd), `\`, "/")
+		home = strings.ReplaceAll(stripExtendedPrefix(home), `\`, "/")
+	}
+	if cwd == "~" || strings.HasPrefix(cwd, "~/") {
+		if home == "" {
+			return ""
+		}
+		if cwd == "~" {
+			cwd = home
+		} else {
+			cwd = strings.TrimSuffix(home, "/") + cwd[1:]
+		}
+	}
+	if windows {
+		drive := len(cwd) >= 3 && isAlpha(cwd[0]) && cwd[1:3] == ":/"
+		if !drive {
+			server, rest, ok := strings.Cut(strings.TrimPrefix(cwd, "//"), "/")
+			share, _, _ := strings.Cut(rest, "/")
+			if !strings.HasPrefix(cwd, "//") || !ok || server == "" || server == "." || server == ".." || server == "?" || share == "" || share == "." || share == ".." {
+				return ""
+			}
+		}
+		return strings.ReplaceAll(windowsPathKey(cwd), `\`, "/")
+	}
+	if !path.IsAbs(cwd) {
+		return ""
+	}
+	return path.Clean(cwd)
+}
+
+func (s *Server) projectMachine(id string) Machine {
+	if s.herdr != nil {
+		for _, m := range s.herdr.Machines() {
+			if m.ID == id {
+				return m
+			}
+		}
+	}
+	if id == "" {
+		return Machine{Home: s.home, OS: runtime.GOOS}
+	}
+	return Machine{ID: id}
+}
+
+func (m Machine) windowsProjectPath(cwd string) bool {
+	if m.OS != "" || m.Home != "" {
+		return m.isWindows()
+	}
+	return isWindowsPath(cwd)
+}
+
+// A disconnected node may have a pin but no advertised home. Preserve the
+// spelling for registration until the path can be resolved on that machine.
+func (m Machine) registeredProjectKey(cwd string) string {
+	if key := projectPathKey(cwd, m.Home, m.windowsProjectPath(cwd)); key != "" {
+		return key
+	}
+	return cwd
+}
+
+func (s *Server) ResolveProjectBinding(q ProjectBindingQuery) (ProjectBinding, error) {
+	fleetHint := q.Machine == ""
+	if q.Machine == "hub" || q.Machine == "local" {
+		q.Machine = ""
+	}
+	projects := s.snapshotProjects()
+	known := make(map[string]*Project, len(projects))
+	for _, p := range projects {
+		known[p.ID] = p
+	}
+	if q.ProjectID != "" {
+		if known[q.ProjectID] != nil {
+			return ProjectBinding{ProjectID: q.ProjectID}, nil
+		}
+		return ProjectBinding{}, nil
+	}
+	var bound []string
+	if q.TaskID != "" {
+		if s.sup == nil || s.sup.db == nil {
+			return ProjectBinding{}, errors.New("task bindings unavailable")
+		}
+		var id string
+		err := s.sup.db.QueryRow("SELECT project_id FROM tasks WHERE task_id=?", q.TaskID).Scan(&id)
+		if err != nil && err != sql.ErrNoRows {
+			return ProjectBinding{}, err
+		}
+		if known[id] != nil {
+			bound = append(bound, id)
+		}
+	}
+	if q.Kind != "" && q.Session != "" {
+		m := s.sessionMetaSnapshot()[canonicalSessionKey(q.Kind, q.Machine, q.Session)]
+		if m != nil {
+			if m.Deleted || m.ProjectID == "-" {
+				return bindingCandidates(bound, true), nil
+			}
+			if p := known[m.ProjectID]; p != nil && p.Machine == q.Machine {
+				bound = append(bound, p.ID)
+			}
+		}
+	}
+	if len(bound) > 0 {
+		return bindingCandidates(bound, true), nil
+	}
+	m := s.projectMachine(q.Machine)
+	win := m.windowsProjectPath(q.Cwd)
+	cwd := projectPathKey(q.Cwd, m.Home, win)
+	var matches, hints []string
+	longest := 0
+	alias := strings.ToLower(strings.TrimSpace(q.Alias))
+	for _, p := range projects {
+		if (fleetHint || p.Machine == q.Machine) && alias != "" && (strings.Contains(strings.ToLower(p.Name), alias) || strings.Contains(strings.ToLower(baseOfPath(p.Cwd)), alias)) {
+			hints = append(hints, p.ID)
+		}
+		if p.Machine != q.Machine {
+			continue
+		}
+		for _, root := range append(slices.Clone(p.Roots), p.Cwd) {
+			key := projectPathKey(root, m.Home, win)
+			if key == "" || len(key) < longest || !(cwd == key || strings.HasPrefix(cwd, strings.TrimSuffix(key, "/")+"/")) {
+				continue
+			}
+			if len(key) > longest {
+				longest, matches = len(key), nil
+			}
+			matches = append(matches, p.ID)
+		}
+	}
+	if len(matches) > 0 {
+		return bindingCandidates(matches, true), nil
+	}
+	return bindingCandidates(hints, false), nil
 }
 
 func defaultProjectName(cwd string) string {
@@ -111,21 +266,6 @@ func (s *Server) saveProjectsLocked() {
 			log.Printf("save projects_dismissed: %v", err)
 		}
 	}
-}
-
-func (s *Server) machineHome(machine string) string {
-	if s.herdr == nil {
-		if machine == "" {
-			return s.home
-		}
-		return ""
-	}
-	for _, m := range s.herdr.Machines() {
-		if m.ID == machine {
-			return m.Home
-		}
-	}
-	return ""
 }
 
 func (s *Server) projectsSnapshot() []*Project {
@@ -198,17 +338,20 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 		machine = ""
 	}
 	now := time.Now()
-	home := s.machineHome(machine)
-	cwdKey := expandProjectCwdKey(cwd, home)
+	m := s.projectMachine(machine)
+	cwdKey := m.registeredProjectKey(cwd)
 
 	projectStore.Lock()
 	s.loadProjectsLocked()
 	if projectStore.dismissed != nil && cwdKey != "" {
 		delete(projectStore.dismissed, machine+"|"+cwdKey)
+		if m.windowsProjectPath(cwd) {
+			delete(projectStore.dismissed, machine+"|"+strings.ToLower(cwdKey))
+		}
 	}
 	var created *Project
 	for _, existing := range projectStore.list {
-		if existing != nil && existing.Machine == machine && expandProjectCwdKey(existing.Cwd, home) == cwdKey {
+		if existing != nil && existing.Machine == machine && m.registeredProjectKey(existing.Cwd) == cwdKey {
 			existing.Name = name
 			existing.Cwd = cwd
 			existing.Kind = kind
@@ -332,15 +475,15 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	for _, p := range projectStore.list {
 		if p != nil && p.ID == id {
 			removed = true
-			home := s.machineHome(p.Machine)
+			m := s.projectMachine(p.Machine)
 			if projectStore.dismissed == nil {
 				projectStore.dismissed = map[string]bool{}
 			}
-			if k := expandProjectCwdKey(p.Cwd, home); k != "" {
+			if k := m.registeredProjectKey(p.Cwd); k != "" {
 				projectStore.dismissed[p.Machine+"|"+k] = true
 			}
 			for _, rt := range p.Roots {
-				if k := expandProjectCwdKey(rt, home); k != "" {
+				if k := m.registeredProjectKey(rt); k != "" {
 					projectStore.dismissed[p.Machine+"|"+k] = true
 				}
 			}
@@ -600,6 +743,7 @@ func (s *Server) snapshotProjects() []*Project {
 			continue
 		}
 		cp := *p
+		cp.Roots = slices.Clone(p.Roots)
 		out = append(out, &cp)
 	}
 	projectStore.Unlock()
@@ -629,7 +773,7 @@ func (s *Server) matchProjectsInText(text string) []*Project {
 		if !matched {
 			continue
 		}
-		dedupKey := p.Machine + "|" + normProjectCwdKey(cwd)
+		dedupKey := p.ID
 		if seen[dedupKey] {
 			continue
 		}

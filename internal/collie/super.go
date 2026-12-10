@@ -29,6 +29,7 @@ type Super struct {
 	db         *sql.DB
 	flushTimes flushHistory
 	ledger     *TaskLedger
+	memoryMu   sync.Mutex // serialize project memory commits through projection publication
 	spawnMu    sync.Mutex
 	requestMu  sync.Mutex
 	bin        string
@@ -146,6 +147,9 @@ func newSuper(s *Server, dir string) (*Super, error) {
 	}
 	sp.db = db
 	sp.ledger = NewTaskLedger(db)
+	if err := sp.rebuildProjectMemoryProjections(); err != nil {
+		log.Printf("project memory projections: %v", err)
+	}
 	if sp.st, err = loadState(db, s.home); err != nil {
 		return nil, err
 	}

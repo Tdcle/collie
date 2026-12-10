@@ -363,10 +363,10 @@ func (sp *Super) collectSharedSkillBundles() []sharedSkillBundle {
 		if !isFile(filepath.Join(sdir, "SKILL.md")) {
 			continue
 		}
-		files := collectRouterTree(sdir, func(rel string) bool {
+		files := collectFileTree(sdir, func(rel string) bool {
 			base := filepath.Base(rel)
 			return base != collieMirrorMarker && base != collieManagedMarker
-		})
+		}, nil)
 		if len(files) > 0 {
 			bundles = append(bundles, sharedSkillBundle{Slug: e.Name(), Files: files})
 		}
@@ -406,7 +406,7 @@ func applySharedSkillsToHome(home string, bundles []sharedSkillBundle) error {
 					continue
 				}
 			}
-			_ = applyRouterTree(dst, bundle.Files, []string{"."}, nil)
+			_ = applyFileTree(dst, bundle.Files, []string{"."}, nil, nil)
 			_ = os.WriteFile(filepath.Join(dst, collieManagedMarker), []byte("managed by collie hub\n"), 0o600)
 		}
 		// 2. Remove stale Collie-managed skills no longer in `want`.

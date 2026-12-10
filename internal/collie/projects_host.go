@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -54,7 +55,7 @@ func (s *Server) localHostProjects() []*HostProject {
 		if hp == nil || hp.Cwd == "" {
 			return
 		}
-		key := normProjectCwdKey(hp.Cwd)
+		key := (Machine{Home: s.home, OS: runtime.GOOS}).registeredProjectKey(hp.Cwd)
 		if seen[key] {
 			return
 		}
@@ -291,21 +292,6 @@ func (s *Server) fetchMachineHostProjects(ctx context.Context, m Machine) ([]*Ho
 	return body.Projects, true
 }
 
-func expandProjectCwdKey(cwd, home string) string {
-	s := strings.TrimSpace(cwd)
-	h := strings.TrimSpace(home)
-	if h != "" && (s == "~" || strings.HasPrefix(s, "~/") || strings.HasPrefix(s, `~\`)) {
-		hNorm := strings.TrimRight(strings.ReplaceAll(h, `\`, "/"), "/")
-		rest := strings.TrimLeft(strings.ReplaceAll(s[1:], `\`, "/"), "/")
-		if rest == "" {
-			s = hNorm
-		} else {
-			s = hNorm + "/" + rest
-		}
-	}
-	return normProjectCwdKey(s)
-}
-
 func compactDisplayCwd(cwd, home string) string {
 	c := strings.TrimSpace(cwd)
 	h := strings.TrimSpace(home)
@@ -313,8 +299,12 @@ func compactDisplayCwd(cwd, home string) string {
 		return c
 	}
 	isWin := isWindowsPath(c) || isWindowsPath(h)
-	cSlash := strings.ReplaceAll(c, `\`, "/")
-	hSlash := strings.TrimRight(strings.ReplaceAll(h, `\`, "/"), "/")
+	cSlash, hSlash := c, h
+	if isWin {
+		cSlash = strings.ReplaceAll(c, `\`, "/")
+		hSlash = strings.ReplaceAll(h, `\`, "/")
+	}
+	hSlash = strings.TrimRight(hSlash, "/")
 	if hSlash == "" {
 		return c
 	}
@@ -385,7 +375,7 @@ func (s *Server) syncHostProjectsNow(ctx context.Context) (added int, changed bo
 			if hp == nil || hp.Cwd == "" {
 				continue
 			}
-			hpKey := expandProjectCwdKey(hp.Cwd, home)
+			hpKey := r.m.registeredProjectKey(hp.Cwd)
 			if hpKey == "" {
 				continue
 			}
@@ -399,7 +389,8 @@ func (s *Server) syncHostProjectsNow(ctx context.Context) (added int, changed bo
 			dispCwd := compactDisplayCwd(hp.Cwd, home)
 
 			// Skip if user previously dismissed this host project directory in Collie.
-			if projectStore.dismissed != nil && projectStore.dismissed[mID+"|"+hpKey] {
+			if projectStore.dismissed[mID+"|"+hpKey] ||
+				(r.m.windowsProjectPath(hp.Cwd) && projectStore.dismissed[mID+"|"+strings.ToLower(hpKey)]) {
 				continue
 			}
 
@@ -408,17 +399,8 @@ func (s *Server) syncHostProjectsNow(ctx context.Context) (added int, changed bo
 				if ex == nil || ex.Machine != mID {
 					continue
 				}
-				if expandProjectCwdKey(ex.Cwd, home) == hpKey {
+				if r.m.registeredProjectKey(ex.Cwd) == hpKey {
 					match = ex
-					break
-				}
-				for _, ert := range ex.Roots {
-					if expandProjectCwdKey(ert, home) == hpKey {
-						match = ex
-						break
-					}
-				}
-				if match != nil {
 					break
 				}
 			}

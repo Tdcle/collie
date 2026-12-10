@@ -33,13 +33,28 @@ func isSafeRouterRel(rel string) bool {
 		return false
 	}
 	clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(rel)))
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+	if clean != rel || clean == "." || !filepath.IsLocal(filepath.FromSlash(clean)) {
 		return false
 	}
 	return true
 }
 
 func collectRouterTree(root string, allow func(rel string) bool) []routerSyncItem {
+	return collectFileTree(root, routerSyncFilter(allow), routerProjectRel)
+}
+
+func routerProjectRel(rel string) bool {
+	first, rest, _ := strings.Cut(rel, "/")
+	return strings.EqualFold(strings.TrimRight(first, " ."), "memory") && projectMemoryRel(rest)
+}
+
+func routerSyncFilter(allow func(string) bool) func(string) bool {
+	return func(rel string) bool {
+		return !routerProjectRel(rel) && (allow == nil || allow(rel))
+	}
+}
+
+func collectFileTree(root string, allow, skipDir func(rel string) bool) []routerSyncItem {
 	var out []routerSyncItem
 	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -51,7 +66,7 @@ func collectRouterTree(root string, allow func(rel string) bool) []routerSyncIte
 		}
 		rel = filepath.ToSlash(rel)
 		if d.IsDir() {
-			if strings.HasPrefix(rel, ".git") {
+			if strings.HasPrefix(rel, ".git") || (skipDir != nil && skipDir(rel)) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -60,7 +75,7 @@ func collectRouterTree(root string, allow func(rel string) bool) []routerSyncIte
 			return nil
 		}
 		fi, err := d.Info()
-		if err != nil || fi.Size() > 512<<10 {
+		if err != nil || !fi.Mode().IsRegular() || fi.Size() > 512<<10 {
 			return nil
 		}
 		b, err := os.ReadFile(p)
@@ -74,6 +89,10 @@ func collectRouterTree(root string, allow func(rel string) bool) []routerSyncIte
 }
 
 func applyRouterTree(root string, files []routerSyncItem, cleanSubdirs []string, allow func(rel string) bool) error {
+	return applyFileTree(root, files, cleanSubdirs, routerSyncFilter(allow), routerProjectRel)
+}
+
+func applyFileTree(root string, files []routerSyncItem, cleanSubdirs []string, allow, skipDir func(rel string) bool) error {
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return err
 	}
@@ -83,6 +102,9 @@ func applyRouterTree(root string, files []routerSyncItem, cleanSubdirs []string,
 			continue
 		}
 		clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(it.Path)))
+		if err := checkMemoryPath(root, filepath.FromSlash(clean)); err != nil {
+			continue
+		}
 		keep[clean] = true
 		dst := filepath.Join(root, filepath.FromSlash(clean))
 		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
@@ -96,9 +118,14 @@ func applyRouterTree(root string, files []routerSyncItem, cleanSubdirs []string,
 		}
 	}
 	for _, sub := range cleanSubdirs {
+		if sub != "." {
+			if err := checkMemoryPath(root, filepath.FromSlash(sub)); err != nil {
+				continue
+			}
+		}
 		base := filepath.Join(root, filepath.FromSlash(sub))
 		filepath.WalkDir(base, func(p string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
+			if err != nil {
 				return nil
 			}
 			rel, rerr := filepath.Rel(root, p)
@@ -106,6 +133,12 @@ func applyRouterTree(root string, files []routerSyncItem, cleanSubdirs []string,
 				return nil
 			}
 			rel = filepath.ToSlash(rel)
+			if d.IsDir() {
+				if skipDir != nil && skipDir(rel) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
 			if strings.HasSuffix(rel, "/.keep") || rel == "memory/messages.md" {
 				return nil
 			}
@@ -119,7 +152,7 @@ func applyRouterTree(root string, files []routerSyncItem, cleanSubdirs []string,
 }
 
 func routerEditableRel(rel string) bool {
-	if rel == "memory/messages.md" {
+	if rel == "memory/messages.md" || routerProjectRel(rel) {
 		return false
 	}
 	return strings.HasPrefix(rel, "memory/") || strings.HasPrefix(rel, "dreams/") ||

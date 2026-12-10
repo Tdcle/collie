@@ -1,13 +1,64 @@
 package collie
 
 import (
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
 )
+
+// The protected namespace is the first component under memory/. Compare
+// case-insensitively on the wire too: peers may run on a different OS.
+func projectMemoryRel(rel string) bool {
+	first, _, _ := strings.Cut(filepath.ToSlash(filepath.Clean(rel)), "/")
+	return strings.EqualFold(strings.TrimRight(first, " ."), "projects")
+}
+
+// Inspect existing components, including the final file. An ordinary note
+// or a directory junction must not alias a protected projection.
+func checkMemoryPath(root, rel string) error {
+	if !filepath.IsLocal(rel) {
+		return fmt.Errorf("invalid relative path %q", rel)
+	}
+	p := root
+	for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
+		if runtime.GOOS == "windows" && (strings.TrimRight(part, " .") != part || strings.Contains(part, ":")) {
+			return fmt.Errorf("invalid path component %q", part)
+		}
+		p = filepath.Join(p, part)
+		st, err := os.Lstat(p)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if st.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			return fmt.Errorf("linked memory path is read-only: %s", p)
+		}
+	}
+	return nil
+}
+
+func (s *Server) writableMemoryRel(w http.ResponseWriter, rel string) bool {
+	if projectMemoryRel(rel) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": ErrProjectMemoryReadOnly.Error()})
+		return false
+	}
+	if !filepath.IsLocal(rel) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid memory path"})
+		return false
+	}
+	if err := checkMemoryPath(s.sup.routerDir(), filepath.Join("memory", rel)); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+		return false
+	}
+	return true
+}
 
 // Collie's memory files, readable and editable from the web UI.
 
@@ -104,6 +155,9 @@ func (s *Server) superSaveMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rel := filepath.Clean(filepath.FromSlash(body.Path))
+	if !s.writableMemoryRel(w, rel) {
+		return
+	}
 	if !strings.HasSuffix(rel, ".md") || filepath.IsAbs(rel) || strings.HasPrefix(rel, "..") || rel == "messages.md" {
 		writeJSON(w, 400, map[string]any{"error": "只能改 memory/ 里的 .md 文件"})
 		return
@@ -131,6 +185,9 @@ func (s *Server) superDeleteMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rel := filepath.ToSlash(filepath.Clean(filepath.FromSlash(body.Path)))
+	if !s.writableMemoryRel(w, rel) {
+		return
+	}
 	if !strings.HasSuffix(rel, ".md") || strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, "..") ||
 		rel == "instructions.md" || rel == "notes/index.md" || rel == "messages.md" {
 		writeJSON(w, 400, map[string]any{"error": "核心预载文件不可删除，仅支持删除普通笔记或任务记录"})
