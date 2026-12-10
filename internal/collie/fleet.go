@@ -873,17 +873,41 @@ func liveApproval(screen string) *Approval {
 const maxBelowMenu = 4
 
 // PanesOnMachine lists panes on one machine ("" for local hub) with IDs
-// already suffixed by "@machine" for remote nodes.
+// already suffixed by "@machine" for remote nodes. Unlike Panes/fanOut, it
+// queries only the target machine and returns an error when that machine fails
+// or is offline so callers never mistake a transient timeout for an empty pane
+// list.
 func (h *Herdr) PanesOnMachine(ctx context.Context, machine string) ([]Pane, error) {
-	all, err := h.Panes(ctx)
+	mc, err := h.machine(machine)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]Pane, 0, len(all))
-	for _, p := range all {
-		if machineOf(p.ID) == machine {
-			out = append(out, p)
+	raw, err := mc.conn.call(ctx, "pane.list", nil)
+	if err != nil {
+		return nil, err
+	}
+	if machine != "" {
+		raw = suffixIDs(raw, machine)
+	}
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return nil, err
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(body["panes"], &items); err != nil || items == nil {
+		return nil, fmt.Errorf("pane.list response missing valid panes array")
+	}
+	out := make([]Pane, 0, len(items))
+	for _, it := range items {
+		var a map[string]any
+		if json.Unmarshal(it, &a) == nil && h.fixStatus(ctx, a) {
+			it, _ = json.Marshal(a)
 		}
+		var p Pane
+		if err := json.Unmarshal(it, &p); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
 	}
 	return out, nil
 }
