@@ -23,10 +23,14 @@ CREATE TABLE IF NOT EXISTS triggers (id TEXT PRIMARY KEY, n INTEGER NOT NULL, at
                                      status TEXT NOT NULL, source TEXT NOT NULL, thread TEXT NOT NULL, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS triggers_status ON triggers(status);
 CREATE INDEX IF NOT EXISTS triggers_thread ON triggers(thread, n);
+CREATE INDEX IF NOT EXISTS triggers_n ON triggers(n);
 CREATE TABLE IF NOT EXISTS threads  (id TEXT PRIMARY KEY, last_at INTEGER NOT NULL, data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS threads_last_at ON threads(last_at);
 CREATE TABLE IF NOT EXISTS workers  (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL, data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS workers_created_at ON workers(created_at);
 CREATE TABLE IF NOT EXISTS entries  (id TEXT PRIMARY KEY, n INTEGER NOT NULL, at INTEGER NOT NULL, thread TEXT NOT NULL, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS entries_thread_n ON entries(thread, n);
+CREATE INDEX IF NOT EXISTS entries_n ON entries(n);
 CREATE INDEX IF NOT EXISTS entries_client_id ON entries(json_extract(data,'$.client_id')) WHERE json_extract(data,'$.client_id') IS NOT NULL;
 CREATE TABLE IF NOT EXISTS timers   (id TEXT PRIMARY KEY, data TEXT NOT NULL);
 `
@@ -133,7 +137,7 @@ func loadState(db *sql.DB, home string) (*State, error) {
 	loadRows(db, `SELECT data FROM (SELECT data, n FROM entries ORDER BY n DESC LIMIT 600) ORDER BY n`, func(e *Entry) { st.Entries = append(st.Entries, e) })
 	loadRows(db, `SELECT data FROM threads ORDER BY last_at DESC LIMIT 500`, func(t *Thread) { st.Threads[t.ID] = t })
 	startsChanged := false
-	err = loadRows(db, `SELECT data FROM workers`, func(w *Worker) {
+	loadWorker := func(w *Worker) {
 		st.Workers[w.Name] = w
 		// v0.2.61 wrote Note only on failure. stop changed the status to gone
 		// but retained that diagnostic; a normal stop left Note empty.
@@ -160,7 +164,12 @@ func loadState(db *sql.DB, home string) (*State, error) {
 		}
 		st.recordWorkerStart(w, result, detail)
 		startsChanged = true
-	})
+	}
+	err = loadRows(db, `SELECT data FROM workers WHERE COALESCE(json_extract(data,'$.ended'), 0) = 0 ORDER BY created_at DESC`, loadWorker)
+	if err != nil {
+		return nil, err
+	}
+	err = loadRows(db, `SELECT data FROM workers WHERE json_extract(data,'$.ended') = 1 ORDER BY created_at DESC LIMIT ?`, loadWorker, keepEndedWorkers)
 	if err != nil {
 		return nil, err
 	}
@@ -177,64 +186,230 @@ func loadState(db *sql.DB, home string) (*State, error) {
 	return st, nil
 }
 
-// saveState upserts the in-memory working set in one transaction.
+// stateDelta describes which entities changed since the last flush.
+// When full is true, the entire in-memory working set is upserted.
+type stateDelta struct {
+	full          bool
+	triggers      map[string]bool
+	entries       map[string]bool
+	workers       map[string]bool
+	threads       map[string]bool
+	timers        map[string]bool
+	kv            map[string]bool
+	deletedTimers []string
+}
+
+func (d *stateDelta) empty() bool {
+	if d == nil {
+		return false
+	}
+	return !d.full &&
+		len(d.triggers) == 0 &&
+		len(d.entries) == 0 &&
+		len(d.workers) == 0 &&
+		len(d.threads) == 0 &&
+		len(d.timers) == 0 &&
+		len(d.kv) == 0 &&
+		len(d.deletedTimers) == 0
+}
+
+// saveState upserts the full in-memory working set in one transaction.
 func saveState(db *sql.DB, st *State, deletedTimers []string) error {
+	return saveStateDelta(db, st, &stateDelta{full: true, deletedTimers: deletedTimers})
+}
+
+// saveStateDelta incrementally upserts only dirty entities (or the full working
+// set when delta is nil or delta.full is true) in one transaction using prepared statements.
+func saveStateDelta(db *sql.DB, st *State, delta *stateDelta) error {
+	if delta == nil {
+		delta = &stateDelta{full: true}
+	}
+	if delta.empty() {
+		return nil
+	}
 	tx, err := db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	put := func(q string, args ...any) {
-		if err == nil {
-			_, err = tx.Exec(q, args...)
-		}
-	}
 	js := func(v any) string { b, _ := json.Marshal(v); return string(b) }
 
-	put(`INSERT INTO kv(k,v) VALUES('seq',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, strconv.Itoa(st.Seq))
-	put(`INSERT INTO kv(k,v) VALUES('settings',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, js(st.Settings))
-	put(upsertWorkerStarts, js(st.WorkerStarts))
-	put(`INSERT INTO kv(k,v) VALUES('policies',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, js(st.Policies))
-	dismissed := make([]string, 0, len(st.Dismissed))
-	for id, on := range st.Dismissed {
-		if on && id != "" {
-			dismissed = append(dismissed, id)
+	if delta.full || len(delta.kv) > 0 {
+		stmt, err := tx.Prepare(`INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`)
+		if err != nil {
+			return err
 		}
-	}
-	sort.Slice(dismissed, func(i, j int) bool {
-		ni, nj := idNum(dismissed[i]), idNum(dismissed[j])
-		if ni != nj {
-			return ni < nj
+		putKV := func(k, v string) error {
+			if !delta.full && !delta.kv[k] {
+				return nil
+			}
+			_, err := stmt.Exec(k, v)
+			return err
 		}
-		return dismissed[i] < dismissed[j]
-	})
-	put(`INSERT INTO kv(k,v) VALUES('dismissed',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, js(dismissed))
-	for _, t := range st.Triggers {
-		put(`INSERT INTO triggers(id,n,at,status,source,thread,data) VALUES(?,?,?,?,?,?,?)
-		     ON CONFLICT(id) DO UPDATE SET status=excluded.status, data=excluded.data`,
-			t.ID, idNum(t.ID), t.At.Unix(), t.Status, t.Source, t.Thread, js(t))
+		if err := putKV("seq", strconv.Itoa(st.Seq)); err != nil {
+			stmt.Close()
+			return err
+		}
+		if delta.full || delta.kv["settings"] {
+			if err := putKV("settings", js(st.Settings)); err != nil {
+				stmt.Close()
+				return err
+			}
+		}
+		if delta.full || delta.kv["worker_starts"] {
+			if err := putKV("worker_starts", js(st.WorkerStarts)); err != nil {
+				stmt.Close()
+				return err
+			}
+		}
+		if delta.full || delta.kv["policies"] {
+			if err := putKV("policies", js(st.Policies)); err != nil {
+				stmt.Close()
+				return err
+			}
+		}
+		if delta.full || delta.kv["dismissed"] {
+			dismissed := make([]string, 0, len(st.Dismissed))
+			for id, on := range st.Dismissed {
+				if on && id != "" {
+					dismissed = append(dismissed, id)
+				}
+			}
+			sort.Slice(dismissed, func(i, j int) bool {
+				ni, nj := idNum(dismissed[i]), idNum(dismissed[j])
+				if ni != nj {
+					return ni < nj
+				}
+				return dismissed[i] < dismissed[j]
+			})
+			if err := putKV("dismissed", js(dismissed)); err != nil {
+				stmt.Close()
+				return err
+			}
+		}
+		stmt.Close()
 	}
-	for _, th := range st.Threads {
-		put(`INSERT INTO threads(id,last_at,data) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET last_at=excluded.last_at, data=excluded.data`,
-			th.ID, th.LastAt.Unix(), js(th))
+
+	if delta.full || len(delta.triggers) > 0 {
+		stmt, err := tx.Prepare(`INSERT INTO triggers(id,n,at,status,source,thread,data) VALUES(?,?,?,?,?,?,?)
+		     ON CONFLICT(id) DO UPDATE SET status=excluded.status, data=excluded.data`)
+		if err != nil {
+			return err
+		}
+		for _, t := range st.Triggers {
+			if !delta.full && !delta.triggers[t.ID] {
+				continue
+			}
+			if _, err := stmt.Exec(t.ID, idNum(t.ID), t.At.Unix(), t.Status, t.Source, t.Thread, js(t)); err != nil {
+				stmt.Close()
+				return err
+			}
+		}
+		stmt.Close()
 	}
-	for _, w := range st.Workers {
-		put(`INSERT INTO workers(name,created_at,data) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET data=excluded.data`,
-			w.Name, w.CreatedAt.Unix(), js(w))
+
+	if delta.full || len(delta.threads) > 0 {
+		stmt, err := tx.Prepare(`INSERT INTO threads(id,last_at,data) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET last_at=excluded.last_at, data=excluded.data`)
+		if err != nil {
+			return err
+		}
+		if delta.full {
+			for _, th := range st.Threads {
+				if _, err := stmt.Exec(th.ID, th.LastAt.Unix(), js(th)); err != nil {
+					stmt.Close()
+					return err
+				}
+			}
+		} else {
+			for id := range delta.threads {
+				th := st.Threads[id]
+				if th == nil {
+					continue
+				}
+				if _, err := stmt.Exec(th.ID, th.LastAt.Unix(), js(th)); err != nil {
+					stmt.Close()
+					return err
+				}
+			}
+		}
+		stmt.Close()
 	}
-	for _, e := range st.Entries {
-		put(`INSERT INTO entries(id,n,at,thread,data) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data`,
-			e.ID, idNum(e.ID), e.At.Unix(), e.Thread, js(e))
+
+	if delta.full || len(delta.workers) > 0 {
+		stmt, err := tx.Prepare(`INSERT INTO workers(name,created_at,data) VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET data=excluded.data`)
+		if err != nil {
+			return err
+		}
+		if delta.full {
+			for _, w := range st.Workers {
+				if _, err := stmt.Exec(w.Name, w.CreatedAt.Unix(), js(w)); err != nil {
+					stmt.Close()
+					return err
+				}
+			}
+		} else {
+			for name := range delta.workers {
+				w := st.Workers[name]
+				if w == nil {
+					continue
+				}
+				if _, err := stmt.Exec(w.Name, w.CreatedAt.Unix(), js(w)); err != nil {
+					stmt.Close()
+					return err
+				}
+			}
+		}
+		stmt.Close()
 	}
-	for _, t := range st.Timers {
-		put(`INSERT INTO timers(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data`, t.ID, js(t))
+
+	if delta.full || len(delta.entries) > 0 {
+		stmt, err := tx.Prepare(`INSERT INTO entries(id,n,at,thread,data) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data`)
+		if err != nil {
+			return err
+		}
+		for _, e := range st.Entries {
+			if !delta.full && !delta.entries[e.ID] {
+				continue
+			}
+			if _, err := stmt.Exec(e.ID, idNum(e.ID), e.At.Unix(), e.Thread, js(e)); err != nil {
+				stmt.Close()
+				return err
+			}
+		}
+		stmt.Close()
 	}
-	for _, id := range deletedTimers {
-		put(`DELETE FROM timers WHERE id=?`, id)
+
+	if delta.full || len(delta.timers) > 0 {
+		stmt, err := tx.Prepare(`INSERT INTO timers(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data`)
+		if err != nil {
+			return err
+		}
+		for _, t := range st.Timers {
+			if !delta.full && !delta.timers[t.ID] {
+				continue
+			}
+			if _, err := stmt.Exec(t.ID, js(t)); err != nil {
+				stmt.Close()
+				return err
+			}
+		}
+		stmt.Close()
 	}
-	if err != nil {
-		return err
+
+	if len(delta.deletedTimers) > 0 {
+		stmt, err := tx.Prepare(`DELETE FROM timers WHERE id=?`)
+		if err != nil {
+			return err
+		}
+		for _, id := range delta.deletedTimers {
+			if _, err := stmt.Exec(id); err != nil {
+				stmt.Close()
+				return err
+			}
+		}
+		stmt.Close()
 	}
+
 	return tx.Commit()
 }
 

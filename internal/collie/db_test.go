@@ -1,6 +1,7 @@
 package collie
 
 import (
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -44,3 +45,210 @@ func TestStateRoundTrip(t *testing.T) {
 		t.Fatalf("deleted timer came back")
 	}
 }
+
+func TestSchemaIndexesExist(t *testing.T) {
+	db, err := openDB(filepath.Join(t.TempDir(), "herd.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	rows, err := db.Query(`SELECT name FROM sqlite_master WHERE type='index'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	have := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		have[name] = true
+	}
+	for _, want := range []string{"triggers_n", "entries_n", "threads_last_at", "workers_created_at"} {
+		if !have[want] {
+			t.Fatalf("missing index %q (have: %v)", want, have)
+		}
+	}
+}
+
+func TestIncrementalSaveStateDelta(t *testing.T) {
+	db, err := openDB(filepath.Join(t.TempDir(), "herd.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Now().Truncate(time.Second)
+
+	st := defaultState("/home/x")
+	st.Seq = 10
+	st.Triggers = []*Trigger{
+		{ID: "t1", Source: "chat", Thread: mainThread, Text: "old1", At: now, Status: "queued"},
+		{ID: "t2", Source: "chat", Thread: mainThread, Text: "old2", At: now, Status: "queued"},
+	}
+	st.Entries = []*Entry{
+		{ID: "e1", Role: "user", Thread: mainThread, Text: "u1", At: now},
+		{ID: "e2", Role: "collie", Thread: mainThread, Text: "c1", At: now},
+	}
+	st.Workers["w1"] = &Worker{Name: "w1", Kind: "claude", CreatedAt: now, Status: "working"}
+	st.Workers["w2"] = &Worker{Name: "w2", Kind: "codex", CreatedAt: now, Status: "working"}
+	st.Threads[mainThread] = &Thread{ID: mainThread, LastAt: now}
+	if err := saveState(db, st, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutate both w1 and w2 in memory, but only mark w1 dirty in delta.
+	st.Workers["w1"].Status = "done"
+	st.Workers["w2"].Status = "failed"
+	st.Triggers[0].Status = "delivered"
+	st.Triggers[1].Status = "ignored"
+	st.Entries[0].Text = "u1-edited"
+	st.Entries[1].Text = "c1-edited"
+	st.Seq = 11
+
+	delta := &stateDelta{
+		workers:  map[string]bool{"w1": true},
+		triggers: map[string]bool{"t1": true},
+		entries:  map[string]bool{"e1": true},
+		kv:       map[string]bool{"seq": true},
+	}
+	if err := saveStateDelta(db, st, delta); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := loadState(db, "/home/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Seq != 11 {
+		t.Fatalf("seq=%d, want 11", got.Seq)
+	}
+	if got.Workers["w1"].Status != "done" {
+		t.Fatalf("dirty worker w1 status=%q, want done", got.Workers["w1"].Status)
+	}
+	if got.Workers["w2"].Status != "working" {
+		t.Fatalf("clean worker w2 status=%q, want working (should not be overwritten)", got.Workers["w2"].Status)
+	}
+	if got.trigger("t1").Status != "delivered" {
+		t.Fatalf("dirty trigger t1 status=%q, want delivered", got.trigger("t1").Status)
+	}
+	if got.trigger("t2").Status != "queued" {
+		t.Fatalf("clean trigger t2 status=%q, want queued", got.trigger("t2").Status)
+	}
+	if got.Entries[0].Text != "u1-edited" || got.Entries[1].Text != "c1" {
+		t.Fatalf("entries mismatch: got %q and %q", got.Entries[0].Text, got.Entries[1].Text)
+	}
+
+	// Verify Super granular flush persists addEntryLocked without full dirty.
+	sp := &Super{db: db, st: got, subs: map[chan struct{}]bool{}}
+	sp.mu.Lock()
+	sp.addEntryLocked("collie", mainThread, "hello", "", "")
+	if sp.dirtyFull {
+		sp.mu.Unlock()
+		t.Fatalf("addEntryLocked should not set dirtyFull")
+	}
+	sp.mu.Unlock()
+	if err := sp.flush(); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := loadState(db, "/home/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloaded.Entries) != 3 || reloaded.Entries[2].Text != "hello" {
+		t.Fatalf("reloaded entries=%d, want 3 with last 'hello'", len(reloaded.Entries))
+	}
+}
+
+func TestTrimAndLoadBoundedWorkersAndDismissed(t *testing.T) {
+	db, err := openDB(filepath.Join(t.TempDir(), "herd.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	base := time.Now().Add(-200 * time.Minute).Truncate(time.Second)
+	st := defaultState("/home/x")
+
+	// 5 active workers (even older than ended ones) + 100 ended workers.
+	for i := 0; i < 5; i++ {
+		name := fmt.Sprintf("active-%02d", i)
+		st.Workers[name] = &Worker{
+			Name:      name,
+			Kind:      "claude",
+			CreatedAt: base.Add(time.Duration(i) * time.Second),
+			Status:    "working",
+			Ended:     false,
+		}
+	}
+	for i := 0; i < 100; i++ {
+		name := fmt.Sprintf("ended-%03d", i)
+		st.Workers[name] = &Worker{
+			Name:      name,
+			Kind:      "claude",
+			CreatedAt: base.Add(time.Duration(10+i) * time.Minute),
+			Status:    "gone",
+			Ended:     true,
+		}
+	}
+	// 1200 dismissed IDs out of order.
+	for i := 1200; i >= 1; i-- {
+		st.Dismissed[fmt.Sprintf("e%d", i)] = true
+	}
+
+	if err := saveState(db, st, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Trim in-memory working set.
+	st.trim()
+	if len(st.Workers) != 5+keepEndedWorkers {
+		t.Fatalf("after trim: workers=%d, want %d", len(st.Workers), 5+keepEndedWorkers)
+	}
+	for i := 0; i < 5; i++ {
+		if st.Workers[fmt.Sprintf("active-%02d", i)] == nil {
+			t.Fatalf("active worker active-%02d was trimmed", i)
+		}
+	}
+	if st.Workers["ended-000"] != nil || st.Workers["ended-019"] != nil {
+		t.Fatalf("oldest ended workers should have been trimmed from memory")
+	}
+	if st.Workers["ended-020"] == nil || st.Workers["ended-099"] == nil {
+		t.Fatalf("newest %d ended workers should remain in memory", keepEndedWorkers)
+	}
+	if len(st.Dismissed) != 1000 {
+		t.Fatalf("after trim: dismissed=%d, want 1000", len(st.Dismissed))
+	}
+	if st.Dismissed["e1"] || st.Dismissed["e200"] {
+		t.Fatalf("oldest dismissed IDs should be evicted")
+	}
+	if !st.Dismissed["e201"] || !st.Dismissed["e1200"] {
+		t.Fatalf("newest 1000 dismissed IDs should be retained")
+	}
+
+	// All 105 workers stay in SQLite, while loadState loads all 5 active + 80 newest ended.
+	var totalInDB int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM workers`).Scan(&totalInDB); err != nil {
+		t.Fatal(err)
+	}
+	if totalInDB != 105 {
+		t.Fatalf("workers in DB=%d, want 105", totalInDB)
+	}
+	loaded, err := loadState(db, "/home/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.Workers) != 5+keepEndedWorkers {
+		t.Fatalf("loaded workers=%d, want %d", len(loaded.Workers), 5+keepEndedWorkers)
+	}
+	for i := 0; i < 5; i++ {
+		if loaded.Workers[fmt.Sprintf("active-%02d", i)] == nil {
+			t.Fatalf("loaded missing active worker active-%02d", i)
+		}
+	}
+	if loaded.Workers["ended-099"] == nil || loaded.Workers["ended-000"] != nil {
+		t.Fatalf("loadState should keep newest ended workers and skip oldest")
+	}
+}
+

@@ -2,6 +2,7 @@ package collie
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -223,6 +224,19 @@ func (st *State) nextID(prefix string) string {
 	return prefix + strconv.Itoa(st.Seq)
 }
 
+const keepEndedWorkers = 80
+
+func workerRecency(w *Worker) time.Time {
+	t := w.CreatedAt
+	if w.ReportAt.After(t) {
+		t = w.ReportAt
+	}
+	if w.IdleSince != nil && w.IdleSince.After(t) {
+		t = *w.IdleSince
+	}
+	return t
+}
+
 func (st *State) trim() {
 	const keepTriggers, keepEntries = 600, 600
 	if n := len(st.Triggers); n > keepTriggers {
@@ -236,19 +250,39 @@ func (st *State) trim() {
 			th.Triggers = append([]string(nil), th.Triggers[n-60:]...)
 		}
 	}
+	if len(st.Workers) > keepEndedWorkers {
+		ended := make([]*Worker, 0, len(st.Workers))
+		for _, w := range st.Workers {
+			if w != nil && w.Ended {
+				ended = append(ended, w)
+			}
+		}
+		if len(ended) > keepEndedWorkers {
+			sort.Slice(ended, func(i, j int) bool {
+				ti, tj := workerRecency(ended[i]), workerRecency(ended[j])
+				if !ti.Equal(tj) {
+					return ti.Before(tj)
+				}
+				return ended[i].Name < ended[j].Name
+			})
+			for _, w := range ended[:len(ended)-keepEndedWorkers] {
+				delete(st.Workers, w.Name)
+			}
+		}
+	}
 	const keepDismissed = 1000
 	if len(st.Dismissed) > keepDismissed {
 		ids := make([]string, 0, len(st.Dismissed))
 		for id := range st.Dismissed {
 			ids = append(ids, id)
 		}
-		for i := 0; i < len(ids)-1; i++ {
-			for j := i + 1; j < len(ids); j++ {
-				if idNum(ids[i]) > idNum(ids[j]) {
-					ids[i], ids[j] = ids[j], ids[i]
-				}
+		sort.Slice(ids, func(i, j int) bool {
+			ni, nj := idNum(ids[i]), idNum(ids[j])
+			if ni != nj {
+				return ni < nj
 			}
-		}
+			return ids[i] < ids[j]
+		})
 		keep := make(map[string]bool, keepDismissed)
 		for _, id := range ids[len(ids)-keepDismissed:] {
 			keep[id] = true

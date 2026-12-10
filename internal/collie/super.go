@@ -33,6 +33,13 @@ type Super struct {
 	mu            sync.Mutex
 	st            *State
 	dirty         bool
+	dirtyFull     bool
+	dirtyTriggers map[string]bool
+	dirtyEntries  map[string]bool
+	dirtyWorkers  map[string]bool
+	dirtyThreads  map[string]bool
+	dirtyTimers   map[string]bool
+	dirtyKV       map[string]bool
 	deletedTimers []string
 	subs          map[chan struct{}]bool
 
@@ -144,7 +151,107 @@ func newSuper(s *Server, dir string) (*Super, error) {
 
 func (sp *Super) changed() {
 	sp.dirty = true
+	sp.dirtyFull = true
 	sp.wakeSubscribersLocked()
+}
+
+func (sp *Super) markTriggerDirtyLocked(id string) {
+	if id == "" {
+		return
+	}
+	if sp.dirtyTriggers == nil {
+		sp.dirtyTriggers = map[string]bool{}
+	}
+	sp.dirtyTriggers[id] = true
+	sp.dirty = true
+}
+
+func (sp *Super) markEntryDirtyLocked(id string) {
+	if id == "" {
+		return
+	}
+	if sp.dirtyEntries == nil {
+		sp.dirtyEntries = map[string]bool{}
+	}
+	sp.dirtyEntries[id] = true
+	sp.dirty = true
+}
+
+func (sp *Super) markWorkerDirtyLocked(name string) {
+	if name == "" {
+		return
+	}
+	if sp.dirtyWorkers == nil {
+		sp.dirtyWorkers = map[string]bool{}
+	}
+	sp.dirtyWorkers[name] = true
+	sp.dirty = true
+}
+
+func (sp *Super) markThreadDirtyLocked(id string) {
+	if id == "" {
+		return
+	}
+	if sp.dirtyThreads == nil {
+		sp.dirtyThreads = map[string]bool{}
+	}
+	sp.dirtyThreads[id] = true
+	sp.dirty = true
+}
+
+func (sp *Super) markTimerDirtyLocked(id string) {
+	if id == "" {
+		return
+	}
+	if sp.dirtyTimers == nil {
+		sp.dirtyTimers = map[string]bool{}
+	}
+	sp.dirtyTimers[id] = true
+	sp.dirty = true
+}
+
+func (sp *Super) markKVDirtyLocked(keys ...string) {
+	if len(keys) == 0 {
+		return
+	}
+	if sp.dirtyKV == nil {
+		sp.dirtyKV = map[string]bool{}
+	}
+	for _, k := range keys {
+		if k != "" {
+			sp.dirtyKV[k] = true
+		}
+	}
+	sp.dirty = true
+}
+
+func (sp *Super) buildDeltaLocked() *stateDelta {
+	d := &stateDelta{
+		full:          sp.dirtyFull,
+		triggers:      sp.dirtyTriggers,
+		entries:       sp.dirtyEntries,
+		workers:       sp.dirtyWorkers,
+		threads:       sp.dirtyThreads,
+		timers:        sp.dirtyTimers,
+		kv:            sp.dirtyKV,
+		deletedTimers: sp.deletedTimers,
+	}
+	if d.empty() {
+		d.full = true
+	}
+	return d
+}
+
+func (sp *Super) clearDirtyLocked() {
+	sp.dirty = false
+	sp.dirtyFull = false
+	sp.dirtyTriggers = nil
+	sp.dirtyEntries = nil
+	sp.dirtyWorkers = nil
+	sp.dirtyThreads = nil
+	sp.dirtyTimers = nil
+	sp.dirtyKV = nil
+	sp.deletedTimers = nil
 }
 
 func (sp *Super) wakeSubscribersLocked() {
@@ -325,12 +432,12 @@ func (sp *Super) flush() error {
 }
 
 func (sp *Super) saveLocked() error {
-	if err := saveState(sp.db, sp.st, sp.deletedTimers); err != nil {
+	if err := saveStateDelta(sp.db, sp.st, sp.buildDeltaLocked()); err != nil {
 		log.Printf("save state: %v", err)
 		return err
 	}
 	sp.st.trim() // history beyond the working set stays in SQLite
-	sp.dirty, sp.deletedTimers = false, nil
+	sp.clearDirtyLocked()
 	return nil
 }
 
@@ -355,7 +462,9 @@ func (sp *Super) addEntryFullLocked(role, thread, text, ref, tone string, re *Qu
 	if role == "collie" || tone == "blocked" || tone == "error" {
 		sp.queueNotifyEntryLocked(e.ID, role, text, tone, re, check, opts...)
 	}
-	sp.changed()
+	sp.markEntryDirtyLocked(e.ID)
+	sp.markKVDirtyLocked("seq")
+	sp.wakeSubscribersLocked()
 	return e
 }
 
@@ -460,7 +569,10 @@ func (sp *Super) ingestLocked(source, thread, from, text, key, target, ref strin
 	th := sp.threadLocked(thread)
 	th.LastAt = t.At
 	th.Triggers = append(th.Triggers, t.ID)
-	sp.changed()
+	sp.markTriggerDirtyLocked(t.ID)
+	sp.markThreadDirtyLocked(th.ID)
+	sp.markKVDirtyLocked("seq")
+	sp.wakeSubscribersLocked()
 	return t
 }
 
@@ -680,7 +792,8 @@ func (sp *Super) reconcileWorkerConnections() {
 			continue
 		}
 		w.MachineOffline = offline
-		sp.changed()
+		sp.markWorkerDirtyLocked(w.Name)
+		sp.wakeSubscribersLocked()
 		if !offline {
 			continue
 		}
@@ -735,6 +848,7 @@ func (sp *Super) tick(parent context.Context) {
 			at := now
 			t.LastRun = &at
 			t.advance(now)
+			sp.markTimerDirtyLocked(t.ID)
 			sp.ingestLocked("timer", t.Thread, t.ID, t.Text, "", t.Target, t.ID)
 		}
 	}
@@ -755,9 +869,9 @@ func (sp *Super) tick(parent context.Context) {
 		if w.Ended {
 			if a, ok := live[w.Name]; ok && w.Status == "gone" && w.PaneID != "" && a.Pane == w.PaneID {
 				w.Ended, w.Status = false, w.observedStatus(a.Status)
+				sp.markWorkerDirtyLocked(w.Name)
 				sp.ingestLocked("worker", w.Thread, w.Name, fmt.Sprintf("worker %s is back: herdr restored its pane (status %s).", w.Name, a.Status), "", "", w.Name)
 				sp.addEntryLocked("event", w.Thread, w.Name+" 回来了（herdr 恢复了它的窗格）", w.Name, "info")
-				sp.changed()
 			}
 			continue
 		}
@@ -792,15 +906,16 @@ func (sp *Super) tick(parent context.Context) {
 				delete(sp.noAgent, w.Name)
 				delete(sp.workerAskedAt, w.Name)
 				w.Ended, w.Status = true, "gone"
+				sp.markWorkerDirtyLocked(w.Name)
 				for _, t := range sp.st.Triggers {
 					if t.Status == "queued" && len(t.Targets) == 1 && t.Targets[0] == w.Name && t.Source == "system" {
 						t.Status = "ignored"
+						sp.markTriggerDirtyLocked(t.ID)
 					}
 				}
 				// Its old pane/workspace IDs may already belong to another user.
 				sp.ingestLocked("worker", w.Thread, w.Name, fmt.Sprintf("worker %s exited (its herdr pane is gone).", w.Name), "", "", w.Name)
 				sp.addEntryLocked("event", w.Thread, w.Name+" 已退出", w.Name, "info")
-				sp.changed()
 			}
 			continue
 		}
@@ -817,7 +932,7 @@ func (sp *Super) tick(parent context.Context) {
 		delete(sp.noAgent, w.Name)
 		if a.Session != "" && a.Session != w.Session {
 			w.Session = a.Session
-			sp.dirty = true
+			sp.markWorkerDirtyLocked(w.Name)
 			if sp.s != nil && (w.SpawnedFresh || w.CreatedBy == "" || w.CreatedBy == routerName || w.CreatedBy == "collie") {
 				wKind, wMach, wSess, wPane := w.Kind, w.Machine, a.Session, w.PaneID
 				go sp.s.markCollieWorkerSession(wKind, wMach, wSess, prefixKey("p:", wPane))
@@ -829,12 +944,14 @@ func (sp *Super) tick(parent context.Context) {
 				delete(sp.workerRetryInFlight, w.Name)
 				w.Status = "working"
 				w.IdleSince = nil
-				sp.changed()
+				sp.markWorkerDirtyLocked(w.Name)
+				sp.wakeSubscribersLocked()
 			} else if a.Status == "blocked" {
 				sp.cancelWorkerRetryLocked(w.Name)
 				w.Status = "blocked"
 				w.PaneID = a.Pane
-				sp.changed()
+				sp.markWorkerDirtyLocked(w.Name)
+				sp.wakeSubscribersLocked()
 				fin = append(fin, finished{w: w, blocked: true})
 			} else if sent := sp.workerRetrySentAt[w.Name]; !sent.IsZero() && (a.Status == "done" || a.Status == "idle") && now.Sub(sent) >= 2*time.Second {
 				delete(sp.workerRetryInFlight, w.Name)
@@ -851,11 +968,13 @@ func (sp *Super) tick(parent context.Context) {
 				w.LastError = ""
 				w.RetryCount = 0
 				w.IdleSince = nil
-				sp.changed()
+				sp.markWorkerDirtyLocked(w.Name)
+				sp.wakeSubscribersLocked()
 			} else if a.Status == "blocked" {
 				w.Status = "blocked"
 				w.PaneID = a.Pane
-				sp.changed()
+				sp.markWorkerDirtyLocked(w.Name)
+				sp.wakeSubscribersLocked()
 				fin = append(fin, finished{w: w, blocked: true})
 			}
 			continue
@@ -868,13 +987,15 @@ func (sp *Super) tick(parent context.Context) {
 			t := now
 			w.IdleSince = &t
 			delete(sp.workerAskedAt, w.Name)
-			sp.changed()
+			sp.markWorkerDirtyLocked(w.Name)
+			sp.wakeSubscribersLocked()
 			continue
 		}
 		if w.FirstTurn == "delivered" && (a.Status == "done" || a.Status == "idle") {
 			if w.PaneID != a.Pane || w.Status != "waiting" {
 				w.PaneID, w.Status = a.Pane, "waiting"
-				sp.changed()
+				sp.markWorkerDirtyLocked(w.Name)
+				sp.wakeSubscribersLocked()
 			}
 			fin = append(fin, finished{w: w})
 			continue
@@ -900,7 +1021,8 @@ func (sp *Super) tick(parent context.Context) {
 				w.IdleSince = nil
 				sp.touchWorkerActivityLocked(w.Name, now, true)
 			}
-			sp.changed()
+			sp.markWorkerDirtyLocked(w.Name)
+			sp.wakeSubscribersLocked()
 			switch {
 			case a.Status == "blocked":
 				fin = append(fin, finished{w: w, blocked: true})
@@ -991,11 +1113,12 @@ func (sp *Super) tick(parent context.Context) {
 					if _, exists := deliveries[routerName]; !exists || !slices.Contains(deliveries[routerName], t) {
 						deliveries[routerName] = append(deliveries[routerName], t)
 					}
+					sp.markTriggerDirtyLocked(t.ID)
 					requeued++
 				}
 			}
 			if requeued > 0 {
-				sp.changed()
+				sp.wakeSubscribersLocked()
 			}
 		}
 		sp.routerAskedAt = time.Time{}
@@ -1021,13 +1144,15 @@ func (sp *Super) tick(parent context.Context) {
 			delete(sp.noAgent, w.Name)
 			delete(sp.workerAskedAt, w.Name)
 			w.Ended, w.Status, w.PaneID = true, "failed", nc.a.Pane
+			sp.markWorkerDirtyLocked(w.Name)
 			for _, t := range sp.st.Triggers {
 				if t.Status == "queued" && len(t.Targets) == 1 && t.Targets[0] == w.Name {
 					t.Status = "ignored"
+					sp.markTriggerDirtyLocked(t.ID)
 				}
 			}
 			dead = append(dead, w)
-			sp.changed()
+			sp.wakeSubscribersLocked()
 		}
 		sp.mu.Unlock()
 	}
@@ -1219,11 +1344,13 @@ func (sp *Super) rerouteToRouter(target string, list []*Trigger, answered map[st
 	for _, t := range list {
 		if t.Source == "system" && t.From == routerName && len(t.Targets) == 1 && t.Targets[0] == target {
 			t.Status = "ignored"
+			sp.markTriggerDirtyLocked(t.ID)
 			continue
 		}
 		t.Targets = replace(t.Targets, target, routerName)
+		sp.markTriggerDirtyLocked(t.ID)
 	}
-	sp.changed()
+	sp.wakeSubscribersLocked()
 }
 
 func replace(list []string, from, to string) []string {
@@ -1354,6 +1481,7 @@ func (sp *Super) deliver(ctx context.Context, target, pane string, list []*Trigg
 	} else {
 		if w := sp.st.Workers[target]; w != nil && w.FirstTurn == "queued" {
 			w.FirstTurn = "delivered"
+			sp.markWorkerDirtyLocked(w.Name)
 		}
 		sp.workerAskedAt[target] = time.Now()
 	}
@@ -1362,8 +1490,9 @@ func (sp *Super) deliver(ctx context.Context, target, pane string, list []*Trigg
 		if len(t.Targets) == 0 {
 			t.Status = "delivered"
 		}
+		sp.markTriggerDirtyLocked(t.ID)
 	}
-	sp.changed()
+	sp.wakeSubscribersLocked()
 }
 
 func remove(list []string, v string) []string {
@@ -1411,6 +1540,8 @@ func (sp *Super) workerDead(ctx context.Context, w *Worker) {
 	if why != "" {
 		w.Note = why
 	}
+	sp.markWorkerDirtyLocked(w.Name)
+	sp.markKVDirtyLocked("worker_starts")
 	sp.ingestLocked("worker", w.Thread, w.Name, fmt.Sprintf(
 		"worker %s failed: %s isn't running in its pane (it never started, or exited early). Last lines on its screen:\n%s\nFix the cause (pass `--arg` flags to `collie spawn`, switch to another agent on that computer, or use `collie exec --machine %s` if no agent CLI on that computer can start) or tell the human.",
 		w.Name, w.Kind, tail, firstNonEmpty(w.Machine, "hub")), "", "", w.Name)
@@ -1419,7 +1550,6 @@ func (sp *Super) workerDead(ctx context.Context, w *Worker) {
 		msg += "：" + why
 	}
 	sp.addEntryLocked("event", w.Thread, msg, w.Name, "error")
-	sp.changed()
 }
 
 func firstNonEmpty(a, b string) string {
@@ -1516,7 +1646,9 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked, fromWork
 		sp.cancelWorkerRetryLocked(w.Name)
 		if w.FirstTurn != "" {
 			sp.st.recordWorkerStart(w, "blocked", "")
+			sp.markKVDirtyLocked("worker_starts")
 		}
+		sp.markWorkerDirtyLocked(w.Name)
 		sp.ingestLocked("worker", w.Thread, w.Name,
 			fmt.Sprintf("worker %s is BLOCKED on a dialog in its terminal (the human also sees it as a card in chat). Screen:\n%s%s\nIf the answer follows from what the human asked, or is routine, answer it yourself: `collie answer %s <choice>`. Leave it to the human only when it is theirs to decide (see ROUTER.md).", w.Name, summary, choices, w.Name), "", "", w.Name)
 		sp.addEntryLocked("event", w.Thread, w.Name+" 等你确认", w.Name, "blocked")
@@ -1536,7 +1668,8 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked, fromWork
 			w.IdleSince = nil
 			log.Printf("worker %s: transient API error (%d/%d), auto-retrying in %s: %s", w.Name, w.RetryCount, len(waits), wait, apiErr.Message)
 			sp.scheduleWorkerRetryLocked(w.Name, wait, apiErr.Message)
-			sp.changed()
+			sp.markWorkerDirtyLocked(w.Name)
+			sp.wakeSubscribersLocked()
 			return
 		}
 		sp.failWorkerAPIErrorLocked(w, apiErr.Message, summary, w.RetryCount)
@@ -1547,7 +1680,8 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked, fromWork
 		w.Status = "waiting"
 		w.IdleSince = nil
 		sp.workerBgCheckAt[w.Name] = time.Now()
-		sp.changed()
+		sp.markWorkerDirtyLocked(w.Name)
+		sp.wakeSubscribersLocked()
 		return
 	}
 	if fromWaiting {
@@ -1556,7 +1690,8 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked, fromWork
 			w.Status = "done"
 			now := time.Now()
 			w.IdleSince = &now
-			sp.changed()
+			sp.markWorkerDirtyLocked(w.Name)
+			sp.wakeSubscribersLocked()
 			return
 		}
 	}
@@ -1567,6 +1702,7 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked, fromWork
 		w.FirstTurn, w.Status = "", "done"
 		delete(sp.workerAskedAt, w.Name)
 		sp.st.recordWorkerStart(w, "replied", "")
+		sp.markKVDirtyLocked("worker_starts")
 	} else {
 		w.Status = "done"
 	}
@@ -1574,6 +1710,7 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked, fromWork
 	w.IdleSince = &now
 	w.LastError = ""
 	w.RetryCount = 0
+	sp.markWorkerDirtyLocked(w.Name)
 	sp.cancelWorkerRetryLocked(w.Name)
 	sp.ingestLocked("worker", w.Thread, w.Name,
 		fmt.Sprintf("worker %s finished a turn. Last message:\n%s", w.Name, summary), "", "", w.Name)
