@@ -1,0 +1,168 @@
+package collie
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+// Scope keys for caller-initiated actions must include the caller's namespace
+// and request ID. Report uses its wire identity (attempt ID, event ID) instead.
+func (l *TaskLedger) Dispatch(key string, d DispatchContractV1) (TaskReceipt, error) {
+	c := ledgerCommand{receiptKind: dispatchAccepted, eventKind: "dispatched", taskID: d.TaskID}
+	return l.apply(key, c, d, func(m *ledgerMutation) error {
+		if d.ContractVersion != 1 || strings.TrimSpace(d.TaskID) == "" || d.ParentTaskID == d.TaskID || strings.TrimSpace(d.ThreadID) == "" || strings.TrimSpace(d.Goal) == "" {
+			return fmt.Errorf("%w: dispatch requires a v1 contract, task, thread and goal", ErrTaskTransition)
+		}
+		m.task = Task{DispatchContractV1: d, ScheduleState: ScheduleQueued, ReviewState: ReviewPending}
+		_, err := m.tx.Exec(`WITH input(j) AS (VALUES (?))
+ INSERT INTO tasks(task_id,parent_task_id,thread_id,project_id,role,contract_version,goal,scope,acceptance,permission_ceiling,schedule_state,review_state,created_at,updated_at)
+ SELECT ?,?,?,?,?,?,?,j->'scope',j->'acceptance',j->'permission_ceiling','queued','pending',?,? FROM input`,
+			string(m.payload), d.TaskID, d.ParentTaskID, d.ThreadID, d.ProjectID, d.Role, d.ContractVersion, d.Goal, m.now, m.now)
+		return err
+	})
+}
+
+// StartAttempt allocates the next sequence number under the receipt write
+// lock. A retry supersedes unfinished execution and retires its request cards.
+func (l *TaskLedger) StartAttempt(key string, a AttemptSpec) (TaskReceipt, error) {
+	c := ledgerCommand{receiptKind: dispatchAccepted, eventKind: "attempt_started", taskID: a.TaskID, attemptID: a.AttemptID}
+	return l.apply(key, c, a, func(m *ledgerMutation) error {
+		if a.AttemptID == "" || m.task.ScheduleState == ScheduleTerminal {
+			return ErrTaskTransition
+		}
+		if m.currentAttempt(m.task.LatestAttemptID) {
+			if err := m.cancelRequests(); err != nil {
+				return err
+			}
+			if _, err := m.tx.Exec(`UPDATE task_attempts SET status='superseded',ended_at=? WHERE attempt_id=?`, m.now, m.task.LatestAttemptID); err != nil {
+				return err
+			}
+		}
+		_, err := m.tx.Exec(`INSERT INTO task_attempts(attempt_id,task_id,seq,machine,engine,requested_model,effort,worker_name,status,started_at)
+ SELECT ?,?,COALESCE(MAX(seq),0)+1,?,?,?,?,?,'starting',? FROM task_attempts WHERE task_id=?`,
+			a.AttemptID, a.TaskID, a.Machine, a.Engine, a.RequestedModel, a.Effort, a.WorkerName, m.now, a.TaskID)
+		if err != nil {
+			return err
+		}
+		m.task.LatestAttemptID = a.AttemptID
+		m.task.ScheduleState, m.task.ReviewState = ScheduleStarting, ReviewPending
+		return nil
+	})
+}
+
+func (l *TaskLedger) RecordNodeReceipt(key string, n NodeReceipt) (TaskReceipt, error) {
+	c := ledgerCommand{receiptKind: nodeReceived, eventKind: "node_receipt", taskID: n.TaskID, attemptID: n.AttemptID}
+	return l.apply(key, c, n, func(m *ledgerMutation) error {
+		if !m.currentAttempt(n.AttemptID) || (n.AckState != "confirmed" && n.AckState != "unconfirmed") {
+			return ErrTaskTransition
+		}
+		r, err := m.tx.Exec(`UPDATE task_attempts SET ack_state=?,status=CASE WHEN ?='confirmed' THEN 'running' ELSE status END,
+ actual_model=?,pane_id=?,native_session_id=?,instance_epoch=?
+ WHERE attempt_id=? AND ack_state!='confirmed' AND ack_state!=?`, n.AckState, n.AckState, n.ActualModel, n.PaneID, n.NativeSessionID, n.InstanceEpoch, n.AttemptID, n.AckState)
+		if err != nil {
+			return err
+		}
+		count, err := r.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if count != 1 {
+			return ErrTaskTransition
+		}
+		return m.refreshSchedule()
+	})
+}
+
+// Seq orders reports within an attempt. Superseded, finished and out-of-order
+// reports retain their original payload for audit without waking the thread.
+func (l *TaskLedger) Report(p ReportPayloadV1) (TaskReceipt, error) {
+	pair, err := json.Marshal([2]string{p.AttemptID, p.EventID})
+	if err != nil {
+		return TaskReceipt{}, err
+	}
+	key := "report/" + string(pair)
+	c := ledgerCommand{receiptKind: reportAccepted, eventKind: "report_" + p.Kind, taskID: p.TaskID, attemptID: p.AttemptID, eventID: p.EventID, seq: p.Seq}
+	return l.apply(key, c, p, func(m *ledgerMutation) error {
+		if p.EventID == "" || p.Seq < 1 || (p.Kind != "progress" && p.Kind != "result") {
+			return ErrTaskTransition
+		}
+		a, err := readAttempt(m.tx, p.AttemptID)
+		if err != nil {
+			return err
+		}
+		if a.TaskID != p.TaskID {
+			return ErrTaskTransition
+		}
+		if !m.currentAttempt(p.AttemptID) {
+			m.auditOnly = true
+			return nil
+		}
+		var newerOrEqual bool
+		if err = m.tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM task_events WHERE attempt_id=? AND seq>=? AND audit_only=0)`, p.AttemptID, p.Seq).Scan(&newerOrEqual); err != nil {
+			return err
+		}
+		if newerOrEqual {
+			m.auditOnly = true
+			return nil
+		}
+		if p.Kind == "progress" {
+			if _, err = m.tx.Exec(`UPDATE task_attempts SET status='running' WHERE attempt_id=?`, p.AttemptID); err != nil {
+				return err
+			}
+			return m.refreshSchedule()
+		}
+		if err = m.cancelRequests(); err != nil {
+			return err
+		}
+		m.task.ScheduleState, m.task.ReviewState = ScheduleTerminal, ReviewSubmitted
+		_, err = m.tx.Exec(`UPDATE task_attempts SET status='completed',ended_at=? WHERE attempt_id=?`, m.now, p.AttemptID)
+		return err
+	})
+}
+
+type TaskReview struct {
+	TaskID    string      `json:"task_id"`
+	AttemptID string      `json:"attempt_id"`
+	Decision  ReviewState `json:"decision"`
+}
+
+func (l *TaskLedger) Review(key string, r TaskReview) (TaskReceipt, error) {
+	c := ledgerCommand{receiptKind: reviewAccepted, eventKind: "reviewed", taskID: r.TaskID, attemptID: r.AttemptID}
+	return l.apply(key, c, r, func(m *ledgerMutation) error {
+		if r.AttemptID != m.task.LatestAttemptID || m.task.ReviewState != ReviewSubmitted {
+			return ErrTaskTransition
+		}
+		switch r.Decision {
+		case ReviewAccepted:
+			m.task.ScheduleState = ScheduleTerminal
+		case ReviewRework:
+			m.task.ScheduleState = ScheduleQueued
+		default:
+			return ErrTaskTransition
+		}
+		m.task.ReviewState = r.Decision
+		return nil
+	})
+}
+
+func (l *TaskLedger) TerminateTask(key, taskID string) (TaskReceipt, error) {
+	c := ledgerCommand{receiptKind: reviewAccepted, eventKind: "terminated", taskID: taskID}
+	return l.apply(key, c, struct {
+		TaskID string `json:"task_id"`
+	}{taskID}, func(m *ledgerMutation) error {
+		if m.task.ScheduleState == ScheduleTerminal {
+			return ErrTaskTransition
+		}
+		if err := m.cancelRequests(); err != nil {
+			return err
+		}
+		if m.currentAttempt(m.task.LatestAttemptID) {
+			if _, err := m.tx.Exec(`UPDATE task_attempts SET status='cancelled',ended_at=? WHERE attempt_id=?`, m.now, m.task.LatestAttemptID); err != nil {
+				return err
+			}
+		}
+		m.task.ScheduleState, m.task.ReviewState = ScheduleTerminal, ReviewPending
+		return nil
+	})
+}

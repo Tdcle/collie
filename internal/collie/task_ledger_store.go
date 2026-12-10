@@ -1,0 +1,113 @@
+package collie
+
+import (
+	"database/sql"
+	"encoding/json"
+	"time"
+)
+
+// TaskLedger shares the herd.db handle. It has no transport or scheduler hooks.
+type TaskLedger struct{ db *sql.DB }
+
+func NewTaskLedger(db *sql.DB) *TaskLedger { return &TaskLedger{db: db} }
+
+type ledgerReader interface{ QueryRow(string, ...any) *sql.Row }
+
+func readTask(db ledgerReader, id string) (Task, error) {
+	var t Task
+	var scope, acceptance, ceiling []byte
+	err := db.QueryRow(`SELECT task_id,parent_task_id,thread_id,project_id,role,contract_version,goal,
+ scope,acceptance,permission_ceiling,schedule_state,review_state,latest_attempt_id,revision,created_at,updated_at
+ FROM tasks WHERE task_id=?`, id).Scan(&t.TaskID, &t.ParentTaskID, &t.ThreadID, &t.ProjectID, &t.Role, &t.ContractVersion, &t.Goal,
+		&scope, &acceptance, &ceiling, &t.ScheduleState, &t.ReviewState, &t.LatestAttemptID, &t.Revision, &t.CreatedAt, &t.UpdatedAt)
+	if err != nil {
+		return t, err
+	}
+	if err = json.Unmarshal(scope, &t.Scope); err != nil {
+		return t, err
+	}
+	if err = json.Unmarshal(acceptance, &t.Acceptance); err != nil {
+		return t, err
+	}
+	err = json.Unmarshal(ceiling, &t.PermissionCeiling)
+	return t, err
+}
+
+func (l *TaskLedger) GetTask(id string) (Task, error) { return readTask(l.db, id) }
+
+func readAttempt(db ledgerReader, id string) (TaskAttempt, error) {
+	var a TaskAttempt
+	err := db.QueryRow(`SELECT attempt_id,task_id,seq,machine,engine,requested_model,actual_model,effort,
+ worker_name,pane_id,native_session_id,instance_epoch,status,started_at,ended_at,ack_state FROM task_attempts WHERE attempt_id=?`, id).
+		Scan(&a.AttemptID, &a.TaskID, &a.Seq, &a.Machine, &a.Engine, &a.RequestedModel, &a.ActualModel, &a.Effort, &a.WorkerName,
+			&a.PaneID, &a.NativeSessionID, &a.InstanceEpoch, &a.Status, &a.StartedAt, &a.EndedAt, &a.AckState)
+	return a, err
+}
+func (l *TaskLedger) GetAttempt(id string) (TaskAttempt, error) { return readAttempt(l.db, id) }
+
+func (l *TaskLedger) GetRequest(id string) (TaskRequest, error) {
+	var r TaskRequest
+	err := l.db.QueryRow(`SELECT request_id,task_id,attempt_id,kind,blocking,prompt,native_request_id,dialog_fingerprint,
+ status,resolution,resolved_by,version,created_at,resolved_at FROM task_requests WHERE request_id=?`, id).
+		Scan(&r.RequestID, &r.TaskID, &r.AttemptID, &r.Kind, &r.Blocking, &r.Prompt, &r.NativeRequestID, &r.DialogFingerprint,
+			&r.Status, &r.Resolution, &r.ResolvedBy, &r.Version, &r.CreatedAt, &r.ResolvedAt)
+	return r, err
+}
+
+func readTaskReceipt(db ledgerReader, key string) (TaskReceipt, error) {
+	var r TaskReceipt
+	err := db.QueryRow(`SELECT scope_key,kind,payload_hash,task_id,attempt_id,CAST(response_json AS BLOB),created_at
+ FROM task_receipts WHERE scope_key=?`, key).Scan(&r.ScopeKey, &r.Kind, &r.PayloadHash, &r.TaskID, &r.AttemptID, &r.ResponseJSON, &r.CreatedAt)
+	return r, err
+}
+func (l *TaskLedger) GetReceipt(key string) (TaskReceipt, error) { return readTaskReceipt(l.db, key) }
+
+func (l *TaskLedger) TaskEvents(taskID string) ([]TaskEvent, error) {
+	rows, err := l.db.Query(`SELECT event_id,scope_key,task_id,attempt_id,request_id,seq,kind,audit_only,CAST(payload_json AS BLOB),created_at
+ FROM task_events WHERE task_id=? ORDER BY rowid`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var events []TaskEvent
+	for rows.Next() {
+		var e TaskEvent
+		if err := rows.Scan(&e.EventID, &e.ScopeKey, &e.TaskID, &e.AttemptID, &e.RequestID, &e.Seq, &e.Kind, &e.AuditOnly, &e.PayloadJSON, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		events = append(events, e)
+	}
+	return events, rows.Err()
+}
+
+func (l *TaskLedger) PendingOutbox(limit int) ([]TaskOutbox, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := l.db.Query(`SELECT outbox_id,task_id,attempt_id,request_id,thread_id,event_kind,CAST(payload_json AS BLOB),status,created_at,delivered_at
+ FROM task_outbox WHERE status='pending' ORDER BY created_at,rowid LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []TaskOutbox
+	for rows.Next() {
+		var item TaskOutbox
+		if err := rows.Scan(&item.OutboxID, &item.TaskID, &item.AttemptID, &item.RequestID, &item.ThreadID, &item.EventKind, &item.PayloadJSON, &item.Status, &item.CreatedAt, &item.DeliveredAt); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+// MarkOutboxDelivered acknowledges a pending row. A cancelled or previously
+// delivered row yields false and keeps its original state and timestamp.
+func (l *TaskLedger) MarkOutboxDelivered(id string) (bool, error) {
+	result, err := l.db.Exec(`UPDATE task_outbox SET status='delivered',delivered_at=? WHERE outbox_id=? AND status='pending'`, time.Now().UnixMilli(), id)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
+}

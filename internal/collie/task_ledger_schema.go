@@ -1,0 +1,60 @@
+package collie
+
+// Applied after the legacy schema and WAL pragmas. All six tables and their
+// indexes become visible together, including when upgrading an existing herd.db.
+const taskLedgerSchema = `
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS tasks (
+ task_id TEXT PRIMARY KEY NOT NULL, parent_task_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+ project_id TEXT NOT NULL, role TEXT NOT NULL, contract_version INTEGER NOT NULL,
+ goal TEXT NOT NULL, scope TEXT NOT NULL, acceptance TEXT NOT NULL, permission_ceiling TEXT NOT NULL,
+ schedule_state TEXT NOT NULL CHECK(schedule_state IN ('queued','starting','running','blocked','terminal')),
+ review_state TEXT NOT NULL CHECK(review_state IN ('pending','submitted','accepted','rework')),
+ latest_attempt_id TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 0,
+ created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tasks_parent ON tasks(parent_task_id);
+CREATE INDEX IF NOT EXISTS tasks_thread ON tasks(thread_id, updated_at);
+CREATE TABLE IF NOT EXISTS task_attempts (
+ attempt_id TEXT PRIMARY KEY NOT NULL, task_id TEXT NOT NULL REFERENCES tasks(task_id),
+ seq INTEGER NOT NULL CHECK(seq > 0), machine TEXT NOT NULL, engine TEXT NOT NULL,
+ requested_model TEXT NOT NULL, actual_model TEXT NOT NULL DEFAULT '', effort TEXT NOT NULL,
+ worker_name TEXT NOT NULL, pane_id TEXT NOT NULL DEFAULT '', native_session_id TEXT NOT NULL DEFAULT '',
+ instance_epoch TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, started_at INTEGER NOT NULL,
+ ended_at INTEGER NOT NULL DEFAULT 0,
+ ack_state TEXT NOT NULL DEFAULT 'pending' CHECK(ack_state IN ('pending','confirmed','unconfirmed')),
+ UNIQUE(task_id, seq)
+);
+CREATE TABLE IF NOT EXISTS task_events (
+ scope_key TEXT PRIMARY KEY NOT NULL, event_id TEXT NOT NULL, task_id TEXT NOT NULL REFERENCES tasks(task_id),
+ attempt_id TEXT NOT NULL, request_id TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL,
+ audit_only INTEGER NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS task_events_task ON task_events(task_id, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS task_events_report ON task_events(attempt_id,event_id) WHERE seq > 0;
+CREATE INDEX IF NOT EXISTS task_events_attempt_seq ON task_events(attempt_id,seq) WHERE audit_only=0;
+CREATE TABLE IF NOT EXISTS task_requests (
+ request_id TEXT PRIMARY KEY NOT NULL, task_id TEXT NOT NULL REFERENCES tasks(task_id),
+ attempt_id TEXT NOT NULL REFERENCES task_attempts(attempt_id),
+ kind TEXT NOT NULL CHECK(kind IN ('question','approval','blocked')), blocking INTEGER NOT NULL,
+ prompt TEXT NOT NULL, native_request_id TEXT NOT NULL, dialog_fingerprint TEXT NOT NULL,
+ status TEXT NOT NULL CHECK(status IN ('open','resolved','cancelled')),
+ resolution TEXT NOT NULL DEFAULT '', resolved_by TEXT NOT NULL DEFAULT '',
+ version INTEGER NOT NULL CHECK(version > 0), created_at INTEGER NOT NULL, resolved_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS task_requests_open ON task_requests(task_id, attempt_id, status, blocking);
+CREATE TABLE IF NOT EXISTS task_receipts (
+ scope_key TEXT PRIMARY KEY NOT NULL,
+ kind TEXT NOT NULL CHECK(kind IN ('dispatch_accepted','node_received','report_accepted','review_accepted')),
+ payload_hash TEXT NOT NULL, task_id TEXT NOT NULL, attempt_id TEXT NOT NULL, response_json TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task_outbox (
+ outbox_id TEXT PRIMARY KEY NOT NULL, task_id TEXT NOT NULL REFERENCES tasks(task_id),
+ attempt_id TEXT NOT NULL, request_id TEXT NOT NULL, thread_id TEXT NOT NULL, event_kind TEXT NOT NULL,
+ payload_json TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('pending','delivered','cancelled')),
+ created_at INTEGER NOT NULL, delivered_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS task_outbox_pending ON task_outbox(status, created_at);
+CREATE INDEX IF NOT EXISTS task_outbox_request ON task_outbox(request_id, status);
+COMMIT;
+`
