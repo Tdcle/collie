@@ -211,6 +211,11 @@ func pairNode(hub, code, name, hostname, home string) (nodeConfig, error) {
 
 var errRevoked = errors.New("revoked")
 
+const (
+	nodeStreamHeaderTimeout = 5 * time.Second
+	nodeHerdrDialTimeout    = 12 * time.Second
+)
+
 func nodeSession(ctx context.Context, cfg nodeConfig, name, hostname, home, bin, sock string, api http.Handler) error {
 	u, err := url.Parse(cfg.Hub)
 	if err != nil {
@@ -226,7 +231,11 @@ func nodeSession(ctx context.Context, cfg nodeConfig, name, hostname, home, bin,
 	d := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	var conn net.Conn
 	if u.Scheme == "https" {
-		conn, err = tls.DialWithDialer(&d, "tcp", addr, &tls.Config{ServerName: u.Hostname(), InsecureSkipVerify: net.ParseIP(u.Hostname()) != nil})
+		td := &tls.Dialer{
+			NetDialer: &d,
+			Config:    &tls.Config{ServerName: u.Hostname(), InsecureSkipVerify: net.ParseIP(u.Hostname()) != nil},
+		}
+		conn, err = td.DialContext(ctx, "tcp", addr)
 	} else {
 		conn, err = d.DialContext(ctx, "tcp", addr)
 	}
@@ -280,8 +289,15 @@ func nodeSession(ctx context.Context, cfg nodeConfig, name, hostname, home, bin,
 	defer sess.Close()
 	log.Printf("已连接 hub %s（本机：%s）", cfg.Hub, name)
 
+	sessCtx, sessCancel := context.WithCancel(ctx)
+	defer sessCancel()
+
 	ln := &chanListener{ch: make(chan net.Conn), done: make(chan struct{}), addr: conn.LocalAddr()}
-	hs := &http.Server{Handler: api, ReadHeaderTimeout: 10 * time.Second}
+	hs := &http.Server{
+		Handler:           api,
+		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return sessCtx },
+	}
 	go hs.Serve(ln)
 	defer hs.Close()
 	go func() {
@@ -290,6 +306,7 @@ func nodeSession(ctx context.Context, cfg nodeConfig, name, hostname, home, bin,
 			sess.Close()
 		case <-sess.CloseChan():
 		}
+		sessCancel()
 	}()
 
 	for {
@@ -299,14 +316,16 @@ func nodeSession(ctx context.Context, cfg nodeConfig, name, hostname, home, bin,
 			return err
 		}
 		go func(st net.Conn) {
-			kind, err := readLine(st)
+			kind, err := readLineDeadline(st, nodeStreamHeaderTimeout)
 			if err != nil {
 				st.Close()
 				return
 			}
 			switch kind {
 			case "herdr":
-				h, err := dialHerdr(context.Background(), sock)
+				dctx, dcancel := context.WithTimeout(sessCtx, nodeHerdrDialTimeout)
+				h, err := dialHerdr(dctx, sock)
+				dcancel()
 				if err != nil {
 					log.Printf("herdr: %v", err)
 					st.Close()
@@ -350,6 +369,21 @@ func readLine(c net.Conn) (string, error) {
 		b = append(b, one[0])
 	}
 	return "", errors.New("header too long")
+}
+
+// readLineDeadline bounds header reading by timeout and clears the deadline on success.
+func readLineDeadline(c net.Conn, timeout time.Duration) (string, error) {
+	if timeout > 0 {
+		_ = c.SetReadDeadline(time.Now().Add(timeout))
+	}
+	line, err := readLine(c)
+	if err != nil {
+		return "", err
+	}
+	if timeout > 0 {
+		_ = c.SetReadDeadline(time.Time{})
+	}
+	return line, nil
 }
 
 // chanListener hands tunnel streams to an http.Server.

@@ -121,6 +121,11 @@ type followView struct {
 func (s *Server) superState(ctx context.Context) superView {
 	sp := s.sup
 	live, _ := sp.liveAgents(ctx)
+	return s.superStateWithLive(live)
+}
+
+func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
+	sp := s.sup
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	v := superView{Router: routerView{Kind: sp.st.Settings.RouterKind, Machine: sp.st.Settings.RouterMachine, Status: "asleep"}, Paused: sp.st.Settings.Paused}

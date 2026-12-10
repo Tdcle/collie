@@ -658,14 +658,14 @@ func (sp *Super) liveSnapshot(ctx context.Context) (agentSnapshot, bool) {
 	if sp.s == nil || sp.s.herdr == nil {
 		return agentSnapshot{}, false
 	}
-	evidence := agentListEvidence{answered: map[string]bool{}, inferred: map[string]bool{}}
-	raw, err := sp.s.herdr.fanOut(ctx, "agent.list", &evidence)
-	var list struct {
-		Agents []Agent `json:"agents"`
-	}
-	if err != nil || json.Unmarshal(raw, &list) != nil {
+	agents, evidence, err := sp.s.herdr.AgentsWithEvidence(ctx)
+	if err != nil {
 		return agentSnapshot{}, false
 	}
+	return sp.liveSnapshotFromList(agents, evidence), true
+}
+
+func (sp *Super) liveSnapshotFromList(agents []Agent, evidence agentListEvidence) agentSnapshot {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	preferRouterM := sp.routerActiveMachine
@@ -676,10 +676,10 @@ func (sp *Super) liveSnapshot(ctx context.Context) (agentSnapshot, bool) {
 	m := map[string]liveAgent{}
 	unnamed := map[string]Agent{}
 	count := map[string]int{}
-	for _, a := range list.Agents {
+	for _, a := range agents {
 		count[a.PaneID]++
 	}
-	for _, a := range list.Agents {
+	for _, a := range agents {
 		if a.PaneID == "" || count[a.PaneID] != 1 {
 			continue // conflicting observations cannot establish ownership
 		}
@@ -727,7 +727,7 @@ func (sp *Super) liveSnapshot(ctx context.Context) (agentSnapshot, bool) {
 			}
 		}
 	}
-	return agentSnapshot{live: m, present: present, answered: evidence.answered}, true
+	return agentSnapshot{live: m, present: present, answered: evidence.answered}
 }
 
 func matchesUnnamedWorker(w *Worker, a Agent, la liveAgent) bool {

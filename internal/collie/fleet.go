@@ -731,17 +731,57 @@ func suffixIDs(raw json.RawMessage, machine string) json.RawMessage {
 	return b
 }
 
+// AgentsWithEvidence fetches agent.list across all connected machines once,
+// returning both the decoded agents and the per-machine evidence map.
+func (h *Herdr) AgentsWithEvidence(ctx context.Context) ([]Agent, agentListEvidence, error) {
+	evidence := agentListEvidence{answered: map[string]bool{}, inferred: map[string]bool{}}
+	raw, err := h.fanOut(ctx, "agent.list", &evidence)
+	if err != nil {
+		return nil, evidence, err
+	}
+	var list struct {
+		Agents []Agent `json:"agents"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil, evidence, err
+	}
+	return list.Agents, evidence, nil
+}
+
 // streamDialer opens a fresh multiplexed stream for one purpose on a node.
 func streamDialer(open func() (net.Conn, error), kind string) func(ctx context.Context) (net.Conn, error) {
 	return func(ctx context.Context) (net.Conn, error) {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		c, err := open()
 		if err != nil {
 			return nil, err
 		}
-		if _, err := c.Write([]byte(kind + "\n")); err != nil {
+		dl := time.Now().Add(5 * time.Second)
+		if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+			dl = ctxDL
+		}
+		_ = c.SetWriteDeadline(dl)
+		stop := context.AfterFunc(ctx, func() {
+			_ = c.SetWriteDeadline(time.Now())
+		})
+		_, err = c.Write([]byte(kind + "\n"))
+		if !stop() {
+			c.Close()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			return nil, err
+		}
+		if err != nil {
 			c.Close()
 			return nil, err
 		}
+		_ = c.SetWriteDeadline(time.Time{})
 		return c, nil
 	}
 }

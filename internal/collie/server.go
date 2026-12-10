@@ -1,6 +1,7 @@
 package collie
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -45,6 +46,10 @@ type Server struct {
 	panePrompts      map[string]string           // pane → initial prompt for disambiguation
 	excludedSessions map[string]bool             // "kind:session" keys excluded from guessing
 	observedNames    map[string]string           // pane → last observed agent name
+
+	sseMu   sync.Mutex
+	sseHub  *stateBroadcaster
+	sseTick time.Duration // optional test override for stateBroadcaster interval
 }
 
 func (s *Server) markStarted(pane string) {
@@ -307,6 +312,10 @@ func (s *Server) allMachines() []Machine {
 }
 
 func (s *Server) state(ctx context.Context) PaneState {
+	return s.stateWithAgents(ctx, nil, false)
+}
+
+func (s *Server) stateWithAgents(ctx context.Context, preAgents []Agent, hasPreAgents bool) PaneState {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	machines := s.allMachines()
@@ -318,7 +327,12 @@ func (s *Server) state(ctx context.Context) PaneState {
 	if err != nil {
 		return PaneState{Error: err.Error(), Agents: []AgentView{}, Shells: []AgentView{}, Machines: machines, SessionMeta: s.sessionMetaSnapshot(), Projects: s.projectsSnapshot()}
 	}
-	agents, _ := s.herdr.Agents(ctx)
+	var agents []Agent
+	if hasPreAgents {
+		agents = preAgents
+	} else {
+		agents, _ = s.herdr.Agents(ctx)
+	}
 
 	labels := map[string]string{}
 	order := map[string]int{}
@@ -412,6 +426,179 @@ func (s *Server) getState(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, s.state(r.Context()))
 }
 
+type sseClient struct {
+	mu           sync.Mutex
+	pendingSuper []byte
+	pendingState []byte
+	notify       chan struct{}
+}
+
+func (c *sseClient) push(event string, data []byte) {
+	c.mu.Lock()
+	if event == "super" {
+		c.pendingSuper = data
+	} else {
+		c.pendingState = data
+	}
+	c.mu.Unlock()
+	select {
+	case c.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (c *sseClient) take() (sup, st []byte) {
+	c.mu.Lock()
+	sup, st = c.pendingSuper, c.pendingState
+	c.pendingSuper, c.pendingState = nil, nil
+	c.mu.Unlock()
+	return sup, st
+}
+
+// stateBroadcaster runs a single background sampler while at least one SSE
+// client is connected, reusing one agent.list call per tick to build both
+// superView and PaneState and serializing each changed payload once.
+type stateBroadcaster struct {
+	s    *Server
+	tick time.Duration
+
+	mu        sync.Mutex
+	clients   map[*sseClient]bool
+	running   bool
+	cancel    context.CancelFunc
+	lastSuper []byte
+	lastState []byte
+}
+
+func (s *Server) stateHub() *stateBroadcaster {
+	s.sseMu.Lock()
+	defer s.sseMu.Unlock()
+	if s.sseHub == nil {
+		tick := s.sseTick
+		if tick <= 0 {
+			tick = 1 * time.Second
+		}
+		s.sseHub = &stateBroadcaster{
+			s:       s,
+			tick:    tick,
+			clients: map[*sseClient]bool{},
+		}
+	}
+	return s.sseHub
+}
+
+func (b *stateBroadcaster) subscribe() (*sseClient, func()) {
+	c := &sseClient{notify: make(chan struct{}, 1)}
+	b.mu.Lock()
+	b.clients[c] = true
+	if len(b.lastSuper) > 0 {
+		c.push("super", b.lastSuper)
+	}
+	if len(b.lastState) > 0 {
+		c.push("state", b.lastState)
+	}
+	if !b.running {
+		ctx, cancel := context.WithCancel(context.Background())
+		b.running = true
+		b.cancel = cancel
+		go b.run(ctx)
+	}
+	b.mu.Unlock()
+	return c, func() { b.unsubscribe(c) }
+}
+
+func (b *stateBroadcaster) unsubscribe(c *sseClient) {
+	b.mu.Lock()
+	delete(b.clients, c)
+	var cancel context.CancelFunc
+	if len(b.clients) == 0 && b.running {
+		cancel = b.cancel
+		b.running = false
+		b.cancel = nil
+		b.lastSuper = nil
+		b.lastState = nil
+	}
+	b.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (b *stateBroadcaster) run(ctx context.Context) {
+	var supCh chan struct{}
+	if b.s.sup != nil {
+		c, done := b.s.sup.subscribe()
+		defer done()
+		supCh = c
+	}
+	tick := time.NewTicker(b.tick)
+	defer tick.Stop()
+	for {
+		b.sample(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-supCh:
+		case <-tick.C:
+		}
+	}
+}
+
+func (b *stateBroadcaster) sample(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	sampleCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	var agents []Agent
+	var evidence agentListEvidence
+	var agentErr error
+	hasAgents := false
+	if b.s.herdr != nil {
+		agents, evidence, agentErr = b.s.herdr.AgentsWithEvidence(sampleCtx)
+		hasAgents = agentErr == nil
+	}
+	// Collie's chat first: it is quick, and a message just sent should
+	// show before the slower look across every computer's sessions.
+	if b.s.sup != nil {
+		var live map[string]liveAgent
+		if hasAgents {
+			live = b.s.sup.liveSnapshotFromList(agents, evidence).live
+		}
+		if raw, err := json.Marshal(b.s.superStateWithLive(live)); err == nil {
+			b.broadcast(ctx, "super", raw)
+		}
+	}
+	if b.s.herdr != nil {
+		if raw, err := json.Marshal(b.s.stateWithAgents(sampleCtx, agents, hasAgents)); err == nil {
+			b.broadcast(ctx, "state", raw)
+		}
+	}
+}
+
+func (b *stateBroadcaster) broadcast(ctx context.Context, event string, data []byte) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if ctx.Err() != nil || !b.running {
+		return
+	}
+	if event == "super" {
+		if bytes.Equal(b.lastSuper, data) {
+			return
+		}
+		b.lastSuper = data
+	} else {
+		if bytes.Equal(b.lastState, data) {
+			return
+		}
+		b.lastState = data
+	}
+	for c := range b.clients {
+		c.push(event, data)
+	}
+}
+
 // streamState pushes the herdr session state and the super-agent view over one
 // SSE connection. Browsers allow ~6 HTTP/1.1 connections per origin, so every
 // stream a tab opens counts.
@@ -420,33 +607,20 @@ func (s *Server) streamState(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var ch chan struct{}
-	if s.sup != nil {
-		c, done := s.sup.subscribe()
-		defer done()
-		ch = c
-	}
-	var lastState, lastSuper string
-	tick := time.NewTicker(1 * time.Second)
-	defer tick.Stop()
+	client, unsub := s.stateHub().subscribe()
+	defer unsub()
+
 	beat := time.NewTicker(15 * time.Second)
 	defer beat.Stop()
 	for {
-		// Collie's chat first: it is quick, and a message just sent should
-		// show before the slower look across every computer's sessions.
-		if s.sup != nil {
-			b, _ := json.Marshal(s.superState(r.Context()))
-			if string(b) != lastSuper {
-				lastSuper = string(b)
-				if sse.send("super", b) != nil {
-					return
-				}
+		sup, st := client.take()
+		if len(sup) > 0 {
+			if sse.send("super", sup) != nil {
+				return
 			}
 		}
-		b, _ := json.Marshal(s.state(r.Context()))
-		if string(b) != lastState {
-			lastState = string(b)
-			if sse.send("state", b) != nil {
+		if len(st) > 0 {
+			if sse.send("state", st) != nil {
 				return
 			}
 		}
@@ -455,8 +629,7 @@ func (s *Server) streamState(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-beat.C:
 			sse.comment()
-		case <-ch:
-		case <-tick.C:
+		case <-client.notify:
 		}
 	}
 }
