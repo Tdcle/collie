@@ -22,7 +22,7 @@ var cliCommands = map[string]func([]string) error{
 	"accept": func(args []string) error { return cliReview("accept", args) }, "rework": func(args []string) error { return cliReview("rework", args) },
 	"subscribe": cliSubscribe, "stop": cliStop, "answer": cliAnswer, "show": cliShow, "list": cliList,
 	"timer": cliTimer, "say": cliSay, "hook": cliHook, "pair": cliPair, "exec": cliExec,
-	"eval": cliEval, "ledger": cliLedger,
+	"eval": cliEval, "ledger": cliLedger, "project-memory": cliProjectMemory,
 }
 
 func collieDir() string {
@@ -56,6 +56,11 @@ func cliRequest(method, path string, body any) (*http.Response, error) {
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Content-Type", "application/json")
+	if cwd, _ := os.Getwd(); strings.HasPrefix(path, "/api/super/project-memory/") && filepath.Clean(cwd) == filepath.Join(collieDir(), "router") {
+		if grant, e := os.ReadFile(filepath.Join(cwd, reviewGrantFile)); e == nil && len(grant) == 64 {
+			req.Header.Set("X-Collie-Memory-Review", string(grant))
+		}
+	}
 	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("collie server unreachable: %w", err)
@@ -234,12 +239,13 @@ func cliReply(args []string) error {
 
 func cliSay(args []string) error {
 	fs := flag.NewFlagSet("say", flag.ExitOnError)
+	project := fs.String("project-id", "", "explicit project for this message")
 	fs.Parse(args)
 	t, err := textArg(fs)
 	if err != nil {
 		return err
 	}
-	b, err := cliCall("POST", "/api/super/say", map[string]any{"text": t})
+	b, err := cliCall("POST", "/api/super/say", map[string]any{"text": t, "project_id": *project})
 	if err == nil {
 		printResult(b)
 	}
@@ -640,6 +646,8 @@ The human talks only to you; you keep the big picture and hand the work to worke
   agents read images and files by path.
 
 ## Memory
+Review project-scoped changes with collie project-memory proposals --status pending. Check the evidence and base revision, then approve or reject with --proposal-id and --reason. Inspect committed documents with show --project-id, and undo a still-current revision with revert --rev-id and --reason.
+
 Your memory lives in memory/ (this directory). It is all you keep between sessions:
 Collie starts you in a fresh session when your context fills up, and each session
 begins by reading the up-front files.

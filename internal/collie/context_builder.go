@@ -1,0 +1,233 @@
+package collie
+
+import (
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+const workerContextBudget = 1600
+const routerContextBudget = 2400
+
+type ContextSource struct {
+	ProjectID string `json:"project_id"`
+	Layer     string `json:"layer"`
+	Slug      string `json:"slug"`
+	Rev       int64  `json:"rev"`
+}
+
+type ContextRequest struct {
+	Binding   ProjectBinding
+	Documents []ProjectMemoryDoc
+	Previous  map[string]int64 // nil on a first turn, otherwise the last acknowledged snapshot
+	Router    bool
+	Disabled  bool
+	Brief     string // original worker instructions, never truncated
+	Contract  DispatchContractV1
+	Query     string
+	AttemptID string
+}
+
+type ContextPacket struct {
+	Text                    string
+	Sources                 []ContextSource
+	Tokens, Bytes, Budget   int // worker cost includes its mandatory brief when memory is added
+	AddedTokens, AddedBytes int // literal suffix only
+	Reasons                 []string
+	Match                   string
+	Conflict                bool
+}
+
+// Model-independent estimate: three ASCII bytes or one non-ASCII rune per token,
+// with every non-ASCII rune costing at least its UTF-8 byte length / 2 (rounded up).
+func contextTokens(s string) int {
+	units := 0
+	for _, r := range s {
+		if r < utf8.RuneSelf {
+			units++
+		} else {
+			units += 3 * ((utf8.RuneLen(r) + 1) / 2)
+		}
+	}
+	return (units + 2) / 3
+}
+
+func contractContext(c DispatchContractV1, brief string) string {
+	var parts []string
+	if c.Goal != "" && !strings.Contains(brief, c.Goal) {
+		parts = append(parts, "Goal: "+c.Goal)
+	}
+	for _, field := range []struct {
+		label string
+		value any
+		count int
+	}{
+		{"Permission ceiling", c.PermissionCeiling, len(c.PermissionCeiling)},
+		{"Scope", c.Scope, len(c.Scope.Allow) + len(c.Scope.Exclude)},
+		{"Acceptance", c.Acceptance, len(c.Acceptance)},
+	} {
+		if field.count > 0 {
+			raw, _ := json.Marshal(field.value)
+			parts = append(parts, field.label+": "+string(raw))
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "\n\n" + strings.Join(parts, "\n")
+}
+
+// BuildContext operates only on its inputs. Text is the literal suffix to the
+// original prompt, including separators. Optional material is charged after
+// the entire worker brief and contract. Router budget covers its suffix only.
+func BuildContext(req ContextRequest) ContextPacket {
+	p := ContextPacket{Budget: workerContextBudget, Match: "miss"}
+	if req.Router {
+		p.Budget = routerContextBudget
+	}
+	if req.Disabled {
+		p.Match = "disabled"
+		return p
+	}
+	if req.Binding.Ambiguous {
+		p.Match = "ambiguous"
+		p.Conflict = req.Binding.crossMachine || len(req.Binding.Candidates) > 1
+		return p
+	}
+	id := req.Binding.ProjectID
+	if id == "" {
+		return p
+	}
+	p.Match = "exact"
+	if len(req.Documents) == 0 {
+		return p
+	}
+	for _, d := range req.Documents {
+		if d.ProjectID != id || d.Rev < 1 {
+			p.Conflict = true
+			p.Match = "conflict"
+			return p
+		}
+	}
+	base := ""
+	if !req.Router && (req.Previous == nil || req.Brief != "") {
+		base = req.Brief
+		p.Text = contractContext(req.Contract, base)
+	}
+	cost := func(extra string) int { return contextTokens(base + p.Text + extra) }
+	if cost("") >= p.Budget {
+		p.Reasons = []string{"mandatory brief exhausts worker budget"}
+		// An oversized mandatory contract is delivered intact. No memory is added.
+		p.Bytes = len(base + p.Text)
+		p.Tokens = cost("")
+		p.AddedBytes, p.AddedTokens = len(p.Text), contextTokens(p.Text)
+		return p
+	}
+	terms := strings.FieldsFunc(strings.ToLower(req.Query), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) })
+	type candidate struct {
+		doc             ProjectMemoryDoc
+		priority, score int
+		body            string
+	}
+	var items []candidate
+	for _, d := range req.Documents {
+		if d.Layer == "archive" || (req.Previous != nil && req.Previous[d.Layer+"/"+d.Slug] == d.Rev) {
+			continue
+		}
+		score := 0
+		slug, body := strings.ToLower(d.Slug), strings.ToLower(d.Content)
+		for _, term := range terms {
+			if strings.Contains(slug, term) {
+				score += 3
+			} else if strings.Contains(body, term) {
+				score++
+			}
+		}
+		if strings.Contains(strings.ToLower(req.Query), slug) {
+			score += 5
+		}
+		priority := 0
+		content := strings.TrimSpace(d.Content)
+		switch d.Layer {
+		case "current":
+		case "conventions", "decisions":
+			if score == 0 {
+				continue
+			}
+			priority = 1
+		case "tasks":
+			priority = 2
+			content = "See memory/projects/" + id + "/tasks/" + d.Slug + ".md"
+		default:
+			continue
+		}
+		if content == "" {
+			if req.Previous == nil {
+				continue
+			}
+			content = "(empty)"
+		}
+		items = append(items, candidate{d, priority, score, content})
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		a, b := items[i], items[j]
+		if a.priority != b.priority {
+			return a.priority < b.priority
+		}
+		if a.score != b.score {
+			return a.score > b.score
+		}
+		if a.doc.Layer != b.doc.Layer {
+			return a.doc.Layer < b.doc.Layer
+		}
+		return a.doc.Slug < b.doc.Slug
+	})
+	var refs []string
+	for _, item := range items {
+		d := item.doc
+		header := fmt.Sprintf("\n[%s/%s rev %d]\n", d.Layer, d.Slug, d.Rev)
+		if len(p.Sources) == 0 {
+			intro := "\n\n[Committed project memory: " + id + "]"
+			if !req.Router && req.Brief != "" && req.AttemptID != "" {
+				intro += "\nPropose evidence-backed updates with collie project-memory propose --project-id " + id + " --attempt-id " + req.AttemptID + " (use --help for document and evidence flags)."
+			}
+			header = intro + header
+		}
+		body := item.body
+		if cost(header+body) > p.Budget {
+			p.Reasons = append(p.Reasons, "budget: "+d.Layer+"/"+d.Slug)
+			// Only current state gets an excerpt. A partial convention or decision
+			// could omit a critical exception; skip it as an indivisible document.
+			if item.priority != 0 {
+				continue
+			}
+			runes := []rune(body)
+			n := sort.Search(len(runes), func(i int) bool { return cost(header+string(runes[:i+1])+"…") > p.Budget })
+			if n == 0 {
+				continue
+			}
+			body = string(runes[:n]) + "…"
+		}
+		p.Text += header + body
+		p.Sources = append(p.Sources, ContextSource{d.ProjectID, d.Layer, d.Slug, d.Rev})
+		for _, ref := range d.Evidence {
+			refs = append(refs, "\nEvidence ("+d.Layer+"/"+d.Slug+"): "+ref)
+		}
+	}
+	for _, ref := range refs {
+		if cost(ref) <= p.Budget {
+			p.Text += ref
+		} else {
+			p.Reasons = append(p.Reasons, "budget: evidence")
+		}
+	}
+	if p.Text != "" {
+		p.AddedBytes, p.AddedTokens = len(p.Text), contextTokens(p.Text)
+		p.Bytes = len(base + p.Text)
+		p.Tokens = cost("")
+	}
+	return p
+}

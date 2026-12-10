@@ -29,6 +29,9 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("GET /api/super", s.superSnapshot)
 	api("GET /api/super/events", s.superEvents)
 	api("GET /api/super/eval", s.superEval)
+	api("GET /api/super/project-memory/show", s.memoryShow)
+	api("GET /api/super/project-memory/proposals", s.memoryProposals)
+	api("POST /api/super/project-memory/{action}", s.memoryAction)
 	api("GET /api/super/ledger/events", s.ledgerEvents)
 	api("POST /api/super/say", s.superSay)
 	api("POST /api/super/reply", s.superReply)
@@ -286,6 +289,7 @@ func (s *Server) superEvents(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 	var body struct {
+		ProjectID string `json:"project_id"`
 		ClientID string `json:"client_id"`
 		Text     string `json:"text"`
 		Machine  string `json:"machine"`  // one-off dispatch computer override; "" = auto
@@ -419,6 +423,10 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 		text += "\n\n[One-off dispatch target selected in composer for this message (Tier 2): spawn with " + strings.Join(hint, " ") + " — unless the human's message text above explicitly targets a different computer or a project located on another computer (Tier 1), in which case follow that project/computer.]"
 	}
 	t := sp.ingestLocked("chat", mainThread, "you", text, "", "", e.ID)
+	t.MemoryProject = body.ProjectID
+	for _, p := range matchedProjs {
+		t.MemoryHints = append(t.MemoryHints, p.ID)
+	}
 	sp.mu.Unlock()
 	writeJSON(w, 200, map[string]any{"entry": e.ID, "trigger": t.ID})
 }

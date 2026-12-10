@@ -28,6 +28,11 @@ func (sp *Super) registerDispatch(w *Worker, id spawnIdentity, model, effort str
 	t, err := sp.ledger.GetTask(w.TaskID)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
+		binding, e := sp.workerMemoryBinding(w)
+		if e != nil {
+			return e
+		}
+		contract.ProjectID = binding.ProjectID
 		if _, err = sp.ledger.Dispatch("dispatch/"+id.RequestID, contract); err != nil {
 			return err
 		}
@@ -261,6 +266,9 @@ func (sp *Super) deliverBrief(ctx context.Context, w Worker, text string) error 
 
 func (sp *Super) confirmBriefLocked(w *Worker, v attemptReply) error {
 	if err := sp.recordAttemptAck(w, "deliver", "confirmed", v.Pane, v.Session); err != nil {
+		return err
+	}
+	if err := sp.acknowledgeMemory("brief/"+w.AttemptID, workerMemorySession(*w)); err != nil {
 		return err
 	}
 	w.DeliveryPending = false

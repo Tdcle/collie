@@ -59,6 +59,20 @@ CREATE TABLE IF NOT EXISTS project_memory_proposals (
  reviewer TEXT, reason TEXT
 );
 CREATE INDEX IF NOT EXISTS project_memory_proposal_queue ON project_memory_proposals(project_id,status);
+CREATE TABLE IF NOT EXISTS context_packets (
+ packet_key TEXT PRIMARY KEY, session_key TEXT NOT NULL, project_id TEXT NOT NULL,
+ native_session TEXT NOT NULL DEFAULT '', first_turn INTEGER NOT NULL, packet TEXT NOT NULL, versions TEXT NOT NULL,
+ delivered_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS context_session ON context_packets(session_key,project_id,delivered_at);
+CREATE INDEX IF NOT EXISTS context_window ON context_packets(delivered_at);
+CREATE TABLE IF NOT EXISTS memory_review_events (
+ kind TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS memory_review_window ON memory_review_events(created_at);
+CREATE TRIGGER IF NOT EXISTS memory_proposal_rejected AFTER UPDATE OF status ON project_memory_proposals
+ WHEN old.status='pending' AND new.status='rejected' BEGIN
+ INSERT INTO memory_review_events VALUES('rejected',CAST(unixepoch('subsec')*1000 AS INTEGER)); END;
 COMMIT;
 `
 

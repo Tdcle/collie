@@ -137,7 +137,7 @@ func (s *Server) superEval(w http.ResponseWriter, req *http.Request) {
 	}
 	r := evalReport{Window: window, GeneratedAt: now, OverallStatus: "idle", Anomalies: []evalAnomaly{}, Sections: []evalSection{
 		{"dispatch", "调度闭环健康", true, []Metric{}}, {"runtime", "底层运行水位", true, []Metric{}},
-		{"memory", "记忆与注入效果", false, []Metric{}}, {"delivery", "模型交付与效率", false, []Metric{}},
+		{"memory", "记忆与注入效果", true, []Metric{}}, {"delivery", "模型交付与效率", false, []Metric{}},
 	}}
 	if err := r.readLedger(req.Context(), s.sup.db, since); err != nil {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
@@ -191,6 +191,9 @@ func (r *evalReport) readLedger(ctx context.Context, db *sql.DB, since int64) er
 		return err
 	}
 	r.add(0, countMetric("duplicate_wakes", "重复唤醒", "按 duplicate_wake 的 source_key 核对重复投递的 outbox 记录。", duplicates, counterSamples(wakes+duplicates, n), 3), task)
+	if err := r.memoryMetrics(ctx, tx, since, now); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 

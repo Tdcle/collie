@@ -32,7 +32,11 @@ func (a ProjectMemoryActor) canReview() bool {
 	return strings.TrimSpace(a.Name) != "" && (a.Role == "router" || a.Role == "human")
 }
 
-type ProjectMemoryKey struct{ ProjectID, Layer, Slug string }
+type ProjectMemoryKey struct {
+	ProjectID string `json:"project_id"`
+	Layer     string `json:"layer"`
+	Slug      string `json:"slug"`
+}
 
 func (k ProjectMemoryKey) validate() error {
 	switch k.Layer {
@@ -79,13 +83,19 @@ type ProjectMemoryReview struct {
 
 type ProjectMemoryDoc struct {
 	ProjectMemoryKey
-	Content, ContentHash string
-	Rev                  int64
+	RevisionID  string   `json:"rev_id"`
+	Evidence    []string `json:"evidence_refs,omitempty"`
+	Content     string   `json:"content"`
+	ContentHash string   `json:"content_hash"`
+	Rev         int64    `json:"rev"`
 }
 
 // ProjectMemoryDocs reads authoritative Markdown. Archive is opt-in.
 func (sp *Super) ProjectMemoryDocs(projectID string, includeArchive bool) ([]ProjectMemoryDoc, error) {
-	rows, err := sp.db.Query("SELECT project_id,layer,slug,content,content_hash,rev FROM project_memory_docs WHERE project_id=? AND (? OR layer!='archive') ORDER BY layer,slug", projectID, includeArchive)
+	rows, err := sp.db.Query(`SELECT d.project_id,d.layer,d.slug,d.content,d.content_hash,d.rev,r.rev_id,coalesce(p.evidence_refs,'[]')
+ FROM project_memory_docs d JOIN project_memory_revisions r ON (r.project_id,r.layer,r.slug,r.new_rev)=(d.project_id,d.layer,d.slug,d.rev)
+ LEFT JOIN project_memory_proposals p ON p.proposal_id=r.proposal_id
+ WHERE d.project_id=? AND (? OR d.layer!='archive') ORDER BY d.layer,d.slug`, projectID, includeArchive)
 	if err != nil {
 		return nil, err
 	}
@@ -93,7 +103,11 @@ func (sp *Super) ProjectMemoryDocs(projectID string, includeArchive bool) ([]Pro
 	var docs []ProjectMemoryDoc
 	for rows.Next() {
 		var d ProjectMemoryDoc
-		if err := rows.Scan(&d.ProjectID, &d.Layer, &d.Slug, &d.Content, &d.ContentHash, &d.Rev); err != nil {
+		var refs string
+		if err := rows.Scan(&d.ProjectID, &d.Layer, &d.Slug, &d.Content, &d.ContentHash, &d.Rev, &d.RevisionID, &refs); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(refs), &d.Evidence); err != nil {
 			return nil, err
 		}
 		docs = append(docs, d)
@@ -173,7 +187,8 @@ func (sp *Super) SubmitProposal(worker ProjectMemoryActor, edit ProjectMemoryEdi
 	return id, nil
 }
 
-func (sp *Super) RejectProposal(actor ProjectMemoryActor, id, reason string) error {
+func (sp *Super) RejectProposal(actor ProjectMemoryActor, id, reason string) (err error) {
+	defer func() { err = sp.recordMemoryConflict(err) }()
 	if !actor.canReview() {
 		return errMemoryReview
 	}
@@ -230,7 +245,16 @@ func (c *memoryChange) load(tx *sql.Tx) error {
 
 func memoryHash(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
 
-func (sp *Super) reviewProjectMemory(actor ProjectMemoryActor, review ProjectMemoryReview, c memoryChange) (string, error) {
+func (sp *Super) recordMemoryConflict(err error) error {
+	if errors.Is(err, ErrProjectMemoryConflict) || errors.Is(err, ErrProjectMemoryRevertConflict) {
+		_, e := sp.db.Exec("INSERT INTO memory_review_events VALUES('conflict',?)", time.Now().UnixMilli())
+		return errors.Join(err, e)
+	}
+	return err
+}
+
+func (sp *Super) reviewProjectMemory(actor ProjectMemoryActor, review ProjectMemoryReview, c memoryChange) (_ string, err error) {
+	defer func() { err = sp.recordMemoryConflict(err) }()
 	if !actor.canReview() {
 		return "", errMemoryReview
 	}

@@ -319,6 +319,14 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		sp.mu.Unlock()
 		return nil, nil, err
 	}
+	bin := sp.bin
+	if !m.Local {
+		bin = firstNonEmpty(m.Bin, "collie")
+	}
+	if err := sp.pinWorkerMemory(w, bin); err != nil {
+		sp.mu.Unlock()
+		return nil, nil, err
+	}
 	sp.st.Workers[name] = w
 	sp.st.recordWorkerStart(w, "starting", "")
 	sp.markKVDirtyLocked("worker_starts")
@@ -356,12 +364,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		bin := sp.bin
-		if !m.Local && m.Bin != "" {
-			bin = m.Bin
-		} else if !m.Local {
-			bin = "collie"
-		}
+
 		args := append(resumeArgs(kinds[kind], resume), wargs...)
 		if kinds[kind] == "claude" {
 			args = append(args, "--allowedTools", strings.Join(collieAllow(bin), ","))

@@ -1,0 +1,178 @@
+package collie
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"os"
+	"strings"
+	"time"
+)
+
+func (sp *Super) workerMemoryBinding(w *Worker) (ProjectBinding, error) {
+	if sp.s == nil || sp.s.sup == nil || sp.s.sup.db == nil {
+		return ProjectBinding{}, nil
+	}
+	q := ProjectBindingQuery{TaskID: w.TaskID, Session: w.Session, Kind: w.Kind, Machine: w.Machine, Cwd: w.Cwd, Alias: baseOfPath(w.Cwd)}
+	b, err := sp.s.ResolveProjectBinding(q)
+	if err != nil || b.ProjectID == "" {
+		return b, err
+	}
+	if w.TaskID != "" {
+		var recorded string
+		err := sp.db.QueryRow("SELECT project_id FROM tasks WHERE task_id=?", w.TaskID).Scan(&recorded)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return ProjectBinding{}, err
+		}
+		if recorded != "" && recorded != b.ProjectID {
+			return bindingCandidates([]string{recorded, b.ProjectID}, false), nil
+		}
+	}
+	// A ledger identity cannot authorize memory from another computer or a
+	// different registered checkout. Resolve the destination independently.
+	for _, p := range sp.s.snapshotProjects() {
+		if p.ID == b.ProjectID && p.Machine != w.Machine {
+			return ProjectBinding{Ambiguous: true, Candidates: []string{b.ProjectID}, crossMachine: true}, nil
+		}
+	}
+	dest, err := sp.s.ResolveProjectBinding(ProjectBindingQuery{Machine: w.Machine, Cwd: w.Cwd})
+	if err != nil {
+		return ProjectBinding{}, err
+	}
+	if dest.Ambiguous || dest.ProjectID != "" && dest.ProjectID != b.ProjectID {
+		ids := append(dest.Candidates, b.ProjectID)
+		if dest.ProjectID != "" {
+			ids = append(ids, dest.ProjectID)
+		}
+		return bindingCandidates(ids, false), nil
+	}
+	return b, nil
+}
+
+type memoryDelivery struct {
+	key, session, native string
+	first                bool
+	ContextRequest
+}
+
+func (sp *Super) memoryDelivery(target, pane, session string, list []*Trigger, w Worker, first bool, prompt string) (memoryDelivery, error) {
+	d := memoryDelivery{first: first}
+	d.Disabled = os.Getenv("COLLIE_DISABLE_PROJECT_INJECT") == "1"
+	d.Router = target == routerName
+	ids := make([]string, 0, len(list))
+	for _, t := range list {
+		ids = append(ids, t.ID)
+	}
+	d.Query = list[0].Text
+	var err error
+	if d.Router {
+		d.session = "router/" + pane + "/" + session
+		d.Binding, err = sp.routerMemoryBinding(list)
+	} else {
+		d.session = "worker/" + w.AttemptID
+		d.native = workerMemorySession(w)
+		d.AttemptID = w.AttemptID
+		if first {
+			d.Brief = prompt
+		}
+		d.Query = w.Task
+		d.Binding, err = sp.workerMemoryBinding(&w)
+		if err == nil && w.TaskID != "" && first && d.Binding.ProjectID != "" {
+			var task Task
+			task, err = sp.ledger.GetTask(w.TaskID)
+			d.Contract = task.DispatchContractV1
+		}
+	}
+	d.key = d.session + "/" + strings.Join(ids, ",")
+	if first && !d.Router && w.AttemptID != "" {
+		d.key = "brief/" + w.AttemptID
+	}
+	return d, err
+}
+
+// A packet is pinned before transport and its version cursor advances only on
+// acknowledgement. Both survive hub restarts and ambiguous node receipts.
+func (sp *Super) prepareMemory(d memoryDelivery) (ContextPacket, error) {
+	var pinned, raw string
+	err := sp.db.QueryRow("SELECT project_id,packet FROM context_packets WHERE packet_key=?", d.key).Scan(&pinned, &raw)
+	if err == nil {
+		var p ContextPacket
+		if err = json.Unmarshal([]byte(raw), &p); err != nil {
+			return p, err
+		}
+		if !d.Disabled && (pinned == d.Binding.ProjectID || p.Match == "disabled") {
+			return p, nil
+		}
+		// A binding change or the kill switch can suppress a reserved suffix.
+		// Persist the suppression so acknowledgements describe the actual send.
+		p = BuildContext(ContextRequest{Disabled: d.Disabled, Router: d.Router})
+		if !d.Disabled {
+			p.Match = "conflict"
+			p.Conflict = true
+		}
+		safe, _ := json.Marshal(p)
+		_, err = sp.db.Exec("UPDATE context_packets SET packet=?,versions='{}' WHERE packet_key=? AND delivered_at=0", string(safe), d.key)
+		return p, err
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return ContextPacket{}, err
+	}
+	project := d.Binding.ProjectID
+	if project != "" && !d.Disabled {
+		d.Documents, err = sp.ProjectMemoryDocs(project, false)
+		if err != nil {
+			return ContextPacket{}, err
+		}
+	}
+	if !d.first || d.native != "" {
+		d.Previous = map[string]int64{}
+		var prev string
+		err = sp.db.QueryRow(`SELECT versions FROM context_packets WHERE (session_key=? OR (native_session<>'' AND native_session=?))
+ AND project_id=? AND delivered_at>0 ORDER BY delivered_at DESC,rowid DESC LIMIT 1`, d.session, d.native, project).Scan(&prev)
+		if err == nil {
+			err = json.Unmarshal([]byte(prev), &d.Previous)
+		} else if errors.Is(err, sql.ErrNoRows) && d.Router {
+			d.first = true
+			d.Previous = nil
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return ContextPacket{}, err
+		}
+	}
+	p := BuildContext(d.ContextRequest)
+	versions := map[string]int64{}
+	for _, doc := range d.Documents {
+		versions[doc.Layer+"/"+doc.Slug] = doc.Rev
+	}
+	ver, _ := json.Marshal(versions)
+	data, _ := json.Marshal(p)
+	// Concurrent preparations use the winner's original, never a rebuilt packet.
+	err = sp.db.QueryRow(`INSERT INTO context_packets(packet_key,session_key,project_id,first_turn,packet,versions) VALUES(?,?,?,?,?,?)
+ ON CONFLICT(packet_key) DO UPDATE SET packet_key=excluded.packet_key RETURNING project_id,packet`, d.key, d.session, project, d.first, string(data), string(ver)).Scan(&project, &raw)
+	if err != nil {
+		return ContextPacket{}, err
+	}
+	if project != d.Binding.ProjectID {
+		return ContextPacket{Match: "conflict", Conflict: true}, nil
+	}
+	err = json.Unmarshal([]byte(raw), &p)
+	return p, err
+}
+
+func workerMemorySession(w Worker) string {
+	return canonicalSessionKey(w.Kind, w.Machine, w.Session)
+}
+
+func (sp *Super) acknowledgeMemory(key, native string) error {
+	_, err := sp.db.Exec("UPDATE context_packets SET delivered_at=?,native_session=? WHERE packet_key=? AND delivered_at=0", time.Now().UnixMilli(), native, key)
+	return err
+}
+
+func (sp *Super) pinWorkerMemory(w *Worker, bin string) error {
+	d, err := sp.memoryDelivery(w.Name, w.PaneID, w.Session, []*Trigger{{Text: w.Task}}, *w, true, workerBrief(bin, w))
+	if err != nil {
+		return err
+	}
+	_, err = sp.prepareMemory(d)
+	return err
+}

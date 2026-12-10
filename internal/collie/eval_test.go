@@ -76,7 +76,7 @@ func TestEvalIdleAndHealthy(t *testing.T) {
 		t.Fatal(r)
 	}
 	for i, section := range r.Sections {
-		if section.Active != (i < 2) || section.Metrics == nil {
+		if section.Active != (i < 3) || section.Metrics == nil {
 			t.Fatal(section)
 		}
 		for _, m := range section.Metrics {
@@ -96,6 +96,10 @@ func TestEvalIdleAndHealthy(t *testing.T) {
 	}
 	for _, section := range r.Sections {
 		for _, m := range section.Metrics {
+			if section.ID == "memory" {
+				assertMetric(t, r, m.ID, "nodata", 0)
+				continue
+			}
 			if m.Label == "" || m.ID == "" || m.Hint == "" || m.Display == "" || m.Expected == "" || m.Status != "ok" || m.SampleCount < 1 || m.Value == nil {
 				t.Fatal(m)
 			}

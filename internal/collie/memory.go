@@ -172,6 +172,24 @@ func (sp *Super) legacyMemory() bool {
 
 const migrateNote = "memory.md (and memory-archive.md, if present) are the old single-file memory. Move their contents into memory/ as laid out in ROUTER.md (instructions, notes with an index, one file per open task, finished work to tasks/done/), then delete those two files."
 
+func (sp *Super) routerMemoryBinding(list []*Trigger) (ProjectBinding, error) {
+	var ids []string
+	allExact := true
+	for _, t := range list {
+		b, err := sp.s.ResolveProjectBinding(ProjectBindingQuery{ProjectID: t.MemoryProject, TaskID: t.MemoryTask})
+		if err != nil {
+			return ProjectBinding{}, err
+		}
+		if b.ProjectID != "" {
+			ids = append(ids, b.ProjectID)
+			continue
+		}
+		allExact = false
+		ids = append(ids, t.MemoryHints...)
+	}
+	return bindingCandidates(ids, allExact), nil
+}
+
 // sessionStart is the preamble of a fresh session's first prompt.
 func (sp *Super) sessionStart() string {
 	var b strings.Builder

@@ -1297,7 +1297,7 @@ func (sp *Super) tick(parent context.Context) {
 				continue
 			}
 		}
-		sp.deliver(ctx, target, a.Pane, list)
+		sp.deliver(ctx, target, a.Pane, list, a.Session)
 	}
 
 	if a, ok := live[routerName]; ok && (a.Status == "done" || a.Status == "idle") {
@@ -1428,7 +1428,7 @@ func replace(list []string, from, to string) []string {
 }
 
 // deliver submits pending triggers for one session as a single prompt.
-func (sp *Super) deliver(ctx context.Context, target, pane string, list []*Trigger) {
+func (sp *Super) deliver(ctx context.Context, target, pane string, list []*Trigger, nativeSession ...string) {
 	if slices.ContainsFunc(list, func(t *Trigger) bool { return t.OutboxID != "" }) {
 		sp.requestMu.Lock()
 		defer sp.requestMu.Unlock()
@@ -1446,12 +1446,17 @@ func (sp *Super) deliver(ctx context.Context, target, pane string, list []*Trigg
 	sp.mu.Lock()
 	fresh := target == routerName && sp.routerFresh
 	var firstBrief string
-	var briefWorker Worker
-	if w := sp.st.Workers[target]; w != nil && w.FirstTurn == "queued" {
-		firstBrief = w.briefHeader()
-		briefWorker = *w
+	var contextWorker Worker
+	if w := sp.st.Workers[target]; w != nil {
+		contextWorker = *w
+		if w.FirstTurn == "queued" {
+			firstBrief = w.briefHeader()
+		}
 	}
 	sp.mu.Unlock()
+	if contextWorker.DeliveryPending && firstBrief != "" {
+		return
+	}
 	if firstBrief != "" {
 		// A follow-up can arrive while the agent is still starting. Its
 		// initial instructions must head the first delivered batch.
@@ -1462,7 +1467,7 @@ func (sp *Super) deliver(ctx context.Context, target, pane string, list []*Trigg
 		brief := list[i]
 		copy(list[1:i+1], list[:i])
 		list[0] = brief
-		if briefWorker.AttemptID != "" {
+		if contextWorker.AttemptID != "" {
 			list = list[:1]
 		}
 	}
@@ -1520,12 +1525,32 @@ func (sp *Super) deliver(ctx context.Context, target, pane string, list []*Trigg
 		}
 	}
 
-	var err error
-	if briefWorker.AttemptID != "" {
-		if pane != briefWorker.PaneID {
+	var packetKey string
+	if sp.db != nil && (target == routerName || contextWorker.AttemptID != "") {
+		session := ""
+		if len(nativeSession) > 0 {
+			session = nativeSession[0]
+		}
+		d, e := sp.memoryDelivery(target, pane, session, list, contextWorker, fresh || firstBrief != "", b.String())
+		if e != nil {
+			log.Printf("resolve prompt memory: %v", e)
 			return
 		}
-		err = sp.deliverBrief(ctx, briefWorker, b.String())
+		packet, e := sp.prepareMemory(d)
+		if e != nil {
+			log.Printf("prepare prompt memory: %v", e)
+			return
+		}
+		b.WriteString(packet.Text)
+		packetKey = d.key
+	}
+	var err error
+	firstAttempt := firstBrief != "" && contextWorker.AttemptID != ""
+	if firstAttempt {
+		if pane != contextWorker.PaneID {
+			return
+		}
+		err = sp.deliverBrief(ctx, contextWorker, b.String())
 	} else {
 		err = sp.s.herdr.Prompt(ctx, pane, b.String())
 	}
@@ -1538,6 +1563,11 @@ func (sp *Super) deliver(ctx context.Context, target, pane string, list []*Trigg
 	if err != nil {
 		log.Printf("deliver to %s: %v", target, err)
 		return
+	}
+	if packetKey != "" && !firstAttempt {
+		if e := sp.acknowledgeMemory(packetKey, workerMemorySession(contextWorker)); e != nil {
+			log.Printf("acknowledge prompt memory: %v", e)
+		}
 	}
 	if fresh {
 		sp.routerFresh = false

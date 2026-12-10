@@ -1,0 +1,229 @@
+package collie
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+)
+
+const reviewGrantFile = ".collie-memory-review"
+
+func (s *Server) reviewGrant(machine string) string {
+	mac := hmac.New(sha256.New, []byte(s.token))
+	mac.Write([]byte("project-memory/review/" + machine))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// The remote router receives a machine-bound review credential in its synced
+// working directory. A paired worker token alone has proposal rights only.
+func (s *Server) memoryReviewer(r *http.Request) (ProjectMemoryActor, bool) {
+	master, d := s.identity(r)
+	if master {
+		return ProjectMemoryActor{"router", "hub"}, true
+	}
+	if d == nil {
+		return ProjectMemoryActor{}, false
+	}
+	if d.Kind == "browser" {
+		return ProjectMemoryActor{"human", d.ID}, true
+	}
+	s.sup.mu.Lock()
+	active := s.sup.routerActiveMachine
+	s.sup.mu.Unlock()
+	if s.token != "" && active == d.ID && hmac.Equal([]byte(s.reviewGrant(d.ID)), []byte(r.Header.Get("X-Collie-Memory-Review"))) {
+		return ProjectMemoryActor{"router", routerName + "@" + d.ID}, true
+	}
+	return ProjectMemoryActor{}, false
+}
+
+type memoryCommand struct {
+	Project  string   `json:"project_id"`
+	Layer    string   `json:"layer"`
+	Slug     string   `json:"slug"`
+	Content  string   `json:"content"`
+	Base     int64    `json:"base_rev"`
+	Task     string   `json:"task_id"`
+	Attempt  string   `json:"attempt_id"`
+	Evidence []string `json:"evidence_refs"`
+	Proposal string   `json:"proposal_id"`
+	Revision string   `json:"rev_id"`
+	Reason   string   `json:"reason"`
+	Force    bool     `json:"force"`
+}
+
+func memoryAPIError(w http.ResponseWriter, err error) {
+	code := 400
+	switch {
+	case errors.Is(err, errMemoryReview):
+		code = 403
+	case errors.Is(err, sql.ErrNoRows):
+		code = 404
+	case errors.Is(err, ErrProjectMemoryConflict), errors.Is(err, ErrProjectMemoryRevertConflict):
+		code = 409
+	}
+	writeJSON(w, code, map[string]string{"error": err.Error()})
+}
+
+func (s *Server) memoryWorker(r *http.Request, c memoryCommand) (TaskAttempt, error) {
+	a, err := s.sup.ledger.GetAttempt(c.Attempt)
+	if err != nil {
+		return a, err
+	}
+	master, d := s.identity(r)
+	if !(master && a.Machine == "" || d != nil && d.Kind == "machine" && a.Machine == d.ID) {
+		return a, errMemoryReview
+	}
+	t, err := s.sup.ledger.GetTask(a.TaskID)
+	if err != nil {
+		return a, err
+	}
+	// Older tasks may lack a project_id. Resolve their recorded checkout and
+	// session using the same destination checks as a prompt delivery.
+	w := Worker{TaskID: a.TaskID, Machine: a.Machine, Kind: a.Engine, Session: a.NativeSessionID}
+	s.sup.mu.Lock()
+	if current := s.sup.st.Workers[a.WorkerName]; current != nil && current.AttemptID == a.AttemptID {
+		w = *current
+	}
+	s.sup.mu.Unlock()
+	bound, err := s.sup.workerMemoryBinding(&w)
+	if err != nil {
+		return a, err
+	}
+	if c.Project == "" || bound.ProjectID != c.Project || t.ProjectID != "" && c.Project != t.ProjectID || c.Task != "" && c.Task != a.TaskID {
+		return a, errors.New("attempt does not belong to this project and task")
+	}
+	return a, nil
+}
+
+func (s *Server) memoryAction(w http.ResponseWriter, r *http.Request) {
+	var c memoryCommand
+	if !decode(w, r, &c) {
+		return
+	}
+	actor, reviewer := s.memoryReviewer(r)
+	edit := ProjectMemoryEdit{ProjectMemoryKey: ProjectMemoryKey{c.Project, c.Layer, c.Slug}, Content: c.Content, BaseRev: c.Base, SourceTaskID: c.Task, SourceAttemptID: c.Attempt}
+	review := ProjectMemoryReview{Reason: c.Reason, Force: c.Force}
+	var id string
+	var err error
+	action := r.PathValue("action")
+	if action == "propose" {
+		a, e := s.memoryWorker(r, c)
+		if e != nil {
+			memoryAPIError(w, e)
+			return
+		}
+		edit.SourceTaskID = a.TaskID
+		if len(c.Evidence) == 0 {
+			memoryAPIError(w, errors.New("evidence_refs required"))
+			return
+		}
+		for _, ref := range c.Evidence {
+			if strings.TrimSpace(ref) == "" {
+				memoryAPIError(w, errors.New("empty evidence reference"))
+				return
+			}
+		}
+		id, err = s.sup.SubmitProposal(ProjectMemoryActor{"worker", a.WorkerName}, edit, c.Evidence)
+		if err == nil {
+			writeJSON(w, 201, map[string]string{"proposal_id": id})
+			return
+		}
+	} else {
+		if !reviewer {
+			memoryAPIError(w, errMemoryReview)
+			return
+		}
+		if strings.TrimSpace(c.Reason) == "" {
+			memoryAPIError(w, errors.New("review reason required"))
+			return
+		}
+		switch action {
+		case "commit":
+			id, err = s.sup.CommitProjectMemory(actor, edit, review)
+		case "approve":
+			id, err = s.sup.ApproveProposal(actor, c.Proposal, review)
+		case "reject":
+			err = s.sup.RejectProposal(actor, c.Proposal, c.Reason)
+		case "revert":
+			id, err = s.sup.RevertProjectMemory(actor, c.Revision, review)
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		if err == nil {
+			writeJSON(w, 200, map[string]any{"ok": true, "rev_id": id})
+			return
+		}
+	}
+	memoryAPIError(w, err)
+}
+
+func (s *Server) memoryShow(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	project := q.Get("project_id")
+	if project == "" {
+		memoryAPIError(w, errors.New("project_id required"))
+		return
+	}
+	if _, ok := s.memoryReviewer(r); !ok {
+		if _, err := s.memoryWorker(r, memoryCommand{Project: project, Attempt: q.Get("attempt_id")}); err != nil {
+			memoryAPIError(w, err)
+			return
+		}
+	}
+	docs, err := s.sup.ProjectMemoryDocs(project, q.Get("archive") == "1")
+	if err != nil {
+		memoryAPIError(w, err)
+		return
+	}
+	if docs == nil {
+		docs = []ProjectMemoryDoc{}
+	}
+	writeJSON(w, 200, map[string]any{"documents": docs})
+}
+
+type memoryProposal struct {
+	memoryCommand
+	Status   string `json:"status"`
+	Author   string `json:"author"`
+	Reviewer string `json:"reviewer"`
+}
+
+func (s *Server) memoryProposals(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.memoryReviewer(r); !ok {
+		memoryAPIError(w, errMemoryReview)
+		return
+	}
+	q := r.URL.Query()
+	rows, err := s.sup.db.QueryContext(r.Context(), `SELECT proposal_id,project_id,layer,slug,base_rev,proposed_content,evidence_refs,status,author,source_task_id,source_attempt_id,coalesce(reviewer,''),coalesce(reason,'')
+ FROM project_memory_proposals WHERE (?1='' OR project_id=?1) AND (?2='' OR status=?2) ORDER BY rowid DESC`, q.Get("project_id"), q.Get("status"))
+	if err != nil {
+		memoryAPIError(w, err)
+		return
+	}
+	defer rows.Close()
+	proposals := []memoryProposal{}
+	for rows.Next() {
+		var p memoryProposal
+		var raw string
+		err = rows.Scan(&p.Proposal, &p.Project, &p.Layer, &p.Slug, &p.Base, &p.Content, &raw, &p.Status, &p.Author, &p.Task, &p.Attempt, &p.Reviewer, &p.Reason)
+		if err == nil {
+			err = json.Unmarshal([]byte(raw), &p.Evidence)
+		}
+		if err != nil {
+			memoryAPIError(w, err)
+			return
+		}
+		proposals = append(proposals, p)
+	}
+	if err = rows.Err(); err != nil {
+		memoryAPIError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"proposals": proposals})
+}

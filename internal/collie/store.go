@@ -14,6 +14,10 @@ import (
 // restarted at any time without losing what the system knows (state).
 
 type Trigger struct {
+	MemoryProject string    `json:"memory_project,omitempty"`
+	MemoryTask    string    `json:"memory_task,omitempty"`
+	MemoryHints   []string  `json:"memory_hints,omitempty"`
+
 	AttemptID string    `json:"attempt_id,omitempty"`
 	OutboxID  string    `json:"outbox_id,omitempty"`
 	ID        string    `json:"id"`

@@ -53,9 +53,10 @@ type ProjectBindingQuery struct {
 }
 
 type ProjectBinding struct {
-	ProjectID  string
-	Ambiguous  bool
-	Candidates []string
+	crossMachine bool
+	ProjectID    string
+	Ambiguous    bool
+	Candidates   []string
 }
 
 func bindingCandidates(ids []string, exact bool) ProjectBinding {

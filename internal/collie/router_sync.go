@@ -233,6 +233,9 @@ func (sp *Super) pushRouterToNode(ctx context.Context, machine string) (string, 
 		return "", err
 	}
 	files := collectRouterTree(sp.routerDir(), nil)
+	if sp.s.token != "" {
+		files = append(files, routerSyncItem{reviewGrantFile, sp.s.reviewGrant(machine)})
+	}
 	b, _ := json.Marshal(map[string]any{"files": files})
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
