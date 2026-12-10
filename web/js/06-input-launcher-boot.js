@@ -759,7 +759,7 @@
       archived: nextArch,
     } });
     if (target.type === "pane" && nextArch) {
-      await loadHistory();
+      await loadHistory(true);
       if (target.activeNow) location.hash = "#/collie";
     }
     await refreshSessionMeta();
@@ -775,7 +775,7 @@
       kind: target.kind || "", machine: target.machine || "", session: target.session || "",
     } });
     if (target.ext_id) ext = ext.filter((x) => x.id !== target.ext_id);
-    if (target.hist_id) hist = hist.filter((x) => x.id !== target.hist_id);
+    if (target.hist_id) { hist = hist.filter((x) => x.id !== target.hist_id); histHash = ""; }
     await refreshSessionMeta();
     if (target.activeNow) location.hash = "#/collie";
     toast("已删除会话");
@@ -1683,7 +1683,13 @@
   // ───────────────────────────── command palette (⌘K / Ctrl+K) + cross-machine full-text search
   const cmdk = $("#cmdk"), cmdkInput = $("#cmdk-input"), cmdkList = $("#cmdk-list");
   let cmdkItems = [], cmdkIdx = 0;
-  let cmdkSearchQ = "", cmdkSearchHits = [], cmdkSearchBusy = false, cmdkSearchTimer = null, cmdkSearchSeq = 0;
+  let cmdkSearchQ = "", cmdkSearchHits = [], cmdkSearchBusy = false, cmdkSearchTimer = null, cmdkSearchSeq = 0, cmdkSearchCtrl = null;
+  function abortCmdkSearch() {
+    if (cmdkSearchCtrl) {
+      try { cmdkSearchCtrl.abort(); } catch {}
+      cmdkSearchCtrl = null;
+    }
+  }
 
   function highlightMatchHTML(str, needle) {
     const raw = String(str || "");
@@ -1695,6 +1701,7 @@
   }
 
   async function runCmdkSearch(q) {
+    abortCmdkSearch();
     const trimmed = (q || "").trim();
     if ([...trimmed].length < 2) {
       cmdkSearchQ = "";
@@ -1703,17 +1710,20 @@
       return;
     }
     const seq = ++cmdkSearchSeq;
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    cmdkSearchCtrl = ctrl;
     cmdkSearchQ = trimmed;
     cmdkSearchBusy = true;
     renderCmdk();
     try {
-      const r = await api(`/api/search?q=${encodeURIComponent(trimmed)}`);
+      const r = await api(`/api/search?q=${encodeURIComponent(trimmed)}`, ctrl ? { signal: ctrl.signal } : {});
       if (seq !== cmdkSearchSeq) return;
       cmdkSearchHits = r.results || [];
-    } catch {
-      if (seq !== cmdkSearchSeq) return;
+    } catch (err) {
+      if (err?.name === "AbortError" || seq !== cmdkSearchSeq) return;
       cmdkSearchHits = [];
     } finally {
+      if (cmdkSearchCtrl === ctrl) cmdkSearchCtrl = null;
       if (seq === cmdkSearchSeq) {
         cmdkSearchBusy = false;
         if (cmdk?.open) renderCmdk();
@@ -1867,6 +1877,7 @@
     if (cmdk.open) { cmdk.close(); return; }
     closePick();
     clearTimeout(cmdkSearchTimer);
+    abortCmdkSearch();
     cmdkSearchSeq++;
     cmdkSearchQ = "";
     cmdkSearchHits = [];
@@ -1879,6 +1890,12 @@
   }
   $("#cmdk-btn")?.addEventListener("click", openCmdk);
   $("#cmdk-close")?.addEventListener("click", () => cmdk?.close());
+  cmdk?.addEventListener("close", () => {
+    clearTimeout(cmdkSearchTimer);
+    abortCmdkSearch();
+    cmdkSearchSeq++;
+    cmdkSearchBusy = false;
+  });
   cmdk?.addEventListener("click", (e) => {
     if (e.target === cmdk) { cmdk.close(); return; }
     const b = e.target.closest(".cmdk-item[data-ci]");
@@ -1892,6 +1909,7 @@
     const q = cmdkInput.value.trim();
     clearTimeout(cmdkSearchTimer);
     if ([...q].length < 2) {
+      abortCmdkSearch();
       cmdkSearchSeq++;
       cmdkSearchHits = [];
       cmdkSearchBusy = false;

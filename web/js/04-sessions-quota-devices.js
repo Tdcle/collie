@@ -39,7 +39,7 @@
   }
 
   // ───────────────────────────── ended sessions: read them, continue them
-  let hist = [];
+  let hist = [], histHash = "";
   // workerHist: the ended session named name that a line at time at was
   // about: the first of that name to end after it.
   const workerHist = (name, at) => {
@@ -59,13 +59,28 @@
     }
     return best;
   };
-  async function loadHistory() {
-    if (document.hidden && hist.length) return;
-    try { hist = (await api("/api/history")).sessions || []; } catch { return; }
-    hist = hist.concat(...await fromHubs("/api/history", "hist"));
-    renderSide();
-    if (view === "collie") scheduleSuperRender();
-    if (view === "ext" && extCur?.startsWith("h:")) renderHistHead(extCur.slice(2));
+  async function loadHistory(force = false) {
+    if (!force && document.hidden && hist.length) return;
+    let changed = false;
+    try {
+      const q = !force && histHash && hist.length ? `?hash=${encodeURIComponent(histHash)}` : "";
+      const r = await api("/api/history" + q);
+      if (!r.unchanged) {
+        histHash = r.hash || r.etag || "";
+        hist = r.sessions || [];
+        changed = true;
+      }
+    } catch { return; }
+    if (hubs.length) {
+      const remoteHist = (await fromHubs("/api/history", "hist")).flat();
+      hist = hist.filter((x) => !x.hub).concat(remoteHist);
+      changed = true;
+    }
+    if (changed) {
+      renderSide();
+      if (view === "collie") scheduleSuperRender();
+      if (view === "ext" && extCur?.startsWith("h:")) renderHistHead(extCur.slice(2));
+    }
   }
   const ago = (t) => {
     const s = (Date.now() - new Date(t)) / 1000;
@@ -216,6 +231,7 @@
         if (matched) {
           await api(`/api/history/${encodeURIComponent(h.id)}/delete`, { body: {} }).catch(() => {});
           hist = hist.filter((x) => x.id !== h.id);
+          histHash = "";
           renderHist();
           location.hash = "#/x/" + encodeURIComponent(matched.id);
         } else {
@@ -239,6 +255,7 @@
     await api(`/api/history/${encodeURIComponent(h.id)}/delete`, { body: {} }).catch(() => {});
     await api("/api/sessions/archive", { body: { kind: h.kind, machine: h.machine || "", session: h.session, hist_id: h.id, archived: false } }).catch(() => {});
     hist = hist.filter((x) => x.id !== h.id);
+    histHash = "";
     renderHist();
     location.hash = "#/p/" + encodeURIComponent(r.pane_id);
   }
@@ -454,8 +471,8 @@
       projGrp.hidden = Boolean(sideStatus && !visibleProjs.length);
       if (projCntEl) projCntEl.textContent = visibleProjs.length || "";
 
-      if (visibleProjs.length) {
-        projListEl.innerHTML = visibleProjs.map((p) => {
+      const projHTML = visibleProjs.length
+        ? visibleProjs.map((p) => {
           const items = byProj.get(p.id) || [];
           const hasActive = items.some((x) => x.active);
           const hasBlocked = items.some((x) => x.isBlocked);
@@ -490,9 +507,11 @@
             </div>
             ${childHTML}
           </div>`;
-        }).join("");
-      } else {
-        projListEl.innerHTML = `<button type="button" class="proj-empty-cta" data-open-launch="project">${GLYPHS.folder}<span>点击绑定常用项目目录，会话自动按项目归组</span></button>`;
+        }).join("")
+        : `<button type="button" class="proj-empty-cta" data-open-launch="project">${GLYPHS.folder}<span>点击绑定常用项目目录，会话自动按项目归组</span></button>`;
+      if (projListEl._html !== projHTML) {
+        projListEl._html = projHTML;
+        projListEl.innerHTML = projHTML;
       }
     }
 
@@ -525,14 +544,22 @@
 
     const listEl = $("#session-list");
     if (listEl) {
-      listEl.innerHTML = shown.length ? shown.map((x) => x.html).join("") + moreBtn : `<li class="empty-hint">${emptyMsg}</li>`;
+      const listHTML = shown.length ? shown.map((x) => x.html).join("") + moreBtn : `<li class="empty-hint">${emptyMsg}</li>`;
+      if (listEl._html !== listHTML) {
+        listEl._html = listHTML;
+        listEl.innerHTML = listHTML;
+      }
     }
 
     const archGrp = $("#archived-group"), archList = $("#archived-list"), archCnt = $("#archived-count");
     if (archGrp && archList) {
       archGrp.hidden = !archived.length;
       if (archCnt) archCnt.textContent = archived.length || "";
-      archList.innerHTML = archived.map((x) => x.html).join("");
+      const archHTML = archived.map((x) => x.html).join("");
+      if (archList._html !== archHTML) {
+        archList._html = archHTML;
+        archList.innerHTML = archHTML;
+      }
       if (archived.some((x) => x.active)) archGrp.open = true;
     }
   }
@@ -1179,6 +1206,7 @@
         </form>
       </div>`;
     document.querySelectorAll("#add-hub input").forEach((i, n) => { i.value = typed[n] || ""; });
+    enhanceSelects($("#devices-body"));
   }
 
   $("#devices-body").addEventListener("change", (e) => {

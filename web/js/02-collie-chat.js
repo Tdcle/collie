@@ -1,6 +1,74 @@
   // ───────────────────────────── Collie (super-agent) view
   let superSig = "";
   const expandedEvents = new Set();
+  const superMdCache = new Map();
+  const superUserCache = new Map();
+  function cachedCollieMd(e) {
+    const text = e.text || "";
+    const key = (e.id || "") + "\0" + text;
+    let hit = superMdCache.get(key);
+    if (!hit) {
+      const rendered = md(text);
+      hit = { rendered, media: `${imagesIn(text)}${artifactsIn(text, rendered)}` };
+      if (superMdCache.size >= 600) superMdCache.delete(superMdCache.keys().next().value);
+      superMdCache.set(key, hit);
+    }
+    return hit;
+  }
+  function cachedUserText(text, foldKey) {
+    const isOpen = expandedUserMsgs.has(foldKey) ? 1 : 0;
+    const key = `${foldKey}\0${isOpen}\0${text || ""}`;
+    let hit = superUserCache.get(key);
+    if (hit === undefined) {
+      hit = userText(text, foldKey);
+      if (superUserCache.size >= 600) superUserCache.delete(superUserCache.keys().next().value);
+      superUserCache.set(key, hit);
+    }
+    return hit;
+  }
+  function patchSuperChunks(box, chunks) {
+    const prevMap = box._chunkMap;
+    if (!(prevMap instanceof Map) || box.children.length !== prevMap.size) return false;
+    const nextMap = new Map();
+    const nextNodes = [];
+    const tpl = document.createElement("template");
+    for (const c of chunks) {
+      let node = prevMap.get(c.key);
+      if (node && node._chunkHtml === c.html) {
+        prevMap.delete(c.key);
+      } else {
+        tpl.innerHTML = c.html;
+        if (tpl.content.childElementCount !== 1) return false;
+        node = tpl.content.firstElementChild;
+        node._chunkKey = c.key;
+        node._chunkHtml = c.html;
+      }
+      nextMap.set(c.key, node);
+      nextNodes.push(node);
+    }
+    for (const stale of prevMap.values()) stale.remove();
+    for (let i = 0; i < nextNodes.length; i++) {
+      const want = nextNodes[i];
+      const cur = box.children[i];
+      if (cur !== want) box.insertBefore(want, cur || null);
+    }
+    box._chunkMap = nextMap;
+    return true;
+  }
+  function indexSuperChunks(box, chunks) {
+    if (typeof Node !== "undefined" && box instanceof Node && box.children.length === chunks.length) {
+      const nextMap = new Map();
+      for (let i = 0; i < chunks.length; i++) {
+        const el = box.children[i];
+        el._chunkKey = chunks[i].key;
+        el._chunkHtml = chunks[i].html;
+        nextMap.set(chunks[i].key, el);
+      }
+      box._chunkMap = nextMap;
+    } else {
+      box._chunkMap = null;
+    }
+  }
   const routerModelMachine = (r) => {
     if (r?.machine || r?.alive) return r.machine || "";
     const ms = runnableMachines();
@@ -839,16 +907,29 @@
       $("#crew").innerHTML = crewHTML;
     }
     const allEntries = chatEntries();
-    let html = "", prevRole = "";
+    let prevRole = "";
+    const chunks = [];
+    const chunkKeyCounts = new Map();
+    const pushChunk = (baseKey, chunkHtml) => {
+      if (!chunkHtml) return;
+      const n = (chunkKeyCounts.get(baseKey) || 0) + 1;
+      chunkKeyCounts.set(baseKey, n);
+      chunks.push({ key: n === 1 ? baseKey : `${baseKey}#${n}`, html: chunkHtml });
+    };
+    if (olderBusy) {
+      pushChunk("earlier-top", `<div class="earlier-row">加载中…</div>`);
+    } else if (isDetached && canLoadOlder()) {
+      pushChunk("earlier-top", `<div class="earlier-row"><button type="button" class="btn ghost small" data-load-older>加载更早消息</button></div>`);
+    }
     if (!allEntries.length) {
-      html = `<div class="hello"><img src="/icon.svg" alt="">
+      pushChunk("hello", `<div class="hello"><img src="/icon.svg" alt="">
         <h3>一个总控台，调度所有电脑上的 Agent</h3>
         <p>直接把目标告诉 Collie。它会结合长期记忆理解上下文、拆解子任务，在你的 Mac、Windows 或开发机上并行调度 Claude、Codex 与 Antigravity，只在需要你拍板或验收时汇报。</p>
         <div class="ideas">
           <button data-idea="看一下最近改动最多的三个项目，各派一个 agent 检查有没有失败的测试，最后给我一句话总结。">并行检查多个仓库的测试与构建状态</button>
           <button data-idea="每天早上 9 点帮我看一下各台电脑上任务的进展，有卡住的就告诉我。">设置工作日常态化巡检与进度汇报</button>
           <button data-idea="以后 GitHub 上有人评论 @collie 的 issue，就派一个 agent 去复现，确认后再告诉我。">接入外部 Webhook 自动响应研发事件</button>
-        </div></div>`;
+        </div></div>`);
     } else {
       let prev = "", lastAt = 0;
       let lastUser = "", sinceUser = 0, lastEvent = "", lastCollie = "", sinceCollie = 0, lastQuoted = "";
@@ -980,8 +1061,8 @@
 
       const renderCollieSay = (e, ei, cont, inDrawer = false) => {
         const at = +new Date(e.at) || 0;
-        const rendered = md(e.text);
-        const tailExtras = `${imagesIn(e.text)}${artifactsIn(e.text, rendered)}${replyOpts(e, ei)}${msgActs(e, at)}`;
+        const { rendered, media } = cachedCollieMd(e);
+        const tailExtras = `${media}${replyOpts(e, ei)}${msgActs(e, at)}`;
         const resHTML = `<div class="say${cont ? " cont" : ""}${inDrawer ? " in-proc" : ""}"><span class="avatar">${cont ? "" : `<img src="/icon.svg" alt="">`}</span><div class="msg assistant" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${quote(e)}${rendered}${tailExtras}</div></div>`;
         sinceUser++; lastEvent = ""; lastCollie = e.id; sinceCollie = 0;
         return resHTML;
@@ -1071,10 +1152,14 @@
       const isCleanupStopEvent = (e) => e.role === "event" && e.tone === "info" && /(?:已停止|已退出)$/.test(String(e.text || "").trim());
 
       const emitRawItem = ({ e, ei }) => {
-        html += maybeTimeSep(e);
+        const sep = maybeTimeSep(e);
+        if (sep) pushChunk(`sep:${e.id || ei}`, sep);
         const cont = e.role === "collie" && prev === "collie";
         prev = prevRole = e.role;
-        html += e.role === "collie" ? renderCollieSay(e, ei, cont) : renderEventItem(e);
+        pushChunk(
+          `${e.role === "collie" ? "say" : "ev"}:${e.id || ei}`,
+          e.role === "collie" ? renderCollieSay(e, ei, cont) : renderEventItem(e)
+        );
       };
 
       const emitProcDrawer = (procItems, anchorItem) => {
@@ -1083,9 +1168,10 @@
           for (const it of procItems) emitRawItem(it);
           return;
         }
-        if (anchorItem) html += maybeTimeSep(anchorItem.e);
-        else html += maybeTimeSep(procItems[0].e);
+        const sepEntry = anchorItem ? anchorItem.e : procItems[0].e;
+        const sep = maybeTimeSep(sepEntry);
         const procKey = "sp-" + (procItems[0].e.id || anchorItem?.e?.id || procItems[0].ei);
+        if (sep) pushChunk(`sep:${procKey}`, sep);
         const interimN = procItems.filter((x) => x.e.role === "collie").length;
         const evList = procItems.filter((x) => x.e.role === "event").map((x) => x.e);
         const errN = evList.filter((e) => e.tone === "error").length;
@@ -1107,10 +1193,13 @@
           procPrev = e.role;
           procInner += e.role === "collie" ? renderCollieSay(e, ei, cont, true) : renderEventItem(e);
         }
-        html += `<details class="turn-proc collie-proc" data-proc-id="${esc(procKey)}" ${openSuperProcs.has(procKey) ? "open" : ""}>`
+        pushChunk(
+          `proc:${procKey}`,
+          `<details class="turn-proc collie-proc" data-proc-id="${esc(procKey)}" ${openSuperProcs.has(procKey) ? "open" : ""}>`
           + `<summary><svg class="tp-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg><span class="tp-title">调度与执行过程</span>`
           + `<span class="tp-sub">${esc(sumParts.join(" · "))}${errN ? ` · <b class="errs">${errN} 次异常</b>` : ""}</span>`
-          + `</summary><div class="turn-proc-body collie-proc-body">${procInner}</div></details>`;
+          + `</summary><div class="turn-proc-body collie-proc-body">${procInner}</div></details>`
+        );
         prev = "event";
       };
 
@@ -1149,7 +1238,8 @@
         const { e } = cur;
         if (e.role === "user") {
           flushUnanchoredProc(procBuf, false);
-          html += maybeTimeSep(e);
+          const sep = maybeTimeSep(e);
+          if (sep) pushChunk(`sep:${e.id || vi}`, sep);
           const at = +new Date(e.at) || 0;
           prev = prevRole = "user";
           const delivery = sup.delivery?.[e.id];
@@ -1162,7 +1252,10 @@
             if (connected && delivery === "delivered" && e.id === waitingID && (!chatEntryIds || chatEntryIds.has(e.id)) && r.alive && !r.replied) receipt += " · 等待回复";
             if (!connected) receipt += " · 等待同步";
           }
-          html += `<div class="mine"><div class="msg user" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${quote(e)}${userText(e.text, "s:" + (e.id || vi))}</div>${receipt ? `<small class="send-state">${receipt}</small>` : ""}${mineActs(e, at)}</div>`;
+          pushChunk(
+            `user:${e.id || e.body?.client_id || vi}`,
+            `<div class="mine"><div class="msg user" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${quote(e)}${cachedUserText(e.text, "s:" + (e.id || vi))}</div>${receipt ? `<small class="send-state">${receipt}</small>` : ""}${mineActs(e, at)}</div>`
+          );
           lastUser = e.id; sinceUser = 0; lastEvent = ""; sinceCollie++; lastQuoted = "";
           vi++;
           continue;
@@ -1222,7 +1315,7 @@
             ? "Collie 正在整理记忆，完成后自动醒来…"
             : (stepTxt || "Collie 正在思考与编排…");
         const dotSt = collieDot(r.status);
-        html += `<div class="collie-live"><span class="avatar"><img src="/icon.svg" alt=""></span><div class="collie-live-pill"><span class="dot ${esc(dotSt)}"></span><span>${esc(liveLabel)}</span></div></div>`;
+        pushChunk("live", `<div class="collie-live"><span class="avatar"><img src="/icon.svg" alt=""></span><div class="collie-live-pill"><span class="dot ${esc(dotSt)}"></span><span>${esc(liveLabel)}</span></div></div>`);
       }
     }
     // Everything waiting on the human, in one place, answerable right here.
@@ -1238,27 +1331,27 @@
         <span class="body"><div class="name">${esc(title(a))} 等你确认</div><div class="sub">${esc(a.name === ROUTER ? "它停在一个对话框上，处理后才能继续" : (KIND_LABEL[a.kind] || a.kind) + " · " + tilde(a.cwd))}</div></span>
         <span class="go">处理 →</span></a>`;
       }).filter(Boolean);
-      if (needCards.length) html += `<div class="needs">${needCards.join("")}</div>`;
+      if (needCards.length) pushChunk("needs", `<div class="needs">${needCards.join("")}</div>`);
     }
     renderPendingBar();
-    if (olderBusy) {
-      html = `<div class="earlier-row">加载中…</div>` + html;
-    } else if (isDetached && canLoadOlder()) {
-      html = `<div class="earlier-row"><button type="button" class="btn ghost small" data-load-older>加载更早消息</button></div>` + html;
-    }
     if (newerBusy) {
-      html += `<div class="earlier-row">加载中…</div>`;
+      pushChunk("earlier-bot", `<div class="earlier-row">加载中…</div>`);
     } else if (isDetached) {
-      html += `<div class="earlier-row">${canLoadNewer() ? `<button type="button" class="btn ghost small" data-load-newer>加载后续消息</button>` : ""}<button type="button" class="btn ghost small" data-return-live>回到最新对话 ↓</button></div>`;
+      pushChunk("earlier-bot", `<div class="earlier-row">${canLoadNewer() ? `<button type="button" class="btn ghost small" data-load-newer>加载后续消息</button>` : ""}<button type="button" class="btn ghost small" data-return-live>回到最新对话 ↓</button></div>`);
     }
+    const html = chunks.map((c) => c.html).join("");
     const activeInline = activeInlineDecisionInput(box);
     let preservedActiveInline = false;
     if (html !== superSig || forceDom) {
       superSig = html;
       if (activeInline && patchSuperAroundActiveInline(box, scroller, html, activeInline)) {
         preservedActiveInline = true;
+        box._chunkMap = null;
+      } else if (!forceDom && typeof Node !== "undefined" && box instanceof Node && patchSuperChunks(box, chunks)) {
+        syncInlineDecisionInputs(box);
       } else {
         box.innerHTML = html;
+        indexSuperChunks(box, chunks);
         syncInlineDecisionInputs(box);
       }
       if (flashEntry.until > Date.now() && flashEntry.id) {

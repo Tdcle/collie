@@ -247,16 +247,11 @@
   addEventListener("resize", () => closePick());
   document.addEventListener("scroll", (e) => { if (pickOpen && !pickPop.contains(e.target)) closePick(); }, true);
   document.addEventListener("change", (e) => { if (e.target.tagName === "SELECT") syncPick(e.target); });
-  new MutationObserver((ms) => {
-    for (const m of ms) {
-      for (const n of m.addedNodes) {
-        if (n.nodeType !== 1) continue;
-        if (n.tagName === "SELECT") enhance(n); else n.querySelectorAll?.("select").forEach(enhance);
-      }
-      const s = m.target.closest?.("select");
-      if (s) syncPick(s);
-    }
-  }).observe(document.body, { childList: true, subtree: true });
+  function enhanceSelects(root = document) {
+    if (!root) return;
+    if (root.tagName === "SELECT") { enhance(root); syncPick(root); return; }
+    root.querySelectorAll?.("select").forEach((s) => { enhance(s); syncPick(s); });
+  }
   $$("select").forEach(enhance);
 
 

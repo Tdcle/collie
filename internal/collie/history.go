@@ -2,6 +2,8 @@ package collie
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log"
@@ -174,8 +176,26 @@ func (s *Server) listHistory(w http.ResponseWriter, r *http.Request) {
 	s.loadHistory()
 	list := append([]*Ended{}, history.list...)
 	history.Unlock()
+	if list == nil {
+		list = []*Ended{}
+	}
 	sort.SliceStable(list, func(i, j int) bool { return list[i].Ended.After(list[j].Ended) })
-	writeJSON(w, 200, map[string]any{"sessions": list})
+	raw, _ := json.Marshal(list)
+	sum := sha256.Sum256(raw)
+	etag := hex.EncodeToString(sum[:8])
+	want := strings.Trim(r.URL.Query().Get("etag"), `"`)
+	if want == "" {
+		want = strings.Trim(r.URL.Query().Get("hash"), `"`)
+	}
+	if want != "" && want == etag {
+		writeJSON(w, 200, map[string]any{"unchanged": true, "etag": etag, "hash": etag})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(200)
+	_, _ = w.Write([]byte(`{"etag":"` + etag + `","hash":"` + etag + `","sessions":`))
+	_, _ = w.Write(raw)
+	_, _ = w.Write([]byte(`}`))
 }
 
 func (s *Server) deleteHistory(w http.ResponseWriter, r *http.Request) {

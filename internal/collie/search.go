@@ -1,6 +1,7 @@
 package collie
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -313,6 +314,60 @@ func (s *Server) searchLocalMachine(ctx context.Context, q, machineTag string) [
 	return hits
 }
 
+func isASCIIBytes(b []byte) bool {
+	for _, c := range b {
+		if c >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+// containsASCIIFold reports whether haystack contains needleLow (already lowercase ASCII)
+// using an allocation-free case-insensitive scan.
+func containsASCIIFold(haystack, needleLow []byte) bool {
+	n := len(needleLow)
+	if n == 0 {
+		return true
+	}
+	if len(haystack) < n {
+		return false
+	}
+	first := needleLow[0]
+	limit := len(haystack) - n
+	for i := 0; i <= limit; i++ {
+		c := haystack[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		ok := true
+		for j := 1; j < n; j++ {
+			hc := haystack[i+j]
+			if hc >= 'A' && hc <= 'Z' {
+				hc += 'a' - 'A'
+			}
+			if hc != needleLow[j] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+func lineContainsFold(line, needleLow []byte, asciiNeedle bool) bool {
+	if asciiNeedle {
+		return containsASCIIFold(line, needleLow)
+	}
+	return bytes.Contains(bytes.ToLower(line), needleLow)
+}
+
 func (s *Server) searchTranscriptFile(path, format, qLow string, needleLow []byte) (string, bool) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -324,21 +379,36 @@ func (s *Server) searchTranscriptFile(path, format, qLow string, needleLow []byt
 		return "", false
 	}
 	const maxScan = 2 << 20
+	seeked := false
 	if fi.Size() > maxScan {
-		_, _ = f.Seek(fi.Size()-maxScan, io.SeekStart)
-	}
-	raw, err := io.ReadAll(f)
-	if err != nil || len(raw) == 0 {
-		return "", false
-	}
-	if !bytes.Contains(bytes.ToLower(raw), needleLow) {
-		return "", false
-	}
-	tr := newTranscript(path, format)
-	for _, line := range bytes.Split(raw, []byte("\n")) {
-		if len(line) > 0 {
-			tr.line(line)
+		if _, err := f.Seek(fi.Size()-maxScan, io.SeekStart); err == nil {
+			seeked = true
 		}
+	}
+	br := bufio.NewReaderSize(f, 64<<10)
+	if seeked {
+		// Discard the partial first line after seeking into the middle of a JSONL file.
+		_, _ = br.ReadBytes('\n')
+	}
+	asciiNeedle := isASCIIBytes(needleLow)
+	var tr *transcript
+	for {
+		rawLine, err := br.ReadBytes('\n')
+		if len(rawLine) > 0 {
+			line := bytes.TrimRight(rawLine, "\r\n")
+			if len(line) > 0 && lineContainsFold(line, needleLow, asciiNeedle) {
+				if tr == nil {
+					tr = newTranscript(path, format)
+				}
+				tr.line(line)
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	if tr == nil {
+		return "", false
 	}
 	msgs := tr.view()
 	for i := len(msgs) - 1; i >= 0; i-- {

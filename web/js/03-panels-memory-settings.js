@@ -145,6 +145,7 @@
           const first = !body._memSig;
           body._memSig = sig;
           body.innerHTML = memoryHTML(r, memTab);
+          enhanceSelects(body);
           if (!first) body.querySelectorAll("details.mem-fold").forEach((d) => d.open = open.has(d.dataset.path || d.querySelector("summary")?.textContent));
         }
       } else if (which === "timers") {
@@ -159,11 +160,13 @@
         if (sig !== body._timerSig) {
           body._timerSig = sig;
           body.innerHTML = timersHTML(ts);
+          enhanceSelects(body);
         }
       } else if (which === "hooks") {
         const r = await api("/api/super/settings");
         if (view !== "hooks") return;
         body.innerHTML = hooksHTML(r);
+        enhanceSelects(body);
       } else if (which === "settings") {
         if (settingsTab === "local") {
           body.innerHTML = prefsHTML();
@@ -171,6 +174,7 @@
           const r = await api("/api/super/settings");
           if (view !== "settings" || settingsTab !== "collie") return;
           body.innerHTML = settingsHTML(r);
+          enhanceSelects(body);
           api("/api/super/lark?fresh").then((l) => {
             const el = $("#lark-who");
             if (el) el.textContent = l.ready ? `发给 ${l.who || "lark-cli 登录的人"}（以机器人身份）` : `${l.problem}，所以不会发`;
@@ -1243,6 +1247,7 @@
     if (!body || view !== "timers") return;
     body._timerSig = timersSig(timersData);
     body.innerHTML = timersHTML(timersData);
+    enhanceSelects(body);
   }
   function renderTimerModalStatus() {
     const st = timerModalState;
@@ -1306,7 +1311,10 @@
       ].filter(Boolean).join("");
     }
     const pickerEl = $("#tm-modal-picker");
-    if (pickerEl) pickerEl.innerHTML = schedulePickerHTML(sched, { allowCustom: true });
+    if (pickerEl) {
+      pickerEl.innerHTML = schedulePickerHTML(sched, { allowCustom: true });
+      enhanceSelects(pickerEl);
+    }
     const enBtn = $("#tm-modal-enable");
     const enTxt = $("#tm-modal-enable-txt");
     if (enBtn) enBtn.setAttribute("aria-checked", timerModalState.enabled ? "true" : "false");
@@ -1677,6 +1685,7 @@
   // Fills a model picker and its effort picker from what that agent offers.
   async function fillModels(form, who) {
     const kindSel = form[who + "_kind"], modelSel = form[who + "_model"], effSel = form[who + "_effort"];
+    enhance(modelSel); enhance(effSel);
     const kShort = kindSel.value === "antigravity" ? "agy" : kindSel.value;
     let machine = "";
     if (who === "worker" && form.worker_machine) {
@@ -1993,6 +2002,7 @@
       $("#panel-body")._memSig = "";
       if (memLastData) {
         $("#panel-body").innerHTML = memoryHTML(memLastData, memTab);
+        enhanceSelects($("#panel-body"));
       } else {
         loadPanel("memory");
       }
@@ -2003,7 +2013,7 @@
       memSelNote = selNoteEl.dataset.selNote;
       memEditing = false;
       $("#panel-body")._memSig = "";
-      if (memLastData) $("#panel-body").innerHTML = memoryHTML(memLastData, memTab);
+      if (memLastData) { $("#panel-body").innerHTML = memoryHTML(memLastData, memTab); enhanceSelects($("#panel-body")); }
       return;
     }
     const selSkillEl = e.target.closest("[data-sel-skill]");
@@ -2011,7 +2021,7 @@
       memSelSkill = selSkillEl.dataset.selSkill;
       memEditing = false;
       $("#panel-body")._memSig = "";
-      if (memLastData) $("#panel-body").innerHTML = memoryHTML(memLastData, memTab);
+      if (memLastData) { $("#panel-body").innerHTML = memoryHTML(memLastData, memTab); enhanceSelects($("#panel-body")); }
       return;
     }
     // Execution trajectory filter cards & task text expand/collapse
@@ -2082,7 +2092,7 @@
     if (t.dataset.act === "mem-new-note" || t.dataset.act === "mem-cancel-new-note") {
       memCreatingNote = t.dataset.act === "mem-new-note";
       $("#panel-body")._memSig = "";
-      if (memLastData) $("#panel-body").innerHTML = memoryHTML(memLastData, memTab);
+      if (memLastData) { $("#panel-body").innerHTML = memoryHTML(memLastData, memTab); enhanceSelects($("#panel-body")); }
       if (memCreatingNote) $("#mem-new-note-form input[name=slug]")?.focus();
       return;
     }
@@ -2109,7 +2119,7 @@
     if (t.dataset.act === "skill-new" || t.dataset.act === "skill-cancel-new") {
       memCreatingSkill = t.dataset.act === "skill-new";
       $("#panel-body")._memSig = "";
-      if (memLastData) $("#panel-body").innerHTML = memoryHTML(memLastData, memTab);
+      if (memLastData) { $("#panel-body").innerHTML = memoryHTML(memLastData, memTab); enhanceSelects($("#panel-body")); }
       if (memCreatingSkill) $("#mem-new-skill-form input[name=slug]")?.focus();
       return;
     }
@@ -2211,9 +2221,11 @@
         toast(`已更新 ${src} 的处理策略`);
       } else {
         $("#policies")?.insertAdjacentHTML("beforeend", policyRow({ source: src, action: act, allow: [] }));
+        enhanceSelects($("#policies"));
       }
     } else if (t.id === "add-policy") {
       $("#policies").insertAdjacentHTML("beforeend", policyRow());
+      enhanceSelects($("#policies"));
     } else if (t.hasAttribute("data-del-policy")) {
       t.closest(".policy").remove();
     } else if (t.id === "save-policies") {
