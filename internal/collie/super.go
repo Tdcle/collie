@@ -1471,6 +1471,17 @@ func (sp *Super) deliver(ctx context.Context, target, pane string, list []*Trigg
 			list = list[:1]
 		}
 	}
+	// A targeted revision is a stand-alone instruction with its own evidence.
+	if i := slices.IndexFunc(list, func(t *Trigger) bool { return strings.HasPrefix(t.Key, "rework/") }); i >= 0 {
+		if i == 0 {
+			if list[0].AttemptID != contextWorker.AttemptID || pane != contextWorker.PaneID || contextWorker.Ended || contextWorker.Stopped {
+				return
+			}
+			list = list[:1]
+		} else {
+			list = list[:i]
+		}
+	}
 	if len(list) > maxDeliverBatchSize {
 		list = list[:maxDeliverBatchSize]
 	}

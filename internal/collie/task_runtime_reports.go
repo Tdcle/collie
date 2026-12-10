@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-func (sp *Super) reportWorker(name, text, taskID, attemptID, eventID string) (TaskReceipt, error) {
+func (sp *Super) reportWorker(name, text, taskID, attemptID, eventID string, artifacts ...ReportArtifact) (TaskReceipt, error) {
 	sp.requestMu.Lock()
 	defer sp.requestMu.Unlock()
 	sp.mu.Lock()
@@ -44,10 +44,10 @@ func (sp *Super) reportWorker(name, text, taskID, attemptID, eventID string) (Ta
 	if (taskID != "" && a.TaskID != taskID) || (name != "" && a.WorkerName != name) {
 		return receipt, ErrTaskTransition
 	}
-	return sp.recordReportLocked(a, text, eventID)
+	return sp.recordReportLocked(a, text, eventID, artifacts...)
 }
 
-func (sp *Super) recordReportLocked(a TaskAttempt, text, eventID string) (TaskReceipt, error) {
+func (sp *Super) recordReportLocked(a TaskAttempt, text, eventID string, artifacts ...ReportArtifact) (TaskReceipt, error) {
 	if eventID == "" {
 		eventID = uuid4()
 	}
@@ -64,7 +64,7 @@ func (sp *Super) recordReportLocked(a TaskAttempt, text, eventID string) (TaskRe
 	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(text)), "BLOCKED:") {
 		kind = "progress"
 	}
-	r, err := sp.ledger.Report(ReportPayloadV1{TaskID: a.TaskID, AttemptID: a.AttemptID, EventID: eventID, Seq: seq, Kind: kind, Summary: text})
+	r, err := sp.ledger.Report(ReportPayloadV1{TaskID: a.TaskID, AttemptID: a.AttemptID, EventID: eventID, Seq: seq, Kind: kind, Summary: text, Artifacts: artifacts})
 	if err != nil || replay {
 		return r, err
 	}
@@ -84,27 +84,60 @@ func (sp *Super) recordReportLocked(a TaskAttempt, text, eventID string) (TaskRe
 
 func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		AttemptID string `json:"attempt_id"`
-		RequestID string `json:"request_id"`
+		TaskID    string        `json:"task_id"`
+		Checks    []ReportCheck `json:"checks"`
+		AttemptID string        `json:"attempt_id"`
+		RequestID string        `json:"request_id"`
 	}
 	if !decode(w, r, &body) {
 		return
 	}
 	decision := map[string]ReviewState{"accept": ReviewAccepted, "rework": ReviewRework}[r.PathValue("decision")]
+	target := r.PathValue("task")
+	targeted := r.URL.Path == "/api/super/ledger/rework"
+	if targeted {
+		target, decision = body.TaskID, ReviewRework
+		if len(body.Checks) == 0 {
+			runtimeHTTPError(w, fmt.Errorf("checks are required for targeted rework"))
+			return
+		}
+	}
 	if decision == "" {
 		http.NotFound(w, r)
 		return
 	}
-	id := body.RequestID
-	if id == "" {
-		id = body.AttemptID + "/" + string(decision)
-	}
 	sp := s.sup
 	sp.requestMu.Lock()
 	defer sp.requestMu.Unlock()
-	receipt, err := sp.ledger.Review("review/"+id, TaskReview{TaskID: r.PathValue("task"), AttemptID: body.AttemptID, Decision: decision})
+	id := body.RequestID
+	if id == "" {
+		id = body.AttemptID + "/" + string(decision)
+		if len(body.Checks) > 0 {
+			var seq int
+			if err := sp.db.QueryRow("SELECT coalesce(max(seq),0) FROM task_events WHERE attempt_id=? AND kind='report_result' AND audit_only=0", body.AttemptID).Scan(&seq); err != nil {
+				runtimeHTTPError(w, err)
+				return
+			}
+			id = fmt.Sprintf("%s/submission/%d", id, seq)
+		}
+	}
+	receipt, err := sp.ledger.Review("review/"+id, TaskReview{TaskID: target, AttemptID: body.AttemptID, Decision: decision, Checks: body.Checks})
 	if err != nil {
 		runtimeHTTPError(w, err)
+		return
+	}
+	if decision == ReviewRework && len(body.Checks) > 0 {
+		sp.spawnMu.Lock()
+		delivery, e := sp.continueRework(receipt)
+		sp.spawnMu.Unlock()
+		if e != nil {
+			runtimeHTTPError(w, e)
+			return
+		}
+		writeJSON(w, 200, struct {
+			TaskReceipt
+			Delivery reworkDelivery `json:"delivery"`
+		}{receipt, delivery})
 		return
 	}
 	writeJSON(w, 200, receipt)
@@ -197,7 +230,7 @@ func (sp *Super) projectOutboxLocked() error {
 		return nil
 	}
 	// Lifecycle receipts feed the ledger view. Only reports and requests wake the router.
-	_, err := sp.db.Exec("UPDATE task_outbox SET status='delivered',delivered_at=? WHERE status='pending' AND event_kind NOT IN ('report_result','report_progress','request_opened','request_resolved')", time.Now().UnixMilli())
+	_, err := sp.db.Exec("UPDATE task_outbox SET status='delivered',delivered_at=? WHERE status='pending' AND event_kind NOT IN ('report_result','report_progress','request_opened','request_resolved','rework_send')", time.Now().UnixMilli())
 	if err != nil {
 		return err
 	}
@@ -233,6 +266,17 @@ func (sp *Super) projectOutboxLocked() error {
 		a, err := sp.ledger.GetAttempt(item.AttemptID)
 		if err != nil {
 			return err
+		}
+		if item.EventKind == "rework_send" {
+			var d struct {
+				Text string `json:"text"`
+			}
+			if err := json.Unmarshal(item.PayloadJSON, &d); err != nil {
+				return err
+			}
+			t := sp.ingestLocked("router", item.ThreadID, routerName, d.Text, "", a.WorkerName, a.WorkerName)
+			t.Key, t.OutboxID, t.AttemptID = item.OutboxID, item.OutboxID, a.AttemptID
+			continue
 		}
 		if item.EventKind == "request_resolved" {
 			var d RequestDecision

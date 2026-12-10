@@ -24,7 +24,7 @@ func runtimeHTTPError(w http.ResponseWriter, err error) {
 }
 
 func (sp *Super) registerDispatch(w *Worker, id spawnIdentity, model, effort string) error {
-	contract := DispatchContractV1{TaskID: w.TaskID, ThreadID: w.Thread, Role: "worker", ContractVersion: 1, Goal: w.Task}
+	contract := DispatchContractV1{TaskID: w.TaskID, ThreadID: w.Thread, Role: "worker", ContractVersion: 1, Goal: w.Task, Acceptance: id.Acceptance, ReviewOfTaskID: id.ReviewOfTaskID}
 	t, err := sp.ledger.GetTask(w.TaskID)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -33,17 +33,32 @@ func (sp *Super) registerDispatch(w *Worker, id spawnIdentity, model, effort str
 			return e
 		}
 		contract.ProjectID = binding.ProjectID
+		if id.ReviewOfTaskID != "" {
+			source, err := sp.ledger.GetTask(id.ReviewOfTaskID)
+			if err != nil {
+				return err
+			}
+			contract.ProjectID = source.ProjectID
+		}
 		if _, err = sp.ledger.Dispatch("dispatch/"+id.RequestID, contract); err != nil {
 			return err
 		}
 	case err != nil:
 		return err
-	case t.LatestAttemptID == "" && t.ThreadID == w.Thread && t.Goal == w.Task:
+	case t.ReviewOfTaskID != id.ReviewOfTaskID:
+		return fmt.Errorf("%w: review source differs from the recorded contract", ErrTaskTransition)
+	case t.LatestAttemptID == "" && t.ThreadID == w.Thread && (t.Goal == w.Task || t.ReviewOfTaskID != ""):
 		// An existing queued contract may have been issued before this runtime.
 	case t.LatestAttemptID != w.AttemptID && (t.ReviewState != ReviewRework || t.ScheduleState != ScheduleQueued):
 		return fmt.Errorf("%w: task already dispatched", ErrTaskTransition)
 	}
-	_, err = sp.ledger.StartAttempt("start/"+id.RequestID, AttemptSpec{DispatchHash: id.Hash, TaskID: w.TaskID, AttemptID: w.AttemptID, Machine: w.Machine, Engine: kinds[w.Kind], RequestedModel: model, Effort: effort, WorkerName: w.Name})
+	if t.TaskID != "" {
+		contract = t.DispatchContractV1
+	}
+	if len(contract.Acceptance) > 0 && id.PreviousAttemptID == "" && id.ReviewOfTaskID == "" {
+		w.Task += contractContext(DispatchContractV1{Acceptance: contract.Acceptance}, w.Task)
+	}
+	_, err = sp.ledger.StartAttempt("start/"+id.RequestID, AttemptSpec{ReworkMode: w.ReworkMode, Cwd: w.Cwd, PreviousAttemptID: id.PreviousAttemptID, DispatchHash: id.Hash, TaskID: w.TaskID, AttemptID: w.AttemptID, Machine: w.Machine, Engine: kinds[w.Kind], RequestedModel: model, Effort: effort, WorkerName: w.Name})
 	return err
 }
 
@@ -121,7 +136,6 @@ func (sp *Super) finishWorkerLaunchLocked(w *Worker, v attemptReply, opErr error
 		return nil
 	}
 	w.PaneID, w.WorkspaceID = v.Pane, v.Workspace
-	w.LaunchPending = false
 	sp.markKVDirtyLocked("worker_starts")
 	sp.markWorkerDirtyLocked(w.Name)
 	if v.State == "rejected" {
@@ -129,6 +143,7 @@ func (sp *Super) finishWorkerLaunchLocked(w *Worker, v attemptReply, opErr error
 		if v.Failure == nil {
 			err = errors.New("worker launch rejected")
 		}
+		w.LaunchPending = false
 		w.Status, w.Ended, w.Note = "failed", true, err.Error()
 		if w.Session == "" {
 			w.Session = previousSession
@@ -144,10 +159,29 @@ func (sp *Super) finishWorkerLaunchLocked(w *Worker, v attemptReply, opErr error
 		w.LaunchPending = true
 		return ErrTaskTransition
 	}
+	if w.ReworkMode == "resume" && w.Session != "" && v.Session != "" && w.Session != v.Session {
+		task, e := sp.ledger.GetTask(w.TaskID)
+		if e != nil {
+			return e
+		}
+		attempt, e := sp.ledger.GetAttempt(w.AttemptID)
+		if e != nil {
+			return e
+		}
+		handoff, e := sp.ledger.handoffBrief(task, attempt.PreviousAttemptID, w.Task)
+		if e != nil {
+			return e
+		}
+		if _, e = sp.db.Exec("UPDATE task_attempts SET rework_mode='handoff' WHERE attempt_id=?", w.AttemptID); e != nil {
+			return e
+		}
+		w.Task, w.ReworkMode = handoff, "handoff"
+	}
 	if err := sp.recordAttemptAck(w, "start", "confirmed", v.Pane, v.Session); err != nil {
 		w.LaunchPending = true
 		return err
 	}
+	w.LaunchPending = false
 	if v.Session != "" {
 		w.Session = v.Session
 	}
@@ -293,6 +327,7 @@ func (sp *Super) confirmBriefLocked(w *Worker, v attemptReply) error {
 func (sp *Super) bindExistingSessionLocked(w *Worker, goal, key string) error {
 	id := spawnIdentity{RequestID: key}
 	bound := *w
+	bound.ReworkMode, bound.ReviewOfTaskID = "", ""
 	bound.Task = firstNonEmpty(goal, w.Name)
 	bound.Thread = firstNonEmpty(w.Thread, mainThread)
 	bound.TaskID = "t-" + hashToken(key)
@@ -306,6 +341,7 @@ func (sp *Super) bindExistingSessionLocked(w *Worker, goal, key string) error {
 		}
 	}
 	w.TaskID, w.AttemptID, w.ApprovalID = bound.TaskID, bound.AttemptID, ""
+	w.ReworkMode, w.ReviewOfTaskID = "", ""
 	w.DeliveryPending = false
 	sp.markWorkerDirtyLocked(w.Name)
 	return sp.saveLocked()

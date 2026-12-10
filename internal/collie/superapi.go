@@ -33,6 +33,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("GET /api/super/project-memory/proposals", s.memoryProposals)
 	api("POST /api/super/project-memory/{action}", s.memoryAction)
 	api("GET /api/super/ledger/events", s.ledgerEvents)
+	api("POST /api/super/ledger/rework", s.reviewTask)
 	api("POST /api/super/say", s.superSay)
 	api("POST /api/super/reply", s.superReply)
 	api("POST /api/super/dismiss", s.superDismiss)
@@ -503,20 +504,22 @@ func replyLen(s string) int {
 
 func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Kind      string   `json:"kind"`
-		Cwd       string   `json:"cwd"`
-		Task      string   `json:"task"`
-		Thread    string   `json:"thread"`
-		Name      string   `json:"name"`
-		By        string   `json:"by"`
-		Machine   *string  `json:"machine"`
-		Model     string   `json:"model"`
-		Effort    string   `json:"effort"`
-		Args      []string `json:"args"`
-		Subscribe *bool    `json:"subscribe"`
-		RequestID string   `json:"request_id"`
-		TaskID    string   `json:"task_id"`
-		Resume    string   `json:"resume"` // a stopped worker to carry on from
+		Kind           string                `json:"kind"`
+		Cwd            string                `json:"cwd"`
+		Task           string                `json:"task"`
+		Thread         string                `json:"thread"`
+		Name           string                `json:"name"`
+		By             string                `json:"by"`
+		Machine        *string               `json:"machine"`
+		Model          string                `json:"model"`
+		Effort         string                `json:"effort"`
+		Args           []string              `json:"args"`
+		Subscribe      *bool                 `json:"subscribe"`
+		RequestID      string                `json:"request_id"`
+		TaskID         string                `json:"task_id"`
+		ReviewOfTaskID string                `json:"review_of_task_id,omitempty"`
+		Acceptance     []AcceptanceCriterion `json:"acceptance,omitempty"`
+		Resume         string                `json:"resume"` // a stopped worker to carry on from
 	}
 	if !decode(w, r, &body) {
 		return
@@ -528,7 +531,7 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 			s.sup.spawnMu.Unlock()
 		}
 	}()
-	id := spawnIdentity{RequestID: body.RequestID, TaskID: body.TaskID}
+	id := spawnIdentity{RequestID: body.RequestID, TaskID: body.TaskID, ReviewOfTaskID: body.ReviewOfTaskID, Acceptance: body.Acceptance}
 	if id.RequestID == "" {
 		id.RequestID = uuid4()
 	}
@@ -565,7 +568,7 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 			body.Thread = old.Thread
 		}
 	}
-	if strings.TrimSpace(body.Task) == "" {
+	if strings.TrimSpace(body.Task) == "" && body.ReviewOfTaskID == "" && body.TaskID == "" {
 		writeJSON(w, 400, map[string]any{"error": "task is required"})
 		return
 	}
@@ -588,7 +591,7 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 	}
 	// Workers subscribe to their own thread unless it is the shared main chat,
 	// which always stays with the router.
-	sub := body.Thread != mainThread
+	sub := body.Thread != mainThread && body.ReviewOfTaskID == ""
 	if body.Subscribe != nil {
 		sub = *body.Subscribe
 	}
@@ -782,12 +785,13 @@ func (s *Server) superSend(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) superReport(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		EventID   string `json:"event_id"`
-		TaskID    string `json:"task_id"`
-		AttemptID string `json:"attempt_id"`
-		Worker    string `json:"worker"`
-		Pane      string `json:"pane"`
-		Text      string `json:"text"`
+		EventID   string           `json:"event_id"`
+		TaskID    string           `json:"task_id"`
+		AttemptID string           `json:"attempt_id"`
+		Worker    string           `json:"worker"`
+		Pane      string           `json:"pane"`
+		Text      string           `json:"text"`
+		Artifacts []ReportArtifact `json:"artifacts"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -830,7 +834,7 @@ func (s *Server) superReport(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "could not tell which worker you are; pass --worker <name>"})
 		return
 	}
-	receipt, err := s.sup.reportWorker(name, strings.TrimSpace(body.Text), body.TaskID, body.AttemptID, body.EventID)
+	receipt, err := s.sup.reportWorker(name, strings.TrimSpace(body.Text), body.TaskID, body.AttemptID, body.EventID, body.Artifacts...)
 	if err != nil {
 		runtimeHTTPError(w, err)
 		return

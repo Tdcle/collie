@@ -147,7 +147,7 @@ func TestTaskLedgerAttemptsReportsAndReview(t *testing.T) {
 	result := ok(l.Report(p))
 	before := ledgerAxes(t, l, ScheduleTerminal, ReviewSubmitted)
 	b := attempt(l.GetAttempt("b"))
-	accepted := ok(l.Review("review/ok", TaskReview{"t", "b", ReviewAccepted}))
+	accepted := ok(l.Review("review/ok", TaskReview{TaskID: "t", AttemptID: "b", Decision: ReviewAccepted}))
 	if accepted.Kind != reviewAccepted || result.Kind != reportAccepted {
 		t.Fatal("incorrect receipt kinds")
 	}
@@ -236,7 +236,7 @@ func TestTaskLedgerExplicitReportsAfterNativeResult(t *testing.T) {
 	if !history[len(history)-1].AuditOnly {
 		t.Fatal("late native report replaced an explicit result")
 	}
-	ok(l.Review("accept", TaskReview{"t", "a", ReviewAccepted}))
+	ok(l.Review("accept", TaskReview{TaskID: "t", AttemptID: "a", Decision: ReviewAccepted}))
 	wakes := pending()
 	p.Seq, p.EventID = 5, "after-accept"
 	ok(l.Report(p))
@@ -277,15 +277,15 @@ func TestTaskLedgerReworkAndReportOrder(t *testing.T) {
 	}
 	p.Seq, p.EventID = 3, "result"
 	ok(l.Report(p))
-	if _, err := l.Review("client/review", TaskReview{"t", "other", ReviewAccepted}); !errors.Is(err, ErrTaskTransition) {
+	if _, err := l.Review("client/review", TaskReview{TaskID: "t", AttemptID: "other", Decision: ReviewAccepted}); !errors.Is(err, ErrTaskTransition) {
 		t.Fatalf("review of wrong attempt: %v", err)
 	}
-	ok(l.Review("client/review", TaskReview{"t", "a", ReviewRework}))
+	ok(l.Review("client/review", TaskReview{TaskID: "t", AttemptID: "a", Decision: ReviewRework}))
 	ledgerAxes(t, l, ScheduleQueued, ReviewRework)
 	p.Seq, p.EventID = 4, "amended-result"
 	ok(l.Report(p))
 	ledgerAxes(t, l, ScheduleTerminal, ReviewSubmitted)
-	ok(l.Review("client/review-amendment", TaskReview{"t", "a", ReviewRework}))
+	ok(l.Review("client/review-amendment", TaskReview{TaskID: "t", AttemptID: "a", Decision: ReviewRework}))
 	ok(l.StartAttempt("client/b", AttemptSpec{TaskID: "t", AttemptID: "b"}))
 	ledgerAxes(t, l, ScheduleStarting, ReviewPending)
 	p.Seq, p.EventID = 5, "superseded-amendment"

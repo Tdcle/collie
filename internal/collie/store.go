@@ -42,6 +42,8 @@ type Thread struct {
 }
 
 type Worker struct {
+	ReworkMode     string `json:"rework_mode,omitempty"`
+	ReviewOfTaskID string `json:"review_of_task_id,omitempty"`
 	ApprovalID string `json:"approval_id,omitempty"`
 	TaskID     string `json:"task_id,omitempty"`
 	AttemptID  string `json:"attempt_id,omitempty"`

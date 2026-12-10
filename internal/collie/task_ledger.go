@@ -16,6 +16,7 @@ type AcceptanceCriterion struct {
 
 type DispatchContractV1 struct {
 	TaskID            string                `json:"task_id"`
+	ReviewOfTaskID    string                `json:"review_of_task_id,omitempty"`
 	ParentTaskID      string                `json:"parent_task_id"`
 	ThreadID          string                `json:"thread_id"`
 	ProjectID         string                `json:"project_id"`
@@ -29,6 +30,7 @@ type DispatchContractV1 struct {
 
 type Task struct {
 	DispatchContractV1
+	ReviewProgress
 	ScheduleState   ScheduleState `json:"schedule_state"`
 	ReviewState     ReviewState   `json:"review_state"`
 	LatestAttemptID string        `json:"latest_attempt_id"`
@@ -37,15 +39,26 @@ type Task struct {
 	UpdatedAt       int64         `json:"updated_at"`
 }
 
+type ReviewProgress struct {
+	PassedCriteria        []ReportCheck `json:"passed_criteria,omitempty"`
+	FailedCriteria        []ReportCheck `json:"failed_criteria,omitempty"`
+	NoProgressReworkCount int           `json:"no_progress_rework_count,omitempty"`
+	EscalationSuggested   bool          `json:"escalation_suggested,omitempty"`
+	SuggestedActions      []string      `json:"suggested_actions,omitempty"`
+}
+
 type AttemptSpec struct {
-	DispatchHash   string `json:"dispatch_hash,omitempty"`
-	AttemptID      string `json:"attempt_id"`
-	TaskID         string `json:"task_id"`
-	Machine        string `json:"machine"`
-	Engine         string `json:"engine"`
-	RequestedModel string `json:"requested_model"`
-	Effort         string `json:"effort"`
-	WorkerName     string `json:"worker_name"`
+	ReworkMode        string `json:"rework_mode,omitempty"`
+	PreviousAttemptID string `json:"previous_attempt_id,omitempty"`
+	Cwd               string `json:"cwd,omitempty"`
+	DispatchHash      string `json:"dispatch_hash,omitempty"`
+	AttemptID         string `json:"attempt_id"`
+	TaskID            string `json:"task_id"`
+	Machine           string `json:"machine"`
+	Engine            string `json:"engine"`
+	RequestedModel    string `json:"requested_model"`
+	Effort            string `json:"effort"`
+	WorkerName        string `json:"worker_name"`
 }
 
 type TaskAttempt struct {

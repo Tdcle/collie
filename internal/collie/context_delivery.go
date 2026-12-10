@@ -75,12 +75,21 @@ func (sp *Super) memoryDelivery(target, pane, session string, list []*Trigger, w
 		if first {
 			d.Brief = prompt
 		}
+		d.ReviewOfTaskID = w.ReviewOfTaskID
+		if w.ReworkMode != "" && first || strings.HasPrefix(list[0].Key, "rework/") {
+			d.Disabled = true
+		}
 		d.Query = w.Task
 		d.Binding, err = sp.workerMemoryBinding(&w)
 		if err == nil && w.TaskID != "" && first && d.Binding.ProjectID != "" {
 			var task Task
 			task, err = sp.ledger.GetTask(w.TaskID)
-			d.Contract = task.DispatchContractV1
+			if w.ReviewOfTaskID == "" {
+				d.Contract = task.DispatchContractV1
+			}
+			if w.ReviewOfTaskID != "" && task.ProjectID != d.Binding.ProjectID {
+				d.Binding = ProjectBinding{}
+			}
 		}
 	}
 	d.key = d.session + "/" + strings.Join(ids, ",")

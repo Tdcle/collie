@@ -36,6 +36,7 @@ type ledgerMutation struct {
 	task      Task
 	now       int64
 	auditOnly bool
+	review    *ReviewProgress
 	notify    bool
 }
 
@@ -112,18 +113,19 @@ func (l *TaskLedger) apply(key string, c ledgerCommand, payload any, reduce func
 		eventID = key
 	}
 	_, err = tx.Exec(`INSERT INTO task_events(scope_key,event_id,task_id,attempt_id,request_id,seq,kind,audit_only,payload_json,created_at)
- VALUES(?,?,?,?,?,?,?,?,?,?)`, key, eventID, c.taskID, c.attemptID, c.requestID, c.seq, c.eventKind, m.auditOnly, string(raw), m.now)
+ VALUES(?,?,?,?,?,?,?,?,?,?)`, key, eventID, c.taskID, c.attemptID, c.requestID, c.seq, c.eventKind, m.auditOnly, string(m.payload), m.now)
 	if err != nil {
 		return zero, err
 	}
 	if m.notify && !m.auditOnly {
 		_, err = tx.Exec(`INSERT INTO task_outbox(outbox_id,task_id,attempt_id,request_id,thread_id,event_kind,payload_json,status,created_at)
- VALUES(?,?,?,?,?,?,?,'pending',?)`, key, c.taskID, c.attemptID, c.requestID, m.task.ThreadID, c.eventKind, string(raw), m.now)
+ VALUES(?,?,?,?,?,?,?,'pending',?)`, key, c.taskID, c.attemptID, c.requestID, m.task.ThreadID, c.eventKind, string(m.payload), m.now)
 		if err != nil {
 			return zero, err
 		}
 	}
 	response := struct {
+		*ReviewProgress
 		TaskID        string        `json:"task_id"`
 		AttemptID     string        `json:"attempt_id,omitempty"`
 		RequestID     string        `json:"request_id,omitempty"`
@@ -131,7 +133,7 @@ func (l *TaskLedger) apply(key string, c ledgerCommand, payload any, reduce func
 		ScheduleState ScheduleState `json:"schedule_state"`
 		ReviewState   ReviewState   `json:"review_state"`
 		AuditOnly     bool          `json:"audit_only,omitempty"`
-	}{c.taskID, c.attemptID, c.requestID, m.task.Revision, m.task.ScheduleState, m.task.ReviewState, m.auditOnly}
+	}{m.review, c.taskID, c.attemptID, c.requestID, m.task.Revision, m.task.ScheduleState, m.task.ReviewState, m.auditOnly}
 	receipt.ResponseJSON, err = json.Marshal(response)
 	if err != nil {
 		return zero, err

@@ -1,5 +1,7 @@
 package collie
 
+import "database/sql"
+
 // Applied after the legacy schema and WAL pragmas. All six tables and their
 // indexes become visible together, including when upgrading an existing herd.db.
 const taskLedgerSchema = `
@@ -60,3 +62,28 @@ CREATE INDEX IF NOT EXISTS task_outbox_pending ON task_outbox(status, created_at
 CREATE INDEX IF NOT EXISTS task_outbox_request ON task_outbox(request_id, status);
 COMMIT;
 `
+
+// Keep existing task and attempt identities (including their receipt hashes)
+// when opening databases written before criterion reviews were introduced.
+func migrateReviewLedger(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, col := range []struct{ table, name, initial string }{
+		{"tasks", "review_of_task_id", "''"}, {"tasks", "review_progress", "'{}'"},
+		{"task_attempts", "rework_mode", "''"}, {"task_attempts", "previous_attempt_id", "''"}, {"task_attempts", "cwd", "''"},
+	} {
+		var exists bool
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)", col.table, col.name).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := tx.Exec("ALTER TABLE " + col.table + " ADD COLUMN " + col.name + " TEXT NOT NULL DEFAULT " + col.initial); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}

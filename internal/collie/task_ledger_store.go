@@ -16,12 +16,15 @@ type ledgerReader interface{ QueryRow(string, ...any) *sql.Row }
 
 func readTask(db ledgerReader, id string) (Task, error) {
 	var t Task
-	var scope, acceptance, ceiling []byte
-	err := db.QueryRow(`SELECT task_id,parent_task_id,thread_id,project_id,role,contract_version,goal,
+	var scope, acceptance, ceiling, progress []byte
+	err := db.QueryRow(`SELECT review_of_task_id,review_progress,task_id,parent_task_id,thread_id,project_id,role,contract_version,goal,
  scope,acceptance,permission_ceiling,schedule_state,review_state,latest_attempt_id,revision,created_at,updated_at
- FROM tasks WHERE task_id=?`, id).Scan(&t.TaskID, &t.ParentTaskID, &t.ThreadID, &t.ProjectID, &t.Role, &t.ContractVersion, &t.Goal,
+ FROM tasks WHERE task_id=?`, id).Scan(&t.ReviewOfTaskID, &progress, &t.TaskID, &t.ParentTaskID, &t.ThreadID, &t.ProjectID, &t.Role, &t.ContractVersion, &t.Goal,
 		&scope, &acceptance, &ceiling, &t.ScheduleState, &t.ReviewState, &t.LatestAttemptID, &t.Revision, &t.CreatedAt, &t.UpdatedAt)
 	if err != nil {
+		return t, err
+	}
+	if err = json.Unmarshal(progress, &t.ReviewProgress); err != nil {
 		return t, err
 	}
 	if err = json.Unmarshal(scope, &t.Scope); err != nil {
@@ -38,9 +41,9 @@ func (l *TaskLedger) GetTask(id string) (Task, error) { return readTask(l.db, id
 
 func readAttempt(db ledgerReader, id string) (TaskAttempt, error) {
 	var a TaskAttempt
-	err := db.QueryRow(`SELECT attempt_id,task_id,seq,machine,engine,requested_model,actual_model,effort,
+	err := db.QueryRow(`SELECT rework_mode,previous_attempt_id,cwd,attempt_id,task_id,seq,machine,engine,requested_model,actual_model,effort,
  worker_name,pane_id,native_session_id,instance_epoch,status,started_at,ended_at,ack_state FROM task_attempts WHERE attempt_id=?`, id).
-		Scan(&a.AttemptID, &a.TaskID, &a.Seq, &a.Machine, &a.Engine, &a.RequestedModel, &a.ActualModel, &a.Effort, &a.WorkerName,
+		Scan(&a.ReworkMode, &a.PreviousAttemptID, &a.Cwd, &a.AttemptID, &a.TaskID, &a.Seq, &a.Machine, &a.Engine, &a.RequestedModel, &a.ActualModel, &a.Effort, &a.WorkerName,
 			&a.PaneID, &a.NativeSessionID, &a.InstanceEpoch, &a.Status, &a.StartedAt, &a.EndedAt, &a.AckState)
 	return a, err
 }

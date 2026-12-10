@@ -14,11 +14,26 @@ func (l *TaskLedger) Dispatch(key string, d DispatchContractV1) (TaskReceipt, er
 		if d.ContractVersion != 1 || strings.TrimSpace(d.TaskID) == "" || d.ParentTaskID == d.TaskID || strings.TrimSpace(d.ThreadID) == "" || strings.TrimSpace(d.Goal) == "" {
 			return fmt.Errorf("%w: dispatch requires a v1 contract, task, thread and goal", ErrTaskTransition)
 		}
+		if d.ReviewOfTaskID != "" {
+			if d.ReviewOfTaskID == d.TaskID {
+				return ErrTaskTransition
+			}
+			if _, err := readTask(m.tx, d.ReviewOfTaskID); err != nil {
+				return err
+			}
+		}
+		seen := map[string]bool{}
+		for _, c := range d.Acceptance {
+			if strings.TrimSpace(c.ID) == "" || strings.TrimSpace(c.Check) == "" || seen[c.ID] {
+				return fmt.Errorf("%w: invalid or duplicate acceptance criterion %q", ErrTaskTransition, c.ID)
+			}
+			seen[c.ID] = true
+		}
 		m.task = Task{DispatchContractV1: d, ScheduleState: ScheduleQueued, ReviewState: ReviewPending}
 		_, err := m.tx.Exec(`WITH input(j) AS (VALUES (?))
- INSERT INTO tasks(task_id,parent_task_id,thread_id,project_id,role,contract_version,goal,scope,acceptance,permission_ceiling,schedule_state,review_state,created_at,updated_at)
- SELECT ?,?,?,?,?,?,?,j->'scope',j->'acceptance',j->'permission_ceiling','queued','pending',?,? FROM input`,
-			string(m.payload), d.TaskID, d.ParentTaskID, d.ThreadID, d.ProjectID, d.Role, d.ContractVersion, d.Goal, m.now, m.now)
+ INSERT INTO tasks(review_of_task_id,task_id,parent_task_id,thread_id,project_id,role,contract_version,goal,scope,acceptance,permission_ceiling,schedule_state,review_state,created_at,updated_at)
+ SELECT ?,?,?,?,?,?,?,?,j->'scope',j->'acceptance',j->'permission_ceiling','queued','pending',?,? FROM input`,
+			string(m.payload), d.ReviewOfTaskID, d.TaskID, d.ParentTaskID, d.ThreadID, d.ProjectID, d.Role, d.ContractVersion, d.Goal, m.now, m.now)
 		return err
 	})
 }
@@ -31,6 +46,9 @@ func (l *TaskLedger) StartAttempt(key string, a AttemptSpec) (TaskReceipt, error
 		if a.AttemptID == "" || m.task.ScheduleState == ScheduleTerminal {
 			return ErrTaskTransition
 		}
+		if a.PreviousAttemptID != "" && (a.PreviousAttemptID != m.task.LatestAttemptID || m.task.ReviewState != ReviewRework || m.task.ScheduleState != ScheduleQueued) {
+			return ErrTaskTransition
+		}
 		if m.currentAttempt(m.task.LatestAttemptID) {
 			if err := m.cancelRequests(); err != nil {
 				return err
@@ -39,9 +57,9 @@ func (l *TaskLedger) StartAttempt(key string, a AttemptSpec) (TaskReceipt, error
 				return err
 			}
 		}
-		_, err := m.tx.Exec(`INSERT INTO task_attempts(attempt_id,task_id,seq,machine,engine,requested_model,effort,worker_name,status,started_at)
- SELECT ?,?,COALESCE(MAX(seq),0)+1,?,?,?,?,?,'starting',? FROM task_attempts WHERE task_id=?`,
-			a.AttemptID, a.TaskID, a.Machine, a.Engine, a.RequestedModel, a.Effort, a.WorkerName, m.now, a.TaskID)
+		_, err := m.tx.Exec(`INSERT INTO task_attempts(rework_mode,previous_attempt_id,cwd,attempt_id,task_id,seq,machine,engine,requested_model,effort,worker_name,status,started_at)
+ SELECT ?,?,?,?,?,COALESCE(MAX(seq),0)+1,?,?,?,?,?,'starting',? FROM task_attempts WHERE task_id=?`,
+			a.ReworkMode, a.PreviousAttemptID, a.Cwd, a.AttemptID, a.TaskID, a.Machine, a.Engine, a.RequestedModel, a.Effort, a.WorkerName, m.now, a.TaskID)
 		if err != nil {
 			return err
 		}
@@ -149,6 +167,9 @@ func (l *TaskLedger) Report(p ReportPayloadV1) (TaskReceipt, error) {
 			}
 			return m.refreshSchedule()
 		}
+		if _, err = m.tx.Exec("UPDATE task_outbox SET status='cancelled' WHERE attempt_id=? AND event_kind='rework_send' AND status='pending'", p.AttemptID); err != nil {
+			return err
+		}
 		if err = m.cancelRequests(); err != nil {
 			return err
 		}
@@ -159,9 +180,10 @@ func (l *TaskLedger) Report(p ReportPayloadV1) (TaskReceipt, error) {
 }
 
 type TaskReview struct {
-	TaskID    string      `json:"task_id"`
-	AttemptID string      `json:"attempt_id"`
-	Decision  ReviewState `json:"decision"`
+	TaskID    string        `json:"task_id"`
+	AttemptID string        `json:"attempt_id"`
+	Checks    []ReportCheck `json:"checks,omitempty"`
+	Decision  ReviewState   `json:"decision"`
 }
 
 func (l *TaskLedger) Review(key string, r TaskReview) (TaskReceipt, error) {
@@ -169,6 +191,16 @@ func (l *TaskLedger) Review(key string, r TaskReview) (TaskReceipt, error) {
 	return l.apply(key, c, r, func(m *ledgerMutation) error {
 		if r.AttemptID != m.task.LatestAttemptID || m.task.ReviewState != ReviewSubmitted {
 			return ErrTaskTransition
+		}
+		if len(r.Checks) == 0 && r.Decision == ReviewAccepted && len(m.task.FailedCriteria) == 0 {
+			for _, c := range m.task.Acceptance {
+				r.Checks = append(r.Checks, ReportCheck{ID: c.ID, Outcome: "passed"})
+			}
+		}
+		if len(r.Checks) > 0 || len(m.task.FailedCriteria) > 0 {
+			if err := m.reviewCriteria(r); err != nil {
+				return err
+			}
 		}
 		switch r.Decision {
 		case ReviewAccepted:

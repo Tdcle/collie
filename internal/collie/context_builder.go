@@ -20,15 +20,16 @@ type ContextSource struct {
 }
 
 type ContextRequest struct {
-	Binding   ProjectBinding
-	Documents []ProjectMemoryDoc
-	Previous  map[string]int64 // nil on a first turn, otherwise the last acknowledged snapshot
-	Router    bool
-	Disabled  bool
-	Brief     string // original worker instructions, never truncated
-	Contract  DispatchContractV1
-	Query     string
-	AttemptID string
+	Binding        ProjectBinding
+	Documents      []ProjectMemoryDoc
+	Previous       map[string]int64 // nil on a first turn, otherwise the last acknowledged snapshot
+	ReviewOfTaskID string
+	Router         bool
+	Disabled       bool
+	Brief          string // original worker instructions, never truncated
+	Contract       DispatchContractV1
+	Query          string
+	AttemptID      string
 }
 
 type ContextPacket struct {
@@ -71,7 +72,10 @@ func contractContext(c DispatchContractV1, brief string) string {
 	} {
 		if field.count > 0 {
 			raw, _ := json.Marshal(field.value)
-			parts = append(parts, field.label+": "+string(raw))
+			line := field.label + ": " + string(raw)
+			if !strings.Contains(brief, line) {
+				parts = append(parts, line)
+			}
 		}
 	}
 	if len(parts) == 0 {
@@ -134,6 +138,9 @@ func BuildContext(req ContextRequest) ContextPacket {
 	}
 	var items []candidate
 	for _, d := range req.Documents {
+		if req.ReviewOfTaskID != "" && d.Layer != "conventions" {
+			continue
+		}
 		if d.Layer == "archive" || (req.Previous != nil && req.Previous[d.Layer+"/"+d.Slug] == d.Rev) {
 			continue
 		}
@@ -154,7 +161,7 @@ func BuildContext(req ContextRequest) ContextPacket {
 		switch d.Layer {
 		case "current":
 		case "conventions", "decisions":
-			if score == 0 {
+			if score == 0 && req.ReviewOfTaskID == "" {
 				continue
 			}
 			priority = 1
@@ -191,7 +198,7 @@ func BuildContext(req ContextRequest) ContextPacket {
 		header := fmt.Sprintf("\n[%s/%s rev %d]\n", d.Layer, d.Slug, d.Rev)
 		if len(p.Sources) == 0 {
 			intro := "\n\n[Committed project memory: " + id + "]"
-			if !req.Router && req.Brief != "" && req.AttemptID != "" {
+			if !req.Router && req.ReviewOfTaskID == "" && req.Brief != "" && req.AttemptID != "" {
 				intro += "\nPropose evidence-backed updates with collie project-memory propose --project-id " + id + " --attempt-id " + req.AttemptID + " (use --help for document and evidence flags)."
 			}
 			header = intro + header
@@ -213,6 +220,9 @@ func BuildContext(req ContextRequest) ContextPacket {
 		}
 		p.Text += header + body
 		p.Sources = append(p.Sources, ContextSource{d.ProjectID, d.Layer, d.Slug, d.Rev})
+		if req.ReviewOfTaskID != "" {
+			continue
+		}
 		for _, ref := range d.Evidence {
 			refs = append(refs, "\nEvidence ("+d.Layer+"/"+d.Slug+"): "+ref)
 		}
@@ -230,4 +240,44 @@ func BuildContext(req ContextRequest) ContextPacket {
 		p.Tokens = cost("")
 	}
 	return p
+}
+
+// Project only the artifact field from the latest effective submission. Summary,
+// check evidence, artifact labels and memory proposals are implementer prose.
+func (l *TaskLedger) independentBrief(sourceID string) (string, error) {
+	task, err := l.GetTask(sourceID)
+	if err != nil {
+		return "", err
+	}
+	pointers, err := l.artifactPointers(task)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Independent review of task %s\nGoal: %s\nAcceptance criteria:\n", sourceID, task.Goal)
+	for _, c := range task.Acceptance {
+		fmt.Fprintf(&b, "- %s: %s\n", c.ID, c.Check)
+	}
+	return strings.TrimSpace(b.String() + pointers), nil
+}
+
+func (l *TaskLedger) artifactPointers(task Task) (string, error) {
+	var raw string
+	err := l.db.QueryRow(`SELECT coalesce(json_extract(payload_json,'$.artifacts'),'[]') FROM task_events
+ WHERE task_id=? AND attempt_id=? AND kind='report_result' AND audit_only=0 ORDER BY seq DESC LIMIT 1`, task.TaskID, task.LatestAttemptID).Scan(&raw)
+	if err != nil {
+		return "", fmt.Errorf("review requires a submitted artifact snapshot: %w", err)
+	}
+	var artifacts []ReportArtifact
+	if err := json.Unmarshal([]byte(raw), &artifacts); err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	b.WriteString("Artifact pointers:\n")
+	for _, a := range artifacts {
+		if a.URI != "" {
+			fmt.Fprintf(&b, "- %s\n", a.URI)
+		}
+	}
+	return strings.TrimSpace(b.String()), nil
 }

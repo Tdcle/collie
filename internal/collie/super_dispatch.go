@@ -2,6 +2,8 @@ package collie
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -185,10 +187,38 @@ func (sp *Super) Spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	return sp.spawn(kind, cwd, task, thread, name, by, machine, model, effort, extraArgs, subscribe, resume, len(explicitMachine) > 0 && explicitMachine[0], spawnIdentity{RequestID: uuid4()})
 }
 
-type spawnIdentity struct{ RequestID, TaskID, Hash string }
+type spawnIdentity struct {
+	RequestID, TaskID, Hash           string
+	ReviewOfTaskID, PreviousAttemptID string
+	Acceptance                        []AcceptanceCriterion
+}
 
 func (id spawnIdentity) attempt() string { return "a-" + hashToken(id.RequestID) }
 func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort string, extraArgs []string, subscribe bool, resume string, isExplicit bool, id spawnIdentity) (*Worker, <-chan error, error) {
+	// A pre-issued review contract has the same isolation boundary as --review-of.
+	if id.TaskID != "" && sp.ledger != nil {
+		existing, e := sp.ledger.GetTask(id.TaskID)
+		if e == nil && existing.ReviewOfTaskID != "" {
+			if id.ReviewOfTaskID != "" && existing.ReviewOfTaskID != id.ReviewOfTaskID {
+				return nil, nil, ErrTaskTransition
+			}
+			id.ReviewOfTaskID = existing.ReviewOfTaskID
+		} else if e != nil && !errors.Is(e, sql.ErrNoRows) {
+			return nil, nil, e
+		}
+	}
+	independent := id.ReviewOfTaskID != "" && id.PreviousAttemptID == ""
+	if independent {
+		subscribe = false
+		if resume != "" || len(extraArgs) > 0 {
+			return nil, nil, fmt.Errorf("independent review requires a fresh, unsubscribed session with standard engine arguments")
+		}
+		var e error
+		task, e = sp.ledger.independentBrief(id.ReviewOfTaskID)
+		if e != nil {
+			return nil, nil, e
+		}
+	}
 	origKind := kind
 	if !isExplicit && resume == "" {
 		autoM, autoK := sp.resolveAutoWorkerTarget(kind)
@@ -244,7 +274,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	var quotaRerouteNote string
 	if resume == "" && sp.s != nil {
 		if bad, why := sp.s.isAgentUnusableForDispatch(m.ID, kinds[kind]); bad {
-			if alt := sp.healthyFallbackKindOn(m, kind); alt != "" {
+			if alt := sp.healthyFallbackKindOn(m, kind); alt != "" && id.PreviousAttemptID == "" {
 				oldKind := kind
 				kind, model, effort = alt, "", ""
 				quotaRerouteNote = fmt.Sprintf("%s 上的 %s 当前不可用（%s），已自动改派给额度正常的 %s", firstNonEmpty(m.Name, "本机"), oldKind, why, alt)
@@ -272,7 +302,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		}
 		for i := 1; ; i++ {
 			n := fmt.Sprintf("%s-%d", base, i)
-			if w := sp.st.Workers[n]; w == nil || w.Ended {
+			if w := sp.st.Workers[n]; w == nil || (!independent && w.Ended) {
 				name = n
 				break
 			}
@@ -290,7 +320,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	}
 	anchor := startAgentAnchor{sessionID: resume}
 	var previousSession string
-	if previous != nil && previous.Machine == m.ID && kinds[previous.Kind] == kinds[kind] &&
+	if !independent && (id.PreviousAttemptID == "" || resume != "") && previous != nil && (id.PreviousAttemptID == "" || previous.AttemptID == id.PreviousAttemptID) && previous.Machine == m.ID && kinds[previous.Kind] == kinds[kind] &&
 		(previous.PaneID == "" || machineOf(previous.PaneID) == m.ID) && (previous.WorkspaceID == "" || machineOf(previous.WorkspaceID) == m.ID) {
 		previousSession = previous.Session
 		anchor.paneID, anchor.wsID = previous.PaneID, previous.WorkspaceID
@@ -313,6 +343,13 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	}
 	w.TaskID = firstNonEmpty(id.TaskID, "t-"+hashToken(id.RequestID))
 	w.AttemptID = id.attempt()
+	if id.PreviousAttemptID != "" {
+		w.ReworkMode = "handoff"
+		if resume != "" {
+			w.ReworkMode = "resume"
+		}
+	}
+	w.ReviewOfTaskID = id.ReviewOfTaskID
 	w.NodeReceipts = m.attemptReceipts
 	w.LaunchPending = true
 	if err := sp.registerDispatch(w, id, model, effort); err != nil {

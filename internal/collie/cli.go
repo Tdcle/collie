@@ -261,6 +261,9 @@ func cliSpawn(args []string) error {
 	fs := flag.NewFlagSet("spawn", flag.ExitOnError)
 	requestID := fs.String("request-id", "", "stable dispatch request ID")
 	taskID := fs.String("task-id", "", "task ledger ID")
+	reviewOf := fs.String("review-of", "", "original task to review independently")
+	var criteria multiFlag
+	fs.Var(&criteria, "criterion", "acceptance criterion as ID=check (repeatable)")
 	kind := fs.String("kind", "", "claude | codex | antigravity | pi (default from settings)")
 	cwd := fs.String("cwd", "", "working directory (default from settings)")
 	thread := fs.String("thread", mainThread, "thread this work belongs to")
@@ -273,11 +276,25 @@ func cliSpawn(args []string) error {
 	sub := fs.Bool("subscribe", false, "route later events of --thread straight to this worker")
 	resume := fs.String("resume", "", "a stopped worker to carry on from: its computer, directory and conversation")
 	fs.Parse(args)
-	t, err := textArg(fs)
-	if err != nil {
-		return err
+	var t string
+	if *reviewOf == "" {
+		var err error
+		t, err = textArg(fs)
+		if err != nil {
+			return err
+		}
 	}
 	body := map[string]any{"kind": *kind, "cwd": *cwd, "name": *name, "task": t, "by": by(), "model": *model, "effort": *effort, "resume": *resume, "request_id": *requestID, "task_id": *taskID}
+	body["review_of_task_id"] = *reviewOf
+	var acceptance []AcceptanceCriterion
+	for _, entry := range criteria {
+		id, check, ok := strings.Cut(entry, "=")
+		if !ok {
+			return fmt.Errorf("--criterion requires ID=check")
+		}
+		acceptance = append(acceptance, AcceptanceCriterion{id, check})
+	}
+	body["acceptance"] = acceptance
 	if len(extraArgs) > 0 {
 		body["args"] = []string(extraArgs)
 	}
@@ -428,6 +445,8 @@ func cliReceipt(args []string) error {
 
 func cliReport(args []string) error {
 	fs := flag.NewFlagSet("report", flag.ExitOnError)
+	var refs multiFlag
+	fs.Var(&refs, "artifact", "artifact URI, commit or file pointer (repeatable)")
 	eventID := fs.String("event-id", "", "stable report ID for retries")
 	taskID := fs.String("task-id", "", "task ledger ID")
 	attemptID := fs.String("attempt-id", "", "originating attempt ID")
@@ -437,7 +456,11 @@ func cliReport(args []string) error {
 	if err != nil {
 		return err
 	}
-	b, err := cliCall("POST", "/api/super/report", map[string]any{"worker": *worker, "pane": os.Getenv("HERDR_PANE_ID"), "text": t, "event_id": *eventID, "task_id": *taskID, "attempt_id": *attemptID})
+	var artifacts []ReportArtifact
+	for _, uri := range refs {
+		artifacts = append(artifacts, ReportArtifact{URI: uri})
+	}
+	b, err := cliCall("POST", "/api/super/report", map[string]any{"artifacts": artifacts, "worker": *worker, "pane": os.Getenv("HERDR_PANE_ID"), "text": t, "event_id": *eventID, "task_id": *taskID, "attempt_id": *attemptID})
 	if err == nil {
 		printResult(b)
 	}
@@ -447,13 +470,32 @@ func cliReport(args []string) error {
 func cliReview(decision string, args []string) error {
 	fs := flag.NewFlagSet(decision, flag.ContinueOnError)
 	attempt := fs.String("attempt-id", "", "submitted attempt to review")
+	request := fs.String("request-id", "", "stable review request ID for retries")
+	var passed, failed multiFlag
+	fs.Var(&passed, "passed", "passed criterion ID (repeatable)")
+	fs.Var(&failed, "failed", "failed criterion as ID=evidence (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 || *attempt == "" {
 		return fmt.Errorf("usage: collie %s --attempt-id ATTEMPT TASK", decision)
 	}
-	b, err := cliCall("POST", "/api/super/tasks/"+url.PathEscape(fs.Arg(0))+"/"+decision, map[string]string{"attempt_id": *attempt})
+	var checks []ReportCheck
+	for _, id := range passed {
+		checks = append(checks, ReportCheck{ID: id, Outcome: "passed"})
+	}
+	for _, entry := range failed {
+		id, evidence, ok := strings.Cut(entry, "=")
+		if !ok {
+			return fmt.Errorf("--failed requires ID=evidence")
+		}
+		checks = append(checks, ReportCheck{ID: id, Outcome: "failed", Evidence: evidence})
+	}
+	path := "/api/super/tasks/" + url.PathEscape(fs.Arg(0)) + "/" + decision
+	if decision == "ledger rework" {
+		path = "/api/super/ledger/rework"
+	}
+	b, err := cliCall("POST", path, map[string]any{"attempt_id": *attempt, "task_id": fs.Arg(0), "request_id": *request, "checks": checks})
 	if err == nil {
 		printResult(b)
 	}
@@ -671,6 +713,10 @@ tidies memory/. Its journal is in dreams/.
 - ` + "`{{BIN}} spawn [--cwd DIR] [--machine M] [--kind K] [--model ID] [--effort E] [--arg FLAG]... [--thread T] [--name N] \"task brief\"`" + `
   requests a worker launch. Wait for the spawn result before announcing it. Starting or started only confirms launch progress. A queued brief still awaits delivery. Report an offline event on the original thread and check the existing worker after reconnect before retrying. Defaults: kind {{WKIND}}, cwd {{WCWD}}.
   ` + "`{{BIN}} list`" + ` shows connected computers, pinned ` + "`projects:`" + ` (name → computer, online status, agent, cwd), workers, threads and timers.
+  Supply repeatable --criterion ID=check at dispatch. Workers can attach file or commit pointers with report --artifact URI.
+  Use spawn --review-of TASK to request an independent review on a fresh engine session.
+  Use ledger rework --attempt-id ATTEMPT --failed ID=evidence [--passed ID] TASK after review. Preserve recorded passes on later rounds.
+  When escalation_suggested is true, change the contract, choose another implementer or ask the human.
   Follow this 4-tier dispatch priority strictly:
   1. **Message & Project affinity (highest)**: When the human names a computer, a path, or a project
      (check ` + "`[Project context matched...]`" + ` in the event or ` + "`projects:`" + ` in ` + "`{{BIN}} list`" + `), ALWAYS pass
