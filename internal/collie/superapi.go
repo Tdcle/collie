@@ -28,6 +28,8 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.auth(h)) }
 	api("GET /api/super", s.superSnapshot)
 	api("GET /api/super/events", s.superEvents)
+	api("GET /api/super/eval", s.superEval)
+	api("GET /api/super/ledger/events", s.ledgerEvents)
 	api("POST /api/super/say", s.superSay)
 	api("POST /api/super/reply", s.superReply)
 	api("POST /api/super/dismiss", s.superDismiss)
@@ -251,6 +253,8 @@ func (s *Server) superEvents(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	s.activeSSE.Add(1)
+	defer s.activeSSE.Add(-1)
 	ch, done := s.sup.subscribe()
 	defer done()
 	var last string

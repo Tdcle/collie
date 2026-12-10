@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS tasks_parent ON tasks(parent_task_id);
 CREATE INDEX IF NOT EXISTS tasks_thread ON tasks(thread_id, updated_at);
+CREATE INDEX IF NOT EXISTS tasks_created ON tasks(created_at);
 CREATE TABLE IF NOT EXISTS task_attempts (
  attempt_id TEXT PRIMARY KEY NOT NULL, task_id TEXT NOT NULL REFERENCES tasks(task_id),
  seq INTEGER NOT NULL CHECK(seq > 0), machine TEXT NOT NULL, engine TEXT NOT NULL,
@@ -31,6 +32,7 @@ CREATE TABLE IF NOT EXISTS task_events (
  audit_only INTEGER NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS task_events_task ON task_events(task_id, created_at);
+CREATE INDEX IF NOT EXISTS task_events_created ON task_events(created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS task_events_report ON task_events(attempt_id,event_id) WHERE seq > 0;
 CREATE INDEX IF NOT EXISTS task_events_attempt_seq ON task_events(attempt_id,seq) WHERE audit_only=0;
 CREATE TABLE IF NOT EXISTS task_requests (

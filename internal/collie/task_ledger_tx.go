@@ -78,6 +78,12 @@ func (l *TaskLedger) apply(key string, c ledgerCommand, payload any, reduce func
 			return zero, err
 		}
 		if original.PayloadHash != receipt.PayloadHash || original.Kind != receipt.Kind {
+			if err := recordLedgerIncident(tx, "receipt_conflict", original.TaskID, original.AttemptID, key); err != nil {
+				return zero, err
+			}
+			if err := tx.Commit(); err != nil {
+				return zero, err
+			}
 			return zero, ErrReceiptConflict
 		}
 		return original, nil

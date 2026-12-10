@@ -58,6 +58,9 @@ func (s *Server) spawnReplay(out http.ResponseWriter, id spawnIdentity) bool {
 		return true
 	}
 	if spec.DispatchHash != id.Hash {
+		if err := recordLedgerIncident(sp.db, "receipt_conflict", spec.TaskID, spec.AttemptID, "start/"+id.RequestID); err != nil {
+			log.Printf("record spawn conflict: %v", err)
+		}
 		runtimeHTTPError(out, ErrReceiptConflict)
 		return true
 	}

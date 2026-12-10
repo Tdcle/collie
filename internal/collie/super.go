@@ -25,13 +25,14 @@ import (
 // system is a Trigger in a durable inbox; Collie filters, routes, batches and
 // delivers triggers whenever the target session is free.
 type Super struct {
-	s         *Server
-	db        *sql.DB
-	ledger    *TaskLedger
-	spawnMu   sync.Mutex
-	requestMu sync.Mutex
-	bin       string
-	dir       string // ~/.config/collie
+	s          *Server
+	db         *sql.DB
+	flushTimes flushHistory
+	ledger     *TaskLedger
+	spawnMu    sync.Mutex
+	requestMu  sync.Mutex
+	bin        string
+	dir        string // ~/.config/collie
 
 	mu            sync.Mutex
 	st            *State
@@ -436,10 +437,12 @@ func (sp *Super) flush() error {
 }
 
 func (sp *Super) saveLocked() error {
+	start := time.Now()
 	if err := saveStateDelta(sp.db, sp.st, sp.buildDeltaLocked()); err != nil {
 		log.Printf("save state: %v", err)
 		return err
 	}
+	sp.flushTimes.record(time.Now(), time.Since(start))
 	sp.st.trim() // history beyond the working set stays in SQLite
 	sp.clearDirtyLocked()
 	return nil
@@ -1559,7 +1562,7 @@ func (sp *Super) deliver(ctx context.Context, target, pane string, list []*Trigg
 	}
 	for _, t := range list {
 		if t.OutboxID != "" {
-			if _, e := sp.ledger.MarkOutboxDelivered(t.OutboxID); e != nil {
+			if e := sp.ledger.ackWake(t.OutboxID); e != nil {
 				log.Printf("outbox ack: %v", e)
 				continue
 			}

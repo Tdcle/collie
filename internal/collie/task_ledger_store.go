@@ -1,6 +1,7 @@
 package collie
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"time"
@@ -63,13 +64,25 @@ func readTaskReceipt(db ledgerReader, key string) (TaskReceipt, error) {
 func (l *TaskLedger) GetReceipt(key string) (TaskReceipt, error) { return readTaskReceipt(l.db, key) }
 
 func (l *TaskLedger) TaskEvents(taskID string) ([]TaskEvent, error) {
-	rows, err := l.db.Query(`SELECT event_id,scope_key,task_id,attempt_id,request_id,seq,kind,audit_only,CAST(payload_json AS BLOB),created_at
- FROM task_events WHERE task_id=? ORDER BY rowid`, taskID)
+	return l.queryEvents(context.Background(), " WHERE task_id=? ORDER BY rowid", taskID)
+}
+
+func (l *TaskLedger) recentEvents(ctx context.Context, taskID string, limit int) ([]TaskEvent, error) {
+	const order = " ORDER BY created_at DESC,rowid DESC LIMIT ?"
+	if taskID != "" {
+		return l.queryEvents(ctx, " WHERE task_id=?"+order, taskID, limit)
+	}
+	return l.queryEvents(ctx, order, limit)
+}
+
+func (l *TaskLedger) queryEvents(ctx context.Context, clause string, args ...any) ([]TaskEvent, error) {
+	rows, err := l.db.QueryContext(ctx, `SELECT event_id,scope_key,task_id,attempt_id,request_id,seq,kind,audit_only,CAST(payload_json AS BLOB),created_at
+ FROM task_events`+clause, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var events []TaskEvent
+	events := []TaskEvent{}
 	for rows.Next() {
 		var e TaskEvent
 		if err := rows.Scan(&e.EventID, &e.ScopeKey, &e.TaskID, &e.AttemptID, &e.RequestID, &e.Seq, &e.Kind, &e.AuditOnly, &e.PayloadJSON, &e.CreatedAt); err != nil {
@@ -110,4 +123,31 @@ func (l *TaskLedger) MarkOutboxDelivered(id string) (bool, error) {
 	}
 	n, err := result.RowsAffected()
 	return n == 1, err
+}
+
+// Called only after a prompt actually succeeded. Re-reading a receipt or
+// projecting a pending trigger doesn't imply that the router woke twice.
+func (l *TaskLedger) ackWake(id string) error {
+	changed, err := l.MarkOutboxDelivered(id)
+	if changed || err != nil {
+		return err
+	}
+	var task, attempt, status string
+	if err := l.db.QueryRow("SELECT task_id,attempt_id,status FROM task_outbox WHERE outbox_id=?", id).Scan(&task, &attempt, &status); err != nil {
+		return err
+	}
+	if status == "delivered" {
+		return recordLedgerIncident(l.db, "duplicate_wake", task, attempt, id)
+	}
+	return nil
+}
+
+// Diagnostic events have no receipt, outbox wake, revision or report sequence.
+func recordLedgerIncident(db interface {
+	Exec(string, ...any) (sql.Result, error)
+}, kind, task, attempt, key string) error {
+	id := "incident/" + uuid4()
+	_, err := db.Exec(`INSERT INTO task_events(scope_key,event_id,task_id,attempt_id,request_id,seq,kind,audit_only,payload_json,created_at)
+ VALUES(?,?,?,?,'',0,?,1,json_object('source_key',?),?)`, id, id, task, attempt, kind, key, time.Now().UnixMilli())
+	return err
 }

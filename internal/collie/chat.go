@@ -1749,6 +1749,8 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	s.activeSSE.Add(1)
+	defer s.activeSSE.Add(-1)
 	cache := map[string]*transcript{}
 	var (
 		tr                *transcript

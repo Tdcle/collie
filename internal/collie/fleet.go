@@ -48,11 +48,12 @@ type Machine struct {
 //   - List calls fan out to every machine and merge.
 //   - workspace.create takes an extra "_machine" parameter.
 type Herdr struct {
-	mu       sync.RWMutex
-	local    *Machine
-	remote   map[string]*Machine
-	names    map[string]string // agent name → its pane id, suffixed on remote machines
-	onChange func()
+	mu             sync.RWMutex
+	local          *Machine
+	remote         map[string]*Machine
+	winConnections tunnelHistory     // protected by mu
+	names          map[string]string // agent name → its pane id, suffixed on remote machines
+	onChange       func()
 
 	// named remembers the names Collie gave the agents it started. herdr 0.8
 	// drops an agent's name once the launch is confirmed; newer versions keep
@@ -323,6 +324,9 @@ func (h *Herdr) Machines() []Machine {
 
 func (h *Herdr) attach(m *Machine) {
 	h.mu.Lock()
+	if strings.EqualFold(m.OS, "windows") {
+		h.winConnections.record(time.Now(), h.remote[m.ID] != nil)
+	}
 	if old := h.remote[m.ID]; old != nil && old.close != nil {
 		old.close()
 	}

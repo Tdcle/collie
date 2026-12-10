@@ -122,6 +122,10 @@ func TestSSEBroadcasterSingleSamplerSharesAgentList(t *testing.T) {
 		}
 	}
 
+	if got := s.activeSSE.Load(); got != numClients {
+		t.Fatalf("active SSE connections = %d, want %d", got, numClients)
+	}
+
 	// Single sampler should have executed agent.list once (at most 2 if a race on first tick),
 	// never 2*numClients = 6.
 	if calls := agentListCalls.Load(); calls > 2 {
@@ -163,7 +167,7 @@ func TestSSEBroadcasterSingleSamplerSharesAgentList(t *testing.T) {
 		hub.mu.Lock()
 		running := hub.running
 		hub.mu.Unlock()
-		if !running {
+		if !running && s.activeSSE.Load() == 0 {
 			return
 		}
 		time.Sleep(15 * time.Millisecond)

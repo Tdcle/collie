@@ -124,6 +124,7 @@ func (s *Server) forwardWithProject(w http.ResponseWriter, r *http.Request, mach
 		writeJSON(w, 503, map[string]any{"error": "这台电脑现在不在线（" + machine + "）"})
 		return
 	}
+	var streaming bool
 	rp := &httputil.ReverseProxy{
 		Transport:     client.Transport,
 		FlushInterval: -1,
@@ -141,6 +142,10 @@ func (s *Server) forwardWithProject(w http.ResponseWriter, r *http.Request, mach
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
+			if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+				s.activeSSE.Add(1)
+				streaming = true
+			}
 			if !strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") {
 				return nil
 			}
@@ -167,6 +172,11 @@ func (s *Server) forwardWithProject(w http.ResponseWriter, r *http.Request, mach
 			writeJSON(w, 502, map[string]any{"error": "转发到 " + machine + " 失败：" + err.Error()})
 		},
 	}
+	defer func() {
+		if streaming {
+			s.activeSSE.Add(-1)
+		}
+	}()
 	rp.ServeHTTP(w, r)
 }
 

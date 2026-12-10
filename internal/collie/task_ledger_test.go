@@ -95,7 +95,7 @@ func TestTaskLedgerMigrationAndReplay(t *testing.T) {
 	}
 	events := ledgerOK[[]TaskEvent](t)(l.TaskEvents("t"))
 	items := ledgerOK[[]TaskOutbox](t)(l.PendingOutbox(10))
-	if len(events) != 2 || len(items) != 2 || items[0].ThreadID != d.ThreadID || items[0].Status != "pending" {
+	if len(events) != 3 || events[2].Kind != "receipt_conflict" || !events[2].AuditOnly || len(items) != 2 || items[0].ThreadID != d.ThreadID || items[0].Status != "pending" {
 		t.Fatalf("events=%v items=%v", events, items)
 	}
 }
@@ -165,7 +165,10 @@ func TestTaskLedgerAttemptsReportsAndReview(t *testing.T) {
 		t.Fatalf("late report conflict: %v", err)
 	}
 	events := ledgerOK[[]TaskEvent](t)(l.TaskEvents("t"))
-	last := events[len(events)-1]
+	if events[len(events)-1].Kind != "receipt_conflict" {
+		t.Fatal("missing conflicting replay diagnostic")
+	}
+	last := events[len(events)-2]
 	if !last.AuditOnly || last.AttemptID != "a" || last.EventID != late.EventID {
 		t.Fatalf("late event: %+v", last)
 	}

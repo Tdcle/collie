@@ -960,6 +960,8 @@ func (s *Server) streamExternal(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	s.activeSSE.Add(1)
+	defer s.activeSSE.Add(-1)
 	send := func(ev string, v any) bool { b, _ := json.Marshal(v); return sse.send(ev, b) == nil }
 	if !send("meta", map[string]any{"structured": e.path != ""}) {
 		return

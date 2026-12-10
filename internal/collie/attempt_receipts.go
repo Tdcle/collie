@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"time"
 )
@@ -215,7 +216,14 @@ func (s *Server) attemptSession(ctx context.Context, pane string, cmd *attemptCo
 	return sessionID(a.Session.Kind, a.Session.Value)
 }
 
-func (sp *Super) workerOperation(ctx context.Context, w Worker, op string, cmd *attemptCommand) (attemptReply, error) {
+func (sp *Super) workerOperation(ctx context.Context, w Worker, op string, cmd *attemptCommand) (reply attemptReply, opErr error) {
+	defer func() {
+		if errors.Is(opErr, ErrReceiptConflict) {
+			if err := recordLedgerIncident(sp.db, "receipt_conflict", w.TaskID, w.AttemptID, "node/"+w.AttemptID+"/"+op); err != nil {
+				log.Printf("record node receipt conflict: %v", err)
+			}
+		}
+	}()
 	if !w.NodeReceipts {
 		return sp.s.attemptOperation(ctx, w.Machine, w.AttemptID, op, cmd)
 	}
@@ -240,6 +248,12 @@ func (sp *Super) workerOperation(ctx context.Context, w Worker, op string, cmd *
 	defer resp.Body.Close()
 	if resp.StatusCode == 404 {
 		return v, sql.ErrNoRows
+	}
+	if resp.StatusCode == http.StatusConflict {
+		var body struct{ Error string }
+		if json.NewDecoder(resp.Body).Decode(&body) == nil && body.Error == ErrReceiptConflict.Error() {
+			return v, ErrReceiptConflict
+		}
 	}
 	if resp.StatusCode != 200 {
 		return v, fmt.Errorf("attempt receipt: %s", resp.Status)

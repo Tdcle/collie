@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lihuanyu0w0/collie/docs"
@@ -47,9 +48,10 @@ type Server struct {
 	excludedSessions map[string]bool             // "kind:session" keys excluded from guessing
 	observedNames    map[string]string           // pane → last observed agent name
 
-	sseMu   sync.Mutex
-	sseHub  *stateBroadcaster
-	sseTick time.Duration // optional test override for stateBroadcaster interval
+	sseMu     sync.Mutex
+	activeSSE atomic.Int64
+	sseHub    *stateBroadcaster
+	sseTick   time.Duration // optional test override for stateBroadcaster interval
 }
 
 func (s *Server) markStarted(pane string) {
@@ -609,6 +611,8 @@ func (s *Server) streamState(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	s.activeSSE.Add(1)
+	defer s.activeSSE.Add(-1)
 	client, unsub := s.stateHub().subscribe()
 	defer unsub()
 

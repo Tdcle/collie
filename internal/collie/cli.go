@@ -22,6 +22,7 @@ var cliCommands = map[string]func([]string) error{
 	"accept": func(args []string) error { return cliReview("accept", args) }, "rework": func(args []string) error { return cliReview("rework", args) },
 	"subscribe": cliSubscribe, "stop": cliStop, "answer": cliAnswer, "show": cliShow, "list": cliList,
 	"timer": cliTimer, "say": cliSay, "hook": cliHook, "pair": cliPair, "exec": cliExec,
+	"eval": cliEval, "ledger": cliLedger,
 }
 
 func collieDir() string {
