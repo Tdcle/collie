@@ -46,6 +46,80 @@ func TestWorkerErrorClassificationAndFalsePositives(t *testing.T) {
 	}
 }
 
+func TestQuotaRemainingNoticeVsTrueExhaustion(t *testing.T) {
+	t.Parallel()
+
+	remainingNotices := []string{
+		"weekly limit: 12% left · resets at 15:43 · /status",
+		"⚠ weekly limit: 12% left · resets at 15:43 · /status",
+		"Heads up, you have less than 25% of your weekly limit left. Run /status for a breakdown.",
+		"⚠ Heads up, you have less than 25% of your weekly limit left. Run /status for a breakdown.",
+		"5-hour limit: 18% remaining · resets in 2h",
+		"usage limit: 20% available",
+		"daily limit: 5% left · resets tomorrow",
+	}
+	for _, line := range remainingNotices {
+		if !isQuotaRemainingNotice(line) {
+			t.Errorf("isQuotaRemainingNotice(%q) = false, want true", line)
+		}
+		if got := classifyWorkerAPIError(line); got.Message != "" {
+			t.Errorf("classifyWorkerAPIError(%q) = %+v, want empty", line, got)
+		}
+		if got := workerSummaryError(line); got != "" {
+			t.Errorf("workerSummaryError(%q) = %q, want empty", line, got)
+		}
+		screen := "● Done refactoring.\r\n" + line + "\r\n› "
+		if got := agentStopLine(screen, "Done refactoring."); got != "" {
+			t.Errorf("agentStopLine(%q) = %q, want empty", line, got)
+		}
+		if isAgentErrLine(line) {
+			t.Errorf("isAgentErrLine(%q) = true, want false", line)
+		}
+		routerScreen := "> [collie] check status\n" + line + "\n› "
+		if got := routerScreenError(routerScreen); got != "" {
+			t.Errorf("routerScreenError(%q) = %q, want empty", line, got)
+		}
+	}
+
+	trueExhaustion := []string{
+		"weekly limit: 0% left · resets at 15:43 · /status",
+		"⚠ weekly limit: 0% left · resets at 15:43 · /status",
+		"0% of your weekly limit left",
+		"You've hit your usage limit · resets 5am",
+		"You've hit your 5-hour limit",
+		"You have reached your weekly limit",
+		"usage limit reached",
+		"spending limit exceeded",
+		"billing limit exhausted",
+		"daily limit hit",
+	}
+	for _, line := range trueExhaustion {
+		if isQuotaRemainingNotice(line) {
+			t.Errorf("isQuotaRemainingNotice(%q) = true, want false", line)
+		}
+		if got := classifyWorkerAPIError(line); got.Message == "" || got.Retryable {
+			t.Errorf("classifyWorkerAPIError(%q) = %+v, want non-empty Retryable=false", line, got)
+		}
+		if got := workerSummaryError(line); got == "" {
+			t.Errorf("workerSummaryError(%q) = empty, want match", line)
+		}
+		screen := "● Working...\r\n" + line + "\r\n› "
+		if got := agentStopLine(screen, "Working..."); got == "" {
+			t.Errorf("agentStopLine(%q) = empty, want match", line)
+		}
+		if !isAgentErrLine(line) {
+			t.Errorf("isAgentErrLine(%q) = false, want true", line)
+		}
+		routerScreen := "> [collie] check status\n" + line + "\n› "
+		if got := routerScreenError(routerScreen); got == "" {
+			t.Errorf("routerScreenError(%q) = empty, want match", line)
+		}
+		if got := classifyRouterTurnError(line); got != routerErrPermanent {
+			t.Errorf("classifyRouterTurnError(%q) = %v, want routerErrPermanent", line, got)
+		}
+	}
+}
+
 func TestWorkerErrorRetryAndQuotaHealthSuppression(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

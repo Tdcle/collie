@@ -414,7 +414,7 @@ func (sp *Super) closeStaleRouterWorkspaces(ctx context.Context) {
 	}
 }
 
-const agentFatalErrPattern = `\bapi error:\s*\d{3}\b|^[\W]*(?:⚠|■|⎿)?\s*api error\s*[:：]|please run /login|invalid api key|quota\s+(?:reached|exceeded|exhausted|limit)|exceeded\s+your(?:\s+\w+){0,2}\s+quota|\binsufficient[_\s-]+quota\b|usage\s+limit|spending\s+limit|billing\s+limit|(?:daily|weekly|monthly|5[\s-]*hour)\s+limit|limit\s+reached|hit\s+your(?:\s+\w+){0,2}\s+limit|reached\s+your(?:\s+\w+){0,2}\s+limit|rate.?limit(ed)?\b|overloaded|unauthori[sz]ed|credit\s+balance|insufficient\s+(?:balance|credits?)|out\s+of\s+credits?|unexpected status \d{3}|额度已?(?:用完|耗尽|满|不足|达到上限)|配额(?:不足|已?用完|已?耗尽|已?满)|余额不足`
+const agentFatalErrPattern = `\bapi error:\s*\d{3}\b|^[\W]*(?:⚠|■|⎿)?\s*api error\s*[:：]|please run /login|invalid api key|quota\s+(?:reached|exceeded|exhausted)\b|exceeded\s+your(?:\s+\w+){0,2}\s+quota|\binsufficient[_\s-]+quota\b|` + quotaLimitExhaustedPattern + `|rate.?limit(ed)?\b|overloaded|unauthori[sz]ed|credit\s+balance|insufficient\s+(?:balance|credits?)|out\s+of\s+credits?|unexpected status \d{3}|额度已?(?:用完|耗尽|满|不足|达到上限)|配额(?:不足|已?用完|已?耗尽|已?满)|余额不足`
 
 var (
 	agentFatalErrRe       = regexp.MustCompile(`(?i)(` + agentFatalErrPattern + `)`)
@@ -458,6 +458,9 @@ func isAgentErrLine(line string) bool {
 	if looksLikeToolJSONLine(stripToolOutputPrefix(l)) {
 		return false
 	}
+	if isQuotaRemainingNotice(l) {
+		return false
+	}
 	if agentFatalErrRe.MatchString(l) {
 		return true
 	}
@@ -492,10 +495,10 @@ func routerScreenError(screen string) string {
 		if l == "" {
 			continue
 		}
-		if agentWarnRe.MatchString(l) && !agentFatalErrRe.MatchString(l) {
+		if isQuotaRemainingNotice(l) || (agentWarnRe.MatchString(l) && !agentFatalErrRe.MatchString(l)) {
 			for i+1 < len(lines) {
 				next := strings.TrimSpace(lines[i+1])
-				if !isWarnContinuation(next) || agentFatalErrRe.MatchString(next) {
+				if !isWarnContinuation(next) || (agentFatalErrRe.MatchString(next) && !isQuotaRemainingNotice(next)) {
 					break
 				}
 				i++
@@ -555,8 +558,8 @@ var (
 		`context\s+length\s+exceeded|maximum\s+context\s+length|prompt\s+is\s+too\s+long|input\s+is\s+too\s+long|too\s+many\s+tokens|request\s+too\s+large|` +
 		`region\s+is\s+not\s+supported|unsupported\s+region|not\s+available\s+in\s+your\s+(?:country|region)|country,\s*region,\s*or\s*territory\s+not\s+supported|` +
 		`executable\s+file\s+not\s+found|command\s+not\s+found|failed\s+to\s+initialize\s+session\s+services|` +
-		`quota\s+(?:reached|exceeded|exhausted|limit)|exceeded\s+your(?:\s+\w+){0,2}\s+quota|\binsufficient[_\s-]+quota\b|` +
-		`usage\s+limit|spending\s+limit|billing\s+limit|(?:daily|weekly|monthly|5[\s-]*hour)\s+limit|credit\s+balance|insufficient\s+(?:balance|credits?)|out\s+of\s+credits?|` +
+		`quota\s+(?:reached|exceeded|exhausted)\b|exceeded\s+your(?:\s+\w+){0,2}\s+quota|\binsufficient[_\s-]+quota\b|` +
+		quotaLimitExhaustedPattern + `|credit\s+balance|insufficient\s+(?:balance|credits?)|out\s+of\s+credits?|` +
 		`登录已?失效|未登录|请重新登录|凭[据证]失效|鉴权失败|认证失败|账号被禁用|账号异常|触发风控|内容审核|模型不可用|不支持的模型|上下文超限|额度已?(?:用完|耗尽|满|不足|达到上限)|配额(?:不足|已?用完|已?耗尽|已?满)|余额不足` +
 		`)`)
 
