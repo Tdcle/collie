@@ -1,5 +1,7 @@
-  // ───────────────────────────── panel views (执行轨迹 / 长期记忆 / 定时任务 / 外部触发 / 设置)
-  let traceFilter = store.get("traceFilter", "all"); // "all" | "running" | "attn" | "done"
+  // ───────────────────────────── panel views (运行评测 / 长期记忆 / 定时任务 / 外部触发 / 设置)
+  let evalWindow = store.get("evalWindow", "24h"); // "24h" | "7d" | "all"
+  if (!["24h", "7d", "all"].includes(evalWindow)) evalWindow = "24h";
+  let evalLoading = false;
   let memTab = store.get("memTab", "active");       // "active" | "notes" | "skills" | "archive"
   if (!["active", "notes", "skills", "archive"].includes(memTab)) memTab = "active";
   let memArchOpen = store.get("memArchOpen", true);
@@ -10,7 +12,6 @@
   let memArchiveFilter = "";
   let memLastData = null;
   let settingsTab = store.get("settingsTab", "collie"); // "collie" | "local"
-  const expandedTraceCards = new Set();
   let timersData = [];
   let timerModalId = "";
   let timerModalState = null; // { id, sched, text, enabled, saving, error }
@@ -51,9 +52,9 @@
   }
 
   const PANEL_META = {
-    trace: {
-      name: "执行轨迹",
-      sub: "还原每次派活从下发、跨机执行、回报到结束的完整任务流转链路",
+    eval: {
+      name: "运行评测",
+      sub: "调度闭环健康与底层运行水位",
       tabs: null,
     },
     memory: {
@@ -100,14 +101,14 @@
     if (panelEl) panelEl.dataset.panelView = which;
     const body = $("#panel-body");
     body._memSig = "";
-    body._traceSig = "";
+    body._evalSig = "";
     body._timerSig = "";
     $("#panel-name").textContent = meta.name;
     $("#panel-sub").textContent = meta.sub;
     renderPanelTabs(which);
     clearInterval(autoTimer);
     loadPanel(which);
-    if (which === "trace") autoTimer = setInterval(() => loadPanel("trace"), 3500);
+    if (which === "eval") autoTimer = setInterval(() => loadPanel("eval"), 15000);
     if (which === "memory") autoTimer = setInterval(() => {
       if (!memEditing && !memCreatingNote && !memCreatingSkill && !document.activeElement?.closest?.(".mem-arch-search")) {
         loadPanel("memory");
@@ -123,16 +124,16 @@
     const body = $("#panel-body");
     if (!body || view !== which) return;
     try {
-      if (which === "trace") {
-        const r = await api("/api/super/triggers");
-        if (view !== "trace") return;
-        const triggers = r.triggers || [], threads = r.threads || [];
-        const sig = traceFilter + "|" + [...expandedTraceCards].join(",") + "|"
-          + JSON.stringify(sup.workers.map((w) => [w.name, workerStatus(w), w.ended, w.last_report, w.report_at]))
-          + "|" + triggers.slice(0, 40).map((t) => t.id + ":" + t.status).join(",");
-        if (sig !== body._traceSig) {
-          body._traceSig = sig;
-          body.innerHTML = traceFlowHTML(triggers, threads);
+      if (which === "eval") {
+        const reqWin = evalWindow;
+        evalLoading = true;
+        const r = await api(`/api/super/eval?window=${encodeURIComponent(reqWin)}`);
+        evalLoading = false;
+        if (view !== "eval" || reqWin !== evalWindow) return;
+        const sig = reqWin + "|" + JSON.stringify(r);
+        if (sig !== body._evalSig) {
+          body._evalSig = sig;
+          body.innerHTML = evalHTML(r);
         }
       } else if (which === "memory") {
         const r = await api("/api/super/memory");
@@ -184,180 +185,101 @@
     } catch (err) { body.innerHTML = `<p class="panel-intro">${esc(err.message)}</p>`; }
   }
 
-  function fmtDur(ms) {
-    if (!(ms > 0)) return "";
-    const s = Math.round(ms / 1000);
-    if (s < 60) return `${s}s`;
-    const m = Math.floor(s / 60), rs = s % 60;
-    if (m < 60) return rs ? `${m}m ${rs}s` : `${m}m`;
-    const h = Math.floor(m / 60), rm = m % 60;
-    return rm ? `${h}h ${rm}m` : `${h}h`;
-  }
+  const EVAL_OVERALL_META = {
+    healthy: { cls: "ok", label: "健康" },
+    warn: { cls: "warn", label: "告警" },
+    crit: { cls: "crit", label: "严重" },
+    idle: { cls: "nodata", label: "暂无样本" },
+  };
+  const EVAL_STATUS_META = {
+    ok: { cls: "ok", label: "正常" },
+    warn: { cls: "warn", label: "告警" },
+    crit: { cls: "crit", label: "严重" },
+    nodata: { cls: "nodata", label: "暂无样本" },
+  };
+  const EVAL_WINDOWS = [["24h", "24h"], ["7d", "7d"], ["all", "全部"]];
 
-  function traceFlowHTML(triggers, threads) {
-    // Reconstruct every dispatched worker's full lifecycle from sup.workers + sup.entries + triggers.
-    const workers = [...(sup.workers || [])].sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
-    const entriesAsc = [...(sup.entries || [])].sort((a, b) => new Date(a.at) - new Date(b.at));
-    const trigsAsc = [...triggers].sort((a, b) => new Date(a.at) - new Date(b.at));
+  function evalHTML(r) {
+    const ov = EVAL_OVERALL_META[r?.overall_status] || EVAL_OVERALL_META.idle;
+    const win = ["24h", "7d", "all"].includes(r?.window) ? r.window : evalWindow;
+    const sections = Array.isArray(r?.sections) ? r.sections : [];
+    const activeSecs = sections.filter((s) => s && s.active);
+    const inactiveSecs = sections.filter((s) => s && !s.active);
+    const anomalies = Array.isArray(r?.anomalies) ? r.anomalies : [];
 
-    const items = workers.map((w) => {
-      const st = workerStatus(w);
-      const createdMs = new Date(w.created_at).getTime();
-      const pane = !w.ended && paneOf(w.name);
-      const past = !pane && workerHist(w.name, w.created_at);
-      const href = pane ? `#/p/${encodeURIComponent(pane)}` : past ? `#/h/${encodeURIComponent(past.id)}` : "";
-      const isBlocked = st === "blocked" || /^BLOCKED:/i.test(w.last_report || "");
-      const isFailed = st === "failed";
-      const isLive = !w.ended && st !== "gone";
-      const isWorking = isLive && (st === "working" || st === "starting" || st === "waiting" || st === "blocked");
-      const hasOkReport = !!(w.last_report && !/^BLOCKED:/i.test(w.last_report));
-
-      // Collect chronological lifecycle steps for this worker.
-      const steps = [];
-      // 1. Triggering user prompt right before spawn (within 5 minutes)
-      const prevUser = [...entriesAsc].reverse().find((e) => e.role === "user" && new Date(e.at).getTime() <= createdMs + 2000 && createdMs - new Date(e.at).getTime() < 5 * 60 * 1000);
-      if (prevUser) {
-        steps.push({ cls: "", tag: "用户发起", text: plainLine(prevUser.text).slice(0, 140), at: prevUser.at });
-      }
-      // 2. Collie spawn step
-      const targetStr = [KIND_LABEL[w.kind] || w.kind, w.model || (w.run && w.run[0]) || "默认模型"].filter(Boolean).join(" · ");
-      steps.push({
-        cls: "spawn",
-        tag: "派发启动",
-        text: `Collie 在 ${w.machine ? machineName(w.machine) : "本机"}（${tilde(w.cwd || "~")}）启动 ${w.name}（${targetStr}）`,
-        at: w.created_at,
-      });
-
-      // 3. Intermediate triggers & events referencing this worker
-      const seenTexts = new Set();
-      let sawReport = false;
-      for (const t of trigsAsc) {
-        const tMs = new Date(t.at).getTime();
-        if (tMs < createdMs - 1000) continue;
-        const related = t.ref === w.name || t.from === w.name || (t.targets || []).includes(w.name);
-        if (!related) continue;
-        let body = String(t.text || "").replace(/^report from [^:]+:\s*/i, "").trim();
-        if (!body || seenTexts.has(body.slice(0, 80))) continue;
-        seenTexts.add(body.slice(0, 80));
-        if (/is BLOCKED on a dialog in its terminal/i.test(body)) {
-          const scrMatch = /Screen:\s*([\s\S]*?)(?:\nChoices:|\nIf the answer follows|$)/i.exec(body);
-          const firstQ = (scrMatch ? scrMatch[1] : "").split("\n").map((l) => l.trim()).find(Boolean) || "终端弹出交互确认提示";
-          steps.push({ cls: "blocked", tag: "终端待确认", text: firstQ, at: t.at });
-        } else if (/^worker\s+\S+\s+exited\b/i.test(body) || /^worker\s+\S+\s+is back\b/i.test(body)) {
-          continue;
-        } else if (t.from === w.name || t.source === "worker") {
-          const blk = /^BLOCKED:/i.test(body);
-          sawReport = true;
-          steps.push({ cls: blk ? "blocked" : "done", tag: blk ? "阻塞上报" : "结果回报", text: body, at: t.at });
-        } else if ((t.targets || []).includes(w.name)) {
-          if (/^You are worker\s/i.test(body)) continue;
-          steps.push({ cls: "spawn", tag: "追加指令", text: body, at: t.at });
-        }
-      }
-
-      // 4. Event entries (e.g., API error, crash, stop) from sup.entries
-      for (const e of entriesAsc) {
-        if (e.role !== "event" || e.ref !== w.name) continue;
-        const eMs = new Date(e.at).getTime();
-        if (eMs < createdMs - 1000) continue;
-        if (/^派出\s/.test(e.text)) continue;
-        const clean = e.text.trim();
-        if (sawReport && /回报[:：]/.test(clean)) continue;
-        if (/等你确认$/.test(clean) && steps.some((s) => s.tag === "终端待确认")) continue;
-        if (seenTexts.has(clean.slice(0, 80))) continue;
-        seenTexts.add(clean.slice(0, 80));
-        const isBlkTxt = /\bBLOCKED:/i.test(clean);
-        const cls = e.tone === "error" ? "err" : (e.tone === "blocked" || isBlkTxt) ? "blocked" : /回报/.test(clean) ? "done" : "";
-        const tag = e.tone === "error" ? "运行异常" : e.tone === "blocked" ? "等待确认" : /已停止/.test(clean) ? "停止回收" : isBlkTxt ? "阻塞上报" : /回报/.test(clean) ? "结果回报" : "状态流转";
-        if (/回报/.test(clean)) sawReport = true;
-        steps.push({ cls, tag, text: clean.replace(new RegExp("^" + w.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\s*回报[:：]\\s*"), ""), at: e.at });
-      }
-
-      // Fallback if last_report wasn't already captured from triggers/events
-      if (w.last_report && !sawReport && !seenTexts.has(w.last_report.trim().slice(0, 80))) {
-        const blk = /^BLOCKED:/i.test(w.last_report);
-        steps.push({ cls: blk ? "blocked" : "done", tag: blk ? "阻塞上报" : "结果回报", text: w.last_report.trim(), at: w.report_at && !w.report_at.startsWith("0001") ? w.report_at : w.created_at });
-      }
-
-      if (isWorking) {
-        steps.push({ cls: st === "blocked" ? "blocked" : "work", tag: STATUS_LABEL[st] || "执行中", text: st === "blocked" ? "正在等待确认或外部输入…" : "正在目标电脑上执行…", at: new Date().toISOString(), live: true });
-      } else if (isLive) {
-        steps.push({ cls: "done", tag: "驻留待命", text: "本轮任务已跑完，会话仍在后台待命（可继续追问或点右上角停止回收）", at: new Date().toISOString(), live: true });
-      }
-
-      steps.sort((a, b) => new Date(a.at) - new Date(b.at));
-      const endMs = isWorking ? Date.now() : Math.max(createdMs, ...steps.filter((s) => !s.live).map((s) => new Date(s.at).getTime()).filter((n) => !isNaN(n)));
-      const dur = fmtDur(endMs - createdMs);
-      const bucket = isWorking ? "running" : (isBlocked || isFailed) ? "attn" : "done";
-      const badgeCls = isWorking ? "queued" : (isBlocked || isFailed) ? "candidate" : hasOkReport ? "" : "ignored";
-      const badgeTxt = isWorking ? (STATUS_LABEL[st] || "执行中") : isFailed ? "执行异常" : isBlocked ? "阻塞结项" : isLive ? "已完成 · 待命" : hasOkReport ? "已回报结项" : "已结束";
-
-      return { w, st, href, steps, dur, bucket, isLive, isWorking, isBlocked, isFailed, badgeCls, badgeTxt };
-    });
-
-    const counts = {
-      all: items.length,
-      running: items.filter((x) => x.bucket === "running").length,
-      attn: items.filter((x) => x.bucket === "attn").length,
-      done: items.filter((x) => x.bucket === "done").length,
-    };
-    const shown = traceFilter === "all" ? items : items.filter((x) => x.bucket === traceFilter);
-    const customSubs = threads.filter((th) => th.subscribers?.length);
-
-    return `
-      <div class="trace-stats">
-        <button type="button" class="trace-stat ${traceFilter === "all" ? "on" : ""}" data-tf="all">
-          <span class="ts-num">${counts.all}</span><span class="ts-lab">全部任务轨迹</span>
-        </button>
-        <button type="button" class="trace-stat running ${traceFilter === "running" ? "on" : ""}" data-tf="running">
-          <span class="ts-num">${counts.running}</span><span class="ts-lab"><span class="dot working"></span>正在执行</span>
-        </button>
-        <button type="button" class="trace-stat attn ${traceFilter === "attn" ? "on" : ""}" data-tf="attn">
-          <span class="ts-num">${counts.attn}</span><span class="ts-lab"><span class="dot blocked"></span>异常 / 曾受阻</span>
-        </button>
-        <button type="button" class="trace-stat done ${traceFilter === "done" ? "on" : ""}" data-tf="done">
-          <span class="ts-num">${counts.done}</span><span class="ts-lab"><span class="dot idle"></span>已结项</span>
-        </button>
-      </div>
-      ${customSubs.length ? `<div class="card"><div class="card-h">活跃直连路由（外部会话绑定）</div><ul class="rows">${customSubs.map((th) => `<li class="row"><span class="badge queued">直达</span><div><div class="meta"><b>${esc(th.id)}</b><span>后续消息直达 → ${esc(th.subscribers.join(", "))}</span></div></div><span class="right">${when(th.last_at)}</span></li>`).join("")}</ul></div>` : ""}
-      <div class="trace-list">
-        ${shown.length ? shown.map(({ w, href, steps, dur, isLive, isWorking, isBlocked, isFailed, badgeCls, badgeTxt }) => {
-          const key = w.name + "@" + w.created_at;
-          const exp = expandedTraceCards.has(key);
-          return `<article class="trace-card ${isWorking ? "is-live" : isFailed ? "is-failed" : isBlocked ? "is-blocked" : ""} ${exp ? "expanded" : ""}" data-tc="${esc(key)}">
-            <header class="tc-head">
-              <div class="tc-main">
-                <div class="tc-title-row">
-                  <span class="badge ${badgeCls}">${esc(badgeTxt)}</span>
-                  <span class="tc-name">${esc(w.name)}</span>
-                  <span class="tc-chip">${GLYPHS[w.kind === "antigravity" ? "agy" : w.kind] || ""}<span>${esc(KIND_LABEL[w.kind] || w.kind)}${w.model ? " · " + esc(w.model.split("/").pop()) : ""}</span></span>
-                  <span class="tc-chip">${osGlyph((state.machines || []).find((m) => m.id === (w.machine || ""))?.os)}<span>${esc(w.machine ? machineName(w.machine) : "本机")}</span></span>
-                </div>
-                ${w.task ? `<div class="tc-task" title="点击展开/收起完整任务说明" data-act="tc-toggle">${esc(w.task)}</div>` : ""}
-                <div class="tc-meta">
-                  <span>目录 ${esc(tilde(w.cwd || "~"))}</span>
-                  <span>发起于 ${when(w.created_at)}</span>
-                  ${dur ? `<span>耗时 ${esc(dur)}</span>` : ""}
-                  ${w.thread && w.thread !== "chat:main" ? `<span>来源 ${esc(w.thread)}</span>` : ""}
-                </div>
+    const activeHTML = activeSecs.map((sec) => {
+      const metrics = Array.isArray(sec.metrics) ? sec.metrics : [];
+      return `<section class="eval-sec" data-eval-sec="${esc(sec.id || "")}">
+        <header class="eval-sec-head">
+          <h3>${esc(sec.label || "")}</h3>
+          <span class="eval-sec-cnt">${metrics.length} 项</span>
+        </header>
+        <div class="eval-grid">
+          ${metrics.map((m) => {
+            const st = EVAL_STATUS_META[m.status] || EVAL_STATUS_META.nodata;
+            const showHint = Boolean(m.hint && (m.status === "warn" || m.status === "crit" || m.expected === "观察值"));
+            return `<article class="eval-card is-${st.cls}" data-metric="${esc(m.id || "")}" title="${esc(m.hint || "")}">
+              <div class="eval-card-top">
+                <span class="eval-label">${esc(m.label || "")}</span>
+                <span class="eval-dot is-${st.cls}" title="${st.label}" aria-label="${st.label}"></span>
               </div>
-              <div class="tc-acts">
-                ${w.task && w.task.length > 90 ? `<button type="button" class="btn ghost small" data-act="tc-toggle">${exp ? "收起指令" : "展开指令"}</button>` : ""}
-                ${href ? `<a class="btn small" href="${href}">${isLive ? "查看实时对话 →" : "查看对话记录 →"}</a>` : ""}
-                ${isLive ? `<button type="button" class="btn ghost small" data-stop-worker="${esc(w.name)}">停止</button>` : ""}
+              <div class="eval-val">${esc(m.display || "—")}</div>
+              <div class="eval-meta">
+                <span>预期 ${esc(m.expected || "—")}</span>
+                <span>样本 ${esc(String(m.sample_count ?? 0))}</span>
               </div>
-            </header>
-            <div class="tc-steps">
-              ${steps.map((s) => `<div class="tc-step ${s.cls || ""}">
-                <span class="s-dot"></span>
-                <span class="s-tag">${esc(s.tag)}</span>
-                <div class="s-body">${esc(s.text)}</div>
-                <span class="s-time">${s.live ? "当前" : when(s.at)}</span>
-              </div>`).join("")}
+              ${showHint ? `<p class="eval-hint">${esc(m.hint)}</p>` : ""}
+            </article>`;
+          }).join("")}
+        </div>
+      </section>`;
+    }).join("");
+
+    const anomHTML = anomalies.length ? `<section class="eval-anomalies" aria-label="异常摘要">
+      <header class="eval-sec-head">
+        <h3>异常摘要</h3>
+        <span class="eval-sec-cnt is-warn">${anomalies.length} 项</span>
+      </header>
+      <div class="eval-anom-list">
+        ${anomalies.map((a) => {
+          const sevCls = a.severity === "crit" ? "crit" : "warn";
+          const sevLabel = a.severity === "crit" ? "严重" : "告警";
+          return `<article class="eval-anom is-${sevCls}">
+            <div class="eval-anom-head">
+              <span class="eval-sev is-${sevCls}">${sevLabel}</span>
+              <b class="eval-anom-title">${esc(a.title || "")}</b>
             </div>
+            ${a.detail ? `<p class="eval-anom-detail">${esc(a.detail)}</p>` : ""}
+            ${a.cli_hint ? `<div class="eval-cli"><code>${esc(a.cli_hint)}</code><button type="button" class="btn small ghost eval-copy" data-eval-copy="${esc(a.cli_hint)}">复制命令</button></div>` : ""}
           </article>`;
-        }).join("") : `<div class="card"><div class="empty-state"><span class="es-ico"><svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.2"/><circle cx="18" cy="12" r="2.2"/><circle cx="6" cy="18" r="2.2"/><path d="M8.2 6h4.3a3.5 3.5 0 0 1 3.5 3.5v.3M15.8 13.8v.7a3.5 3.5 0 0 1-3.5 3.5H8.2"/></svg></span><b>${items.length ? "当前筛选条件下暂无任务轨迹" : "还没有派发过跨机任务"}</b><span>${items.length ? "点击上方「全部任务轨迹」查看所有历史记录。" : "在「和 Collie 对话」中交代任务，这里会实时还原从拆解派发、跨机执行到结项回报的完整链路。"}</span></div></div>`}
-      </div>`;
+        }).join("")}
+      </div>
+    </section>` : "";
+
+    const futureHTML = inactiveSecs.length
+      ? `<p class="eval-future">待后续阶段点亮：${inactiveSecs.map((s) => esc(s.label || "")).join(" · ")}</p>`
+      : "";
+
+    return `<div class="eval-page">
+      <div class="eval-bar">
+        <div class="eval-status-group">
+          <span class="eval-overall is-${ov.cls}"><span class="eval-dot is-${ov.cls}"></span><span>${ov.label}</span></span>
+          ${r?.generated_at ? `<span class="eval-time">更新于 ${esc(when(r.generated_at))}</span>` : ""}
+        </div>
+        <div class="eval-controls">
+          <div class="eval-win" role="tablist" aria-label="统计窗口">
+            ${EVAL_WINDOWS.map(([k, lab]) => `<button type="button" role="tab" aria-selected="${win === k}" class="${win === k ? "on" : ""}" data-eval-win="${k}">${lab}</button>`).join("")}
+          </div>
+          <button type="button" class="btn small ghost eval-refresh" data-eval-refresh title="立即刷新">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.4 6.4L3 16"/><path d="M3 21v-5h5"/><path d="M3 12a9 9 0 0 1 15.4-6.4L21 8"/><path d="M21 3v5h-5"/></svg>
+            <span>刷新</span>
+          </button>
+        </div>
+      </div>
+      ${activeHTML}
+      ${anomHTML}
+      ${futureHTML}
+    </div>`;
   }
 
   // ───────────────────────────── memory: what Collie keeps between sessions
@@ -2024,34 +1946,34 @@
       if (memLastData) { $("#panel-body").innerHTML = memoryHTML(memLastData, memTab); enhanceSelects($("#panel-body")); }
       return;
     }
-    // Execution trajectory filter cards & task text expand/collapse
-    const tf = e.target.closest("[data-tf]")?.dataset.tf;
-    if (tf) {
-      traceFilter = tf; store.set("traceFilter", tf);
-      $("#panel-body")._traceSig = "";
-      loadPanel("trace");
-      return;
-    }
-    if (e.target.closest("[data-act='tc-toggle']")) {
-      const card = e.target.closest("[data-tc]");
-      if (card) {
-        const k = card.dataset.tc;
-        if (expandedTraceCards.has(k)) expandedTraceCards.delete(k); else expandedTraceCards.add(k);
-        card.classList.toggle("expanded", expandedTraceCards.has(k));
-        const btn = card.querySelector("button[data-act='tc-toggle']");
-        if (btn) btn.textContent = expandedTraceCards.has(k) ? "收起指令" : "展开指令";
+    // Eval health panel: window switch, refresh, and CLI hint copy
+    const evalWinBtn = e.target.closest("[data-eval-win]");
+    if (evalWinBtn) {
+      const nextWin = evalWinBtn.dataset.evalWin;
+      if (["24h", "7d", "all"].includes(nextWin) && nextWin !== evalWindow) {
+        evalWindow = nextWin;
+        store.set("evalWindow", nextWin);
+        $("#panel-body")._evalSig = "";
+        loadPanel("eval");
       }
       return;
     }
-    const stopW = e.target.closest("[data-stop-worker]")?.dataset.stopWorker;
-    if (stopW) {
-      if (!confirm(`停止正在执行的任务「${stopW}」？`)) return;
-      try {
-        await api(`/api/super/workers/${encodeURIComponent(stopW)}/stop`, { method: "POST", body: {} });
-        toast(`已停止 ${stopW}`);
-        $("#panel-body")._traceSig = "";
-        loadPanel("trace");
-      } catch (err) { toast(err.message, "attn"); }
+    if (e.target.closest("[data-eval-refresh]")) {
+      $("#panel-body")._evalSig = "";
+      loadPanel("eval");
+      return;
+    }
+    const evalCopyBtn = e.target.closest("[data-eval-copy]");
+    if (evalCopyBtn) {
+      const cmd = evalCopyBtn.dataset.evalCopy || "";
+      if (cmd) {
+        try {
+          if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(cmd);
+          toast("已复制排查命令");
+        } catch {
+          toast("复制失败，请手动复制", "attn");
+        }
+      }
       return;
     }
 

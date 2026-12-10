@@ -154,6 +154,40 @@ function runScenario(authed, initHash = "#/collie?quotas=1") {
           }),
         };
       }
+      if (String(u).includes("/api/super/eval")) {
+        const win = new URL(String(u), "https://101.200.80.58").searchParams.get("window") || "24h";
+        const isWarn = win === "24h";
+        return {
+          ok: true, status: 200, headers: { get: () => "" },
+          json: async () => ({
+            window: win,
+            generated_at: new Date().toISOString(),
+            overall_status: isWarn ? "warn" : "healthy",
+            sections: [
+              {
+                id: "dispatch", label: "调度闭环健康", active: true,
+                metrics: [
+                  { id: "dispatch_first_success", label: "派发一次成功率", value: 100, display: "100.0% (5/5)", expected: "≥95%", status: "ok", sample_count: 5, hint: "按已有启动回执统计。" },
+                  { id: "unconfirmed_tasks", label: "悬挂任务", value: isWarn ? 1 : 0, display: isWarn ? "1" : "0", expected: "= 0", status: isWarn ? "warn" : "ok", sample_count: 5, hint: "检查当前 attempt 的 start/deliver 回执与节点连接。" },
+                  { id: "delivery_p50_s", label: "首轮投递 P50", value: null, display: "—", expected: "<10s", status: "nodata", sample_count: 0, hint: "从派发到首次 attempt 确认收到首轮提示。" },
+                ],
+              },
+              {
+                id: "runtime", label: "底层运行水位", active: true,
+                metrics: [
+                  { id: "win_online_pct", label: "Windows 节点当前在线率", value: 100, display: "100.0% (1/1)", expected: "≥95%", status: "ok", sample_count: 1, hint: "分母为已知 Windows 节点。" },
+                  { id: "sse_active", label: "SSE 活跃连接数", value: 2, display: "2", expected: "观察值", status: "ok", sample_count: 1, hint: "当前 Hub 上已建立的事件流。" },
+                ],
+              },
+              { id: "memory", label: "记忆与注入效果", active: false, metrics: [] },
+              { id: "delivery", label: "模型交付与效率", active: false, metrics: [] },
+            ],
+            anomalies: isWarn ? [
+              { id: "unconfirmed_tasks", severity: "warn", title: "悬挂任务", detail: "1（预期 = 0）。检查当前 attempt 的 start/deliver 回执与节点连接。", task_id: "t_42", cli_hint: "collie ledger events --task t_42" },
+            ] : [],
+          }),
+        };
+      }
       if (String(u).includes("/api/super/memory")) {
         const now = new Date().toISOString();
         return {
@@ -2040,4 +2074,33 @@ async function runMobileFullscreenScaleTests() {
 }
 
 await runMobileFullscreenScaleTests();
-console.log("Frontend runtime smoke test passed (login + #/collie + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale).");
+
+// 7. M1.3 Eval Health view (#/eval and #/trace redirect)
+{
+  const html = fs.readFileSync("web/index.html", "utf8");
+  assert(html.includes('id="nav-eval" href="#/eval"') && html.includes("<span>运行评测</span>"), "Expected #nav-eval -> #/eval labeled 运行评测 in web/index.html");
+  assert(!html.includes("执行轨迹"), "Expected old 执行轨迹 label to be completely replaced in web/index.html");
+
+  const evalView = runScenario(true, "#/trace");
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(evalView.getEl("#panel-name").textContent, "运行评测", "Expected #/trace to redirect to 运行评测");
+  const evalHTML24 = evalView.getEl("#panel-body").innerHTML;
+  assert(evalHTML24.includes("eval-overall is-warn") && evalHTML24.includes("<span>告警</span>"), "Expected overall health badge 告警 for warn status");
+  assert(evalHTML24.includes("调度闭环健康") && evalHTML24.includes("底层运行水位"), "Expected active sections in #/eval");
+  assert(evalHTML24.includes("派发一次成功率") && evalHTML24.includes("100.0% (5/5)") && evalHTML24.includes("预期 ≥95%") && evalHTML24.includes("样本 5"), "Expected metric card with display, expected, and sample count");
+  assert(evalHTML24.includes("eval-dot is-nodata") && evalHTML24.includes("—"), "Expected nodata metric dot and em-dash display");
+  assert(evalHTML24.includes("待后续阶段点亮：记忆与注入效果 · 模型交付与效率"), "Expected one-line inactive sections note");
+  assert(evalHTML24.includes("eval-anomalies") && evalHTML24.includes("collie ledger events --task t_42") && evalHTML24.includes('data-eval-copy="collie ledger events --task t_42"'), "Expected anomaly summary with copyable cli_hint");
+  assert(!evalHTML24.includes("trace-list") && !evalHTML24.includes("tc-steps"), "Expected zero timeline or raw event stream markup in #/eval");
+
+  // Switch window to 7d (healthy, empty anomalies -> anomaly block omitted)
+  for (const fn of (evalView.listeners.get("#panel-body:click") || [])) {
+    await fn({ target: { closest: (s) => s === "[data-eval-win]" ? { dataset: { evalWin: "7d" } } : null } });
+  }
+  await new Promise((r) => setTimeout(r, 40));
+  const evalHTML7d = evalView.getEl("#panel-body").innerHTML;
+  assert(evalHTML7d.includes("eval-overall is-ok") && evalHTML7d.includes("<span>健康</span>"), "Expected switching to 7d to render 健康 status");
+  assert(!evalHTML7d.includes("eval-anomalies"), "Expected empty anomalies array to omit anomaly section completely");
+}
+
+console.log("Frontend runtime smoke test passed (login + #/collie + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale).");

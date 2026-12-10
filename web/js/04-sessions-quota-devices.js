@@ -376,7 +376,7 @@
         archived: false,
         isRunning: true, isBlocked: false, groupRank: 1, t,
         active: false,
-        html: `<li class="s-li"><a class="item" href="#/trace" title="${esc(w.task || "")}">
+        html: `<li class="s-li"><a class="item" href="#/collie" title="${esc(w.task || "")}">
           <span class="glyph">${GLYPHS[w.kind] || GLYPHS.agent}</span>
           <span class="body"><div class="name"><span class="nm">${esc(w.name)}</span>${collieMarkHTML()}</div><div class="sub">${esc(where)}</div></span>
           ${sideDotHTML("starting")}</a></li>`,

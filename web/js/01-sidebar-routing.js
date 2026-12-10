@@ -210,15 +210,18 @@
       np.textContent = pend.length || "";
       np.title = pend.length ? `${pend.length} 条待你确认` : "";
     }
-    $("#nav-queue").hidden = !sup.queued;
-    $("#nav-queue").textContent = sup.queued;
+    const nq = $("#nav-queue");
+    if (nq) {
+      nq.hidden = !sup.queued;
+      nq.textContent = sup.queued;
+    }
     const tmrCount = $("#nav-timer-count");
     if (tmrCount) {
       tmrCount.hidden = !sup.timers;
       tmrCount.textContent = sup.timers || "";
     }
     $("#nav-collie").classList.toggle("active", view === "collie");
-    $("#nav-trace")?.classList.toggle("active", view === "trace");
+    $("#nav-eval")?.classList.toggle("active", view === "eval");
     $("#nav-memory")?.classList.toggle("active", view === "memory");
     $("#nav-timers")?.classList.toggle("active", view === "timers");
     $("#nav-hooks")?.classList.toggle("active", view === "hooks");
@@ -238,7 +241,7 @@
   });
 
   // ───────────────────────────── routing & scroll restoration
-  const PANEL_VIEWS = new Set(["trace", "memory", "timers", "hooks", "settings"]);
+  const PANEL_VIEWS = new Set(["eval", "memory", "timers", "hooks", "settings"]);
   let navCur = typeof history.state?.collieIdx === "number" ? history.state.collieIdx : 0;
   let booted = false;
   const scrollByRoute = new Map(); // routeKey -> { top, atBottom }
@@ -331,8 +334,8 @@
     syncHistoryIndex();
     let h = location.hash;
     if (h === "#/auto") {
-      const legacyMap = { inbox: "#/trace", threads: "#/trace", memory: "#/memory", timers: "#/timers", hooks: "#/hooks", settings: "#/settings" };
-      replaceHash(legacyMap[store.get("autoTab", "inbox")] || "#/trace");
+      const legacyMap = { inbox: "#/eval", threads: "#/eval", memory: "#/memory", timers: "#/timers", hooks: "#/hooks", settings: "#/settings" };
+      replaceHash(legacyMap[store.get("autoTab", "inbox")] || "#/eval");
       h = location.hash;
     }
     if (h === "#/prefs") {
@@ -349,7 +352,8 @@
     else if (hPath.startsWith("#/h/")) { next = "ext"; id = "h:" + decodeURIComponent(hPath.slice(4)); }
     else if (hPath === "#/file") { next = "file"; id = (hQuery?.get("path") || "") + "@" + (hQuery?.get("machine") || ""); }
     else if (hPath === "#/collie") next = "collie";
-    else if (hPath === "#/trace" || hPath.startsWith("#/trace/")) { next = "trace"; }
+    else if (hPath === "#/eval" || hPath.startsWith("#/eval/")) { next = "eval"; }
+    else if (hPath === "#/trace" || hPath.startsWith("#/trace/")) { replaceHash("#/eval"); h = "#/eval"; next = "eval"; }
     else if (hPath === "#/memory" || hPath.startsWith("#/memory/")) { next = "memory"; subTab = hPath.slice(9); if (["active", "notes", "skills", "archive"].includes(subTab)) { memTab = subTab; store.set("memTab", subTab); } }
     else if (hPath === "#/timers") next = "timers";
     else if (hPath === "#/hooks") next = "hooks";
@@ -359,7 +363,7 @@
       let dest = "#/collie";
       if (!booted && !h) {
         const last = store.get("last", "#/collie");
-        const ok = last.startsWith("#/p/") ? !!find(decodeURIComponent(last.slice(4))) : /^#\/(collie|trace|memory|timers|hooks|settings|devices)(\/[a-z]+)?$/.test(last);
+        const ok = last.startsWith("#/p/") ? !!find(decodeURIComponent(last.slice(4))) : /^#\/(collie|eval|trace|memory|timers|hooks|settings|devices)(\/[a-z]+)?$/.test(last);
         if (ok) dest = last;
       }
       replaceHash(dest);
