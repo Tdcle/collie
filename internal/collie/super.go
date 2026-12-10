@@ -1502,6 +1502,10 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked, fromWork
 			bgWaiting = true
 		}
 	}
+	var choices string
+	if blocked && snapshot.PaneID != "" {
+		choices = sp.choicesText(ctx, snapshot.PaneID)
+	}
 
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
@@ -1514,7 +1518,7 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked, fromWork
 			sp.st.recordWorkerStart(w, "blocked", "")
 		}
 		sp.ingestLocked("worker", w.Thread, w.Name,
-			fmt.Sprintf("worker %s is BLOCKED on a dialog in its terminal (the human also sees it as a card in chat). Screen:\n%s%s\nIf the answer follows from what the human asked, or is routine, answer it yourself: `collie answer %s <choice>`. Leave it to the human only when it is theirs to decide (see ROUTER.md).", w.Name, summary, sp.choicesText(ctx, w.PaneID), w.Name), "", "", w.Name)
+			fmt.Sprintf("worker %s is BLOCKED on a dialog in its terminal (the human also sees it as a card in chat). Screen:\n%s%s\nIf the answer follows from what the human asked, or is routine, answer it yourself: `collie answer %s <choice>`. Leave it to the human only when it is theirs to decide (see ROUTER.md).", w.Name, summary, choices, w.Name), "", "", w.Name)
 		sp.addEntryLocked("event", w.Thread, w.Name+" 等你确认", w.Name, "blocked")
 		return
 	}

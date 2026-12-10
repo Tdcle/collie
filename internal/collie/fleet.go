@@ -139,8 +139,11 @@ func (h *Herdr) Remember(pane, name string) {
 	h.mu.Lock()
 	h.named[pane] = name
 	h.names[name] = pane
-	h.persistNamesLocked()
+	save, cp := h.snapshotNamesLocked()
 	h.mu.Unlock()
+	if save != nil {
+		save(cp)
+	}
 }
 
 // LoadRuns restores the recorded launch models and sets how to persist them.
@@ -160,8 +163,11 @@ func (h *Herdr) RememberRun(pane, model, effort string) {
 	}
 	h.mu.Lock()
 	h.runs[pane] = [2]string{model, effort}
-	h.persistRunsLocked()
+	save, cp := h.snapshotRunsLocked()
 	h.mu.Unlock()
+	if save != nil {
+		save(cp)
+	}
 }
 
 // Run returns what RememberRun recorded for pane.
@@ -213,7 +219,6 @@ func (h *Herdr) Forked(pane string) string {
 // machines it has a full list from.
 func (h *Herdr) pruneRuns(alive map[string]bool, listed func(machine string) bool) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	n := len(h.runs)
 	for p := range h.runs {
 		if _, m := split(p); !alive[p] && listed(m) {
@@ -230,31 +235,37 @@ func (h *Herdr) pruneRuns(alive map[string]bool, listed func(machine string) boo
 			delete(h.forked, p)
 		}
 	}
+	var save func(map[string][2]string)
+	var cp map[string][2]string
 	if len(h.runs) != n {
-		h.persistRunsLocked()
+		save, cp = h.snapshotRunsLocked()
+	}
+	h.mu.Unlock()
+	if save != nil {
+		save(cp)
 	}
 }
 
-func (h *Herdr) persistRunsLocked() {
+func (h *Herdr) snapshotRunsLocked() (func(map[string][2]string), map[string][2]string) {
 	if h.saveRuns == nil {
-		return
+		return nil, nil
 	}
 	cp := make(map[string][2]string, len(h.runs))
 	for k, v := range h.runs {
 		cp[k] = v
 	}
-	h.saveRuns(cp)
+	return h.saveRuns, cp
 }
 
-func (h *Herdr) persistNamesLocked() {
+func (h *Herdr) snapshotNamesLocked() (func(map[string]string), map[string]string) {
 	if h.saveNames == nil {
-		return
+		return nil, nil
 	}
 	cp := make(map[string]string, len(h.named))
 	for k, v := range h.named {
 		cp[k] = v
 	}
-	h.saveNames(cp)
+	return h.saveNames, cp
 }
 
 // split turns "w1:p1@mac" into ("w1:p1", "mac").
@@ -272,28 +283,38 @@ func join(id, machine string) string {
 	return id + "@" + machine
 }
 
+func cloneMachine(m *Machine) Machine {
+	cp := *m
+	if m.Agents != nil {
+		cp.Agents = append([]string(nil), m.Agents...)
+	}
+	return cp
+}
+
 func (h *Herdr) machine(id string) (*Machine, error) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	if id == "" {
-		return h.local, nil
+		cp := cloneMachine(h.local)
+		return &cp, nil
 	}
 	m := h.remote[id]
 	if m == nil || !m.Online {
 		return nil, &HerdrError{Code: "machine_offline", Message: fmt.Sprintf("machine %q is not connected", id)}
 	}
-	return m, nil
+	cp := cloneMachine(m)
+	return &cp, nil
 }
 
 // Machines lists the hub's machine first, then the others by name.
 func (h *Herdr) Machines() []Machine {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	out := []Machine{*h.local}
+	out := []Machine{cloneMachine(h.local)}
 	out[0].Agents = localAgents(h.local.Home, false)
 	var rs []Machine
 	for _, m := range h.remote {
-		rs = append(rs, *m)
+		rs = append(rs, cloneMachine(m))
 	}
 	sort.Slice(rs, func(i, j int) bool { return rs[i].Name < rs[j].Name })
 	return append(out, rs...)
@@ -394,14 +415,24 @@ func (h *Herdr) purgeMachine(id string) {
 			delete(h.asks, p)
 		}
 	}
+	var saveRuns func(map[string][2]string)
+	var runsCP map[string][2]string
 	if runsChanged {
-		h.persistRunsLocked()
+		saveRuns, runsCP = h.snapshotRunsLocked()
 	}
+	var saveNames func(map[string]string)
+	var namesCP map[string]string
 	if namesChanged {
-		h.persistNamesLocked()
+		saveNames, namesCP = h.snapshotNamesLocked()
 	}
 	cb := h.onChange
 	h.mu.Unlock()
+	if saveRuns != nil {
+		saveRuns(runsCP)
+	}
+	if saveNames != nil {
+		saveNames(namesCP)
+	}
 	if cb != nil {
 		cb()
 	}
@@ -608,8 +639,15 @@ func (h *Herdr) fanOut(ctx context.Context, method string, evidence *agentListEv
 		}
 	}
 	if method == "agent.list" {
-		names := map[string]string{}
 		h.mu.Lock()
+		if h.names == nil {
+			h.names = map[string]string{}
+		}
+		for name, pane := range h.names {
+			if _, answered := byMachine[machineOf(pane)]; answered {
+				delete(h.names, name)
+			}
+		}
 		for i, it := range merged {
 			var a map[string]any
 			if json.Unmarshal(it, &a) != nil {
@@ -626,10 +664,9 @@ func (h *Herdr) fanOut(ctx context.Context, method string, evidence *agentListEv
 				merged[i], _ = json.Marshal(a)
 			}
 			if name != "" && pane != "" {
-				names[name] = pane
+				h.names[name] = pane
 			}
 		}
-		h.names = names
 		h.mu.Unlock()
 	}
 	if method == "pane.list" {
@@ -651,10 +688,15 @@ func (h *Herdr) fanOut(ctx context.Context, method string, evidence *agentListEv
 				changed = true
 			}
 		}
+		var saveNames func(map[string]string)
+		var namesCP map[string]string
 		if changed {
-			h.persistNamesLocked()
+			saveNames, namesCP = h.snapshotNamesLocked()
 		}
 		h.mu.Unlock()
+		if saveNames != nil {
+			saveNames(namesCP)
+		}
 	}
 	return json.Marshal(map[string]any{key: merged})
 }

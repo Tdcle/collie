@@ -334,15 +334,7 @@ func (sp *Super) Spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	sp.mu.Unlock()
 	wargs := append(withBypass(modelArgs(kind, model, effort), kind, ask), extraArgs...)
 
-	started := make(chan error)
-	tell := func(err error) bool {
-		select {
-		case started <- err:
-			return true
-		default:
-			return false
-		}
-	}
+	started := make(chan error, 1)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
@@ -377,9 +369,7 @@ func (sp *Super) Spawn(kind, cwd, task, thread, name, by, machine, model, effort
 			sp.st.recordWorkerStart(w, "failed", w.Note)
 			sp.addEntryLocked("event", thread, name+" 启动失败："+err.Error(), name, "error")
 			sp.mu.Unlock()
-			if !tell(err) {
-				sp.Ingest("worker", thread, name, fmt.Sprintf("worker %s failed to start: %v", name, err), "", "", name)
-			}
+			started <- err
 			return
 		}
 		if w.Session == "" && pane != "" && pane == anchor.paneID {
@@ -393,7 +383,7 @@ func (sp *Super) Spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		}
 		sp.ingestLocked("system", thread, routerName, workerBrief(bin, w), "", name, name)
 		sp.mu.Unlock()
-		tell(nil)
+		started <- nil
 	}()
 	return w, started, nil
 }

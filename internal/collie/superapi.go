@@ -637,6 +637,11 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		}
 		status = "started"
 	case <-time.After(8 * time.Second):
+		go func(name, thread string) {
+			if err := <-started; err != nil {
+				s.sup.Ingest("worker", thread, name, fmt.Sprintf("worker %s failed to start: %v", name, err), "", "", name)
+			}
+		}(wk.Name, wk.Thread)
 	}
 	res := map[string]any{"worker": wk.Name, "kind": wk.Kind, "status": status, "thread": wk.Thread,
 		"note": "worker launch requested; task delivery is pending. Report progress after the worker responds. A disconnect or launch failure will be reported to this thread"}
