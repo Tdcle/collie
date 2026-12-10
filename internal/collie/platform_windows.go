@@ -444,10 +444,29 @@ func cleanupOldBinary() {
 	if err != nil {
 		return
 	}
+	cleanupStaleBinaries(exe, time.Now())
+}
+
+func cleanupStaleBinaries(exe string, now time.Time) {
+	if exe == "" {
+		return
+	}
 	_ = os.Remove(exe + ".old")
 	if matches, err := filepath.Glob(exe + ".old.*"); err == nil {
 		for _, m := range matches {
 			_ = os.Remove(m)
+		}
+	}
+	dir := filepath.Dir(exe)
+	for _, pat := range []string{".collie-stage-*.exe", "collie-*.pending.exe"} {
+		matches, err := filepath.Glob(filepath.Join(dir, pat))
+		if err != nil {
+			continue
+		}
+		for _, m := range matches {
+			if fi, err := os.Stat(m); err == nil && !fi.IsDir() && now.Sub(fi.ModTime()) > 24*time.Hour {
+				_ = os.Remove(m)
+			}
 		}
 	}
 }

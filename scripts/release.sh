@@ -18,6 +18,9 @@ if [ -z "$dry" ] && [ -n "$(git status --porcelain)" ]; then
   exit 1
 fi
 
+echo "running tests..."
+go test ./... -count=1
+
 rm -rf dist && mkdir -p dist
 for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
   os=${target%/*} arch=${target#*/}
@@ -32,7 +35,7 @@ cat dist/checksums.txt
 
 [ "$dry" = "--dry" ] && exit 0
 
-git tag -a "$version" -m "Collie $version" 2>/dev/null || true
+git tag -a "$version" -m "Collie $version"
 git push origin "$version"
 gh release create "$version" dist/collie-* dist/checksums.txt \
   --title "Collie $version" \

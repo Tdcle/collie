@@ -2,6 +2,7 @@ package collie
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -24,6 +25,41 @@ func daemonFiles(name string) (pidFile, childFile, stopFile, logFile string) {
 		filepath.Join(dir, name+".child.pid"),
 		filepath.Join(dir, name+".stop"),
 		filepath.Join(dir, name+".log")
+}
+
+func daemonArgsPath(dir, name string) string {
+	return filepath.Join(dir, name+"-args.json")
+}
+
+func loadDaemonArgs(dir, name string) []string {
+	b, err := os.ReadFile(daemonArgsPath(dir, name))
+	if err != nil {
+		return nil
+	}
+	var args []string
+	if json.Unmarshal(b, &args) != nil {
+		return nil
+	}
+	return args
+}
+
+func saveDaemonArgs(dir, name string, args []string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	b, err := json.Marshal(args)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(daemonArgsPath(dir, name), b, 0o600)
+}
+
+func resolveDaemonArgs(dir, name string, subArgs []string) []string {
+	if len(subArgs) > 0 {
+		_ = saveDaemonArgs(dir, name, subArgs)
+		return subArgs
+	}
+	return loadDaemonArgs(dir, name)
 }
 
 func readPID(path string) int {
@@ -64,7 +100,10 @@ func runDaemon(args []string) {
 				unregister = true
 			}
 		}
-		daemonStop(name)
+		if err := daemonStop(name); err != nil {
+			fmt.Fprintln(os.Stderr, "collie daemon:", err)
+			os.Exit(1)
+		}
 		if unregister {
 			unregisterDaemonAutoStart(name)
 		}
@@ -83,37 +122,71 @@ func runDaemon(args []string) {
 	}
 }
 
-func daemonStop(name string) {
+func daemonStop(name string) error {
 	pidFile, childFile, stopFile, _ := daemonFiles(name)
+	return daemonStopFiles(name, pidFile, childFile, stopFile, alive, stopProcess, 150*time.Millisecond)
+}
+
+func daemonStopFiles(name, pidFile, childFile, stopFile string, isAlive func(int) bool, killProc func(int) bool, pollWait time.Duration) error {
 	supPID := readPID(pidFile)
 	childPID := readPID(childFile)
-	if !alive(supPID) && !alive(childPID) {
+	if !isAlive(supPID) && !isAlive(childPID) {
 		_ = os.Remove(pidFile)
 		_ = os.Remove(childFile)
 		_ = os.Remove(stopFile)
-		return
+		return nil
 	}
-	_ = os.MkdirAll(collieDir(), 0o700)
+	_ = os.MkdirAll(filepath.Dir(stopFile), 0o700)
 	_ = os.WriteFile(stopFile, []byte("1\n"), 0o600)
-	for i := 0; i < 20 && (alive(supPID) || alive(childPID)); i++ {
-		time.Sleep(150 * time.Millisecond)
+	for i := 0; i < 20; i++ {
+		if p := readPID(pidFile); p > 0 {
+			supPID = p
+		}
+		if p := readPID(childFile); p > 0 {
+			childPID = p
+		}
+		if !isAlive(supPID) && !isAlive(childPID) {
+			break
+		}
+		time.Sleep(pollWait)
 	}
-	if alive(childPID) {
-		stopProcess(childPID)
+	if p := readPID(pidFile); p > 0 {
+		supPID = p
 	}
-	if alive(supPID) {
-		stopProcess(supPID)
+	if p := readPID(childFile); p > 0 {
+		childPID = p
+	}
+	if isAlive(supPID) {
+		killProc(supPID)
+	}
+	// Re-read childFile after stopping supervisor in case it restarted a child
+	// right before exiting.
+	latestChild := readPID(childFile)
+	if childPID > 0 && isAlive(childPID) {
+		killProc(childPID)
+	}
+	if latestChild > 0 && latestChild != childPID && isAlive(latestChild) {
+		killProc(latestChild)
+	}
+	finalChild := readPID(childFile)
+	if isAlive(supPID) || isAlive(childPID) || (latestChild > 0 && isAlive(latestChild)) || (finalChild > 0 && isAlive(finalChild)) {
+		return fmt.Errorf("collie-%s failed to stop (supervisor=%d alive=%v, child=%d alive=%v)",
+			name, supPID, isAlive(supPID), finalChild, isAlive(finalChild) || isAlive(childPID))
 	}
 	_ = os.Remove(pidFile)
 	_ = os.Remove(childFile)
 	_ = os.Remove(stopFile)
+	return nil
 }
 
 func daemonStart(name string, subArgs []string) error {
-	daemonStop(name)
+	if err := daemonStop(name); err != nil {
+		return fmt.Errorf("stop existing %s daemon: %w", name, err)
+	}
 	if err := os.MkdirAll(collieDir(), 0o700); err != nil {
 		return err
 	}
+	subArgs = resolveDaemonArgs(collieDir(), name, subArgs)
 	exe, err := os.Executable()
 	if err != nil {
 		return err

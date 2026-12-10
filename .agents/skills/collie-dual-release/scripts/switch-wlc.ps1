@@ -22,12 +22,24 @@ try {
 
     & $bin daemon stop node
     if ($LASTEXITCODE -ne 0) { throw 'Could not stop the node daemon.' }
-    try {
-        [IO.File]::Replace($pending, $bin, [System.Management.Automation.Language.NullString]::Value)
-    } catch {
+    $replaced = $false
+    $lastErr = $null
+    for ($attempt = 1; $attempt -le 8; $attempt++) {
+        try {
+            [IO.File]::Replace($pending, $bin, [System.Management.Automation.Language.NullString]::Value)
+            $replaced = $true
+            break
+        } catch {
+            $lastErr = $_
+            if ($attempt -lt 8) {
+                Start-Sleep -Milliseconds 500
+            }
+        }
+    }
+    if (-not $replaced) {
         # Bring the installed node back online if replacement failed (e.g. a file lock).
         & $bin daemon start node --
-        throw
+        throw $lastErr
     }
     if ((Get-FileHash -LiteralPath $bin -Algorithm SHA256).Hash -ne $Sha256) {
         throw 'Installed wlc hash mismatch.'
@@ -36,7 +48,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Could not start the node daemon.' }
     & $bin daemon status node
     if ($LASTEXITCODE -ne 0) { throw 'Node daemon is not running.' }
-    if (Test-Path -LiteralPath $errorLog) { Remove-Item -LiteralPath $errorLog }
+    if (Test-Path -LiteralPath $errorLog) { Remove-Item -LiteralPath $errorLog -Force -ErrorAction SilentlyContinue }
+    foreach ($pat in @('collie-*.pending.exe', 'collie-*.pending.exe.error.log', '.collie-stage-*.exe')) {
+        Get-ChildItem -LiteralPath $binDir -Filter $pat -Force -ErrorAction SilentlyContinue |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+    }
 } catch {
     $_ | Out-String | Set-Content -LiteralPath $errorLog -Encoding UTF8
     exit 1

@@ -190,17 +190,17 @@ function Install-Binary([string]$MirrorUrl = "") {
         $sumFile = Join-Path $tmp "checksums.txt"
         try {
           Invoke-WebRequest -UseBasicParsing -Uri "$usedBase/checksums.txt" -OutFile $sumFile
-          $want = ""
-          foreach ($line in Get-Content $sumFile) {
-            $f = $line.Trim() -split "\s+"
-            if ($f.Count -ge 2 -and $f[1] -eq $asset) { $want = $f[0].ToLower(); break }
-          }
-          if (-not $want) { Die "checksums.txt 里没有 $asset" }
-          $got = (Get-FileHash -Algorithm SHA256 $tmpExe).Hash.ToLower()
-          if ($got -ne $want) { Die "SHA-256 校验对不上，已取消安装" }
         } catch {
-          if ($_.Exception.Message -match "校验|checksums") { throw }
+          Die "下载校验文件失败（$usedBase/checksums.txt），已取消安装：$_"
         }
+        $want = ""
+        foreach ($line in Get-Content $sumFile) {
+          $f = $line.Trim() -split "\s+"
+          if ($f.Count -ge 2 -and $f[1] -eq $asset) { $want = $f[0].ToLower(); break }
+        }
+        if (-not $want) { Die "checksums.txt 里没有 $asset" }
+        $got = (Get-FileHash -Algorithm SHA256 $tmpExe).Hash.ToLower()
+        if ($got -ne $want) { Die "SHA-256 校验对不上，已取消安装" }
       }
     }
 
