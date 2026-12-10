@@ -25,10 +25,13 @@ import (
 // system is a Trigger in a durable inbox; Collie filters, routes, batches and
 // delivers triggers whenever the target session is free.
 type Super struct {
-	s   *Server
-	db  *sql.DB
-	bin string
-	dir string // ~/.config/collie
+	s         *Server
+	db        *sql.DB
+	ledger    *TaskLedger
+	spawnMu   sync.Mutex
+	requestMu sync.Mutex
+	bin       string
+	dir       string // ~/.config/collie
 
 	mu            sync.Mutex
 	st            *State
@@ -141,6 +144,7 @@ func newSuper(s *Server, dir string) (*Super, error) {
 		return nil, err
 	}
 	sp.db = db
+	sp.ledger = NewTaskLedger(db)
 	if sp.st, err = loadState(db, s.home); err != nil {
 		return nil, err
 	}
@@ -668,11 +672,6 @@ func (sp *Super) liveSnapshot(ctx context.Context) (agentSnapshot, bool) {
 func (sp *Super) liveSnapshotFromList(agents []Agent, evidence agentListEvidence) agentSnapshot {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
-	preferRouterM := sp.routerActiveMachine
-	if preferRouterM == "" {
-		preferRouterM = sp.st.Settings.RouterMachine
-	}
-
 	m := map[string]liveAgent{}
 	unnamed := map[string]Agent{}
 	count := map[string]int{}
@@ -693,12 +692,18 @@ func (sp *Super) liveSnapshotFromList(agents []Agent, evidence agentListEvidence
 			continue
 		}
 		la := observedAgent(a)
+		if w != nil && w.AttemptID != "" && (w.LaunchPending || (w.PaneID != "" && w.PaneID != a.PaneID) || (w.Session != "" && la.Session != "" && w.Session != la.Session)) {
+			continue
+		}
 		if name == routerName {
 			// A shell is not a live router. Workers have separate shell checks.
 			if la.Kind == "" {
 				continue
 			}
-			if prev, exists := m[name]; exists && machineOf(prev.Pane) == preferRouterM && machineOf(la.Pane) != preferRouterM {
+			if machineOf(la.Pane) != routerMachineID(sp.st.Settings) || la.Kind != kinds[sp.st.Settings.RouterKind] {
+				continue
+			}
+			if bad, _ := sp.s.isAgentUnusableForDispatch(machineOf(la.Pane), la.Kind); bad {
 				continue
 			}
 		}
@@ -812,6 +817,7 @@ func (sp *Super) reconcileWorkerConnections() {
 
 func (sp *Super) tick(parent context.Context) {
 	sp.reconcileWorkerConnections()
+	sp.reconcileLaunches(parent)
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
 	snapshotAt := time.Now()
@@ -821,6 +827,9 @@ func (sp *Super) tick(parent context.Context) {
 	}
 	now := time.Now()
 	live := snap.live
+	if err := sp.pollApprovals(ctx, live); err != nil {
+		log.Printf("approval observation: %v", err)
+	}
 
 	type finished struct {
 		w           *Worker
@@ -854,7 +863,7 @@ func (sp *Super) tick(parent context.Context) {
 	}
 	// 2. Worker lifecycle → triggers for the router.
 	for _, w := range sp.st.Workers {
-		if w.Stopped {
+		if w.Stopped || w.LaunchPending {
 			delete(live, w.Name)
 			continue
 		}
@@ -905,6 +914,10 @@ func (sp *Super) tick(parent context.Context) {
 				sp.cancelWorkerRetryLocked(w.Name)
 				delete(sp.noAgent, w.Name)
 				delete(sp.workerAskedAt, w.Name)
+				if err := sp.terminateWorkerLocked(w); err != nil {
+					log.Printf("terminate missing worker: %v", err)
+					continue
+				}
 				w.Ended, w.Status = true, "gone"
 				sp.markWorkerDirtyLocked(w.Name)
 				for _, t := range sp.st.Triggers {
@@ -931,6 +944,12 @@ func (sp *Super) tick(parent context.Context) {
 		}
 		delete(sp.noAgent, w.Name)
 		if a.Session != "" && a.Session != w.Session {
+			if w.AttemptID != "" && w.PaneID == a.Pane {
+				if _, err := sp.db.Exec("UPDATE task_attempts SET native_session_id=? WHERE attempt_id=? AND pane_id=? AND native_session_id=''", a.Session, w.AttemptID, a.Pane); err != nil {
+					log.Printf("record native session: %v", err)
+					continue
+				}
+			}
 			w.Session = a.Session
 			sp.markWorkerDirtyLocked(w.Name)
 			if sp.s != nil && (w.SpawnedFresh || w.CreatedBy == "" || w.CreatedBy == routerName || w.CreatedBy == "collie") {
@@ -1056,10 +1075,38 @@ func (sp *Super) tick(parent context.Context) {
 			}
 		}
 	}
+	if err := sp.projectOutboxLocked(); err != nil {
+		log.Printf("task outbox: %v", err)
+	}
 	// 3. Route queued triggers to sessions: subscribed workers first (fast path), router otherwise.
 	for _, t := range sp.st.Triggers {
 		if t.Status != "queued" {
 			continue
+		}
+		if t.AttemptID != "" {
+			w := sp.st.Workers[t.Ref]
+			if w == nil || w.Stopped || w.Ended || w.AttemptID != t.AttemptID {
+				t.Status = "ignored"
+				sp.markTriggerDirtyLocked(t.ID)
+				continue
+			}
+		}
+		if strings.HasPrefix(t.Key, "brief/") && t.Source == "system" {
+			w := sp.st.Workers[t.Ref]
+			if w == nil || t.Key != "brief/"+w.AttemptID || w.Stopped || w.Ended {
+				t.Status = "ignored"
+				sp.markTriggerDirtyLocked(t.ID)
+				continue
+			}
+			if w.DeliveryPending {
+				continue
+			}
+			if w.FirstTurn != "queued" {
+				t.Status = "delivered"
+				t.Targets = nil
+				sp.markTriggerDirtyLocked(t.ID)
+				continue
+			}
 		}
 		if len(t.Targets) == 0 {
 			if t.Source != "worker" && t.Source != "chat" {
@@ -1105,7 +1152,7 @@ func (sp *Super) tick(parent context.Context) {
 		if !replied {
 			requeued := 0
 			for _, t := range sp.lastRouter {
-				if t != nil && t.Status == "delivered" {
+				if t != nil && t.OutboxID == "" && t.Status == "delivered" {
 					t.Status = "queued"
 					if !contains(t.Targets, routerName) {
 						t.Targets = append(t.Targets, routerName)
@@ -1143,6 +1190,11 @@ func (sp *Super) tick(parent context.Context) {
 			sp.cancelWorkerRetryLocked(w.Name)
 			delete(sp.noAgent, w.Name)
 			delete(sp.workerAskedAt, w.Name)
+			if err := sp.terminateWorkerLocked(w); err != nil {
+				log.Printf("terminate failed worker: %v", err)
+				sp.mu.Unlock()
+				continue
+			}
 			w.Ended, w.Status, w.PaneID = true, "failed", nc.a.Pane
 			sp.markWorkerDirtyLocked(w.Name)
 			for _, t := range sp.st.Triggers {
@@ -1206,6 +1258,9 @@ func (sp *Super) tick(parent context.Context) {
 		a, alive := live[target]
 		if !alive {
 			if target == routerName {
+				if slices.ContainsFunc(list, func(t *Trigger) bool { return t.OutboxID != "" }) && len(sp.pendingWakes(list)) == 0 {
+					continue
+				}
 				sp.ensureRouter(ctx)
 			} else if !snap.present[target] {
 				sp.rerouteToRouter(target, list, snap.answered)
@@ -1240,7 +1295,6 @@ func (sp *Super) tick(parent context.Context) {
 
 	if a, ok := live[routerName]; ok && (a.Status == "done" || a.Status == "idle") {
 		sp.routerSettled(ctx, a.Pane)
-		sp.maybeSwitchBackRouter(ctx, a, len(deliveries[routerName]) > 0)
 	}
 	sp.checkHandover(ctx, live, len(deliveries[routerName]) > 0)
 	sp.checkDream(ctx, live, len(deliveries[routerName]) > 0)
@@ -1337,12 +1391,12 @@ func (sp *Super) rerouteToRouter(target string, list []*Trigger, answered map[st
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	w := sp.st.Workers[target]
-	if w != nil && !w.Ended && (w.Status == "starting" || time.Since(w.CreatedAt) < 2*time.Minute ||
+	if w != nil && !w.Ended && (w.LaunchPending || w.Status == "starting" || time.Since(w.CreatedAt) < 2*time.Minute ||
 		w.missedSnapshots > 0 || !answered[workerMachineID(w)]) {
 		return
 	}
 	for _, t := range list {
-		if t.Source == "system" && t.From == routerName && len(t.Targets) == 1 && t.Targets[0] == target {
+		if t.AttemptID != "" || t.Source == "system" && t.From == routerName && len(t.Targets) == 1 && t.Targets[0] == target {
 			t.Status = "ignored"
 			sp.markTriggerDirtyLocked(t.ID)
 			continue
@@ -1368,6 +1422,11 @@ func replace(list []string, from, to string) []string {
 
 // deliver submits pending triggers for one session as a single prompt.
 func (sp *Super) deliver(ctx context.Context, target, pane string, list []*Trigger) {
+	if slices.ContainsFunc(list, func(t *Trigger) bool { return t.OutboxID != "" }) {
+		sp.requestMu.Lock()
+		defer sp.requestMu.Unlock()
+		list = sp.pendingWakes(list)
+	}
 	if target == routerName {
 		list = routerBatchForDelivery(list, time.Now(), maxDeliverBatchSize)
 	} else {
@@ -1380,8 +1439,10 @@ func (sp *Super) deliver(ctx context.Context, target, pane string, list []*Trigg
 	sp.mu.Lock()
 	fresh := target == routerName && sp.routerFresh
 	var firstBrief string
+	var briefWorker Worker
 	if w := sp.st.Workers[target]; w != nil && w.FirstTurn == "queued" {
 		firstBrief = w.briefHeader()
+		briefWorker = *w
 	}
 	sp.mu.Unlock()
 	if firstBrief != "" {
@@ -1394,6 +1455,9 @@ func (sp *Super) deliver(ctx context.Context, target, pane string, list []*Trigg
 		brief := list[i]
 		copy(list[1:i+1], list[:i])
 		list[0] = brief
+		if briefWorker.AttemptID != "" {
+			list = list[:1]
+		}
 	}
 	if len(list) > maxDeliverBatchSize {
 		list = list[:maxDeliverBatchSize]
@@ -1449,7 +1513,15 @@ func (sp *Super) deliver(ctx context.Context, target, pane string, list []*Trigg
 		}
 	}
 
-	err := sp.s.herdr.Prompt(ctx, pane, b.String())
+	var err error
+	if briefWorker.AttemptID != "" {
+		if pane != briefWorker.PaneID {
+			return
+		}
+		err = sp.deliverBrief(ctx, briefWorker, b.String())
+	} else {
+		err = sp.s.herdr.Prompt(ctx, pane, b.String())
+	}
 	var he *HerdrError
 	if err != nil && errors.As(err, &he) && (he.Code == "agent_blocked" || he.Code == "agent_not_ready") {
 		return
@@ -1486,6 +1558,12 @@ func (sp *Super) deliver(ctx context.Context, target, pane string, list []*Trigg
 		sp.workerAskedAt[target] = time.Now()
 	}
 	for _, t := range list {
+		if t.OutboxID != "" {
+			if _, e := sp.ledger.MarkOutboxDelivered(t.OutboxID); e != nil {
+				log.Printf("outbox ack: %v", e)
+				continue
+			}
+		}
 		t.Targets = remove(t.Targets, target)
 		if len(t.Targets) == 0 {
 			t.Status = "delivered"
@@ -1637,12 +1715,17 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked, fromWork
 		choices = sp.choicesText(ctx, snapshot.PaneID)
 	}
 
+	sp.requestMu.Lock()
+	defer sp.requestMu.Unlock()
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	if w.Ended || sp.st.Workers[w.Name] != w || (first && w.FirstTurn != "delivered") {
 		return
 	}
 	if blocked {
+		if w.AttemptID != "" && w.ApprovalID != "" {
+			return
+		}
 		sp.cancelWorkerRetryLocked(w.Name)
 		if w.FirstTurn != "" {
 			sp.st.recordWorkerStart(w, "blocked", "")
@@ -1712,6 +1795,16 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked, fromWork
 	w.RetryCount = 0
 	sp.markWorkerDirtyLocked(w.Name)
 	sp.cancelWorkerRetryLocked(w.Name)
+	if w.AttemptID != "" && summary != "" {
+		a, err := sp.ledger.GetAttempt(w.AttemptID)
+		if err == nil {
+			_, err = sp.recordReportLocked(a, summary, "native-"+hashToken(summary))
+		}
+		if err != nil {
+			log.Printf("native worker report: %v", err)
+		}
+		return
+	}
 	sp.ingestLocked("worker", w.Thread, w.Name,
 		fmt.Sprintf("worker %s finished a turn. Last message:\n%s", w.Name, summary), "", "", w.Name)
 	sp.addEntryLocked("event", w.Thread, w.Name+" 完成了一轮", w.Name, "done")

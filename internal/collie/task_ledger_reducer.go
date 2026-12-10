@@ -54,12 +54,36 @@ func (l *TaskLedger) StartAttempt(key string, a AttemptSpec) (TaskReceipt, error
 func (l *TaskLedger) RecordNodeReceipt(key string, n NodeReceipt) (TaskReceipt, error) {
 	c := ledgerCommand{receiptKind: nodeReceived, eventKind: "node_receipt", taskID: n.TaskID, attemptID: n.AttemptID}
 	return l.apply(key, c, n, func(m *ledgerMutation) error {
-		if !m.currentAttempt(n.AttemptID) || (n.AckState != "confirmed" && n.AckState != "unconfirmed") {
+		if n.AckState != "confirmed" && n.AckState != "unconfirmed" {
+			return ErrTaskTransition
+		}
+		if !m.currentAttempt(n.AttemptID) {
+			// A fast worker may report before the first-prompt ACK reaches the hub.
+			// Preserve its terminal axes and attach the late evidence to that attempt.
+			if n.Phase == "deliver" {
+				result, err := m.tx.Exec(`UPDATE task_attempts SET ack_state=?,native_session_id=coalesce(nullif(?,''),native_session_id)
+ WHERE task_id=? AND attempt_id=? AND pane_id=?`, n.AckState, n.NativeSessionID, n.TaskID, n.AttemptID, n.PaneID)
+				if err != nil {
+					return err
+				}
+				count, err := result.RowsAffected()
+				if err != nil {
+					return err
+				}
+				if count == 1 {
+					m.auditOnly = true
+					return nil
+				}
+			}
+			return ErrTaskTransition
+		}
+		if n.Phase != "" && n.Phase != "start" && n.Phase != "deliver" {
 			return ErrTaskTransition
 		}
 		r, err := m.tx.Exec(`UPDATE task_attempts SET ack_state=?,status=CASE WHEN ?='confirmed' THEN 'running' ELSE status END,
- actual_model=?,pane_id=?,native_session_id=?,instance_epoch=?
- WHERE attempt_id=? AND ack_state!='confirmed' AND ack_state!=?`, n.AckState, n.AckState, n.ActualModel, n.PaneID, n.NativeSessionID, n.InstanceEpoch, n.AttemptID, n.AckState)
+ actual_model=coalesce(nullif(?,''),actual_model),pane_id=coalesce(nullif(?,''),pane_id),
+ native_session_id=coalesce(nullif(?,''),native_session_id),instance_epoch=coalesce(nullif(?,''),instance_epoch)
+ WHERE attempt_id=? AND ((ack_state!='confirmed' AND ack_state!=?) OR ?='deliver')`, n.AckState, n.AckState, n.ActualModel, n.PaneID, n.NativeSessionID, n.InstanceEpoch, n.AttemptID, n.AckState, n.Phase)
 		if err != nil {
 			return err
 		}
@@ -83,6 +107,10 @@ func (l *TaskLedger) Report(p ReportPayloadV1) (TaskReceipt, error) {
 	}
 	key := "report/" + string(pair)
 	c := ledgerCommand{receiptKind: reportAccepted, eventKind: "report_" + p.Kind, taskID: p.TaskID, attemptID: p.AttemptID, eventID: p.EventID, seq: p.Seq}
+	blocked := p.Kind == "progress" && strings.HasPrefix(strings.ToUpper(strings.TrimSpace(p.Summary)), "BLOCKED:")
+	if blocked {
+		c.requestID = "q-" + hashToken(key)
+	}
 	return l.apply(key, c, p, func(m *ledgerMutation) error {
 		if p.EventID == "" || p.Seq < 1 || (p.Kind != "progress" && p.Kind != "result") {
 			return ErrTaskTransition
@@ -105,6 +133,12 @@ func (l *TaskLedger) Report(p ReportPayloadV1) (TaskReceipt, error) {
 		if newerOrEqual {
 			m.auditOnly = true
 			return nil
+		}
+		if blocked {
+			r := RequestSpec{TaskID: p.TaskID, AttemptID: p.AttemptID, RequestID: c.requestID, Kind: "blocked", Blocking: true, Prompt: p.Summary, DialogFingerprint: hashToken(p.Summary)}
+			if err := m.insertRequest(r); err != nil {
+				return err
+			}
 		}
 		if p.Kind == "progress" {
 			if _, err = m.tx.Exec(`UPDATE task_attempts SET status='running' WHERE attempt_id=?`, p.AttemptID); err != nil {
@@ -142,7 +176,8 @@ func (l *TaskLedger) Review(key string, r TaskReview) (TaskReceipt, error) {
 			return ErrTaskTransition
 		}
 		m.task.ReviewState = r.Decision
-		return nil
+		_, err := m.tx.Exec("UPDATE task_outbox SET status='cancelled' WHERE attempt_id=? AND event_kind='report_result' AND status='pending'", r.AttemptID)
+		return err
 	})
 }
 

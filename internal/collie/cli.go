@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +19,7 @@ import (
 
 var cliCommands = map[string]func([]string) error{
 	"reply": cliReply, "spawn": cliSpawn, "send": cliSend, "receipt": cliReceipt, "report": cliReport,
+	"accept": func(args []string) error { return cliReview("accept", args) }, "rework": func(args []string) error { return cliReview("rework", args) },
 	"subscribe": cliSubscribe, "stop": cliStop, "answer": cliAnswer, "show": cliShow, "list": cliList,
 	"timer": cliTimer, "say": cliSay, "hook": cliHook, "pair": cliPair, "exec": cliExec,
 }
@@ -250,6 +252,8 @@ func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 
 func cliSpawn(args []string) error {
 	fs := flag.NewFlagSet("spawn", flag.ExitOnError)
+	requestID := fs.String("request-id", "", "stable dispatch request ID")
+	taskID := fs.String("task-id", "", "task ledger ID")
 	kind := fs.String("kind", "", "claude | codex | antigravity | pi (default from settings)")
 	cwd := fs.String("cwd", "", "working directory (default from settings)")
 	thread := fs.String("thread", mainThread, "thread this work belongs to")
@@ -266,7 +270,7 @@ func cliSpawn(args []string) error {
 	if err != nil {
 		return err
 	}
-	body := map[string]any{"kind": *kind, "cwd": *cwd, "name": *name, "task": t, "by": by(), "model": *model, "effort": *effort, "resume": *resume}
+	body := map[string]any{"kind": *kind, "cwd": *cwd, "name": *name, "task": t, "by": by(), "model": *model, "effort": *effort, "resume": *resume, "request_id": *requestID, "task_id": *taskID}
 	if len(extraArgs) > 0 {
 		body["args"] = []string(extraArgs)
 	}
@@ -417,13 +421,32 @@ func cliReceipt(args []string) error {
 
 func cliReport(args []string) error {
 	fs := flag.NewFlagSet("report", flag.ExitOnError)
+	eventID := fs.String("event-id", "", "stable report ID for retries")
+	taskID := fs.String("task-id", "", "task ledger ID")
+	attemptID := fs.String("attempt-id", "", "originating attempt ID")
 	worker := fs.String("worker", "", "worker name (default: detected from the herdr pane)")
 	fs.Parse(args)
 	t, err := textArg(fs)
 	if err != nil {
 		return err
 	}
-	b, err := cliCall("POST", "/api/super/report", map[string]any{"worker": *worker, "pane": os.Getenv("HERDR_PANE_ID"), "text": t})
+	b, err := cliCall("POST", "/api/super/report", map[string]any{"worker": *worker, "pane": os.Getenv("HERDR_PANE_ID"), "text": t, "event_id": *eventID, "task_id": *taskID, "attempt_id": *attemptID})
+	if err == nil {
+		printResult(b)
+	}
+	return err
+}
+
+func cliReview(decision string, args []string) error {
+	fs := flag.NewFlagSet(decision, flag.ContinueOnError)
+	attempt := fs.String("attempt-id", "", "submitted attempt to review")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 || *attempt == "" {
+		return fmt.Errorf("usage: collie %s --attempt-id ATTEMPT TASK", decision)
+	}
+	b, err := cliCall("POST", "/api/super/tasks/"+url.PathEscape(fs.Arg(0))+"/"+decision, map[string]string{"attempt_id": *attempt})
 	if err == nil {
 		printResult(b)
 	}
@@ -456,10 +479,17 @@ func cliStop(args []string) error {
 }
 
 func cliAnswer(args []string) error {
-	if len(args) < 2 {
-		return fmt.Errorf("usage: collie answer <worker> <choice number | label words | esc>")
+	fs := flag.NewFlagSet("answer", flag.ContinueOnError)
+	id := fs.String("request-id", "", "approval card ID")
+	version := fs.Int64("version", 0, "approval card version")
+	if err := fs.Parse(args); err != nil {
+		return err
 	}
-	b, err := cliCall("POST", "/api/super/answer", map[string]any{"worker": args[0], "choice": strings.Join(args[1:], " ")})
+	args = fs.Args()
+	if len(args) < 2 {
+		return fmt.Errorf("usage: collie answer [--request-id ID --version N] <worker> <choice>")
+	}
+	b, err := cliCall("POST", "/api/super/answer", map[string]any{"worker": args[0], "choice": strings.Join(args[1:], " "), "request_id": *id, "version": *version})
 	if err == nil {
 		printResult(b)
 	}

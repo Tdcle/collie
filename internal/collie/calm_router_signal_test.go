@@ -24,6 +24,8 @@ type mockHerdrPane struct {
 }
 
 type mockHerdrEnv struct {
+	startSession      string // native session returned by a successful fixture launch
+	starts            int
 	mu                sync.Mutex
 	panes             []mockHerdrPane
 	agentListOverride any
@@ -63,6 +65,12 @@ func newMockHerdrEnv(t *testing.T, panes []mockHerdrPane) (*Server, *Super, *moc
 	}
 	// A worker tick must not start the nightly dream on the test host's clock.
 	sp.st.Settings.DreamAt = "off"
+	for _, p := range panes {
+		if p.name == routerName {
+			sp.st.Settings.RouterKind = p.kind
+			break
+		}
+	}
 	t.Cleanup(func() {
 		sp.cancelRouterRetry()
 		sp.cancelAllWorkerRetries()
@@ -119,6 +127,18 @@ func (m *mockHerdrEnv) handle(method string, params map[string]any) (any, *Herdr
 		return map[string]any{"workspace": map[string]string{"workspace_id": p.wsID}, "root_pane": map[string]string{"pane_id": p.paneID}}, nil
 	case "agent.start":
 		name, _ := params["name"].(string)
+		m.starts++
+		if m.startSession != "" && m.startErr[name] == nil {
+			for i := range m.panes {
+				if m.panes[i].paneID == params["pane_id"] {
+					p := &m.panes[i]
+					p.name = name
+					p.kind, _ = params["kind"].(string)
+					p.status = "idle"
+					p.session = m.startSession
+				}
+			}
+		}
 		return map[string]any{"ok": true}, m.startErr[name]
 	case "agent.list":
 		if m.agentListOverride != nil {
@@ -186,7 +206,7 @@ func (m *mockHerdrEnv) handle(method string, params map[string]any) (any, *Herdr
 		target, _ := params["target"].(string)
 		for _, p := range m.panes {
 			if p.session != "" && (target == p.paneID || target == p.name) {
-				return map[string]any{"agent": map[string]any{"agent": p.kind, "agent_status": p.status, "agent_session": map[string]string{"kind": "id", "value": p.session}}}, nil
+				return map[string]any{"agent": map[string]any{"name": p.name, "pane_id": p.paneID, "agent": p.kind, "agent_status": p.status, "agent_session": map[string]string{"kind": "id", "value": p.session}}}, nil
 			}
 		}
 		return nil, &HerdrError{Code: "not_found", Message: "no agent session"}

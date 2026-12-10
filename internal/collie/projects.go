@@ -571,14 +571,10 @@ func (s *Server) purgeMachineData(machine string) {
 		_, _ = s.sup.db.Exec(`DELETE FROM kv WHERE k=?`, "ext_snapshot:"+machine)
 	}
 
-	// 5. Clear RouterMachine / WorkerMachine references if they pointed to this machine.
+	// 5. Clear WorkerMachine references if they pointed to this machine.
 	if s.sup != nil {
 		s.sup.mu.Lock()
 		settingsChanged := false
-		if s.sup.st.Settings.RouterMachine == machine {
-			s.sup.st.Settings.RouterMachine = ""
-			settingsChanged = true
-		}
 		if s.sup.st.Settings.WorkerMachine == machine {
 			s.sup.st.Settings.WorkerMachine = ""
 			settingsChanged = true

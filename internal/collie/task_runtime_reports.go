@@ -1,0 +1,298 @@
+package collie
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+)
+
+func (sp *Super) reportWorker(name, text, taskID, attemptID, eventID string) (TaskReceipt, error) {
+	sp.requestMu.Lock()
+	defer sp.requestMu.Unlock()
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	var receipt TaskReceipt
+	w := sp.st.Workers[name]
+	if attemptID == "" && taskID != "" {
+		t, err := sp.ledger.GetTask(taskID)
+		if err != nil {
+			return receipt, err
+		}
+		attemptID = t.LatestAttemptID
+	}
+	if attemptID == "" {
+		if w == nil {
+			return receipt, fmt.Errorf("unknown worker %s: %w", name, sql.ErrNoRows)
+		}
+		if w.AttemptID == "" {
+			key := "legacy/" + hashToken(w.Name+"/"+w.Machine+"/"+w.CreatedAt.UTC().Format(time.RFC3339Nano))
+			if err := sp.bindExistingSessionLocked(w, w.Task, key); err != nil {
+				return receipt, err
+			}
+		}
+		attemptID = w.AttemptID
+	}
+	a, err := sp.ledger.GetAttempt(attemptID)
+	if err != nil {
+		return receipt, err
+	}
+	if (taskID != "" && a.TaskID != taskID) || (name != "" && a.WorkerName != name) {
+		return receipt, ErrTaskTransition
+	}
+	return sp.recordReportLocked(a, text, eventID)
+}
+
+func (sp *Super) recordReportLocked(a TaskAttempt, text, eventID string) (TaskReceipt, error) {
+	if eventID == "" {
+		eventID = uuid4()
+	}
+	var seq int
+	err := sp.db.QueryRow("SELECT seq FROM task_events WHERE attempt_id=? AND event_id=? AND seq>0", a.AttemptID, eventID).Scan(&seq)
+	replay := err == nil
+	if errors.Is(err, sql.ErrNoRows) {
+		err = sp.db.QueryRow("SELECT coalesce(max(seq),0)+1 FROM task_events WHERE attempt_id=?", a.AttemptID).Scan(&seq)
+	}
+	if err != nil {
+		return TaskReceipt{}, err
+	}
+	kind := "result"
+	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(text)), "BLOCKED:") {
+		kind = "progress"
+	}
+	r, err := sp.ledger.Report(ReportPayloadV1{TaskID: a.TaskID, AttemptID: a.AttemptID, EventID: eventID, Seq: seq, Kind: kind, Summary: text})
+	if err != nil || replay {
+		return r, err
+	}
+	var result struct {
+		AuditOnly bool `json:"audit_only"`
+	}
+	if err := json.Unmarshal(r.ResponseJSON, &result); err != nil {
+		return r, err
+	}
+	if !result.AuditOnly {
+		if w := sp.st.Workers[a.WorkerName]; w != nil && w.AttemptID == a.AttemptID {
+			sp.noteReportLocked(w, text)
+		}
+	}
+	return r, nil
+}
+
+func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		AttemptID string `json:"attempt_id"`
+		RequestID string `json:"request_id"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	decision := map[string]ReviewState{"accept": ReviewAccepted, "rework": ReviewRework}[r.PathValue("decision")]
+	if decision == "" {
+		http.NotFound(w, r)
+		return
+	}
+	id := body.RequestID
+	if id == "" {
+		id = body.AttemptID + "/" + string(decision)
+	}
+	sp := s.sup
+	sp.requestMu.Lock()
+	defer sp.requestMu.Unlock()
+	receipt, err := sp.ledger.Review("review/"+id, TaskReview{TaskID: r.PathValue("task"), AttemptID: body.AttemptID, Decision: decision})
+	if err != nil {
+		runtimeHTTPError(w, err)
+		return
+	}
+	writeJSON(w, 200, receipt)
+}
+
+// Resolving from a card always carries the version it rendered. A second
+// click is a conflict even if it repeats the first answer verbatim.
+func (s *Server) decideRequest(w http.ResponseWriter, r *http.Request) {
+	var body RequestDecision
+	if !decode(w, r, &body) {
+		return
+	}
+	body.RequestID = r.PathValue("id")
+	body.DeliverAnswer = false
+	sp := s.sup
+	if r.PathValue("action") == "resolve" && body.ResolvedBy != "worker" {
+		card, err := sp.ledger.GetRequest(body.RequestID)
+		if err != nil {
+			runtimeHTTPError(w, err)
+			return
+		}
+		if card.TaskID != body.TaskID || card.AttemptID != body.AttemptID || card.Version != body.Version || card.Status != "open" {
+			runtimeHTTPError(w, ErrRequestVersion)
+			return
+		}
+		a, err := sp.ledger.GetAttempt(card.AttemptID)
+		if err != nil {
+			runtimeHTTPError(w, err)
+			return
+		}
+		s.answerWorker(w, r, workerAnswer{Worker: a.WorkerName, Choice: body.Resolution, RequestID: body.RequestID, Version: body.Version}, firstNonEmpty(body.ResolvedBy, "human"))
+		return
+	}
+	sp.requestMu.Lock()
+	defer sp.requestMu.Unlock()
+	var receipt TaskReceipt
+	var err error
+	switch r.PathValue("action") {
+	case "resolve":
+		receipt, err = sp.ledger.ResolveTaskRequest("resolve/"+uuid4(), body)
+	case "cancel":
+		receipt, err = sp.ledger.CancelTaskRequest("cancel/"+uuid4(), body)
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		runtimeHTTPError(w, err)
+		return
+	}
+	writeJSON(w, 200, receipt)
+}
+
+func requestDecision(r TaskRequest, by, answer string) RequestDecision {
+	return RequestDecision{TaskID: r.TaskID, AttemptID: r.AttemptID, RequestID: r.RequestID, Version: r.Version, ResolvedBy: by, Resolution: answer}
+}
+
+func (sp *Super) answerTextLocked(q TaskRequest, by, text string) (TaskReceipt, error) {
+	if strings.TrimSpace(text) == "" {
+		return TaskReceipt{}, fmt.Errorf("empty answer")
+	}
+	d := requestDecision(q, by, text)
+	d.DeliverAnswer = true
+	return sp.ledger.ResolveTaskRequest("answer/"+uuid4(), d)
+}
+
+func (sp *Super) closeOpenQuestionsLocked(w *Worker, reply string) error {
+	if w.AttemptID == "" {
+		return nil
+	}
+	var count int
+	var id string
+	err := sp.db.QueryRow("SELECT count(*),coalesce(min(request_id),'') FROM task_requests WHERE attempt_id=? AND kind IN ('blocked','question') AND status='open'", w.AttemptID).Scan(&count, &id)
+	if err != nil || count != 1 {
+		return err
+	}
+	req, err := sp.ledger.GetRequest(id)
+	if err != nil {
+		return err
+	}
+	_, err = sp.ledger.ResolveTaskRequest("answered/"+id, requestDecision(req, "router", reply))
+	return err
+}
+
+// Project durable wakes into the existing scheduler. They remain pending until
+// the router accepts the prompt, so resolving a card also invalidates a trigger
+// that was projected during an earlier tick while the router was offline.
+func (sp *Super) projectOutboxLocked() error {
+	if sp.ledger == nil {
+		return nil
+	}
+	// Lifecycle receipts feed the ledger view. Only reports and requests wake the router.
+	_, err := sp.db.Exec("UPDATE task_outbox SET status='delivered',delivered_at=? WHERE status='pending' AND event_kind NOT IN ('report_result','report_progress','request_opened','request_resolved')", time.Now().UnixMilli())
+	if err != nil {
+		return err
+	}
+	items, err := sp.ledger.PendingOutbox(1024)
+	if err != nil {
+		return err
+	}
+	pending := map[string]bool{}
+	for _, item := range items {
+		pending[item.OutboxID] = true
+	}
+	known := map[string]bool{}
+	for _, t := range sp.st.Triggers {
+		if t.OutboxID != "" {
+			known[t.OutboxID] = true
+			if t.Status == "queued" && !pending[t.OutboxID] {
+				var status string
+				if err := sp.db.QueryRow("SELECT status FROM task_outbox WHERE outbox_id=?", t.OutboxID).Scan(&status); err != nil {
+					return err
+				}
+				if status != "pending" {
+					t.Status = "ignored"
+					t.Targets = nil
+					sp.markTriggerDirtyLocked(t.ID)
+				}
+			}
+		}
+	}
+	for _, item := range items {
+		if known[item.OutboxID] {
+			continue
+		}
+		a, err := sp.ledger.GetAttempt(item.AttemptID)
+		if err != nil {
+			return err
+		}
+		if item.EventKind == "request_resolved" {
+			var d RequestDecision
+			if err := json.Unmarshal(item.PayloadJSON, &d); err != nil {
+				return err
+			}
+			t := sp.ingestLocked("router", item.ThreadID, d.ResolvedBy, d.Resolution, "", a.WorkerName, a.WorkerName)
+			t.OutboxID, t.AttemptID = item.OutboxID, a.AttemptID
+			continue
+		}
+		var msg string
+		if item.EventKind == "request_opened" {
+			req, err := sp.ledger.GetRequest(item.RequestID)
+			if err != nil {
+				return err
+			}
+			msg = fmt.Sprintf("worker %s is BLOCKED: %s", a.WorkerName, req.Prompt)
+		} else {
+			var p ReportPayloadV1
+			if err := json.Unmarshal(item.PayloadJSON, &p); err != nil {
+				return err
+			}
+			msg = fmt.Sprintf("report from %s:\n%s", a.WorkerName, p.Summary)
+		}
+		if item.RequestID != "" {
+			msg += fmt.Sprintf("\nAnswer with collie answer --request-id %s --version 1 %s <choice>", item.RequestID, a.WorkerName)
+		}
+		if item.EventKind == "report_result" {
+			msg += fmt.Sprintf("\nReview task %s attempt %s", item.TaskID, item.AttemptID)
+		}
+		t := sp.ingestLocked("worker", item.ThreadID, a.WorkerName, msg, "", routerName, a.WorkerName)
+		t.OutboxID = item.OutboxID
+		if t.Status == "ignored" {
+			if _, err := sp.ledger.MarkOutboxDelivered(item.OutboxID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (sp *Super) pendingWakes(list []*Trigger) []*Trigger {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	out := make([]*Trigger, 0, len(list))
+	for _, t := range list {
+		if t.OutboxID != "" {
+			var status string
+			if err := sp.db.QueryRow("SELECT status FROM task_outbox WHERE outbox_id=?", t.OutboxID).Scan(&status); err != nil {
+				log.Printf("outbox: %v", err)
+				continue
+			}
+			if status != "pending" {
+				t.Status = "ignored"
+				t.Targets = nil
+				sp.markTriggerDirtyLocked(t.ID)
+				continue
+			}
+		}
+		out = append(out, t)
+	}
+	return out
+}

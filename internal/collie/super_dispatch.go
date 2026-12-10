@@ -2,7 +2,6 @@ package collie
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -183,7 +182,13 @@ func (sp *Super) resolveAutoWorkerTarget(requestedKind string) (machineID, resol
 }
 
 func (sp *Super) Spawn(kind, cwd, task, thread, name, by, machine, model, effort string, extraArgs []string, subscribe bool, resume string, explicitMachine ...bool) (*Worker, <-chan error, error) {
-	isExplicit := len(explicitMachine) > 0 && explicitMachine[0]
+	return sp.spawn(kind, cwd, task, thread, name, by, machine, model, effort, extraArgs, subscribe, resume, len(explicitMachine) > 0 && explicitMachine[0], spawnIdentity{RequestID: uuid4()})
+}
+
+type spawnIdentity struct{ RequestID, TaskID, Hash string }
+
+func (id spawnIdentity) attempt() string { return "a-" + hashToken(id.RequestID) }
+func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort string, extraArgs []string, subscribe bool, resume string, isExplicit bool, id spawnIdentity) (*Worker, <-chan error, error) {
 	origKind := kind
 	if !isExplicit && resume == "" {
 		autoM, autoK := sp.resolveAutoWorkerTarget(kind)
@@ -298,12 +303,30 @@ func (sp *Super) Spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	}
 	spawnedFresh := resume == "" || (sp.s != nil && sp.s.isCollieWorkerSession(kind, m.ID, resume, ""))
 	w := &Worker{Name: name, Kind: kind, Model: model, Effort: effort, Machine: m.ID, Cwd: dir, Task: task, Thread: thread, CreatedBy: by, CreatedAt: time.Now(), Status: "waiting", FirstTurn: "queued", SpawnedFresh: spawnedFresh, Session: resume}
+	if kinds[kind] == kinds[sp.st.Settings.WorkerKind] {
+		if model == "" {
+			model = sp.st.Settings.WorkerModel
+		}
+		if effort == "" {
+			effort = sp.st.Settings.WorkerEffort
+		}
+	}
+	w.TaskID = firstNonEmpty(id.TaskID, "t-"+hashToken(id.RequestID))
+	w.AttemptID = id.attempt()
+	w.NodeReceipts = m.attemptReceipts
+	w.LaunchPending = true
+	if err := sp.registerDispatch(w, id, model, effort); err != nil {
+		sp.mu.Unlock()
+		return nil, nil, err
+	}
 	sp.st.Workers[name] = w
 	sp.st.recordWorkerStart(w, "starting", "")
+	sp.markKVDirtyLocked("worker_starts")
 	if subscribe {
 		th := sp.threadLocked(thread)
 		if !contains(th.Subscribers, name) {
 			th.Subscribers = append(th.Subscribers, name)
+			sp.markThreadDirtyLocked(th.ID)
 		}
 	}
 	if quotaRerouteNote != "" {
@@ -318,19 +341,14 @@ func (sp *Super) Spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		verb = "续上"
 	}
 	sp.addEntryLocked("event", thread, fmt.Sprintf("%s %s（%s%s）：%s", verb, name, kind, where, clip(firstLine(task), 120)), name, "spawn")
-	sp.mu.Unlock()
-
-	sp.mu.Lock()
-	if kinds[kind] == kinds[sp.st.Settings.WorkerKind] {
-		if model == "" {
-			model = sp.st.Settings.WorkerModel
-		}
-		if effort == "" {
-			effort = sp.st.Settings.WorkerEffort
-		}
-	}
 	w.Run = &[2]string{model, effort}
+	sp.markWorkerDirtyLocked(name)
+	if err := sp.saveLocked(); err != nil {
+		sp.mu.Unlock()
+		return nil, nil, err
+	}
 	ask := sp.st.Settings.AskPermissions
+	launchWorker := *w
 	sp.mu.Unlock()
 	wargs := append(withBypass(modelArgs(kind, model, effort), kind, ask), extraArgs...)
 
@@ -348,42 +366,12 @@ func (sp *Super) Spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		if kinds[kind] == "claude" {
 			args = append(args, "--allowedTools", strings.Join(collieAllow(bin), ","))
 		}
-		pane, ws, err := sp.s.startAgentWithAnchor(ctx, m.ID, kinds[kind], name, dir, name, args, &anchor)
-		var he *HerdrError
-		blocked := errors.As(err, &he) && he.Code == "agent_not_ready"
-		if pane != "" && (err == nil || blocked) {
-			sp.s.herdr.RememberRun(pane, model, effort)
-			if spawnedFresh {
-				sp.s.markCollieWorkerSession(kind, m.ID, resume, "p:"+pane)
-			}
-		}
+		cmd := attemptCommand{TaskID: launchWorker.TaskID, AttemptID: launchWorker.AttemptID, Engine: kinds[kind], Name: name, Cwd: dir, Args: args, Pane: anchor.paneID, Workspace: anchor.wsID, Session: anchor.sessionID, Resume: resume}
+		result, opErr := sp.workerOperation(ctx, launchWorker, "start", &cmd)
 		sp.mu.Lock()
-		w.PaneID, w.WorkspaceID = pane, ws
-		if err != nil && !blocked {
-			if anchor.paneID != "" || anchor.wsID != "" {
-				w.PaneID, w.WorkspaceID, w.Session = anchor.paneID, anchor.wsID, previousSession
-			} else if w.Session == "" && pane == "" {
-				w.Session = previousSession
-			}
-			w.Status, w.Ended, w.Note = "failed", true, err.Error()
-			sp.st.recordWorkerStart(w, "failed", w.Note)
-			sp.addEntryLocked("event", thread, name+" 启动失败："+err.Error(), name, "error")
-			sp.mu.Unlock()
-			started <- err
-			return
-		}
-		if w.Session == "" && pane != "" && pane == anchor.paneID {
-			w.Session = previousSession
-		}
-		w.Status = "waiting"
-		sp.st.recordWorkerStart(w, "started", "")
-		if blocked {
-			w.Status = "blocked"
-			sp.st.recordWorkerStart(w, "blocked", err.Error())
-		}
-		sp.ingestLocked("system", thread, routerName, workerBrief(bin, w), "", name, name)
+		err := sp.finishWorkerLaunchLocked(w, result, opErr, bin, previousSession)
 		sp.mu.Unlock()
-		started <- nil
+		started <- err
 	}()
 	return w, started, nil
 }
@@ -414,37 +402,42 @@ func (w *Worker) briefHeader() string {
 }
 
 func workerBrief(bin string, w *Worker) string {
+	report := shellBin(bin) + " report"
+	if w.AttemptID != "" && (w.Machine == "" || w.NodeReceipts) {
+		report += " --attempt-id " + w.AttemptID
+	}
 	return fmt.Sprintf(`%s
 
 %s
 
 How this works:
-- Collie relays between you and the human, through %s report "…".
+- Collie relays between you and the human, through %s "…".
 - When the task is done, report the outcome: what you found or changed, and where the details are.
 - When you need what only the human can give (a decision, access), or the same failure keeps coming back after a few different approaches, report "BLOCKED: <what you need> · tried: <what you tried> · I'd pick: <your choice>". Collie decides or asks them, and tells you.
-- Follow-ups for your thread arrive as messages starting with [collie].`, w.briefHeader(), strings.TrimSpace(w.Task), shellBin(bin))
+- Follow-ups for your thread arrive as messages starting with [collie].`, w.briefHeader(), strings.TrimSpace(w.Task), report)
 }
 
 func (sp *Super) Report(name, text string) error {
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	w := sp.st.Workers[name]
-	if w == nil {
-		return fmt.Errorf("unknown worker %s", name)
-	}
+	_, err := sp.reportWorker(name, text, "", "", "")
+	return err
+}
+
+func (sp *Super) noteReportLocked(w *Worker, text string) {
+	name := w.Name
 	delete(sp.workerAskedAt, name)
 	if w.FirstTurn != "" {
 		w.FirstTurn = "reported"
 	}
 	w.LastReport, w.ReportAt = text, time.Now()
 	sp.st.recordWorkerStart(w, "replied", "")
-	sp.ingestLocked("worker", w.Thread, name, fmt.Sprintf("report from %s:\n%s", name, text), "", "", name)
+
+	sp.markWorkerDirtyLocked(name)
+	sp.markKVDirtyLocked("worker_starts")
 	tone := "done"
 	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(text)), "BLOCKED:") {
 		tone = "blocked"
 	}
 	sp.addEntryLocked("event", w.Thread, name+" 回报："+clip(text, 160), name, tone)
-	return nil
 }
 
 func (sp *Super) workerByPane(pane string) string {

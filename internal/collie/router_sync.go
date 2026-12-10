@@ -273,123 +273,35 @@ func (sp *Super) pullRouterFromNode(ctx context.Context, machine, kind, session,
 	return out.Usage, nil
 }
 
-// resolveRouterTarget picks the (machine, kind) Collie itself should run on.
-// Explicit settings win when that computer is online and has the chosen agent;
-// otherwise (e.g. a lightweight cloud Hub with no herdr/agents, or default
-// "claude" when the user only installed "codex") it falls back smoothly to an
-// available online machine and installed agent.
-func (sp *Super) resolveRouterTarget(st Settings) (m *Machine, kind string, err error) {
-	wantKind := st.RouterKind
-	if _, ok := kinds[wantKind]; !ok {
-		wantKind = "claude"
+// The router stays pinned to the operator's configured machine and engine.
+func (sp *Super) resolveRouterTarget(st Settings) (*Machine, string, error) {
+	kind := st.RouterKind
+	id := routerMachineID(st)
+	m, err := sp.s.herdr.machine(id)
+	if err != nil {
+		return nil, kind, err
 	}
-	wantHK := kinds[wantKind]
-	wantMachine := st.RouterMachine
-
-	ms := sp.s.herdr.Machines()
-	localHerdrOK := func() bool {
+	have := m.Agents
+	if m.Local {
+		have = localAgents(m.Home, true)
 		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 		defer cancel()
-		_, e := sp.s.herdr.local.conn.call(ctx, "workspace.list", nil)
-		return e == nil
+		if _, err := m.conn.call(ctx, "workspace.list", nil); err != nil {
+			return nil, kind, err
+		}
 	}
-	machineUsable := func(mc Machine) (usable bool, have []string) {
-		if mc.Local {
-			have = localAgents(mc.Home, true)
-			if len(have) == 0 && !localHerdrOK() {
-				return false, have
-			}
-			return localHerdrOK(), have
-		}
-		if !mc.Online {
-			return false, nil
-		}
-		return true, mc.Agents
+	if kinds[kind] == "" || (have != nil && !slices.Contains(have, kinds[kind])) {
+		return nil, kind, fmt.Errorf("selected router %s @ %s unavailable", kind, firstNonEmpty(id, "hub"))
 	}
-	hasKind := func(have []string, hk string) bool {
-		return have == nil || slices.Contains(have, hk)
+	if bad, why := sp.s.isAgentUnusableForDispatch(id, kinds[kind]); bad {
+		return nil, kind, fmt.Errorf("selected router unavailable: %s", why)
 	}
-	pickKindOn := func(machineID string, have []string) string {
-		// Prefer non-exhausted / authenticated agents first.
-		order := []string{wantKind}
-		if st.WorkerKind != "" && st.WorkerKind != wantKind {
-			order = append(order, st.WorkerKind)
-		}
-		for _, k := range []string{"codex", "claude", "antigravity"} {
-			if !slices.Contains(order, k) {
-				order = append(order, k)
-			}
-		}
-		for _, k := range order {
-			if hk := kinds[k]; hk != "" && hasKind(have, hk) {
-				if bad, _ := sp.s.isAgentUnusableForDispatch(machineID, hk); !bad {
-					return k
-				}
-			}
-		}
-		for _, k := range order {
-			if hk := kinds[k]; hk != "" && hasKind(have, hk) {
-				return k
-			}
-		}
+	return m, kind, nil
+}
+
+func routerMachineID(st Settings) string {
+	if st.RouterMachine == "hub" || st.RouterMachine == "local" {
 		return ""
 	}
-
-	// 1. Try the explicitly configured RouterMachine (or WorkerMachine if RouterMachine is unset and Hub is agentless).
-	candidates := []string{wantMachine}
-	if wantMachine == "" && st.WorkerMachine != "" {
-		candidates = append(candidates, st.WorkerMachine)
-	}
-	for _, id := range candidates {
-		for _, mc := range ms {
-			if mc.ID != id {
-				continue
-			}
-			ok, have := machineUsable(mc)
-			if !ok {
-				break
-			}
-			if k := pickKindOn(mc.ID, have); k != "" {
-				cp := mc
-				return &cp, k, nil
-			}
-		}
-	}
-
-	// 2. Auto-select any online computer that has a healthy wantKind first (preferring connected nodes if wantMachine was a remote node), then any online computer with any healthy supported agent.
-	var offlineName string
-	if wantMachine != "" {
-		for _, mc := range sp.s.allMachines() {
-			if mc.ID == wantMachine && !mc.Online {
-				offlineName = mc.Name
-			}
-		}
-	}
-	for pass := 0; pass < 2; pass++ {
-		for _, preferRemote := range []bool{wantMachine != "", false} {
-			for _, mc := range ms {
-				if preferRemote && mc.Local {
-					continue
-				}
-				ok, have := machineUsable(mc)
-				if !ok {
-					continue
-				}
-				if pass == 0 {
-					if bad, _ := sp.s.isAgentUnusableForDispatch(mc.ID, wantHK); hasKind(have, wantHK) && !bad {
-						cp := mc
-						return &cp, wantKind, nil
-					}
-				} else if k := pickKindOn(mc.ID, have); k != "" {
-					cp := mc
-					return &cp, k, nil
-				}
-			}
-		}
-	}
-	if offlineName != "" {
-		return nil, wantKind, fmt.Errorf("运行 Collie 的电脑 %s 当前不在线，且没有其他可用电脑在线", offlineName)
-	}
-
-	return nil, wantKind, fmt.Errorf("没有找到能运行 Collie 的在线电脑（需要在已连接的电脑上安装 herdr，并至少安装 Claude Code、Codex 或 Antigravity 之一）")
+	return st.RouterMachine
 }

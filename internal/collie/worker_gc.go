@@ -551,6 +551,11 @@ func (sp *Super) finalizeHibernatedWorker(name, reason string, fault bool, now t
 		return
 	}
 	sp.cancelWorkerRetryLocked(name)
+	if err := sp.terminateWorkerLocked(w); err != nil {
+		sp.mu.Unlock()
+		log.Printf("terminate retired worker: %v", err)
+		return
+	}
 	w.Ended, w.Hibernating, w.StartupFailed, w.IdleSince = true, false, false, nil
 	if fault {
 		w.Status, w.PaneID, w.WorkspaceID = "failed", "", ""

@@ -212,11 +212,10 @@ func TestQuotaAwareDispatchAndRouterFailover(t *testing.T) {
 		t.Fatalf("resolveAutoWorkerTarget() = (%q, %q), want (\"win\", \"codex\")", gotM, gotK)
 	}
 
-	// 2. Router auto-failover: when RouterMachine (mac) is asleep/offline,
-	// resolveRouterTarget picks online Win + codex instead of failing!
+	// Worker fallback must not change the selected router identity.
 	rm, rk, rerr := sp.resolveRouterTarget(sp.settings())
-	if rerr != nil || rm == nil || rm.ID != "win" || rk != "codex" {
-		t.Fatalf("resolveRouterTarget during Mac sleep = (%+v, %q, %v), want Win + codex", rm, rk, rerr)
+	if rerr == nil || rm != nil || rk != "codex" {
+		t.Fatalf("offline pinned router = (%+v, %q, %v)", rm, rk, rerr)
 	}
 
 	// 3. `collie list` surfaces live quota status including UNAVAILABLE(¥ -2.17) and codex=100%.

@@ -25,6 +25,7 @@ type nameTakenCandidate struct {
 // launch so `agent_name_taken` can distinguish a still-alive original pane
 // (safe to re-bind) from a dead binding or an unrelated live agent.
 type startAgentAnchor struct {
+	onCreated func(pane, workspace string) error
 	paneID    string
 	wsID      string
 	sessionID string

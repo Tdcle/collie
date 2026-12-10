@@ -41,7 +41,7 @@ func openDB(path string) (*sql.DB, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(schema + taskLedgerSchema); err != nil {
+	if _, err := db.Exec(schema + taskLedgerSchema + attemptReceiptSchema); err != nil {
 		db.Close()
 		return nil, err
 	}

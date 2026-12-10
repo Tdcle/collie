@@ -41,6 +41,8 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("PUT /api/super/sends/{id}", s.sidebarReceipt)
 	api("GET /api/super/sends/{id}", s.sidebarReceipt)
 	api("POST /api/super/report", s.superReport)
+	api("POST /api/super/tasks/{task}/{decision}", s.reviewTask)
+	api("POST /api/super/requests/{id}/{action}", s.decideRequest)
 	api("POST /api/super/subscribe", s.superSubscribe)
 	api("POST /api/super/stop", s.superStop)
 	api("POST /api/super/answer", s.superAnswer)
@@ -347,7 +349,6 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 	if re != nil { // which of your messages they mean: Collie need not guess
 		text = "[In reply to what you said earlier: \"" + clip(re.Text, 300) + "\"]\n" + text
 	}
-	st := sp.st.Settings
 	rawMachine := strings.TrimSpace(body.Machine)
 	if rawMachine == "auto" {
 		rawMachine = ""
@@ -362,54 +363,6 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 		rawKind = "antigravity"
 	}
 	_, known := kinds[rawKind]
-
-	// First-wake auto-adoption: if Collie itself has never replied yet (or its
-	// currently configured machine/agent cannot run) and the human explicitly
-	// picked a machine/agent/model in the composer, adopt that choice so Collie
-	// wakes with what the human actually picked instead of failing on defaults.
-	neverReplied := true
-	for i := len(sp.st.Entries) - 1; i >= 0; i-- {
-		if sp.st.Entries[i].Role == "collie" {
-			neverReplied = false
-			break
-		}
-	}
-	if !sp.routerLaunching && (neverReplied || func() bool { _, _, err := sp.resolveRouterTarget(st); return err != nil }()) {
-		changed := false
-		if pickedM != "" || pickedLocal {
-			if st.RouterMachine != pickedM {
-				st.RouterMachine = pickedM
-				changed = true
-			}
-			if st.WorkerMachine != pickedM {
-				st.WorkerMachine = pickedM
-				if pickedM != "" && (st.WorkerCwd == "" || st.WorkerCwd == s.home) {
-					st.WorkerCwd = "~"
-				}
-				changed = true
-			}
-		}
-		if known && kinds[rawKind] != kinds[st.RouterKind] {
-			st.RouterKind = rawKind
-			st.RouterModel = ""
-			st.RouterEffort = ""
-			if m := strings.TrimSpace(body.Model); m != "" && modelNameRe.MatchString(m) {
-				st.RouterModel = m
-			}
-			if ef := strings.TrimSpace(body.Effort); ef != "" && modelNameRe.MatchString(ef) {
-				st.RouterEffort = ef
-			}
-			changed = true
-		}
-		if known && kinds[rawKind] != kinds[st.WorkerKind] {
-			st.WorkerKind = rawKind
-			changed = true
-		}
-		if changed {
-			sp.st.Settings = st
-			sp.routerLaunchAt = time.Time{} // retry right away instead of waiting out the 45s backoff
-		}
-	}
 
 	// Tier 1: Surface matched sidebar projects directly in the trigger so Collie
 	// immediately knows which computer and directory hold the project named in text.
@@ -549,10 +502,35 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		Effort    string   `json:"effort"`
 		Args      []string `json:"args"`
 		Subscribe *bool    `json:"subscribe"`
+		RequestID string   `json:"request_id"`
+		TaskID    string   `json:"task_id"`
 		Resume    string   `json:"resume"` // a stopped worker to carry on from
 	}
 	if !decode(w, r, &body) {
 		return
+	}
+	s.sup.spawnMu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			s.sup.spawnMu.Unlock()
+		}
+	}()
+	id := spawnIdentity{RequestID: body.RequestID, TaskID: body.TaskID}
+	if id.RequestID == "" {
+		id.RequestID = uuid4()
+	}
+	caller := "hub"
+	if _, device := s.identity(r); device != nil {
+		caller = "device/" + device.ID
+	}
+	id.RequestID = caller + "/" + id.RequestID
+	raw, _ := json.Marshal(body)
+	id.Hash = hashToken(string(raw))
+	if body.RequestID != "" {
+		if handled := s.spawnReplay(w, id); handled {
+			return
+		}
 	}
 	session := ""
 	if body.Resume != "" {
@@ -616,9 +594,11 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		}
 		explicitMachine = true
 	}
-	wk, started, err := s.sup.Spawn(body.Kind, body.Cwd, body.Task, body.Thread, body.Name, body.By, machine, body.Model, body.Effort, body.Args, sub, session, explicitMachine)
+	wk, started, err := s.sup.spawn(body.Kind, body.Cwd, body.Task, body.Thread, body.Name, body.By, machine, body.Model, body.Effort, body.Args, sub, session, explicitMachine, id)
+	s.sup.spawnMu.Unlock()
+	locked = false
 	if err != nil {
-		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		runtimeHTTPError(w, err)
 		return
 	}
 	// Most failures (the computer's herdr down, a bad directory) show in the
@@ -640,7 +620,12 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, code, res)
 			return
 		}
+		s.sup.mu.Lock()
 		status = "started"
+		if wk.LaunchPending {
+			status = "unconfirmed"
+		}
+		s.sup.mu.Unlock()
 	case <-time.After(8 * time.Second):
 		go func(name, thread string) {
 			if err := <-started; err != nil {
@@ -648,7 +633,7 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 			}
 		}(wk.Name, wk.Thread)
 	}
-	res := map[string]any{"worker": wk.Name, "kind": wk.Kind, "status": status, "thread": wk.Thread,
+	res := map[string]any{"task_id": wk.TaskID, "attempt_id": wk.AttemptID, "worker": wk.Name, "kind": wk.Kind, "status": status, "thread": wk.Thread,
 		"note": "worker launch requested; task delivery is pending. Report progress after the worker responds. A disconnect or launch failure will be reported to this thread"}
 	writeJSON(w, 202, res)
 }
@@ -659,6 +644,8 @@ func (sp *Super) queueWorker(to, text, thread string) (string, error) {
 }
 
 func (sp *Super) queueWorkerAt(to, text, thread, pane string) (string, error) {
+	sp.requestMu.Lock()
+	defer sp.requestMu.Unlock()
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	wk := sp.st.Workers[to]
@@ -672,6 +659,22 @@ func (sp *Super) queueWorkerAt(to, text, thread, pane string) (string, error) {
 	}
 	if thread == "" {
 		thread = wk.Thread
+	}
+	if wk.AttemptID != "" {
+		task, err := sp.ledger.GetTask(wk.TaskID)
+		if err != nil {
+			return "", err
+		}
+		if task.ScheduleState == ScheduleTerminal {
+			if err := sp.bindExistingSessionLocked(wk, text, "followup/"+uuid4()); err != nil {
+				return "", err
+			}
+			if wk.Machine == "" || wk.NodeReceipts {
+				text += "\n\nReport this follow-up with collie report --attempt-id " + wk.AttemptID
+			}
+		} else if err := sp.closeOpenQuestionsLocked(wk, text); err != nil {
+			return "", err
+		}
 	}
 	return sp.ingestLocked("router", thread, routerName, text, "", to, "").ID, nil
 }
@@ -767,30 +770,60 @@ func (s *Server) superSend(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) superReport(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Worker string `json:"worker"`
-		Pane   string `json:"pane"`
-		Text   string `json:"text"`
+		EventID   string `json:"event_id"`
+		TaskID    string `json:"task_id"`
+		AttemptID string `json:"attempt_id"`
+		Worker    string `json:"worker"`
+		Pane      string `json:"pane"`
+		Text      string `json:"text"`
 	}
 	if !decode(w, r, &body) {
 		return
 	}
 	name := body.Worker
-	if name == "" && body.Pane != "" {
-		// A worker on another computer reports through that computer's token.
-		if _, d := s.identity(r); d != nil && d.Kind == "machine" {
-			body.Pane = join(body.Pane, d.ID)
+	_, device := s.identity(r)
+	if device != nil && device.Kind == "machine" {
+		if body.Pane != "" {
+			body.Pane = join(body.Pane, device.ID)
 		}
-		name = s.sup.workerByPane(body.Pane)
+		if body.AttemptID != "" {
+			a, err := s.sup.ledger.GetAttempt(body.AttemptID)
+			if err != nil {
+				runtimeHTTPError(w, err)
+				return
+			}
+			if a.Machine != device.ID || (body.Pane != "" && a.PaneID != "" && body.Pane != a.PaneID) {
+				runtimeHTTPError(w, ErrTaskTransition)
+				return
+			}
+		}
 	}
-	if name == "" {
+	if body.Pane != "" && body.AttemptID == "" {
+		// A worker name may already point at a successor. An older pane still
+		// identifies the attempt that actually produced this report.
+		err := s.sup.db.QueryRow(`SELECT attempt_id FROM task_attempts WHERE pane_id=? AND (?='' OR task_id=?) AND (?='' OR worker_name=?) ORDER BY started_at DESC,rowid DESC LIMIT 1`, body.Pane, body.TaskID, body.TaskID, name, name).Scan(&body.AttemptID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			runtimeHTTPError(w, err)
+			return
+		}
+		if errors.Is(err, sql.ErrNoRows) && name == "" {
+			name = s.sup.workerByPane(body.Pane)
+			if name == "" && body.TaskID != "" {
+				runtimeHTTPError(w, ErrTaskTransition)
+				return
+			}
+		}
+	}
+	if name == "" && body.AttemptID == "" && body.TaskID == "" {
 		writeJSON(w, 400, map[string]any{"error": "could not tell which worker you are; pass --worker <name>"})
 		return
 	}
-	if err := s.sup.Report(name, strings.TrimSpace(body.Text)); err != nil {
-		writeJSON(w, 404, map[string]any{"error": err.Error()})
+	receipt, err := s.sup.reportWorker(name, strings.TrimSpace(body.Text), body.TaskID, body.AttemptID, body.EventID)
+	if err != nil {
+		runtimeHTTPError(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true})
+	writeJSON(w, 200, map[string]any{"ok": true, "receipt": receipt})
 }
 
 func (s *Server) superSubscribe(w http.ResponseWriter, r *http.Request) {
@@ -1041,10 +1074,12 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 	sp := s.sup
 	cfg := stopTimingsFor(sp)
 	now := time.Now()
+	sp.requestMu.Lock()
 	sp.mu.Lock()
 	wk := sp.st.Workers[body.Worker]
 	if wk == nil {
 		sp.mu.Unlock()
+		sp.requestMu.Unlock()
 		writeJSON(w, 404, map[string]any{"error": "unknown worker"})
 		return
 	}
@@ -1059,10 +1094,17 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 		now.Sub(wkCopy.ReportAt) <= cfg.freshWindow &&
 		now.Sub(wkCopy.ReportAt) >= -5*time.Second &&
 		!hasTriggerForWorkerAfterLocked(sp.st.Triggers, wk.Name, wkCopy.ReportAt)
+	if err := sp.terminateWorkerLocked(wk); err != nil {
+		sp.mu.Unlock()
+		sp.requestMu.Unlock()
+		runtimeHTTPError(w, err)
+		return
+	}
 	wk.Stopped = true
 	sp.cancelWorkerRetryLocked(wk.Name)
 	sp.recordRecentlyClosedPaneLocked(wk.PaneID, now)
 	sp.mu.Unlock()
+	sp.requestMu.Unlock()
 
 	if wkCopy.Session == "" && wkCopy.PaneID != "" {
 		// herdr does not always know (Antigravity): ask the pane's machine.
@@ -1678,6 +1720,7 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 			strings.Join(ns.RouterArgs, " ") != strings.Join(old.RouterArgs, " ") ||
 			ns.AskPermissions != old.AskPermissions
 		if routerChanged {
+			sp.cancelRouterRetryLocked()
 			sp.routerLaunchAt = time.Time{}
 		}
 		sp.st.Settings = ns
@@ -1951,17 +1994,48 @@ var modelNameRe = regexp.MustCompile(`^[A-Za-z0-9._:/@\[\]-]{0,120}$`)
 
 // superAnswer: the router answers a dialog a worker is stuck on, by choice
 // number, label words or "esc". The human sees what it picked.
+type workerAnswer struct {
+	Worker    string `json:"worker"`
+	Choice    string `json:"choice"`
+	RequestID string `json:"request_id"`
+	Version   int64  `json:"version"`
+}
+
 func (s *Server) superAnswer(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Worker string `json:"worker"`
-		Choice string `json:"choice"`
-	}
+	var body workerAnswer
 	if !decode(w, r, &body) {
 		return
 	}
+	s.answerWorker(w, r, body, "router")
+}
+
+func (s *Server) answerWorker(w http.ResponseWriter, r *http.Request, body workerAnswer, by string) {
 	sp := s.sup
+	sp.requestMu.Lock()
+	defer sp.requestMu.Unlock()
 	sp.mu.Lock()
 	wk := sp.st.Workers[body.Worker]
+	if body.RequestID != "" {
+		card, err := sp.ledger.GetRequest(body.RequestID)
+		if err == nil && (wk == nil || wk.Ended || wk.Stopped || wk.AttemptID != card.AttemptID || card.Version != body.Version || card.Status != "open") {
+			err = ErrRequestVersion
+		}
+		if err != nil {
+			sp.mu.Unlock()
+			runtimeHTTPError(w, err)
+			return
+		}
+		if card.Kind != "approval" {
+			receipt, err := sp.answerTextLocked(card, by, body.Choice)
+			sp.mu.Unlock()
+			if err != nil {
+				runtimeHTTPError(w, err)
+				return
+			}
+			writeJSON(w, 200, map[string]any{"ok": true, "receipt": receipt})
+			return
+		}
+	}
 	sp.mu.Unlock()
 	if wk == nil || wk.Ended || wk.PaneID == "" {
 		writeJSON(w, 404, map[string]any{"error": "no running worker " + body.Worker})
@@ -1977,6 +2051,17 @@ func (s *Server) superAnswer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a := parseApproval(rr.Text)
+	var req TaskRequest
+	if wk.AttemptID != "" {
+		req, err = sp.bindAnswer(wk, a, body.RequestID, body.Version)
+		if err != nil {
+			runtimeHTTPError(w, err)
+			return
+		}
+	} else if body.RequestID != "" || body.Version != 0 {
+		runtimeHTTPError(w, ErrRequestVersion)
+		return
+	}
 	label := "Esc"
 	if strings.EqualFold(strings.TrimSpace(body.Choice), "esc") {
 		err = s.herdr.Call(r.Context(), "pane.send_keys", map[string]any{"pane_id": wk.PaneID, "keys": []string{"esc"}}, nil)
@@ -1997,6 +2082,13 @@ func (s *Server) superAnswer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sp.mu.Lock()
+	if req.RequestID != "" {
+		if err := sp.answerApproval(req, by, label); err != nil {
+			sp.mu.Unlock()
+			runtimeHTTPError(w, err)
+			return
+		}
+	}
 	sp.noteAnsweredLocked(wk.PaneID)
 	sp.addEntryLocked("event", wk.Thread, "替 "+wk.Name+" 选了："+clip(label, 80), wk.Name, "info")
 	sp.mu.Unlock()

@@ -6,8 +6,7 @@ func (l *TaskLedger) OpenTaskRequest(key string, r RequestSpec) (TaskReceipt, er
 		if !m.currentAttempt(r.AttemptID) || r.RequestID == "" || r.Prompt == "" || (r.Kind != "question" && r.Kind != "approval" && r.Kind != "blocked") {
 			return ErrTaskTransition
 		}
-		_, err := m.tx.Exec(`INSERT INTO task_requests(request_id,task_id,attempt_id,kind,blocking,prompt,native_request_id,dialog_fingerprint,status,version,created_at)
- VALUES(?,?,?,?,?,?,?,?,'open',1,?)`, r.RequestID, r.TaskID, r.AttemptID, r.Kind, r.Blocking, r.Prompt, r.NativeRequestID, r.DialogFingerprint, m.now)
+		err := m.insertRequest(r)
 		if err != nil {
 			return err
 		}
@@ -16,12 +15,13 @@ func (l *TaskLedger) OpenTaskRequest(key string, r RequestSpec) (TaskReceipt, er
 }
 
 type RequestDecision struct {
-	RequestID  string `json:"request_id"`
-	TaskID     string `json:"task_id"`
-	AttemptID  string `json:"attempt_id"`
-	Version    int64  `json:"version"`
-	Resolution string `json:"resolution"`
-	ResolvedBy string `json:"resolved_by"`
+	DeliverAnswer bool   `json:"deliver_answer,omitempty"`
+	RequestID     string `json:"request_id"`
+	TaskID        string `json:"task_id"`
+	AttemptID     string `json:"attempt_id"`
+	Version       int64  `json:"version"`
+	Resolution    string `json:"resolution"`
+	ResolvedBy    string `json:"resolved_by"`
 }
 
 func (l *TaskLedger) ResolveTaskRequest(key string, d RequestDecision) (TaskReceipt, error) {
@@ -50,7 +50,14 @@ func (l *TaskLedger) closeRequest(key string, d RequestDecision, status string) 
 		if _, err = m.tx.Exec(`UPDATE task_outbox SET status='cancelled' WHERE request_id=? AND status='pending'`, d.RequestID); err != nil {
 			return err
 		}
-		m.notify = false
+		// A text answer may itself require durable delivery to the originating worker.
+		m.notify = status == "resolved" && d.DeliverAnswer
 		return m.refreshSchedule()
 	})
+}
+
+func (m *ledgerMutation) insertRequest(r RequestSpec) error {
+	_, err := m.tx.Exec(`INSERT INTO task_requests(request_id,task_id,attempt_id,kind,blocking,prompt,native_request_id,dialog_fingerprint,status,version,created_at)
+ VALUES(?,?,?,?,?,?,?,?,'open',1,?)`, r.RequestID, r.TaskID, r.AttemptID, r.Kind, r.Blocking, r.Prompt, r.NativeRequestID, r.DialogFingerprint, m.now)
+	return err
 }

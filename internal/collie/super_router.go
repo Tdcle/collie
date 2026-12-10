@@ -79,64 +79,8 @@ func (sp *Super) ensureRouter(ctx context.Context) {
 		if !targetMachine.Local && targetMachine.Name != "" {
 			where = kind + " @ " + targetMachine.Name
 		}
-		if st.RouterMachine != "" && machineID != st.RouterMachine && !(st.RouterMachine == "hub" && machineID == "") {
-			primaryName := st.RouterMachine
-			for _, km := range sp.s.allMachines() {
-				if km.ID == st.RouterMachine && km.Name != "" {
-					primaryName = km.Name
-					break
-				}
-			}
-			sp.addEntryLocked("event", mainThread, fmt.Sprintf("首选电脑 %s 当前离线，Collie 已自动漂移至在线电脑 %s（%s）响应", primaryName, firstNonEmpty(targetMachine.Name, "Hub"), kind), routerName, "info")
-		} else {
-			sp.addEntryLocked("event", mainThread, "Collie 已唤醒（"+where+"）", routerName, "info")
-		}
+		sp.addEntryLocked("event", mainThread, "Collie 已唤醒（"+where+"）", routerName, "info")
 	}()
-}
-
-// maybeSwitchBackRouter migrates Collie's Router cleanly back to the configured
-// primary RouterMachine once that machine returns online and the temporary
-// failover Router is idle, pulling back any memory updates first.
-func (sp *Super) maybeSwitchBackRouter(ctx context.Context, cur liveAgent, hasPending bool) {
-	if hasPending || sp.handingOver() || sp.dreaming() {
-		return
-	}
-	_, curM := split(cur.Pane)
-	sp.mu.Lock()
-	wantM := sp.st.Settings.RouterMachine
-	busy := sp.routerLaunching || !sp.routerAskedAt.IsZero()
-	sp.mu.Unlock()
-	if busy || wantM == "" {
-		return
-	}
-	wantNorm := wantM
-	if wantNorm == "hub" {
-		wantNorm = ""
-	}
-	if curM == wantNorm {
-		return
-	}
-	// Check whether primary RouterMachine is now online & usable.
-	target, _, err := sp.resolveRouterTarget(sp.settings())
-	if err != nil || target == nil || target.ID != wantNorm {
-		return
-	}
-	// Primary is back! Pull memory written during failover, close temporary
-	// failover Router workspace, and clear routerActiveMachine so next turn wakes on primary.
-	if curM != "" {
-		_, _ = sp.pullRouterFromNode(ctx, curM, "", "", "", 0)
-	}
-	var p Pane
-	if sp.s.herdr.Call(ctx, "pane.get", map[string]any{"pane_id": cur.Pane}, &struct {
-		Pane *Pane `json:"pane"`
-	}{&p}) == nil && p.WorkspaceID != "" {
-		_ = sp.s.herdr.Call(ctx, "workspace.close", map[string]any{"workspace_id": p.WorkspaceID}, nil)
-	}
-	sp.mu.Lock()
-	sp.routerActiveMachine = ""
-	sp.routerLaunchAt = time.Time{}
-	sp.mu.Unlock()
-	log.Printf("router: primary machine %s is back online; released temporary failover on %s", firstNonEmpty(target.Name, "hub"), firstNonEmpty(curM, "hub"))
 }
 
 func (sp *Super) recordRouterLaunchErrorLocked(err error) {
@@ -299,6 +243,8 @@ func (sp *Super) trustOwnDir(ctx context.Context, pane string) {
 }
 
 func (sp *Super) answerTrust(ctx context.Context, pane, dir string) bool {
+	sp.requestMu.Lock()
+	defer sp.requestMu.Unlock()
 	sp.mu.Lock()
 	if sp.lastTrust == nil {
 		sp.lastTrust = map[string]time.Time{}
@@ -320,9 +266,32 @@ func (sp *Super) answerTrust(ctx context.Context, pane, dir string) bool {
 	if err != nil || !trustDialogFor(rr.Text, dir, tld) {
 		return false
 	}
-	for _, c := range parseApproval(rr.Text).Choices {
+	a := parseApproval(rr.Text)
+	for _, c := range a.Choices {
 		if isTrustChoice(c.Label) {
+			sp.mu.Lock()
+			var worker *Worker
+			for _, w := range sp.st.Workers {
+				if w.PaneID == pane && w.AttemptID != "" && !w.Ended && !w.Stopped {
+					worker = w
+					break
+				}
+			}
+			sp.mu.Unlock()
+			var req TaskRequest
+			if worker != nil {
+				req, err = sp.bindAnswer(worker, a, "", 0)
+				if err != nil {
+					return false
+				}
+			}
 			if sp.choose(ctx, pane, c) == nil {
+				if req.RequestID != "" {
+					if err := sp.answerApproval(req, "router", c.Label); err != nil {
+						log.Printf("trust approval: %v", err)
+						return false
+					}
+				}
 				sp.mu.Lock()
 				sp.noteAnsweredLocked(pane)
 				sp.mu.Unlock()
@@ -869,6 +838,16 @@ func (sp *Super) runRouterRetry(gen uint64, wasChat bool, pane string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	live, ok := sp.liveAgents(ctx)
+	sp.mu.Lock()
+	selected := ok && live[routerName].Pane == pane && sp.routerRetryGen == gen
+	if !selected && sp.routerRetryGen == gen {
+		sp.cancelRouterRetryLocked()
+	}
+	sp.mu.Unlock()
+	if !selected {
+		return
+	}
 	if err := srv.herdr.Prompt(ctx, pane, routerRetryPrompt); err != nil {
 		log.Printf("router retry: %v", err)
 		sp.mu.Lock()

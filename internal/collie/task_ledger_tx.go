@@ -142,8 +142,8 @@ func (l *TaskLedger) apply(key string, c ledgerCommand, payload any, reduce func
 // A task has at most one current attempt. Close every outstanding request
 // before superseding that attempt or leaving execution.
 func (m *ledgerMutation) cancelRequests() error {
-	_, err := m.tx.Exec(`UPDATE task_outbox SET status='cancelled' WHERE status='pending' AND request_id IN
- (SELECT request_id FROM task_requests WHERE task_id=? AND status='open')`, m.task.TaskID)
+	_, err := m.tx.Exec(`UPDATE task_outbox SET status='cancelled' WHERE status='pending' AND task_id=? AND (event_kind='request_resolved' OR request_id IN
+ (SELECT request_id FROM task_requests WHERE task_id=? AND status='open'))`, m.task.TaskID, m.task.TaskID)
 	if err != nil {
 		return err
 	}

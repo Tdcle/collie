@@ -78,7 +78,7 @@ func openSendReceipts(dir string) (*sql.DB, error) {
 		id TEXT PRIMARY KEY, target TEXT NOT NULL, digest TEXT NOT NULL, preview TEXT NOT NULL,
 		status TEXT NOT NULL DEFAULT 'unconfirmed', detail TEXT NOT NULL DEFAULT '')`)
 	if err == nil {
-		_, err = db.Exec(sidebarWatchSchema)
+		_, err = db.Exec(sidebarWatchSchema + attemptReceiptSchema)
 	}
 	if err != nil {
 		db.Close()

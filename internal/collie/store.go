@@ -14,17 +14,19 @@ import (
 // restarted at any time without losing what the system knows (state).
 
 type Trigger struct {
-	ID      string    `json:"id"`
-	Source  string    `json:"source"` // chat | timer | worker | webhook:<name> | system
-	Thread  string    `json:"thread"`
-	From    string    `json:"from,omitempty"`
-	Text    string    `json:"text"`
-	At      time.Time `json:"at"`
-	Action  string    `json:"action"` // respond | candidate | ignore (fast-path decision)
-	Status  string    `json:"status"` // queued | delivered | ignored
-	Targets []string  `json:"targets,omitempty"`
-	Key     string    `json:"key,omitempty"` // idempotency key
-	Ref     string    `json:"ref,omitempty"` // related object id (worker, timer…)
+	AttemptID string    `json:"attempt_id,omitempty"`
+	OutboxID  string    `json:"outbox_id,omitempty"`
+	ID        string    `json:"id"`
+	Source    string    `json:"source"` // chat | timer | worker | webhook:<name> | system
+	Thread    string    `json:"thread"`
+	From      string    `json:"from,omitempty"`
+	Text      string    `json:"text"`
+	At        time.Time `json:"at"`
+	Action    string    `json:"action"` // respond | candidate | ignore (fast-path decision)
+	Status    string    `json:"status"` // queued | delivered | ignored
+	Targets   []string  `json:"targets,omitempty"`
+	Key       string    `json:"key,omitempty"` // idempotency key
+	Ref       string    `json:"ref,omitempty"` // related object id (worker, timer…)
 }
 
 type Thread struct {
@@ -36,6 +38,14 @@ type Thread struct {
 }
 
 type Worker struct {
+	ApprovalID string `json:"approval_id,omitempty"`
+	TaskID     string `json:"task_id,omitempty"`
+	AttemptID  string `json:"attempt_id,omitempty"`
+	// The chosen receipt owner stays fixed across tunnel and binary upgrades.
+	NodeReceipts    bool `json:"node_receipts,omitempty"`
+	DeliveryPending bool `json:"delivery_pending,omitempty"`
+	LaunchPending   bool `json:"launch_pending,omitempty"`
+
 	Name        string    `json:"name"`
 	Kind        string    `json:"kind"`
 	Machine     string    `json:"machine,omitempty"` // "" = the hub's own machine

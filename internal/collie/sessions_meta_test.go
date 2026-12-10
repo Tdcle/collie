@@ -675,8 +675,8 @@ func TestRepairMachineDeduplicationAndDeleteCascade(t *testing.T) {
 	if _, exists := meta["s:codex:wlc-2:sess-keep"]; !exists {
 		t.Fatalf("expected wlc-2 session_meta preserved, got %+v", meta)
 	}
-	if srv.sup.st.Settings.RouterMachine != "" || srv.sup.st.Settings.WorkerMachine != "" {
-		t.Fatalf("expected RouterMachine/WorkerMachine cleared when pointing to deleted machine, got %+v", srv.sup.st.Settings)
+	if srv.sup.st.Settings.RouterMachine != "wlc" || srv.sup.st.Settings.WorkerMachine != "" {
+		t.Fatalf("expected deleted router to stay pinned and worker default to clear, got %+v", srv.sup.st.Settings)
 	}
 
 	// 6. Verify /install.ps1 and /install.sh are served directly by Hub Routes()

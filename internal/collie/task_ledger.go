@@ -38,6 +38,7 @@ type Task struct {
 }
 
 type AttemptSpec struct {
+	DispatchHash   string `json:"dispatch_hash,omitempty"`
 	AttemptID      string `json:"attempt_id"`
 	TaskID         string `json:"task_id"`
 	Machine        string `json:"machine"`
@@ -61,6 +62,7 @@ type TaskAttempt struct {
 }
 
 type NodeReceipt struct {
+	Phase           string `json:"phase,omitempty"`
 	TaskID          string `json:"task_id"`
 	AttemptID       string `json:"attempt_id"`
 	ActualModel     string `json:"actual_model"`

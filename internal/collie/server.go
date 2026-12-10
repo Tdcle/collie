@@ -170,6 +170,8 @@ func (s *Server) NodeRoutes() http.Handler {
 	s.machineRoutes(mux, func(h http.HandlerFunc) http.Handler { return h })
 	mux.HandleFunc("PUT /api/sidebar/sends/{id}", s.sidebarReceipt)
 	mux.HandleFunc("GET /api/sidebar/sends/{id}", s.sidebarReceipt)
+	mux.HandleFunc("PUT /api/node/attempts/{id}/{op}", s.nodeAttempt)
+	mux.HandleFunc("GET /api/node/attempts/{id}/{op}", s.nodeAttempt)
 	mux.HandleFunc("POST /api/node/pane-context", s.handleNodePaneContext)
 	return mux
 }
@@ -956,6 +958,11 @@ func (s *Server) startAgentWithAnchor(ctx context.Context, machine, herdrKind, n
 	wsID, paneID, err = s.herdr.CreateWorkspace(ctx, machine, cwd, label)
 	if err != nil {
 		return "", "", err
+	}
+	if worker != nil && worker.onCreated != nil {
+		if err := worker.onCreated(paneID, wsID); err != nil {
+			return paneID, wsID, err
+		}
 	}
 	// A brand-new shell needs a moment to reach its prompt; retry until herdr
 	// accepts the pane or we run out of patience.

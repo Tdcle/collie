@@ -252,6 +252,7 @@ func nodeSession(ctx context.Context, cfg nodeConfig, name, hostname, home, bin,
 	req.Header.Set("X-Collie-OS", runtime.GOOS+"/"+runtime.GOARCH)
 	req.Header.Set("X-Collie-Bin", bin)
 	req.Header.Set("X-Collie-Version", version)
+	req.Header.Set("X-Collie-Attempt-Receipts", "1")
 	req.Header.Set("X-Collie-Send-Receipts", "1")
 	req.Header.Set("X-Collie-Agents", agentsHeader(localAgents(home, true)))
 	if nodeUI != "" {
