@@ -2217,6 +2217,221 @@
   }
 
   // ───────────────────────────── settings: grouped by what they are about
+  const ROLE_KINDS = [["codex", "Codex"], ["agy", "Antigravity"], ["pi", "Pi"]];
+  const ROLE_KIND_LABEL = { codex: "Codex", agy: "Antigravity", pi: "Pi" };
+  let roleProfiles = [];
+  let roleEditor = null; // null | { mode: "create" | "edit", index: number, draft: RoleProfile, saving: boolean, error: string }
+  let roleDeletingIdx = -1;
+
+  function normalizeRoleClient(r = {}) {
+    const k = r.kind === "antigravity" ? "agy" : String(r.kind || "codex").trim();
+    return {
+      name: String(r.name || "").trim(),
+      note: String(r.note || "").trim(),
+      machine: String(r.machine || "").trim(),
+      kind: ["codex", "agy", "pi"].includes(k) ? k : "codex",
+      model: String(r.model || "").trim(),
+      effort: String(r.effort || "").trim(),
+    };
+  }
+  function roleMachineLabel(machineId) {
+    const id = String(machineId || "").trim();
+    if (!id) return "跟随项目";
+    if (id === "hub") {
+      const localM = (state.machines || []).find((m) => m && m.local && !m.hub);
+      if (localM?.name && localM.name !== "本机") return localM.name;
+      return "Hub";
+    }
+    const found = (state.machines || []).find((m) => m && !m.local && !m.hub && m.id === id);
+    if (found?.name) return found.name;
+    if (id === "wlc") return "Win";
+    return id;
+  }
+  function roleMachineOptions(currentMachine = "") {
+    const cur = String(currentMachine || "").trim();
+    const opts = [{ value: "", label: "跟随项目 / 自动", os: "" }];
+    const seen = new Set([""]);
+    let hasLocal = false;
+    for (const m of (state.machines || [])) {
+      if (!m || m.hub) continue;
+      if (m.local) {
+        hasLocal = true;
+        if (!seen.has("hub")) {
+          seen.add("hub");
+          const baseName = m.name && m.name !== "本机" ? m.name : "Hub";
+          const suffix = m.online === false ? "（离线）" : "";
+          opts.push({ value: "hub", label: baseName + suffix, os: osKey(m.os) });
+        }
+      } else if (m.id && !seen.has(m.id)) {
+        seen.add(m.id);
+        const suffix = m.online === false ? "（离线）" : "";
+        opts.push({ value: m.id, label: (m.name || m.id) + suffix, os: osKey(m.os) });
+      }
+    }
+    if (!hasLocal && !seen.has("hub")) {
+      seen.add("hub");
+      opts.push({ value: "hub", label: "Hub", os: "linux" });
+    }
+    if (cur && !seen.has(cur)) {
+      seen.add(cur);
+      opts.push({ value: cur, label: roleMachineLabel(cur), os: "" });
+    }
+    return opts;
+  }
+  function roleApiMachine(machineVal, kindVal) {
+    const m = String(machineVal || "").trim();
+    if (m === "hub") return "";
+    if (m) return m;
+    const ms = runnableMachines();
+    const kShort = kindVal === "antigravity" ? "agy" : kindVal;
+    return ms.find((x) => !x.agents || x.agents.includes(kShort))?.id || ms[0]?.id || "";
+  }
+  async function fillRoleModels(form) {
+    if (!form) return;
+    const kindSel = form.role_kind || $('[name="role_kind"]', form);
+    const machineSel = form.role_machine || $('[name="role_machine"]', form);
+    const modelSel = form.role_model || $('[name="role_model"]', form);
+    const effSel = form.role_effort || $('[name="role_effort"]', form);
+    if (!kindSel || !modelSel || !effSel) return;
+    enhance(modelSel); enhance(effSel);
+    const kShort = kindSel.value === "antigravity" ? "agy" : (kindSel.value || "codex");
+    const apiMachine = roleApiMachine(machineSel ? machineSel.value : "", kShort);
+    const savedModel = modelSel.dataset.value ?? modelSel.value;
+    const savedEffort = effSel.dataset.value ?? effSel.value;
+    const seq = modelSel._loadSeq = (modelSel._loadSeq || 0) + 1;
+    modelSel.innerHTML = `<option value="">读取中…</option>`;
+    syncPick(modelSel);
+    const info = await modelsFor(kShort, apiMachine);
+    if (seq !== modelSel._loadSeq) return;
+    const { model: want, effort: wantEff } = modelChoice(info, savedModel, savedEffort);
+    effSel.dataset.value = wantEff || (savedEffort && !(info.models || []).length ? savedEffort : "");
+    const list = [...(info.models || [])];
+    if (want && !list.some((m) => m.id === want)) list.unshift({ id: want });
+    const sub = (m) => [m.label && m.label !== m.id ? m.id : "", m.note && m.note !== m.id && !(m.label && m.note.startsWith(m.label)) ? m.note : ""].filter(Boolean).join(" · ");
+    modelSel.innerHTML = `<option value="" data-sub="${esc(info.default ? "默认 " + info.default : "继承引擎默认设置")}">继承默认${info.default ? "（" + esc(info.default.split("/").pop()) + "）" : ""}</option>`
+      + list.map((m) => `<option value="${esc(m.id)}" data-sub="${esc(sub(m))}" ${m.id === want ? "selected" : ""}>${esc(m.label || m.id)}</option>`).join("");
+    modelSel.value = want || "";
+    delete modelSel.dataset.value;
+    const fillEffort = () => {
+      const effs = [...effortsFor(info, modelSel.value)];
+      const cur = effSel.dataset.value ?? effSel.value;
+      if (cur && !effs.includes(cur) && !(info.models || []).length) effs.unshift(cur);
+      const defE = effs.includes(info.default_effort) ? info.default_effort : "";
+      effSel.innerHTML = `<option value="" data-sub="${esc(defE ? "默认 " + (EFFORT_LABEL[defE] || defE) : "继承引擎默认设置")}">继承默认${defE ? "（" + esc(EFFORT_LABEL[defE] || defE) + "）" : ""}</option>`
+        + effs.map((e) => `<option value="${esc(e)}" data-sub="${esc(e)}" ${e === cur ? "selected" : ""}>${esc(EFFORT_LABEL[e] || e)}</option>`).join("");
+      effSel.value = effs.includes(cur) ? cur : "";
+      delete effSel.dataset.value;
+      effSel.disabled = effs.length === 0;
+      syncPick(effSel);
+    };
+    fillEffort();
+    syncPick(modelSel);
+    modelSel.onchange = () => {
+      if (roleEditor) roleEditor.draft.model = modelSel.value;
+      fillEffort();
+      if (roleEditor) roleEditor.draft.effort = effSel.value;
+      syncPick(modelSel);
+    };
+  }
+  function bindRoleProfileForm(form) {
+    if (!form || form._roleBound) return;
+    form._roleBound = true;
+    const kindSel = form.role_kind || $('[name="role_kind"]', form);
+    const machineSel = form.role_machine || $('[name="role_machine"]', form);
+    const modelSel = form.role_model || $('[name="role_model"]', form);
+    const effSel = form.role_effort || $('[name="role_effort"]', form);
+    fillRoleModels(form);
+    kindSel?.addEventListener("change", () => {
+      if (roleEditor) {
+        roleEditor.draft.kind = kindSel.value;
+        roleEditor.draft.model = "";
+        roleEditor.draft.effort = "";
+      }
+      if (modelSel) modelSel.dataset.value = "";
+      if (effSel) effSel.dataset.value = "";
+      fillRoleModels(form);
+    });
+    machineSel?.addEventListener("change", () => {
+      if (roleEditor) roleEditor.draft.machine = machineSel.value;
+      fillRoleModels(form);
+    });
+    effSel?.addEventListener("change", () => {
+      if (roleEditor) roleEditor.draft.effort = effSel.value;
+    });
+  }
+  function roleProfileEditorHTML(ed) {
+    if (!ed) return "";
+    const d = ed.draft || normalizeRoleClient({});
+    const mOpts = roleMachineOptions(d.machine);
+    const kOpts = ROLE_KINDS.map(([k, l]) => `<option value="${k}" data-glyph="${k}" ${d.kind === k ? "selected" : ""}>${l}</option>`).join("");
+    const mHtml = mOpts.map((o) => `<option value="${esc(o.value)}" ${o.os ? `data-os="${esc(o.os)}"` : ""} ${o.value === d.machine ? "selected" : ""}>${esc(o.label)}</option>`).join("");
+    return `<form class="role-editor" id="role-profile-form" novalidate>
+      <div class="role-editor-head">
+        <b>${ed.mode === "edit" ? "编辑身份卡" : "新增身份卡"}</b>
+      </div>
+      <div class="role-form-grid">
+        <label>名称<input name="role_name" value="${esc(d.name)}" placeholder="例如：前端、后端、独立验收" autocomplete="off" required></label>
+        <label>用途备注<input name="role_note" value="${esc(d.note)}" placeholder="例如：负责前端 UI 交互与样式" autocomplete="off"></label>
+        <label>机器<select name="role_machine" data-title="执行机器">${mHtml}</select></label>
+        <label>引擎<select name="role_kind" data-title="执行引擎">${kOpts}</select></label>
+        <label>模型<select name="role_model" data-title="模型" data-value="${esc(d.model || "")}"><option value="${esc(d.model || "")}" selected>${esc(d.model || "继承默认")}</option></select></label>
+        <label>思考强度<select name="role_effort" data-title="思考强度" data-value="${esc(d.effort || "")}"><option value="${esc(d.effort || "")}" selected>${esc(EFFORT_LABEL[d.effort] || d.effort || "继承默认")}</option></select></label>
+      </div>
+      <p class="role-form-err" id="role-form-err" role="alert" ${ed.error ? "" : "hidden"}>${esc(ed.error || "")}</p>
+      <div class="role-editor-foot">
+        <button type="button" class="btn small ghost" data-role-cancel ${ed.saving ? "disabled" : ""}>取消</button>
+        <button type="submit" class="btn primary small" id="role-save-btn" ${ed.saving ? "disabled" : ""}>${ed.saving ? "保存中…" : "保存"}</button>
+      </div>
+    </form>`;
+  }
+  function roleProfilesInnerHTML() {
+    const roleIco = '<svg viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="9" cy="10.5" r="2"/><path d="M6.2 15.8c.7-1.4 1.7-2.1 2.8-2.1s2.1.7 2.8 2.1M14 9.5h3.5M14 13h3.5"/></svg>';
+    const listHTML = roleProfiles.length
+      ? `<div class="role-list">${roleProfiles.map((r, i) => {
+          const isEditing = roleEditor && roleEditor.mode === "edit" && roleEditor.index === i;
+          const isDel = roleDeletingIdx === i;
+          const specParts = [
+            ROLE_KIND_LABEL[r.kind] || r.kind,
+            r.model || "继承默认",
+            r.effort ? `思考 ${EFFORT_LABEL[r.effort] || r.effort}` : "默认思考",
+          ];
+          return `<div class="role-card${isEditing ? " is-editing" : ""}" data-role-card="${i}">
+            <div class="role-main">
+              <div class="role-top">
+                <b class="role-name">${esc(r.name)}</b>
+                <span class="role-chip">${esc(roleMachineLabel(r.machine))}</span>
+              </div>
+              <div class="role-specs">${specParts.map((p, idx) => `<span class="role-spec${idx === 1 && r.model ? " mono" : ""}">${esc(p)}</span>`).join('<span class="role-sep" aria-hidden="true">·</span>')}</div>
+              ${r.note ? `<p class="role-note">${esc(r.note)}</p>` : ""}
+            </div>
+            <div class="role-acts">
+              <button type="button" class="btn small ghost" data-role-edit="${i}" ${isDel ? "disabled" : ""}>编辑</button>
+              <button type="button" class="btn small ghost role-del-btn" data-role-del="${i}" ${isDel ? "disabled" : ""}>${isDel ? "删除中…" : "删除"}</button>
+            </div>
+          </div>`;
+        }).join("")}</div>`
+      : (!roleEditor ? `<div class="role-empty">暂无身份卡，新增后可按用途固定引擎、模型与思考强度</div>` : "");
+    return `<header class="role-sec-head">
+        <span class="set-ico">${roleIco}</span>
+        <div class="set-head-txt">
+          <h4>身份卡</h4>
+          <p>按用途固定机器、引擎、模型与思考强度，派活时可直接按角色选用。</p>
+        </div>
+        <button type="button" class="btn small" id="role-add-btn" data-role-add>新增身份卡</button>
+      </header>
+      ${roleEditor ? roleProfileEditorHTML(roleEditor) : ""}
+      ${listHTML}`;
+  }
+  function renderRoleProfilesSection() {
+    const sec = $("#role-profiles-sec");
+    if (!sec) return;
+    sec.innerHTML = roleProfilesInnerHTML();
+    enhanceSelects(sec);
+    if (roleEditor) {
+      bindRoleProfileForm($("#role-profile-form", sec) || $("#role-profile-form"));
+    }
+  }
+
   // Fills a model picker and its effort picker from what that agent offers.
   async function fillModels(form, who) {
     const kindSel = form[who + "_kind"], modelSel = form[who + "_model"], effSel = form[who + "_effort"];
@@ -2288,6 +2503,9 @@
 
   function settingsHTML(r) {
     const s = r.settings;
+    roleProfiles = Array.isArray(s?.roles) ? s.roles.map(normalizeRoleClient) : [];
+    roleEditor = null;
+    roleDeletingIdx = -1;
     const kindOpts = (v, have) => [["claude", "Claude", "claude"], ["codex", "Codex", "codex"], ["antigravity", "Antigravity", "agy"], ["pi", "Pi", "pi"]].map(([k, l, g]) => {
       const missing = Array.isArray(have) && !have.includes(g);
       return `<option value="${k}" data-glyph="${g}" ${missing ? 'data-sub="所选电脑未安装"' : ""} ${missing && v !== k ? "disabled" : ""} ${v === k ? "selected" : ""}>${l}</option>`;
@@ -2301,7 +2519,11 @@
     const showWM = wMachines.length > 1 || (state.machines || []).some((m) => !m.local);
     const defWorkerM = s.worker_machine || preferredWorkMachine("");
     setTimeout(() => bindSettings($("#settings-form")));
-    return `<form class="settings" id="settings-form">
+    return `<div class="settings-stack">
+      <section class="card set-sec role-sec" id="role-profiles-sec">
+        ${roleProfilesInnerHTML()}
+      </section>
+      <form class="settings" id="settings-form">
       <section class="card set-sec">
         <header>
           <span class="set-ico"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/></svg></span>
@@ -2378,7 +2600,8 @@
         <span class="grow"></span>
         <button class="btn primary small">保存全局设置</button>
       </div>
-    </form>`;
+    </form>
+    </div>`;
   }
 
   $("#panel-body").addEventListener("submit", async (e) => {
@@ -2449,6 +2672,47 @@
         $("#panel-body")._memSig = "";
         toast("已保存");
         loadPanel("memory");
+      } else if (f.id === "role-profile-form") {
+        if (!roleEditor || roleEditor.saving) return;
+        const nameEl = f.role_name || $('[name="role_name"]', f);
+        const noteEl = f.role_note || $('[name="role_note"]', f);
+        const machineEl = f.role_machine || $('[name="role_machine"]', f);
+        const kindEl = f.role_kind || $('[name="role_kind"]', f);
+        const modelEl = f.role_model || $('[name="role_model"]', f);
+        const effortEl = f.role_effort || $('[name="role_effort"]', f);
+        const nextRole = {
+          name: String(nameEl?.value || "").trim(),
+          note: String(noteEl?.value || "").trim(),
+          machine: String(machineEl?.value || "").trim(),
+          kind: String(kindEl?.value || "codex").trim(),
+          model: String(modelEl?.value || "").trim(),
+          effort: String(effortEl?.value || "").trim(),
+        };
+        roleEditor.draft = { ...nextRole };
+        roleEditor.saving = true;
+        roleEditor.error = "";
+        const errEl = $("#role-form-err", f) || $("#role-form-err");
+        const saveBtn = $("#role-save-btn", f) || $("#role-save-btn");
+        if (errEl) { errEl.hidden = true; errEl.textContent = ""; }
+        if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = "保存中…"; }
+        const nextRoles = roleEditor.mode === "edit"
+          ? roleProfiles.map((r, idx) => (idx === roleEditor.index ? nextRole : r))
+          : [...roleProfiles, nextRole];
+        try {
+          const res = await api("/api/super/settings", { body: { settings: { roles: nextRoles } } });
+          roleProfiles = Array.isArray(res?.settings?.roles) ? res.settings.roles.map(normalizeRoleClient) : nextRoles.map(normalizeRoleClient);
+          roleEditor = null;
+          renderRoleProfilesSection();
+          toast("身份卡已保存");
+        } catch (err) {
+          if (roleEditor) {
+            roleEditor.saving = false;
+            roleEditor.error = err.message || "保存失败";
+          }
+          if (errEl) { errEl.hidden = false; errEl.textContent = err.message || "保存失败"; }
+          if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = "保存"; }
+        }
+        return;
       } else if (f.id === "settings-form") {
         const cur = (await api("/api/super/settings")).settings;
         const s = {
@@ -2655,6 +2919,60 @@
 
     const t = e.target.closest("button");
     if (!t) return;
+    if (t.hasAttribute("data-role-add")) {
+      roleEditor = {
+        mode: "create",
+        index: -1,
+        draft: normalizeRoleClient({ name: "", note: "", machine: "", kind: "codex", model: "", effort: "" }),
+        saving: false,
+        error: "",
+      };
+      renderRoleProfilesSection();
+      $('#role-profile-form input[name="role_name"]')?.focus();
+      return;
+    }
+    if (t.hasAttribute("data-role-edit")) {
+      const idx = Number(t.dataset.roleEdit);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= roleProfiles.length) return;
+      roleEditor = {
+        mode: "edit",
+        index: idx,
+        draft: normalizeRoleClient(roleProfiles[idx]),
+        saving: false,
+        error: "",
+      };
+      renderRoleProfilesSection();
+      $('#role-profile-form input[name="role_name"]')?.focus();
+      return;
+    }
+    if (t.hasAttribute("data-role-cancel")) {
+      if (roleEditor?.saving) return;
+      roleEditor = null;
+      renderRoleProfilesSection();
+      return;
+    }
+    if (t.hasAttribute("data-role-del")) {
+      const idx = Number(t.dataset.roleDel);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= roleProfiles.length || roleDeletingIdx >= 0) return;
+      const nextRoles = roleProfiles.filter((_, i) => i !== idx);
+      roleDeletingIdx = idx;
+      renderRoleProfilesSection();
+      try {
+        const res = await api("/api/super/settings", { body: { settings: { roles: nextRoles } } });
+        roleProfiles = Array.isArray(res?.settings?.roles) ? res.settings.roles.map(normalizeRoleClient) : nextRoles.map(normalizeRoleClient);
+        if (roleEditor && roleEditor.mode === "edit") {
+          if (roleEditor.index === idx) roleEditor = null;
+          else if (roleEditor.index > idx) roleEditor.index -= 1;
+        }
+        toast("已删除身份卡");
+      } catch (err) {
+        toast(err.message || "删除失败", "attn");
+      } finally {
+        roleDeletingIdx = -1;
+        renderRoleProfilesSection();
+      }
+      return;
+    }
     if (t.dataset.act === "mem-edit" || t.dataset.act === "mem-cancel") {
       const box = t.closest("[data-path]");
       const mp = box?.dataset?.memPath;

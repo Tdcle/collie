@@ -566,8 +566,68 @@ svg.mem-flow-svg text {
 #x-composer .x-hint { font-size: 12px; padding-left: 8px; }
 
 /* settings: one card per topic + non-overlapping action bar */
-.settings { display: grid; gap: 16px; padding-bottom: 16px; }
-.set-sec { margin: 0; padding: 20px 22px 22px; display: grid; gap: 15px; overflow: visible; }
+.settings-stack { display: grid; gap: 16px; padding-bottom: 16px; min-width: 0; }
+.settings { display: grid; gap: 16px; padding-bottom: 16px; min-width: 0; }
+.settings-stack > .settings { padding-bottom: 0; }
+.set-sec { margin: 0; padding: 20px 22px 22px; display: grid; gap: 15px; overflow: visible; min-width: 0; }
+.role-sec-head { align-items: center; flex-wrap: wrap; }
+.role-sec-head #role-add-btn { flex: none; margin-left: auto; }
+.role-empty {
+  padding: 14px 16px; border-radius: 12px;
+  border: 1px dashed var(--line-2);
+  background: color-mix(in srgb, var(--bg-2) 48%, var(--surface));
+  font-size: 12.5px; line-height: 1.55; color: var(--fg-3);
+}
+.role-list { display: grid; gap: 10px; min-width: 0; }
+.role-card {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+  padding: 12px 14px; border-radius: 12px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--bg-2) 34%, var(--surface));
+  transition: border-color .14s, background .14s;
+  min-width: 0;
+}
+.role-card:hover { border-color: var(--line-2); background: var(--surface); }
+.role-card.is-editing {
+  border-color: color-mix(in srgb, var(--signal) 45%, var(--line));
+  background: color-mix(in srgb, var(--signal-soft) 32%, var(--surface));
+}
+.role-main { flex: 1; min-width: 0; display: grid; gap: 4px; }
+.role-top { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; min-width: 0; }
+.role-name { font-size: 13.5px; font-weight: 650; color: var(--fg); overflow-wrap: anywhere; }
+.role-chip {
+  display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--surface);
+  font-size: 11px; font-weight: 550; color: var(--fg-2); white-space: nowrap;
+}
+.role-specs {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 3px 6px;
+  font-size: 12px; color: var(--fg-2); min-width: 0;
+}
+.role-spec { min-width: 0; overflow-wrap: anywhere; }
+.role-spec.mono { font-size: 11.5px; }
+.role-sep { color: var(--fg-3); user-select: none; }
+.role-note { margin: 2px 0 0; font-size: 12px; line-height: 1.5; color: var(--fg-3); overflow-wrap: anywhere; }
+.role-acts { flex: none; display: inline-flex; align-items: center; gap: 6px; }
+.role-del-btn:hover:not(:disabled) {
+  color: var(--err, #dc2626);
+  border-color: color-mix(in srgb, var(--err, #dc2626) 35%, var(--line));
+}
+.role-editor {
+  display: grid; gap: 12px; padding: 14px 16px; border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--signal) 34%, var(--line));
+  background: color-mix(in srgb, var(--bg-2) 45%, var(--surface));
+  min-width: 0;
+}
+.role-editor-head b { font-size: 13px; font-weight: 650; color: var(--fg); }
+.role-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 11px 14px; min-width: 0; }
+.role-form-err {
+  margin: 0; padding: 8px 10px; border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--err, #dc2626) 30%, var(--line));
+  background: color-mix(in srgb, var(--err, #dc2626) 8%, var(--surface));
+  color: var(--err, #dc2626); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere;
+}
+.role-editor-foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
 .set-sec header { display: flex; align-items: flex-start; gap: 12px; }
 .set-sec header .set-ico {
   width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; flex: none;
@@ -611,8 +671,12 @@ svg.mem-flow-svg text {
 .set-grid .span2 { grid-column: span 2; }
 .set-grid .span3 { grid-column: 1 / -1; }
 @media (max-width: 720px) {
-  .set-grid, .set-grid.three { grid-template-columns: minmax(0, 1fr); }
+  .set-grid, .set-grid.three, .role-form-grid { grid-template-columns: minmax(0, 1fr); }
   .set-grid .span2, .set-grid .span3 { grid-column: auto; }
   .set-sec { padding: 16px; }
+  .role-sec-head #role-add-btn { margin-left: 0; }
+  .role-card { flex-direction: column; align-items: stretch; gap: 10px; }
+  .role-acts { justify-content: flex-end; }
+  .role-editor { padding: 12px; }
 }
 

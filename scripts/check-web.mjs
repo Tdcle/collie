@@ -3146,4 +3146,427 @@ async function runNotebookTests() {
 
 await runNotebookTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + top-right notebook v2 + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip).");
+// 11. Settings -> Role Profiles (身份卡) CRUD, engine->model/effort linkage, empty state, and 400 error display.
+async function runRoleProfilesTests() {
+  const listeners = new Map();
+  const winListeners = new Map();
+  const docListeners = new Map();
+  const els = new Map();
+
+  const makeEl = (id = "") => {
+    const classes = new Set();
+    const el = {
+      id, hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false, disabled: false,
+      dataset: {}, style: { setProperty() {} },
+      classList: {
+        add(...xs) { xs.forEach((x) => classes.add(x)); },
+        remove(...xs) { xs.forEach((x) => classes.delete(x)); },
+        toggle(x, f) { if (f === undefined) { if (classes.has(x)) classes.delete(x); else classes.add(x); } else if (f) classes.add(x); else classes.delete(x); },
+        contains(x) { return classes.has(x); },
+      },
+      children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 0, clientHeight: 600, offsetWidth: 260,
+      selectedOptions: [],
+      addEventListener(ev, fn) {
+        const k = `${id}:${ev}`;
+        if (!listeners.has(k)) listeners.set(k, []);
+        listeners.get(k).push(fn);
+      },
+      removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+      setAttribute() {}, removeAttribute() {}, hasAttribute() { return false; },
+      focus() {}, select() {}, click() {}, scrollTo() {},
+      getBoundingClientRect() { return { left: 0, top: 0, right: 900, bottom: 40, width: 80, height: 32 }; },
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      closest: () => null,
+      contains: () => false,
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+    };
+    el.parentElement = el;
+    el.parentNode = el;
+    return el;
+  };
+  const getEl = (s) => {
+    if (!els.has(s)) els.set(s, makeEl(s));
+    return els.get(s);
+  };
+
+  // Helper to sync #role-profile-form fields from rendered HTML so bindRoleProfileForm & submit read real rendered state
+  const syncRoleFormFromHTML = (html) => {
+    if (!html.includes('id="role-profile-form"')) return;
+    const form = getEl("#role-profile-form");
+    form.id = "role-profile-form";
+    form._roleBound = false;
+    const clearEv = (key) => {
+      for (const ev of ["change", "input", "click"]) listeners.delete(`${key}:${ev}`);
+    };
+    const mkField = (name, val = "", dataVal) => {
+      const k = `#role-profile-form:${name}`;
+      clearEv(k);
+      const f = makeEl(k);
+      f.name = name;
+      f.value = val;
+      if (dataVal !== undefined) f.dataset.value = dataVal;
+      return f;
+    };
+    const attrVal = (re) => {
+      const m = re.exec(html);
+      return m ? m[1] : "";
+    };
+    const selVal = (name) => {
+      const m = new RegExp(`<select[^>]*name="${name}"[^>]*>([\\s\\S]*?)</select>`).exec(html);
+      if (!m) return "";
+      const opt = /<option[^>]*value="([^"]*)"[^>]*selected/.exec(m[1]);
+      return opt ? opt[1] : "";
+    };
+    const dataVal = (name) => {
+      const m = new RegExp(`<select[^>]*name="${name}"[^>]*data-value="([^"]*)"`).exec(html);
+      return m ? m[1] : undefined;
+    };
+    form.role_name = mkField("role_name", attrVal(/name="role_name"\s+value="([^"]*)"/));
+    form.role_note = mkField("role_note", attrVal(/name="role_note"\s+value="([^"]*)"/));
+    form.role_machine = mkField("role_machine", selVal("role_machine"));
+    form.role_kind = mkField("role_kind", selVal("role_kind") || "codex");
+    form.role_model = mkField("role_model", selVal("role_model"), dataVal("role_model"));
+    form.role_effort = mkField("role_effort", selVal("role_effort"), dataVal("role_effort"));
+    const errEl = getEl("#role-form-err");
+    errEl.hidden = !html.includes('id="role-form-err" role="alert">') || html.includes('id="role-form-err" role="alert" hidden>');
+    errEl.textContent = "";
+    const saveBtn = getEl("#role-save-btn");
+    saveBtn.disabled = false;
+    saveBtn.textContent = "保存";
+    form.querySelector = (s) => {
+      if (s === '[name="role_name"]') return form.role_name;
+      if (s === '[name="role_note"]') return form.role_note;
+      if (s === '[name="role_machine"]') return form.role_machine;
+      if (s === '[name="role_kind"]') return form.role_kind;
+      if (s === '[name="role_model"]') return form.role_model;
+      if (s === '[name="role_effort"]') return form.role_effort;
+      if (s === "#role-form-err") return errEl;
+      if (s === "#role-save-btn") return saveBtn;
+      return getEl(s);
+    };
+  };
+
+  // Watch #role-profiles-sec.innerHTML updates
+  const roleSec = getEl("#role-profiles-sec");
+  let roleSecHtml = "";
+  Object.defineProperty(roleSec, "innerHTML", {
+    get() { return roleSecHtml; },
+    set(v) { roleSecHtml = String(v || ""); syncRoleFormFromHTML(roleSecHtml); },
+  });
+  const panelBody = getEl("#panel-body");
+  let panelBodyHtml = "";
+  Object.defineProperty(panelBody, "innerHTML", {
+    get() { return panelBodyHtml; },
+    set(v) {
+      panelBodyHtml = String(v || "");
+      const m = /<section[^>]*id="role-profiles-sec"[^>]*>([\s\S]*?)<\/section>/.exec(panelBodyHtml);
+      if (m) roleSecHtml = m[1];
+    },
+  });
+
+  // Also provide minimal #settings-form so bindSettings() doesn't crash
+  const sf = getEl("#settings-form");
+  sf.router_kind = makeEl("sf_rk"); sf.router_kind.value = "codex";
+  sf.router_model = makeEl("sf_rm"); sf.router_effort = makeEl("sf_re");
+  sf.worker_kind = makeEl("sf_wk"); sf.worker_kind.value = "codex";
+  sf.worker_model = makeEl("sf_wm"); sf.worker_effort = makeEl("sf_we");
+  sf.router_machine = makeEl("sf_rmac"); sf.worker_machine = makeEl("sf_wmac");
+
+  let serverRoles = [
+    { name: "前端", note: "负责 UI 与样式", machine: "wlc", kind: "codex", model: "gpt-5.4", effort: "high" },
+    { name: "独立验收", note: "只读核验", machine: "hub", kind: "agy", model: "gemini-2.5-pro", effort: "medium" },
+  ];
+  let nextSaveError = "";
+  const savedPayloads = [];
+  const modelFetches = [];
+
+  const modelCatalogs = {
+    codex: {
+      default: "gpt-5.4",
+      default_effort: "medium",
+      models: [
+        { id: "gpt-5.4", label: "GPT-5.4", efforts: ["low", "medium", "high", "xhigh"] },
+        { id: "gpt-5.3-codex", label: "GPT-5.3 Codex", efforts: ["low", "medium", "high"] },
+      ],
+    },
+    agy: {
+      default: "gemini-2.5-pro",
+      default_effort: "high",
+      models: [
+        { id: "gemini-2.5-pro-low", label: "Gemini 2.5 Pro (low)" },
+        { id: "gemini-2.5-pro-medium", label: "Gemini 2.5 Pro (medium)" },
+        { id: "gemini-2.5-pro-high", label: "Gemini 2.5 Pro (high)" },
+      ],
+    },
+    pi: {
+      default: "pi-fast",
+      default_effort: "",
+      models: [
+        { id: "pi-fast", label: "Pi Fast", efforts: [] },
+        { id: "pi-deep", label: "Pi Deep", efforts: ["low", "high"] },
+      ],
+    },
+  };
+
+  const ctx = {
+    console,
+    setTimeout: (fn) => { Promise.resolve().then(fn); return 1; },
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    cancelAnimationFrame() {},
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
+    innerWidth: 1440, innerHeight: 900, isSecureContext: true,
+    navigator: { platform: "MacIntel", clipboard: { writeText: async () => {} } },
+    localStorage: { getItem: () => null, setItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {} },
+    location: {
+      href: "https://hub.example/#/settings",
+      origin: "https://hub.example",
+      pathname: "/",
+      search: "",
+      hash: "#/settings",
+      hostname: "hub.example",
+      protocol: "https:",
+      replace(h) { this.hash = h; },
+      reload() {},
+    },
+    history: { state: null, replaceState(s, _t, h) { this.state = s; if (h) ctx.location.hash = h; } },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    MutationObserver: class { observe() {} },
+    EventSource: class {
+      static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
+      constructor() { this.readyState = 1; }
+      addEventListener() {}
+      close() { this.readyState = 2; }
+    },
+    Event: class { constructor(t) { this.type = t; } },
+    dispatchEvent() {},
+    addEventListener(ev, fn) {
+      if (!winListeners.has(ev)) winListeners.set(ev, []);
+      winListeners.get(ev).push(fn);
+    },
+    document: {
+      hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null,
+      hasFocus: () => true,
+      getElementById: (id) => getEl("#" + id),
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      createElement: (t) => makeEl(t),
+      addEventListener(ev, fn) {
+        if (!docListeners.has(ev)) docListeners.set(ev, []);
+        docListeners.get(ev).push(fn);
+      },
+    },
+    fetch: async (u, opts = {}) => {
+      const url = String(u);
+      const method = (opts.method || "GET").toUpperCase();
+      if (url.includes("/api/session")) {
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true }) };
+      }
+      if (url.includes("/api/super/settings")) {
+        if (method === "POST") {
+          const parsed = JSON.parse(opts.body || "{}");
+          savedPayloads.push(parsed);
+          if (nextSaveError) {
+            const msg = nextSaveError;
+            nextSaveError = "";
+            return { ok: false, status: 400, statusText: "Bad Request", headers: { get: () => "" }, json: async () => ({ error: msg }) };
+          }
+          if (Array.isArray(parsed?.settings?.roles)) {
+            serverRoles = parsed.settings.roles.map((r) => ({ ...r }));
+          }
+          return {
+            ok: true, status: 200, headers: { get: () => "" },
+            json: async () => ({
+              settings: { router_kind: "codex", worker_kind: "codex", worker_cwd: "~", roles: serverRoles },
+              policies: [], restarted: false,
+            }),
+          };
+        }
+        return {
+          ok: true, status: 200, headers: { get: () => "" },
+          json: async () => ({
+            settings: {
+              router_kind: "codex", router_machine: "", router_model: "gpt-5.4", router_effort: "medium",
+              worker_kind: "codex", worker_machine: "wlc", worker_cwd: "~", worker_model: "gpt-5.4", worker_effort: "medium",
+              reply_chars: 200, stall_minutes: 12, rotate_pct: 60, dream_at: "04:00",
+              roles: serverRoles,
+            },
+            policies: [], hook_key: "abc", router_dir: "/home/ubuntu/.collie",
+          }),
+        };
+      }
+      if (url.includes("/api/models?")) {
+        modelFetches.push(url);
+        const q = new URL(url, "https://hub.example").searchParams;
+        const kind = q.get("kind") || "codex";
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => (modelCatalogs[kind] || { models: [], efforts: [] }) };
+      }
+      if (url.includes("/api/super/lark")) {
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ready: false, problem: "未登录" }) };
+      }
+      if (url.includes("/api/super")) {
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ router: { alive: true, status: "idle", kind: "codex" }, entries: [], workers: [], pending: [], roles: serverRoles }) };
+      }
+      if (url.includes("/api/external")) {
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ sessions: [] }) };
+      }
+      return {
+        ok: true, status: 200, headers: { get: () => "" },
+        json: async () => ({
+          ok: true,
+          machines: [
+            { id: "", name: "Hub", os: "linux/amd64", home: "/home/ubuntu", local: true, online: true, agents: ["codex", "agy", "pi"] },
+            { id: "wlc", name: "Win", os: "windows", home: "C:\\Users\\26422", local: false, online: true, agents: ["codex", "agy", "pi"] },
+          ],
+          agents: [], shells: [], projects: [], sessions: [], hubs: [], results: [], session_meta: {},
+        }),
+      };
+    },
+  };
+  ctx.window = ctx;
+  ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+  vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+  vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+  vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+  const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
+  const appJS = '/* Collie */\n(() => {\n  "use strict";\n'
+    + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
+    + "})();\n";
+  vm.runInContext(appJS, ctx, { filename: "web/app.js" });
+  await new Promise((r) => setTimeout(r, 80));
+
+  const firePanelClick = async (btnAttrs = {}, dataset = {}) => {
+    const btn = {
+      dataset,
+      hasAttribute: (a) => Boolean(btnAttrs[a]),
+      closest: () => null,
+    };
+    for (const fn of (listeners.get("#panel-body:click") || [])) {
+      await fn({
+        preventDefault() {},
+        stopPropagation() {},
+        target: { closest: (s) => (s === "button" ? btn : null) },
+      });
+    }
+    await new Promise((r) => setTimeout(r, 40));
+  };
+  const firePanelSubmit = async (formEl) => {
+    for (const fn of (listeners.get("#panel-body:submit") || [])) {
+      await fn({ preventDefault() {}, target: formEl });
+    }
+    await new Promise((r) => setTimeout(r, 40));
+  };
+
+  // 11a. Existing role profiles render inside settings page
+  assert(roleSecHtml.includes("身份卡") && roleSecHtml.includes("新增身份卡"), "Settings should render 身份卡 header and add button");
+  assert(roleSecHtml.includes("前端") && roleSecHtml.includes("Win") && roleSecHtml.includes("Codex") && roleSecHtml.includes("gpt-5.4") && roleSecHtml.includes("思考 高") && roleSecHtml.includes("负责 UI 与样式"),
+    "First role card should render name, machine Win, kind, model, effort, and note");
+  assert(roleSecHtml.includes("独立验收") && roleSecHtml.includes("Hub") && roleSecHtml.includes("Antigravity") && roleSecHtml.includes("gemini-2.5-pro") && roleSecHtml.includes("思考 中"),
+    "Second role card should render Hub machine and Antigravity spec");
+
+  // 11b. Open inline create editor & test engine -> model/effort linkage
+  await firePanelClick({ "data-role-add": true });
+  assert(roleSecHtml.includes('id="role-profile-form"') && roleSecHtml.includes("跟随项目 / 自动"),
+    "Clicking 新增身份卡 should open inline editor with machine dropdown including 跟随项目 / 自动");
+  const form = getEl("#role-profile-form");
+  assert(modelFetches.some((u) => u.includes("kind=codex")), "Codex model catalog should be loaded for settings & role editor");
+  assert(form.role_model.innerHTML.includes("继承默认") && form.role_model.innerHTML.includes("gpt-5.4"),
+    "Model select should include 继承默认 and codex models");
+  assert(form.role_effort.innerHTML.includes("继承默认") && form.role_effort.innerHTML.includes("xhigh"),
+    "Effort select should include 继承默认 and codex effort levels");
+
+  // Switch engine from codex -> agy and verify models + efforts refresh
+  modelFetches.length = 0;
+  form.role_kind.value = "agy";
+  for (const fn of (listeners.get("#role-profile-form:role_kind:change") || [])) fn();
+  await new Promise((r) => setTimeout(r, 40));
+  assert(modelFetches.some((u) => u.includes("kind=agy")), "Switching engine to agy should fetch agy models");
+  assert(form.role_model.innerHTML.includes("gemini-2.5-pro") && !form.role_model.innerHTML.includes("gpt-5.4"),
+    "Model select should refresh to agy models after switching engine");
+  assert(form.role_effort.innerHTML.includes("high") && !form.role_effort.innerHTML.includes("xhigh"),
+    "Effort select should refresh to agy effort levels after switching engine");
+
+  // Switch engine to pi -> default pi-fast has no efforts (disabled), then pick pi-deep -> efforts enable
+  modelFetches.length = 0;
+  form.role_kind.value = "pi";
+  for (const fn of (listeners.get("#role-profile-form:role_kind:change") || [])) fn();
+  await new Promise((r) => setTimeout(r, 40));
+  assert(modelFetches.some((u) => u.includes("kind=pi")), "Switching engine to pi should fetch pi models");
+  assert(form.role_model.innerHTML.includes("pi-fast") && form.role_model.innerHTML.includes("pi-deep"),
+    "Model select should refresh to pi models");
+  assert.equal(form.role_effort.disabled, true, "Effort select should be disabled when pi default model has no effort levels");
+  form.role_model.value = "pi-deep";
+  if (typeof form.role_model.onchange === "function") form.role_model.onchange();
+  assert.equal(form.role_effort.disabled, false, "Selecting pi-deep should re-enable effort select");
+  assert(form.role_effort.innerHTML.includes("high"), "Selecting pi-deep should populate its effort levels");
+
+  // 11c. Backend 400 validation error displays directly inside inline form
+  nextSaveError = 'duplicate role name "前端"';
+  form.role_name.value = "前端";
+  form.role_note.value = "重复测试";
+  form.role_machine.value = "";
+  form.role_kind.value = "pi";
+  form.role_model.value = "pi-deep";
+  form.role_effort.value = "high";
+  savedPayloads.length = 0;
+  await firePanelSubmit(form);
+  assert.equal(savedPayloads.length, 1, "Submitting form should POST /api/super/settings");
+  assert.equal(getEl("#role-form-err").hidden, false, "400 error should unhide #role-form-err");
+  assert.equal(getEl("#role-form-err").textContent, 'duplicate role name "前端"', "400 error should display backend error text");
+  assert.equal(getEl("#role-save-btn").disabled, false, "Save button should re-enable after 400 error");
+
+  // 11d. Successful create posts atomic {settings: {roles}} and closes editor
+  form.role_name.value = "后端";
+  form.role_note.value = "Go 服务与单测";
+  form.role_machine.value = "";
+  form.role_kind.value = "pi";
+  form.role_model.value = "pi-deep";
+  form.role_effort.value = "high";
+  savedPayloads.length = 0;
+  await firePanelSubmit(form);
+  assert.equal(savedPayloads.length, 1);
+  assert.deepEqual(Object.keys(savedPayloads[0]), ["settings"]);
+  assert.deepEqual(Object.keys(savedPayloads[0].settings), ["roles"]);
+  assert.equal(savedPayloads[0].settings.roles.length, 3);
+  assert.deepEqual(savedPayloads[0].settings.roles[2], {
+    name: "后端", note: "Go 服务与单测", machine: "", kind: "pi", model: "pi-deep", effort: "high",
+  });
+  assert(!roleSecHtml.includes('id="role-profile-form"'), "Editor should close after save");
+  assert(roleSecHtml.includes("后端") && roleSecHtml.includes("跟随项目") && roleSecHtml.includes("Go 服务与单测"),
+    "Newly created role card should render with 跟随项目");
+
+  // 11e. Edit existing role card and save
+  await firePanelClick({ "data-role-edit": true }, { roleEdit: "0" });
+  const editForm = getEl("#role-profile-form");
+  assert.equal(editForm.role_name.value, "前端");
+  editForm.role_note.value = "前端交互与响应式样式";
+  editForm.role_effort.value = "xhigh";
+  savedPayloads.length = 0;
+  await firePanelSubmit(editForm);
+  assert.equal(savedPayloads.length, 1);
+  assert.equal(savedPayloads[0].settings.roles[0].note, "前端交互与响应式样式");
+  assert.equal(savedPayloads[0].settings.roles[0].effort, "xhigh");
+  assert(roleSecHtml.includes("前端交互与响应式样式") && roleSecHtml.includes("思考 很高"),
+    "Edited role card should reflect updated note and effort");
+
+  // 11f. Delete all role cards -> posts updated roles and renders empty state
+  savedPayloads.length = 0;
+  await firePanelClick({ "data-role-del": true }, { roleDel: "2" });
+  assert.equal(savedPayloads[0].settings.roles.length, 2);
+  await firePanelClick({ "data-role-del": true }, { roleDel: "1" });
+  await firePanelClick({ "data-role-del": true }, { roleDel: "0" });
+  assert.equal(savedPayloads[2].settings.roles.length, 0);
+  assert(roleSecHtml.includes("暂无身份卡，新增后可按用途固定引擎、模型与思考强度"),
+    "Empty state message should render when all role profiles are deleted");
+}
+
+await runRoleProfilesTests();
+
+console.log("Frontend runtime smoke test passed (login + #/collie + top-right notebook v2 + #/settings role profiles + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip).");
