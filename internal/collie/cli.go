@@ -311,7 +311,7 @@ func cliSpawn(args []string) error {
 	var extraArgs multiFlag
 	fs.Var(&extraArgs, "arg", "extra flag passed to the agent CLI (repeatable, e.g. -arg -c -arg service_tier=\"fast\")")
 	sub := fs.Bool("subscribe", false, "route later events of --thread straight to this worker")
-	resume := fs.String("resume", "", "a stopped worker to carry on from: its computer, directory and conversation")
+	resume := fs.String("resume", "", "a stopped worker or native Codex session cx-<uuid>[@machine] to continue")
 	fs.Parse(args)
 	var t string
 	if *reviewOf == "" {

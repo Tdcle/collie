@@ -357,7 +357,19 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		}
 	}
 	w.ReviewOfTaskID = id.ReviewOfTaskID
-	w.NodeReceipts = m.attemptReceipts
+	if engineSelected(sp.st.Settings.CodexDriver, kinds[kind], m) {
+		if len(extraArgs) > 0 {
+			sp.mu.Unlock()
+			return nil, nil, fmt.Errorf("app-server cannot map extraArgs %q; select legacy for these arguments", extraArgs)
+		}
+		w.Driver = appDriver
+		w.EngineOpen = &OpenSpec{WorkerID: name, ThreadID: resume, Cwd: dir, Model: model, Effort: effort}
+		if !sp.st.Settings.AskPermissions {
+			w.EngineOpen.ApprovalPolicy = "never"
+			w.EngineOpen.Sandbox = "danger-full-access"
+		}
+	}
+	w.NodeReceipts = m.attemptReceipts || w.Driver == appDriver
 	w.LaunchPending = true
 	if err := sp.registerDispatch(w, id, model, effort); err != nil {
 		sp.mu.Unlock()
@@ -409,6 +421,10 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 
+		if launchWorker.Driver == appDriver {
+			started <- sp.launchEngine(ctx, launchWorker, bin)
+			return
+		}
 		args := append(resumeArgs(kinds[kind], resume), wargs...)
 		if kinds[kind] == "claude" {
 			args = append(args, "--allowedTools", strings.Join(collieAllow(bin), ","))
@@ -491,7 +507,7 @@ func (sp *Super) workerByPane(pane string) string {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	for _, w := range sp.st.Workers {
-		if w.PaneID == pane && !w.Ended {
+		if pane != "" && w.PaneID == pane && !w.Ended {
 			return w.Name
 		}
 	}

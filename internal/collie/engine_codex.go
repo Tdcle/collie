@@ -70,7 +70,7 @@ func NewCodexAppServerDriver(executable string) *CodexAppServerDriver {
 	}
 	return &CodexAppServerDriver{
 		command: func() *exec.Cmd {
-			cmd := exec.Command(executable, "app-server", "--stdio")
+			cmd := exec.Command(executable, "app-server")
 			if runtime.GOOS == "windows" && strings.EqualFold(filepath.Base(cmd.Path), "codex.cmd") {
 				dir := filepath.Dir(cmd.Path)
 				launcher := filepath.Join(dir, "node_modules", "@openai", "codex", "bin", "codex.js")
@@ -79,7 +79,7 @@ func NewCodexAppServerDriver(executable string) *CodexAppServerDriver {
 					if !isFile(node) {
 						node = "node.exe"
 					}
-					return exec.Command(node, launcher, "app-server", "--stdio")
+					return exec.Command(node, launcher, "app-server")
 				}
 			}
 			return cmd
@@ -217,6 +217,12 @@ func (d *CodexAppServerDriver) Open(ctx context.Context, s OpenSpec) (SessionRef
 	}
 	if s.Cwd != "" {
 		params["cwd"] = s.Cwd
+	}
+	if s.ApprovalPolicy != "" {
+		params["approvalPolicy"] = s.ApprovalPolicy
+	}
+	if s.Sandbox != "" {
+		params["sandbox"] = s.Sandbox
 	}
 	if s.Effort != "" {
 		params["config"] = map[string]string{"model_reasoning_effort": s.Effort}
@@ -363,7 +369,7 @@ func (d *CodexAppServerDriver) Snapshot(ctx context.Context) (SessionSnapshot, e
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	s := SessionSnapshot{SessionRef: d.session, RunInfo: d.run, Closed: d.closing}
+	s := SessionSnapshot{Sequence: d.seq, SessionRef: d.session, RunInfo: d.run, Closed: d.closing}
 	if d.turn != nil {
 		s.ActiveTurn = &TurnRef{d.session, d.turn.id}
 	}
@@ -568,6 +574,15 @@ func (d *CodexAppServerDriver) onFrame(m rpcFrame) error {
 	case "turn/completed":
 		t.cancel()
 		d.turn = nil
+		for _, req := range d.pending {
+			if req.answered {
+				continue
+			}
+			event := cloneInput(req.event)
+			event.EventHeader = d.header(id)
+			event.Phase = "withdrawn"
+			d.emit(event)
+		}
 		clear(d.pending)
 		d.emit(TurnCompleted{d.header(id), p.Turn.Status, d.run, t.usage, p.Turn.Error})
 	}

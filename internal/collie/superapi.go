@@ -606,7 +606,23 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	session := ""
-	if body.Resume != "" {
+	if local, m := split(body.Resume); strings.HasPrefix(local, "cx-") && len(local) == 39 && uuidRe.MatchString(local[3:]) {
+		session = local[3:]
+		if body.Kind != "" && body.Kind != "codex" {
+			runtimeHTTPError(w, errors.New("cx- resume requires codex"))
+			return
+		}
+		body.Kind = "codex"
+		if body.Machine != nil {
+			explicit := s.machineByName(*body.Machine)
+			if m != "" && explicit != m {
+				runtimeHTTPError(w, errors.New("resume machine mismatch"))
+				return
+			}
+			m = explicit
+		}
+		body.Machine = &m
+	} else if body.Resume != "" {
 		old, err := s.sup.resumeFrom(body.Resume)
 		if err != nil {
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
@@ -713,6 +729,11 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 
 // Worker names take precedence when a local sidebar ID is also a worker name.
 func (sp *Super) queueWorker(to, text, thread string) (string, error) {
+	if sp.s != nil {
+		if wk, ok := sp.s.engineWorker(to); ok {
+			return sp.queueWorkerAt(wk.Name, text, thread, to)
+		}
+	}
 	return sp.queueWorkerAt(to, text, thread, "")
 }
 
@@ -722,7 +743,7 @@ func (sp *Super) queueWorkerAt(to, text, thread, pane string) (string, error) {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	wk := sp.st.Workers[to]
-	if wk == nil || wk.Ended || (pane != "" && wk.PaneID != pane) {
+	if wk == nil || wk.Ended || (pane != "" && wk.PaneID != pane && !(wk.Driver == appDriver && pane == join("cx-"+wk.Session, wk.Machine))) {
 		return "", nil
 	}
 	if machine := workerMachineID(wk); machine != "" {
@@ -737,6 +758,10 @@ func (sp *Super) queueWorkerAt(to, text, thread, pane string) (string, error) {
 		task, err := sp.ledger.GetTask(wk.TaskID)
 		if err != nil {
 			return "", err
+		}
+		if task.ScheduleState == ScheduleTerminal && wk.Driver == appDriver {
+			// A report can precede the final native event. Bind the follow-up once the previous turn has drained.
+			return sp.ingestLocked("router", thread, routerName, text, "", to, "").ID, nil
 		}
 		if task.ScheduleState == ScheduleTerminal {
 			if err := sp.bindExistingSessionLocked(wk, text, "followup/"+uuid4()); err != nil {
@@ -1149,6 +1174,20 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	wkCopy := *wk
+	if wkCopy.Driver == appDriver && !wkCopy.Ended {
+		sp.mu.Unlock()
+		err := sp.stopEngine(r.Context(), wkCopy)
+		sp.mu.Lock()
+		if err != nil || sp.st.Workers[body.Worker] != wk {
+			sp.mu.Unlock()
+			sp.requestMu.Unlock()
+			if err == nil {
+				err = ErrTaskTransition
+			}
+			runtimeHTTPError(w, err)
+			return
+		}
+	}
 	shouldDrain := !body.Force &&
 		wkCopy.PaneID != "" &&
 		!wkCopy.Stopped &&
@@ -1194,7 +1233,7 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 			time.Sleep(cfg.escSettle)
 		}
 	}
-	if kinds[wkCopy.Kind] == "codex" && wkCopy.Session != "" {
+	if wkCopy.Driver != appDriver && kinds[wkCopy.Kind] == "codex" && wkCopy.Session != "" {
 		// Its turn runs in Codex's shared daemon and outlives the terminal.
 		if err := s.stopCodexTurn(r.Context(), wkCopy.Machine, wkCopy.Session); err != nil {
 			log.Printf("stop %s: interrupt its codex turn: %v", wkCopy.Name, err)
@@ -1206,6 +1245,7 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 	sp.mu.Lock()
 	delete(sp.workerAskedAt, wk.Name)
 	wk.Ended, wk.Status = true, "gone"
+	sp.markWorkerDirtyLocked(wk.Name)
 	for _, th := range sp.st.Threads {
 		th.Subscribers = remove(th.Subscribers, wk.Name)
 	}
@@ -1228,6 +1268,9 @@ func (s *Server) superShow(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if !strings.HasPrefix(id, "t") {
 		s.sup.noteRouterStep("正在读取 " + s.sup.friendlyTargetName(id) + " 的最新内容…")
+	}
+	if wk, ok := s.engineWorker(id); ok {
+		id = wk.Name
 	}
 	if out, ok := s.sup.Show(id); ok {
 		if strings.HasPrefix(out, "thread ") {
@@ -1742,6 +1785,15 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	routerChanged := false
 	if body.Settings != nil {
 		ns := *body.Settings
+		switch ns.CodexDriver {
+		case "":
+			ns.CodexDriver = old.CodexDriver
+		case "legacy", appDriver:
+		default:
+			sp.mu.Unlock()
+			runtimeHTTPError(w, errors.New("codex_driver must be legacy or app-server"))
+			return
+		}
 		if _, ok := kinds[ns.RouterKind]; !ok {
 			ns.RouterKind = sp.st.Settings.RouterKind
 		}
@@ -2080,6 +2132,23 @@ func (s *Server) answerWorker(w http.ResponseWriter, r *http.Request, body worke
 	defer sp.requestMu.Unlock()
 	sp.mu.Lock()
 	wk := sp.st.Workers[body.Worker]
+	if wk != nil && wk.Driver == appDriver && !wk.Ended && !wk.Stopped {
+		native := body.RequestID == ""
+		if !native {
+			card, e := sp.ledger.GetRequest(body.RequestID)
+			native = e == nil && card.NativeRequestID != ""
+		}
+		if native {
+			copy := *wk
+			sp.mu.Unlock()
+			if err := sp.engineAnswer(r.Context(), copy, body, by); err != nil {
+				runtimeHTTPError(w, err)
+				return
+			}
+			writeJSON(w, 200, map[string]any{"ok": true, "picked": body.Choice})
+			return
+		}
+	}
 	if body.RequestID != "" {
 		card, err := sp.ledger.GetRequest(body.RequestID)
 		if err == nil && (wk == nil || wk.Ended || wk.Stopped || wk.AttemptID != card.AttemptID || card.Version != body.Version || card.Status != "open") {

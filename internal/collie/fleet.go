@@ -29,6 +29,7 @@ type Machine struct {
 	Online bool      `json:"online"`
 	Since  time.Time `json:"since,omitempty"`
 
+	EngineCaps      []string `json:"engine_caps,omitempty"`
 	attemptReceipts bool
 	sendReceipts    bool // advertised by the node for this tunnel
 	conn            *herdrConn
@@ -287,6 +288,7 @@ func join(id, machine string) string {
 
 func cloneMachine(m *Machine) Machine {
 	cp := *m
+	cp.EngineCaps = append([]string(nil), m.EngineCaps...)
 	if m.Agents != nil {
 		cp.Agents = append([]string(nil), m.Agents...)
 	}

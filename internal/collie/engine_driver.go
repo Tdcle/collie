@@ -26,13 +26,15 @@ type Capabilities struct {
 }
 
 type OpenSpec struct {
-	WorkerID string `json:"workerId"`
-	HandleID string `json:"handleId"`
-	Epoch    uint64 `json:"epoch"`
-	ThreadID string `json:"threadId,omitempty"` // Empty starts a new thread.
-	Cwd      string `json:"cwd,omitempty"`
-	Model    string `json:"model,omitempty"`
-	Effort   string `json:"effort,omitempty"`
+	ApprovalPolicy string `json:"approvalPolicy,omitempty"`
+	Sandbox        string `json:"sandbox,omitempty"`
+	WorkerID       string `json:"workerId"`
+	HandleID       string `json:"handleId"`
+	Epoch          uint64 `json:"epoch"`
+	ThreadID       string `json:"threadId,omitempty"` // Empty starts a new thread.
+	Cwd            string `json:"cwd,omitempty"`
+	Model          string `json:"model,omitempty"`
+	Effort         string `json:"effort,omitempty"`
 }
 
 type SessionRef struct {
@@ -60,6 +62,7 @@ type AnswerSpec struct {
 }
 
 type SessionSnapshot struct {
+	Sequence uint64 `json:"sequence,omitempty"` // Last native event at the time of the snapshot.
 	SessionRef
 	ActiveTurn *TurnRef       `json:"activeTurn,omitempty"`
 	Pending    []PendingInput `json:"pending,omitempty"`

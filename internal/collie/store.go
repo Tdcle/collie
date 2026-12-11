@@ -43,6 +43,11 @@ type Thread struct {
 }
 
 type Worker struct {
+	Driver     string    `json:"driver,omitempty"`
+	HandleID   string    `json:"handle_id,omitempty"`
+	Epoch      uint64    `json:"epoch,omitempty"`
+	EngineOpen *OpenSpec `json:"engine_open,omitempty"` // durable until the node confirms launch
+
 	DetailPending bool `json:"detail_pending,omitempty"` // set only in lightweight snapshots
 	OriginEntry string `json:"origin_entry,omitempty"`
 	ReworkMode     string `json:"rework_mode,omitempty"`
@@ -195,6 +200,7 @@ type Settings struct {
 	// When Collie dreams (reviews recent sessions and tidies its memory):
 	// "HH:MM" each night, "" for 04:00, "off" never.
 	DreamAt string `json:"dream_at,omitempty"`
+	CodexDriver string `json:"codex_driver,omitempty"`
 	// Collie and its workers run with the agent's permission checks off
 	// (--dangerously-skip-permissions and the like) unless this is set.
 	AskPermissions bool `json:"ask_permissions,omitempty"`

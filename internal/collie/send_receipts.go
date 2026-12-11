@@ -78,7 +78,7 @@ func openSendReceipts(dir string) (*sql.DB, error) {
 		id TEXT PRIMARY KEY, target TEXT NOT NULL, digest TEXT NOT NULL, preview TEXT NOT NULL,
 		status TEXT NOT NULL DEFAULT 'unconfirmed', detail TEXT NOT NULL DEFAULT '')`)
 	if err == nil {
-		_, err = db.Exec(sidebarWatchSchema + attemptReceiptSchema)
+		_, err = db.Exec(sidebarWatchSchema + attemptReceiptSchema + engineOpSchema)
 	}
 	if err != nil {
 		db.Close()
@@ -135,6 +135,10 @@ func (s *Server) handleSidebarReceipt(w http.ResponseWriter, r *http.Request, le
 			if managed != "" {
 				status = "managed"
 			}
+		}
+		if w, ok := s.engineWorker(body.To); ok {
+			managed = w.Name
+			status = "managed"
 		}
 		won, err := s.claimSidebar(id, body, hash, status)
 		if err != nil {

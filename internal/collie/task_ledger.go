@@ -48,6 +48,9 @@ type ReviewProgress struct {
 }
 
 type AttemptSpec struct {
+	Driver            string `json:"driver,omitempty"`
+	HandleID          string `json:"handle_id,omitempty"`
+	Epoch             uint64 `json:"epoch,omitempty"`
 	ReworkMode        string `json:"rework_mode,omitempty"`
 	PreviousAttemptID string `json:"previous_attempt_id,omitempty"`
 	Cwd               string `json:"cwd,omitempty"`
@@ -65,6 +68,7 @@ type TaskAttempt struct {
 	AttemptSpec
 	Seq             int    `json:"seq"`
 	ActualModel     string `json:"actual_model"`
+	ActualEffort    string `json:"actual_effort,omitempty"`
 	PaneID          string `json:"pane_id"`
 	NativeSessionID string `json:"native_session_id"`
 	InstanceEpoch   string `json:"instance_epoch"`
@@ -75,6 +79,7 @@ type TaskAttempt struct {
 }
 
 type NodeReceipt struct {
+	HandleID        string `json:"handle_id,omitempty"`
 	Phase           string `json:"phase,omitempty"`
 	TaskID          string `json:"task_id"`
 	AttemptID       string `json:"attempt_id"`
@@ -127,12 +132,14 @@ type RequestSpec struct {
 
 type TaskRequest struct {
 	RequestSpec
-	Status     string `json:"status"`
-	Resolution string `json:"resolution"`
-	ResolvedBy string `json:"resolved_by"`
-	Version    int64  `json:"version"`
-	CreatedAt  int64  `json:"created_at"`
-	ResolvedAt int64  `json:"resolved_at"`
+	Epoch      uint64          `json:"epoch,omitempty"`
+	NativeID   json.RawMessage `json:"native_id,omitempty"`
+	Status     string          `json:"status"`
+	Resolution string          `json:"resolution"`
+	ResolvedBy string          `json:"resolved_by"`
+	Version    int64           `json:"version"`
+	CreatedAt  int64           `json:"created_at"`
+	ResolvedAt int64           `json:"resolved_at"`
 }
 
 type TaskEvent struct {

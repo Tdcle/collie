@@ -57,9 +57,9 @@ func (l *TaskLedger) StartAttempt(key string, a AttemptSpec) (TaskReceipt, error
 				return err
 			}
 		}
-		_, err := m.tx.Exec(`INSERT INTO task_attempts(rework_mode,previous_attempt_id,cwd,attempt_id,task_id,seq,machine,engine,requested_model,effort,worker_name,status,started_at)
- SELECT ?,?,?,?,?,COALESCE(MAX(seq),0)+1,?,?,?,?,?,'starting',? FROM task_attempts WHERE task_id=?`,
-			a.ReworkMode, a.PreviousAttemptID, a.Cwd, a.AttemptID, a.TaskID, a.Machine, a.Engine, a.RequestedModel, a.Effort, a.WorkerName, m.now, a.TaskID)
+		_, err := m.tx.Exec(`INSERT INTO task_attempts(driver,handle_id,instance_epoch,rework_mode,previous_attempt_id,cwd,attempt_id,task_id,seq,machine,engine,requested_model,effort,worker_name,status,started_at)
+ SELECT ?,?,?,?,?,?,?,?,COALESCE(MAX(seq),0)+1,?,?,?,?,?,'starting',? FROM task_attempts WHERE task_id=?`,
+			firstNonEmpty(a.Driver, "legacy"), a.HandleID, epochText(a.Epoch), a.ReworkMode, a.PreviousAttemptID, a.Cwd, a.AttemptID, a.TaskID, a.Machine, a.Engine, a.RequestedModel, a.Effort, a.WorkerName, m.now, a.TaskID)
 		if err != nil {
 			return err
 		}
@@ -99,9 +99,9 @@ func (l *TaskLedger) RecordNodeReceipt(key string, n NodeReceipt) (TaskReceipt, 
 			return ErrTaskTransition
 		}
 		r, err := m.tx.Exec(`UPDATE task_attempts SET ack_state=?,status=CASE WHEN ?='confirmed' THEN 'running' ELSE status END,
- actual_model=coalesce(nullif(?,''),actual_model),pane_id=coalesce(nullif(?,''),pane_id),
+ handle_id=coalesce(nullif(?,''),handle_id),actual_model=coalesce(nullif(?,''),actual_model),pane_id=coalesce(nullif(?,''),pane_id),
  native_session_id=coalesce(nullif(?,''),native_session_id),instance_epoch=coalesce(nullif(?,''),instance_epoch)
- WHERE attempt_id=? AND ((ack_state!='confirmed' AND ack_state!=?) OR ?='deliver')`, n.AckState, n.AckState, n.ActualModel, n.PaneID, n.NativeSessionID, n.InstanceEpoch, n.AttemptID, n.AckState, n.Phase)
+ WHERE attempt_id=? AND ((ack_state!='confirmed' AND ack_state!=?) OR ?='deliver')`, n.AckState, n.AckState, n.HandleID, n.ActualModel, n.PaneID, n.NativeSessionID, n.InstanceEpoch, n.AttemptID, n.AckState, n.Phase)
 		if err != nil {
 			return err
 		}

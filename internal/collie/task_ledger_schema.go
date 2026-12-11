@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS task_receipts (
  kind TEXT NOT NULL CHECK(kind IN ('dispatch_accepted','node_received','report_accepted','review_accepted')),
  payload_hash TEXT NOT NULL, task_id TEXT NOT NULL, attempt_id TEXT NOT NULL, response_json TEXT NOT NULL, created_at INTEGER NOT NULL
 );
+` + engineLedgerSchema + `
 CREATE TABLE IF NOT EXISTS task_outbox (
  outbox_id TEXT PRIMARY KEY NOT NULL, task_id TEXT NOT NULL REFERENCES tasks(task_id),
  attempt_id TEXT NOT NULL, request_id TEXT NOT NULL, thread_id TEXT NOT NULL, event_kind TEXT NOT NULL,
@@ -72,6 +73,7 @@ func migrateReviewLedger(db *sql.DB) error {
 	}
 	defer tx.Rollback()
 	for _, col := range []struct{ table, name, initial string }{
+		{"task_attempts", "actual_effort", "''"}, {"task_attempts", "driver", "'legacy'"}, {"task_attempts", "handle_id", "''"},
 		{"tasks", "review_of_task_id", "''"}, {"tasks", "review_progress", "'{}'"},
 		{"task_attempts", "rework_mode", "''"}, {"task_attempts", "previous_attempt_id", "''"}, {"task_attempts", "cwd", "''"},
 	} {

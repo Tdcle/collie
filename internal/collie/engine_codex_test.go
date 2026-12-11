@@ -67,7 +67,10 @@ func mockEngine(mode string) error {
 	failure := func(id json.RawMessage, message string) {
 		send(map[string]any{"id": id, "error": map[string]any{"code": -32600, "message": message}})
 	}
-	const thread = "thread-mock"
+	thread := "thread-mock"
+	if mode == "integration" {
+		thread = fixtureNativeThread
+	}
 	turn := ""
 	turnEvent := func(method, status string) {
 		notify(method, map[string]any{"threadId": thread, "turn": map[string]string{"id": turn, "status": status}})
@@ -99,6 +102,18 @@ func mockEngine(mode string) error {
 		case "thread/start", "thread/resume":
 			if !initialized {
 				return errors.New("missing initialize or initialized")
+			}
+			if mode == "integration" {
+				var spec struct {
+					Model, ApprovalPolicy, Sandbox string
+					Config                         map[string]string
+				}
+				if err := json.Unmarshal(m.Params, &spec); err != nil {
+					return err
+				}
+				if spec.Model == "mock-model" && (m.Method != "thread/resume" || spec.Config["model_reasoning_effort"] != "high" || spec.ApprovalPolicy != "never" || spec.Sandbox != "danger-full-access") {
+					return errors.New("typed open parameters changed")
+				}
 			}
 			if m.Method == "thread/resume" {
 				var p struct{ ThreadID string }
@@ -155,6 +170,22 @@ func mockEngine(mode string) error {
 					send(map[string]any{"id": q.id, "method": q.method, "params": normalParams()})
 				}
 				notify("serverRequest/resolved", map[string]any{"threadId": thread, "requestId": "resolved"})
+			case "integration":
+				p["delta"] = "delta fixture"
+				notify("item/agentMessage/delta", p)
+				if turns == 1 {
+					p["item"] = map[string]string{"type": "commandExecution", "id": "tool", "command": "echo fixture"}
+					notify("item/started", p)
+					notify("item/completed", p)
+					p["tokenUsage"] = Usage{Total: TokenCounts{TotalTokens: 42}}
+					notify("thread/tokenUsage/updated", p)
+					p["command"] = "echo fixture"
+					send(map[string]any{"id": 0, "method": codexApproval, "params": p})
+					p["questions"] = []any{map[string]any{"id": "q", "question": "Which color?", "options": []any{map[string]string{"label": "blue"}}}}
+					send(map[string]any{"id": "0", "method": codexQuestion, "params": p})
+				} else {
+					turnEvent("turn/completed", "completed")
+				}
 			case "overflow":
 				for range 400 {
 					p["delta"] = "chunk"

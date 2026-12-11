@@ -25,11 +25,12 @@ import (
 // system is a Trigger in a durable inbox; Collie filters, routes, batches and
 // delivers triggers whenever the target session is free.
 type Super struct {
-	s          *Server
-	db         *sql.DB
-	flushTimes flushHistory
-	ledger     *TaskLedger
-	deliveryGate sync.RWMutex // tick and retry RPCs drain before a controlled restart
+	engineLaunchMu        sync.Mutex
+	s                     *Server
+	db                    *sql.DB
+	flushTimes            flushHistory
+	ledger                *TaskLedger
+	deliveryGate          sync.RWMutex // tick and retry RPCs drain before a controlled restart
 	restoredWorkerRetries []string
 	recoverySeq int
 	routerRetryPane string
@@ -848,6 +849,7 @@ func (sp *Super) tick(parent context.Context) {
 	if parent.Err() != nil { return }
 	sp.resumeDeliveryRetries()
 	sp.reconcileWorkerConnections()
+	sp.pollEngines(parent)
 	sp.reconcileLaunches(parent)
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
@@ -894,7 +896,7 @@ func (sp *Super) tick(parent context.Context) {
 	}
 	// 2. Worker lifecycle → triggers for the router.
 	for _, w := range sp.st.Workers {
-		if w.Stopped || w.LaunchPending {
+		if w.Driver == appDriver || w.Stopped || w.LaunchPending {
 			delete(live, w.Name)
 			continue
 		}
@@ -1285,6 +1287,13 @@ func (sp *Super) tick(parent context.Context) {
 		return targets[i] < targets[j]
 	})
 	for _, target := range targets {
+		sp.mu.Lock()
+		wk := sp.st.Workers[target]
+		engine := wk != nil && wk.Driver == appDriver
+		sp.mu.Unlock()
+		if engine {
+			continue
+		}
 		list := sp.recoveryBatch(deliveries[target])
 		if target == routerName && (routerLaunching || sp.handingOver() || sp.dreaming()) {
 			continue
@@ -1456,6 +1465,10 @@ func replace(list []string, from, to string) []string {
 
 // deliver submits pending triggers for one session as a single prompt.
 func (sp *Super) deliver(ctx context.Context, target, pane string, list []*Trigger, nativeSession ...string) {
+	sp.deliverBound(ctx, target, pane, list, nil, nativeSession...)
+}
+
+func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*Trigger, expected *Worker, nativeSession ...string) {
 	if slices.ContainsFunc(list, func(t *Trigger) bool { return t.OutboxID != "" }) {
 		sp.requestMu.Lock()
 		defer sp.requestMu.Unlock()
@@ -1474,6 +1487,13 @@ func (sp *Super) deliver(ctx context.Context, target, pane string, list []*Trigg
 	fresh := target == routerName && sp.routerFresh
 	var firstBrief string
 	var contextWorker Worker
+	if expected != nil {
+		cur := sp.st.Workers[target]
+		if cur == nil || cur.Stopped || cur.Ended || cur.AttemptID != expected.AttemptID || cur.engineRef() != expected.engineRef() {
+			sp.mu.Unlock()
+			return
+		}
+	}
 	if w := sp.st.Workers[target]; w != nil {
 		contextWorker = *w
 		if w.FirstTurn == "queued" {
@@ -1594,7 +1614,9 @@ func (sp *Super) deliver(ctx context.Context, target, pane string, list []*Trigg
 	}
 	var err error
 	firstAttempt := firstBrief != "" && contextWorker.AttemptID != ""
-	if firstAttempt {
+	if contextWorker.Driver == appDriver {
+		err = sp.engineSend(ctx, contextWorker, packetKey, b.String(), firstAttempt)
+	} else if firstAttempt {
 		if pane != contextWorker.PaneID {
 			return
 		}
@@ -1610,6 +1632,30 @@ func (sp *Super) deliver(ctx context.Context, target, pane string, list []*Trigg
 	defer sp.mu.Unlock()
 	if err != nil {
 		log.Printf("deliver to %s: %v", target, err)
+		var rejection *engineHTTPError
+		if contextWorker.Driver == appDriver && errors.As(err, &rejection) && rejection.status >= 400 && rejection.status < 500 {
+			// This durable operation was rejected. Replaying its ID can only
+			// return the same result, so surface it and release the queue.
+			for _, t := range list {
+				t.Targets = remove(t.Targets, target)
+				if len(t.Targets) == 0 {
+					t.Status = "ignored"
+				}
+				sp.markTriggerDirtyLocked(t.ID)
+			}
+			if cur := sp.st.Workers[target]; cur != nil && cur.AttemptID == contextWorker.AttemptID && !cur.Ended {
+				cur.LastError = err.Error()
+				if firstAttempt {
+					cur.FirstTurn = ""
+					if e := sp.terminateWorkerLocked(cur); e != nil {
+						log.Printf("record rejected engine delivery: %v", e)
+					}
+				}
+				sp.markWorkerDirtyLocked(target)
+				sp.ingestLocked("worker", cur.Thread, target, err.Error(), "engine-rejected/"+packetKey, routerName, target)
+				sp.addEntryLocked("event", cur.Thread, err.Error(), target, "error")
+			}
+		}
 		return
 	}
 	if packetKey != "" && !firstAttempt {
@@ -1636,11 +1682,14 @@ func (sp *Super) deliver(ctx context.Context, target, pane string, list []*Trigg
 			}
 		}
 	} else {
-		if w := sp.st.Workers[target]; w != nil && w.FirstTurn == "queued" {
-			w.FirstTurn = "delivered"
-			sp.markWorkerDirtyLocked(w.Name)
+		w := sp.st.Workers[target]
+		if expected == nil || w != nil && !w.Ended && !w.Stopped && w.AttemptID == expected.AttemptID && w.engineRef() == expected.engineRef() {
+			if w != nil && w.FirstTurn == "queued" {
+				w.FirstTurn = "delivered"
+				sp.markWorkerDirtyLocked(w.Name)
+			}
+			sp.workerAskedAt[target] = time.Now()
 		}
-		sp.workerAskedAt[target] = time.Now()
 	}
 	for _, t := range list {
 		if t.OutboxID != "" {
@@ -2022,6 +2071,10 @@ func (sp *Super) Show(id string) (string, bool) {
 		}
 		if w.Note != "" {
 			fmt.Fprintf(&b, "\nnote: %s\n", w.Note)
+		}
+		if w.Driver == appDriver {
+			b.WriteString(sp.showEngine(*w))
+			return b.String(), true
 		}
 		fmt.Fprintf(&b, "\nterminal: herdr agent read %s --source recent-unwrapped --lines 80\n", w.Name)
 		return b.String(), true

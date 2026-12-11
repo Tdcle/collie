@@ -788,6 +788,9 @@ func (s *Server) collectAllExternal(forceFresh bool) []*External {
 		}(m)
 	}
 	wg.Wait()
+	if s.sup != nil {
+		all = s.sup.engineSessions(all)
+	}
 	sortSessions(all)
 	return all
 }

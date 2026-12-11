@@ -37,6 +37,11 @@ import (
 func (s *Server) routed(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		machine, path := "", r.URL.Path
+		if strings.HasPrefix(path, "/api/external/") {
+			if wk, ok := s.engineWorker(r.PathValue("id")); ok && s.engineExternal(w, r, wk) {
+				return
+			}
+		}
 		for _, key := range []string{"id", "target"} {
 			if v := r.PathValue(key); v != "" {
 				local, m := split(v)
@@ -92,6 +97,11 @@ func (s *Server) routed(h http.HandlerFunc) http.HandlerFunc {
 				extSentID = join("cx-"+strings.TrimSpace(b.Thread), machine)
 			}
 			r.Body = io.NopCloser(bytes.NewReader(body))
+			if b.Thread != "" && (path == "/api/codex/send" || path == "/api/codex/interrupt") {
+				if wk, ok := s.engineWorker(join("cx-"+b.Thread, machine)); ok && s.engineExternal(w, r, wk) {
+					return
+				}
+			}
 		case r.URL.Path == "/api/state":
 			machine = ""
 		}
@@ -818,6 +828,7 @@ func (s *Server) nodeConnect(w http.ResponseWriter, r *http.Request) {
 	m := &Machine{
 		ID: d.ID, Name: d.Name, OS: r.Header.Get("X-Collie-OS"), Home: r.Header.Get("X-Collie-Home"),
 		Bin: r.Header.Get("X-Collie-Bin"), Version: r.Header.Get("X-Collie-Version"), Agents: parseAgentsHeader(r.Header.Get("X-Collie-Agents")), Online: true, Since: time.Now(),
+		EngineCaps:      strings.Fields(r.Header.Get("X-Collie-Engine-Caps")),
 		attemptReceipts: r.Header.Get("X-Collie-Attempt-Receipts") == "1",
 		sendReceipts:    r.Header.Get("X-Collie-Send-Receipts") == "1",
 		conn:            &herdrConn{dial: streamDialer(open, "herdr")},

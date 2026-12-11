@@ -267,7 +267,7 @@ func (sp *Super) closeOpenQuestionsLocked(w *Worker, reply string) error {
 	}
 	var count int
 	var id string
-	err := sp.db.QueryRow("SELECT count(*),coalesce(min(request_id),'') FROM task_requests WHERE attempt_id=? AND kind IN ('blocked','question') AND status='open'", w.AttemptID).Scan(&count, &id)
+	err := sp.db.QueryRow("SELECT count(*),coalesce(min(request_id),'') FROM task_requests WHERE attempt_id=? AND native_request_id='' AND kind IN ('blocked','question') AND status='open'", w.AttemptID).Scan(&count, &id)
 	if err != nil || count != 1 {
 		return err
 	}

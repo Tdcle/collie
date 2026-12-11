@@ -123,6 +123,12 @@ func runNode(args []string) {
 	bin = stableBin(bin, collieDir())
 	srv := &Server{herdr: newHerdr(*sock, host, home), home: home, node: true}
 	srv.initReceipts(collieDir())
+	srv.initEngines()
+	defer srv.closeEngines()
+	var caps string
+	if srv.engines != nil && findBin("codex", home) != "" {
+		caps = engineCapability
+	}
 	api := srv.NodeRoutes()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -131,7 +137,7 @@ func runNode(args []string) {
 	backoff := time.Second
 	for ctx.Err() == nil {
 		start := time.Now()
-		err := nodeSession(ctx, cfg, *name, host, home, bin, *sock, api)
+		err := nodeSession(ctx, cfg, *name, host, home, bin, *sock, api, caps)
 		if errors.Is(err, errRevoked) {
 			fmt.Fprintln(os.Stderr, "hub 拒绝了这台电脑（可能已在设备列表里移除）。重新配对：collie node --hub", cfg.Hub, "--code <新配对码>")
 			os.Exit(78)
@@ -216,7 +222,7 @@ const (
 	nodeHerdrDialTimeout    = 12 * time.Second
 )
 
-func nodeSession(ctx context.Context, cfg nodeConfig, name, hostname, home, bin, sock string, api http.Handler) error {
+func nodeSession(ctx context.Context, cfg nodeConfig, name, hostname, home, bin, sock string, api http.Handler, caps ...string) error {
 	u, err := url.Parse(cfg.Hub)
 	if err != nil {
 		return err
@@ -251,6 +257,7 @@ func nodeSession(ctx context.Context, cfg nodeConfig, name, hostname, home, bin,
 	req.Header.Set("X-Collie-Home", home)
 	req.Header.Set("X-Collie-OS", runtime.GOOS+"/"+runtime.GOARCH)
 	req.Header.Set("X-Collie-Bin", bin)
+	req.Header.Set("X-Collie-Engine-Caps", strings.Join(caps, " "))
 	req.Header.Set("X-Collie-Version", version)
 	req.Header.Set("X-Collie-Attempt-Receipts", "1")
 	req.Header.Set("X-Collie-Send-Receipts", "1")

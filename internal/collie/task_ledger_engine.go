@@ -1,0 +1,314 @@
+package collie
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const engineLedgerSchema = `
+CREATE TABLE IF NOT EXISTS engine_events(
+ machine TEXT NOT NULL,attempt_id TEXT NOT NULL,handle_id TEXT NOT NULL,epoch INTEGER NOT NULL,seq INTEGER NOT NULL,
+ cursor INTEGER NOT NULL,event BLOB NOT NULL,
+ PRIMARY KEY(machine,attempt_id,epoch,seq),UNIQUE(handle_id,cursor));
+CREATE TABLE IF NOT EXISTS engine_inputs(
+ button_id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL UNIQUE REFERENCES task_requests(request_id),handle_id TEXT NOT NULL,epoch INTEGER NOT NULL,
+ turn_id TEXT NOT NULL,native_id TEXT NOT NULL,event BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS engine_native_input ON engine_inputs(handle_id,epoch,turn_id,native_id);
+CREATE TABLE IF NOT EXISTS engine_prompts(handle_id TEXT NOT NULL,turn_id TEXT NOT NULL,text TEXT NOT NULL,PRIMARY KEY(handle_id,turn_id));
+`
+
+// The cursor, raw typed event, input binding and its task projection are
+// committed together. Rollback leaves the previous cursor safe to replay.
+func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap SessionSnapshot) error {
+	if len(page.Records) == 0 && !page.Truncated && !page.Done {
+		return nil
+	}
+	tx, err := l.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	attempt, err := readAttempt(tx, w.AttemptID)
+	if err != nil {
+		return err
+	}
+	if attempt.Driver != appDriver || attempt.HandleID != w.HandleID || attempt.Epoch != w.Epoch || attempt.Machine != w.Machine || attempt.TaskID != w.TaskID {
+		return ErrTaskTransition
+	}
+	task, err := readTask(tx, w.TaskID)
+	if err != nil {
+		return err
+	}
+	m := ledgerMutation{tx: tx, task: task, now: time.Now().UnixMilli()}
+	changed := false
+	for _, r := range page.Records {
+		e, err := UnmarshalEngineEvent(r.Event)
+		if err != nil {
+			return err
+		}
+		h := e.Header()
+		if h.SessionRef != w.engineRef() || h.Sequence == 0 || r.Cursor == 0 {
+			return errors.New("foreign engine event")
+		}
+		res, err := tx.Exec("INSERT INTO engine_events(machine,attempt_id,handle_id,epoch,seq,cursor,event) VALUES(?,?,?,?,?,?,?) ON CONFLICT(machine,attempt_id,epoch,seq) DO NOTHING", w.Machine, w.AttemptID, w.HandleID, w.Epoch, h.Sequence, r.Cursor, []byte(r.Event))
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			continue
+		}
+		switch v := e.(type) {
+		case *Ready:
+			err = m.engineRun(w, v.RunInfo)
+		case *TurnCompleted:
+			err = m.engineRun(w, v.RunInfo)
+			if err == nil {
+				err = m.engineAudit(w, r.Event, h.Sequence, "engine_turn_completed", "")
+			}
+		case *InputRequest:
+			if m.currentAttempt(w.AttemptID) {
+				err = m.engineInput(w, v)
+				changed = true
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if (page.Truncated || page.Done) && m.currentAttempt(w.AttemptID) {
+		if err = m.engineRun(w, snap.RunInfo); err != nil {
+			return err
+		}
+		if err = m.reconcileEngineInputs(w, snap); err != nil {
+			return err
+		}
+		changed = true
+	}
+	if changed {
+		if err = m.refreshSchedule(); err != nil {
+			return err
+		}
+		if _, err = tx.Exec("UPDATE tasks SET schedule_state=?,revision=revision+1,updated_at=? WHERE task_id=?", m.task.ScheduleState, m.now, w.TaskID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// High-volume deltas live in engine_events. Turn boundaries and input cards
+// are also visible in the normal task audit without allocating report sequences.
+func (m *ledgerMutation) engineAudit(w Worker, raw []byte, seq uint64, kind, id string) error {
+	key := fmt.Sprintf("engine/%s/%s/%d/%d/%s", w.Machine, w.AttemptID, w.Epoch, seq, kind)
+	_, err := m.tx.Exec(`INSERT INTO task_events(scope_key,event_id,task_id,attempt_id,request_id,seq,kind,audit_only,payload_json,created_at)
+ VALUES(?,?,?,?,?,0,?,1,?,?) ON CONFLICT(scope_key) DO NOTHING`, key, key, w.TaskID, w.AttemptID, id, kind, string(raw), m.now)
+	return err
+}
+func (m *ledgerMutation) engineRun(w Worker, r RunInfo) error {
+	_, err := m.tx.Exec("UPDATE task_attempts SET actual_model=coalesce(nullif(?,''),actual_model),actual_effort=coalesce(nullif(?,''),actual_effort) WHERE attempt_id=?", r.Model, r.ReasoningEffort, w.AttemptID)
+	return err
+}
+func inputCardID(w Worker, h EventHeader) string {
+	return "q-" + hashToken(fmt.Sprintf("%s/%s/%d/%d", w.AttemptID, w.HandleID, h.Epoch, h.Sequence))
+}
+func (m *ledgerMutation) engineInput(w Worker, e *InputRequest) error {
+	if e.Phase != "requested" && e.Phase != "opened" {
+		if e.Phase != "resolved" && e.Phase != "withdrawn" {
+			return errors.New("invalid input phase")
+		}
+		var id string
+		err := m.tx.QueryRow(`SELECT i.request_id FROM engine_inputs i JOIN task_requests r USING(request_id)
+  WHERE handle_id=? AND epoch=? AND turn_id=? AND native_id=? AND r.status='open' AND r.attempt_id=? AND json_extract(i.event,'$.header.sequence')<?`, w.HandleID, w.Epoch, e.TurnID, string(e.NativeID), w.AttemptID, e.Sequence).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err = m.endEngineInput(id, e.Phase); err != nil {
+			return err
+		}
+		raw, err := MarshalEngineEvent(e)
+		if err != nil {
+			return err
+		}
+		return m.engineAudit(w, raw, e.Sequence, "request_"+e.Phase, id)
+	}
+	id := inputCardID(w, e.EventHeader)
+	var exists bool
+	if err := m.tx.QueryRow("SELECT EXISTS(SELECT 1 FROM engine_inputs WHERE request_id=?)", id).Scan(&exists); err != nil || exists {
+		return err
+	}
+	kind := "approval"
+	if e.Method == codexQuestion {
+		kind = "question"
+	}
+	card := RequestSpec{RequestID: id, TaskID: w.TaskID, AttemptID: w.AttemptID, Kind: kind, Blocking: true, Prompt: enginePrompt(e), NativeRequestID: string(e.NativeID), DialogFingerprint: w.HandleID + "/" + epochText(w.Epoch)}
+	if err := m.insertRequest(card); err != nil {
+		return err
+	}
+	raw, err := MarshalEngineEvent(e)
+	if err != nil {
+		return err
+	}
+	if err = m.engineAudit(w, raw, e.Sequence, "request_opened", id); err != nil {
+		return err
+	}
+	if _, err = m.tx.Exec("INSERT INTO engine_inputs(request_id,handle_id,epoch,turn_id,native_id,event) VALUES(?,?,?,?,?,?)", id, w.HandleID, w.Epoch, e.TurnID, string(e.NativeID), raw); err != nil {
+		return err
+	}
+	payload, err := json.Marshal(card)
+	if err != nil {
+		return err
+	}
+	_, err = m.tx.Exec(`INSERT INTO task_outbox(outbox_id,task_id,attempt_id,request_id,thread_id,event_kind,payload_json,status,created_at)
+ VALUES(?,?,?,?,?,'request_opened',?,'pending',?)`, "open/"+id, w.TaskID, w.AttemptID, id, w.Thread, string(payload), m.now)
+	return err
+}
+func (m *ledgerMutation) endEngineInput(id, phase string) error {
+	state := "cancelled"
+	if phase == "resolved" {
+		state = "resolved"
+	}
+	if _, err := m.tx.Exec("UPDATE task_requests SET status=?,resolution=?,resolved_by='engine',version=version+1,resolved_at=? WHERE request_id=? AND status='open'", state, phase, m.now, id); err != nil {
+		return err
+	}
+	_, err := m.tx.Exec("UPDATE task_outbox SET status='cancelled' WHERE request_id=? AND status='pending'", id)
+	return err
+}
+
+func (m *ledgerMutation) reconcileEngineInputs(w Worker, s SessionSnapshot) error {
+	pending := map[string]bool{}
+	for _, p := range s.Pending {
+		if p.SessionRef != w.engineRef() {
+			return ErrRequestVersion
+		}
+		pending[inputCardID(w, p.EventHeader)] = true
+		if err := m.engineInput(w, &InputRequest{p.EventHeader, p.InputDetails, "requested"}); err != nil {
+			return err
+		}
+	}
+	rows, err := m.tx.Query("SELECT i.request_id FROM engine_inputs i JOIN task_requests r USING(request_id) WHERE handle_id=? AND epoch=? AND attempt_id=? AND status='open'", w.HandleID, w.Epoch, w.AttemptID)
+	if err != nil {
+		return err
+	}
+	var gone []string
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		if !pending[id] {
+			gone = append(gone, id)
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	for _, id := range gone {
+		if err = m.endEngineInput(id, "withdrawn"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type engineQuestion struct {
+	ID, Header, Question string
+	Options              []struct{ Label string }
+}
+type inputParams struct {
+	Command, Reason string
+	Questions       []engineQuestion
+}
+
+func enginePrompt(e *InputRequest) string {
+	var p inputParams
+	json.Unmarshal(e.Params, &p)
+	if e.Method == codexApproval {
+		return strings.TrimSpace("Approve command? " + p.Command + " " + p.Reason)
+	}
+	var lines []string
+	for _, q := range p.Questions {
+		line := q.Question
+		if len(p.Questions) > 1 {
+			line = q.ID + ": " + line
+			var opts []string
+			for _, o := range q.Options {
+				opts = append(opts, o.Label)
+			}
+			if len(opts) > 0 {
+				line += " (" + strings.Join(opts, ", ") + ")"
+			}
+		}
+		lines = append(lines, line)
+	}
+	return firstNonEmpty(strings.Join(lines, "\n"), "Input requested")
+}
+func engineOptions(e *InputRequest) []string {
+	if e.Method == codexApproval {
+		opts := []string{"decline", "cancel"}
+		if allowsCommandAccept(e.Params) {
+			opts = append([]string{"accept"}, opts...)
+		}
+		return opts
+	}
+	var p inputParams
+	json.Unmarshal(e.Params, &p)
+	var opts []string
+	if len(p.Questions) == 1 {
+		for _, opt := range p.Questions[0].Options {
+			opts = append(opts, opt.Label)
+		}
+	}
+	return opts
+}
+func engineChoice(e *InputRequest, choice string) (AnswerSpec, error) {
+	a := AnswerSpec{TurnRef: e.TurnRef, NativeID: e.NativeID}
+	choice = strings.TrimSpace(choice)
+	opts := engineOptions(e)
+	if i, err := strconv.Atoi(choice); err == nil && i > 0 && i <= len(opts) {
+		choice = opts[i-1]
+	}
+	if e.Method == codexApproval {
+		if choice == "esc" {
+			choice = "cancel"
+		}
+		if !contains(opts, choice) {
+			return a, fmt.Errorf("choose %s", strings.Join(opts, ", "))
+		}
+		a.Decision = choice
+		return a, nil
+	}
+	var p inputParams
+	if err := json.Unmarshal(e.Params, &p); err != nil {
+		return a, err
+	}
+	if len(p.Questions) == 1 && choice != "" && !strings.HasPrefix(choice, "{") {
+		a.Answers = map[string][]string{p.Questions[0].ID: {choice}}
+		return a, nil
+	}
+	if err := json.Unmarshal([]byte(choice), &a.Answers); err != nil || len(a.Answers) == 0 {
+		return a, errors.New("provide a JSON object mapping each question ID to its answers")
+	}
+	if len(p.Questions) > 0 && len(a.Answers) != len(p.Questions) {
+		return a, errors.New("expected answers for each question ID")
+	}
+	for _, q := range p.Questions {
+		if len(a.Answers[q.ID]) == 0 {
+			return a, fmt.Errorf("missing answer for %s", q.ID)
+		}
+	}
+	return a, nil
+}

@@ -17,6 +17,7 @@ var (
 // The factory constructs a fresh, unopened driver for each reservation.
 type EngineManager struct {
 	mu             sync.Mutex
+	retired        []*EngineHandle // bounded replay for final events after process exit
 	active         map[string]*EngineHandle
 	limit, history int
 	factory        func() EngineDriver
@@ -44,6 +45,7 @@ type EngineEventPage struct {
 }
 
 type EngineHandle struct {
+	identity SessionRef // immutable reservation identity
 	driver EngineDriver
 	mu     sync.Mutex
 	ring   []EngineRecord
@@ -75,7 +77,7 @@ func (m *EngineManager) Open(ctx context.Context, s OpenSpec) (*EngineHandle, Se
 	}
 	m.epoch++
 	s.HandleID, s.Epoch = uuid4(), m.epoch
-	h := &EngineHandle{driver: m.factory(), ring: make([]EngineRecord, m.history), done: make(chan struct{})}
+	h := &EngineHandle{identity: SessionRef{WorkerID: s.WorkerID, HandleID: s.HandleID, Epoch: s.Epoch}, driver: m.factory(), ring: make([]EngineRecord, m.history), done: make(chan struct{})}
 	m.active[s.WorkerID] = h
 	m.mu.Unlock()
 	go m.collect(s.WorkerID, h)
@@ -101,8 +103,30 @@ func (m *EngineManager) collect(worker string, h *EngineHandle) {
 	h.driver.Close(context.Background())
 	m.mu.Lock()
 	delete(m.active, worker)
+	if len(m.retired) == m.limit {
+		copy(m.retired, m.retired[1:])
+		m.retired = m.retired[:m.limit-1]
+	}
+	m.retired = append(m.retired, h)
 	close(h.done)
 	m.mu.Unlock()
+}
+
+func (m *EngineManager) findHandle(ref SessionRef) *EngineHandle {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	matches := func(h *EngineHandle) bool {
+		return h != nil && h.identity.WorkerID == ref.WorkerID && h.identity.HandleID == ref.HandleID && h.identity.Epoch == ref.Epoch
+	}
+	if h := m.active[ref.WorkerID]; matches(h) {
+		return h
+	}
+	for _, h := range m.retired {
+		if matches(h) {
+			return h
+		}
+	}
+	return nil
 }
 
 func (m *EngineManager) Lookup(worker string) (*EngineHandle, bool) {

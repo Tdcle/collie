@@ -16,7 +16,10 @@ var errNodeScope = errors.New("attempt is outside this node's scope")
 
 func runtimeHTTPError(w http.ResponseWriter, err error) {
 	code := http.StatusBadRequest
+	var he *engineHTTPError
 	switch {
+	case errors.As(err, &he):
+		code = he.status
 	case errors.Is(err, errNodeScope):
 		code = http.StatusForbidden
 	case errors.Is(err, sql.ErrNoRows):
@@ -62,7 +65,7 @@ func (sp *Super) registerDispatch(w *Worker, id spawnIdentity, model, effort str
 	if len(contract.Acceptance) > 0 && id.PreviousAttemptID == "" && id.ReviewOfTaskID == "" {
 		w.Task += contractContext(DispatchContractV1{Acceptance: contract.Acceptance}, w.Task)
 	}
-	_, err = sp.ledger.StartAttempt("start/"+id.RequestID, AttemptSpec{ReworkMode: w.ReworkMode, Cwd: w.Cwd, PreviousAttemptID: id.PreviousAttemptID, DispatchHash: id.Hash, TaskID: w.TaskID, AttemptID: w.AttemptID, Machine: w.Machine, Engine: kinds[w.Kind], RequestedModel: model, Effort: effort, WorkerName: w.Name})
+	_, err = sp.ledger.StartAttempt("start/"+id.RequestID, AttemptSpec{Driver: w.Driver, HandleID: w.HandleID, Epoch: w.Epoch, ReworkMode: w.ReworkMode, Cwd: w.Cwd, PreviousAttemptID: id.PreviousAttemptID, DispatchHash: id.Hash, TaskID: w.TaskID, AttemptID: w.AttemptID, Machine: w.Machine, Engine: kinds[w.Kind], RequestedModel: model, Effort: effort, WorkerName: w.Name})
 	return err
 }
 
@@ -123,7 +126,7 @@ func (s *Server) spawnReplay(out http.ResponseWriter, id spawnIdentity) bool {
 }
 
 func (sp *Super) recordAttemptAck(w *Worker, phase, state, pane, session string) error {
-	_, err := sp.ledger.RecordNodeReceipt("ack/"+w.AttemptID+"/"+phase+"/"+state, NodeReceipt{Phase: phase, TaskID: w.TaskID, AttemptID: w.AttemptID, AckState: state, PaneID: pane, NativeSessionID: session})
+	_, err := sp.ledger.RecordNodeReceipt("ack/"+w.AttemptID+"/"+phase+"/"+state, NodeReceipt{HandleID: w.HandleID, InstanceEpoch: epochText(w.Epoch), Phase: phase, TaskID: w.TaskID, AttemptID: w.AttemptID, AckState: state, PaneID: pane, NativeSessionID: session})
 	return err
 }
 
@@ -212,7 +215,7 @@ func (sp *Super) reconcileLaunches(ctx context.Context) {
 	sp.mu.Lock()
 	var pending []Worker
 	for _, w := range sp.st.Workers {
-		if (w.LaunchPending || w.DeliveryPending) && !w.Ended && !w.Stopped {
+		if w.Driver != appDriver && (w.LaunchPending || w.DeliveryPending) && !w.Ended && !w.Stopped {
 			pending = append(pending, *w)
 		}
 	}
@@ -339,7 +342,7 @@ func (sp *Super) bindExistingSessionLocked(w *Worker, goal, key string) error {
 	if err := sp.registerDispatch(&bound, id, w.Model, w.Effort); err != nil {
 		return err
 	}
-	if w.PaneID != "" {
+	if w.Driver == appDriver || w.PaneID != "" {
 		if err := sp.recordAttemptAck(&bound, "start", "confirmed", w.PaneID, w.Session); err != nil {
 			return err
 		}

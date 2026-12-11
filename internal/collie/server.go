@@ -26,6 +26,7 @@ import (
 )
 
 type Server struct {
+	engines *EngineManager
 	seen  seenPanes // panes you have opened here since they finished
 	herdr *Herdr
 	token string
@@ -172,6 +173,7 @@ func (s *Server) NodeRoutes() http.Handler {
 	s.machineRoutes(mux, func(h http.HandlerFunc) http.Handler { return h })
 	mux.HandleFunc("PUT /api/sidebar/sends/{id}", s.sidebarReceipt)
 	mux.HandleFunc("GET /api/sidebar/sends/{id}", s.sidebarReceipt)
+	s.engineRoutes(mux)
 	mux.HandleFunc("PUT /api/node/attempts/{id}/{op}", s.nodeAttempt)
 	mux.HandleFunc("GET /api/node/attempts/{id}/{op}", s.nodeAttempt)
 	mux.HandleFunc("POST /api/node/pane-context", s.handleNodePaneContext)

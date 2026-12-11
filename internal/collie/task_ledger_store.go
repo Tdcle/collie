@@ -41,9 +41,9 @@ func (l *TaskLedger) GetTask(id string) (Task, error) { return readTask(l.db, id
 
 func readAttempt(db ledgerReader, id string) (TaskAttempt, error) {
 	var a TaskAttempt
-	err := db.QueryRow(`SELECT rework_mode,previous_attempt_id,cwd,attempt_id,task_id,seq,machine,engine,requested_model,actual_model,effort,
+	err := db.QueryRow(`SELECT coalesce(nullif(driver,''),'legacy'),handle_id,CASE WHEN driver='app-server' THEN cast(instance_epoch AS INTEGER) ELSE 0 END,rework_mode,previous_attempt_id,cwd,attempt_id,task_id,seq,machine,engine,requested_model,actual_model,actual_effort,effort,
  worker_name,pane_id,native_session_id,instance_epoch,status,started_at,ended_at,ack_state FROM task_attempts WHERE attempt_id=?`, id).
-		Scan(&a.ReworkMode, &a.PreviousAttemptID, &a.Cwd, &a.AttemptID, &a.TaskID, &a.Seq, &a.Machine, &a.Engine, &a.RequestedModel, &a.ActualModel, &a.Effort, &a.WorkerName,
+		Scan(&a.Driver, &a.HandleID, &a.Epoch, &a.ReworkMode, &a.PreviousAttemptID, &a.Cwd, &a.AttemptID, &a.TaskID, &a.Seq, &a.Machine, &a.Engine, &a.RequestedModel, &a.ActualModel, &a.ActualEffort, &a.Effort, &a.WorkerName,
 			&a.PaneID, &a.NativeSessionID, &a.InstanceEpoch, &a.Status, &a.StartedAt, &a.EndedAt, &a.AckState)
 	return a, err
 }
@@ -52,9 +52,12 @@ func (l *TaskLedger) GetAttempt(id string) (TaskAttempt, error) { return readAtt
 func (l *TaskLedger) GetRequest(id string) (TaskRequest, error) {
 	var r TaskRequest
 	err := l.db.QueryRow(`SELECT request_id,task_id,attempt_id,kind,blocking,prompt,native_request_id,dialog_fingerprint,
- status,resolution,resolved_by,version,created_at,resolved_at FROM task_requests WHERE request_id=?`, id).
+ status,resolution,resolved_by,version,created_at,resolved_at,coalesce(i.epoch,0) FROM task_requests LEFT JOIN engine_inputs i USING(request_id) WHERE request_id=?`, id).
 		Scan(&r.RequestID, &r.TaskID, &r.AttemptID, &r.Kind, &r.Blocking, &r.Prompt, &r.NativeRequestID, &r.DialogFingerprint,
-			&r.Status, &r.Resolution, &r.ResolvedBy, &r.Version, &r.CreatedAt, &r.ResolvedAt)
+			&r.Status, &r.Resolution, &r.ResolvedBy, &r.Version, &r.CreatedAt, &r.ResolvedAt, &r.Epoch)
+	if err == nil && r.Epoch > 0 {
+		r.NativeID = json.RawMessage(r.NativeRequestID)
+	}
 	return r, err
 }
 

@@ -188,6 +188,9 @@ func loadState(db *sql.DB, home string) (*State, error) {
 	loadRows(db, `SELECT data FROM threads ORDER BY last_at DESC LIMIT 500`, func(t *Thread) { st.Threads[t.ID] = t })
 	startsChanged := false
 	loadWorker := func(w *Worker) {
+		if w.Driver == "" {
+			w.Driver = "legacy"
+		}
 		st.Workers[w.Name] = w
 		// v0.2.61 wrote Note only on failure. stop changed the status to gone
 		// but retained that diagnostic; a normal stop left Note empty.
@@ -209,7 +212,7 @@ func loadState(db *sql.DB, home string) (*State, error) {
 			result, detail = "failed", w.Note
 		case w.Status == "blocked":
 			result = "blocked"
-		case w.PaneID != "":
+		case w.PaneID != "" || w.Driver == appDriver && w.HandleID != "":
 			result = "started"
 		}
 		st.recordWorkerStart(w, result, detail)
