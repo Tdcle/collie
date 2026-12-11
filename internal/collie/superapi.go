@@ -475,6 +475,7 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 	if len(hint) > 0 {
 		text += "\n\n[One-off dispatch target selected in composer for this message (Tier 2): spawn with " + strings.Join(hint, " ") + " — unless the human's message text above explicitly targets a different computer or a project located on another computer (Tier 1), in which case follow that project/computer.]"
 	}
+	text += roleMentionHint(body.Text, sp.st.Settings.Roles)
 	t := sp.ingestLocked("chat", mainThread, "you", text, "", "", e.ID)
 	t.MemoryProject = body.ProjectID
 	for _, p := range matchedProjs {

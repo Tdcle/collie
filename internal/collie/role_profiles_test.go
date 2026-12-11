@@ -1,7 +1,9 @@
 package collie
 
 import (
+	"bufio"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -9,7 +11,101 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestChatRoleMentions(t *testing.T) {
+	f := newRuntimeFixture(t)
+	send := func(text string) string {
+		t.Helper()
+		f.post(t, "say", map[string]string{"text": text}, 200)
+		if got := f.sp.st.Entries[len(f.sp.st.Entries)-1].Text; got != text {
+			t.Fatalf("human entry = %q, want %q", got, text)
+		}
+		return f.sp.st.Triggers[len(f.sp.st.Triggers)-1].Text
+	}
+	if got := send("让@前端把UI改一下"); got != "让@前端把UI改一下" {
+		t.Fatalf("no configured roles: %q", got)
+	}
+	roles := []RoleProfile{
+		{Name: "前端", Kind: "agy", Machine: "wlc", Model: "example-model", Effort: "high", Note: "页面开发"},
+		{Name: "后端", Kind: "codex"}, {Name: "前端验收", Kind: "pi"}, {Name: "front", Kind: "agy"},
+	}
+	f.post(t, "settings", map[string]any{"settings": map[string]any{"roles": roles}}, 200)
+	const front = `- --role "前端" kind=agy model=example-model effort=high machine=wlc note="页面开发"`
+	const back = `- --role "后端" kind=codex machine=auto`
+	const english = `- --role "front" kind=agy machine=auto`
+	for _, tc := range []struct {
+		text, lines string
+	}{
+		{"让@前端把UI改一下", front},
+		{"@后端 @前端 @后端 一起看一下", back + "\n" + front},
+		{"让@前端验收看一下", `- --role "前端验收" kind=pi machine=auto`},
+		{"请@front看一下", english},
+		{"user@front.com 7@front", ""},
+		{"@frontend @Front @未知", ""},
+		{"user@front.com (@front)", english},
+		{"只看前端", ""},
+	} {
+		t.Run(tc.text, func(t *testing.T) {
+			want := tc.text
+			if tc.lines != "" {
+				want += "\n\n[Role profile matched from @mention (use `collie spawn --role <name>`):\n" + tc.lines + "]"
+			}
+			if got := send(tc.text); got != want {
+				t.Fatalf("router trigger = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestRoleSettingsBroadcastToBrowser(t *testing.T) {
+	f := newRuntimeFixture(t)
+	f.hub.sseTick = time.Hour // a settings save must wake the open stream
+	ts := httptest.NewServer(http.HandlerFunc(f.hub.streamState))
+	defer ts.Close()
+	client := ts.Client()
+	client.Timeout = 10 * time.Second
+	resp, err := client.Get(ts.URL + "/api/events?workers=index")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	stream := bufio.NewScanner(resp.Body)
+	checkNextSuper := func(want []RoleProfile) {
+		t.Helper()
+		for stream.Scan() {
+			if stream.Text() != "event: super" {
+				continue
+			}
+			if !stream.Scan() {
+				break
+			}
+			var v superView
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(stream.Text(), "data: ")), &v); err != nil {
+				t.Fatal(err)
+			}
+			if v.Roles == nil || !slices.Equal(v.Roles, want) {
+				t.Fatalf("SSE roles = %#v, want %#v", v.Roles, want)
+			}
+			return
+		}
+		t.Fatalf("waiting for super event: %v", stream.Err())
+	}
+	checkNextSuper([]RoleProfile{})
+	for _, roles := range [][]RoleProfile{{{Name: "前端", Kind: "agy"}}, {{Name: "后端", Kind: "codex"}}, {}} {
+		f.post(t, "settings", map[string]any{"settings": map[string]any{"roles": roles}}, 200)
+		checkNextSuper(roles)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", "/api/super?workers=index", nil)
+		req.Header.Set("Authorization", "Bearer fixture")
+		f.api.ServeHTTP(rec, req)
+		var v superView
+		if err := json.Unmarshal(rec.Body.Bytes(), &v); rec.Code != 200 || err != nil || v.Roles == nil || !slices.Equal(v.Roles, roles) {
+			t.Fatalf("snapshot roles = %#v, want %#v (HTTP %d, %v)", v.Roles, roles, rec.Code, err)
+		}
+	}
+}
 
 func roleTestCLI(t *testing.T, f *runtimeFixture) {
 	t.Helper()

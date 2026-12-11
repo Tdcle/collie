@@ -758,6 +758,7 @@ tidies memory/. Its journal is in dreams/.
   so it stays in their pending reminder; leave ` + "`--check`" + ` off for plain updates or closed items.
 - ` + "`{{BIN}} spawn [--role NAME] [--cwd DIR] [--machine M] [--kind K] [--model ID] [--effort E] [--arg FLAG]... [--thread T] [--name N] \"task brief\"`" + `
   Choose a profile from the roles section of {{BIN}} list. Explicit flags override its values. A matched project's machine takes precedence over the profile machine.
+  When the message includes ` + "`[Role profile matched from @mention...]`" + `, prefer the corresponding ` + "`--role`" + ` for each dispatch.
   requests a worker launch. Wait for the spawn result before announcing it. Starting or started only confirms launch progress. A queued brief still awaits delivery. Report an offline event on the original thread and check the existing worker after reconnect before retrying. Defaults: kind {{WKIND}}, cwd {{WCWD}}.
   ` + "`{{BIN}} list`" + ` shows connected computers, pinned ` + "`projects:`" + ` (name → computer, online status, agent, cwd), workers, threads and timers.
   Supply repeatable --criterion ID=check at dispatch. Workers can attach file or commit pointers with report --artifact URI.

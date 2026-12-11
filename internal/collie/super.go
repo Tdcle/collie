@@ -2172,17 +2172,8 @@ func (sp *Super) List() string {
 		b.WriteString("  (none)\n")
 	}
 	for _, r := range sp.st.Settings.Roles {
-		fmt.Fprintf(&b, "  %q kind=%s", r.Name, r.Kind)
-		if r.Model != "" {
-			fmt.Fprintf(&b, " model=%s", r.Model)
-		}
-		if r.Effort != "" {
-			fmt.Fprintf(&b, " effort=%s", r.Effort)
-		}
-		fmt.Fprintf(&b, " machine=%s", firstNonEmpty(r.Machine, "auto"))
-		if r.Note != "" {
-			fmt.Fprintf(&b, " note=%q", r.Note)
-		}
+		fmt.Fprintf(&b, "  %q ", r.Name)
+		r.writeDetails(&b)
 		b.WriteByte('\n')
 	}
 	b.WriteString("workers:\n")
