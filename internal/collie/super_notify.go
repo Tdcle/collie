@@ -255,6 +255,9 @@ func (sp *Super) historicalWorkerLocked(e *Entry, thread string) string {
 			if w == nil || normalizeThreadID(t.Thread) != normalizeThreadID(thread) || normalizeThreadID(w.Thread) != normalizeThreadID(thread) {
 				continue
 			}
+			if e.Re != nil && e.Re.Worker != "" && e.Re.Worker != w.Name {
+				continue
+			}
 			if t.SourceAttemptID != "" && w.AttemptID != t.SourceAttemptID {
 				continue
 			}
@@ -329,6 +332,34 @@ func (sp *Super) quoteLocked(id string) *Quote {
 		return &Quote{Worker: w.Name, Who: w.Name, Text: w.Task}
 	}
 	return nil
+}
+
+// The selection is presentation data. Only an existing entry authorizes a
+// quote, and the entry ID continues to determine pending-card ownership.
+func (q *Quote) selectExcerpt(text string) {
+	if q == nil || q.Entry == "" {
+		return
+	}
+	selected := []rune(strings.TrimSpace(strings.ReplaceAll(text, "\r\n", "\n")))
+	if len(selected) == 0 {
+		return
+	}
+	q.Text = string(selected[:min(len(selected), 300)])
+	q.Excerpt = true
+}
+
+func (q *Quote) promptContext() string {
+	source := "what you said earlier"
+	if q.Who == "你" {
+		source = "what the human said earlier"
+	}
+	body := q.Text
+	if q.Excerpt {
+		source = "an excerpt from " + source
+	} else {
+		body = clip(body, 300)
+	}
+	return "[In reply to " + source + ": \"" + body + "\"]"
 }
 
 func (sp *Super) collieQuoteLocked(id string) *Quote {

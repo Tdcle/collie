@@ -512,6 +512,10 @@ func (sp *Super) Reply(thread, text, reID string, options []string, check bool) 
 }
 
 func (sp *Super) ReplyWithInterim(thread, text, reID string, options []string, check, interim bool) (*Entry, string) {
+	return sp.replyWithQuote(thread, text, reID, "", options, check, interim)
+}
+
+func (sp *Super) replyWithQuote(thread, text, reID, excerpt string, options []string, check, interim bool) (*Entry, string) {
 	text = strings.TrimSpace(text)
 	if thread == "" {
 		thread = mainThread
@@ -522,6 +526,7 @@ func (sp *Super) ReplyWithInterim(thread, text, reID string, options []string, c
 	re := sp.quoteLocked(reID)
 	if re != nil && re.Entry != "" {
 		re.Worker = sp.historicalWorkerLocked(sp.historyEntryLocked(re.Entry), thread)
+		re.selectExcerpt(excerpt)
 	}
 	e := sp.addEntryFullLocked("collie", thread, text, "", "", re, opts, check && len(opts) == 0)
 	if interim && len(opts) == 0 && !e.Check {

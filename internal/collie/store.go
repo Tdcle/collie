@@ -140,6 +140,7 @@ type Entry struct {
 
 // A Quote is what a reply answers: a message of yours, a worker's work, a timer.
 type Quote struct {
+	Excerpt bool `json:"excerpt,omitempty"` // Text contains a selection from the referenced entry
 	Entry  string `json:"entry,omitempty"`  // your message it answers
 	Worker string `json:"worker,omitempty"` // or the worker it is about
 	Who    string `json:"who"`              // 你 | the worker's name | 定时

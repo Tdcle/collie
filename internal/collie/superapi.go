@@ -336,14 +336,15 @@ func (s *Server) superEvents(w http.ResponseWriter, r *http.Request) {
 func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ProjectID string `json:"project_id"`
-		ClientID string `json:"client_id"`
-		Text     string `json:"text"`
-		Machine  string `json:"machine"`  // one-off dispatch computer override; "" = auto
-		Kind     string `json:"kind"`     // one-off dispatch agent override; "" = auto
-		Model    string `json:"model"`    // one-off dispatch model override; "" = auto
-		Effort   string `json:"effort"`   // one-off dispatch effort override; "" = auto
-		Override bool   `json:"override"` // true when selected via one-off composer bar
-		Re       string `json:"re"`       // a message of Collie's this answers
+		ClientID  string `json:"client_id"`
+		Text      string `json:"text"`
+		Machine   string `json:"machine"`  // one-off dispatch computer override; "" = auto
+		Kind      string `json:"kind"`     // one-off dispatch agent override; "" = auto
+		Model     string `json:"model"`    // one-off dispatch model override; "" = auto
+		Effort    string `json:"effort"`   // one-off dispatch effort override; "" = auto
+		Override  bool   `json:"override"` // true when selected via one-off composer bar
+		Re        string `json:"re"`       // original chat entry ID
+		QuoteText string `json:"quote_text"`
 	}
 	if !decode(w, r, &body) || strings.TrimSpace(body.Text) == "" {
 		if strings.TrimSpace(body.Text) == "" {
@@ -396,13 +397,14 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	re := sp.collieQuoteLocked(body.Re)
+	re.selectExcerpt(body.QuoteText)
 	e := sp.addEntryReLocked("user", mainThread, body.Text, "", "", re)
 	e.ProjectID = body.ProjectID
 	e.ClientID = body.ClientID
 	sp.resolvePendingOnUserMessageLocked(e)
 	text := body.Text
 	if re != nil { // which of your messages they mean: Collie need not guess
-		text = "[In reply to what you said earlier: \"" + clip(re.Text, 300) + "\"]\n" + text
+		text = re.promptContext() + "\n" + text
 	}
 	rawMachine := strings.TrimSpace(body.Machine)
 	if rawMachine == "auto" {
@@ -480,12 +482,13 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) superReply(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Text    string   `json:"text"`
-		Thread  string   `json:"thread"`
-		Re      string   `json:"re"`
-		Options []string `json:"options"`
-		Check   bool     `json:"check"`
-		Interim bool     `json:"interim"`
+		Text      string   `json:"text"`
+		Thread    string   `json:"thread"`
+		Re        string   `json:"re"`
+		QuoteText string   `json:"quote_text"`
+		Options   []string `json:"options"`
+		Check     bool     `json:"check"`
+		Interim   bool     `json:"interim"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -494,7 +497,7 @@ func (s *Server) superReply(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "empty reply"})
 		return
 	}
-	e, warn := s.sup.ReplyWithInterim(body.Thread, body.Text, body.Re, body.Options, body.Check, body.Interim)
+	e, warn := s.sup.replyWithQuote(body.Thread, body.Text, body.Re, body.QuoteText, body.Options, body.Check, body.Interim)
 	res := map[string]any{"ok": true, "entry": e.ID}
 	if warn != "" {
 		res["warning"] = warn
