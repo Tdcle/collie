@@ -28,6 +28,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api := func(pattern string, h http.HandlerFunc) { mux.Handle(pattern, s.auth(h)) }
 	api("GET /api/super", s.superSnapshot)
 	api("GET /api/super/events", s.superEvents)
+	api("GET /api/super/worker/{name}", s.superWorkerDetail)
 	api("GET /api/super/eval", s.superEval)
 	api("GET /api/super/project-memory/search", s.memorySearch)
 	api("GET /api/super/project-memory/show", s.memoryShow)
@@ -249,8 +250,51 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 	return v
 }
 
+func (v *superView) indexEndedWorkers() {
+	for i, worker := range v.Workers {
+		if worker.Ended {
+			index := *worker
+			index.Task, index.LastReport, index.LastError, index.Note = "", "", "", ""
+			index.DetailPending = true
+			v.Workers[i] = &index
+		}
+	}
+}
+
+func (s *Server) superWorkerDetail(w http.ResponseWriter, r *http.Request) {
+	sp := s.sup
+	name := r.PathValue("name")
+	sp.mu.Lock()
+	if worker := sp.st.Workers[name]; worker != nil {
+		cp := *worker
+		sp.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"worker": cp})
+		return
+	}
+	sp.mu.Unlock()
+	var raw []byte
+	err := sp.db.QueryRowContext(r.Context(), "SELECT data FROM workers WHERE name=?", name).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"worker": json.RawMessage(raw)})
+}
+
+func (s *Server) snapshotForRequest(r *http.Request) superView {
+	v := s.superState(r.Context())
+	if r.URL.Query().Get("workers") == "index" {
+		v.indexEndedWorkers()
+	}
+	return v
+}
+
 func (s *Server) superSnapshot(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, s.superState(r.Context()))
+	writeJSON(w, 200, s.snapshotForRequest(r))
 }
 
 func (s *Server) superEvents(w http.ResponseWriter, r *http.Request) {
@@ -267,7 +311,7 @@ func (s *Server) superEvents(w http.ResponseWriter, r *http.Request) {
 	defer tick.Stop()
 	beat := time.Now()
 	for {
-		b, _ := json.Marshal(s.superState(r.Context()))
+		b, _ := json.Marshal(s.snapshotForRequest(r))
 		if string(b) != last {
 			last = string(b)
 			if sse.send("super", b) != nil {

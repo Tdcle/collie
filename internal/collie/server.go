@@ -451,6 +451,7 @@ func (s *Server) getState(w http.ResponseWriter, r *http.Request) {
 }
 
 type sseClient struct {
+	indexWorkers bool
 	mu           sync.Mutex
 	pendingSuper []byte
 	pendingState []byte
@@ -490,6 +491,7 @@ type stateBroadcaster struct {
 	clients   map[*sseClient]bool
 	running   bool
 	cancel    context.CancelFunc
+	lastIndex []byte
 	lastSuper []byte
 	lastState []byte
 }
@@ -511,12 +513,18 @@ func (s *Server) stateHub() *stateBroadcaster {
 	return s.sseHub
 }
 
-func (b *stateBroadcaster) subscribe() (*sseClient, func()) {
-	c := &sseClient{notify: make(chan struct{}, 1)}
+func (b *stateBroadcaster) subscribe() (*sseClient, func()) { return b.subscribeWorkers(false) }
+
+func (b *stateBroadcaster) subscribeWorkers(index bool) (*sseClient, func()) {
+	c := &sseClient{indexWorkers: index, notify: make(chan struct{}, 1)}
 	b.mu.Lock()
 	b.clients[c] = true
-	if len(b.lastSuper) > 0 {
-		c.push("super", b.lastSuper)
+	cache := b.lastSuper
+	if index {
+		cache = b.lastIndex
+	}
+	if len(cache) > 0 {
+		c.push("super", cache)
 	}
 	if len(b.lastState) > 0 {
 		c.push("state", b.lastState)
@@ -540,6 +548,7 @@ func (b *stateBroadcaster) unsubscribe(c *sseClient) {
 		b.running = false
 		b.cancel = nil
 		b.lastSuper = nil
+		b.lastIndex = nil
 		b.lastState = nil
 	}
 	b.mu.Unlock()
@@ -590,8 +599,33 @@ func (b *stateBroadcaster) sample(ctx context.Context) {
 		if hasAgents {
 			live = b.s.sup.liveSnapshotFromList(agents, evidence).live
 		}
-		if raw, err := json.Marshal(b.s.superStateWithLive(live)); err == nil {
-			b.broadcast(ctx, "super", raw)
+		view := b.s.superStateWithLive(live)
+		b.mu.Lock()
+		var full, index bool
+		for c := range b.clients {
+			if c.indexWorkers {
+				index = true
+			} else {
+				full = true
+			}
+		}
+		if !full {
+			b.lastSuper = nil
+		}
+		if !index {
+			b.lastIndex = nil
+		}
+		b.mu.Unlock()
+		if full {
+			if raw, err := json.Marshal(view); err == nil {
+				b.broadcast(ctx, "super", raw)
+			}
+		}
+		if index {
+			view.indexEndedWorkers()
+			if raw, err := json.Marshal(view); err == nil {
+				b.broadcast(ctx, "super-index", raw)
+			}
 		}
 	}
 	if b.s.herdr != nil {
@@ -607,7 +641,12 @@ func (b *stateBroadcaster) broadcast(ctx context.Context, event string, data []b
 	if ctx.Err() != nil || !b.running {
 		return
 	}
-	if event == "super" {
+	if event == "super-index" {
+		if bytes.Equal(b.lastIndex, data) {
+			return
+		}
+		b.lastIndex = data
+	} else if event == "super" {
 		if bytes.Equal(b.lastSuper, data) {
 			return
 		}
@@ -619,7 +658,13 @@ func (b *stateBroadcaster) broadcast(ctx context.Context, event string, data []b
 		b.lastState = data
 	}
 	for c := range b.clients {
-		c.push(event, data)
+		if event == "super-index" {
+			if c.indexWorkers {
+				c.push("super", data)
+			}
+		} else if event != "super" || !c.indexWorkers {
+			c.push(event, data)
+		}
 	}
 }
 
@@ -633,7 +678,7 @@ func (s *Server) streamState(w http.ResponseWriter, r *http.Request) {
 	}
 	s.activeSSE.Add(1)
 	defer s.activeSSE.Add(-1)
-	client, unsub := s.stateHub().subscribe()
+	client, unsub := s.stateHub().subscribeWorkers(r.URL.Query().Get("workers") == "index")
 	defer unsub()
 
 	beat := time.NewTicker(15 * time.Second)

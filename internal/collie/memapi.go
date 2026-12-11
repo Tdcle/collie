@@ -63,6 +63,7 @@ func (s *Server) writableMemoryRel(w http.ResponseWriter, rel string) bool {
 // Collie's memory files, readable and editable from the web UI.
 
 type memFile struct {
+	Path string    `json:"path,omitempty"`
 	Name string    `json:"name"`
 	Text string    `json:"text"`
 	Size int64     `json:"size"`
@@ -71,16 +72,27 @@ type memFile struct {
 	Legacy bool `json:"legacy,omitempty"`
 }
 
-func readMemFile(path string) *memFile {
+func readMemFile(path string, meta bool) *memFile {
 	fi, err := os.Stat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		return nil
+	}
+	if meta {
+		return &memFile{Name: filepath.Base(path), Size: fi.Size(), Mod: fi.ModTime()}
+	}
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil
 	}
-	b, _ := os.ReadFile(path)
 	return &memFile{Name: filepath.Base(path), Text: string(b), Size: fi.Size(), Mod: fi.ModTime()}
 }
 
 func (s *Server) superMemory(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Has("file") {
+		s.serveMemoryDetail(w, r)
+		return
+	}
+	meta := r.URL.Query().Get("meta") == "1"
 	sp := s.sup
 	dir := sp.routerDir()
 	memDir := sp.memDir()
@@ -105,8 +117,8 @@ func (s *Server) superMemory(w http.ResponseWriter, r *http.Request) {
 	}
 	out := map[string]any{
 		"dir":           s.tilde(dir),
-		"files":         sp.memFiles(),
-		"skills":        sp.listSkills(),
+		"files":         sp.memFiles(meta),
+		"skills":        sp.panelSkills(meta),
 		"loaded":        sp.loadedSize(),
 		"up_front":      sp.upFrontSize(),
 		"messages_size": msgBytes,
@@ -137,10 +149,16 @@ func (s *Server) superMemory(w http.ResponseWriter, r *http.Request) {
 			m = m[:30]
 		}
 		for _, p := range m {
-			if f := readMemFile(p); f != nil {
+			if f := readMemFile(p, meta); f != nil {
+				if meta {
+					f.Path = "dreams/" + f.Name
+				}
 				dreams = append(dreams, f)
 			}
 		}
+	}
+	if meta {
+		out["meta_mode"] = true
 	}
 	out["dreams"] = dreams
 	writeJSON(w, 200, out)

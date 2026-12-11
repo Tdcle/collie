@@ -34,6 +34,7 @@ const (
 var skillSlugRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
 type collieSkill struct {
+	Path        string    `json:"path,omitempty"`
 	Slug        string    `json:"slug"`
 	Scope       string    `json:"scope"` // "shared" | "router"
 	Name        string    `json:"name"`
@@ -262,11 +263,18 @@ func normalizeRouterSkills(routerDir string) {
 	}
 }
 
-func readSkillEntry(dir, slug, scope string) *collieSkill {
+func readSkillEntry(dir, slug, scope string, meta bool) *collieSkill {
 	mdPath := filepath.Join(dir, "SKILL.md")
 	fi, err := os.Stat(mdPath)
 	if err != nil || fi.IsDir() {
 		return nil
+	}
+	if meta {
+		p := "skills/" + slug + "/SKILL.md"
+		if scope == "router" {
+			p = ".agents/" + p
+		}
+		return &collieSkill{Slug: slug, Scope: scope, Name: slug, Size: fi.Size(), Mod: fi.ModTime(), Path: p}
 	}
 	b, err := os.ReadFile(mdPath)
 	if err != nil {
@@ -304,9 +312,13 @@ func readSkillEntry(dir, slug, scope string) *collieSkill {
 	}
 }
 
-func (sp *Super) listSkills() []*collieSkill {
+func (sp *Super) listSkills() []*collieSkill { return sp.panelSkills(false) }
+
+func (sp *Super) panelSkills(meta bool) []*collieSkill {
 	rdir := sp.routerDir()
-	normalizeRouterSkills(rdir)
+	if !meta {
+		normalizeRouterSkills(rdir)
+	}
 	out := []*collieSkill{}
 	seen := map[string]bool{}
 
@@ -316,7 +328,7 @@ func (sp *Super) listSkills() []*collieSkill {
 			if !e.IsDir() || !validSkillSlug(e.Name()) {
 				continue
 			}
-			if sk := readSkillEntry(filepath.Join(sharedRoot, e.Name()), e.Name(), "shared"); sk != nil {
+			if sk := readSkillEntry(filepath.Join(sharedRoot, e.Name()), e.Name(), "shared", meta); sk != nil {
 				out = append(out, sk)
 				seen[e.Name()] = true
 			}
@@ -332,7 +344,7 @@ func (sp *Super) listSkills() []*collieSkill {
 			if isMirroredSkillDir(adir) {
 				continue
 			}
-			if sk := readSkillEntry(adir, e.Name(), "router"); sk != nil {
+			if sk := readSkillEntry(adir, e.Name(), "router", meta); sk != nil {
 				out = append(out, sk)
 				seen[e.Name()] = true
 			}

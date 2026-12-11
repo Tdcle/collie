@@ -209,23 +209,29 @@ func (sp *Super) sessionStart() string {
 }
 
 // memFiles lists the memory directory for the web UI (relative paths).
-func (sp *Super) memFiles() []*memFile {
+func (sp *Super) memFiles(meta bool) []*memFile {
 	var out []*memFile
 	root := sp.memDir()
 	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(p, ".md") {
 			return nil
 		}
-		if f := readMemFile(p); f != nil {
+		if f := readMemFile(p, meta); f != nil {
 			rel, _ := filepath.Rel(root, p)
 			f.Name = filepath.ToSlash(rel)
+			if meta {
+				f.Path = "memory/" + f.Name
+			}
 			out = append(out, f)
 		}
 		return nil
 	})
 	for _, name := range []string{"memory.md", "memory-archive.md"} {
-		if f := readMemFile(filepath.Join(sp.routerDir(), name)); f != nil {
+		if f := readMemFile(filepath.Join(sp.routerDir(), name), meta); f != nil {
 			f.Name, f.Legacy = name, true
+			if meta {
+				f.Path = name
+			}
 			out = append(out, f)
 		}
 	}

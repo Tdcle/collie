@@ -43,6 +43,7 @@ type Thread struct {
 }
 
 type Worker struct {
+	DetailPending bool `json:"detail_pending,omitempty"` // set only in lightweight snapshots
 	OriginEntry string `json:"origin_entry,omitempty"`
 	ReworkMode     string `json:"rework_mode,omitempty"`
 	ReviewOfTaskID string `json:"review_of_task_id,omitempty"`
