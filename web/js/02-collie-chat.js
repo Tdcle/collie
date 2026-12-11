@@ -964,7 +964,7 @@
     renderRouterModel(r);
     $$('[data-act="pause"]').forEach((b) => b.textContent = sup.paused ? "恢复投递" : "暂停投递");
 
-    const active = sup.workers.filter((w) => !w.ended);
+    const active = sup.workers.filter(workerActive);
     if (view === "collie") renderTarget();
     const multiM = runnableMachines().length > 1 || (state.machines || []).some((m) => !m.local);
     const crewHTML = active.length ? `<span class="crew-label">执行中</span>` + active.map((w) => {

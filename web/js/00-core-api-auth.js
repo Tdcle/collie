@@ -632,12 +632,40 @@
     s.entries ||= []; s.workers ||= []; s.pending ||= []; s.roles = Array.isArray(s.roles) ? s.roles : []; s.router ||= { status: "asleep" };
     return s;
   }
-  const isWorker = (name) => sup.workers.some((w) => w.name === name && !w.ended);
+  const workerActive = (w) => Boolean(w && !w.ended && !w.stopped);
+  const isStructuredWorker = (w) => Boolean(w && w.driver && w.driver !== "legacy");
+  const workerExtId = (w) => {
+    if (!w || !w.session) return "";
+    const prefix = w.driver === "acp" ? "ag-cli-" : w.driver === "rpc" ? "pi-cli-" : "cx-";
+    const local = prefix + w.session;
+    return w.machine ? `${local}@${w.machine}` : local;
+  };
+  function workerMatchesExt(w, e) {
+    if (!w || !e) return false;
+    if ((w.machine || "") !== (e.machine || "")) return false;
+    const wck = canonSessKey(w.kind, w.machine, w.session);
+    const eck = canonSessKey(e.kind, e.machine, e.session);
+    if (wck && eck && wck === eck) return true;
+    const wxid = workerExtId(w);
+    if (wxid && e.id === wxid) return true;
+    if (w.handle_id && (e.id === w.handle_id || e.session === w.handle_id || e.handle_id === w.handle_id)) return true;
+    if (w.name && (!w.kind || !e.kind || normSessKind(w.kind) === normSessKind(e.kind)) && (e.name === w.name || e.title === w.name)) return true;
+    return false;
+  }
+  const isWorker = (name) => sup.workers.some((w) => w.name === name && workerActive(w));
   const paneOf = (name) => state.agents.find((a) => a.name === name)?.pane_id;
   // A worker's status as the sidebar shows it (which knows when it waits on
   // background work), else as Collie last saw it.
-  const workerStatus = (w) => (!w.ended && w.machine_offline && "offline") || (!w.ended && state.agents.find((a) => a.name === w.name)?.status) || w.status;
-  const workerBusy = (w) => !w.ended && ["working", "starting", "waiting"].includes(workerStatus(w));
+  const workerStatus = (w) => {
+    if (!w) return "";
+    if (workerActive(w) && w.machine_offline) return "offline";
+    if (workerActive(w) && (!isStructuredWorker(w) || w.pane_id)) {
+      const a = state.agents.find((x) => (w.pane_id && x.pane_id === w.pane_id) || (x.name === w.name && (x.machine || "") === (w.machine || "")));
+      if (a?.status) return a.status;
+    }
+    return w.status;
+  };
+  const workerBusy = (w) => workerActive(w) && ["working", "starting", "waiting"].includes(workerStatus(w));
   const find = (id) => state.agents.find((a) => a.pane_id === id) || state.shells.find((a) => a.pane_id === id);
   // What to call an agent: the session's own title; a handle like "agy-1" says
   // nothing, so until there's a title use the folder it works in.

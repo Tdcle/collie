@@ -3836,4 +3836,276 @@ async function runRoleMentionAutocompleteTests() {
 
 await runRoleMentionAutocompleteTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip).");
+// 13. Sidebar count & list alignment for pane-less structured workers (ACP/Codex/Pi), stopped exclusion,
+//     stale non-running pane replacement, machine dropdown countFor, and blockedAll deduplication.
+async function runSidebarStructuredWorkerAlignmentTests() {
+  const els = new Map();
+  const docListeners = new Map();
+  let sseSuperHandler = null;
+  let sseStateHandler = null;
+  let extSessions = [];
+  let stateAgents = [];
+
+  const makeEl = (id = "") => {
+    const classes = new Set();
+    const el = {
+      id, tagName: id === "#side-machine-sel" ? "SELECT" : "DIV",
+      hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false,
+      dataset: {}, style: { setProperty() {} },
+      classList: {
+        add(...xs) { xs.forEach((x) => classes.add(x)); },
+        remove(...xs) { xs.forEach((x) => classes.delete(x)); },
+        toggle(x, f) { if (f === undefined) { classes.has(x) ? classes.delete(x) : classes.add(x); } else if (f) classes.add(x); else classes.delete(x); },
+        contains(x) { return classes.has(x); },
+      },
+      children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 0, clientHeight: 600, offsetWidth: 260,
+      selectedOptions: [],
+      addEventListener() {}, removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+      setAttribute() {}, removeAttribute() {}, focus() {}, select() {}, click() {}, scrollTo() {},
+      getBoundingClientRect() { return { left: 0, top: 0, right: 900, bottom: 40, width: 80, height: 32 }; },
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      closest: () => null,
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+    };
+    el.parentElement = el;
+    el.parentNode = el;
+    return el;
+  };
+  const getEl = (s) => {
+    if (!els.has(s)) els.set(s, makeEl(s));
+    return els.get(s);
+  };
+
+  const now = new Date().toISOString();
+  const activeWorker = {
+    name: "acp-fix",
+    driver: "acp",
+    kind: "agy",
+    machine: "win",
+    cwd: "C:\\repo\\collie",
+    task: "修复侧栏口径分裂",
+    status: "working",
+    session: "sess-acp-1",
+    handle_id: "hdl-acp-1",
+    created_at: now,
+    ended: false,
+    stopped: false,
+  };
+  const stoppedWorker = {
+    name: "stopped-legacy",
+    driver: "acp",
+    kind: "agy",
+    machine: "win",
+    cwd: "C:\\repo\\collie",
+    task: "已停止任务",
+    status: "working",
+    session: "sess-stopped-1",
+    handle_id: "hdl-stopped-1",
+    created_at: now,
+    ended: false,
+    stopped: true,
+  };
+
+  const ctx = {
+    console,
+    setTimeout: (fn) => { Promise.resolve().then(fn); return 1; },
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    cancelAnimationFrame() {},
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
+    innerWidth: 1280, innerHeight: 800, isSecureContext: true,
+    navigator: { platform: "Win32", userAgent: "Chrome/130", clipboard: { writeText: async () => {} } },
+    localStorage: { getItem: () => null, setItem() {} },
+    location: {
+      href: "https://101.200.80.58/#/collie",
+      origin: "https://101.200.80.58",
+      pathname: "/",
+      search: "",
+      hash: "#/collie",
+      hostname: "101.200.80.58",
+      protocol: "https:",
+      replace(h) { this.hash = h; },
+      reload() {},
+    },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    MutationObserver: class { observe() {} },
+    EventSource: class {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSED = 2;
+      constructor() { this.readyState = 1; }
+      addEventListener(name, fn) {
+        if (name === "super") sseSuperHandler = fn;
+        if (name === "state") sseStateHandler = fn;
+      }
+      close() { this.readyState = 2; }
+    },
+    Event: class { constructor(t) { this.type = t; } },
+    dispatchEvent() {},
+    addEventListener() {},
+    document: {
+      hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null,
+      hasFocus: () => true,
+      getElementById: (id) => getEl("#" + id),
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      createElement: (t) => makeEl(t),
+      addEventListener(ev, fn) {
+        if (!docListeners.has(ev)) docListeners.set(ev, []);
+        docListeners.get(ev).push(fn);
+      },
+    },
+    fetch: async (u) => {
+      const url = String(u);
+      if (url.includes("/api/session")) {
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true }) };
+      }
+      if (url.includes("/api/super")) {
+        return {
+          ok: true, status: 200, headers: { get: () => "" },
+          json: async () => ({
+            router: { alive: true, status: "idle", kind: "codex", machine: "win" },
+            entries: [],
+            workers: [activeWorker, stoppedWorker],
+            pending: [],
+            roles: [],
+          }),
+        };
+      }
+      if (url.includes("/api/external")) {
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ sessions: extSessions, hash: String(extSessions.length) }) };
+      }
+      return {
+        ok: true, status: 200, headers: { get: () => "" },
+        json: async () => ({
+          ok: true,
+          machines: [
+            { id: "mac", name: "Mac", os: "darwin/arm64", home: "/Users/dev", local: false, online: true, agents: ["codex", "agy"] },
+            { id: "win", name: "Win", os: "windows", home: "C:\\Users\\26422", local: false, online: true, agents: ["codex", "agy"] },
+          ],
+          agents: stateAgents,
+          shells: [], projects: [], sessions: [], hubs: [], results: [], session_meta: {},
+        }),
+      };
+    },
+  };
+  ctx.window = ctx;
+  ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+  vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+  vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+  vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+  const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
+  const appJS = '/* Collie */\n(() => {\n  "use strict";\n'
+    + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
+    + "})();\n";
+  vm.runInContext(appJS, ctx, { filename: "web/app.js" });
+  await new Promise((r) => setTimeout(r, 80));
+
+  // 13a. Before /api/external returns the ACP worker:
+  //      top shows "1 个任务在跑", running badge is "1", sidebar renders exactly 1 row (acp-fix), stopped worker excluded.
+  assert(getEl("#nav-collie-sub").textContent.includes("1 个任务在跑"),
+    `Expected #nav-collie-sub to show '1 个任务在跑' (excluding stopped worker), got: ${getEl("#nav-collie-sub").textContent}`);
+  assert.equal(String(getEl("#sf-running-cnt").textContent), "1",
+    "Expected #sf-running-cnt badge to be '1' for active pane-less ACP worker before ext returns");
+  const listBeforeExt = getEl("#session-list").innerHTML;
+  assert.equal((listBeforeExt.match(/<li class="s-li/g) || []).length, 1,
+    `Expected exactly 1 sidebar row before ext returns, got HTML: ${listBeforeExt}`);
+  assert(listBeforeExt.includes("acp-fix") && listBeforeExt.includes("#/x/ag-cli-sess-acp-1%40win"),
+    "Expected pane-less ACP worker row to render with clickable #/x/ conversation link");
+  assert(!listBeforeExt.includes("stopped-legacy"),
+    "Expected w.stopped=true worker to be excluded from sidebar list");
+  assert(getEl("#side-machine-sel").innerHTML.includes("全部电脑 (1)") && getEl("#side-machine-sel").innerHTML.includes("Win (1)"),
+    `Expected machine filter countFor to include pane-less ACP worker once, got: ${getEl("#side-machine-sel").innerHTML}`);
+
+  // 13b. After /api/external returns the ACP worker AND a stale non-running pane in state.agents shares the same session:
+  //      running ext must replace the stale idle pane (not be swallowed), and sup.workers fallback must NOT duplicate it.
+  stateAgents = [{
+    pane_id: "p-stale-1",
+    name: "old-acp",
+    kind: "agy",
+    machine: "win",
+    session: "sess-acp-1",
+    cwd: "C:\\repo\\collie",
+    status: "idle",
+    is_agent: true,
+  }];
+  extSessions = [{
+    id: "ag-cli-sess-acp-1@win",
+    kind: "agy",
+    machine: "win",
+    session: "sess-acp-1",
+    title: "acp-fix",
+    cwd: "C:\\repo\\collie",
+    live: true,
+    status: "working",
+    can_send: true,
+    started: now,
+    updated: now,
+  }];
+  sseStateHandler({
+    data: JSON.stringify({
+      ok: true,
+      machines: [
+        { id: "mac", name: "Mac", os: "darwin/arm64", home: "/Users/dev", local: false, online: true, agents: ["codex", "agy"] },
+        { id: "win", name: "Win", os: "windows", home: "C:\\Users\\26422", local: false, online: true, agents: ["codex", "agy"] },
+      ],
+      agents: stateAgents,
+      shells: [], projects: [], sessions: [], hubs: [], results: [], session_meta: {},
+    }),
+  });
+  for (const fn of (docListeners.get("visibilitychange") || [])) fn();
+  await new Promise((r) => setTimeout(r, 60));
+
+  assert(getEl("#nav-collie-sub").textContent.includes("1 个任务在跑"),
+    `Expected #nav-collie-sub to stay '1 个任务在跑' after ext returns, got: ${getEl("#nav-collie-sub").textContent}`);
+  assert.equal(String(getEl("#sf-running-cnt").textContent), "1",
+    "Expected #sf-running-cnt badge to remain '1' (stale idle pane must NOT swallow running ext)");
+  const listAfterExt = getEl("#session-list").innerHTML;
+  assert.equal((listAfterExt.match(/<li class="s-li/g) || []).length, 1,
+    `Expected exactly 1 sidebar row after ext returns (no duplicate), got HTML: ${listAfterExt}`);
+  assert(listAfterExt.includes("#/x/ag-cli-sess-acp-1%40win") && listAfterExt.includes("dot working"),
+    "Expected running ext entry to be rendered with #/x/ link and working dot");
+
+  // 13c. Pane-less blocked structured worker counts in blockedAll (document.title) and #sf-blocked-cnt without double-counting
+  extSessions = [];
+  stateAgents = [];
+  sseStateHandler({
+    data: JSON.stringify({
+      ok: true,
+      machines: [
+        { id: "mac", name: "Mac", os: "darwin/arm64", home: "/Users/dev", local: false, online: true, agents: ["codex", "agy"] },
+        { id: "win", name: "Win", os: "windows", home: "C:\\Users\\26422", local: false, online: true, agents: ["codex", "agy"] },
+      ],
+      agents: [],
+      shells: [], projects: [], sessions: [], hubs: [], results: [], session_meta: {},
+    }),
+  });
+  for (const fn of (docListeners.get("visibilitychange") || [])) fn();
+  await new Promise((r) => setTimeout(r, 40));
+  sseSuperHandler({
+    data: JSON.stringify({
+      router: { alive: true, status: "idle", kind: "codex", machine: "win" },
+      entries: [],
+      workers: [{ ...activeWorker, status: "blocked" }, { ...stoppedWorker, status: "blocked" }],
+      pending: [],
+      roles: [],
+    }),
+  });
+  assert.equal(ctx.document.title, "(1) Collie",
+    `Expected document.title to reflect 1 blocked pane-less worker (excluding stopped), got: ${ctx.document.title}`);
+  assert.equal(String(getEl("#sf-blocked-cnt").textContent), "1",
+    "Expected #sf-blocked-cnt to be '1' for blocked pane-less structured worker");
+  assert.equal(String(getEl("#sf-running-cnt").textContent), "",
+    "Expected #sf-running-cnt to be empty when worker is blocked");
+}
+
+await runSidebarStructuredWorkerAlignmentTests();
+
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip).");

@@ -330,8 +330,15 @@
       if (ck) extTimeMap.set(ck, +new Date(e.updated || e.started) || 0);
     }
 
-    const seenKeys = new Set();
+    const seenKeyItem = new Map();
     const pool = [];
+    const agentItems = [];
+    const seenExtItems = [];
+    const replaceInPool = (prev, next) => {
+      const idx = pool.indexOf(prev);
+      if (idx >= 0) pool[idx] = next;
+      else pool.push(next);
+    };
 
     for (const a of state.agents) {
       if (a.name === ROUTER && a.status !== "blocked") continue;
@@ -339,16 +346,15 @@
       const meta = getSessMeta(a.kind, a.machine, a.session, "p:" + a.pane_id);
       if (meta?.deleted) continue;
       const ck = canonSessKey(a.kind, a.machine, a.session);
-      if (ck) seenKeys.add(ck);
       const isBlocked = a.status === "blocked";
       const isRunning = isActivelyRunning(a.status);
       const groupRank = isBlocked ? 0 : isRunning ? 1 : a.status === "failed" ? 2 : 3;
-      const wLive = sup.workers.find((w) => w.name === a.name && !w.ended);
+      const wLive = sup.workers.find((w) => w.name === a.name && workerActive(w));
       const byCollie = isSessionByCollie(wl, { kind: a.kind, machine: a.machine, session: a.session, name: a.name, fallbackKey: "p:" + a.pane_id, meta });
       const t = (ck && extTimeMap.get(ck)) || +new Date(wLive?.created_at || 0) || +new Date(meta?.updated_at || 0) || 0;
       const proj = projectOfSession(a.kind, a.machine, a.session, a.cwd, "p:" + a.pane_id);
       const pinned = !proj && !!meta?.pinned;
-      pool.push({
+      const item = {
         key: "p:" + a.pane_id,
         proj,
         pinned,
@@ -358,29 +364,10 @@
         isRunning, isBlocked, groupRank, t,
         active: view === "pane" && current === a.pane_id,
         html: paneRow(a, !!proj, t, pinned, byCollie),
-      });
-    }
-
-    const liveWorkerNames = new Set(state.agents.map((a) => a.name).filter(Boolean));
-    for (const w of (sup.workers || [])) {
-      if (w.ended || w.status !== "starting" || liveWorkerNames.has(w.name)) continue;
-      if (!matchM(w.machine)) continue;
-      const t = +new Date(w.created_at) || Date.now();
-      const proj = projectOfSession(w.kind, w.machine, w.session || "", w.cwd || "", "");
-      const where = [!proj && many && w.machine ? machineName(w.machine) : "", KIND_LABEL[w.kind] || w.kind, "启动中…"].filter(Boolean).join(" · ");
-      pool.push({
-        key: "w:" + w.name,
-        proj,
-        pinned: false,
-        byCollie: true,
-        archived: false,
-        isRunning: true, isBlocked: false, groupRank: 1, t,
-        active: false,
-        html: `<li class="s-li"><a class="item" href="#/collie" title="${esc(w.task || "")}">
-          <span class="glyph">${GLYPHS[w.kind] || GLYPHS.agent}</span>
-          <span class="body"><div class="name"><span class="nm">${esc(w.name)}</span>${collieMarkHTML()}</div><div class="sub">${esc(where)}</div></span>
-          ${sideDotHTML("starting")}</a></li>`,
-      });
+      };
+      pool.push(item);
+      if (ck) seenKeyItem.set(ck, item);
+      agentItems.push({ a, item });
     }
 
     for (const e of ext) {
@@ -388,15 +375,16 @@
       const meta = getSessMeta(e.kind, e.machine, e.session, "x:" + e.id);
       if (meta?.deleted) continue;
       const ck = canonSessKey(e.kind, e.machine, e.session);
-      if (ck && seenKeys.has(ck)) continue;
-      if (ck) seenKeys.add(ck);
       const isBlocked = !!(e.live && e.status === "blocked");
       const isRunning = !!(e.live && isActivelyRunning(e.status));
+      const prev = ck ? seenKeyItem.get(ck) : null;
+      if (prev && !((isRunning || isBlocked) && !prev.isRunning && !prev.isBlocked)) continue;
       const groupRank = isBlocked ? 0 : isRunning ? 1 : 3;
       const proj = projectOfSession(e.kind, e.machine, e.session, e.cwd, "x:" + e.id);
       const pinned = !proj && !!meta?.pinned;
-      const byCollie = isSessionByCollie(wl, { kind: e.kind, machine: e.machine, session: e.session, name: "", fallbackKey: "x:" + e.id, meta });
-      pool.push({
+      const matchedW = (sup.workers || []).find((w) => workerMatchesExt(w, e));
+      const byCollie = isSessionByCollie(wl, { kind: e.kind, machine: e.machine, session: e.session, name: matchedW?.name || e.name || "", fallbackKey: "x:" + e.id, meta });
+      const item = {
         key: e.id,
         proj,
         pinned,
@@ -407,7 +395,58 @@
         t: +new Date(e.updated || e.started) || 0,
         active: view === "ext" && extCur === e.id,
         html: extRow(e, !!proj, pinned, byCollie),
-      });
+      };
+      if (prev) replaceInPool(prev, item);
+      else pool.push(item);
+      if (ck) seenKeyItem.set(ck, item);
+      seenExtItems.push({ e, item });
+    }
+
+    for (const w of (sup.workers || [])) {
+      if (!workerActive(w)) continue;
+      if (w.name === ROUTER || w.name === "collie-dream") continue;
+      if (!matchM(w.machine)) continue;
+      const st = workerStatus(w) || "starting";
+      const isBlocked = st === "blocked";
+      const isRunning = workerBusy(w);
+      const matchedExt = seenExtItems.find(({ e }) => workerMatchesExt(w, e));
+      if (matchedExt && !((isRunning || isBlocked) && !matchedExt.item.isRunning && !matchedExt.item.isBlocked)) continue;
+      const matchedAgent = agentItems.find(({ a }) => (w.pane_id && a.pane_id === w.pane_id) || (w.name && a.name === w.name && (a.machine || "") === (w.machine || "")));
+      if (matchedAgent && !(isStructuredWorker(w) && !w.pane_id && (isRunning || isBlocked) && !matchedAgent.item.isRunning && !matchedAgent.item.isBlocked)) continue;
+      const ck = canonSessKey(w.kind, w.machine, w.session);
+      const prevByKey = ck ? seenKeyItem.get(ck) : null;
+      if (prevByKey && !matchedExt && !matchedAgent && !((isRunning || isBlocked) && !prevByKey.isRunning && !prevByKey.isBlocked)) continue;
+      const wxid = matchedExt?.e?.id || (isStructuredWorker(w) ? workerExtId(w) : "");
+      const meta = getSessMeta(w.kind, w.machine, w.session, wxid ? "x:" + wxid : "w:" + w.name);
+      if (meta?.deleted) continue;
+      const t = +new Date(w.updated_at || w.created_at) || Date.now();
+      const proj = projectOfSession(w.kind, w.machine, w.session || "", w.cwd || "", wxid ? "x:" + wxid : "w:" + w.name);
+      const groupRank = isBlocked ? 0 : isRunning ? 1 : st === "failed" ? 2 : 3;
+      const stLabel = STATUS_LABEL[st] || st;
+      const where = [!proj && many && w.machine ? machineName(w.machine) : "", KIND_LABEL[w.kind] || w.kind, stLabel].filter(Boolean).join(" · ");
+      const href = w.pane_id ? `#/p/${encodeURIComponent(w.pane_id)}`
+        : wxid ? `#/x/${encodeURIComponent(wxid)}`
+        : "#/collie";
+      const isActive = Boolean((w.pane_id && view === "pane" && current === w.pane_id) || (wxid && view === "ext" && extCur === wxid));
+      const quiet = !SHOW_SIDE_DOT.has(st);
+      const attnCls = isBlocked ? " attn-row" : "";
+      const item = {
+        key: wxid || ("w:" + w.name),
+        proj,
+        pinned: false,
+        byCollie: true,
+        archived: false,
+        isRunning, isBlocked, groupRank, t,
+        active: isActive,
+        html: `<li class="s-li${attnCls}"><a class="item ${quiet ? "ended" : ""} ${isActive ? "active" : ""}" href="${href}" title="${esc(w.task || "")}">
+          <span class="glyph">${GLYPHS[w.kind] || GLYPHS.agent}</span>
+          <span class="body"><div class="name"><span class="nm">${esc(w.name)}</span>${collieMarkHTML()}</div><div class="sub">${esc(where)}</div></span>
+          ${sideDotHTML(st)}</a></li>`,
+      };
+      const prev = matchedExt?.item || matchedAgent?.item || prevByKey;
+      if (prev) replaceInPool(prev, item);
+      else pool.push(item);
+      if (ck) seenKeyItem.set(ck, item);
     }
 
     for (const h of hist) {
@@ -415,12 +454,11 @@
       const meta = getSessMeta(h.kind, h.machine, h.session, "h:" + h.id);
       if (meta?.deleted) continue;
       const ck = canonSessKey(h.kind, h.machine, h.session);
-      if (ck && seenKeys.has(ck)) continue;
-      if (ck) seenKeys.add(ck);
+      if (ck && seenKeyItem.has(ck)) continue;
       const proj = projectOfSession(h.kind, h.machine, h.session, h.cwd, "h:" + h.id);
       const pinned = !proj && !!meta?.pinned;
       const byCollie = isSessionByCollie(wl, { kind: h.kind, machine: h.machine, session: h.session, name: h.name, fallbackKey: "h:" + h.id, meta, flag: h.collie_worker });
-      pool.push({
+      const item = {
         key: "h:" + h.id,
         proj,
         pinned,
@@ -431,7 +469,9 @@
         t: +new Date(h.ended) || 0,
         active: view === "ext" && extCur === "h:" + h.id,
         html: histRow(h, !!proj, pinned, byCollie),
-      });
+      };
+      pool.push(item);
+      if (ck) seenKeyItem.set(ck, item);
     }
 
     pool.sort((x, y) => (x.groupRank - y.groupRank) || (y.t - x.t));

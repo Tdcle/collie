@@ -48,6 +48,12 @@
         const ck = canonSessKey(w.kind, w.machine, w.session);
         if (ck) sessKeys.add(ck);
       }
+      if (w.handle_id) {
+        rawSess.add(w.handle_id);
+        fallbackKeys.add("x:" + w.handle_id);
+      }
+      const wxid = workerExtId(w);
+      if (wxid) fallbackKeys.add("x:" + wxid);
     }
     for (const e of (sup.entries || [])) {
       if (e.role === "event" && e.tone === "spawn" && e.ref && !e.ref.includes(":") && e.ref !== ROUTER && e.ref !== "collie-dream") {
@@ -130,6 +136,7 @@
         const countFor = (id) => {
           const mm = (x) => id === null || (x || "") === id;
           const seen = new Set();
+          const countedExt = [];
           let n = 0;
           for (const a of state.agents) {
             if (a.name === ROUTER || !mm(a.machine)) continue;
@@ -148,8 +155,24 @@
             const ck = canonSessKey(e.kind, e.machine, e.session);
             if (ck && seen.has(ck)) continue;
             if (ck) seen.add(ck);
-            const byC = Boolean(e.session && (wl.rawSess.has(e.session) || (ck && wl.sessKeys.has(ck))));
+            countedExt.push(e);
+            const matchedW = (sup.workers || []).find((w) => workerMatchesExt(w, e));
+            const byC = isSessionByCollie(wl, { kind: e.kind, machine: e.machine, session: e.session, name: matchedW?.name || e.name || "", fallbackKey: "x:" + e.id, meta });
             if (hideCollie && byC && !meta?.pinned) continue;
+            n++;
+          }
+          for (const w of (sup.workers || [])) {
+            if (!workerActive(w) || !mm(w.machine)) continue;
+            if (w.name === ROUTER || w.name === "collie-dream") continue;
+            if (state.agents.some((a) => (w.pane_id && a.pane_id === w.pane_id) || (w.name && a.name === w.name && (a.machine || "") === (w.machine || "")))) continue;
+            if (countedExt.some((e) => workerMatchesExt(w, e))) continue;
+            const wxid = isStructuredWorker(w) ? workerExtId(w) : "";
+            const meta = getSessMeta(w.kind, w.machine, w.session, wxid ? "x:" + wxid : "w:" + w.name);
+            if (meta?.deleted || meta?.archived) continue;
+            const ck = canonSessKey(w.kind, w.machine, w.session);
+            if (ck && seen.has(ck)) continue;
+            if (ck) seen.add(ck);
+            if (hideCollie && !meta?.pinned) continue;
             n++;
           }
           for (const h of hist) {
@@ -182,7 +205,40 @@
       }
     }
 
-    const blockedAll = state.agents.filter((a) => a.status === "blocked" && !getSessMeta(a.kind, a.machine, a.session, "p:" + a.pane_id)?.deleted);
+    const blockedKeys = new Set();
+    const blockedNames = new Set();
+    const blockedAll = [];
+    for (const a of state.agents) {
+      if (a.status !== "blocked") continue;
+      if (getSessMeta(a.kind, a.machine, a.session, "p:" + a.pane_id)?.deleted) continue;
+      const ck = canonSessKey(a.kind, a.machine, a.session);
+      if (ck) blockedKeys.add(ck);
+      if (a.name) blockedNames.add(`${a.machine || ""}\0${a.name}`);
+      blockedAll.push(a);
+    }
+    const blockedExt = [];
+    for (const e of ext) {
+      if (!e.live || e.status !== "blocked" || isInternalRouterCwd(e.cwd)) continue;
+      if (getSessMeta(e.kind, e.machine, e.session, "x:" + e.id)?.deleted) continue;
+      const ck = canonSessKey(e.kind, e.machine, e.session);
+      if (ck && blockedKeys.has(ck)) continue;
+      if (ck) blockedKeys.add(ck);
+      blockedExt.push(e);
+      blockedAll.push(e);
+    }
+    for (const w of (sup.workers || [])) {
+      if (!workerActive(w) || workerStatus(w) !== "blocked") continue;
+      if (w.name === ROUTER || w.name === "collie-dream") continue;
+      if (w.name && blockedNames.has(`${w.machine || ""}\0${w.name}`)) continue;
+      const ck = canonSessKey(w.kind, w.machine, w.session);
+      if (ck && blockedKeys.has(ck)) continue;
+      if (blockedExt.some((e) => workerMatchesExt(w, e))) continue;
+      const wxid = isStructuredWorker(w) ? workerExtId(w) : "";
+      if (getSessMeta(w.kind, w.machine, w.session, wxid ? "x:" + wxid : "w:" + w.name)?.deleted) continue;
+      if (ck) blockedKeys.add(ck);
+      if (w.name) blockedNames.add(`${w.machine || ""}\0${w.name}`);
+      blockedAll.push(w);
+    }
     void matchSideMachine;
     renderSessions();
 
@@ -196,7 +252,7 @@
     document.title = attnTotal ? `(${attnTotal}) Collie` : "Collie";
 
     const r = sup.router || {};
-    const active = sup.workers.filter((w) => !w.ended);
+    const active = sup.workers.filter(workerActive);
     const running = active.filter(workerBusy).length;
     const offline = active.filter((w) => w.machine_offline).length;
     const f = sup.follow;
