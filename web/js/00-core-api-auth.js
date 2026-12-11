@@ -303,7 +303,7 @@
   });
   $("#logout")?.addEventListener("click", async () => {
     await fetch("/api/logout", { method: "POST" });
-    try { sessionStorage.removeItem("collie.outbox"); } catch {}
+    try { sessionStorage.removeItem("collie.outbox"); sessionStorage.removeItem("collie.superDraft"); } catch {}
     location.reload();
   });
 
@@ -400,7 +400,7 @@
     sseReconcileInFlight = (async () => {
       try {
         const [nextSup, nextState] = await Promise.all([
-          api("/api/super").catch(() => null),
+          api("/api/super?workers=index").catch(() => null),
           api("/api/state").catch(() => null),
         ]);
         if (isLoginVisible()) return;
@@ -461,7 +461,7 @@
       liveEv = null;
       try { prev.close(); } catch {}
     }
-    const ev = new EventSource("/api/events");
+    const ev = new EventSource("/api/events?workers=index");
     const touchSSE = () => {
       if (ev !== liveEv) return false;
       lastSSEActivityAt = Date.now();

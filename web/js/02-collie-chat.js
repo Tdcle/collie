@@ -1,6 +1,36 @@
   // ───────────────────────────── Collie (super-agent) view
   let superSig = "";
   const expandedEvents = new Set();
+  const workerDetailCache = new Map(); // workerName -> full worker object
+  const workerDetailState = new Map(); // workerName -> "loading" | "error"
+  function resolveWorker(w) {
+    if (!w || !w.ended || !w.detail_pending) return w;
+    const cached = workerDetailCache.get(w.name);
+    if (!cached) return w;
+    return { ...w, ...cached, detail_pending: false };
+  }
+  async function loadWorkerDetail(name) {
+    if (!name) return null;
+    if (workerDetailCache.has(name)) return workerDetailCache.get(name);
+    if (workerDetailState.get(name) === "loading") return null;
+    workerDetailState.set(name, "loading");
+    if (view === "collie") renderSuper({ preservePos: true });
+    try {
+      const r = await api(`/api/super/worker/${encodeURIComponent(name)}`);
+      if (r?.worker) {
+        workerDetailCache.set(name, r.worker);
+        workerDetailState.delete(name);
+        return r.worker;
+      }
+      workerDetailState.set(name, "error");
+      return null;
+    } catch {
+      workerDetailState.set(name, "error");
+      return null;
+    } finally {
+      if (view === "collie") renderSuper({ preservePos: true });
+    }
+  }
   const superMdCache = new Map();
   const superUserCache = new Map();
   function cachedCollieMd(e) {
@@ -315,7 +345,7 @@
     if (!id || dismissedLocal.has(id)) return;
     dismissedLocal.add(id);
     if (openInlineDecisionId === id) openInlineDecisionId = "";
-    if (replyTo?.entry === id) setReply(null);
+    if (replyTo?.entry === id && !replyTo.excerpt && !$("#super-input")?.value?.trim()) setReply(null);
     renderSide();
     if (view === "collie") renderSuper();
     try {
@@ -336,7 +366,7 @@
     for (const id of ids) dismissedLocal.add(id);
     pendingOpen = false;
     openInlineDecisionId = "";
-    if (replyTo?.entry && ids.includes(replyTo.entry)) setReply(null);
+    if (replyTo?.entry && ids.includes(replyTo.entry) && !replyTo.excerpt && !$("#super-input")?.value?.trim()) setReply(null);
     renderSide();
     if (view === "collie") renderSuper();
     try {
@@ -1022,22 +1052,26 @@
       const quote = (e) => {
         const q = e.re;
         if (!q) return "";
-        if (q.entry && q.entry === lastUser && !sinceUser) return "";
-        if (q.entry && q.entry === lastCollie && !sinceCollie) return "";
-        if (q.entry && q.entry === lastQuoted) return "";
-        if (q.worker && q.worker === lastEvent) return "";
-        if (q.entry) lastQuoted = q.entry;
+        const isExcerpt = Boolean(q.excerpt);
+        if (!isExcerpt) {
+          if (q.entry && q.entry === lastUser && !sinceUser) return "";
+          if (q.entry && q.entry === lastCollie && !sinceCollie) return "";
+          if (q.entry && q.entry === lastQuoted) return "";
+          if (q.worker && q.worker === lastEvent) return "";
+        }
+        if (q.entry && !isExcerpt) lastQuoted = q.entry;
         const pane = q.worker && paneOf(q.worker), past = q.worker && !pane ? workerHist(q.worker, e.at) : null;
         const attr = q.entry ? `href="#/collie?entry=${encodeURIComponent(q.entry)}" data-goto="${esc(q.entry)}"` : pane ? `href="#/p/${encodeURIComponent(pane)}"` : past ? `href="#/h/${encodeURIComponent(past.id)}"` : "";
         let qText = String(q.text || "");
-        if (q.who === "你") {
+        if (!isExcerpt && q.who === "你") {
           const m = qText.match(/^(?:([\s\S]*)\r?\n)?附件：\r?\n[\s\S]*$/);
           if (m) {
             const head = (m[1] || "").trimEnd();
             qText = head ? `${head} 📎` : "📎";
           }
         }
-        return `<a class="re" ${attr} title="${esc(qText)}"><span class="re-who">${esc(q.who)}</span>${esc(plainLine(qText))}</a>`;
+        const display = isExcerpt ? formatExcerptQuotes(cleanSelectionQuoteText(qText)) : plainLine(qText);
+        return `<a class="re${isExcerpt ? " is-excerpt" : ""}" ${attr} title="${esc(qText)}"><span class="re-who">${esc(q.who)}</span>${esc(display)}</a>`;
       };
       const EV_BADGE = { spawn: "派出", done: "回报", blocked: "待确认", error: "异常" };
       // Sync user-expanded collie-proc drawers currently in DOM before rebuilding
@@ -1081,7 +1115,8 @@
           : pid ? `#/p/${encodeURIComponent(pid)}`
           : past ? `#/h/${encodeURIComponent(past.id)}`
           : pane ? `#/p/${encodeURIComponent(pane)}` : "";
-        const w = e.ref && e.ref !== ROUTER ? sup.workers.find((x) => x.name === e.ref) : null;
+        const rawW = e.ref && e.ref !== ROUTER ? sup.workers.find((x) => x.name === e.ref) : null;
+        const w = resolveWorker(rawW);
         const busy = w && workerBusy(w);
         const stuck = w && !w.ended && w.status === "blocked";
         const isBlkReport = /\bBLOCKED:/i.test(e.text || "");
@@ -1091,7 +1126,8 @@
         const badge = isBlkReport ? "受阻" : (EV_BADGE[effTone] || "轨迹");
         const toneCls = `tone-${esc(effTone || "info")}${effTone === "error" ? " error" : ""}`;
         const rawText = String(e.text || "");
-        const isSpawnCard = e.tone === "spawn" && Boolean(w && (w.task || w.cwd || w.kind || w.model || w.machine));
+        const isSpawnCard = e.tone === "spawn" && Boolean(w && (w.task || w.cwd || w.kind || w.model || w.machine || w.detail_pending));
+        const isPendingDetail = Boolean(isSpawnCard && w?.ended && w?.detail_pending);
         const isLong = rawText.length > 62 || rawText.includes("\n");
         const canExpand = Boolean(e.id && (isSpawnCard || isLong));
         const isExp = canExpand && expandedEvents.has(e.id);
@@ -1111,13 +1147,33 @@
               if (multiM && w.machine) metaParts.push(`<span class="ev-meta-chip">@${esc(machineName(w.machine))}</span>`);
               if (w.cwd) metaParts.push(`<span class="ev-meta-chip mono" title="${esc(w.cwd)}">${esc(tilde(w.cwd))}</span>`);
             }
-            const taskBody = isSpawnCard && w?.task && w.task.trim() && w.task.trim() !== rawText.trim()
-              ? w.task.trim()
-              : (isLong ? rawText : "");
-            const errNote = isSpawnCard && w?.last_error ? `<div class="ev-detail-err">${esc(w.last_error)}</div>` : "";
-            detailHtml = `<div class="ev-detail"${isExp ? "" : " hidden"}>${metaParts.length ? `<div class="ev-meta">${metaParts.join("")}</div>` : ""}${taskBody ? `<div class="ev-detail-body">${esc(taskBody)}</div>` : ""}${errNote}</div>`;
+            let bodyHtml = "";
+            if (isPendingDetail) {
+              const dState = workerDetailState.get(w.name);
+              if (dState === "loading") {
+                bodyHtml = `<div class="ev-detail-loading">正在加载任务详情…</div>`;
+              } else if (dState === "error") {
+                bodyHtml = `<div class="ev-detail-err">加载任务详情失败<button type="button" class="ev-retry-btn" data-worker-retry="${esc(w.name)}">重试</button></div>`;
+              } else {
+                bodyHtml = `<div class="ev-detail-loading">点击展开按需加载任务详情…</div>`;
+              }
+            } else {
+              const taskBody = isSpawnCard && w?.task && w.task.trim() && w.task.trim() !== rawText.trim()
+                ? w.task.trim()
+                : (isLong ? rawText : "");
+              const reportBody = isSpawnCard && w?.last_report?.trim()
+                ? `<div class="ev-detail-sub"><span class="ev-detail-lbl">最终回报</span><div class="ev-detail-body">${esc(w.last_report.trim())}</div></div>`
+                : "";
+              const noteBody = isSpawnCard && w?.note?.trim()
+                ? `<div class="ev-detail-sub"><span class="ev-detail-lbl">备注</span><div class="ev-detail-body">${esc(w.note.trim())}</div></div>`
+                : "";
+              const errNote = isSpawnCard && w?.last_error ? `<div class="ev-detail-err">${esc(w.last_error)}</div>` : "";
+              bodyHtml = `${taskBody ? `<div class="ev-detail-body">${esc(taskBody)}</div>` : ""}${reportBody}${noteBody}${errNote}`;
+            }
+            detailHtml = `<div class="ev-detail"${isExp ? "" : " hidden"}>${metaParts.length ? `<div class="ev-meta">${metaParts.join("")}</div>` : ""}${bodyHtml}</div>`;
           }
-          return `<div class="event ${toneCls}${isSpawnCard ? " is-dispatch" : ""}${canExpand ? " expandable" : ""}${isExp ? " expanded" : ""}" ${canExpand ? `data-ev-id="${esc(e.id)}"` : ""}><div class="ev-row"><span class="dot ${tone}"></span><span class="when">${hhmm(e.at)}</span><span class="ev-badge">${badge}</span><span class="ev-text">${esc(rawText)}</span>${tail}</div>${detailHtml}</div>`;
+          const workerAttrs = isSpawnCard && w ? ` data-worker-name="${esc(w.name)}"${isPendingDetail ? ' data-worker-pending="1"' : ""}` : "";
+          return `<div class="event ${toneCls}${isSpawnCard ? " is-dispatch" : ""}${canExpand ? " expandable" : ""}${isExp ? " expanded" : ""}" ${canExpand ? `data-ev-id="${esc(e.id)}"` : ""}${workerAttrs}><div class="ev-row"><span class="dot ${tone}"></span><span class="when">${hhmm(e.at)}</span><span class="ev-badge">${badge}</span><span class="ev-text">${esc(rawText)}</span>${tail}</div>${detailHtml}</div>`;
         }
         const openLbl = hid ? (e.text?.includes("做梦") ? "做梦前对话 →" : "交接前对话 →") : "查看 →";
         const tail = `<span class="ev-tail">${wState ? `<span class="ev-state">${wState}</span>` : ""}<span class="ev-open">${openLbl}</span></span>`;
@@ -1491,6 +1547,13 @@
     }
     const idea = e.target.closest("[data-idea]")?.dataset.idea;
     if (idea) { $("#super-input").value = idea; grow($("#super-input")); syncComposerBtn($("#super-composer")); $("#super-input").focus(); return; }
+    const workerRetry = e.target.closest("[data-worker-retry]");
+    if (workerRetry) {
+      e.preventDefault();
+      e.stopPropagation();
+      loadWorkerDetail(workerRetry.dataset.workerRetry);
+      return;
+    }
     const evToggle = e.target.closest(".ev-toggle[data-ev-toggle]");
     const evRow = evToggle ? evToggle.closest(".event.expandable[data-ev-id]") : e.target.closest(".event.expandable[data-ev-id]");
     if (evRow && !e.target.closest("a") && (evToggle || !e.target.closest(".ev-detail"))) {
@@ -1506,6 +1569,9 @@
       }
       const det = evRow.querySelector(".ev-detail");
       if (det) det.hidden = !nextExp;
+      if (nextExp && evRow.dataset.workerName && evRow.dataset.workerPending === "1") {
+        loadWorkerDetail(evRow.dataset.workerName);
+      }
       return;
     }
     // Answering a stuck agent from here.
@@ -1871,22 +1937,209 @@
     renderTarget();
   });
 
-  // Quoting one of Collie's messages: it rides along with what you send next.
+  // Quoting one of Collie's (or your) messages, including bounded text-selection excerpts,
+  // plus composer draft protection across route navigation, view switches, and SSE redraws.
+  const SEL_QUOTE_MAX_RUNES = 300;
+  const SUPER_DRAFT_KEY = "collie.superDraft";
+  function cleanSelectionQuoteText(raw) {
+    const s = String(raw ?? "")
+      .replace(/[\r\n\t]+/g, " ")
+      .replace(/[\u0000-\u001F\u007F]+/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!s) return "";
+    const chars = Array.from(s);
+    if (chars.length <= SEL_QUOTE_MAX_RUNES) return s;
+    return chars.slice(0, SEL_QUOTE_MAX_RUNES - 1).join("").trimEnd() + "…";
+  }
+  function formatExcerptQuotes(text) {
+    const s = String(text || "").trim();
+    return s ? `“${s}”` : "";
+  }
   let replyTo = null;
-  const setReply = (e) => {
-    replyTo = e ? { entry: e.id, who: "Collie", text: e.text } : null;
+  function saveSuperDraft() {
+    try {
+      const text = $("#super-input")?.value || "";
+      const re = replyTo ? {
+        entry: replyTo.entry || "",
+        who: replyTo.who || "Collie",
+        text: replyTo.text || "",
+        ...(replyTo.excerpt ? { excerpt: true } : {}),
+      } : null;
+      if (!text && !re) sessionStorage.removeItem(SUPER_DRAFT_KEY);
+      else sessionStorage.setItem(SUPER_DRAFT_KEY, JSON.stringify({ text, re }));
+    } catch {}
+  }
+  function clearSuperDraft() {
+    try { sessionStorage.removeItem(SUPER_DRAFT_KEY); } catch {}
+  }
+  function syncSuperDraftUI() {
     const box = $("#re-draft");
-    box.hidden = !e;
-    if (e) { $(".re-t", box).textContent = reLine(e.text); $("#super-input").focus(); }
+    if (box) {
+      box.hidden = !replyTo;
+      box.classList?.toggle("is-excerpt", Boolean(replyTo?.excerpt));
+      if (replyTo) {
+        const whoEl = $(".re-who", box);
+        if (whoEl) whoEl.textContent = replyTo.who || "Collie";
+        const tEl = $(".re-t", box);
+        if (tEl) {
+          tEl.textContent = replyTo.excerpt ? formatExcerptQuotes(replyTo.text) : reLine(replyTo.text);
+          tEl.title = replyTo.excerpt ? replyTo.text : "";
+        }
+      }
+    }
+    const inp = $("#super-input");
+    if (inp) {
+      grow(inp);
+      syncComposerBtn($("#super-composer"));
+    }
+  }
+  function restoreSuperDraft() {
+    try {
+      const raw = sessionStorage.getItem(SUPER_DRAFT_KEY);
+      if (!raw) return;
+      const d = JSON.parse(raw);
+      if (!d || typeof d !== "object") return;
+      const inp = $("#super-input");
+      if (inp && typeof d.text === "string" && !inp.value) inp.value = d.text;
+      if (!replyTo && d.re && typeof d.re === "object" && d.re.entry) {
+        const excerptText = d.re.excerpt ? cleanSelectionQuoteText(d.re.text || "") : "";
+        replyTo = {
+          entry: String(d.re.entry),
+          who: d.re.who || "Collie",
+          text: excerptText || String(d.re.text || ""),
+          ...(excerptText ? { excerpt: true } : {}),
+        };
+      }
+      syncSuperDraftUI();
+    } catch {}
+  }
+  const setReply = (e, opts = {}) => {
+    if (!e) {
+      replyTo = null;
+    } else {
+      const rawExcerpt = typeof opts.excerptText === "string"
+        ? opts.excerptText
+        : (opts.excerpt && typeof opts.text === "string" ? opts.text : "");
+      const excerptText = rawExcerpt ? cleanSelectionQuoteText(rawExcerpt) : "";
+      const entryId = e.id || e.entry || "";
+      const who = e.who || (e.role === "user" ? "你" : "Collie");
+      replyTo = entryId ? {
+        entry: entryId,
+        who,
+        text: excerptText || String(e.text || ""),
+        ...(excerptText ? { excerpt: true } : {}),
+      } : null;
+    }
+    syncSuperDraftUI();
+    saveSuperDraft();
+    if (replyTo && opts.focus !== false) $("#super-input")?.focus?.({ preventScroll: true });
   };
   const reLine = (t) => plainLine(t);
-  $("#re-draft button").addEventListener("click", () => setReply(null));
+  $("#re-draft button").addEventListener("click", () => setReply(null, { focus: false }));
+  $("#super-input")?.addEventListener("input", () => saveSuperDraft());
   document.addEventListener("click", (ev) => {
     const b = ev.target.closest(".re-btn[data-re]");
     if (!b) return;
     const e = chatEntries().find((x) => x.id === b.dataset.re);
     if (e) setReply(e);
   });
+
+  // Lightweight text-selection quote trigger (desktop floating capsule + touch composer strip)
+  const SEL_QUOTE_IGNORE = ".re, .msg-acts, .reply-opts, .decision-wrap, .reply-receipt, .artifact-cards, button, input, textarea, select";
+  let pendingSelQuote = null; // { entryId, text }
+  let selQuoteTimer = 0;
+  const isTouchSelectionMode = () => {
+    try { return !matchMedia("(hover: hover) and (pointer: fine)").matches; }
+    catch { return false; }
+  };
+  function hideSelectionQuote() {
+    pendingSelQuote = null;
+    const pop = $("#sel-quote-pop"), bar = $("#sel-quote-bar");
+    if (pop) {
+      pop.classList?.remove("is-open");
+      pop.setAttribute?.("aria-hidden", "true");
+      $("#sel-quote-btn")?.setAttribute?.("tabindex", "-1");
+    }
+    if (bar) {
+      bar.classList?.remove("is-open");
+      bar.setAttribute?.("aria-hidden", "true");
+      $("#sel-quote-bar-btn")?.setAttribute?.("tabindex", "-1");
+    }
+  }
+  function closestMsgNode(node) {
+    const el = node?.nodeType === 1 ? node : node?.parentElement;
+    if (!el || typeof el.closest !== "function") return null;
+    if (el.closest(SEL_QUOTE_IGNORE)) return null;
+    const msg = el.closest("#super-thread .msg[data-id]");
+    return msg?.dataset?.id ? msg : null;
+  }
+  function updateSelectionQuote() {
+    if (view !== "collie" || typeof window.getSelection !== "function") { hideSelectionQuote(); return; }
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) { hideSelectionQuote(); return; }
+    const range = sel.getRangeAt(0);
+    const startMsg = closestMsgNode(range.startContainer);
+    const endMsg = closestMsgNode(range.endContainer);
+    if (!startMsg || startMsg !== endMsg) { hideSelectionQuote(); return; }
+    const cleaned = cleanSelectionQuoteText(sel.toString());
+    if (Array.from(cleaned).length < 2) { hideSelectionQuote(); return; }
+    const entryId = startMsg.dataset.id;
+    pendingSelQuote = { entryId, text: cleaned };
+    if (isTouchSelectionMode()) {
+      const pop = $("#sel-quote-pop");
+      if (pop) { pop.classList?.remove("is-open"); pop.setAttribute?.("aria-hidden", "true"); }
+      const bar = $("#sel-quote-bar"), barTxt = $("#sel-quote-bar-text"), barBtn = $("#sel-quote-bar-btn");
+      if (bar) {
+        if (barTxt) barTxt.textContent = formatExcerptQuotes(cleaned);
+        bar.classList?.add("is-open");
+        bar.setAttribute?.("aria-hidden", "false");
+        barBtn?.setAttribute?.("tabindex", "0");
+      }
+      return;
+    }
+    const bar = $("#sel-quote-bar");
+    if (bar) { bar.classList?.remove("is-open"); bar.setAttribute?.("aria-hidden", "true"); }
+    const pop = $("#sel-quote-pop"), btn = $("#sel-quote-btn");
+    if (!pop) return;
+    const rect = range.getBoundingClientRect?.();
+    if (!rect || (rect.width === 0 && rect.height === 0)) { hideSelectionQuote(); return; }
+    const popW = pop.offsetWidth || 96, popH = pop.offsetHeight || 34;
+    const left = Math.min(Math.max(10, rect.left + rect.width / 2 - popW / 2), Math.max(10, innerWidth - popW - 10));
+    const top = rect.top > popH + 14 ? rect.top - popH - 8 : Math.min(innerHeight - popH - 10, rect.bottom + 8);
+    if (pop.style) {
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.top = `${Math.round(Math.max(8, top))}px`;
+    }
+    pop.classList?.add("is-open");
+    pop.setAttribute?.("aria-hidden", "false");
+    btn?.setAttribute?.("tabindex", "0");
+  }
+  function scheduleSelectionQuote(delay = 40) {
+    clearTimeout(selQuoteTimer);
+    selQuoteTimer = setTimeout(updateSelectionQuote, delay);
+  }
+  function commitSelectionQuote(ev) {
+    ev?.preventDefault?.();
+    ev?.stopPropagation?.();
+    const cur = pendingSelQuote;
+    if (!cur?.entryId || !cur.text) { hideSelectionQuote(); return; }
+    const entry = chatEntries().find((x) => x.id === cur.entryId) || { id: cur.entryId, role: "collie", text: cur.text };
+    setReply(entry, { excerptText: cur.text });
+    try { window.getSelection?.()?.removeAllRanges?.(); } catch {}
+    hideSelectionQuote();
+  }
+  for (const id of ["#sel-quote-btn", "#sel-quote-bar-btn"]) {
+    const el = $(id);
+    el?.addEventListener("pointerdown", (ev) => ev.preventDefault());
+    el?.addEventListener("mousedown", (ev) => ev.preventDefault());
+    el?.addEventListener("click", commitSelectionQuote);
+  }
+  document.addEventListener("selectionchange", () => scheduleSelectionQuote(isTouchSelectionMode() ? 120 : 40));
+  $("#super-thread")?.addEventListener("mouseup", () => scheduleSelectionQuote(10));
+  $("#super-thread")?.addEventListener("keyup", () => scheduleSelectionQuote(20));
+  $("#super-thread")?.parentElement?.addEventListener("scroll", () => { if (pendingSelQuote) hideSelectionQuote(); }, { passive: true });
+  document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && pendingSelQuote) hideSelectionQuote(); });
 
   async function sendSuper(text, re, restoreRe) {
     const ov = overrideOpen && target ? { ...target } : null;
@@ -1896,14 +2149,27 @@
     const sendEffort = sendKind ? (ov?.effort || "") : "";
     const hasOverride = Boolean(sendMachine || sendKind || sendModel || sendEffort);
     const clientID = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
-    const body = { client_id: clientID, text, re: re?.entry || "", machine: sendMachine,
-      kind: sendKind, model: sendModel, effort: sendEffort, override: hasOverride };
-    const mine = { id: "", role: "user", text, at: new Date().toISOString(), re, body };
+    const excerptText = re?.excerpt ? cleanSelectionQuoteText(re.text || "") : "";
+    const normRe = re?.entry ? {
+      entry: String(re.entry),
+      who: re.who || "Collie",
+      text: excerptText || re.text || "",
+      ...(excerptText ? { excerpt: true } : {}),
+    } : null;
+    const body = {
+      client_id: clientID, text, re: normRe?.entry || "",
+      ...(normRe?.excerpt && normRe.text ? { quote_text: normRe.text } : {}),
+      machine: sendMachine, kind: sendKind, model: sendModel, effort: sendEffort, override: hasOverride,
+    };
+    const mine = { id: "", role: "user", text, at: new Date().toISOString(), re: normRe, body };
     pendingSays.push(mine);
     try {
       await postSay(mine);
     } catch (err) {
-      if (restoreRe && re && !replyTo) setReply(chatEntries().find((x) => x.id === re.entry));
+      if (restoreRe && normRe && !replyTo) {
+        const orig = chatEntries().find((x) => x.id === normRe.entry) || normRe;
+        setReply(orig, { focus: false, ...(normRe.excerpt ? { excerptText: normRe.text } : {}) });
+      }
       throw err;
     }
     // Single-use override: reset back to automatic dispatch right after sending!
@@ -2105,7 +2371,8 @@
 
   bindComposer($("#super-composer"), $("#super-input"), async (text) => {
     const re = replyTo;
-    setReply(null);
+    setReply(null, { focus: false });
     await sendSuper(text, re, true);
+    clearSuperDraft();
   }, (draftText) => resolveSuperUploadMachine(draftText));
 

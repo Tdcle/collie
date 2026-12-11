@@ -597,7 +597,7 @@
       } catch (err) {
         form._filesHidden = false;
         if (fileBox && ((form._files?.length || 0) + (form._links?.length || 0)) > 0) fileBox.hidden = false;
-        if (!input.value) { input.value = rawDraft; grow(input); }
+        if (!input.value) { input.value = rawDraft; grow(input); if (form.id === "super-composer") saveSuperDraft?.(); }
         toast(err.message, "attn");
       } finally {
         if (preparing) preparing.hidden = true;
@@ -1682,7 +1682,8 @@
       history.replaceState(null, "", location.pathname + location.hash);
     }
     try { await api("/api/session"); } catch { return; }
-    try { sup = normSup(await api("/api/super")); } catch {}
+    try { sup = normSup(await api("/api/super?workers=index")); } catch {}
+    restoreSuperDraft?.();
     try { setLocalState(await api("/api/state")); } catch {}
     await loadHubs();
     $("#login").hidden = true;

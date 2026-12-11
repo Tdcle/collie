@@ -96,7 +96,7 @@ function runScenario(authed, initHash = "#/collie?quotas=1") {
     clearInterval() {},
     requestAnimationFrame: (fn) => { fn(); return 1; },
     cancelAnimationFrame() {},
-    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, CSS: { escape: (s) => s },
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
     innerWidth: 1280, innerHeight: 800, isSecureContext: true,
     navigator: { platform: "MacIntel", clipboard: { writeText: async () => {} } },
     localStorage: { getItem: () => null, setItem() {} },
@@ -684,7 +684,7 @@ async function runSSERecoveryTests() {
     clearInterval() {},
     requestAnimationFrame: (fn) => { fn(); return 1; },
     cancelAnimationFrame() {},
-    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, CSS: { escape: (s) => s },
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
     innerWidth: 1280, innerHeight: 800, isSecureContext: true,
     navigator: { platform: "MacIntel", userAgent: "iPhone", clipboard: { writeText: async () => {} } },
     localStorage: { getItem: () => null, setItem() {} },
@@ -957,7 +957,7 @@ async function runPlainTextCopyTests() {
     clearInterval() {},
     requestAnimationFrame: (fn) => { fn(); return 1; },
     cancelAnimationFrame() {},
-    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, CSS: { escape: (s) => s },
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
     innerWidth: 1280, innerHeight: 800, isSecureContext: true,
     navigator: { platform: "Win32", clipboard: { writeText: async (t) => { lastCopied = String(t); } } },
     localStorage: { getItem: () => null, setItem() {} },
@@ -1249,7 +1249,7 @@ async function runScrollAndWrapTests() {
     clearInterval() {},
     requestAnimationFrame: (fn) => { pendingRAFs.push(fn); return pendingRAFs.length; },
     cancelAnimationFrame(id) { if (id > 0 && pendingRAFs[id - 1]) pendingRAFs[id - 1] = null; },
-    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, CSS: { escape: (s) => s },
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
     innerWidth: 390, innerHeight: 844, isSecureContext: true,
     navigator: { platform: "Win32", clipboard: { writeText: async () => {} } },
     localStorage: { getItem: () => null, setItem() {} },
@@ -1579,7 +1579,7 @@ async function runTimerEditTests() {
     clearInterval() {},
     requestAnimationFrame: (fn) => { fn(); return 1; },
     cancelAnimationFrame() {},
-    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, CSS: { escape: (s) => s },
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
     innerWidth: 1280, innerHeight: 800, isSecureContext: true,
     navigator: { platform: "Win32", clipboard: { writeText: async () => {} } },
     localStorage: { getItem: () => null, setItem() {} },
@@ -1937,7 +1937,7 @@ async function runMobileFullscreenScaleTests() {
       clearInterval() {},
       requestAnimationFrame: (fn) => { fn(); return 1; },
       cancelAnimationFrame() {},
-      URL, URLSearchParams, Blob, TextEncoder, TextDecoder, CSS: { escape: (s) => s },
+      URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
       innerWidth: 375, innerHeight: 812, isSecureContext: true,
       navigator: { platform: "iPhone", userAgent: "Mobile", clipboard: { writeText: async () => {} } },
       localStorage: {
@@ -2104,4 +2104,348 @@ await runMobileFullscreenScaleTests();
   assert(!evalHTML7d.includes("eval-anomalies"), "Expected empty anomalies array to omit anomaly section completely");
 }
 
-console.log("Frontend runtime smoke test passed (login + #/collie + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale).");
+// 8. P2 frontend: selection excerpt quotes + draft protection, memory meta=1 + ETag/304 cache,
+//    and workers=index + ended worker on-demand detail expansion.
+async function runP2FrontendTests() {
+  const idxHtml = fs.readFileSync("web/index.html", "utf8");
+  const convCss = fs.readFileSync("web/css/01-conversation-composer.css", "utf8");
+  assert(idxHtml.includes('id="sel-quote-bar"') && idxHtml.includes('id="sel-quote-pop"'), "Expected lightweight selection quote controls in web/index.html");
+  assert(convCss.includes(".re.is-excerpt") && convCss.includes(".sel-quote-pop") && convCss.includes(".sel-quote-bar"), "Expected excerpt and selection quote styles in 01-conversation-composer.css");
+  assert(!idxHtml.includes("sheet-backdrop") && !idxHtml.includes("drawer-sheet"), "Must not introduce upstream drawer/sheet markup");
+
+  const listeners = new Map();
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const ss = new Map();
+  const els = new Map();
+  const sseUrls = [];
+  const sseHandlers = new Map();
+  const fetchLog = [];
+  let sayPayload = null;
+  let workerDetailCalls = 0;
+  let memMetaCalls = 0;
+  const memFileCalls = [];
+  let memEtag = '"etag-v1"';
+  let memText = "# 当前概览\n\n第一版内容";
+
+  const makeEl = (id = "") => {
+    const attrs = new Map();
+    const el = {
+      id, hidden: false, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false, disabled: false,
+      className: "", dataset: {}, style: { setProperty() {} },
+      classList: {
+        _set: new Set(),
+        add(...cs) { cs.forEach((c) => this._set.add(c)); },
+        remove(...cs) { cs.forEach((c) => this._set.delete(c)); },
+        toggle(c, on) { if (on === undefined) { if (this._set.has(c)) this._set.delete(c); else this._set.add(c); } else if (on) this._set.add(c); else this._set.delete(c); },
+        contains(c) { return this._set.has(c); },
+      },
+      children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 120, clientHeight: 600, offsetWidth: 260, offsetHeight: 36,
+      selectedOptions: [],
+      addEventListener(ev, fn) {
+        const k = `${id}:${ev}`;
+        if (!listeners.has(k)) listeners.set(k, []);
+        listeners.get(k).push(fn);
+      },
+      removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+      setAttribute(k, v) { attrs.set(k, String(v)); this[k] = v; },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); delete this[k]; },
+      focus() {}, select() {}, click() {}, scrollTo() {},
+      getBoundingClientRect() { return { left: 100, top: 200, right: 360, bottom: 236, width: 260, height: 36 }; },
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      closest: () => null,
+      contains(node) { return node === this || (node && node._parent === this); },
+    };
+    el.parentElement = el;
+    el.parentNode = el;
+    return el;
+  };
+  const getEl = (s) => {
+    if (!els.has(s)) els.set(s, makeEl(s));
+    return els.get(s);
+  };
+
+  // Mock selection state for desktop selection quote
+  const superThread = getEl("#super-thread");
+  const superInput = getEl("#super-input");
+  const composerForm = getEl("#super-composer");
+  composerForm.querySelector = (s) => {
+    if (s === "textarea") return superInput;
+    if (s === "[type=submit]" || s === ".send") return getEl("#super-send");
+    return getEl(s);
+  };
+  const msgEl = makeEl("msg-m1");
+  msgEl.dataset.id = "m1";
+  msgEl.classList.add("msg", "assistant");
+  const bodyEl = makeEl("msg-m1-body");
+  bodyEl.classList.add("body");
+  bodyEl._parent = msgEl;
+  const textNode = { nodeType: 3, parentElement: bodyEl, _parent: bodyEl };
+  bodyEl.closest = (sel) => (sel === ".body" ? bodyEl : (sel === ".msg[data-id]" || sel === "#super-thread .msg[data-id]") ? msgEl : null);
+  msgEl.closest = (sel) => ((sel === ".msg[data-id]" || sel === "#super-thread .msg[data-id]") ? msgEl : null);
+  superThread.contains = (n) => n === msgEl || n === bodyEl || n === textNode;
+
+  let activeSelection = { isCollapsed: true, rangeCount: 0, toString: () => "", removeAllRanges() { this.isCollapsed = true; this.rangeCount = 0; } };
+
+  const initialSnap = {
+    ok: true,
+    router: { alive: true, status: "idle", kind: "claude", machine: "local", model: "claude-opus" },
+    entries: [
+      { id: "m1", role: "collie", text: "第一段重要结论，支持选段摘录引用并验证超长截断。", at: "2026-12-11T04:00:00Z" },
+      { id: "m2", role: "user", text: "针对选段追问", at: "2026-12-11T04:01:00Z", re: { entry: "m1", who: "Collie", text: "第一段重要结论", excerpt: true } },
+      { id: "ev1", role: "event", tone: "spawn", ref: "w_done", text: "派出 w_done", at: "2026-12-11T04:02:00Z" },
+    ],
+    pending: [],
+    workers: [
+      { name: "w_done", kind: "codex", status: "done", ended: true, detail_pending: true, dir: "/repo", machine_name: "win", started: "2026-12-11T03:50:00Z", finished: "2026-12-11T03:55:00Z" },
+    ],
+    machines: [{ id: "local", name: "win", online: true, local: true, os: "windows" }],
+    agents: [], shells: [], projects: [], sessions: [], hubs: [], results: [],
+  };
+
+  const doc = {
+    documentElement: makeEl("html"),
+    body: makeEl("body"),
+    activeElement: null,
+    visibilityState: "visible",
+    querySelector: (s) => getEl(s),
+    querySelectorAll: () => [],
+    getElementById: (id) => getEl("#" + id),
+    createElement: (tag) => makeEl(tag),
+    addEventListener(ev, fn) {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    },
+    removeEventListener() {},
+  };
+
+  const ctx = {
+    console,
+    confirm: () => true,
+    setTimeout: (fn) => { Promise.resolve().then(fn); return 1; },
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    cancelAnimationFrame() {},
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
+    innerWidth: 1280, innerHeight: 800, isSecureContext: true,
+    navigator: { platform: "Win32", clipboard: { writeText: async () => {} } },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    sessionStorage: {
+      getItem: (k) => (ss.has(k) ? ss.get(k) : null),
+      setItem: (k, v) => ss.set(k, String(v)),
+      removeItem: (k) => ss.delete(k),
+    },
+    location: {
+      href: "https://101.200.80.58/#/collie",
+      origin: "https://101.200.80.58",
+      pathname: "/", search: "", hash: "#/collie", hostname: "101.200.80.58", protocol: "https:",
+      replace(h) { this.hash = h; }, reload() {},
+    },
+    history: { replaceState() {} },
+    matchMedia: (q) => ({ matches: String(q || "").includes("hover: hover"), addEventListener() {} }),
+    getSelection: () => activeSelection,
+    MutationObserver: class { observe() {} },
+    EventSource: class {
+      static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
+      constructor(url) { this.url = url; this.readyState = 1; sseUrls.push(url); }
+      addEventListener(ev, fn) { sseHandlers.set(ev, fn); }
+      close() { this.readyState = 2; }
+    },
+    Event: class { constructor(t) { this.type = t; } },
+    dispatchEvent() {},
+    addEventListener(ev, fn) {
+      if (!winListeners.has(ev)) winListeners.set(ev, []);
+      winListeners.get(ev).push(fn);
+    },
+    document: doc,
+    fetch: async (url, opts = {}) => {
+      const u = String(url);
+      fetchLog.push({ url: u, method: opts.method || "GET", headers: opts.headers || {} });
+      if (u === "/api/me") return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ auth: false }) };
+      if (u.startsWith("/api/super?workers=index")) {
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => initialSnap };
+      }
+      if (u === "/api/super/say") {
+        sayPayload = JSON.parse(opts.body || "{}");
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true, entry: "m3" }) };
+      }
+      if (u === "/api/super/worker/w_done") {
+        workerDetailCalls++;
+        return {
+          ok: true, status: 200, headers: { get: () => "" },
+          json: async () => ({
+            worker: {
+              ...initialSnap.workers[0],
+              detail_pending: false,
+              task: "完整任务说明：核查内存缓存",
+              last_report: "已完成 ETag 304 校验",
+              note: "耗时 3m",
+              last_error: "",
+            },
+          }),
+        };
+      }
+      if (u === "/api/super/memory?meta=1") {
+        memMetaCalls++;
+        return {
+          ok: true, status: 200, headers: { get: () => "" },
+          json: async () => ({
+            meta_mode: true,
+            dir: "/mem",
+            files: [
+              { path: "memory/instructions.md", name: "instructions.md", text: "", size: 42, mod: "2026-12-11T04:00:00Z" },
+              { path: "memory/notes/design.md", name: "notes/design.md", text: "", size: 30, mod: "2026-12-11T03:00:00Z" },
+            ],
+            dreams: [],
+            skills: [],
+            dream_at: "04:00",
+          }),
+        };
+      }
+      if (u.startsWith("/api/super/memory?file=")) {
+        const reqPath = decodeURIComponent(u.slice("/api/super/memory?file=".length));
+        const inm = opts.headers?.["If-None-Match"] || "";
+        memFileCalls.push({ path: reqPath, inm });
+        if (reqPath === "memory/instructions.md" && inm === memEtag) {
+          return { ok: false, status: 304, headers: { get: (k) => (k.toLowerCase() === "etag" ? memEtag : "") }, json: async () => ({}) };
+        }
+        return {
+          ok: true, status: 200,
+          headers: { get: (k) => (k.toLowerCase() === "etag" ? memEtag : "") },
+          json: async () => ({ file: { path: reqPath, name: reqPath.replace(/^memory\//, ""), text: memText, size: memText.length, mod: "2026-12-11T04:00:00Z" } }),
+        };
+      }
+      if (u === "/api/super/memory" && (opts.method === "POST" || opts.body)) {
+        const b = JSON.parse(opts.body || "{}");
+        memText = b.text || "";
+        memEtag = '"etag-v2"';
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true, agents: [], shells: [], projects: [], sessions: [], hubs: [], results: [], machines: initialSnap.machines }) };
+      }
+      return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true, agents: [], shells: [], projects: [], sessions: [], hubs: [], results: [], machines: initialSnap.machines }) };
+    },
+  };
+  ctx.window = ctx;
+  ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+  vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+  vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+  vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+  const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
+  const appJS = '/* Collie */\n(() => {\n  "use strict";\n' + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("") + "})();\n";
+  vm.runInContext(appJS, ctx, { filename: "web/app.js" });
+  await new Promise((r) => setTimeout(r, 40));
+
+  // 8a. Snapshot & SSE use ?workers=index
+  assert(fetchLog.some((x) => x.url === "/api/super?workers=index"), "Boot snapshot must request /api/super?workers=index");
+  assert(sseUrls.includes("/api/events?workers=index"), "SSE stream must connect to /api/events?workers=index");
+
+  // 8b. Excerpt quote rendering (even immediately after quoted message m1)
+  const threadHtml = superThread.innerHTML;
+  assert(threadHtml.includes('class="re is-excerpt"') && threadHtml.includes('data-goto="m1"') && threadHtml.includes("“第一段重要结论”"),
+    "Excerpt reply must render .re.is-excerpt with typographic quotes and data-goto even when adjacent");
+
+  // 8c. Ended worker with detail_pending=true expands on demand and caches result
+  assert(threadHtml.includes('data-worker-name="w_done"') && threadHtml.includes('data-worker-pending="1"'),
+    "Ended worker with detail_pending must render expandable spawn card");
+  const mockEvRow = makeEl("ev-row-w_done");
+  mockEvRow.dataset.evId = "ev1";
+  mockEvRow.dataset.workerName = "w_done";
+  mockEvRow.dataset.workerPending = "1";
+  for (const fn of (listeners.get("#super-thread:click") || [])) {
+    fn({ target: { closest: (s) => (s === ".event.expandable[data-ev-id]" ? mockEvRow : null) } });
+  }
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(workerDetailCalls, 1, "Expanding detail_pending worker must fetch /api/super/worker/w_done once");
+  assert(superThread.innerHTML.includes("完整任务说明：核查内存缓存") && superThread.innerHTML.includes("已完成 ETag 304 校验"),
+    "Loaded worker detail must populate task and last_report");
+  // Re-receive SSE workers=index snapshot -> cached worker detail remains without re-fetching
+  sseHandlers.get("super")?.({ data: JSON.stringify(initialSnap) });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(workerDetailCalls, 1, "SSE workers=index update must reuse cached worker detail without re-fetching");
+  assert(superThread.innerHTML.includes("完整任务说明：核查内存缓存"), "Cached worker detail must survive SSE redraw");
+
+  // 8d. Selection excerpt quote (>300 runes clamped to 300) + draft protection across route switch & SSE + submit
+  const longSelection = "测".repeat(320);
+  activeSelection = {
+    isCollapsed: false,
+    rangeCount: 1,
+    toString: () => longSelection,
+    getRangeAt: () => ({
+      startContainer: textNode,
+      endContainer: textNode,
+      getBoundingClientRect: () => ({ left: 160, top: 240, right: 320, bottom: 262, width: 160, height: 22 }),
+    }),
+    removeAllRanges() { this.isCollapsed = true; this.rangeCount = 0; },
+  };
+  for (const fn of (docListeners.get("selectionchange") || [])) fn({});
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(getEl("#sel-quote-pop").classList.contains("is-open"), true, "Text selection inside message must open #sel-quote-pop");
+
+  for (const fn of (listeners.get("#sel-quote-btn:click") || [])) fn({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(getEl("#re-draft").hidden, false, "Clicking 引用选段 must show #re-draft");
+  assert.equal(getEl("#re-draft").classList.contains("is-excerpt"), true, "Excerpt draft must have .is-excerpt class");
+  assert.equal(Array.from(getEl(".re-t").textContent).length, 302, "Excerpt preview should be 300 runes wrapped in “...”");
+
+  // Type draft text, navigate to #/memory and back, push SSE update -> draft & excerpt survive
+  superInput.value = "这是一段跨导航保护的草稿";
+  for (const fn of (listeners.get("#super-input:input") || [])) fn({ target: superInput });
+  assert(ss.get("collie.superDraft")?.includes("这是一段跨导航保护的草稿"), "Draft must be saved to sessionStorage");
+
+  ctx.location.hash = "#/memory";
+  for (const fn of (winListeners.get("hashchange") || [])) fn();
+  await new Promise((r) => setTimeout(r, 40));
+
+  // 8e. Memory panel: ?meta=1 + on-demand ?file= + ETag/304 cache + save invalidation
+  assert.equal(memMetaCalls, 1, "Opening #/memory must request /api/super/memory?meta=1");
+  assert(memFileCalls.some((c) => c.path === "memory/instructions.md" && c.inm === ""), "Initial active tab must fetch memory/instructions.md without If-None-Match");
+  assert(getEl("#panel-body").innerHTML.includes("第一版内容"), "On-demand fetched memory text must render in panel");
+
+  // Trigger revalidate reload -> sends If-None-Match and handles 304 seamlessly
+  for (const fn of (listeners.get("#panel-body:click") || [])) {
+    await fn({ target: { closest: (s) => (s === "[data-mem-reload]" ? { dataset: { memReload: "memory/instructions.md" } } : null) } });
+  }
+  await new Promise((r) => setTimeout(r, 30));
+  assert(memFileCalls.some((c) => c.path === "memory/instructions.md" && c.inm === '"etag-v1"'), "Refreshing cached file must send If-None-Match");
+  assert(getEl("#panel-body").innerHTML.includes("第一版内容"), "304 Not Modified must retain cached file text");
+
+  // Save edited memory file -> invalidates cache and loads fresh v2 content
+  const mockEditForm = {
+    classList: { contains: (c) => c === "mem-edit" },
+    closest: (s) => (s === "[data-path]" ? { dataset: { path: "instructions.md" } } : null),
+    text: { value: "# 当前概览\n\n第二版更新内容" },
+  };
+  for (const fn of (listeners.get("#panel-body:submit") || [])) {
+    await fn({ preventDefault() {}, target: mockEditForm });
+  }
+  await new Promise((r) => setTimeout(r, 40));
+  assert(getEl("#panel-body").innerHTML.includes("第二版更新内容"), "Saving memory file must invalidate cache and display updated text");
+
+  // Navigate back to #/collie and receive SSE update -> draft & excerpt still intact!
+  ctx.location.hash = "#/collie";
+  for (const fn of (winListeners.get("hashchange") || [])) fn();
+  sseHandlers.get("super")?.({ data: JSON.stringify(initialSnap) });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(superInput.value, "这是一段跨导航保护的草稿", "Draft text must survive route switch and SSE redraw");
+  assert.equal(getEl("#re-draft").hidden, false, "Excerpt quote bar must survive route switch and SSE redraw");
+
+  // Submit #super-composer -> sends re + quote_text (<=300 runes) and clears draft + sessionStorage
+  for (const fn of (listeners.get("#super-composer:submit") || [])) {
+    await fn({ preventDefault() {}, target: composerForm });
+  }
+  await new Promise((r) => setTimeout(r, 30));
+  assert(sayPayload, "Submitting #super-composer must POST /api/super/say");
+  assert.equal(sayPayload.re, "m1", "POST /api/super/say must include original message id in re");
+  assert.equal(Array.from(sayPayload.quote_text || "").length, 300, "quote_text must be clamped to 300 Unicode code points");
+  assert.equal(superInput.value, "", "Successful send must clear composer input");
+  assert.equal(getEl("#re-draft").hidden, true, "Successful send must clear #re-draft");
+  assert.equal(ss.has("collie.superDraft"), false, "Successful send must clear collie.superDraft from sessionStorage");
+}
+
+await runP2FrontendTests();
+
+console.log("Frontend runtime smoke test passed (login + #/collie + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index).");

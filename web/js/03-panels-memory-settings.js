@@ -11,6 +11,174 @@
   let memCreatingSkill = false;
   let memArchiveFilter = "";
   let memLastData = null;
+  const memFileCache = new Map();    // canonicalPath -> { etag, file }
+  const memFileInflight = new Map(); // canonicalPath -> Promise
+  const memFileErrors = new Map();   // canonicalPath -> errMsg
+  let memCacheVersion = 0;
+
+  function canonicalMemPath(row, kind = "file") {
+    if (!row) return "";
+    if (row.path) return row.path;
+    if (kind === "dream") return "dreams/" + (row.name || "");
+    if (kind === "skill") return (row.scope === "router" ? ".agents/skills/" : "skills/") + (row.slug || "") + "/SKILL.md";
+    return row.legacy ? (row.name || "") : "memory/" + (row.name || "");
+  }
+  function parseSkillFrontmatter(raw, fallbackSlug = "") {
+    const s = String(raw || "");
+    const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(s);
+    if (!m) return { name: fallbackSlug, description: "", body: s };
+    let name = fallbackSlug, description = "";
+    for (const line of m[1].split(/\r?\n/)) {
+      const kv = /^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/.exec(line.trim());
+      if (!kv) continue;
+      const val = kv[2].trim().replace(/^["']|["']$/g, "");
+      if (kv[1] === "name" && val) name = val;
+      if (kv[1] === "description" && val) description = val;
+    }
+    return { name, description, body: m[2] || "" };
+  }
+  function invalidateMemoryCache(...paths) {
+    let changed = false;
+    for (const p of paths) {
+      if (!p) continue;
+      if (memFileCache.delete(p)) changed = true;
+      if (memFileErrors.delete(p)) changed = true;
+    }
+    if (changed) memCacheVersion++;
+  }
+  async function fetchMemoryFile(canonicalPath, { revalidate = false } = {}) {
+    if (!canonicalPath) return null;
+    const cached = memFileCache.get(canonicalPath);
+    if (cached && !revalidate) return cached.file;
+    if (memFileInflight.has(canonicalPath)) return memFileInflight.get(canonicalPath);
+    const p = (async () => {
+      try {
+        const urlPath = `/api/super/memory?file=${encodeURIComponent(canonicalPath)}`;
+        const req = routeReq(urlPath);
+        const headers = {};
+        if (req.hub) headers.Authorization = "Bearer " + req.hub.token;
+        if (cached?.etag) headers["If-None-Match"] = cached.etag;
+        const res = await fetch(req.url, {
+          method: "GET",
+          headers,
+          credentials: req.hub ? "omit" : "same-origin",
+        });
+        if (!req.hub) noteBuild(res.headers.get("X-Collie-Web"));
+        if (res.status === 304 && cached) {
+          memFileErrors.delete(canonicalPath);
+          return cached.file;
+        }
+        if (res.status === 401) {
+          if (!req.hub) showLogin();
+          throw Object.assign(new Error("请重新登录后查看"), { status: 401 });
+        }
+        let data = {};
+        try { data = await res.json(); } catch {}
+        if (!res.ok) throw Object.assign(new Error(data?.error || res.statusText || "加载失败"), { status: res.status });
+        const file = data?.file || { path: canonicalPath, text: "" };
+        const etag = res.headers.get("ETag") || res.headers.get("etag") || "";
+        memFileCache.set(canonicalPath, { etag, file });
+        memFileErrors.delete(canonicalPath);
+        memCacheVersion++;
+        return file;
+      } catch (err) {
+        memFileErrors.set(canonicalPath, err?.message || "加载失败");
+        memCacheVersion++;
+        return cached?.file || null;
+      } finally {
+        memFileInflight.delete(canonicalPath);
+      }
+    })();
+    memFileInflight.set(canonicalPath, p);
+    return p;
+  }
+  function memResolvedFile(row, kind = "file") {
+    const path = canonicalMemPath(row, kind);
+    const cached = path ? memFileCache.get(path) : null;
+    if (cached) {
+      return { ...row, path, text: cached.file?.text ?? "", _loaded: true, _err: "" };
+    }
+    if (!memLastData?.meta_mode) {
+      return { ...row, path, text: row?.text ?? "", _loaded: true, _err: "" };
+    }
+    return { ...row, path, text: "", _loaded: false, _err: memFileErrors.get(path) || "" };
+  }
+  function memResolvedSkill(sk) {
+    const base = memResolvedFile(sk, "skill");
+    if (base._loaded && base.text) {
+      const fm = parseSkillFrontmatter(base.text, sk.slug);
+      return {
+        ...base,
+        name: sk.name && sk.name !== sk.slug ? sk.name : (fm.name || sk.slug),
+        description: sk.description || fm.description || "",
+        body: sk.body || fm.body || base.text,
+      };
+    }
+    return base;
+  }
+  function renderMemoryDOM(r, tab = memTab) {
+    const body = $("#panel-body");
+    if (!body || !r || view !== "memory" || memEditing || memCreatingNote || memCreatingSkill) return;
+    const sig = [tab, memArchOpen, memSelNote, memSelSkill, memArchiveFilter, memCacheVersion, JSON.stringify(r), sup.workers.map((w) => w.name + ":" + workerStatus(w)).join()].join("|");
+    if (sig !== body._memSig) {
+      const open = new Set([...body.querySelectorAll("details.mem-fold[open]")].map((d) => d.dataset.memPath || d.dataset.path || d.querySelector("summary")?.textContent));
+      const first = !body._memSig;
+      body._memSig = sig;
+      body.innerHTML = memoryHTML(r, tab);
+      enhanceSelects(body);
+      if (!first) body.querySelectorAll("details.mem-fold").forEach((d) => d.open = open.has(d.dataset.memPath || d.dataset.path || d.querySelector("summary")?.textContent));
+    }
+  }
+  function hydrateMemoryTab(r, tab = memTab, { revalidate = false } = {}) {
+    if (!r || !r.meta_mode) return Promise.resolve();
+    const files = r.files || [];
+    const skills = r.skills || [];
+    const dreams = r.dreams || [];
+    const toFetch = new Map(); // canonicalPath -> { row, forceReval }
+    const want = (row, kind, forceReval = revalidate) => {
+      if (!row) return;
+      const p = canonicalMemPath(row, kind);
+      if (!p) return;
+      const cached = memFileCache.get(p);
+      const stale = cached && ((row.mod && cached.file?.mod && cached.file.mod !== row.mod) || (typeof row.size === "number" && typeof cached.file?.size === "number" && cached.file.size !== row.size));
+      if (!cached || stale || forceReval) {
+        toFetch.set(p, { forceReval: Boolean(forceReval || stale) });
+      }
+    };
+    const body = $("#panel-body");
+    const openPaths = new Set(body ? [...body.querySelectorAll("details.mem-fold[open]")].map((d) => d.dataset?.memPath).filter(Boolean) : []);
+    if (tab === "active") {
+      for (const f of files) {
+        if (f.legacy || f.name === "instructions.md" || f.name === "notes/index.md" || /^tasks\/[^/]+\.md$/.test(f.name) || openPaths.has(canonicalMemPath(f, "file"))) {
+          want(f, "file");
+        }
+      }
+    } else if (tab === "notes") {
+      const idx = files.find((f) => f.name === "notes/index.md");
+      if (idx) want(idx, "file", false);
+      const topicNotes = files.filter((f) => f.name.startsWith("notes/") && f.name !== "notes/index.md").sort((a, b) => a.name.localeCompare(b.name));
+      const allNotes = [...topicNotes, ...(idx ? [idx] : [])];
+      const selName = memSelNote && allNotes.some((f) => f.name === memSelNote) ? memSelNote : ((topicNotes[0] || idx || {}).name || "");
+      const curNote = allNotes.find((f) => f.name === selName);
+      if (curNote) want(curNote, "file", revalidate);
+    } else if (tab === "skills") {
+      const selSlug = memSelSkill && skills.some((s) => s.slug === memSelSkill) ? memSelSkill : (skills[0]?.slug || "");
+      const curSkill = skills.find((s) => s.slug === selSlug);
+      if (curSkill) want(curSkill, "skill", revalidate);
+    } else if (tab === "archive") {
+      if (dreams.length) want(dreams[0], "dream");
+      for (const d of dreams) {
+        if (openPaths.has(canonicalMemPath(d, "dream"))) want(d, "dream");
+      }
+      for (const f of files) {
+        if (f.name.startsWith("tasks/done/") && openPaths.has(canonicalMemPath(f, "file"))) want(f, "file");
+      }
+    }
+    if (!toFetch.size) return Promise.resolve();
+    return Promise.all([...toFetch.entries()].map(([p, opts]) => fetchMemoryFile(p, { revalidate: opts.forceReval }))).then(() => {
+      if (view === "memory" && memLastData === r) renderMemoryDOM(r, memTab);
+    });
+  }
   let settingsTab = store.get("settingsTab", "collie"); // "collie" | "local"
   let timersData = [];
   let timerModalId = "";
@@ -136,19 +304,12 @@
           body.innerHTML = evalHTML(r);
         }
       } else if (which === "memory") {
-        const r = await api("/api/super/memory");
+        const r = await api("/api/super/memory?meta=1");
         if (view !== "memory" || memEditing || memCreatingNote || memCreatingSkill) return;
         memLastData = r;
         renderPanelTabs("memory", r);
-        const sig = [memTab, memArchOpen, memSelNote, memSelSkill, memArchiveFilter, JSON.stringify(r), sup.workers.map((w) => w.name + ":" + workerStatus(w)).join()].join("|");
-        if (sig !== body._memSig) {
-          const open = new Set([...body.querySelectorAll("details.mem-fold[open]")].map((d) => d.dataset.path || d.querySelector("summary")?.textContent));
-          const first = !body._memSig;
-          body._memSig = sig;
-          body.innerHTML = memoryHTML(r, memTab);
-          enhanceSelects(body);
-          if (!first) body.querySelectorAll("details.mem-fold").forEach((d) => d.open = open.has(d.dataset.path || d.querySelector("summary")?.textContent));
-        }
+        renderMemoryDOM(r, memTab);
+        hydrateMemoryTab(r, memTab, { revalidate: false });
       } else if (which === "timers") {
         const r = await api("/api/super/timers");
         if (view !== "timers") return;
@@ -297,8 +458,9 @@
     return !t;
   };
   function memoryHTML(r, tab = "active") {
-    const files = r.files || [];
-    const skills = r.skills || [];
+    const files = (r.files || []).map((f) => memResolvedFile(f, "file"));
+    const skills = (r.skills || []).map((s) => memResolvedSkill(s));
+    const dreams = (r.dreams || []).map((d) => memResolvedFile(d, "dream"));
     const by = (f) => files.filter(f);
     const upFront = typeof r.up_front === "number" ? r.up_front : (r.loaded || 0);
     const msgSize = typeof r.messages_size === "number" ? r.messages_size : Math.max(0, (r.loaded || 0) - (upFront || 0));
@@ -400,17 +562,24 @@
 
     const card = (f, o = {}) => {
       const edit = !f.legacy && o.edit !== false;
-      const seedOnly = isDefaultSeedText(f.name, f.text);
-      const summarySub = seedOnly ? (o.seedHint || "尚未写入内容") : (o.sub ?? firstLine(f.text, ""));
-      const customBody = !seedOnly && o.customView ? o.customView(f) : "";
-      const viewBody = seedOnly
-        ? `<div class="mem-seed-empty"><span>${esc(o.seedDesc || "尚未填写内容。点击右侧按钮即可直接编辑保存。")}</span>${edit ? `<button type="button" class="btn small" data-act="mem-edit">立即填写</button>` : ""}</div>`
-        : (customBody || md(f.text));
+      const loaded = f._loaded !== false;
+      const seedOnly = loaded && isDefaultSeedText(f.name, f.text);
+      const summarySub = !loaded
+        ? (o.sub ?? (f.size > 0 ? "展开后按需加载正文" : "空文件"))
+        : seedOnly ? (o.seedHint || "尚未写入内容") : (o.sub ?? firstLine(f.text, ""));
+      const customBody = loaded && !seedOnly && o.customView ? o.customView(f) : "";
+      const viewBody = !loaded
+        ? (f._err
+          ? `<div class="mem-seed-empty"><span>加载失败：${esc(f._err)}</span><button type="button" class="btn small" data-mem-reload="${esc(f.path)}">重试</button></div>`
+          : `<div class="mem-seed-empty"><span>正在按需加载正文…</span></div>`)
+        : seedOnly
+          ? `<div class="mem-seed-empty"><span>${esc(o.seedDesc || "尚未填写内容。点击右侧按钮即可直接编辑保存。")}</span>${edit ? `<button type="button" class="btn small" data-act="mem-edit">立即填写</button>` : ""}</div>`
+          : (customBody || md(f.text));
       const delBtn = o.deletable ? `<button type="button" class="btn small danger-ghost" data-act="mem-del" data-del-path="${esc(f.name)}">删除</button>` : "";
-      return `<details class="mem-fold" ${o.open ? "open" : ""} data-path="${esc(f.name)}"><summary>
+      return `<details class="mem-fold" ${o.open ? "open" : ""} data-path="${esc(f.name)}" data-mem-path="${esc(f.path)}"><summary>
           <span class="mono mem-name">${esc(o.label || f.name)}</span><span class="grow">${esc(summarySub)}</span><span class="muted mono" style="font-size:11.5px">${kb(f.size)}</span></summary>
         <div class="mem-body msg assistant" data-view>${viewBody}</div>
-        ${edit || o.deletable ? `<div class="mem-tools">${o.crew ? crew(f) : ""}<span class="muted grow">${esc(dayTime(f.mod))} 更新</span>${delBtn}${edit ? `<button type="button" class="btn small" data-act="mem-edit">编辑</button>` : ""}</div>` : ""}
+        ${edit || o.deletable ? `<div class="mem-tools">${o.crew && loaded ? crew(f) : ""}<span class="muted grow">${esc(dayTime(f.mod))} 更新</span>${delBtn}${edit ? `<button type="button" class="btn small" data-act="mem-edit">编辑</button>` : ""}</div>` : ""}
         ${edit ? `<form class="mem-edit" hidden><textarea name="text" spellcheck="false">${esc(f.text)}</textarea>
           <div class="form-actions"><span class="muted grow">保存至 Hub 主本并自动同步到运行中的 Collie 节点。</span><button type="button" class="btn small" data-act="mem-cancel">取消</button><button class="btn primary small">保存修改</button></div></form>` : ""}
       </details>`;
@@ -686,7 +855,7 @@
             <div class="mni-file mono">index.md · ${kb(indexFile.size)}</div>
           </button>` : ""}
         </aside>
-        <div class="card mem-reader" ${curNote ? `data-path="${esc(curNote.name)}"` : ""}>
+        <div class="card mem-reader" ${curNote ? `data-path="${esc(curNote.name)}" data-mem-path="${esc(curNote.path)}"` : ""}>
           ${curNote ? `
             <div class="mem-reader-hd">
               <div class="mrh-main">
@@ -702,7 +871,13 @@
                 <button type="button" class="btn small" data-act="mem-edit">编辑</button>
               </div>
             </div>
-            <div class="mem-body msg assistant" data-view>${isDefaultSeedText(curNote.name, curNote.text) ? `<div class="mem-seed-empty"><span>尚未填写内容。</span><button type="button" class="btn small" data-act="mem-edit">立即填写</button></div>` : md(curNote.text)}</div>
+            <div class="mem-body msg assistant" data-view>${curNote._loaded === false
+              ? (curNote._err
+                ? `<div class="mem-seed-empty"><span>加载失败：${esc(curNote._err)}</span><button type="button" class="btn small" data-mem-reload="${esc(curNote.path)}">重试</button></div>`
+                : `<div class="mem-seed-empty"><span>正在按需加载正文…</span></div>`)
+              : isDefaultSeedText(curNote.name, curNote.text)
+                ? `<div class="mem-seed-empty"><span>尚未填写内容。</span><button type="button" class="btn small" data-act="mem-edit">立即填写</button></div>`
+                : md(curNote.text)}</div>
             <div class="mem-tools">${crew(curNote)}<span class="muted grow">存储于 Hub <code>${esc(tilde(r.dir))}/memory/${esc(curNote.name)}</code></span></div>
             <form class="mem-edit" hidden>
               <textarea name="text" spellcheck="false">${esc(curNote.text)}</textarea>
@@ -764,7 +939,7 @@
             </button>`;
           }).join("")}
         </aside>
-        <div class="card mem-reader" ${curSkill ? `data-skill-slug="${esc(curSkill.slug)}" data-skill-scope="${esc(curSkill.scope)}"` : ""}>
+        <div class="card mem-reader" ${curSkill ? `data-skill-slug="${esc(curSkill.slug)}" data-skill-scope="${esc(curSkill.scope)}" data-mem-path="${esc(curSkill.path)}"` : ""}>
           ${curSkill ? (() => {
             const isShared = curSkill.scope === "shared";
             const hubRel = isShared ? `skills/${curSkill.slug}/SKILL.md` : `.agents/skills/${curSkill.slug}/SKILL.md`;
@@ -793,7 +968,11 @@
                   <div class="msmb-row"><span class="msmb-k">Hub 存储与同步</span><span class="msmb-v mono">${esc(tilde(r.dir))}/${esc(hubRel)}</span><span class="msmb-note">${esc(distText)}</span></div>
                   ${curSkill.extra_files?.length ? `<div class="msmb-row"><span class="msmb-k">同目录附属脚本</span><span class="msmb-v mono">${curSkill.extra_files.map((x) => esc(x)).join(" , ")}</span></div>` : ""}
                 </div>
-                <div class="mem-body msg assistant">${md(curSkill.body || curSkill.text)}</div>
+                <div class="mem-body msg assistant">${curSkill._loaded === false
+                  ? (curSkill._err
+                    ? `<div class="mem-seed-empty"><span>加载失败：${esc(curSkill._err)}</span><button type="button" class="btn small" data-mem-reload="${esc(curSkill.path)}">重试</button></div>`
+                    : `<div class="mem-seed-empty"><span>正在按需加载 SKILL.md…</span></div>`)
+                  : md(curSkill.body || curSkill.text)}</div>
               </div>
               <form class="mem-edit mem-skill-edit" hidden>
                 <div class="mem-skill-edit-bar">
@@ -858,8 +1037,12 @@
           <span class="grow"></span>
           <button type="button" class="btn small" data-act="dream-now" ${r.dreaming ? "disabled" : ""}>${r.dreaming ? "整理中…" : "立即整理记忆"}</button>
         </div>
-        <div class="card">${r.dreams?.length
-          ? r.dreams.map((d, i) => `<details class="mem-fold" ${i === 0 ? "open" : ""} data-path="dreams/${esc(d.name)}"><summary><span class="mono mem-name">${esc(d.name.replace(/\.md$/, ""))}</span><span class="grow">${esc(firstLine(d.text, d.name))}</span><span class="muted mono" style="font-size:11.5px">${kb(d.size || d.text?.length || 0)}</span></summary><div class="mem-body msg assistant">${renderDreamBody(d.text)}</div></details>`).join("")
+        <div class="card">${dreams.length
+          ? dreams.map((d, i) => `<details class="mem-fold" ${i === 0 ? "open" : ""} data-path="dreams/${esc(d.name)}" data-mem-path="${esc(d.path)}"><summary><span class="mono mem-name">${esc(d.name.replace(/\.md$/, ""))}</span><span class="grow">${esc(d._loaded === false ? "展开后按需加载正文" : firstLine(d.text, d.name))}</span><span class="muted mono" style="font-size:11.5px">${kb(d.size || d.text?.length || 0)}</span></summary><div class="mem-body msg assistant">${d._loaded === false
+            ? (d._err
+              ? `<div class="mem-seed-empty"><span>加载失败：${esc(d._err)}</span><button type="button" class="btn small" data-mem-reload="${esc(d.path)}">重试</button></div>`
+              : `<div class="mem-seed-empty"><span>正在按需加载正文…</span></div>`)
+            : renderDreamBody(d.text)}</div></details>`).join("")
           : `<div class="empty-state"><span class="es-ico"><svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg></span><b>还没有做梦整理记录</b><span>当天有新对话时，Collie 会在凌晨自动回顾对话并精简长期记忆，也可点击上方「立即整理记忆」手动触发。</span></div>`}</div>
       </div>
 
@@ -1786,11 +1969,16 @@
         const summary = f.summary.value.trim();
         const text = f.text.value.trim() || `# ${slug}\n`;
         await api("/api/super/memory", { body: { path: notePath, text } });
+        invalidateMemoryCache("memory/" + notePath);
         if (summary && memLastData?.files) {
           const idxFile = memLastData.files.find((x) => x.name === "notes/index.md");
-          const existingIdx = String(idxFile?.text || "# Notes\n").trimEnd();
+          const idxPath = idxFile ? canonicalMemPath(idxFile, "file") : "memory/notes/index.md";
+          if (memLastData.meta_mode && !memFileCache.has(idxPath)) await fetchMemoryFile(idxPath);
+          const idxLoaded = idxFile ? memResolvedFile(idxFile, "file") : null;
+          const existingIdx = String(idxLoaded?.text || "# Notes\n").trimEnd();
           if (!existingIdx.includes(slug + ".md")) {
             await api("/api/super/memory", { body: { path: "notes/index.md", text: `${existingIdx}\n${slug}.md — ${summary}\n` } });
+            invalidateMemoryCache("memory/notes/index.md");
           }
         }
         memCreatingNote = false;
@@ -1805,6 +1993,7 @@
         const mdBody = f.body.value.trim() || `# ${slug}\n`;
         const fullText = `---\nname: ${slug}\ndescription: ${desc}\n---\n\n${mdBody}\n`;
         await api("/api/super/skills", { body: { slug, scope, text: fullText } });
+        invalidateMemoryCache(`skills/${slug}/SKILL.md`, `.agents/skills/${slug}/SKILL.md`);
         memCreatingSkill = false;
         memSelSkill = slug;
         $("#panel-body")._memSig = "";
@@ -1816,12 +2005,16 @@
         const prevScope = box.dataset.skillScope;
         const scope = f.scope.value;
         await api("/api/super/skills", { body: { slug, prev_slug: slug, scope, prev_scope: prevScope, text: f.text.value } });
+        invalidateMemoryCache(`skills/${slug}/SKILL.md`, `.agents/skills/${slug}/SKILL.md`);
         memEditing = false;
         $("#panel-body")._memSig = "";
         toast(scope === "shared" ? "已更新 Skill 并同步至各电脑节点" : "已更新 Skill（中枢自用）");
         loadPanel("memory");
       } else if (f.classList.contains("mem-edit")) {
-        await api("/api/super/memory", { body: { path: f.closest("[data-path]").dataset.path, text: f.text.value } });
+        const box = f.closest("[data-path]");
+        const rel = box.dataset.path;
+        await api("/api/super/memory", { body: { path: rel, text: f.text.value } });
+        invalidateMemoryCache(box.dataset.memPath, "memory/" + rel, rel);
         memEditing = false;
         $("#panel-body")._memSig = "";
         toast("已保存");
@@ -1862,6 +2055,15 @@
       store.set("memArchOpen", memArchOpen);
       const cue = e.target.querySelector(".mem-arch-cue");
       if (cue) cue.textContent = memArchOpen ? "收起" : "展开";
+      return;
+    }
+    if (e.target?.matches?.("details.mem-fold[data-mem-path]") && e.target.open && memLastData?.meta_mode) {
+      const mp = e.target.dataset.memPath;
+      if (mp) {
+        fetchMemoryFile(mp, { revalidate: true }).then(() => {
+          if (view === "memory" && memLastData) renderMemoryDOM(memLastData, memTab);
+        });
+      }
     }
   }, true);
 
@@ -1901,12 +2103,22 @@
       memArchiveFilter = e.target.value;
       if (memLastData && view === "memory" && memTab === "archive") {
         const q = memArchiveFilter.trim().toLowerCase();
-        const done = (memLastData.files || []).filter((f) => f.name.startsWith("tasks/done/")).sort((a, b) => new Date(b.mod) - new Date(a.mod));
-        const filtered = q ? done.filter((f) => f.name.toLowerCase().includes(q) || f.text.toLowerCase().includes(q)) : done;
+        const done = (memLastData.files || [])
+          .filter((f) => f.name.startsWith("tasks/done/"))
+          .map((f) => memResolvedFile(f, "file"))
+          .sort((a, b) => new Date(b.mod) - new Date(a.mod));
+        const filtered = q ? done.filter((f) => f.name.toLowerCase().includes(q) || String(f.text || "").toLowerCase().includes(q)) : done;
         const listEl = $("#mem-done-list");
         if (listEl) {
           listEl.innerHTML = filtered.length
-            ? filtered.map((f) => `<details class="mem-fold" data-path="${esc(f.name)}"><summary><span class="mono mem-name">${esc(f.name.replace(/^tasks\/done\//, ""))}</span><span class="grow">${esc(String(f.text || "").split("\n").filter((l) => !/^\s*#/.test(l)).map((l) => l.trim()).find(Boolean) || "")}</span><span class="muted mono" style="font-size:11.5px">${kb(f.size)}</span></summary><div class="mem-body msg assistant" data-view>${md(f.text)}</div><div class="mem-tools"><span class="muted grow">${esc(dayTime(f.mod))} 更新</span><button type="button" class="btn small danger-ghost" data-act="mem-del" data-del-path="${esc(f.name)}">删除</button><button type="button" class="btn small" data-act="mem-edit">编辑</button></div><form class="mem-edit" hidden><textarea name="text" spellcheck="false">${esc(f.text)}</textarea><div class="form-actions"><span class="muted grow">保存至 Hub 主本。</span><button type="button" class="btn small" data-act="mem-cancel">取消</button><button class="btn primary small">保存修改</button></div></form></details>`).join("")
+            ? filtered.map((f) => {
+                const body = f._loaded
+                  ? md(f.text)
+                  : (f._error
+                    ? `<div class="muted">加载失败：${esc(f._error)} <button type="button" class="btn small" data-mem-reload="${esc(f.path)}">重试</button></div>`
+                    : `<div class="muted">${f._loading ? "加载中…" : "展开后按需加载正文…"}</div>`);
+                return `<details class="mem-fold" data-path="${esc(f.name)}" data-mem-path="${esc(f.path)}"><summary><span class="mono mem-name">${esc(f.name.replace(/^tasks\/done\//, ""))}</span><span class="grow">${esc(String(f.text || "").split("\n").filter((l) => !/^\s*#/.test(l)).map((l) => l.trim()).find(Boolean) || "")}</span><span class="muted mono" style="font-size:11.5px">${kb(f.size)}</span></summary><div class="mem-body msg assistant" data-view>${body}</div><div class="mem-tools"><span class="muted grow">${esc(dayTime(f.mod))} 更新</span><button type="button" class="btn small danger-ghost" data-act="mem-del" data-del-path="${esc(f.name)}">删除</button><button type="button" class="btn small" data-act="mem-edit">编辑</button></div><form class="mem-edit" hidden><textarea name="text" spellcheck="false">${esc(f.text)}</textarea><div class="form-actions"><span class="muted grow">保存至 Hub 主本。</span><button type="button" class="btn small" data-act="mem-cancel">取消</button><button class="btn primary small">保存修改</button></div></form></details>`;
+              }).join("")
             : `<div class="mem-compact-empty">没有匹配该关键词的归档任务</div>`;
         }
       }
@@ -1914,6 +2126,15 @@
   });
 
   $("#panel-body").addEventListener("click", async (e) => {
+    const reloadEl = e.target.closest("[data-mem-reload]");
+    if (reloadEl) {
+      const mp = reloadEl.dataset.memReload;
+      if (mp) {
+        await fetchMemoryFile(mp, { revalidate: true });
+        if (view === "memory" && memLastData) renderMemoryDOM(memLastData, memTab);
+      }
+      return;
+    }
     const jumpEl = e.target.closest("[data-mem-jump]");
     if (jumpEl) {
       const targetTab = jumpEl.dataset.memJump;
@@ -1923,8 +2144,8 @@
       renderPanelTabs("memory", memLastData);
       $("#panel-body")._memSig = "";
       if (memLastData) {
-        $("#panel-body").innerHTML = memoryHTML(memLastData, memTab);
-        enhanceSelects($("#panel-body"));
+        renderMemoryDOM(memLastData, memTab);
+        hydrateMemoryTab(memLastData, memTab, { revalidate: true });
       } else {
         loadPanel("memory");
       }
@@ -1935,7 +2156,10 @@
       memSelNote = selNoteEl.dataset.selNote;
       memEditing = false;
       $("#panel-body")._memSig = "";
-      if (memLastData) { $("#panel-body").innerHTML = memoryHTML(memLastData, memTab); enhanceSelects($("#panel-body")); }
+      if (memLastData) {
+        renderMemoryDOM(memLastData, memTab);
+        hydrateMemoryTab(memLastData, memTab, { revalidate: true });
+      }
       return;
     }
     const selSkillEl = e.target.closest("[data-sel-skill]");
@@ -1943,7 +2167,10 @@
       memSelSkill = selSkillEl.dataset.selSkill;
       memEditing = false;
       $("#panel-body")._memSig = "";
-      if (memLastData) { $("#panel-body").innerHTML = memoryHTML(memLastData, memTab); enhanceSelects($("#panel-body")); }
+      if (memLastData) {
+        renderMemoryDOM(memLastData, memTab);
+        hydrateMemoryTab(memLastData, memTab, { revalidate: true });
+      }
       return;
     }
     // Eval health panel: window switch, refresh, and CLI hint copy
@@ -2000,6 +2227,12 @@
     if (!t) return;
     if (t.dataset.act === "mem-edit" || t.dataset.act === "mem-cancel") {
       const box = t.closest("[data-path]");
+      const mp = box?.dataset?.memPath;
+      if (t.dataset.act === "mem-edit" && memLastData?.meta_mode && mp && !memFileCache.has(mp)) {
+        const loaded = await fetchMemoryFile(mp);
+        const ta = box.querySelector(".mem-edit textarea");
+        if (ta && loaded) ta.value = loaded.text || "";
+      }
       memEditing = t.dataset.act === "mem-edit";
       const formEl = box.querySelector(".mem-edit");
       const viewEl = box.querySelector("[data-view]");
@@ -2023,12 +2256,17 @@
       if (!p || !confirm(`确认删除记忆文件「${p}」？`)) return;
       try {
         await api("/api/super/memory/delete", { body: { path: p } });
+        invalidateMemoryCache("memory/" + p, p);
         if (p.startsWith("notes/") && memLastData?.files) {
           const short = p.replace(/^notes\//, "");
           const idxFile = memLastData.files.find((x) => x.name === "notes/index.md");
-          if (idxFile?.text && idxFile.text.includes(short)) {
-            const nextLines = idxFile.text.split("\n").filter((l) => !l.includes(short)).join("\n");
+          const idxPath = idxFile ? canonicalMemPath(idxFile, "file") : "memory/notes/index.md";
+          if (memLastData.meta_mode && !memFileCache.has(idxPath)) await fetchMemoryFile(idxPath);
+          const idxLoaded = idxFile ? memResolvedFile(idxFile, "file") : null;
+          if (idxLoaded?.text && idxLoaded.text.includes(short)) {
+            const nextLines = idxLoaded.text.split("\n").filter((l) => !l.includes(short)).join("\n");
             await api("/api/super/memory", { body: { path: "notes/index.md", text: nextLines } });
+            invalidateMemoryCache("memory/notes/index.md");
           }
         }
         if (memSelNote === p) memSelNote = "";
@@ -2047,6 +2285,12 @@
     }
     if (t.dataset.act === "skill-edit" || t.dataset.act === "skill-cancel-edit") {
       const box = t.closest("[data-skill-slug]");
+      const mp = box?.dataset?.memPath;
+      if (t.dataset.act === "skill-edit" && memLastData?.meta_mode && mp && !memFileCache.has(mp)) {
+        const loaded = await fetchMemoryFile(mp);
+        const ta = box.querySelector(".mem-skill-edit textarea");
+        if (ta && loaded) ta.value = loaded.text || "";
+      }
       memEditing = t.dataset.act === "skill-edit";
       const formEl = box?.querySelector(".mem-skill-edit");
       const viewEl = box?.querySelector("[data-view]");
@@ -2067,7 +2311,11 @@
         : `将「${sk.name || slug}」切换为【Collie 中枢自用】？\n切换后，仅 Collie 主脑自己加载该技能，并从各电脑全局目录移除托管副本。`;
       if (!confirm(tip)) return;
       try {
-        await api("/api/super/skills", { body: { slug, prev_slug: slug, scope: nextScope, prev_scope: curScope, text: sk.text } });
+        const skPath = canonicalMemPath(sk, "skill");
+        if (memLastData?.meta_mode && !memFileCache.has(skPath)) await fetchMemoryFile(skPath);
+        const resolvedSk = memResolvedSkill(sk);
+        await api("/api/super/skills", { body: { slug, prev_slug: slug, scope: nextScope, prev_scope: curScope, text: resolvedSk.text } });
+        invalidateMemoryCache(`skills/${slug}/SKILL.md`, `.agents/skills/${slug}/SKILL.md`);
         $("#panel-body")._memSig = "";
         toast(nextScope === "shared" ? "已切换为全节点共享并下发同步" : "已切换为 Collie 中枢自用");
         loadPanel("memory");
@@ -2079,6 +2327,7 @@
       if (!slug || !confirm(`确认从 Hub 删除技能「${slug}」（并清理已同步到各节点的托管副本）？`)) return;
       try {
         await api("/api/super/skills/delete", { body: { slug } });
+        invalidateMemoryCache(`skills/${slug}/SKILL.md`, `.agents/skills/${slug}/SKILL.md`);
         if (memSelSkill === slug) memSelSkill = "";
         $("#panel-body")._memSig = "";
         toast("已删除该 Skill");
