@@ -61,6 +61,7 @@ type Worker struct {
 	LaunchPending   bool `json:"launch_pending,omitempty"`
 
 	Name        string    `json:"name"`
+	Role        string    `json:"role,omitempty"`
 	Kind        string    `json:"kind"`
 	Machine     string    `json:"machine,omitempty"` // "" = the hub's own machine
 	Cwd         string    `json:"cwd"`
@@ -174,7 +175,46 @@ type Policy struct {
 	Allow  []string `json:"allow,omitempty"`
 }
 
+type RoleProfile struct {
+	Name    string `json:"name"`
+	Note    string `json:"note,omitempty"`
+	Machine string `json:"machine,omitempty"`
+	Kind    string `json:"kind"`
+	Model   string `json:"model,omitempty"`
+	Effort  string `json:"effort,omitempty"`
+}
+
+func normalizeRoles(roles []RoleProfile) error {
+	names := make(map[string]bool, len(roles))
+	for i := range roles {
+		r := &roles[i]
+		r.Name = strings.TrimSpace(r.Name)
+		if r.Name == "" {
+			return fmt.Errorf("roles[%d]: name is required", i)
+		}
+		if names[r.Name] {
+			return fmt.Errorf("duplicate role name %q", r.Name)
+		}
+		names[r.Name] = true
+		r.Kind = kinds[strings.TrimSpace(r.Kind)]
+		if r.Kind != "codex" && r.Kind != "agy" && r.Kind != "pi" {
+			return fmt.Errorf("role %q: kind must be codex, agy or pi", r.Name)
+		}
+		r.Machine = strings.TrimSpace(r.Machine)
+		if r.Machine != "" && r.Machine != "wlc" && r.Machine != "hub" {
+			return fmt.Errorf("role %q: machine must be empty, wlc or hub", r.Name)
+		}
+		r.Note = strings.TrimSpace(r.Note)
+		r.Model, r.Effort = strings.TrimSpace(r.Model), strings.TrimSpace(r.Effort)
+		if !modelNameRe.MatchString(r.Model) || !modelNameRe.MatchString(r.Effort) {
+			return fmt.Errorf("role %q: invalid model or effort", r.Name)
+		}
+	}
+	return nil
+}
+
 type Settings struct {
+	Roles         []RoleProfile `json:"roles,omitempty"`
 	RouterKind    string   `json:"router_kind"`
 	RouterMachine string   `json:"router_machine,omitempty"`
 	RouterArgs    []string `json:"router_args,omitempty"`
@@ -243,6 +283,7 @@ func defaultState(home string) *State {
 			{Source: "webhook:*", Action: "candidate"},
 		},
 		Settings: Settings{
+			Roles: []RoleProfile{},
 			RouterKind: "claude", WorkerKind: "claude", WorkerCwd: home,
 			NotifyLevel: "normal", StallMinutes: 12, ReplyChars: 200,
 		},

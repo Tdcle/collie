@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -12,6 +13,53 @@ import (
 )
 
 var workerNameRe = regexp.MustCompile(`[^a-z0-9_-]+`)
+
+func (s *Server) spawnProjectMachine(taskID, cwd, brief string) (string, error) {
+	projects := s.snapshotProjects()
+	if taskID != "" && len(projects) > 0 {
+		task, err := s.sup.ledger.GetTask(taskID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
+		if err == nil {
+			for _, p := range projects {
+				if p.ID == task.ProjectID {
+					return firstNonEmpty(p.Machine, "hub"), nil
+				}
+			}
+		}
+	}
+	var matches []*Project
+	if cwd != "" && len(projects) > 0 {
+		machines := map[string]Machine{}
+		for _, m := range s.allMachines() {
+			machines[m.ID] = m
+		}
+		nearest := math.MaxInt
+		for _, p := range projects {
+			n := p.rootDistance(cwd, machines[p.Machine])
+			if n == math.MaxInt || n > nearest {
+				continue
+			}
+			if n < nearest {
+				nearest, matches = n, nil
+			}
+			matches = append(matches, p)
+		}
+	}
+	if len(matches) == 0 {
+		matches = matchProjectsInText(projects, brief)
+	}
+	var machine string
+	for _, p := range matches {
+		m := firstNonEmpty(p.Machine, "hub")
+		if machine != "" && machine != m {
+			return "", nil
+		}
+		machine = m
+	}
+	return machine, nil
+}
 
 func (sp *Super) resumeFrom(name string) (*Worker, error) {
 	sp.mu.Lock()
@@ -200,6 +248,7 @@ func (sp *Super) Spawn(kind, cwd, task, thread, name, by, machine, model, effort
 }
 
 type spawnIdentity struct {
+	Role                              string
 	RequestID, TaskID, Hash           string
 	ReviewOfTaskID, PreviousAttemptID string
 	Acceptance                        []AcceptanceCriterion
@@ -286,7 +335,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	var quotaRerouteNote string
 	if resume == "" && sp.s != nil {
 		if bad, why := sp.s.isAgentUnusableForDispatch(m.ID, kinds[kind]); bad {
-			if alt := sp.healthyFallbackKindOn(m, kind); alt != "" && id.PreviousAttemptID == "" {
+			if alt := sp.healthyFallbackKindOn(m, kind); alt != "" && id.PreviousAttemptID == "" && id.Role == "" {
 				oldKind := kind
 				kind, model, effort = alt, "", ""
 				quotaRerouteNote = fmt.Sprintf("%s 上的 %s 当前不可用（%s），已自动改派给额度正常的 %s", firstNonEmpty(m.Name, "本机"), oldKind, why, alt)
@@ -351,6 +400,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	}
 	spawnedFresh := resume == "" || (sp.s != nil && sp.s.isCollieWorkerSession(kind, m.ID, resume, ""))
 	w := &Worker{Name: name, Kind: kind, Model: model, Effort: effort, Machine: m.ID, Cwd: dir, Task: task, Thread: thread, CreatedBy: by, CreatedAt: time.Now(), Status: "waiting", FirstTurn: "queued", SpawnedFresh: spawnedFresh, Session: resume}
+	w.Role = id.Role
 	// Only a single human source can establish an unambiguous dispatch origin.
 	if by == routerName {
 		batch := append(append([]*Trigger(nil), sp.lastRouter...), sp.routerDelivering...)
@@ -358,7 +408,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 			w.OriginEntry = batch[0].Ref
 		}
 	}
-	if kinds[kind] == kinds[sp.st.Settings.WorkerKind] {
+	if id.Role == "" && kinds[kind] == kinds[sp.st.Settings.WorkerKind] {
 		if model == "" {
 			model = sp.st.Settings.WorkerModel
 		}

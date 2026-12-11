@@ -301,13 +301,14 @@ func cliSpawn(args []string) error {
 	reviewOf := fs.String("review-of", "", "original task to review independently")
 	var criteria multiFlag
 	fs.Var(&criteria, "criterion", "acceptance criterion as ID=check (repeatable)")
-	kind := fs.String("kind", "", "claude | codex | antigravity | pi (default from settings)")
+	fs.String("role", "", "worker role profile (see collie list)")
+	fs.String("kind", "", "claude | codex | antigravity | pi (default from settings)")
 	cwd := fs.String("cwd", "", "working directory (default from settings)")
 	thread := fs.String("thread", mainThread, "thread this work belongs to")
 	name := fs.String("name", "", "worker name (default kind-N)")
 	machine := fs.String("machine", "", "which computer (see `collie list`; default from settings)")
-	model := fs.String("model", "", "model to launch with (default from settings for the default kind)")
-	effort := fs.String("effort", "", "thinking effort: low | medium | high | xhigh | max ...")
+	fs.String("model", "", "model to launch with (default from settings for the default kind)")
+	fs.String("effort", "", "thinking effort: low | medium | high | xhigh | max ...")
 	var extraArgs multiFlag
 	fs.Var(&extraArgs, "arg", "extra flag passed to the agent CLI (repeatable, e.g. -arg -c -arg service_tier=\"fast\")")
 	sub := fs.Bool("subscribe", false, "route later events of --thread straight to this worker")
@@ -321,7 +322,7 @@ func cliSpawn(args []string) error {
 			return err
 		}
 	}
-	body := map[string]any{"kind": *kind, "cwd": *cwd, "name": *name, "task": t, "by": by(), "model": *model, "effort": *effort, "resume": *resume, "request_id": *requestID, "task_id": *taskID}
+	body := map[string]any{"cwd": *cwd, "name": *name, "task": t, "by": by(), "resume": *resume, "request_id": *requestID, "task_id": *taskID}
 	body["review_of_task_id"] = *reviewOf
 	var acceptance []AcceptanceCriterion
 	for _, entry := range criteria {
@@ -336,6 +337,10 @@ func cliSpawn(args []string) error {
 		body["args"] = []string(extraArgs)
 	}
 	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "role", "kind", "model", "effort":
+			body[f.Name] = f.Value.String()
+		}
 		if f.Name == "subscribe" {
 			body["subscribe"] = *sub
 		}
@@ -751,7 +756,8 @@ tidies memory/. Its journal is in dreams/.
   When a reply has no ` + "`--opt`" + ` buttons yet still needs the human to handle, review or answer
   (a todo for them, an open question, a report or issue awaiting sign-off), add ` + "`--check`" + `
   so it stays in their pending reminder; leave ` + "`--check`" + ` off for plain updates or closed items.
-- ` + "`{{BIN}} spawn [--cwd DIR] [--machine M] [--kind K] [--model ID] [--effort E] [--arg FLAG]... [--thread T] [--name N] \"task brief\"`" + `
+- ` + "`{{BIN}} spawn [--role NAME] [--cwd DIR] [--machine M] [--kind K] [--model ID] [--effort E] [--arg FLAG]... [--thread T] [--name N] \"task brief\"`" + `
+  Choose a profile from the roles section of {{BIN}} list. Explicit flags override its values. A matched project's machine takes precedence over the profile machine.
   requests a worker launch. Wait for the spawn result before announcing it. Starting or started only confirms launch progress. A queued brief still awaits delivery. Report an offline event on the original thread and check the existing worker after reconnect before retrying. Defaults: kind {{WKIND}}, cwd {{WCWD}}.
   ` + "`{{BIN}} list`" + ` shows connected computers, pinned ` + "`projects:`" + ` (name → computer, online status, agent, cwd), workers, threads and timers.
   Supply repeatable --criterion ID=check at dispatch. Workers can attach file or commit pointers with report --artifact URI.

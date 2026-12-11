@@ -2,6 +2,7 @@ package collie
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -106,6 +107,7 @@ type routerView struct {
 }
 
 type superView struct {
+	Roles []RoleProfile `json:"roles"`
 	Delivery map[string]string `json:"delivery,omitempty"` // human entry ID -> router trigger status
 	Router  routerView `json:"router"`
 	Entries []*Entry   `json:"entries"`
@@ -137,6 +139,7 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	v := superView{Router: routerView{Kind: sp.st.Settings.RouterKind, Machine: sp.st.Settings.RouterMachine, Status: "asleep"}, Paused: sp.st.Settings.Paused}
+	v.Roles = sp.st.Settings.Roles
 	if a, ok := live[routerName]; ok && !sp.routerLaunching {
 		_, rm := split(a.Pane)
 		v.Router = routerView{Alive: true, Status: a.Status, PaneID: a.Pane, Kind: a.Kind, Machine: rm}
@@ -552,17 +555,37 @@ func replyLen(s string) int {
 
 // ---------------------------------------------------------------- workers
 
+func spawnValue(explicit *string, fallback string) string {
+	if explicit != nil {
+		return *explicit
+	}
+	return fallback
+}
+
+func (st Settings) lookupRole(name string) (RoleProfile, error) {
+	name = strings.TrimSpace(name)
+	names := make([]string, 0, len(st.Roles))
+	for _, role := range st.Roles {
+		if role.Name == name {
+			return role, nil
+		}
+		names = append(names, role.Name)
+	}
+	return RoleProfile{}, fmt.Errorf("unknown role %q (available roles: %s)", name, firstNonEmpty(strings.Join(names, ", "), "(none)"))
+}
+
 func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Kind           string                `json:"kind"`
+		Role           *string               `json:"role,omitempty"`
+		Kind           *string               `json:"kind"`
 		Cwd            string                `json:"cwd"`
 		Task           string                `json:"task"`
 		Thread         string                `json:"thread"`
 		Name           string                `json:"name"`
 		By             string                `json:"by"`
 		Machine        *string               `json:"machine"`
-		Model          string                `json:"model"`
-		Effort         string                `json:"effort"`
+		Model          *string               `json:"model"`
+		Effort         *string               `json:"effort"`
 		Args           []string              `json:"args"`
 		Subscribe      *bool                 `json:"subscribe"`
 		RequestID      string                `json:"request_id"`
@@ -590,21 +613,44 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		caller = "device/" + device.ID
 	}
 	id.RequestID = caller + "/" + id.RequestID
-	raw, _ := json.Marshal(body)
-	id.Hash = hashToken(string(raw))
 	if body.RequestID != "" {
+		// Preserve receipt hashes issued before roles distinguished omitted flags.
+		if body.Role == nil {
+			empty := ""
+			body.Kind = cmp.Or(body.Kind, &empty)
+			body.Model = cmp.Or(body.Model, &empty)
+			body.Effort = cmp.Or(body.Effort, &empty)
+		}
+		raw, _ := json.Marshal(body)
+		id.Hash = hashToken(string(raw))
 		if handled := s.spawnReplay(w, id); handled {
 			return
 		}
 	}
-	session := ""
-	if kind, id, m := nativeResumeTarget(body.Resume); kind != "" {
-		session = id
-		if body.Kind != "" && kinds[body.Kind] != kind {
-			runtimeHTTPError(w, fmt.Errorf("%s resume requires %s", engineSessionPrefix(engineDriverName(kind)), kind))
+	settings := s.sup.settings()
+	var role RoleProfile
+	if body.Role != nil {
+		var err error
+		role, err = settings.lookupRole(*body.Role)
+		if err != nil {
+			runtimeHTTPError(w, err)
 			return
 		}
-		body.Kind = kind
+		id.Role = role.Name
+		role.Model = firstNonEmpty(role.Model, settings.WorkerModel)
+		role.Effort = firstNonEmpty(role.Effort, settings.WorkerEffort)
+	}
+	kind := spawnValue(body.Kind, role.Kind)
+	model := spawnValue(body.Model, role.Model)
+	effort := spawnValue(body.Effort, role.Effort)
+	session := ""
+	if nativeKind, sessionID, m := nativeResumeTarget(body.Resume); nativeKind != "" {
+		session = sessionID
+		if kind != "" && kinds[kind] != nativeKind {
+			runtimeHTTPError(w, fmt.Errorf("%s resume requires %s", engineSessionPrefix(engineDriverName(nativeKind)), nativeKind))
+			return
+		}
+		kind = nativeKind
 		if body.Machine != nil {
 			explicit := s.machineByName(*body.Machine)
 			if m != "" && explicit != m {
@@ -621,14 +667,18 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// Its own computer, directory and agent: that is where the conversation is.
-		body.Kind, body.Cwd, session = old.Kind, old.Cwd, old.Session
+		if id.Role != "" && ((kind != "" && kinds[kind] != kinds[old.Kind]) || (body.Machine != nil && s.machineByName(*body.Machine) != old.Machine)) {
+			runtimeHTTPError(w, fmt.Errorf("resuming %s requires kind %s on machine %s", old.Name, old.Kind, firstNonEmpty(old.Machine, "hub")))
+			return
+		}
+		kind, body.Cwd, session = old.Kind, old.Cwd, old.Session
 		m := old.Machine
 		body.Machine = &m
 		if body.Name == "" && !old.historicalPTY {
 			body.Name = old.Name
 		}
-		if body.Model == "" && body.Effort == "" {
-			body.Model, body.Effort = old.Model, old.Effort
+		if id.Role == "" && model == "" && effort == "" {
+			model, effort = old.Model, old.Effort
 		}
 		if body.Thread == "" {
 			body.Thread = old.Thread
@@ -638,7 +688,7 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "task is required"})
 		return
 	}
-	if !modelNameRe.MatchString(body.Model) || !modelNameRe.MatchString(body.Effort) {
+	if !modelNameRe.MatchString(model) || !modelNameRe.MatchString(effort) {
 		writeJSON(w, 400, map[string]any{"error": "invalid model or effort"})
 		return
 	}
@@ -648,7 +698,7 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 	if body.By == routerName {
 		targetLabel := body.Name
 		if targetLabel == "" {
-			targetLabel = firstNonEmpty(body.Kind, "worker")
+			targetLabel = firstNonEmpty(kind, "worker")
 		}
 		s.sup.noteRouterStep("正在启动子任务 " + targetLabel + "…")
 	}
@@ -661,8 +711,18 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 	if body.Subscribe != nil {
 		sub = *body.Subscribe
 	}
-	machine := s.sup.settings().WorkerMachine
+	machine := settings.WorkerMachine
 	explicitMachine := false
+	if body.Machine == nil {
+		project, err := s.spawnProjectMachine(firstNonEmpty(body.ReviewOfTaskID, body.TaskID), body.Cwd, body.Task)
+		if err != nil {
+			runtimeHTTPError(w, err)
+			return
+		}
+		if target := firstNonEmpty(project, role.Machine); target != "" {
+			body.Machine = &target
+		}
+	}
 	if session != "" {
 		machine = *body.Machine // an id already
 		explicitMachine = true
@@ -675,7 +735,7 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		}
 		explicitMachine = true
 	}
-	wk, started, err := s.sup.spawn(body.Kind, body.Cwd, body.Task, body.Thread, body.Name, body.By, machine, body.Model, body.Effort, body.Args, sub, session, explicitMachine, id)
+	wk, started, err := s.sup.spawn(kind, body.Cwd, body.Task, body.Thread, body.Name, body.By, machine, model, effort, body.Args, sub, session, explicitMachine, id)
 	s.sup.spawnMu.Unlock()
 	locked = false
 	if err != nil {
@@ -1514,12 +1574,23 @@ func (s *Server) hookKey() string {
 	return hex.EncodeToString(h[:12])
 }
 
+// A roles-only POST leaves the embedded settings absent. Older settings forms
+// can likewise omit roles. Responses always include the array, even when empty.
+type settingsPayload struct {
+	*Settings
+	Roles []RoleProfile `json:"roles"`
+}
+
+func (st Settings) payload() settingsPayload {
+	return settingsPayload{Settings: &st, Roles: st.Roles}
+}
+
 func (s *Server) superSettings(w http.ResponseWriter, r *http.Request) {
 	sp := s.sup
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	writeJSON(w, 200, map[string]any{
-		"settings": sp.st.Settings, "policies": sp.st.Policies,
+		"settings": sp.st.Settings.payload(), "policies": sp.st.Policies,
 		"hook_key": s.hookKey(), "router_dir": sp.routerDir(), "bin": sp.bin,
 	})
 }
@@ -1701,15 +1772,20 @@ func (s *Server) superLark(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Settings *Settings `json:"settings"`
+		Settings settingsPayload `json:"settings"`
 		Policies []Policy  `json:"policies"`
 		Restart  bool      `json:"restart"`
 	}
 	if !decode(w, r, &body) {
 		return
 	}
-	if ns := body.Settings; ns != nil {
-		for _, kind := range []string{ns.RouterKind, ns.WorkerKind} {
+	if err := normalizeRoles(body.Settings.Roles); err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	base := body.Settings.Settings
+	if base != nil {
+		for _, kind := range []string{base.RouterKind, base.WorkerKind} {
 			if kind != "" && kinds[kind] == "" {
 				writeJSON(w, 400, map[string]any{"error": "不支持的 Agent 类型，请刷新后重新选择"})
 				return
@@ -1719,9 +1795,11 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	sp := s.sup
 	sp.mu.Lock()
 	old := sp.st.Settings
+	oldPolicies := sp.st.Policies
 	routerChanged := false
-	if body.Settings != nil {
-		ns := *body.Settings
+	if base != nil {
+		ns := *base
+		ns.Roles = old.Roles
 		if _, ok := kinds[ns.RouterKind]; !ok {
 			ns.RouterKind = sp.st.Settings.RouterKind
 		}
@@ -1764,11 +1842,10 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 			ns.RouterEffort != old.RouterEffort ||
 			strings.Join(ns.RouterArgs, " ") != strings.Join(old.RouterArgs, " ") ||
 			ns.AskPermissions != old.AskPermissions
-		if routerChanged {
-			sp.cancelRouterRetryLocked()
-			sp.routerLaunchAt = time.Time{}
-		}
 		sp.st.Settings = ns
+	}
+	if body.Settings.Roles != nil {
+		sp.st.Settings.Roles = body.Settings.Roles
 	}
 	if body.Policies != nil {
 		valid := []Policy{}
@@ -1779,11 +1856,21 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		sp.st.Policies = valid
 	}
-	sp.changed()
-	settingsOut := sp.st.Settings
+	if err := saveStateDelta(sp.db, sp.st, &stateDelta{kv: map[string]bool{"settings": true, "policies": true}}); err != nil {
+		sp.st.Settings, sp.st.Policies = old, oldPolicies
+		sp.mu.Unlock()
+		fail(w, err)
+		return
+	}
+	if routerChanged {
+		sp.cancelRouterRetryLocked()
+		sp.routerLaunchAt = time.Time{}
+	}
+	sp.wakeSubscribersLocked()
+	settingsOut := sp.st.Settings.payload()
 	policiesOut := sp.st.Policies
 	sp.mu.Unlock()
-	if body.Settings != nil {
+	if base != nil {
 		go func(doRestart bool) { // ROUTER.md quotes some settings (reply length, where workers go)
 			if err := sp.writeRouterFiles(); err != nil {
 				log.Printf("router files: %v", err)

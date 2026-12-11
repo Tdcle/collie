@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"math"
 	"net/http"
 	"path"
 	"runtime"
@@ -132,6 +133,21 @@ func (m Machine) registeredProjectKey(cwd string) string {
 	return cwd
 }
 
+// Compare only the unmatched suffix, so a longer machine home does not win
+// when two nodes both pin the same home-relative checkout.
+func (p *Project) rootDistance(cwd string, m Machine) int {
+	win := m.windowsProjectPath(cwd)
+	cwd = projectPathKey(cwd, m.Home, win)
+	distance := math.MaxInt
+	for _, root := range append(slices.Clone(p.Roots), p.Cwd) {
+		key := projectPathKey(root, m.Home, win)
+		if key != "" && (cwd == key || strings.HasPrefix(cwd, strings.TrimSuffix(key, "/")+"/")) {
+			distance = min(distance, len(strings.TrimPrefix(strings.TrimPrefix(cwd, key), "/")))
+		}
+	}
+	return distance
+}
+
 func (s *Server) ResolveProjectBinding(q ProjectBindingQuery) (ProjectBinding, error) {
 	fleetHint := q.Machine == ""
 	if q.Machine == "hub" || q.Machine == "local" {
@@ -177,10 +193,8 @@ func (s *Server) ResolveProjectBinding(q ProjectBindingQuery) (ProjectBinding, e
 		return bindingCandidates(bound, true), nil
 	}
 	m := s.projectMachine(q.Machine)
-	win := m.windowsProjectPath(q.Cwd)
-	cwd := projectPathKey(q.Cwd, m.Home, win)
 	var matches, hints []string
-	longest := 0
+	nearest := math.MaxInt
 	alias := strings.ToLower(strings.TrimSpace(q.Alias))
 	for _, p := range projects {
 		if (fleetHint || p.Machine == q.Machine) && alias != "" && (strings.Contains(strings.ToLower(p.Name), alias) || strings.Contains(strings.ToLower(baseOfPath(p.Cwd)), alias)) {
@@ -189,13 +203,9 @@ func (s *Server) ResolveProjectBinding(q ProjectBindingQuery) (ProjectBinding, e
 		if p.Machine != q.Machine {
 			continue
 		}
-		for _, root := range append(slices.Clone(p.Roots), p.Cwd) {
-			key := projectPathKey(root, m.Home, win)
-			if key == "" || len(key) < longest || !(cwd == key || strings.HasPrefix(cwd, strings.TrimSuffix(key, "/")+"/")) {
-				continue
-			}
-			if len(key) > longest {
-				longest, matches = len(key), nil
+		if n := p.rootDistance(q.Cwd, m); n != math.MaxInt && n <= nearest {
+			if n < nearest {
+				nearest, matches = n, nil
 			}
 			matches = append(matches, p.ID)
 		}
@@ -755,11 +765,14 @@ func (s *Server) snapshotProjects() []*Project {
 // in a user's message so Collie immediately knows which computer and directory
 // hold that project without guessing.
 func (s *Server) matchProjectsInText(text string) []*Project {
+	return matchProjectsInText(s.snapshotProjects(), text)
+}
+
+func matchProjectsInText(all []*Project, text string) []*Project {
 	low := strings.ToLower(strings.TrimSpace(text))
 	if low == "" {
 		return nil
 	}
-	all := s.snapshotProjects()
 	seen := map[string]bool{}
 	var out []*Project
 	for _, p := range all {
