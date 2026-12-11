@@ -20,7 +20,7 @@ type EngineManager struct {
 	retired        []*EngineHandle // bounded replay for final events after process exit
 	active         map[string]*EngineHandle
 	limit, history int
-	factory        func() EngineDriver
+	factories      map[string]func() EngineDriver
 	epoch          uint64
 	closed         bool
 }
@@ -29,7 +29,7 @@ func NewEngineManager(limit, history int, factory func() EngineDriver) (*EngineM
 	if limit < 1 || history < 1 || factory == nil {
 		return nil, errors.New("engine limit, history and driver factory are required")
 	}
-	return &EngineManager{active: make(map[string]*EngineHandle), limit: limit, history: history, factory: factory}, nil
+	return &EngineManager{active: make(map[string]*EngineHandle), limit: limit, history: history, factories: map[string]func() EngineDriver{appDriver: factory}}, nil
 }
 
 type EngineRecord struct {
@@ -75,9 +75,14 @@ func (m *EngineManager) Open(ctx context.Context, s OpenSpec) (*EngineHandle, Se
 		m.mu.Unlock()
 		return nil, SessionRef{}, ErrEngineCapacity
 	}
+	factory := m.factories[firstNonEmpty(s.Driver, appDriver)]
+	if factory == nil {
+		m.mu.Unlock()
+		return nil, SessionRef{}, errors.New("unknown structured engine driver: " + s.Driver)
+	}
 	m.epoch++
 	s.HandleID, s.Epoch = uuid4(), m.epoch
-	h := &EngineHandle{identity: SessionRef{WorkerID: s.WorkerID, HandleID: s.HandleID, Epoch: s.Epoch}, driver: m.factory(), ring: make([]EngineRecord, m.history), done: make(chan struct{})}
+	h := &EngineHandle{identity: SessionRef{WorkerID: s.WorkerID, HandleID: s.HandleID, Epoch: s.Epoch}, driver: factory(), ring: make([]EngineRecord, m.history), done: make(chan struct{})}
 	m.active[s.WorkerID] = h
 	m.mu.Unlock()
 	go m.collect(s.WorkerID, h)

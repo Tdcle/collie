@@ -187,10 +187,10 @@ func TestEngineYamuxReconnectReconcilesTruncatedInputs(t *testing.T) {
 		life, stop := context.WithCancel(ctx)
 		done := make(chan error, 1)
 		go func() {
-			done <- nodeSession(life, nodeConfig{Hub: httpHub.URL, Token: "win-fixture"}, "fixture", "test", f.node.home, "collie", "", handler, engineCapability)
+			done <- nodeSession(life, nodeConfig{Hub: httpHub.URL, Token: "win-fixture"}, "fixture", "test", f.node.home, "collie", "", handler, engineCapability+" agy:acp:v1 pi:rpc:v1")
 		}()
 		for {
-			if m, e := relay.herdr.machine("win"); e == nil && contains(m.EngineCaps, engineCapability) {
+			if m, e := relay.herdr.machine("win"); e == nil && contains(m.EngineCaps, engineCapability) && contains(m.EngineCaps, "agy:acp:v1") && contains(m.EngineCaps, "pi:rpc:v1") {
 				break
 			}
 			select {
@@ -273,7 +273,7 @@ func TestEngineHubLocalDispatch(t *testing.T) {
 		t.Fatal("hub engine manager missing")
 	}
 	dir := t.TempDir()
-	f.hub.engines.factory = func() EngineDriver { return mockDriver("integration", dir) }
+	f.hub.engines.factories[appDriver] = func() EngineDriver { return mockDriver("integration", dir) }
 	defer f.hub.closeEngines()
 	f.hub.herdr.local.EngineCaps = []string{engineCapability}
 	localAgents(f.hub.home, true)
@@ -418,7 +418,7 @@ func TestEngineCompletionOutcomes(t *testing.T) {
 				mode = "completion-completed"
 			}
 			dir := t.TempDir()
-			f.node.engines.factory = func() EngineDriver { return mockDriver(mode, dir) }
+			f.node.engines.factories[appDriver] = func() EngineDriver { return mockDriver(mode, dir) }
 			f.post(t, "spawn", map[string]string{"name": "runner", "machine": "win", "kind": "codex", "thread": "project-thread", "task": "work"}, 202)
 			w := waitEngine(t, f, "runner", func(w Worker) bool { return w.FirstTurn == "delivered" })
 			var want string
@@ -475,6 +475,77 @@ func TestEngineCompletionOutcomes(t *testing.T) {
 				t.Fatal(a, task)
 			}
 			assertEngineReport(t, f, w, "", 0)
+		})
+	}
+}
+
+func TestPhaseBDispatchCompletionAndRollback(t *testing.T) {
+	for _, kind := range []string{"agy", "pi"} {
+		t.Run(kind, func(t *testing.T) {
+			f := engineFixture(t, 128)
+			dir := t.TempDir()
+			driver := engineDriverName(kind)
+			env := "COLLIE_" + strings.ToUpper(kind) + "_DRIVER"
+			t.Setenv(env, "")
+			f.machine.Home = dir
+			f.machine.Agents = []string{kind}
+			f.machine.EngineCaps = []string{kind + ":" + driver + ":v1"}
+			f.node.engines.factories = map[string]func() EngineDriver{driver: func() EngineDriver { return phaseBDriver(kind, "dialog", dir) }}
+			if engineSelected("", kind, f.machine) {
+				t.Fatal("rollout enabled by default")
+			}
+			t.Setenv(env, driver)
+			spawn := func(name string) {
+				f.post(t, "spawn", map[string]string{"machine": "win", "kind": kind, "name": name, "cwd": dir, "task": "native completion"}, 202)
+			}
+			f.post(t, "spawn", map[string]any{"machine": "win", "kind": kind, "task": "reject", "args": []string{"--unknown"}}, 400)
+			spawn("runner")
+			w := waitEngine(t, f, "runner", func(w Worker) bool { return w.Status == "blocked" })
+			cards, err := engineCards(f.sp.db, w)
+			if err != nil || len(cards) != 1 {
+				t.Fatal(cards, err)
+			}
+			if w.Driver != driver || f.worker.starts != 0 {
+				t.Fatal(w)
+			}
+			choice := "once"
+			if kind == "pi" {
+				choice = "blue"
+			}
+			f.post(t, "answer", workerAnswer{w.Name, choice, cards[0].ID, 1}, 200)
+			w = waitEngine(t, f, "runner", func(w Worker) bool { return w.FirstTurn == "reported" })
+			assertEngineReport(t, f, w, "result 1", 1)
+			var page EngineEventPage
+			if err = f.hub.engineCall(context.Background(), w, "events", "", nil, &page, url.Values{"after": {"0"}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = f.sp.ledger.consumeEnginePage(w, page, SessionSnapshot{}); err != nil {
+				t.Fatal(err)
+			}
+			assertEngineReport(t, f, w, "result 1", 1)
+			var prompt string
+			if err = f.sp.db.QueryRow("SELECT text FROM engine_prompts WHERE handle_id=?", w.HandleID).Scan(&prompt); err != nil || strings.Contains(prompt, "report --attempt-id") {
+				t.Fatal(prompt, err)
+			}
+			f.post(t, "stop", map[string]any{"worker": w.Name, "force": true}, 200)
+			f.machine.EngineCaps = nil
+			spawn("oldnode")
+			if f.worker.starts != 1 {
+				t.Fatal("missing capability did not fall back")
+			}
+			f.machine.EngineCaps = []string{kind + ":" + driver + ":v1"}
+			settings := func(p map[string]string, status int) { f.post(t, "settings", map[string]any{"settings": p}, status) }
+			settings(map[string]string{"codex_driver": appDriver, "pi_driver": piDriver, "agy_driver": acpDriver}, 200)
+			settings(map[string]string{kind + "_driver": "invalid"}, 400)
+			settings(map[string]string{kind + "_driver": "legacy"}, 200)
+			saved := f.sp.settings()
+			if saved.CodexDriver != appDriver || kind == "agy" && saved.PiDriver != piDriver || kind == "pi" && saved.AgyDriver != acpDriver {
+				t.Fatal(saved)
+			}
+			spawn("rollback")
+			if f.worker.starts != 2 {
+				t.Fatal("explicit legacy lost to environment")
+			}
 		})
 	}
 }

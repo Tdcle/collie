@@ -201,6 +201,8 @@ type Settings struct {
 	// When Collie dreams (reviews recent sessions and tidies its memory):
 	// "HH:MM" each night, "" for 04:00, "off" never.
 	DreamAt string `json:"dream_at,omitempty"`
+	AgyDriver   string `json:"agy_driver,omitempty"`
+	PiDriver    string `json:"pi_driver,omitempty"`
 	CodexDriver string `json:"codex_driver,omitempty"`
 	// Collie and its workers run with the agent's permission checks off
 	// (--dangerously-skip-permissions and the like) unless this is set.

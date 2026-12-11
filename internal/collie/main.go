@@ -88,9 +88,7 @@ func serve() {
 	srv.initReceipts(dir)
 	srv.initEngines()
 	defer srv.closeEngines()
-	if srv.engines != nil && findBin("codex", home) != "" {
-		srv.herdr.local.EngineCaps = []string{engineCapability}
-	}
+	srv.herdr.local.EngineCaps = srv.engineCapabilities()
 	srv.auths = newAuth(sup.db, *token)
 	if hn := srv.auths.HubName(); hn != "" {
 		srv.herdr.RenameMachine("hub", hn)

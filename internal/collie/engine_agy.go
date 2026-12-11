@@ -1,0 +1,401 @@
+package collie
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+const acpPermission = "session/request_permission"
+const acpForm = "elicitation/create"
+
+type AgyAcpDriver struct {
+	*stdioEngine
+	command func(...string) *exec.Cmd
+	text    strings.Builder
+	itemID  string
+}
+
+func NewAgyAcpDriver(executable string) *AgyAcpDriver {
+	return &AgyAcpDriver{stdioEngine: newStdioEngine(), command: func(args ...string) *exec.Cmd {
+		cmd := exec.Command(firstNonEmpty(executable, "agy"), args...)
+		cmd.Env = append(os.Environ(), "AGY_CLI_DISABLE_AUTO_UPDATE=true")
+		applySystemProxyEnv(cmd)
+		return cmd
+	}}
+}
+func (*AgyAcpDriver) Caps() Capabilities {
+	return Capabilities{Resume: true, Interrupt: true, CommandApproval: true, UserInput: true}
+}
+
+type acpSession struct {
+	SessionID     string
+	ConfigOptions []struct {
+		ID, Category string
+		CurrentValue json.RawMessage
+	}
+	Models struct {
+		CurrentModelID string
+	}
+	Modes struct {
+		CurrentModeID string
+	}
+}
+
+func (s *acpSession) configure(ctx context.Context, r *engineRPC, id, category, want string) (string, error) {
+	for _, c := range s.ConfigOptions {
+		if c.Category != category && c.ID != category {
+			continue
+		}
+		var current string
+		if err := json.Unmarshal(c.CurrentValue, &current); err != nil {
+			return "", err
+		}
+		if want == "" || want == current {
+			return current, nil
+		}
+		var updated acpSession
+		err := r.call(ctx, "session/set_config_option", map[string]string{"sessionId": id, "configId": c.ID, "value": want}, &updated)
+		if err != nil {
+			return "", err
+		}
+		s.ConfigOptions = updated.ConfigOptions
+		for _, opt := range updated.ConfigOptions {
+			if opt.ID == c.ID && json.Unmarshal(opt.CurrentValue, &current) == nil && current == want {
+				return current, nil
+			}
+		}
+		return "", fmt.Errorf("ACP did not confirm %s %q", category, want)
+	}
+	var method, key, current string
+	switch category {
+	case "model":
+		method, key, current = "session/set_model", "modelId", s.Models.CurrentModelID
+	case "mode":
+		method, key, current = "session/set_mode", "modeId", s.Modes.CurrentModeID
+	}
+	if want == "" || current == want {
+		return current, nil
+	}
+	if method == "" {
+		return "", fmt.Errorf("ACP server cannot map %s %q", category, want)
+	}
+	err := r.call(ctx, method, map[string]string{"sessionId": id, key: want}, nil)
+	return want, err
+}
+
+func acpArgs(s OpenSpec) ([]string, error) {
+	args := []string{"acp", "--stdio"}
+	switch s.Sandbox {
+	case "", "danger-full-access":
+	case "sandbox":
+		args = append(args, "--sandbox")
+	default:
+		return nil, fmt.Errorf("unsupported ACP sandbox %q", s.Sandbox)
+	}
+	switch s.ApprovalPolicy {
+	case "", "on-request":
+		if s.Mode != "" && s.Mode != "plan" && s.Mode != "default" {
+			return nil, fmt.Errorf("ACP mode %q requires explicit unattended permissions", s.Mode)
+		}
+	case "never":
+		if s.Sandbox != "danger-full-access" {
+			return nil, errors.New("ACP unattended approvals require explicit full access")
+		}
+		args = append(args, "--dangerously-skip-permissions")
+	default:
+		return nil, fmt.Errorf("unsupported ACP approval policy %q", s.ApprovalPolicy)
+	}
+	return args, nil
+}
+func (d *AgyAcpDriver) Open(ctx context.Context, s OpenSpec) (SessionRef, error) {
+	args, err := acpArgs(s)
+	if err != nil {
+		return SessionRef{}, err
+	}
+	cwd, err := filepath.Abs(s.Cwd)
+	if err != nil {
+		return SessionRef{}, err
+	}
+	cmd := d.command(args...)
+	cmd.Dir = cwd
+	r, err := d.start(ctx, s, cmd, false, d.onFrame)
+	if err != nil {
+		return SessionRef{}, err
+	}
+	defer close(d.openDone)
+	var init struct {
+		ProtocolVersion   int
+		AgentInfo         struct{ Version string }
+		AgentCapabilities struct {
+			LoadSession         bool
+			LegacyLoad          bool                             `json:"load_session"`
+			LegacySessions      struct{ Resume, Load *struct{} } `json:"session_capabilities"`
+			SessionCapabilities struct{ Resume, Load *struct{} }
+		}
+	}
+	err = r.call(ctx, "initialize", map[string]any{"protocolVersion": 1, "clientInfo": map[string]string{"name": "collie", "version": "1"}, "clientCapabilities": map[string]any{"elicitation": map[string]any{"form": struct{}{}}}}, &init)
+	if err == nil && init.ProtocolVersion != 1 {
+		err = fmt.Errorf("server %s negotiated protocolVersion %d", init.AgentInfo.Version, init.ProtocolVersion)
+	}
+	if err != nil {
+		return d.opened(s, "", RunInfo{}, fmt.Errorf("agy acp --stdio initialize (ACP v1): %w", err))
+	}
+	method := "session/new"
+	p := map[string]any{"cwd": cwd, "mcpServers": []any{}}
+	if s.ThreadID != "" {
+		p["sessionId"] = s.ThreadID
+		caps := init.AgentCapabilities
+		switch {
+		case caps.SessionCapabilities.Resume != nil || caps.LegacySessions.Resume != nil:
+			method = "session/resume"
+		case caps.LoadSession || caps.LegacyLoad || caps.SessionCapabilities.Load != nil || caps.LegacySessions.Load != nil:
+			method = "session/load"
+		default:
+			return d.opened(s, "", RunInfo{}, errors.New("ACP server does not advertise session resume/load"))
+		}
+	}
+	var session acpSession
+	err = r.call(ctx, method, p, &session)
+	var remote *engineRPCError
+	if method == "session/resume" && errors.As(err, &remote) && remote.Code == -32601 && (init.AgentCapabilities.LoadSession || init.AgentCapabilities.LegacyLoad || init.AgentCapabilities.SessionCapabilities.Load != nil || init.AgentCapabilities.LegacySessions.Load != nil) {
+		err = r.call(ctx, "session/load", p, &session)
+	}
+	id := firstNonEmpty(session.SessionID, s.ThreadID)
+	var run RunInfo
+	if err == nil && id != "" && (s.ThreadID == "" || id == s.ThreadID) {
+		mode := s.Mode
+		if mode == "" && s.ApprovalPolicy != "never" {
+			current, e := session.configure(ctx, r, id, "mode", "")
+			if e != nil {
+				return d.opened(s, id, run, e)
+			}
+			if current != "" && current != "default" && current != "plan" {
+				mode = "default"
+			}
+		}
+		_, err = session.configure(ctx, r, id, "mode", mode)
+		if err == nil {
+			run.Model, err = session.configure(ctx, r, id, "model", s.Model)
+		}
+		if err == nil {
+			run.ReasoningEffort, err = session.configure(ctx, r, id, "thought_level", s.Effort)
+		}
+	}
+	return d.opened(s, id, run, err)
+}
+
+func (d *AgyAcpDriver) Send(ctx context.Context, s SendSpec) (TurnRef, error) {
+	params := map[string]any{"sessionId": s.ThreadID, "prompt": []map[string]string{{"type": "text", "text": s.Text}}}
+	return d.sendPrompt(ctx, s, "session/prompt", params, func() { d.text.Reset(); d.itemID = "" }, func(reply rpcReply) {
+		var result struct {
+			StopReason string
+			Usage      *TokenCounts
+		}
+		status, cause := "completed", ""
+		switch err := json.Unmarshal(reply.data, &result); {
+		case err != nil:
+			status, cause = "failed", err.Error()
+		case result.StopReason == "cancelled":
+			status = "interrupted"
+		case result.StopReason != "end_turn":
+			status, cause = "failed", "ACP stopReason: "+result.StopReason
+		}
+		usage := d.turn.usage
+		if result.Usage != nil {
+			if usage == nil {
+				usage = &Usage{}
+			}
+			usage.Last = *result.Usage
+			usage.Total = *result.Usage
+		}
+		d.complete(status, d.text.String(), usage, cause)
+	})
+
+}
+func (d *AgyAcpDriver) Interrupt(ctx context.Context, t TurnRef) error {
+	d.mu.Lock()
+	if !d.active(t) {
+		d.mu.Unlock()
+		return errors.New("stale ACP turn")
+	}
+	params, _ := json.Marshal(map[string]string{"sessionId": t.ThreadID})
+	ack := make(chan error, 1)
+	err := d.rpc.enqueue(ctx, rpcWrite{ctx: ctx, frame: rpcFrame{Method: "session/cancel", Params: params}, ack: ack})
+	d.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return d.rpc.awaitWrite(ctx, ack)
+}
+func (d *AgyAcpDriver) onFrame(f rpcFrame) error {
+	var p struct {
+		SessionID, Mode string
+		Update          json.RawMessage
+	}
+	if f.ID == nil && f.Method != "session/update" {
+		return nil
+	}
+	if len(f.Params) != 0 {
+		if err := json.Unmarshal(f.Params, &p); err != nil {
+			return err
+		}
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if f.ID != nil {
+		if d.turn == nil || d.session.ThreadID != p.SessionID {
+			return d.rpc.respondLater(rpcFrame{ID: f.ID, Error: &engineRPCError{-32602, "request outside active turn"}})
+		}
+		if f.Method == acpPermission || f.Method == acpForm && p.Mode == "form" {
+			return d.input(f, f.Method)
+		}
+		return d.rpc.respondLater(rpcFrame{ID: f.ID, Error: &engineRPCError{-32601, "unsupported ACP request"}})
+	}
+	if f.Method != "session/update" || d.turn == nil || d.session.ThreadID != p.SessionID {
+		return nil
+	}
+	var u struct {
+		SessionUpdate, ToolCallID, Status, Kind, MessageID string
+		Content                                            struct{ Type, Text string }
+		Used, Size                                         *int64
+	}
+	if err := json.Unmarshal(p.Update, &u); err != nil {
+		return err
+	}
+	id := d.turn.id
+	switch u.SessionUpdate {
+	case "agent_message_chunk":
+		if u.Content.Type == "text" {
+			if u.MessageID != "" && d.itemID != u.MessageID {
+				d.text.Reset()
+				d.itemID = u.MessageID
+			}
+			if d.itemID == "" {
+				d.itemID = uuid4()
+			}
+			d.text.WriteString(u.Content.Text)
+			d.emit(Delta{d.header(id), d.itemID, u.Content.Text})
+		}
+	case "tool_call", "tool_call_update":
+		if u.SessionUpdate == "tool_call" {
+			d.text.Reset()
+			d.itemID = ""
+		}
+		phase := "updated"
+		switch u.Status {
+		case "completed", "failed":
+			phase = "completed"
+		case "pending":
+			phase = "started"
+		default:
+			if u.SessionUpdate == "tool_call" {
+				phase = "started"
+			}
+		}
+		d.emit(ToolActivity{d.header(id), u.ToolCallID, firstNonEmpty(u.Kind, "tool"), phase, p.Update})
+	case "usage_update":
+		d.turn.usage = &Usage{ContextUsedTokens: u.Used, ModelContextWindow: u.Size}
+	}
+	return nil
+}
+
+type acpInputParams struct {
+	ToolCall        struct{ Title string }
+	Options         []struct{ OptionID, Name, Kind string }
+	Message         string
+	RequestedSchema struct {
+		Properties map[string]struct {
+			Type string
+			Enum []string
+		}
+		Required []string
+	}
+}
+
+func acpAnswer(e InputRequest, a AnswerSpec) (rpcFrame, error) {
+	var p acpInputParams
+	if err := json.Unmarshal(e.Params, &p); err != nil {
+		return rpcFrame{}, err
+	}
+	var result any
+	if e.Method == acpPermission {
+		outcome := map[string]string{"outcome": "cancelled"}
+		if a.Decision != "cancel" {
+			found := false
+			for _, o := range p.Options {
+				if o.OptionID == a.Decision && o.OptionID != "" && (o.Kind == "allow_once" || o.Kind == "reject_once") {
+					outcome = map[string]string{"outcome": "selected", "optionId": o.OptionID}
+					found = true
+					break
+				}
+			}
+			if !found {
+				return rpcFrame{}, errors.New("select an offered single-use ACP permission option")
+			}
+		}
+		result = map[string]any{"outcome": outcome}
+	} else {
+		form := map[string]any{"action": a.Decision}
+		if a.Decision != "cancel" && a.Decision != "decline" {
+			if (a.Decision != "" && a.Decision != "accept") || a.Answers == nil {
+				return rpcFrame{}, errors.New("missing ACP form answers")
+			}
+			fields := map[string]any{}
+			for key, values := range a.Answers {
+				prop, ok := p.RequestedSchema.Properties[key]
+				if !ok || len(values) == 0 || prop.Type != "array" && len(values) != 1 {
+					return rpcFrame{}, fmt.Errorf("invalid ACP field %q", key)
+				}
+				var val any
+				switch prop.Type {
+				case "array":
+					val = values
+				case "string":
+					if len(prop.Enum) > 0 && !contains(prop.Enum, values[0]) {
+						return rpcFrame{}, fmt.Errorf("invalid ACP choice for %q", key)
+					}
+					val = values[0]
+				case "boolean":
+					var b bool
+					if err := json.Unmarshal([]byte(values[0]), &b); err != nil {
+						return rpcFrame{}, err
+					}
+					val = b
+				case "integer":
+					var i int64
+					if err := json.Unmarshal([]byte(values[0]), &i); err != nil {
+						return rpcFrame{}, err
+					}
+					val = i
+				case "number":
+					var n float64
+					if err := json.Unmarshal([]byte(values[0]), &n); err != nil {
+						return rpcFrame{}, err
+					}
+					val = n
+				default:
+					return rpcFrame{}, fmt.Errorf("unsupported ACP field type %q", prop.Type)
+				}
+				fields[key] = val
+			}
+			for _, key := range p.RequestedSchema.Required {
+				if _, ok := fields[key]; !ok {
+					return rpcFrame{}, fmt.Errorf("missing ACP field %q", key)
+				}
+			}
+			form = map[string]any{"action": "accept", "content": fields}
+		}
+		result = form
+	}
+	raw, err := json.Marshal(result)
+	return rpcFrame{ID: e.NativeID, Result: raw}, err
+}
+func (d *AgyAcpDriver) Answer(ctx context.Context, a AnswerSpec) error {
+	return d.answer(ctx, a, acpAnswer)
+}

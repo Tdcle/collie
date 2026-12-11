@@ -206,7 +206,7 @@ func (m *ledgerMutation) engineInput(w Worker, e *InputRequest) error {
 		return err
 	}
 	kind := "approval"
-	if e.Method == codexQuestion {
+	if isEngineQuestion(e) {
 		kind = "question"
 	}
 	card := RequestSpec{RequestID: id, TaskID: w.TaskID, AttemptID: w.AttemptID, Kind: kind, Blocking: true, Prompt: enginePrompt(e), NativeRequestID: string(e.NativeID), DialogFingerprint: w.HandleID + "/" + epochText(w.Epoch)}
@@ -291,7 +291,23 @@ type inputParams struct {
 	Questions       []engineQuestion
 }
 
+func isEngineQuestion(e *InputRequest) bool {
+	return e.Method == codexQuestion || e.Method == acpForm || e.Method == piUI
+}
 func enginePrompt(e *InputRequest) string {
+	switch e.Method {
+	case acpForm, acpPermission:
+		var p acpInputParams
+		json.Unmarshal(e.Params, &p)
+		if e.Method == acpForm {
+			return fmt.Sprintf("%s (%s)", p.Message, strings.Join(p.RequestedSchema.Required, ", "))
+		}
+		return firstNonEmpty(p.ToolCall.Title, "Approve tool call?")
+	case piUI:
+		var ui piDialog
+		json.Unmarshal(e.Params, &ui)
+		return firstNonEmpty(strings.TrimSpace(ui.Title+" "+ui.Message), "Pi requests input")
+	}
 	var p inputParams
 	json.Unmarshal(e.Params, &p)
 	if e.Method == codexApproval {
@@ -315,6 +331,38 @@ func enginePrompt(e *InputRequest) string {
 	return firstNonEmpty(strings.Join(lines, "\n"), "Input requested")
 }
 func engineOptions(e *InputRequest) []string {
+	switch e.Method {
+	case acpPermission:
+		var p acpInputParams
+		json.Unmarshal(e.Params, &p)
+		var opts []string
+		for _, o := range p.Options {
+			if o.Kind == "allow_once" || o.Kind == "reject_once" {
+				opts = append(opts, o.OptionID)
+			}
+		}
+		return append(opts, "cancel")
+	case acpForm:
+		var p acpInputParams
+		json.Unmarshal(e.Params, &p)
+		var opts []string
+		if len(p.RequestedSchema.Properties) == 1 {
+			for _, field := range p.RequestedSchema.Properties {
+				opts = append(opts, field.Enum...)
+			}
+		}
+		return append(opts, "decline", "cancel")
+	case piUI:
+		var ui piDialog
+		json.Unmarshal(e.Params, &ui)
+		if ui.Method == "confirm" {
+			return []string{"accept", "decline", "cancel"}
+		}
+		if ui.Method == "select" {
+			return ui.Options
+		}
+		return nil
+	}
 	if e.Method == codexApproval {
 		opts := []string{"decline", "cancel"}
 		if allowsCommandAccept(e.Params) {
@@ -334,12 +382,47 @@ func engineOptions(e *InputRequest) []string {
 }
 func engineChoice(e *InputRequest, choice string) (AnswerSpec, error) {
 	a := AnswerSpec{TurnRef: e.TurnRef, NativeID: e.NativeID}
+	rawChoice := choice
 	choice = strings.TrimSpace(choice)
 	opts := engineOptions(e)
-	if i, err := strconv.Atoi(choice); err == nil && i > 0 && i <= len(opts) {
+	if i, err := strconv.Atoi(choice); err == nil && i > 0 && i <= len(opts) && e.Method != acpForm && !contains(opts, choice) {
 		choice = opts[i-1]
 	}
-	if e.Method == codexApproval {
+	if e.Method == piUI {
+		var ui piDialog
+		json.Unmarshal(e.Params, &ui)
+		if ui.Method == "input" || ui.Method == "editor" {
+			choice = rawChoice
+		}
+		if ui.Method == "confirm" || choice == "esc" {
+			a.Decision = choice
+			if choice == "esc" {
+				a.Decision = "cancel"
+			}
+		} else {
+			a.Answers = map[string][]string{"value": {choice}}
+		}
+		_, err := piAnswer(*e, a)
+		return a, err
+	}
+	if e.Method == acpForm {
+		if choice == "decline" || choice == "cancel" {
+			a.Decision = choice
+		} else {
+			var p acpInputParams
+			json.Unmarshal(e.Params, &p)
+			if len(p.RequestedSchema.Properties) == 1 && !strings.HasPrefix(choice, "{") {
+				for key := range p.RequestedSchema.Properties {
+					a.Answers = map[string][]string{key: {choice}}
+				}
+			} else if err := json.Unmarshal([]byte(choice), &a.Answers); err != nil {
+				return a, errors.New("provide a JSON object mapping form field names to answers")
+			}
+		}
+		_, err := acpAnswer(*e, a)
+		return a, err
+	}
+	if e.Method == codexApproval || e.Method == acpPermission {
 		if choice == "esc" {
 			choice = "cancel"
 		}

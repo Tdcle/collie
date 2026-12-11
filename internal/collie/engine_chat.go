@@ -10,16 +10,41 @@ import (
 	"time"
 )
 
+func (w Worker) engineExternalID() string {
+	return join(engineSessionPrefix(w.Driver)+w.Session, w.Machine)
+}
+
+func engineSessionPrefix(driver string) string {
+	switch driver {
+	case acpDriver:
+		return "ag-cli-"
+	case piDriver:
+		return "pi-cli-"
+	default:
+		return "cx-"
+	}
+}
+
+func nativeResumeTarget(target string) (kind, session, machine string) {
+	local, m := split(target)
+	for _, kind := range []string{"codex", "agy", "pi"} {
+		if id, ok := strings.CutPrefix(local, engineSessionPrefix(engineDriverName(kind))); ok && len(id) == 36 && uuidRe.MatchString(id) {
+			return kind, id, m
+		}
+	}
+	return "", "", ""
+}
+
 // A native conversation has an existing sidebar identity, even with no pane.
 func (s *Server) engineWorker(id string) (Worker, bool) {
-	if s.sup == nil || !strings.HasPrefix(id, "cx-") {
+	if s.sup == nil || !(strings.HasPrefix(id, "cx-") || strings.HasPrefix(id, "ag-cli-") || strings.HasPrefix(id, "pi-cli-")) {
 		return Worker{}, false
 	}
 	sp := s.sup
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	for _, w := range sp.st.Workers {
-		if w.Driver == appDriver && w.HandleID != "" && !w.Ended && !w.Stopped && join("cx-"+w.Session, w.Machine) == id {
+		if structuredDriver(w.Driver) && w.HandleID != "" && !w.Ended && !w.Stopped && w.engineExternalID() == id {
 			return *w, true
 		}
 	}
@@ -29,10 +54,10 @@ func (sp *Super) engineSessions(list []*External) []*External {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	for _, w := range sp.st.Workers {
-		if w.Driver != appDriver || w.HandleID == "" || w.Ended || w.Stopped {
+		if !structuredDriver(w.Driver) || w.HandleID == "" || w.Ended || w.Stopped {
 			continue
 		}
-		e := &External{ID: join("cx-"+w.Session, w.Machine), Machine: w.Machine, Session: w.Session, Kind: "codex", Cwd: w.Cwd, Title: w.Name, Started: w.CreatedAt, Run: w.Run, Status: w.Status, CanSend: true, Live: true}
+		e := &External{ID: w.engineExternalID(), Machine: w.Machine, Session: w.Session, Kind: kinds[w.Kind], Cwd: w.Cwd, Title: w.Name, Started: w.CreatedAt, Run: w.Run, Status: w.Status, CanSend: true, Live: true}
 		found := false
 		for i, old := range list {
 			if old.ID == e.ID {
@@ -231,10 +256,10 @@ func (s *Server) streamEngineChat(out http.ResponseWriter, r *http.Request, w Wo
 			status = cur.Status
 		}
 		s.sup.mu.Unlock()
-		live := map[string]any{"status": status, "kind": "codex", "structured": true, "runInfo": c.run, "usage": c.usage, "turn_status": c.status, "truncated": c.incomplete, "can_send": !ended, "live": !ended}
+		live := map[string]any{"status": status, "kind": kinds[w.Kind], "structured": true, "runInfo": c.run, "usage": c.usage, "turn_status": c.status, "truncated": c.incomplete, "can_send": !ended, "live": !ended}
 		if len(cards) > 0 {
 			card := cards[0]
-			a := Approval{Title: "Codex", Question: enginePrompt(card.Input)}
+			a := Approval{Title: kinds[w.Kind], Question: enginePrompt(card.Input)}
 			for _, v := range engineOptions(card.Input) {
 				a.Choices = append(a.Choices, Choice{Label: v, Text: card.optionLabel(v)})
 			}
@@ -334,7 +359,7 @@ func (s *Server) engineExternal(out http.ResponseWriter, r *http.Request, w Work
 			runtimeHTTPError(out, err)
 			return true
 		}
-		if len(cards) == 1 && cards[0].Input.Method == codexQuestion {
+		if len(cards) == 1 && isEngineQuestion(cards[0].Input) {
 			s.answerWorker(out, r, workerAnswer{w.Name, text, cards[0].ID, 1}, "human")
 			return true
 		}

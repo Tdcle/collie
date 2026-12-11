@@ -606,13 +606,13 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	session := ""
-	if local, m := split(body.Resume); strings.HasPrefix(local, "cx-") && len(local) == 39 && uuidRe.MatchString(local[3:]) {
-		session = local[3:]
-		if body.Kind != "" && body.Kind != "codex" {
-			runtimeHTTPError(w, errors.New("cx- resume requires codex"))
+	if kind, id, m := nativeResumeTarget(body.Resume); kind != "" {
+		session = id
+		if body.Kind != "" && kinds[body.Kind] != kind {
+			runtimeHTTPError(w, fmt.Errorf("%s resume requires %s", engineSessionPrefix(engineDriverName(kind)), kind))
 			return
 		}
-		body.Kind = "codex"
+		body.Kind = kind
 		if body.Machine != nil {
 			explicit := s.machineByName(*body.Machine)
 			if m != "" && explicit != m {
@@ -743,7 +743,7 @@ func (sp *Super) queueWorkerAt(to, text, thread, pane string) (string, error) {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	wk := sp.st.Workers[to]
-	if wk == nil || wk.Ended || (pane != "" && wk.PaneID != pane && !(wk.Driver == appDriver && pane == join("cx-"+wk.Session, wk.Machine))) {
+	if wk == nil || wk.Ended || (pane != "" && wk.PaneID != pane && !(structuredDriver(wk.Driver) && pane == wk.engineExternalID())) {
 		return "", nil
 	}
 	if machine := workerMachineID(wk); machine != "" {
@@ -1785,14 +1785,23 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	routerChanged := false
 	if body.Settings != nil {
 		ns := *body.Settings
-		switch ns.CodexDriver {
-		case "":
-			ns.CodexDriver = old.CodexDriver
-		case "legacy", appDriver:
-		default:
-			sp.mu.Unlock()
-			runtimeHTTPError(w, errors.New("codex_driver must be legacy or app-server"))
-			return
+		for _, opt := range []struct {
+			key, driver, previous string
+			value                 *string
+		}{
+			{"codex_driver", appDriver, old.CodexDriver, &ns.CodexDriver},
+			{"agy_driver", acpDriver, old.AgyDriver, &ns.AgyDriver},
+			{"pi_driver", piDriver, old.PiDriver, &ns.PiDriver},
+		} {
+			switch *opt.value {
+			case "":
+				*opt.value = opt.previous
+			case "legacy", opt.driver:
+			default:
+				sp.mu.Unlock()
+				runtimeHTTPError(w, fmt.Errorf("%s must be legacy or %s", opt.key, opt.driver))
+				return
+			}
 		}
 		if _, ok := kinds[ns.RouterKind]; !ok {
 			ns.RouterKind = sp.st.Settings.RouterKind

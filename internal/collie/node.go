@@ -125,10 +125,7 @@ func runNode(args []string) {
 	srv.initReceipts(collieDir())
 	srv.initEngines()
 	defer srv.closeEngines()
-	var caps string
-	if srv.engines != nil && findBin("codex", home) != "" {
-		caps = engineCapability
-	}
+	caps := strings.Join(srv.engineCapabilities(), " ")
 	api := srv.NodeRoutes()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

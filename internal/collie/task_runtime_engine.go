@@ -69,7 +69,7 @@ func (sp *Super) launchEngine(ctx context.Context, w Worker, bin string) error {
 	cur.EngineOpen = nil
 	cur.Status = "waiting"
 	if cur.SpawnedFresh {
-		sp.s.markCollieWorkerSession(cur.Kind, cur.Machine, cur.Session, "x:"+join("cx-"+cur.Session, cur.Machine))
+		sp.s.markCollieWorkerSession(cur.Kind, cur.Machine, cur.Session, "x:"+cur.engineExternalID())
 	}
 	sp.st.recordWorkerStart(cur, "started", "")
 	sp.markKVDirtyLocked("worker_starts")

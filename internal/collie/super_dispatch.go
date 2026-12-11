@@ -357,16 +357,43 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		}
 	}
 	w.ReviewOfTaskID = id.ReviewOfTaskID
-	if engineSelected(sp.st.Settings.CodexDriver, kinds[kind], m) {
+	engineKind := kinds[kind]
+	settings := sp.st.Settings
+	setting := map[string]string{"codex": settings.CodexDriver, "agy": settings.AgyDriver, "pi": settings.PiDriver}[engineKind]
+	if engineSelected(setting, engineKind, m) {
+		driver := engineDriverName(engineKind)
+		var mode string
+		if driver == acpDriver {
+			switch {
+			case len(extraArgs) == 2 && extraArgs[0] == "--mode":
+				mode = extraArgs[1]
+			case len(extraArgs) == 1 && strings.HasPrefix(extraArgs[0], "--mode="):
+				mode = strings.TrimPrefix(extraArgs[0], "--mode=")
+			}
+			if mode != "" {
+				extraArgs = nil
+			}
+		}
 		if len(extraArgs) > 0 {
 			sp.mu.Unlock()
-			return nil, nil, fmt.Errorf("app-server cannot map extraArgs %q; select legacy for these arguments", extraArgs)
+			return nil, nil, fmt.Errorf("%s cannot map extraArgs %q; select legacy for these arguments", driver, extraArgs)
 		}
-		w.Driver = appDriver
-		w.EngineOpen = &OpenSpec{WorkerID: name, ThreadID: resume, Cwd: dir, Model: model, Effort: effort}
+		w.Driver = driver
+		w.EngineOpen = &OpenSpec{Driver: driver, Mode: mode, WorkerID: name, ThreadID: resume, Cwd: dir, Model: model, Effort: effort}
 		if !sp.st.Settings.AskPermissions {
 			w.EngineOpen.ApprovalPolicy = "never"
 			w.EngineOpen.Sandbox = "danger-full-access"
+		}
+		var policyErr error
+		switch driver {
+		case acpDriver:
+			_, policyErr = acpArgs(*w.EngineOpen)
+		case piDriver:
+			_, policyErr = piArgs(*w.EngineOpen)
+		}
+		if policyErr != nil {
+			sp.mu.Unlock()
+			return nil, nil, policyErr
 		}
 	}
 	w.NodeReceipts = m.attemptReceipts || structuredDriver(w.Driver)

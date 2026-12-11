@@ -17,6 +17,8 @@ import (
 )
 
 const appDriver = "app-server"
+const acpDriver = "acp"
+const piDriver = "rpc"
 const engineCapability = "codex:app-server:v1"
 const enginePath = "/api/node/engine/"
 const engineOpSchema = `CREATE TABLE IF NOT EXISTS engine_ops (
@@ -31,6 +33,8 @@ func (s *Server) initEngines() {
 	if err != nil {
 		panic(err)
 	}
+	m.factories[acpDriver] = func() EngineDriver { return NewAgyAcpDriver(findBin("agy", s.home)) }
+	m.factories[piDriver] = func() EngineDriver { return NewPiRpcDriver(findBin("pi", s.home)) }
 	s.engines = m
 }
 func (s *Server) closeEngines() {
@@ -43,7 +47,30 @@ func (s *Server) closeEngines() {
 
 func (w Worker) engineRef() SessionRef { return SessionRef{w.Name, w.HandleID, w.Epoch, w.Session} }
 func engineSelected(setting, kind string, m *Machine) bool {
-	return firstNonEmpty(setting, envOr("COLLIE_CODEX_DRIVER", "legacy")) == appDriver && kind == "codex" && slices.Contains(m.EngineCaps, engineCapability)
+	driver := engineDriverName(kind)
+	return driver != "" && firstNonEmpty(setting, envOr("COLLIE_"+strings.ToUpper(kind)+"_DRIVER", "legacy")) == driver && slices.Contains(m.EngineCaps, kind+":"+driver+":v1")
+}
+func engineDriverName(kind string) string {
+	switch kind {
+	case "codex":
+		return appDriver
+	case "agy":
+		return acpDriver
+	case "pi":
+		return piDriver
+	}
+	return ""
+}
+func (s *Server) engineCapabilities() []string {
+	var caps []string
+	if s.engines != nil {
+		for _, kind := range []string{"codex", "agy", "pi"} {
+			if findBin(kind, s.home) != "" {
+				caps = append(caps, kind+":"+engineDriverName(kind)+":v1")
+			}
+		}
+	}
+	return caps
 }
 
 type engineHTTPError struct {

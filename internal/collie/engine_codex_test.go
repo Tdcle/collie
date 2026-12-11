@@ -32,6 +32,12 @@ func TestMain(m *testing.M) {
 }
 
 func mockEngine(mode string) error {
+	if strings.HasPrefix(mode, "acp-") {
+		return mockACP(mode)
+	}
+	if strings.HasPrefix(mode, "pi-") {
+		return mockPi(mode)
+	}
 	dir := os.Getenv("COLLIE_TEST_ENGINE_DIR")
 	if mode == "descendant" {
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -351,7 +357,7 @@ func openMock(t *testing.T, mode string) (*CodexAppServerDriver, context.Context
 	return d, ctx, ref, dir
 }
 
-func nextEngineEvent[T EngineEvent](t *testing.T, ctx context.Context, d *CodexAppServerDriver) T {
+func nextEngineEvent[T EngineEvent](t *testing.T, ctx context.Context, d EngineDriver) T {
 	t.Helper()
 	select {
 	case e, ok := <-d.Events():

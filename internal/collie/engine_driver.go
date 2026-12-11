@@ -29,6 +29,8 @@ type Capabilities struct {
 }
 
 type OpenSpec struct {
+	Driver         string `json:"driver,omitempty"`
+	Mode           string `json:"mode,omitempty"`
 	ApprovalPolicy string `json:"approvalPolicy,omitempty"`
 	Sandbox        string `json:"sandbox,omitempty"`
 	WorkerID       string `json:"workerId"`
@@ -90,6 +92,7 @@ type TokenCounts struct {
 }
 
 type Usage struct {
+	ContextUsedTokens  *int64      `json:"contextUsedTokens,omitempty"`
 	Last               TokenCounts `json:"last"`
 	Total              TokenCounts `json:"total"`
 	ModelContextWindow *int64      `json:"modelContextWindow,omitempty"`

@@ -57,6 +57,7 @@ type rpcReply struct {
 }
 
 type engineRPC struct {
+	pi                  bool
 	out                 io.Writer
 	writes              chan rpcWrite
 	done                chan struct{}
@@ -64,11 +65,11 @@ type engineRPC struct {
 	mu                  sync.Mutex
 	err                 error
 	next                uint64
-	waiters             map[string]chan rpcReply
+	waiters             map[string]func(rpcReply)
 }
 
 func newEngineRPC(out io.Writer) *engineRPC {
-	return &engineRPC{out: out, writes: make(chan rpcWrite, 32), done: make(chan struct{}), readDone: make(chan struct{}), writeDone: make(chan struct{}), waiters: make(map[string]chan rpcReply)}
+	return &engineRPC{out: out, writes: make(chan rpcWrite, 32), done: make(chan struct{}), readDone: make(chan struct{}), writeDone: make(chan struct{}), waiters: make(map[string]func(rpcReply))}
 }
 
 // The handler runs in wire order on the reader. It must never wait for a
@@ -85,16 +86,18 @@ func (r *engineRPC) start(input io.Reader, handle func(rpcFrame) error) {
 
 func (r *engineRPC) finish(err error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.err != nil {
+		r.mu.Unlock()
 		return
 	}
 	r.err = err
-	for id, ch := range r.waiters {
-		ch <- rpcReply{err: err}
-		delete(r.waiters, id)
-	}
+	waiters := r.waiters
+	r.waiters = nil
 	close(r.done)
+	r.mu.Unlock()
+	for _, deliver := range waiters {
+		deliver(rpcReply{err: err})
+	}
 }
 
 func (r *engineRPC) readLoop(input io.Reader, handle func(rpcFrame) error) error {
@@ -111,7 +114,16 @@ func (r *engineRPC) readLoop(input io.Reader, handle func(rpcFrame) error) error
 		}
 		if len(bytes.TrimSpace(line)) != 0 {
 			var m rpcFrame
-			if !utf8.Valid(line) || json.Unmarshal(line, &m) != nil {
+			if !utf8.Valid(line) {
+				return errors.New("invalid engine RPC UTF-8")
+			}
+			if r.pi {
+				var e error
+				m, e = decodePiFrame(line)
+				if e != nil {
+					return e
+				}
+			} else if json.Unmarshal(line, &m) != nil {
 				return errors.New("invalid engine RPC JSON")
 			}
 			if m.ID != nil && !validRPCID(m.ID) {
@@ -130,11 +142,12 @@ func (r *engineRPC) readLoop(input io.Reader, handle func(rpcFrame) error) error
 					reply.err = m.Error
 				}
 				r.mu.Lock()
-				if ch := r.waiters[string(m.ID)]; ch != nil {
-					delete(r.waiters, string(m.ID))
-					ch <- reply
-				}
+				deliver := r.waiters[string(m.ID)]
+				delete(r.waiters, string(m.ID))
 				r.mu.Unlock()
+				if deliver != nil {
+					deliver(reply)
+				}
 			}
 		}
 		if err != nil {
@@ -146,7 +159,7 @@ func (r *engineRPC) readLoop(input io.Reader, handle func(rpcFrame) error) error
 
 func (r *engineRPC) writeLoop() {
 	defer close(r.writeDone)
-	enc := json.NewEncoder(r.out)
+
 	for {
 		select {
 		case <-r.done:
@@ -159,7 +172,19 @@ func (r *engineRPC) writeLoop() {
 				continue
 			}
 			w.frame.Version = "2.0"
-			err := enc.Encode(w.frame)
+			var data []byte
+			var err error
+			if r.pi {
+				data, err = encodePiFrame(w.frame)
+			} else {
+				data, err = json.Marshal(w.frame)
+			}
+			if err == nil && len(data)+1 > engineRPCLineLimit {
+				err = errors.New("outgoing engine frame exceeds size limit")
+			}
+			if err == nil {
+				_, err = r.out.Write(append(data, '\n'))
+			}
 			if w.ack != nil {
 				w.ack <- err
 			}
@@ -198,36 +223,30 @@ func (r *engineRPC) write(ctx context.Context, frame rpcFrame) error {
 	if err := r.enqueue(ctx, rpcWrite{ctx, frame, ack}); err != nil {
 		return err
 	}
+	return r.awaitWrite(ctx, ack)
+}
+func (r *engineRPC) awaitWrite(ctx context.Context, ack <-chan error) error {
 	select {
 	case err := <-ack:
 		return err
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-r.done:
-		return r.err
+		select {
+		case err := <-ack:
+			return err
+		default:
+			return r.err
+		}
 	}
 }
 
 func (r *engineRPC) call(ctx context.Context, method string, params any, result any) error {
-	data, err := json.Marshal(params)
+	ch, forget, err := r.request(ctx, method, params)
 	if err != nil {
 		return err
 	}
-	r.mu.Lock()
-	if r.err != nil {
-		defer r.mu.Unlock()
-		return r.err
-	}
-	r.next++
-	id := strconv.FormatUint(r.next, 10)
-	ch := make(chan rpcReply, 1)
-	r.waiters[id] = ch
-	r.mu.Unlock()
-	defer func() { r.mu.Lock(); delete(r.waiters, id); r.mu.Unlock() }()
-	w := rpcWrite{ctx: ctx, frame: rpcFrame{ID: json.RawMessage(id), Method: method, Params: data}}
-	if err = r.enqueue(ctx, w); err != nil {
-		return err
-	}
+	defer forget()
 	select {
 	case reply := <-ch:
 		if reply.err != nil || result == nil {
@@ -237,4 +256,40 @@ func (r *engineRPC) call(ctx context.Context, method string, params any, result 
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// request queues a native call and exposes its eventual response. ACP prompt
+// stays outstanding until the entire turn finishes.
+func (r *engineRPC) request(ctx context.Context, method string, params any) (<-chan rpcReply, func(), error) {
+	ch := make(chan rpcReply, 1)
+	forget, err := r.submit(ctx, ctx, method, params, nil, func(reply rpcReply) { ch <- reply })
+	return ch, forget, err
+}
+
+// deliver runs in wire order, outside the transport lock. ACP uses the reply
+// itself as its turn boundary, including when EOF follows in the same read.
+func (r *engineRPC) submit(ctx, writeCtx context.Context, method string, params any, ack chan error, deliver func(rpcReply)) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	data, err := json.Marshal(params)
+	if err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	if r.err != nil {
+		defer r.mu.Unlock()
+		return nil, r.err
+	}
+	r.next++
+	id := strconv.FormatUint(r.next, 10)
+	r.waiters[id] = deliver
+	r.mu.Unlock()
+	forget := func() { r.mu.Lock(); delete(r.waiters, id); r.mu.Unlock() }
+	w := rpcWrite{ctx: writeCtx, ack: ack, frame: rpcFrame{ID: json.RawMessage(id), Method: method, Params: data}}
+	if err = r.enqueue(ctx, w); err != nil {
+		forget()
+		return nil, err
+	}
+	return forget, nil
 }
