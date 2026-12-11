@@ -3,6 +3,7 @@ package collie
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -40,6 +42,13 @@ func runCLI(cmd string, args []string) {
 	}
 }
 
+// Only clients targeting the configured Collie Hub share this transport.
+var hubDirectTransport = sync.OnceValue(func() *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	return tr
+})
+
 func cliRequest(method, path string, body any) (*http.Response, error) {
 	base, tok, err := cliTarget()
 	if err != nil {
@@ -61,7 +70,7 @@ func cliRequest(method, path string, body any) (*http.Response, error) {
 			req.Header.Set("X-Collie-Memory-Review", string(grant))
 		}
 	}
-	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	resp, err := (&http.Client{Timeout: 30 * time.Second, Transport: hubDirectTransport()}).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("collie server unreachable: %w", err)
 	}
@@ -74,15 +83,29 @@ func cliCall(method, path string, body any) ([]byte, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	out, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode >= 300 {
+		out, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		if err != nil {
+			return nil, err
+		}
 		var e struct{ Error string }
 		if json.Unmarshal(out, &e) == nil && e.Error != "" {
-			return nil, fmt.Errorf("%s", e.Error)
+			return nil, errors.New(e.Error)
 		}
-		return nil, fmt.Errorf("%s", strings.TrimSpace(string(out)))
+		msg := strings.TrimSpace(string(out))
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		prefix := strings.ToLower(msg[:min(32, len(msg))])
+		if strings.Contains(ct, "text/html") || strings.Contains(ct, "application/xhtml") ||
+			strings.HasPrefix(prefix, "<!doctype html") || strings.HasPrefix(prefix, "<html") ||
+			strings.HasPrefix(prefix, "<head") || strings.HasPrefix(prefix, "<body") || strings.HasPrefix(prefix, "<title") {
+			return nil, fmt.Errorf("HTTP %s (HTML error page; check Hub address or reverse proxy)", resp.Status)
+		}
+		if msg == "" {
+			return nil, fmt.Errorf("HTTP %s", resp.Status)
+		}
+		return nil, errors.New(msg)
 	}
-	return out, nil
+	return io.ReadAll(resp.Body)
 }
 
 // cliTarget finds the hub: on a computer joined with `collie node`, its hub

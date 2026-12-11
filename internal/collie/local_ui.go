@@ -33,6 +33,7 @@ func startLocalUI(ctx context.Context, addr, hub string) string {
 		return ""
 	}
 	proxy := &httputil.ReverseProxy{
+		Transport: hubDirectTransport(),
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(target)
 			r.Out.Header.Del("X-Forwarded-For")
