@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -343,7 +342,7 @@ func (d *CodexAppServerDriver) onFrame(m rpcFrame) error {
 			ID     string          `json:"id"`
 			Status string          `json:"status"`
 			Error  json.RawMessage `json:"error"`
-			Items  []codexTurnItem `json:"items"`
+			Items  json.RawMessage `json:"items"`
 		} `json:"turn"`
 		TokenUsage *Usage          `json:"tokenUsage"`
 		RequestID  json.RawMessage `json:"requestId"`
@@ -359,7 +358,13 @@ func (d *CodexAppServerDriver) onFrame(m rpcFrame) error {
 		return nil
 	}
 	if err := json.Unmarshal(m.Params, &p); err != nil {
-		return fmt.Errorf("%s: %w", m.Method, err)
+		if m.ID != nil {
+			return d.rpc.respondLater(rpcFrame{ID: m.ID, Error: &engineRPCError{-32602, "invalid server request params"}})
+		}
+		return nil
+	}
+	if (m.Method == codexApproval || m.Method == codexQuestion) && m.ID == nil {
+		return nil
 	}
 	t := d.turn
 	id := p.TurnID
@@ -388,9 +393,6 @@ func (d *CodexAppServerDriver) onFrame(m rpcFrame) error {
 	t.id = id
 	switch m.Method {
 	case codexApproval, codexQuestion:
-		if m.ID == nil {
-			return errors.New("missing server request ID")
-		}
 		key := nativeIDKey(m.ID)
 		if len(d.pending) >= 256 {
 			return errors.New("too many pending engine requests")
@@ -409,7 +411,7 @@ func (d *CodexAppServerDriver) onFrame(m rpcFrame) error {
 	case "item/started", "item/completed":
 		var item codexTurnItem
 		if err := json.Unmarshal(p.Item, &item); err != nil {
-			return err
+			return nil
 		}
 		if m.Method == "item/completed" {
 			t.completedItem(item)
@@ -432,8 +434,17 @@ func (d *CodexAppServerDriver) onFrame(m rpcFrame) error {
 			d.emit(event)
 		}
 		clear(d.pending)
-		for _, item := range p.Turn.Items {
-			t.completedItem(item)
+		// A new item shape must not prevent the enclosing turn from settling.
+		var items []json.RawMessage
+		if json.Unmarshal(p.Turn.Items, &items) == nil {
+			for _, raw := range items {
+				var item codexTurnItem
+				if json.Unmarshal(raw, &item) == nil {
+					t.completedItem(item)
+				} else {
+					t.unphasedText = ""
+				}
+			}
 		}
 		d.emit(TurnCompleted{EventHeader: d.header(id), Status: p.Turn.Status, RunInfo: d.run, Usage: t.usage, Error: p.Turn.Error, FinalText: firstNonEmpty(t.finalText, t.unphasedText)})
 	}

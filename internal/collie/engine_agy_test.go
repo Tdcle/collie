@@ -54,7 +54,7 @@ func mockACP(mode string) error {
 		}
 	}
 	reply := func(id json.RawMessage, v any) { send(map[string]any{"jsonrpc": "2.0", "id": id, "result": v}) }
-	update := func(fields map[string]any) {
+	update := func(fields any) {
 		send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": fixtureNativeThread, "update": fields}})
 	}
 	chunk := func(value string) {
@@ -134,6 +134,19 @@ func mockACP(mode string) error {
 				}
 				return errors.New("mock crash")
 			}
+			if mode == "acp-content" {
+				update(json.RawMessage(`{"sessionUpdate":"tool_call","toolCallId":"read-1","kind":"read","status":"pending","rawInput":{"path":"file.go"},"locations":[{"path":"file.go"}]}`))
+				update(json.RawMessage(`{"sessionUpdate":"tool_call_update","toolCallId":"read-1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"tool output"}}],"rawOutput":["ok"],"locations":"file.go"}`))
+				send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": []any{}})
+				update([]any{"unknown update shape"})
+				update(map[string]any{"sessionUpdate": "future_update", "status": []int{1}})
+				update(map[string]any{"sessionUpdate": "usage_update", "used": "unknown"})
+				chunk("result ")
+				update(json.RawMessage(`{"sessionUpdate":"agent_message_chunk","content":[{"type":"text","text":"from "},{"type":"image","text":"ignore"},{"type":"text","text":[]},{"type":"content","content":{"type":"text","text":"blocks"}}]}`))
+				update(map[string]any{"sessionUpdate": "agent_message_chunk", "content": "!"})
+				reply(prompt, map[string]string{"stopReason": "end_turn"})
+				continue
+			}
 			update(map[string]any{"sessionUpdate": "tool_call", "toolCallId": "tool", "kind": "read", "status": "pending"})
 			chunk("result ")
 			chunk(fmt.Sprint(rounds))
@@ -182,6 +195,46 @@ func mockACP(mode string) error {
 		}
 	}
 	return scan.Err()
+}
+
+func TestACPUpdateContentVariants(t *testing.T) {
+	ctx := engineTestContext(t)
+	dir := t.TempDir()
+	d := phaseBDriver("agy", "content", dir)
+	defer d.Close(ctx)
+	ref, err := d.Open(ctx, OpenSpec{Cwd: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextEngineEvent[Ready](t, ctx, d)
+	turn, err := d.Send(ctx, SendSpec{ref, "read file.go"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, phase := range []string{"started", "completed"} {
+		e := nextEngineEvent[ToolActivity](t, ctx, d)
+		if e.TurnRef != turn || e.ItemID != "read-1" || e.Phase != phase {
+			t.Fatal(e)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(e.Item, &fields); err != nil {
+			t.Fatal(err)
+		}
+		if phase == "started" && (string(fields["rawInput"]) != `{"path":"file.go"}` || string(fields["locations"]) != `[{"path":"file.go"}]`) {
+			t.Fatalf("tool input changed: %s", e.Item)
+		}
+		if phase == "completed" && (string(fields["rawOutput"]) != `["ok"]` || string(fields["content"]) != `[{"type":"content","content":{"type":"text","text":"tool output"}}]`) {
+			t.Fatalf("tool output changed: %s", e.Item)
+		}
+	}
+	for _, want := range []string{"result ", "from blocks", "!"} {
+		if e := nextEngineEvent[Delta](t, ctx, d); e.Text != want || e.TurnRef != turn {
+			t.Fatalf("delta = %#v, want %q", e, want)
+		}
+	}
+	if e := nextEngineEvent[TurnCompleted](t, ctx, d); e.TurnRef != turn || e.Status != "completed" || e.FinalText != "result from blocks!" {
+		t.Fatal(e)
+	}
 }
 
 func TestPhaseBOpenAndResume(t *testing.T) {

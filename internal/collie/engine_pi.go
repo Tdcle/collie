@@ -46,20 +46,23 @@ func (*PiRpcDriver) Caps() Capabilities {
 // Pi uses flat NDJSON records and string command IDs. Only locally issued
 // command IDs are converted. Extension dialog IDs remain opaque JSON.
 func decodePiFrame(line []byte) (rpcFrame, error) {
+	var header struct{ Type string }
+	if err := json.Unmarshal(line, &header); err != nil {
+		return rpcFrame{}, err
+	}
+	if header.Type == "" {
+		return rpcFrame{}, errors.New("Pi event missing type")
+	}
+	if header.Type != "response" {
+		return rpcFrame{Method: header.Type, Params: bytes.Clone(line)}, nil
+	}
 	var f struct {
-		Type     string
 		Error    json.RawMessage
 		ID, Data json.RawMessage
 		Success  *bool
 	}
 	if err := json.Unmarshal(line, &f); err != nil {
 		return rpcFrame{}, err
-	}
-	if f.Type == "" {
-		return rpcFrame{}, errors.New("Pi event missing type")
-	}
-	if f.Type != "response" {
-		return rpcFrame{Method: f.Type, Params: bytes.Clone(line)}, nil
 	}
 	var id string
 	if json.Unmarshal(f.ID, &id) != nil || f.Success == nil {
@@ -240,24 +243,22 @@ func (d *PiRpcDriver) onFrame(f rpcFrame) error {
 	defer d.mu.Unlock()
 	if f.Method == piUI {
 		var ui piDialog
-		if err := json.Unmarshal(f.Params, &ui); err != nil {
-			return err
-		}
+		err := json.Unmarshal(f.Params, &ui)
 		switch ui.Method {
 		case "confirm", "input", "editor", "select":
 		default:
 			return nil
 		}
 		if !validRPCID(ui.ID) {
-			return errors.New("Pi dialog missing ID")
+			return nil
 		}
 		f.ID = ui.ID
-		if d.turn == nil || d.closing {
-			reply, err := piAnswer(InputRequest{InputDetails: InputDetails{Params: f.Params, NativeID: ui.ID}}, AnswerSpec{Decision: "cancel"})
+		if err != nil || d.turn == nil || d.closing {
+			raw, err := json.Marshal(map[string]any{"id": ui.ID, "cancelled": true})
 			if err != nil {
 				return err
 			}
-			return d.rpc.respondLater(reply)
+			return d.rpc.respondLater(rpcFrame{Method: "extension_ui_response", Params: raw})
 		}
 		return d.input(f, piUI)
 	}
@@ -276,7 +277,7 @@ func (d *PiRpcDriver) onFrame(f rpcFrame) error {
 		AssistantMessageEvent struct{ Type, Delta string }
 	}
 	if err := json.Unmarshal(f.Params, &e); err != nil {
-		return err
+		return nil
 	}
 	id := d.turn.id
 	switch f.Method {
@@ -299,13 +300,13 @@ func (d *PiRpcDriver) onFrame(f rpcFrame) error {
 			return nil
 		}
 		var blocks []struct{ Type, Text string }
-		if err := json.Unmarshal(m.Content, &blocks); err != nil {
-			return err
-		}
-		d.text.Reset()
-		for _, b := range blocks {
-			if b.Type == "text" {
-				d.text.WriteString(b.Text)
+		// Retain streamed text when the final content has an unknown shape.
+		if err := json.Unmarshal(m.Content, &blocks); err == nil && blocks != nil {
+			d.text.Reset()
+			for _, b := range blocks {
+				if b.Type == "text" {
+					d.text.WriteString(b.Text)
+				}
 			}
 		}
 		d.reason, d.cause = m.StopReason, m.ErrorMessage

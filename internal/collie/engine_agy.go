@@ -1,6 +1,7 @@
 package collie
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -243,7 +244,10 @@ func (d *AgyAcpDriver) onFrame(f rpcFrame) error {
 	}
 	if len(f.Params) != 0 {
 		if err := json.Unmarshal(f.Params, &p); err != nil {
-			return err
+			if f.ID != nil {
+				return d.rpc.respondLater(rpcFrame{ID: f.ID, Error: &engineRPCError{-32602, "invalid ACP request params"}})
+			}
+			return nil
 		}
 	}
 	d.mu.Lock()
@@ -260,35 +264,53 @@ func (d *AgyAcpDriver) onFrame(f rpcFrame) error {
 	if f.Method != "session/update" || d.turn == nil || d.session.ThreadID != p.SessionID {
 		return nil
 	}
-	var u struct {
-		SessionUpdate, ToolCallID, Status, Kind, MessageID string
-		Content                                            struct{ Type, Text string }
-		Used, Size                                         *int64
-	}
-	if err := json.Unmarshal(p.Update, &u); err != nil {
-		return err
+	d.sessionUpdate(p.Update)
+	return nil
+}
+
+// Notification payloads are extensible. Decode only fields used by this
+// update kind and isolate an unrecognizable payload from the RPC reader.
+func (d *AgyAcpDriver) sessionUpdate(raw json.RawMessage) {
+	var u struct{ SessionUpdate string }
+	if json.Unmarshal(raw, &u) != nil {
+		return
 	}
 	id := d.turn.id
 	switch u.SessionUpdate {
 	case "agent_message_chunk":
-		if u.Content.Type == "text" {
-			if u.MessageID != "" && d.itemID != u.MessageID {
-				d.text.Reset()
-				d.itemID = u.MessageID
-			}
-			if d.itemID == "" {
-				d.itemID = uuid4()
-			}
-			d.text.WriteString(u.Content.Text)
-			d.emit(Delta{d.header(id), d.itemID, u.Content.Text})
+		var chunk struct {
+			MessageID string
+			Content   json.RawMessage
 		}
+		if json.Unmarshal(raw, &chunk) != nil {
+			return
+		}
+		text, ok := acpContentText(chunk.Content)
+		if !ok {
+			return
+		}
+		if chunk.MessageID != "" && d.itemID != chunk.MessageID {
+			d.text.Reset()
+			d.itemID = chunk.MessageID
+		}
+		if d.itemID == "" {
+			d.itemID = uuid4()
+		}
+		d.text.WriteString(text)
+		d.emit(Delta{d.header(id), d.itemID, text})
 	case "tool_call", "tool_call_update":
+		// Keep content, rawInput, rawOutput, locations and extensions in
+		// the original ToolActivity.Item, regardless of their JSON shape.
+		var tool struct{ ToolCallID, Status, Kind string }
+		if json.Unmarshal(raw, &tool) != nil || tool.ToolCallID == "" {
+			return
+		}
 		if u.SessionUpdate == "tool_call" {
 			d.text.Reset()
 			d.itemID = ""
 		}
 		phase := "updated"
-		switch u.Status {
+		switch tool.Status {
 		case "completed", "failed":
 			phase = "completed"
 		case "pending":
@@ -298,11 +320,52 @@ func (d *AgyAcpDriver) onFrame(f rpcFrame) error {
 				phase = "started"
 			}
 		}
-		d.emit(ToolActivity{d.header(id), u.ToolCallID, firstNonEmpty(u.Kind, "tool"), phase, p.Update})
+		d.emit(ToolActivity{d.header(id), tool.ToolCallID, firstNonEmpty(tool.Kind, "tool"), phase, raw})
 	case "usage_update":
-		d.turn.usage = &Usage{ContextUsedTokens: u.Used, ModelContextWindow: u.Size}
+		var usage struct{ Used, Size *int64 }
+		if json.Unmarshal(raw, &usage) == nil && (usage.Used != nil || usage.Size != nil) {
+			d.turn.usage = &Usage{ContextUsedTokens: usage.Used, ModelContextWindow: usage.Size}
+		}
 	}
-	return nil
+}
+
+func acpContentText(raw json.RawMessage) (string, bool) {
+	var content any
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if decoder.Decode(&content) != nil {
+		return "", false
+	}
+	var text strings.Builder
+	ok := appendACPText(&text, content)
+	return text.String(), ok
+}
+
+func appendACPText(dst *strings.Builder, content any) bool {
+	switch block := content.(type) {
+	case string:
+		dst.WriteString(block)
+		return true
+	case []any:
+		found := false
+		for _, child := range block {
+			if appendACPText(dst, child) {
+				found = true
+			}
+		}
+		return found
+	case map[string]any:
+		switch block["type"] {
+		case "text":
+			if text, ok := block["text"].(string); ok {
+				dst.WriteString(text)
+				return true
+			}
+		case "content":
+			return appendACPText(dst, block["content"])
+		}
+	}
+	return false
 }
 
 type acpInputParams struct {

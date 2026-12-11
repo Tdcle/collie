@@ -72,6 +72,15 @@ func mockPi(mode string) error {
 				}
 				return errors.New("mock crash")
 			}
+			if mode == "pi-variants" {
+				send(map[string]any{"type": "future_event", "success": "unknown"})
+				send(map[string]any{"type": piUI, "method": "notify", "message": []string{"notice"}})
+				send(map[string]any{"type": "message_update", "assistantMessageEvent": []any{}})
+				send(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]string{"type": "text_delta", "delta": "streamed"}})
+				send(map[string]any{"type": "message_end", "message": map[string]any{"role": "assistant", "stopReason": "error", "errorMessage": "tool failed", "content": map[string]int{"unknown": 1}}})
+				end(false)
+				continue
+			}
 			// A low-level run fails, then recovers. Its agent_end cannot settle this prompt.
 			send(map[string]any{"type": "message_end", "message": map[string]any{"role": "assistant", "stopReason": "error", "errorMessage": "retry me", "content": []any{}}})
 			send(map[string]any{"type": "agent_end", "willRetry": true})
@@ -132,6 +141,26 @@ func TestPhaseBPermissionCeilings(t *testing.T) {
 		if err != nil || strings.Join(agy[2:], " ") != row.agy {
 			t.Fatal(agy, err)
 		}
+	}
+}
+
+func TestPiNotificationVariants(t *testing.T) {
+	ctx := engineTestContext(t)
+	dir := t.TempDir()
+	d := phaseBDriver("pi", "variants", dir)
+	defer d.Close(ctx)
+	ref, err := d.Open(ctx, OpenSpec{Cwd: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextEngineEvent[Ready](t, ctx, d)
+	turn, err := d.Send(ctx, SendSpec{ref, "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextEngineEvent[Delta](t, ctx, d)
+	if e := nextEngineEvent[TurnCompleted](t, ctx, d); e.TurnRef != turn || e.Status != "failed" || e.FinalText != "streamed" {
+		t.Fatal(e)
 	}
 }
 

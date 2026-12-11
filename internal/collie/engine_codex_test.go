@@ -185,6 +185,14 @@ func mockEngine(mode string) error {
 			turnEvent("turn/started", "inProgress")
 			p := normalParams()
 			switch mode {
+			case "notification-variants":
+				notify("item/agentMessage/delta", []any{})
+				p["item"] = []string{"unknown item"}
+				notify("item/completed", p)
+				notify(codexApproval, p)
+				notify("turn/completed", map[string]any{"threadId": thread, "turn": map[string]any{
+					"id": turn, "status": "completed", "items": []any{"unknown item", codexTurnItem{Type: "agentMessage", Phase: "final_answer", Text: "done"}},
+				}})
 			case "interrupt", "interrupt-before-id":
 				continue
 			case "questions":
@@ -371,6 +379,17 @@ func nextEngineEvent[T EngineEvent](t *testing.T, ctx context.Context, d EngineD
 	}
 	var zero T
 	return zero
+}
+
+func TestCodexNotificationVariants(t *testing.T) {
+	d, ctx, ref, _ := openMock(t, "notification-variants")
+	turn, err := d.Send(ctx, SendSpec{ref, "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := nextEngineEvent[TurnCompleted](t, ctx, d); e.TurnRef != turn || e.Status != "completed" || e.FinalText != "done" {
+		t.Fatal(e)
+	}
 }
 
 func TestEngineCodexLifecycle(t *testing.T) {
