@@ -1686,10 +1686,13 @@ func firstNonEmpty(a, b string) string {
 }
 
 func deathReason(screen string) string {
-	lines := strings.Split(screen, "\n")
+	lines := diagnosticLines(screen)
 	var loose string
 	for i, l := range lines {
 		t := strings.TrimSpace(l)
+		if shellProfileNoise.MatchString(t) {
+			continue
+		}
 		low := strings.ToLower(t)
 		if strings.Contains(low, "error:") || strings.HasPrefix(low, "error ") || strings.HasPrefix(low, "fatal") || strings.Contains(low, "panic:") ||
 			strings.Contains(low, "command not found") || strings.Contains(low, "no such file") || strings.Contains(low, "not recognized as") {

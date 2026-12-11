@@ -44,7 +44,7 @@ func nativeStopMessage(kind, msg string) string {
 // Read only an explicit CLI banner, or an exact login-expiry line at the prompt.
 // A prompt, quoted response or tool output that discusses a stop is not a stop.
 func nativeScreenStop(kind, screen string) string {
-	lines := scanWorkerScreenLines(strings.Split(screen, "\n"))
+	lines := scanWorkerScreenLines(diagnosticLines(screen))
 	for _, ln := range slices.Backward(lines) {
 		l := ln.trimmed
 		if strings.HasPrefix(l, "? for shortcuts") || liveWorkedEnd.MatchString(l) {

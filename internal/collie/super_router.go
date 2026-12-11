@@ -452,7 +452,7 @@ func isWarnContinuation(s string) bool {
 // prompt and returns the first fatal agent/API error block, skipping non-fatal
 // CLI warnings and their tree-indented continuation lines.
 func routerScreenError(screen string) string {
-	lines := strings.Split(screen, "\n")
+	lines := diagnosticLines(screen)
 	start := 0
 	for i, l := range lines {
 		if strings.Contains(l, "collie reply") || strings.Contains(l, " reply`") || strings.Contains(l, "only when the human needs a response") || strings.Contains(l, "yourself.") || strings.Contains(l, routerRetryMark) || strings.HasPrefix(strings.TrimSpace(l), "> [collie]") {

@@ -16,6 +16,39 @@ var codexStatusSession = regexp.MustCompile(`(?i)(?:session|会话)(?:\s+id)?\s*
 
 var startupErrorLine = regexp.MustCompile(`(?im)^\s*(?:[│■⚠✗✘]\s*)?(?:error\s*:|fatal(?:\s+error)?\s*:|panic:)[^\r\n]*`)
 
+var shellProfileNoise = regexp.MustCompile(`(?i)^(?:(?:-?bash|zsh|sh):.*\b(?:dircolors|compinit|starship|oh-my-posh|mesg|tput)\b|(?:oh-my-posh|Set-PSReadLineOption)\s*:)`)
+var loginChooser = regexp.MustCompile(`(?im)^\s*(?:select (?:a )?(?:login|auth) method|sign in to (?:codex|claude|gemini)|sign in with chatgpt)\s*[:.]?\s*$`)
+var loginChoice = regexp.MustCompile(`(?im)^\s*[›❯>]?\s*(?:\d+[.)]\s*)?(?:sign in with api key|(?:use|enter) (?:an? |gemini )?api key|login with google|google oauth)\s*$`)
+
+func startupLoginWall(screen string) string {
+	if why := nativeScreenStop("codex", screen); strings.Contains(why, "重新登录") {
+		return why
+	}
+	visible := strings.Join(diagnosticLines(screen), "\n")
+	if loginChooser.MatchString(visible) && loginChoice.MatchString(visible) && !screenLooksActivelyWorking(visible) {
+		return "请在这台电脑上重新登录 Codex"
+	}
+	return ""
+}
+
+func startupFailure(screen string) string {
+	var why string
+	for _, line := range diagnosticLines(screen) {
+		l := strings.TrimSpace(line)
+		if shellProfileNoise.MatchString(l) {
+			continue
+		}
+		if idleFooterLineRe.MatchString(l) || activeInterruptCueRe.MatchString(l) || strings.HasPrefix(l, "OpenAI Codex") {
+			why = ""
+			continue
+		}
+		if m := startupErrorLine.FindString(l); m != "" {
+			why = strings.TrimSpace(m)
+		}
+	}
+	return why
+}
+
 func routingTimeout(s string) bool {
 	s = strings.ToLower(s)
 	return strings.Contains(s, "workspace routing discovery timed out") ||
@@ -28,6 +61,7 @@ func (sp *Super) waitCodexSession(parent context.Context, pane string) error {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	statusSent := false
+	var previousWall string
 	for {
 		var info struct {
 			Agent Agent `json:"agent"`
@@ -36,14 +70,22 @@ func (sp *Super) waitCodexSession(parent context.Context, pane string) error {
 		a := info.Agent
 		screen, readErr := sp.s.herdr.Read(ctx, pane, "recent_unwrapped", "text", 60)
 		if readErr == nil {
-			if why := nativeScreenStop("codex", screen.Text); strings.Contains(why, "重新登录") {
-				return errors.New(why)
+			wall := startupLoginWall(screen.Text)
+			if wall != "" && wall == previousWall {
+				return errors.New(wall)
+			}
+			previousWall = wall
+			if wall != "" {
+				goto wait
 			}
 			// A brand-new pane can still show its shell launcher while the
 			// agent is registering. PowerShell's "-ErrorAction" is not stderr.
-			if why := strings.TrimSpace(startupErrorLine.FindString(screen.Text)); why != "" && (routingTimeout(why) || err != nil || deref(a.Agent) == "") {
+			if why := startupFailure(screen.Text); why != "" && (routingTimeout(why) || err != nil || deref(a.Agent) == "") {
 				return errors.New(why)
 			}
+		}
+		if readErr != nil {
+			previousWall = ""
 		}
 		if err == nil && deref(a.Agent) == "codex" {
 			switch a.AgentStatus {
@@ -64,6 +106,7 @@ func (sp *Super) waitCodexSession(parent context.Context, pane string) error {
 				}
 			}
 		}
+	wait:
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("等待 Codex 工作区就绪超时（未投递任务）: %w", ctx.Err())

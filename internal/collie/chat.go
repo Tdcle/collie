@@ -1833,6 +1833,13 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
 
 		// Live card: progress + live streaming assistant bubble while working, the question while blocked.
 		live := map[string]any{"status": status}
+		if tr == nil && (kind != "" || s.herdr.namedFor(id) != "") {
+			if rr, e := s.herdr.Read(ctx, id, "detection", "text", 0); e == nil {
+				if why := startupFailure(rr.Text); why != "" {
+					live["startup_error"] = why
+				}
+			}
+		}
 		if kind != "" && tr != nil {
 			if time.Since(usageAt) >= 2*time.Second {
 				window := 0

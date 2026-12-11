@@ -121,6 +121,66 @@ type screenLineInfo struct {
 	isTool  bool
 }
 
+func parseCodeFenceLine(s string) (marker byte, length int, info string, ok bool) {
+	t := strings.TrimSpace(s)
+	if len(t) < 3 {
+		return 0, 0, "", false
+	}
+	ch := t[0]
+	if ch != '`' && ch != '~' {
+		return 0, 0, "", false
+	}
+	n := 0
+	for n < len(t) && t[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return 0, 0, "", false
+	}
+	return ch, n, strings.TrimSpace(t[n:]), true
+}
+
+// Remove examples before scanning a bounded terminal tail. A footer inside a
+// fence is sample text too, even if the opening delimiter is far upscreen.
+func diagnosticLines(screen string) []string {
+	lines := strings.Split(screen, "\n")
+	var fence byte
+	var width int
+	prose := false
+	for i, raw := range lines {
+		line := strings.TrimSpace(raw)
+		bullet := strings.HasPrefix(line, "⏺ ") || strings.HasPrefix(line, "● ") || strings.HasPrefix(line, "• ")
+		content := line
+		if bullet {
+			_, content, _ = strings.Cut(line, " ")
+		}
+		marker, n, rest, delimiter := parseCodeFenceLine(content)
+		if fence != 0 {
+			if delimiter && marker == fence && n >= width && rest == "" {
+				fence = 0
+			}
+			lines[i] = ""
+			continue
+		}
+		if delimiter && (marker == '~' || !strings.ContainsRune(rest, 0x60)) {
+			fence, width = marker, n
+			lines[i] = ""
+			continue
+		}
+		if hasExplicitErrorPrefix(line) || strings.HasPrefix(line, "›") || strings.HasPrefix(line, "❯") || strings.HasPrefix(line, "⎿") || idleFooterLineRe.MatchString(line) {
+			prose = false
+		} else if bullet {
+			prose = !workerSummaryLeadRe.MatchString(content) && !nativeLoginTimeout.MatchString(content)
+		}
+		if prose && loginVocabulary.MatchString(line) {
+			lines[i] = ""
+		}
+	}
+	return lines
+}
+
+var loginVocabulary = regexp.MustCompile(`(?i)login|log(?:ged)? in|sign(?:ed|ing)? in|oauth|authenticat|session (?:has )?expired|登录|授权`)
+
 // scanWorkerScreenLines classifies non-empty terminal/transcript lines and
 // marks tool-call headers and their indented/tree-connected stdout/stderr lines
 // so autonomous tool errors during debugging never masquerade as worker crashes.
@@ -185,7 +245,7 @@ func workerSummaryError(summary string) string {
 	if raw == "" || raw == "(no output captured)" || raw == "(no new output captured for this turn)" {
 		return ""
 	}
-	rawLines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	rawLines := diagnosticLines(raw)
 	anchor := 0
 	for i, l := range rawLines {
 		if strings.Contains(l, workerRetryMark) {
@@ -251,7 +311,7 @@ func workerSummaryError(summary string) string {
 // output lines, JSON tool payloads, and lines belonging to a normal assistant
 // response.
 func agentStopLine(screen, summary string) string {
-	rawLines := strings.Split(strings.ReplaceAll(screen, "\r\n", "\n"), "\n")
+	rawLines := diagnosticLines(screen)
 	anchor := 0
 	for i, l := range rawLines {
 		if strings.Contains(l, workerRetryMark) {
