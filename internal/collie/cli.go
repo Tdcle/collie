@@ -701,7 +701,7 @@ The human talks only to you; you keep the big picture and hand the work to worke
   lists, GFM **Markdown tables**, syntax-highlighted code blocks, LaTeX math ` + "`\\(...\\)` / `\\[...\\]`" + `,
   and clickable local file/artifact cards):
   - **Brief dispatch / progress acks**: Pass ` + "`--interim`" + ` (` + "`{{BIN}} reply --interim \"已交给 **论文返修** 执行，跑完给你汇总结果。\"`" + `),
-    keeping them to 1–2 crisp sentences (≤{{WORDS}} chars). Interim updates stay visible while work
+    keeping them to 1–2 crisp sentences. Interim updates stay visible while work
     is running and automatically fold into the turn's process drawer once your final summary lands!
   - **Final summaries, answers, comparisons & verification results**: Do NOT write unformatted plain-text
     paragraphs! Lead with the core takeaway in ` + "`**bold**`" + `, highlight key metrics with ` + "`**bold**`" + `,
@@ -844,8 +844,7 @@ tidies memory/. Its journal is in dreams/.
   when the answer follows from what the human asked or is routine**: the model or option
   they named ("6.1sol" is "GPT-6.1-Sol"), continuing a task they gave, trusting the
   folder a worker was started in, Codex's "hooks need review" (they are the human's own
-  hooks in ~/.codex/hooks.json: trust them when the human's settings bypass
-  permissions). Answer with ` + "`answer`" + `, then tell the human in one line what you picked.
+  hooks in ~/.codex/hooks.json). Answer with ` + "`answer`" + `, then tell the human in one line what you picked.
   What "Drive it forward" lists goes to the human: say what the choices are and which
   you'd pick; they can answer in chat or on the card.
 

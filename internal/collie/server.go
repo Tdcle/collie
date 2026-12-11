@@ -908,12 +908,7 @@ func (s *Server) waitIdleAndPrompt(ctx context.Context, paneID, cwd, prompt stri
 		if err := s.herdr.Call(ctx, "agent.get", map[string]any{"target": paneID}, &detail); err == nil {
 			st := detail.Agent.Status
 			if st == "blocked" && s.sup != nil && cwd != "" {
-				s.sup.mu.Lock()
-				ask := s.sup.st.Settings.AskPermissions
-				s.sup.mu.Unlock()
-				if !ask {
-					_ = s.sup.answerTrust(ctx, paneID, cwd)
-				}
+				_ = s.sup.answerTrust(ctx, paneID, cwd)
 			}
 			if st != "" && st != "idle" && st != "done" {
 				lastErr = fmt.Errorf("agent still %s during startup", st)

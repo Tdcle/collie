@@ -228,23 +228,14 @@ type Settings struct {
 	WorkerMachine string `json:"worker_machine"`
 	NotifyWebhook string `json:"notify_webhook,omitempty"`
 	// Also send them from the hub's lark-cli (its bot, to whoever is logged in).
-	NotifyLark   bool   `json:"notify_lark,omitempty"`
-	NotifyLevel  string `json:"notify_level"` // quiet | normal
-	StallMinutes int    `json:"stall_minutes"`
-	// How long a chat reply should usually be, in characters (an English word counts as one).
-	ReplyChars int `json:"reply_chars"`
-	// The old limit in words (a Chinese character counted as half a word); read once to migrate.
-	ReplyWords int  `json:"reply_words,omitempty"`
-	Paused     bool `json:"paused,omitempty"`
+	NotifyLark  bool   `json:"notify_lark,omitempty"`
+	NotifyLevel string `json:"notify_level"` // quiet | normal
 	// Collie starts itself in a fresh session (memory.md carries over) once its
 	// context is this full: 0 means the default (60), -1 never.
 	RotatePct int `json:"rotate_pct,omitempty"`
 	// When Collie dreams (reviews recent sessions and tidies its memory):
 	// "HH:MM" each night, "" for 04:00, "off" never.
 	DreamAt string `json:"dream_at,omitempty"`
-	// Collie and its workers run with the agent's permission checks off
-	// (--dangerously-skip-permissions and the like) unless this is set.
-	AskPermissions bool `json:"ask_permissions,omitempty"`
 	// Idle managed worker hibernation GC thresholds (0 = defaults: 120 min, 6 live/machine; <0 = off).
 	WorkerIdleGCMinutes     int `json:"worker_idle_gc_minutes,omitempty"`
 	WorkerMaxLivePerMachine int `json:"worker_max_live_per_machine,omitempty"`
@@ -285,7 +276,7 @@ func defaultState(home string) *State {
 		Settings: Settings{
 			Roles: []RoleProfile{},
 			RouterKind: "claude", WorkerKind: "claude", WorkerCwd: home,
-			NotifyLevel: "normal", StallMinutes: 12, ReplyChars: 200,
+			NotifyLevel: "normal",
 		},
 	}
 }
@@ -490,16 +481,4 @@ func (t *Timer) advance(now time.Time) {
 	default:
 		t.Enabled = false
 	}
-}
-
-// migrateReply turns the old word limit into characters (it counted two
-// Chinese characters as one word, so the length stays the same).
-func (s *Settings) migrateReply() {
-	if s.ReplyChars <= 0 {
-		s.ReplyChars = 200
-		if s.ReplyWords > 0 {
-			s.ReplyChars = s.ReplyWords * 2
-		}
-	}
-	s.ReplyWords = 0
 }

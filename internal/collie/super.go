@@ -68,7 +68,6 @@ type Super struct {
 	routerRetryNextAt     time.Time       // scheduled fire time of the active router retry timer
 	routerRetryWaits      []time.Duration // optional test override for router API retry waits
 	routerQuickRetryWaits []time.Duration // optional test override for router quick-retry waits
-	routerNudged          bool            // the watchdog interrupted this turn once already
 	routerUsage         ctxUsage
 	// The model and effort the running router was launched with (unknown after a hub restart).
 	routerRun     *[2]string
@@ -83,7 +82,6 @@ type Super struct {
 	dreamFailures int                  // consecutive failures for dreamFailSlot
 	lastTrust     map[string]time.Time // pane → when its trust dialog was last answered
 	lastAnswer    map[string]time.Time // pane → when an approval dialog was last answered
-	lastScreen    map[string]screenMark
 	transcripts   map[string]*transcript
 	noAgent                 map[string]time.Time       // worker → since when its pane has had no agent in it
 	workerAskedAt           map[string]time.Time       // worker → when its latest prompt was delivered
@@ -113,12 +111,6 @@ type extWatchSnap struct {
 	updated time.Time
 }
 
-type screenMark struct {
-	hash  string
-	since time.Time
-	flag  bool
-}
-
 const (
 	routerName  = "collie"
 	routerLabel = "collie · router"
@@ -134,7 +126,6 @@ func newSuper(s *Server, dir string) (*Super, error) {
 	sp := &Super{
 		s: s, dir: dir, bin: bin,
 		subs:          map[chan struct{}]bool{},
-		lastScreen:    map[string]screenMark{},
 		transcripts:   map[string]*transcript{},
 		noAgent:       map[string]time.Time{},
 		workerAskedAt: map[string]time.Time{},
@@ -528,7 +519,6 @@ func (sp *Super) replyWithQuote(thread, text, reID, excerpt string, options []st
 	}
 	opts := cleanOptions(options)
 	sp.mu.Lock()
-	limit := sp.st.Settings.ReplyChars
 	re := sp.quoteLocked(reID)
 	if re != nil && re.Entry != "" {
 		re.Worker = sp.historicalWorkerLocked(sp.historyEntryLocked(re.Entry), thread)
@@ -548,11 +538,6 @@ func (sp *Super) replyWithQuote(thread, text, reID, excerpt string, options []st
 	var warn string
 	if strings.TrimSpace(reID) != "" && re == nil {
 		warn = "--re " + reID + " is not an event or message I know; the reply went out without it"
-	}
-	if interim {
-		if n := replyLen(text); limit > 0 && n > limit {
-			warn = fmt.Sprintf("interim reply is %d characters; keep --interim updates brief (≤%d)", n, limit)
-		}
 	}
 	return e, warn
 }
@@ -885,7 +870,6 @@ func (sp *Super) tick(parent context.Context) {
 	deliveries := map[string][]*Trigger{}
 
 	sp.mu.Lock()
-	paused := sp.st.Settings.Paused
 	routerLaunching := sp.routerLaunching
 	// 1. Timers → triggers.
 	for _, t := range sp.st.Timers {
@@ -1247,10 +1231,6 @@ func (sp *Super) tick(parent context.Context) {
 		sp.workerDead(ctx, w)
 	}
 
-	if paused {
-		return
-	}
-
 	// 4. Deliver batches to free sessions (deliver human router messages first so
 	// slow remote worker RPCs never add latency ahead of chat:main replies).
 	targets := make([]string, 0, len(deliveries))
@@ -1326,8 +1306,7 @@ func (sp *Super) tick(parent context.Context) {
 	sp.checkHandover(ctx, live, len(deliveries[routerName]) > 0)
 	sp.checkDream(ctx, live, len(deliveries[routerName]) > 0)
 
-	// 5. Watchdog, standalone session notifications, low-quota alerts & idle worker GC.
-	sp.watchdog(ctx, live)
+	// 5. Standalone session notifications, low-quota alerts & idle worker GC.
 	sp.watchStandaloneSessions(ctx)
 	sp.checkQuotaAlerts(ctx)
 	sp.maybeRunWorkerGC(parent, live, snap.answered, now)
@@ -1793,14 +1772,13 @@ func deathReason(screen string) string {
 
 func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked, fromWaiting bool) {
 	sp.mu.Lock()
-	ask := sp.st.Settings.AskPermissions
 	snapshot := *w
 	sp.mu.Unlock()
 	if !blocked && snapshot.FirstTurn == "reported" {
 		return
 	}
 	first := !blocked && snapshot.FirstTurn == "delivered"
-	if blocked && !ask && sp.answerTrust(ctx, snapshot.PaneID, snapshot.Cwd) {
+	if blocked && sp.answerTrust(ctx, snapshot.PaneID, snapshot.Cwd) {
 		log.Printf("worker %s: trusted its folder %s", w.Name, w.Cwd)
 		return
 	}

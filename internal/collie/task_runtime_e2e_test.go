@@ -22,6 +22,11 @@ type attemptTunnel struct {
 
 func (c *attemptTunnel) RoundTrip(r *http.Request) (*http.Response, error) {
 	rec := httptest.NewRecorder()
+	if r.URL.Path == "/api/quota" {
+		// The fixture worker is available regardless of the host's CLI login.
+		writeJSON(rec, 200, MachineQuota{Agents: []AgentQuota{{Kind: "claude", Status: "ok"}}})
+		return rec.Result(), nil
+	}
 	c.handler.ServeHTTP(rec, r)
 	if rec.Code == 200 && r.Method == "PUT" {
 		if c.dropStart && strings.HasSuffix(r.URL.Path, "/start") {
@@ -192,7 +197,7 @@ func TestTaskRuntimeE2EWithdrawRequests(t *testing.T) {
 	checkCancelled(qid)
 	f.worker.setPane("worker", "blocked", "Approve this action?\n❯ 1. Yes\n  2. No\nEnter to confirm")
 	ctx := context.Background()
-	f.sp.st.Settings.Paused = true
+	f.router.setPane(routerName, "working", "")
 	f.sp.tick(ctx)
 	w := f.sp.st.Workers["worker"]
 	if w.ApprovalID == "" {
@@ -215,7 +220,7 @@ func TestTaskRuntimeE2EWithdrawRequests(t *testing.T) {
 	f.report(t, id, "done", "completed")
 	checkCancelled(approval)
 	f.post(t, "answer", map[string]any{"worker": "worker", "choice": "1", "request_id": approval, "version": 1}, 409)
-	f.sp.st.Settings.Paused = false
+	f.router.setPane(routerName, "idle", "")
 	f.sp.tick(ctx)
 	for _, p := range f.router.prompts {
 		if strings.Contains(p.text, "BLOCKED") {

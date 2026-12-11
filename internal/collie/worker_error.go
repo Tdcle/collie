@@ -482,7 +482,7 @@ func (sp *Super) runWorkerRetry(name string, gen uint64, errMsg string) {
 	}
 	delete(sp.workerRetryTimers, name)
 	w := sp.st.Workers[name]
-	if w == nil || w.Ended || w.Hibernating || w.Status != "retrying" || sp.st.Settings.Paused {
+	if w == nil || w.Ended || w.Hibernating || w.Status != "retrying" {
 		sp.mu.Unlock()
 		return
 	}

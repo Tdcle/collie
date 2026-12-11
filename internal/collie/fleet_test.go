@@ -285,7 +285,6 @@ func TestWorkerSettledBlockedDoesNotHoldLockDuringChoicesRPC(t *testing.T) {
 			screen: "Allow tool execution?\r\n1. Yes\r\n2. No\r\nEnter to confirm",
 		},
 	})
-	sp.st.Settings.AskPermissions = true
 	w := &Worker{
 		Name: "wk-blk", Kind: "claude", Cwd: `C:\Users\dev\repo`, Task: "work",
 		Thread: mainThread, PaneID: "w1:p1", WorkspaceID: "w1",

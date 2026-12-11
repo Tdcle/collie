@@ -1,6 +1,8 @@
 package collie
 
 import (
+	"encoding/json"
+	"net/http/httptest"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -44,6 +46,70 @@ func TestStateRoundTrip(t *testing.T) {
 	if len(got.Timers) != 0 {
 		t.Fatalf("deleted timer came back")
 	}
+}
+
+func TestLegacyExecutionSettingsRoundTrip(t *testing.T) {
+	f := newRuntimeFixture(t)
+	legacy := map[string]any{
+		"reply_chars": 800, "reply_words": 400, "stall_minutes": 12,
+		"paused": true, "ask_permissions": true, "bypass": false,
+	}
+	settings := map[string]any{"router_kind": "codex", "router_machine": "offline", "worker_model": "old-model"}
+	for key, value := range legacy {
+		settings[key] = value
+	}
+	raw, err := json.Marshal(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.sp.db.Exec("INSERT OR REPLACE INTO kv(k,v) VALUES('settings',?)", string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	f.sp.st, err = loadState(f.sp.db, f.hub.home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(settings map[string]any, model string) {
+		t.Helper()
+		if settings["router_kind"] != "codex" || settings["worker_model"] != model {
+			t.Fatalf("lost active settings: %v", settings)
+		}
+		for key := range legacy {
+			if _, ok := settings[key]; ok {
+				t.Errorf("legacy field %s survived: %v", key, settings)
+			}
+		}
+	}
+	req := httptest.NewRequest("GET", "/api/super/settings", nil)
+	req.Header.Set("Authorization", "Bearer fixture")
+	rec := httptest.NewRecorder()
+	f.api.ServeHTTP(rec, req)
+	var response struct{ Settings map[string]any }
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); rec.Code != 200 || err != nil {
+		t.Fatalf("GET settings: %d %s", rec.Code, rec.Body)
+	}
+	check(response.Settings, "old-model")
+
+	post := func(fields map[string]any, model string) {
+		t.Helper()
+		result := f.post(t, "settings", map[string]any{"settings": fields, "restart": true}, 200)
+		if result["restarted"] != false {
+			t.Fatal("unexpected router restart", result)
+		}
+		check(result["settings"].(map[string]any), model)
+	}
+	post(legacy, "old-model")
+	settings["worker_model"] = "new-model"
+	post(settings, "new-model")
+
+	if err := f.sp.db.QueryRow("SELECT v FROM kv WHERE k='settings'").Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var saved map[string]any
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	check(saved, "new-model")
 }
 
 func TestSchemaIndexesExist(t *testing.T) {

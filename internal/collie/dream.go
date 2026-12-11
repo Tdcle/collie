@@ -207,7 +207,7 @@ func (sp *Super) checkDream(ctx context.Context, live map[string]liveAgent, queu
 		}
 	}
 	routerMach := sp.st.Settings.RouterMachine
-	busy := sp.routerLaunching || sp.handover != nil || sp.st.Settings.Paused || queued || !sp.routerAskedAt.IsZero() ||
+	busy := sp.routerLaunching || sp.handover != nil || queued || !sp.routerAskedAt.IsZero() ||
 		(alive && a.Status != "idle" && a.Status != "done")
 	happened := sp.somethingHappenedLocked(last)
 	sp.mu.Unlock()
@@ -277,7 +277,7 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 			model, effort = "", ""
 		}
 		args := append(append([]string{}, sp.st.Settings.RouterArgs...), modelArgs(kind, model, effort)...)
-		args = withBypass(args, kind, sp.st.Settings.AskPermissions)
+		args = withBypass(args, kind)
 		sp.mu.Unlock()
 
 		// Collie's current session ends here; its log is part of what gets reviewed.

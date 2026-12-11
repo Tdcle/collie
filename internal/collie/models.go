@@ -78,12 +78,7 @@ func bypassArgs(kind string) []string {
 	return nil
 }
 
-// withBypass adds bypassArgs to args unless permissions are asked for or the
-// flag is already there.
-func withBypass(args []string, kind string, ask bool) []string {
-	if ask {
-		return args
-	}
+func withBypass(args []string, kind string) []string {
 	for _, f := range bypassArgs(kind) {
 		if !contains(args, f) {
 			args = append(args, f)

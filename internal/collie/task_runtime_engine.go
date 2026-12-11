@@ -173,7 +173,7 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 			sp.markWorkerDirtyLocked(w.Name)
 			sp.wakeSubscribersLocked()
 		}
-		if !sp.st.Settings.Paused && status == "idle" && observed >= snap.Sequence {
+		if status == "idle" && observed >= snap.Sequence {
 			// One durable operation per trigger. A lost ACK cannot change its batch.
 			for _, t := range sp.st.Triggers {
 				if t.Status == "queued" && contains(t.Targets, w.Name) {

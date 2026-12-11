@@ -182,7 +182,6 @@ func loadState(db *sql.DB, home string) (*State, error) {
 	}
 	if v, ok := kv["settings"]; ok {
 		json.Unmarshal([]byte(v), &st.Settings)
-		st.Settings.migrateReply()
 		s := &st.Settings
 		if s.RouterKind == "gemini" {
 			s.RouterKind, s.RouterModel, s.RouterEffort, s.RouterArgs = "codex", "", "", nil

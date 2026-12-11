@@ -448,10 +448,9 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 			return nil, nil, fmt.Errorf("%s cannot map extraArgs %q", driver, extraArgs)
 		}
 		w.Driver = driver
-		w.EngineOpen = &OpenSpec{Driver: driver, Mode: mode, WorkerID: name, ThreadID: resume, Cwd: dir, Model: model, Effort: effort}
-		if !sp.st.Settings.AskPermissions {
-			w.EngineOpen.ApprovalPolicy = "never"
-			w.EngineOpen.Sandbox = "danger-full-access"
+		w.EngineOpen = &OpenSpec{
+			Driver: driver, Mode: mode, WorkerID: name, ThreadID: resume, Cwd: dir, Model: model, Effort: effort,
+			ApprovalPolicy: "never", Sandbox: "danger-full-access",
 		}
 		var policyErr error
 		switch driver {
@@ -503,7 +502,6 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		sp.mu.Unlock()
 		return nil, nil, err
 	}
-	ask := sp.st.Settings.AskPermissions
 	launchWorker := *w
 	sp.mu.Unlock()
 
@@ -517,7 +515,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 			return
 		}
 		args := resumeArgs("claude", resume)
-		args = append(args, withBypass(modelArgs("claude", model, effort), "claude", ask)...)
+		args = append(args, withBypass(modelArgs("claude", model, effort), "claude")...)
 		args = append(args, extraArgs...)
 		args = append(args, "--allowedTools", strings.Join(collieAllow(sp.routerBinOn(m)), ","))
 		cmd := attemptCommand{TaskID: launchWorker.TaskID, AttemptID: launchWorker.AttemptID, Engine: "claude", Name: name, Cwd: dir, Args: args, Pane: anchor.paneID, Workspace: anchor.wsID, Session: anchor.sessionID, Resume: resume}

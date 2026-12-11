@@ -2,132 +2,14 @@ package collie
 
 import (
 	"context"
-	"crypto/sha1"
 	"encoding/json"
-	"fmt"
 	"log"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
 	"time"
-	"unicode"
 )
-
-// ---------------------------------------------------------------- watchdog
-
-func (sp *Super) watchdog(ctx context.Context, live map[string]liveAgent) {
-	sp.mu.Lock()
-	stall := time.Duration(sp.st.Settings.StallMinutes) * time.Minute
-	var watch []*Worker
-	for _, w := range sp.st.Workers {
-		if w.usesWorkerPane() && !w.Ended && w.Status == "working" {
-			watch = append(watch, w)
-		}
-	}
-	sp.mu.Unlock()
-	for _, w := range watch {
-		a, ok := live[w.Name]
-		if !ok {
-			continue
-		}
-		res, err := sp.s.herdr.Read(ctx, a.Pane, "detection", "text", 0)
-		if err != nil {
-			continue
-		}
-		h := progressHash(res.Text)
-		sp.mu.Lock()
-		m := sp.lastScreen[w.Name]
-		if m.hash != h {
-			sp.lastScreen[w.Name] = screenMark{hash: h, since: time.Now()}
-			sp.mu.Unlock()
-			continue
-		}
-		fire := !m.flag && stall > 0 && time.Since(m.since) > stall
-		if fire {
-			m.flag = true
-			sp.lastScreen[w.Name] = m
-		}
-		sp.mu.Unlock()
-		if fire {
-			sp.Ingest("system", w.Thread, "watchdog",
-				fmt.Sprintf("watchdog: worker %s has shown no visible progress for %d min while 'working'. Inspect with `collie show %s`; send guidance, stop it, or tell the human.", w.Name, int(stall.Minutes()), w.Name), "", "", w.Name)
-		}
-	}
-	sp.watchRouter(ctx, live, stall)
-}
-
-func (sp *Super) watchRouter(ctx context.Context, live map[string]liveAgent, stall time.Duration) {
-	a, ok := live[routerName]
-	if !ok || stall <= 0 || a.Status != "working" {
-		sp.mu.Lock()
-		delete(sp.lastScreen, routerName)
-		if ok && (a.Status == "done" || a.Status == "idle") {
-			sp.routerNudged = false
-		}
-		sp.mu.Unlock()
-		return
-	}
-	res, err := sp.s.herdr.Read(ctx, a.Pane, "detection", "text", 0)
-	if err != nil {
-		return
-	}
-	h := progressHash(res.Text)
-	sp.mu.Lock()
-	m := sp.lastScreen[routerName]
-	if m.hash != h {
-		sp.lastScreen[routerName] = screenMark{hash: h, since: time.Now()}
-		sp.mu.Unlock()
-		return
-	}
-	if m.flag || time.Since(m.since) < stall {
-		sp.mu.Unlock()
-		return
-	}
-	m.flag = true
-	sp.lastScreen[routerName] = m
-	mins := int(time.Since(m.since).Minutes())
-	if sp.routerNudged {
-		sp.addEntryLocked("event", mainThread, fmt.Sprintf("Collie 连续卡住（%d 分钟没有响应，自动打断重试后仍未恢复）；可在顶部点击大脑配置切换模型/Agent，或在「设置」中重启 Collie", mins), routerName, "error")
-		sp.mu.Unlock()
-		return
-	}
-	sp.routerNudged = true
-	sp.addEntryLocked("event", mainThread, fmt.Sprintf("Collie 卡住了 %d 分钟没有动静，已自动打断让它继续", mins), "", "info")
-	sp.mu.Unlock()
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		sp.s.herdr.Call(ctx, "pane.send_keys", map[string]any{"pane_id": a.Pane, "keys": []string{"esc"}}, nil)
-		time.Sleep(2 * time.Second)
-		if err := sp.s.herdr.Prompt(ctx, a.Pane, fmt.Sprintf("%s: nothing on your screen changed for %d min, so Collie interrupted it. Carry on with what you were doing; the events you had are still yours to handle. A command that hangs is a job for a worker: hand it over.", routerRetryMark, mins)); err != nil {
-			log.Printf("router nudge: %v", err)
-			return
-		}
-		sp.mu.Lock()
-		if sp.routerAskedAt.IsZero() {
-			sp.routerAskedAt = time.Now()
-		}
-		sp.mu.Unlock()
-	}()
-}
-
-func progressHash(screen string) string {
-	var b strings.Builder
-	for _, l := range strings.Split(screen, "\n") {
-		if strings.Contains(strings.ToLower(l), "esc to interrupt") || strings.Contains(strings.ToLower(l), "esc to cancel") {
-			continue
-		}
-		b.WriteString(strings.Map(func(r rune) rune {
-			if unicode.IsDigit(r) {
-				return -1
-			}
-			return r
-		}, l))
-		b.WriteByte('\n')
-	}
-	return fmt.Sprintf("%x", sha1.Sum([]byte(b.String())))
-}
 
 // ---------------------------------------------------------------- outbox & notifications
 

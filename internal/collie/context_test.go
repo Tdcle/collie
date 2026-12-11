@@ -50,38 +50,20 @@ func TestCollieBody(t *testing.T) {
 	}
 }
 
-func TestReplyLen(t *testing.T) {
-	if n := replyLen("file-counter 做完了：6 个文件"); n != 8 {
-		t.Fatalf("replyLen = %d", n)
-	}
-	s := Settings{ReplyWords: 100}
-	s.migrateReply()
-	if s.ReplyChars != 200 || s.ReplyWords != 0 {
-		t.Fatalf("migrate = %+v", s)
-	}
-	s = Settings{}
-	s.migrateReply()
-	if s.ReplyChars != 200 {
-		t.Fatalf("default = %d", s.ReplyChars)
-	}
-}
-
 func TestWithBypass(t *testing.T) {
 	cases := []struct {
 		kind string
-		ask  bool
 		in   []string
 		want string
 	}{
-		{"claude", false, []string{"--model", "opus"}, "--model opus --dangerously-skip-permissions"},
-		{"antigravity", false, nil, "--dangerously-skip-permissions"},
-		{"codex", false, []string{"-m", "x"}, "-m x --dangerously-bypass-approvals-and-sandbox"},
-		{"claude", true, []string{"--model", "opus"}, "--model opus"},
-		{"claude", false, []string{"--dangerously-skip-permissions"}, "--dangerously-skip-permissions"},
+		{"claude", []string{"--model", "opus"}, "--model opus --dangerously-skip-permissions"},
+		{"antigravity", nil, "--dangerously-skip-permissions"},
+		{"codex", []string{"-m", "x"}, "-m x --dangerously-bypass-approvals-and-sandbox"},
+		{"claude", []string{"--dangerously-skip-permissions"}, "--dangerously-skip-permissions"},
 	}
 	for _, c := range cases {
-		if got := strings.Join(withBypass(c.in, c.kind, c.ask), " "); got != c.want {
-			t.Errorf("withBypass(%v, %s, %v) = %q, want %q", c.in, c.kind, c.ask, got, c.want)
+		if got := strings.Join(withBypass(c.in, c.kind), " "); got != c.want {
+			t.Errorf("withBypass(%v, %s) = %q, want %q", c.in, c.kind, got, c.want)
 		}
 	}
 }

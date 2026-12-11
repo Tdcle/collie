@@ -49,7 +49,6 @@ func TestWorkerMissesCountOnlySuccessfulMachinePolls(t *testing.T) {
 	if !w.Ended || w.Status != "gone" || msg.Targets[0] != routerName {
 		t.Fatalf("third successful miss: worker=%+v targets=%v", w, msg.Targets)
 	}
-	sp.st.Settings.Paused = true
 	sp.tick(ctx)
 	exits := 0
 	for _, tr := range sp.st.Triggers {
@@ -84,7 +83,10 @@ func TestWorkerUnnamedPaneOwnership(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p := pane
 			tc.change(&p)
-			srv, sp, _ := newMockHerdrEnv(t, []mockHerdrPane{pane})
+			srv, sp, _ := newMockHerdrEnv(t, []mockHerdrPane{
+				pane,
+				{name: routerName, paneID: "w0:p1", kind: "agy", status: "working"},
+			})
 			win, _, node := newMockHerdrEnv(t, []mockHerdrPane{p})
 			srv.herdr.attach(&Machine{ID: "win", Online: true, conn: win.herdr.local.conn})
 			w := snapshotWorker(sp, "win")
@@ -93,7 +95,6 @@ func TestWorkerUnnamedPaneOwnership(t *testing.T) {
 			if !tc.alive {
 				srv.herdr.Remember(w.PaneID, w.Name)
 			}
-			sp.st.Settings.Paused = true
 			for range 4 {
 				sp.tick(ctx)
 			}
@@ -112,7 +113,6 @@ func TestWorkerStopAndGCBypassMissingGrace(t *testing.T) {
 	t.Run("explicit stop with late named snapshot", func(t *testing.T) {
 		srv, sp, mock := newMockHerdrEnv(t, nil)
 		w := snapshotWorker(sp, "")
-		sp.st.Settings.Paused = true
 		sp.tick(ctx)
 		req := httptest.NewRequest("POST", "/api/super/stop", strings.NewReader(`{"worker":"wk","force":true}`))
 		rec := httptest.NewRecorder()
@@ -130,7 +130,6 @@ func TestWorkerStopAndGCBypassMissingGrace(t *testing.T) {
 		_, sp, _ := newMockHerdrEnv(t, nil)
 		w := snapshotWorker(sp, "")
 		w.Session = ""
-		sp.st.Settings.Paused = true
 		sp.gc.closing = map[string]bool{w.Name: true}
 		for range 3 {
 			sp.tick(ctx)

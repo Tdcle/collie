@@ -118,7 +118,6 @@ type superView struct {
 	Queued  int           `json:"queued"`
 	// QueuedRouter: those waiting for Collie itself, not for a worker.
 	QueuedRouter int  `json:"queued_router"`
-	Paused       bool `json:"paused"`
 	// Follow: the next time Collie set itself to look at something again.
 	Follow *followView `json:"follow,omitempty"`
 }
@@ -138,7 +137,7 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 	sp := s.sup
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
-	v := superView{Router: routerView{Kind: sp.st.Settings.RouterKind, Machine: sp.st.Settings.RouterMachine, Status: "asleep"}, Paused: sp.st.Settings.Paused}
+	v := superView{Router: routerView{Kind: sp.st.Settings.RouterKind, Machine: sp.st.Settings.RouterMachine, Status: "asleep"}}
 	v.Roles = sp.st.Settings.Roles
 	if a, ok := live[routerName]; ok && !sp.routerLaunching {
 		_, rm := split(a.Pane)
@@ -533,25 +532,6 @@ func (s *Server) superDismissAll(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	ids := s.sup.DismissAll(body.Thread)
 	writeJSON(w, 200, map[string]any{"ok": true, "dismissed": ids})
-}
-
-// replyLen is a reply's length as people read it: each Chinese/Japanese/Korean
-// character counts one, and so does each run of Latin text (a word).
-func replyLen(s string) int {
-	n, cjk := 0, 0
-	for _, f := range strings.Fields(s) {
-		ascii := true
-		for _, r := range f {
-			if r > 0x2E80 {
-				cjk++
-				ascii = false
-			}
-		}
-		if ascii {
-			n++
-		}
-	}
-	return n + cjk
 }
 
 // ---------------------------------------------------------------- workers
@@ -1815,7 +1795,6 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 				*p = ""
 			}
 		}
-		ns.migrateReply()
 		if ns.DreamAt != "off" {
 			var h, m int
 			if _, err := fmt.Sscanf(ns.DreamAt, "%d:%d", &h, &m); err != nil || h < 0 || h > 23 || m < 0 || m > 59 {
@@ -1841,8 +1820,7 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 			ns.RouterMachine != old.RouterMachine ||
 			ns.RouterModel != old.RouterModel ||
 			ns.RouterEffort != old.RouterEffort ||
-			strings.Join(ns.RouterArgs, " ") != strings.Join(old.RouterArgs, " ") ||
-			ns.AskPermissions != old.AskPermissions
+			strings.Join(ns.RouterArgs, " ") != strings.Join(old.RouterArgs, " ")
 		sp.st.Settings = ns
 	}
 	if body.Settings.Roles != nil {
@@ -1872,7 +1850,7 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	policiesOut := sp.st.Policies
 	sp.mu.Unlock()
 	if base != nil {
-		go func(doRestart bool) { // ROUTER.md quotes some settings (reply length, where workers go)
+		go func(doRestart bool) { // ROUTER.md quotes some settings (where workers go)
 			if err := sp.writeRouterFiles(); err != nil {
 				log.Printf("router files: %v", err)
 			}
@@ -1902,7 +1880,6 @@ func (s *Server) superInterruptRouter(w http.ResponseWriter, r *http.Request) {
 	wasBusy := !sp.routerAskedAt.IsZero() || (ok && a.Status == "working")
 	sp.routerAskedAt = time.Time{}
 	sp.lastRouter = nil
-	sp.routerNudged = false
 	drained := 0
 	for _, t := range sp.st.Triggers {
 		if t.Status != "queued" {

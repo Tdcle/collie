@@ -228,7 +228,7 @@ func (sp *Super) workerIdleLocked(w *Worker, now time.Time) (time.Duration, time
 
 func (sp *Super) gcReadyLocked(now time.Time) (time.Duration, bool) {
 	idleMin := gcInt(sp.st.Settings.WorkerIdleGCMinutes, int(defaultWorkerGCIdle/time.Minute))
-	if idleMin <= 0 || sp.st.Settings.Paused || sp.handover != nil || sp.dream != nil {
+	if idleMin <= 0 || sp.handover != nil || sp.dream != nil {
 		return 0, false
 	}
 	if !sp.gc.startedAt.IsZero() && now.Sub(sp.gc.startedAt) < gcDur(sp.gc.gracePeriod, defaultWorkerGCGracePeriod) {

@@ -31,11 +31,8 @@ func TestPiRegistrationAndArgs(t *testing.T) {
 	if got := bypassArgs("pi"); !reflect.DeepEqual(got, []string{"--approve"}) {
 		t.Fatalf("bypassArgs(pi) = %v", got)
 	}
-	if got := withBypass([]string{"--model", "gpt-6.2-sol"}, "pi", false); !reflect.DeepEqual(got, []string{"--model", "gpt-6.2-sol", "--approve"}) {
-		t.Fatalf("withBypass(pi, ask=false) = %v", got)
-	}
-	if got := withBypass([]string{"--model", "gpt-6.2-sol"}, "pi", true); !reflect.DeepEqual(got, []string{"--model", "gpt-6.2-sol"}) {
-		t.Fatalf("withBypass(pi, ask=true) = %v", got)
+	if got := withBypass([]string{"--model", "gpt-6.2-sol"}, "pi"); !reflect.DeepEqual(got, []string{"--model", "gpt-6.2-sol", "--approve"}) {
+		t.Fatalf("withBypass(pi) = %v", got)
 	}
 	if got := resumeArgs("pi", "12345678-1234-1234-1234-123456789abc"); !reflect.DeepEqual(got, []string{"--session", "12345678-1234-1234-1234-123456789abc"}) {
 		t.Fatalf("resumeArgs(pi) = %v", got)

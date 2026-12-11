@@ -45,7 +45,7 @@ func (sp *Super) ensureRouter(ctx context.Context) {
 			model, effort = "", ""
 		}
 		args := append(append([]string{}, sp.st.Settings.RouterArgs...), modelArgs(kind, model, effort)...)
-		args = withBypass(args, kind, sp.st.Settings.AskPermissions)
+		args = withBypass(args, kind)
 		sp.setRouterRun([2]string{model, effort})
 		sp.mu.Unlock()
 
@@ -120,7 +120,6 @@ func (sp *Super) RestartRouter(ctx context.Context) error {
 	sp.routerFresh = false
 	sp.routerRetries = 0
 	sp.cancelRouterRetryLocked()
-	sp.routerNudged = false
 	sp.mu.Unlock()
 	sp.ensureRouter(ctx)
 	return nil
@@ -194,7 +193,6 @@ func (sp *Super) writeRouterFilesFor(m *Machine) error {
 		return err
 	}
 	sp.mu.Lock()
-	words := sp.st.Settings.ReplyChars
 	wkind := sp.st.Settings.WorkerKind
 	wmachine := sp.st.Settings.WorkerMachine
 	wcwdRaw := sp.st.Settings.WorkerCwd
@@ -208,7 +206,7 @@ func (sp *Super) writeRouterFilesFor(m *Machine) error {
 	rbin := sp.routerBinOn(m)
 	rdirOn := sp.routerDirOn(m)
 	layout := "   " + strings.ReplaceAll(memoryLayout, "\n", "\n   ")
-	doc := strings.NewReplacer("{{LAYOUT}}", layout, "{{BIN}}", shellBin(rbin), "{{WORDS}}", fmt.Sprint(words), "{{WKIND}}", wkind, "{{WCWD}}", wcwd, "{{BUDGET}}", fmt.Sprint(upFrontBudget>>10)).Replace(routerDoc)
+	doc := strings.NewReplacer("{{LAYOUT}}", layout, "{{BIN}}", shellBin(rbin), "{{WKIND}}", wkind, "{{WCWD}}", wcwd, "{{BUDGET}}", fmt.Sprint(upFrontBudget>>10)).Replace(routerDoc)
 	for _, name := range []string{"ROUTER.md", "CLAUDE.md", "AGENTS.md"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(doc), 0o600); err != nil {
 			return err
@@ -878,7 +876,7 @@ func (sp *Super) runRouterRetry(gen uint64, wasChat bool, pane string) {
 func (sp *Super) routerArgsLocked() []string {
 	st := sp.st.Settings
 	args := append(append([]string{}, st.RouterArgs...), modelArgs(st.RouterKind, st.RouterModel, st.RouterEffort)...)
-	return withBypass(args, st.RouterKind, st.AskPermissions)
+	return withBypass(args, st.RouterKind)
 }
 
 func (sp *Super) setRouterRun(run [2]string) {
