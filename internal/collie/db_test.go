@@ -48,6 +48,61 @@ func TestStateRoundTrip(t *testing.T) {
 	}
 }
 
+func TestLoadStateRetiresLegacyWorkers(t *testing.T) {
+	f := newRuntimeFixture(t)
+	workers := []Worker{
+		{Name: "old-agy", Kind: "agy", Driver: "legacy"},
+		{Name: "old-codex", Kind: "codex", Driver: "legacy"},
+		{Name: "old-pi", Kind: "pi"}, // Older rows omit the driver.
+		{Name: "live-claude", Kind: "claude", Driver: "legacy"},
+		{Name: "live-codex", Kind: "codex", Driver: appDriver},
+	}
+	for _, w := range workers {
+		w.Status, w.Task, w.LastReport = "working", "task "+w.Name, "report "+w.Name
+		raw, err := json.Marshal(w)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.sp.db.Exec("INSERT INTO workers(name,created_at,data) VALUES(?,0,?)", w.Name, string(raw)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var err error
+	f.sp.st, err = loadState(f.sp.db, f.hub.home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := f.hub.Routes()
+	var notebook notebookView
+	notebookResponse(t, h, "GET", notebookURL, "fixture", "", 200, &notebook)
+	active := map[string]bool{}
+	for _, w := range notebook.Active.Workers {
+		active[w.Name] = true
+	}
+	for _, name := range []string{"live-claude", "live-codex"} {
+		if w := f.sp.st.Workers[name]; w == nil || w.Ended || w.Status != "working" || !active[name] {
+			t.Errorf("%s should remain active: %+v, notebook=%v", name, w, active)
+		}
+	}
+	for _, name := range []string{"old-agy", "old-codex", "old-pi"} {
+		if w := f.sp.st.Workers[name]; w == nil || !w.Ended || w.Status != "gone" || active[name] {
+			t.Errorf("%s should be retired: %+v, notebook=%v", name, w, active)
+		}
+		// Force the detail route to read the persisted history.
+		delete(f.sp.st.Workers, name)
+		var detail struct{ Worker Worker }
+		notebookResponse(t, h, "GET", "/api/super/worker/"+name, "fixture", "", 200, &detail)
+		w := detail.Worker
+		if !w.Ended || w.Status != "gone" || w.Task != "task "+name || w.LastReport != "report "+name {
+			t.Errorf("stored detail for %s: %+v", name, w)
+		}
+	}
+	var live int
+	if err := f.sp.db.QueryRow(`SELECT count(*) FROM workers WHERE COALESCE(json_extract(data,'$.ended'),0)=0`).Scan(&live); err != nil || live != 2 {
+		t.Fatalf("persisted active workers = %d, want 2 (err=%v)", live, err)
+	}
+}
+
 func TestLegacyExecutionSettingsRoundTrip(t *testing.T) {
 	f := newRuntimeFixture(t)
 	legacy := map[string]any{
@@ -158,7 +213,7 @@ func TestIncrementalSaveStateDelta(t *testing.T) {
 		{ID: "e2", Role: "collie", Thread: mainThread, Text: "c1", At: now},
 	}
 	st.Workers["w1"] = &Worker{Name: "w1", Kind: "claude", CreatedAt: now, Status: "working"}
-	st.Workers["w2"] = &Worker{Name: "w2", Kind: "codex", CreatedAt: now, Status: "working"}
+	st.Workers["w2"] = &Worker{Name: "w2", Kind: "codex", Driver: appDriver, CreatedAt: now, Status: "working"}
 	st.Threads[mainThread] = &Thread{ID: mainThread, LastAt: now}
 	if err := saveState(db, st, nil); err != nil {
 		t.Fatal(err)

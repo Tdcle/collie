@@ -496,7 +496,7 @@ func TestDefaultAgyAndPiWorkerDispatch(t *testing.T) {
 func TestRetiredWorkerHistorySurvivesResume(t *testing.T) {
 	f := engineFixture(t, 16)
 	const name = "codex-1"
-	raw := `{"name":"codex-1","kind":"codex","driver":"","machine":"win","pane":"old:p1@win","workspace_id":"old@win","status":"retrying","launch_pending":true,"session":"` + fixtureNativeThread + `","last_report":"saved report","thread":"chat:main"}`
+	raw := `{"name":"codex-1","kind":"codex","driver":"","machine":"win","pane":"old:p1@win","workspace_id":"old@win","status":"done","ended":true,"launch_pending":true,"session":"` + fixtureNativeThread + `","last_report":"saved report","thread":"chat:main"}`
 	if _, err := f.sp.db.Exec("INSERT INTO workers(name,created_at,data) VALUES(?,0,?)", name, raw); err != nil {
 		t.Fatal(err)
 	}

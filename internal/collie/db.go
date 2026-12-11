@@ -259,6 +259,16 @@ func loadState(db *sql.DB, home string) (*State, error) {
 		st.recordWorkerStart(w, result, detail)
 		startsChanged = true
 	}
+	// Retire workers with neither a structured driver nor a supported worker
+	// pane before selecting the working set. Patch the stored JSON in place
+	// so older fields (including "pane") survive the repair.
+	_, err = db.Exec(`UPDATE workers SET data = json_set(data, '$.ended', json('true'), '$.status', 'gone')
+		WHERE COALESCE(json_extract(data,'$.ended'), 0) = 0
+		  AND COALESCE(json_extract(data,'$.driver'), '') IN ('', 'legacy')
+		  AND COALESCE(json_extract(data,'$.kind'), '') <> 'claude'`)
+	if err != nil {
+		return nil, err
+	}
 	err = loadRows(db, `SELECT data FROM workers WHERE COALESCE(json_extract(data,'$.ended'), 0) = 0 ORDER BY created_at DESC`, loadWorker)
 	if err != nil {
 		return nil, err
