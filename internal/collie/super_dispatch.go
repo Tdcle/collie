@@ -458,7 +458,7 @@ How this works:
 }
 
 func (sp *Super) Report(name, text string) error {
-	_, err := sp.reportWorker(name, text, "", "", "")
+	_, err := sp.reportWorker(reportSource{}, name, text, "", "", "")
 	return err
 }
 

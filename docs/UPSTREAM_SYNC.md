@@ -19,6 +19,14 @@
 ### 2026-12-11 精选采纳（上游 2026-12-10）
 
 - `e76819a`：CLI 和节点本地 Web 转发直连已配置的 Hub。CLI 保留 JSON 与纯文本错误，HTML 网关错误只显示 HTTP 状态和排查提示。GitHub 和飞书使用原有传输。
+- `907982b`、`005e068`：Hub 按注册的 HTTP 方法与路由授权。主 token 和配对浏览器可操作全部所有者接口，包括设置、配对、设备、主脑管理、全局记忆与技能。节点本地 UI 沿用浏览器独立配对。
+
+| 调用方 | 本分支保留的路径与约束 |
+| --- | --- |
+| 节点 daemon | `GET /api/node/connect` 验证机器 token 后建立 yamux 隧道。保活、Router/技能同步、任务 start/deliver/回执和 pane-context 通过原隧道。 |
+| 节点 Worker | `/api/super/` 下的 report（含产物）、list、eval、ledger/events、ledger/rework、tasks/{task}/accept 或 rework、project-memory/propose、search、show。汇报核对最终 attempt 归属。台账写入限本机 attempt 或分派到本机的独立评审。项目记忆沿用项目与 attempt 校验。 |
+| 主脑 CLI | Hub 本机使用主 token。远端活动主脑使用随 router 目录下发的机器绑定专用凭据操作 spawn、reply、send（含 OPTIONS 和 sends 回执）、subscribe、stop、answer、show、timer、exec 和台账。项目记忆审批延用独立 review grant。普通机器 token 无主脑控制权。 |
+| 所有者 Web / CLI | 可读写全局设置和路由模型、配对和设备管理、记忆、技能、人工审批和主脑管理。未认证的受保护请求返回 401；已认证的机器访问所有者接口返回 403。 |
 
 ### 2026-12-05 精选采纳
 

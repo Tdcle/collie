@@ -798,22 +798,13 @@ func (s *Server) superReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := body.Worker
+	var source reportSource
 	_, device := s.identity(r)
 	if device != nil && device.Kind == "machine" {
 		if body.Pane != "" {
 			body.Pane = join(body.Pane, device.ID)
 		}
-		if body.AttemptID != "" {
-			a, err := s.sup.ledger.GetAttempt(body.AttemptID)
-			if err != nil {
-				runtimeHTTPError(w, err)
-				return
-			}
-			if a.Machine != device.ID || (body.Pane != "" && a.PaneID != "" && body.Pane != a.PaneID) {
-				runtimeHTTPError(w, ErrTaskTransition)
-				return
-			}
-		}
+		source = reportSource{device.ID, body.Pane}
 	}
 	if body.Pane != "" && body.AttemptID == "" {
 		// A worker name may already point at a successor. An older pane still
@@ -835,7 +826,7 @@ func (s *Server) superReport(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "could not tell which worker you are; pass --worker <name>"})
 		return
 	}
-	receipt, err := s.sup.reportWorker(name, strings.TrimSpace(body.Text), body.TaskID, body.AttemptID, body.EventID, body.Artifacts...)
+	receipt, err := s.sup.reportWorker(source, name, strings.TrimSpace(body.Text), body.TaskID, body.AttemptID, body.EventID, body.Artifacts...)
 	if err != nil {
 		runtimeHTTPError(w, err)
 		return
@@ -1832,7 +1823,7 @@ func (s *Server) superInterruptRouter(w http.ResponseWriter, r *http.Request) {
 func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 	key := r.URL.Query().Get("key")
 	want := s.hookKey()
-	if subtle.ConstantTimeCompare([]byte(key), []byte(want)) != 1 && !s.authed(r) {
+	if subtle.ConstantTimeCompare([]byte(key), []byte(want)) != 1 && !ownerIdentity(s.identity(r)) {
 		writeJSON(w, 401, map[string]any{"error": "bad hook key"})
 		return
 	}

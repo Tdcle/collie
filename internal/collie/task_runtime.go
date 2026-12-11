@@ -12,9 +12,13 @@ import (
 	"time"
 )
 
+var errNodeScope = errors.New("attempt is outside this node's scope")
+
 func runtimeHTTPError(w http.ResponseWriter, err error) {
 	code := http.StatusBadRequest
 	switch {
+	case errors.Is(err, errNodeScope):
+		code = http.StatusForbidden
 	case errors.Is(err, sql.ErrNoRows):
 		code = 404
 	case errors.Is(err, ErrTaskTransition), errors.Is(err, ErrReceiptConflict), errors.Is(err, ErrRequestVersion):

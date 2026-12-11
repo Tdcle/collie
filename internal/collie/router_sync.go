@@ -3,6 +3,9 @@ package collie
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -26,6 +29,24 @@ import (
 type routerSyncItem struct {
 	Path string `json:"path"` // slash-separated path relative to routerDir()
 	Text string `json:"text"`
+}
+
+const routerCLIGrantFile = ".collie-router-cli"
+
+// Separate purposes keep a memory-review grant from authorizing dispatch.
+func (s *Server) machineGrant(purpose, machine string) string {
+	mac := hmac.New(sha256.New, []byte(s.token))
+	mac.Write([]byte(purpose + machine))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (s *Server) activeRouterGrant(machine, purpose, grant string) bool {
+	if machine == "" || grant == "" || s.sup == nil || s.token == "" || !hmac.Equal([]byte(s.machineGrant(purpose, machine)), []byte(grant)) {
+		return false
+	}
+	s.sup.mu.Lock()
+	defer s.sup.mu.Unlock()
+	return s.sup.routerActiveMachine == machine
 }
 
 func isSafeRouterRel(rel string) bool {
@@ -235,6 +256,7 @@ func (sp *Super) pushRouterToNode(ctx context.Context, machine string) (string, 
 	files := collectRouterTree(sp.routerDir(), nil)
 	if sp.s.token != "" {
 		files = append(files, routerSyncItem{reviewGrantFile, sp.s.reviewGrant(machine)})
+		files = append(files, routerSyncItem{routerCLIGrantFile, sp.s.machineGrant("router/cli/", machine)})
 	}
 	b, _ := json.Marshal(map[string]any{"files": files})
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)

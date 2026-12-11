@@ -1,10 +1,7 @@
 package collie
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,9 +15,7 @@ const reviewGrantFile = ".collie-memory-review"
 var errMemoryPropose = errors.New("project memory propose requires a worker attempt identity; use commit for router/human updates")
 
 func (s *Server) reviewGrant(machine string) string {
-	mac := hmac.New(sha256.New, []byte(s.token))
-	mac.Write([]byte("project-memory/review/" + machine))
-	return hex.EncodeToString(mac.Sum(nil))
+	return s.machineGrant("project-memory/review/", machine)
 }
 
 // The remote router receives a machine-bound review credential in its synced
@@ -36,10 +31,7 @@ func (s *Server) memoryReviewer(r *http.Request) (ProjectMemoryActor, bool) {
 	if d.Kind == "browser" {
 		return ProjectMemoryActor{"human", d.ID}, true
 	}
-	s.sup.mu.Lock()
-	active := s.sup.routerActiveMachine
-	s.sup.mu.Unlock()
-	if s.token != "" && active == d.ID && hmac.Equal([]byte(s.reviewGrant(d.ID)), []byte(r.Header.Get("X-Collie-Memory-Review"))) {
+	if d.Kind == "machine" && s.activeRouterGrant(d.ID, "project-memory/review/", r.Header.Get("X-Collie-Memory-Review")) {
 		return ProjectMemoryActor{"router", routerName + "@" + d.ID}, true
 	}
 	return ProjectMemoryActor{}, false

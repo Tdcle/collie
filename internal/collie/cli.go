@@ -65,12 +65,26 @@ func cliRequest(method, path string, body any) (*http.Response, error) {
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Content-Type", "application/json")
-	if cwd, _ := os.Getwd(); strings.HasPrefix(path, "/api/super/project-memory/") && filepath.Clean(cwd) == filepath.Join(collieDir(), "router") {
-		if grant, e := os.ReadFile(filepath.Join(cwd, reviewGrantFile)); e == nil && len(grant) == 64 {
-			req.Header.Set("X-Collie-Memory-Review", string(grant))
+	if cwd, _ := os.Getwd(); strings.HasPrefix(path, "/api/super/") && samePath(cwd, filepath.Join(collieDir(), "router")) {
+		file, header := routerCLIGrantFile, "X-Collie-Router-CLI"
+		if strings.HasPrefix(path, "/api/super/project-memory/") {
+			file, header = reviewGrantFile, "X-Collie-Memory-Review"
+		}
+		if grant, e := os.ReadFile(filepath.Join(cwd, file)); e == nil && len(grant) == 64 {
+			req.Header.Set(header, string(grant))
 		}
 	}
-	resp, err := (&http.Client{Timeout: 30 * time.Second, Transport: hubDirectTransport()}).Do(req)
+	client := &http.Client{Timeout: 30 * time.Second, Transport: hubDirectTransport()}
+	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if next.URL.Scheme != req.URL.Scheme || !strings.EqualFold(next.URL.Host, req.URL.Host) {
+			return http.ErrUseLastResponse
+		}
+		if len(via) >= 10 {
+			return errors.New("too many Hub redirects")
+		}
+		return nil
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("collie server unreachable: %w", err)
 	}

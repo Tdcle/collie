@@ -182,24 +182,44 @@ func (s *Server) NodeRoutes() http.Handler {
 
 const cookieName = "collie_token"
 
-// authed lets in the master token and paired phones/browsers everywhere, and
-// paired computers (their node and the CLI their agents run) only where the
-// CLI needs to go.
-func (s *Server) authed(r *http.Request) bool {
-	master, d := s.identity(r)
-	if master {
+func ownerIdentity(master bool, d *Device) bool {
+	return master || (d != nil && d.Kind == "browser")
+}
+
+// Use ServeMux's registered method and pattern, not a path prefix. Any new
+// route requires an owner until its node-facing use is explicitly defined.
+func (s *Server) machineAllowed(r *http.Request, d *Device) bool {
+	switch r.Pattern {
+	case "POST /api/super/report", "GET /api/super/eval", "GET /api/super/list",
+		"GET /api/super/ledger/events", "POST /api/super/ledger/rework",
+		"GET /api/super/project-memory/search", "GET /api/super/project-memory/show", "GET /api/super/project-memory/proposals":
+		// Project memory enforces the attempt binding or review grant in its handlers.
 		return true
+	case "POST /api/super/tasks/{task}/{decision}":
+		return r.PathValue("decision") == "accept" || r.PathValue("decision") == "rework"
+	case "POST /api/super/project-memory/{action}":
+		switch r.PathValue("action") {
+		case "propose", "commit", "approve", "reject", "revert":
+			return true
+		}
+	case "POST /api/super/spawn", "POST /api/super/reply", "POST /api/super/send", "OPTIONS /api/super/send",
+		"PUT /api/super/sends/{id}", "GET /api/super/sends/{id}", "POST /api/super/subscribe",
+		"POST /api/super/stop", "POST /api/super/answer", "GET /api/super/show/{id}",
+		"GET /api/super/timers", "POST /api/super/timers", "POST /api/super/timers/{id}/delete", "POST /api/super/exec":
+		return s.activeRouterGrant(d.ID, "router/cli/", r.Header.Get("X-Collie-Router-CLI"))
 	}
-	if d == nil {
-		return false
-	}
-	return d.Kind == "browser" || strings.HasPrefix(r.URL.Path, "/api/super/")
+	return false
 }
 
 func (s *Server) auth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.authed(r) {
+		master, d := s.identity(r)
+		if !master && d == nil {
 			writeJSON(w, 401, map[string]any{"error": "unauthorized"})
+			return
+		}
+		if !ownerIdentity(master, d) && (d.Kind != "machine" || !s.machineAllowed(r, d)) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "credential does not permit this operation"})
 			return
 		}
 		if !s.node {
