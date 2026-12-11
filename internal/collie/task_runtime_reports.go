@@ -334,7 +334,7 @@ func (sp *Super) projectOutboxLocked() error {
 			msg += fmt.Sprintf("\nReview task %s attempt %s", item.TaskID, item.AttemptID)
 		}
 		t := sp.ingestLocked("worker", item.ThreadID, a.WorkerName, msg, "", routerName, a.WorkerName)
-		t.OutboxID, t.MemoryTask = item.OutboxID, item.TaskID
+		t.OutboxID, t.MemoryTask, t.SourceAttemptID = item.OutboxID, item.TaskID, a.AttemptID
 		if t.Status == "ignored" {
 			if _, err := sp.ledger.MarkOutboxDelivered(item.OutboxID); err != nil {
 				return err

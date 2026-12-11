@@ -333,6 +333,13 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	}
 	spawnedFresh := resume == "" || (sp.s != nil && sp.s.isCollieWorkerSession(kind, m.ID, resume, ""))
 	w := &Worker{Name: name, Kind: kind, Model: model, Effort: effort, Machine: m.ID, Cwd: dir, Task: task, Thread: thread, CreatedBy: by, CreatedAt: time.Now(), Status: "waiting", FirstTurn: "queued", SpawnedFresh: spawnedFresh, Session: resume}
+	// Only a single human source can establish an unambiguous dispatch origin.
+	if by == routerName {
+		batch := append(append([]*Trigger(nil), sp.lastRouter...), sp.routerDelivering...)
+		if len(batch) == 1 && batch[0].Source == "chat" && batch[0].Thread == thread {
+			w.OriginEntry = batch[0].Ref
+		}
+	}
 	if kinds[kind] == kinds[sp.st.Settings.WorkerKind] {
 		if model == "" {
 			model = sp.st.Settings.WorkerModel

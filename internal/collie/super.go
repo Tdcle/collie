@@ -69,6 +69,7 @@ type Super struct {
 	routerRun     *[2]string
 	routerStep    string               // live semantic step while Router is working ("正在查看设备列表…")
 	routerStepAt  time.Time
+	routerDelivering []*Trigger // visible during the Router prompt RPC
 	lastRouter    []*Trigger           // triggers delivered in the latest Router batch (re-queued if Router exits before replying)
 	handover      *handover            // set while the router writes its memory before a fresh session
 	dream         *dreamRun            // set while Collie sleeps and a dream session tidies its memory
@@ -511,6 +512,9 @@ func (sp *Super) ReplyWithInterim(thread, text, reID string, options []string, c
 	sp.mu.Lock()
 	limit := sp.st.Settings.ReplyChars
 	re := sp.quoteLocked(reID)
+	if re != nil && re.Entry != "" {
+		re.Worker = sp.historicalWorkerLocked(sp.historyEntryLocked(re.Entry), thread)
+	}
 	e := sp.addEntryFullLocked("collie", thread, text, "", "", re, opts, check && len(opts) == 0)
 	if interim && len(opts) == 0 && !e.Check {
 		e.Interim = true
@@ -1554,6 +1558,16 @@ func (sp *Super) deliver(ctx context.Context, target, pane string, list []*Trigg
 		}
 		b.WriteString(packet.Text)
 		packetKey = d.key
+	}
+	if target == routerName {
+		sp.mu.Lock()
+		sp.routerDelivering = list
+		sp.mu.Unlock()
+		defer func() {
+			sp.mu.Lock()
+			sp.routerDelivering = nil
+			sp.mu.Unlock()
+		}()
 	}
 	var err error
 	firstAttempt := firstBrief != "" && contextWorker.AttemptID != ""

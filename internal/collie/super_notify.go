@@ -205,15 +205,96 @@ func (q *Quote) line() string {
 	return q.Who + "：" + clip(t, 60)
 }
 
+// Resolve old message IDs through the same retained history as the chat API.
+func (sp *Super) historyEntryLocked(id string) *Entry {
+	for i := len(sp.st.Entries) - 1; i >= 0; i-- {
+		if e := sp.st.Entries[i]; e != nil && e.ID == id {
+			return e
+		}
+	}
+	if sp.db != nil {
+		var raw []byte
+		var e Entry
+		if sp.db.QueryRow("SELECT data FROM entries WHERE id=?", id).Scan(&raw) == nil && json.Unmarshal(raw, &e) == nil {
+			return &e
+		}
+	}
+	return nil
+}
+
+func (sp *Super) historyTriggerLocked(id string) *Trigger {
+	if t := sp.st.trigger(id); t != nil {
+		return t
+	}
+	if sp.db != nil {
+		var raw []byte
+		var t Trigger
+		if sp.db.QueryRow("SELECT data FROM triggers WHERE id=?", id).Scan(&raw) == nil && json.Unmarshal(raw, &t) == nil {
+			return &t
+		}
+	}
+	return nil
+}
+
+// A historical reply may describe one worker while still answering a specific
+// message. Keep both identities. A queued/in-flight human turn takes priority.
+func (sp *Super) historicalWorkerLocked(e *Entry, thread string) string {
+	if e == nil || normalizeThreadID(e.Thread) != normalizeThreadID(thread) {
+		return ""
+	}
+	var name string
+	for _, batch := range [][]*Trigger{sp.lastRouter, sp.routerDelivering} {
+		for _, t := range batch {
+			if t == nil || t.Status == "ignored" {
+				continue
+			}
+			if t.Source != "worker" && !(t.Source == "system" && t.From == "watchdog") {
+				return ""
+			}
+			w := sp.st.Workers[firstNonEmpty(t.Ref, t.From)]
+			if w == nil || normalizeThreadID(t.Thread) != normalizeThreadID(thread) || normalizeThreadID(w.Thread) != normalizeThreadID(thread) {
+				continue
+			}
+			if t.SourceAttemptID != "" && w.AttemptID != t.SourceAttemptID {
+				continue
+			}
+			topic, wTopic := normalizeTopicKey(e.Topic), normalizeTopicKey(w.Topic)
+			if topic != "" && wTopic != "" && topic != wTopic {
+				continue
+			}
+			projectMatch := false
+			if e.ProjectID != "" && w.TaskID != "" && sp.ledger != nil {
+				task, err := sp.ledger.GetTask(w.TaskID)
+				if err != nil || (task.ProjectID != "" && task.ProjectID != e.ProjectID) {
+					continue
+				}
+				projectMatch = task.ProjectID == e.ProjectID
+			}
+			linked := w.OriginEntry != "" && w.OriginEntry == e.ID || e.Re != nil && e.Re.Worker == w.Name
+			if !linked && !projectMatch && (topic == "" || topic != wTopic) {
+				continue
+			}
+			if name != "" && name != w.Name {
+				return ""
+			}
+			name = w.Name
+		}
+	}
+	return name
+}
+
 func (sp *Super) quoteLocked(id string) *Quote {
 	id = strings.TrimPrefix(strings.TrimSpace(id), "#")
 	if id == "" {
 		return nil
 	}
 	entry := func(eid string) *Quote {
-		for i := len(sp.st.Entries) - 1; i >= 0; i-- {
-			if e := sp.st.Entries[i]; e.ID == eid && e.Role == "user" {
+		if e := sp.historyEntryLocked(eid); e != nil {
+			switch e.Role {
+			case "user":
 				return &Quote{Entry: e.ID, Who: "你", Text: humanText(e.Text)}
+			case "collie":
+				return &Quote{Entry: e.ID, Who: "Collie", Text: clip(e.Text, 600)}
 			}
 		}
 		return nil
@@ -224,7 +305,7 @@ func (sp *Super) quoteLocked(id string) *Quote {
 	if w := sp.st.Workers[id]; w != nil {
 		return &Quote{Worker: w.Name, Who: w.Name, Text: w.Task}
 	}
-	t := sp.st.trigger(id)
+	t := sp.historyTriggerLocked(id)
 	if t == nil {
 		return nil
 	}
@@ -236,6 +317,9 @@ func (sp *Super) quoteLocked(id string) *Quote {
 		return &Quote{Who: "你", Text: humanText(t.Text)}
 	case "timer":
 		return &Quote{Who: "定时", Text: t.Text}
+	}
+	if t.Source != "worker" && !(t.Source == "system" && t.From == "watchdog") {
+		return nil
 	}
 	name := t.Ref
 	if name == "" {
@@ -251,18 +335,8 @@ func (sp *Super) collieQuoteLocked(id string) *Quote {
 	if id == "" {
 		return nil
 	}
-	for i := len(sp.st.Entries) - 1; i >= 0; i-- {
-		if e := sp.st.Entries[i]; e.ID == id && e.Role == "collie" {
-			return &Quote{Entry: e.ID, Who: "Collie", Text: clip(e.Text, 600)}
-		}
-	}
-	if sp.db != nil {
-		var raw string
-		var e Entry
-		if sp.db.QueryRow(`SELECT data FROM entries WHERE id = ?`, id).Scan(&raw) == nil &&
-			json.Unmarshal([]byte(raw), &e) == nil && e.Role == "collie" {
-			return &Quote{Entry: e.ID, Who: "Collie", Text: clip(e.Text, 600)}
-		}
+	if e := sp.historyEntryLocked(id); e != nil && e.Role == "collie" {
+		return &Quote{Entry: e.ID, Who: "Collie", Text: clip(e.Text, 600)}
 	}
 	return nil
 }

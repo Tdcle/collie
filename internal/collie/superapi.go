@@ -353,6 +353,7 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 	}
 	re := sp.collieQuoteLocked(body.Re)
 	e := sp.addEntryReLocked("user", mainThread, body.Text, "", "", re)
+	e.ProjectID = body.ProjectID
 	e.ClientID = body.ClientID
 	sp.resolvePendingOnUserMessageLocked(e)
 	text := body.Text

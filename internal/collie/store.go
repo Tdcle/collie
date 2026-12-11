@@ -14,6 +14,7 @@ import (
 // restarted at any time without losing what the system knows (state).
 
 type Trigger struct {
+	SourceAttemptID string `json:"source_attempt_id,omitempty"`
 	MemoryProject string    `json:"memory_project,omitempty"`
 	MemoryTask    string    `json:"memory_task,omitempty"`
 	MemoryHints   []string  `json:"memory_hints,omitempty"`
@@ -42,6 +43,7 @@ type Thread struct {
 }
 
 type Worker struct {
+	OriginEntry string `json:"origin_entry,omitempty"`
 	ReworkMode     string `json:"rework_mode,omitempty"`
 	ReviewOfTaskID string `json:"review_of_task_id,omitempty"`
 	ApprovalID string `json:"approval_id,omitempty"`
@@ -112,6 +114,7 @@ type DecisionPick struct {
 
 // Entry is one line of the human-facing super-agent conversation.
 type Entry struct {
+	ProjectID string `json:"project_id,omitempty"`
 	ClientID string `json:"client_id,omitempty"` // correlates a browser send with its HTTP receipt and stream echo
 	ID     string    `json:"id"`
 	Role   string    `json:"role"` // user | collie | event
