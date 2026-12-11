@@ -3,11 +3,11 @@ package collie
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
-	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -25,17 +25,50 @@ type notebookFile struct {
 	UpdatedAt int64  `json:"updated_at"`
 }
 
-type notebookPin struct {
-	ID        string `json:"id"`
+type notebookStep struct {
+	Status string `json:"status"`
+	Text   string `json:"text"`
+}
+
+type notebookTask struct {
+	Path      string         `json:"path"`
+	Title     string         `json:"title"`
+	Summary   string         `json:"summary"`
+	Done      int            `json:"done"`
+	Total     int            `json:"total"`
+	Steps     []notebookStep `json:"steps"`
+	UpdatedAt int64          `json:"updated_at"`
+}
+
+type notebookWorker struct {
+	Name      string `json:"name"`
 	Kind      string `json:"kind"`
-	EntryID   string `json:"entry_id"`
-	Title     string `json:"title"`
-	Excerpt   string `json:"excerpt"`
-	Path      string `json:"path"`
 	Machine   string `json:"machine"`
-	Worker    string `json:"worker"`
-	Note      string `json:"note"`
-	CreatedAt int64  `json:"created_at"`
+	Status    string `json:"status"`
+	Task      string `json:"task"`
+	LastError string `json:"last_error"`
+	UpdatedAt int64  `json:"updated_at"`
+}
+
+type notebookPending struct {
+	EntryID   string `json:"entry_id"`
+	Kind      string `json:"kind"`
+	Title     string `json:"title"`
+	UpdatedAt int64  `json:"updated_at"`
+}
+
+type notebookActive struct {
+	Tasks   []notebookTask    `json:"tasks"`
+	Workers []notebookWorker  `json:"workers"`
+	Pending []notebookPending `json:"pending"`
+}
+
+type notebookView struct {
+	Date       string         `json:"date"`
+	Active     notebookActive `json:"active"`
+	Today      []notebookFile `json:"today_deliverables"`
+	Older      []notebookFile `json:"older_deliverables"`
+	OlderTotal int            `json:"older_total"`
 }
 
 func notebookMachine(id string) string {
@@ -208,7 +241,7 @@ func (n *notebookFiles) chatMachine(raw, fallback string) string {
 }
 
 // Apply the automatic deliverable policy to the resolved path, including for
-// explicit artifacts. Artifact labels are for display and pins are user-selected.
+// explicit artifacts. Artifact labels are for display only.
 func notebookDeliverable(p string) bool {
 	slash := strings.ToLower(strings.ReplaceAll(p, `\`, "/"))
 	dir, name := path.Split(slash)
@@ -338,6 +371,197 @@ func (n *notebookFiles) collect(ctx context.Context, db *sql.DB) error {
 	}, mainThread)
 }
 
+var notebookCheckbox = regexp.MustCompile(`^(?:(?:[-+*]|[0-9]+[.)])\s+)?\[([xX~ ])\]\s+(.+)$`)
+
+func parseNotebookTask(name string, body string, modified time.Time) notebookTask {
+	task := notebookTask{Path: path.Join("memory/tasks", name), Steps: []notebookStep{}, UpdatedAt: modified.UnixMilli()}
+	var fence string
+	var stepsFence bool
+	for line := range strings.SplitSeq(strings.TrimPrefix(body, "\uFEFF"), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if fence != "" {
+			if strings.HasPrefix(line, fence) && strings.Trim(line, fence[:1]) == "" {
+				fence = ""
+				continue
+			}
+			if !stepsFence {
+				continue
+			}
+		} else if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			info := strings.TrimLeft(line, line[:1])
+			fence = line[:len(line)-len(info)]
+			stepsFence = strings.TrimSpace(info) == "steps"
+			continue
+		}
+		if step := notebookCheckbox.FindStringSubmatch(line); step != nil {
+			task.Total++
+			status := "todo"
+			switch step[1] {
+			case "x", "X":
+				task.Done++
+				status = "done"
+			case "~":
+				status = "active"
+			}
+			if len(task.Steps) < 4 {
+				task.Steps = append(task.Steps, notebookStep{Status: status, Text: step[2]})
+			}
+			continue
+		}
+		if fence == "" {
+			if task.Title == "" {
+				task.Title = strings.TrimSpace(strings.TrimLeft(line, "#"))
+			} else if task.Summary == "" && !strings.HasPrefix(line, "#") {
+				task.Summary = pendingSummary(line, nil)
+			}
+		}
+	}
+	task.Title = firstNonEmpty(task.Title, strings.TrimSuffix(name, ".md"))
+	return task
+}
+
+func (sp *Super) notebookTasks() ([]notebookTask, error) {
+	tasks := []notebookTask{}
+	dir := filepath.Join(sp.memDir(), "tasks")
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return tasks, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() || filepath.Ext(entry.Name()) != ".md" {
+			continue
+		}
+		info, err := entry.Info()
+		if os.IsNotExist(err) {
+			continue // archived since ReadDir
+		}
+		if err != nil {
+			return nil, err
+		}
+		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		tasks = append(tasks, parseNotebookTask(entry.Name(), string(data), info.ModTime()))
+	}
+	// ReadDir supplies filename order for timestamps that tie.
+	sort.SliceStable(tasks, func(i, j int) bool { return tasks[i].UpdatedAt > tasks[j].UpdatedAt })
+	return tasks, nil
+}
+
+func (sp *Super) notebookLive(now time.Time) notebookActive {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	active := notebookActive{Workers: []notebookWorker{}, Pending: []notebookPending{}}
+	for _, w := range sp.st.Workers {
+		if w.Ended || w.Stopped {
+			continue
+		}
+		switch w.Status {
+		case "working", "starting", "waiting", "blocked", "retrying", "error", "failed", "unknown", "unconfirmed":
+			active.Workers = append(active.Workers, notebookWorker{
+				Name: w.Name, Kind: w.Kind, Machine: notebookMachine(w.Machine), Status: w.Status,
+				Task: w.Task, LastError: w.LastError, UpdatedAt: max(w.CreatedAt.UnixMilli(), w.ReportAt.UnixMilli()),
+			})
+		}
+	}
+	sort.Slice(active.Workers, func(i, j int) bool {
+		a, b := active.Workers[i], active.Workers[j]
+		if a.UpdatedAt != b.UpdatedAt {
+			return a.UpdatedAt > b.UpdatedAt
+		}
+		return a.Name < b.Name
+	})
+	threads := map[string]bool{}
+	for _, e := range sp.st.Entries {
+		if e != nil && e.Role == "collie" && (len(e.Options) > 0 || e.Check) {
+			threads[normalizeThreadID(e.Thread)] = true
+		}
+	}
+	for thread := range threads {
+		for _, p := range sp.pendingForThreadLocked(thread, now) {
+			kind := "opt"
+			if p.Check {
+				kind = "check"
+			}
+			active.Pending = append(active.Pending, notebookPending{EntryID: p.ID, Kind: kind, Title: p.Summary, UpdatedAt: p.At.UnixMilli()})
+		}
+	}
+	return active
+}
+
+func (a *notebookActive) addApprovals(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, `SELECT r.request_id,r.prompt,r.created_at
+		FROM task_requests r JOIN tasks t ON t.task_id=r.task_id AND t.latest_attempt_id=r.attempt_id
+		WHERE r.kind='approval' AND r.status='open' AND t.schedule_state!='terminal'`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		card := notebookPending{Kind: "approval"}
+		if err := rows.Scan(&card.EntryID, &card.Title, &card.UpdatedAt); err != nil {
+			return err
+		}
+		card.Title = clip(oneLine(card.Title), 120)
+		a.Pending = append(a.Pending, card)
+	}
+	sort.Slice(a.Pending, func(i, j int) bool {
+		x, y := a.Pending[i], a.Pending[j]
+		if x.UpdatedAt != y.UpdatedAt {
+			return x.UpdatedAt > y.UpdatedAt
+		}
+		return x.EntryID < y.EntryID
+	})
+	return rows.Err()
+}
+
+func (n *notebookFiles) dayView(now time.Time, params url.Values) notebookView {
+	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	first, next := start.UnixMilli(), start.AddDate(0, 0, 1).UnixMilli()
+	view := notebookView{Date: now.Format(time.DateOnly), Today: []notebookFile{}, Older: []notebookFile{}}
+	query := strings.ToLower(strings.TrimSpace(params.Get("q")))
+	machine := notebookMachine(params.Get("machine"))
+	for _, f := range n.files {
+		switch {
+		case f.UpdatedAt >= next:
+			continue
+		case f.UpdatedAt >= first:
+			view.Today = append(view.Today, f)
+		case !params.Has("machine") || machine == f.Machine:
+			view.OlderTotal++
+			if query == "" || strings.Contains(strings.ToLower(strings.Join([]string{f.Path, f.Name, f.Machine, f.Worker, f.EntryID, f.Source}, "\n")), query) {
+				view.Older = append(view.Older, f)
+			}
+		}
+	}
+	for _, files := range [][]notebookFile{view.Today, view.Older} {
+		sort.Slice(files, func(i, j int) bool {
+			a, b := files[i], files[j]
+			if a.UpdatedAt != b.UpdatedAt {
+				return a.UpdatedAt > b.UpdatedAt
+			}
+			if a.Machine != b.Machine {
+				return a.Machine < b.Machine
+			}
+			return a.Path < b.Path
+		})
+	}
+	if len(view.Today) > 20 {
+		view.Today = view.Today[:20]
+	}
+	return view
+}
+
 func (s *Server) notebook(w http.ResponseWriter, r *http.Request) {
 	n := notebookFiles{s.notebookMachines(), map[[2]string]notebookFile{}}
 	if err := s.sup.flush(); err != nil {
@@ -348,107 +572,18 @@ func (s *Server) notebook(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	params := r.URL.Query()
-	query := strings.ToLower(strings.TrimSpace(params.Get("q")))
-	files := []notebookFile{}
-	for _, f := range n.files {
-		if params.Has("machine") && notebookMachine(params.Get("machine")) != f.Machine {
-			continue
-		}
-		if strings.Contains(strings.ToLower(strings.Join([]string{f.Path, f.Name, f.Machine, f.Worker, f.EntryID, f.Source}, "\n")), query) {
-			files = append(files, f)
-		}
-	}
-	sort.Slice(files, func(i, j int) bool {
-		a, b := files[i], files[j]
-		if a.UpdatedAt != b.UpdatedAt {
-			return a.UpdatedAt > b.UpdatedAt
-		}
-		if a.Machine != b.Machine {
-			return a.Machine < b.Machine
-		}
-		return a.Path < b.Path
-	})
-	rows, err := s.sup.db.QueryContext(r.Context(), "SELECT "+notebookPinColumns+" FROM notebook_pins ORDER BY created_at DESC,id")
+	now := time.Now()
+	view := n.dayView(now, r.URL.Query())
+	view.Active = s.sup.notebookLive(now)
+	tasks, err := s.sup.notebookTasks()
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	defer rows.Close()
-	pins := []notebookPin{}
-	for rows.Next() {
-		var p notebookPin
-		if err := p.scan(rows); err != nil {
-			fail(w, err)
-			return
-		}
-		pins = append(pins, p)
-	}
-	if err := rows.Err(); err != nil {
+	view.Active.Tasks = tasks
+	if err := view.Active.addApprovals(r.Context(), s.sup.db); err != nil {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"deliverables": files, "pins": pins})
-}
-
-const notebookPinColumns = "id,kind,entry_id,title,excerpt,path,machine,worker,note,created_at"
-
-func (p *notebookPin) scan(row interface{ Scan(...any) error }) error {
-	return row.Scan(&p.ID, &p.Kind, &p.EntryID, &p.Title, &p.Excerpt, &p.Path, &p.Machine, &p.Worker, &p.Note, &p.CreatedAt)
-}
-
-func (s *Server) pinNotebook(w http.ResponseWriter, r *http.Request) {
-	var p notebookPin
-	body, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
-	if readErr != nil || json.Unmarshal(body, &p) != nil {
-		writeJSON(w, 400, map[string]string{"error": "invalid JSON body"})
-		return
-	}
-	p.Machine, p.EntryID = notebookMachine(p.Machine), strings.TrimSpace(p.EntryID)
-	var key string
-	switch p.Kind {
-	case "entry":
-		if p.EntryID == "" {
-			writeJSON(w, 400, map[string]string{"error": "entry_id required"})
-			return
-		}
-	case "file":
-		p.Path, key = notebookPath(p.Path, "", s.notebookMachines()[p.Machine], true)
-		if key == "" {
-			writeJSON(w, 400, map[string]string{"error": "valid file path required"})
-			return
-		}
-	default:
-		writeJSON(w, 400, map[string]string{"error": "kind must be entry or file"})
-		return
-	}
-	id := uuid4()
-	err := p.scan(s.sup.db.QueryRowContext(r.Context(), `INSERT INTO notebook_pins (`+notebookPinColumns+`,path_key)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET
-		entry_id=excluded.entry_id,title=excluded.title,excerpt=excluded.excerpt,path=excluded.path,
-		machine=excluded.machine,worker=excluded.worker,note=excluded.note RETURNING `+notebookPinColumns,
-		id, p.Kind, p.EntryID, p.Title, p.Excerpt, p.Path, p.Machine, p.Worker, p.Note, time.Now().UnixMilli(), key))
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	writeJSON(w, 200, map[string]any{"pin": p, "created": p.ID == id})
-}
-
-func (s *Server) unpinNotebook(w http.ResponseWriter, r *http.Request) {
-	res, err := s.sup.db.ExecContext(r.Context(), "DELETE FROM notebook_pins WHERE id=?", r.PathValue("id"))
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	if n == 0 {
-		writeJSON(w, 404, map[string]string{"error": "pin not found"})
-		return
-	}
-	writeJSON(w, 200, map[string]bool{"ok": true})
+	writeJSON(w, http.StatusOK, view)
 }

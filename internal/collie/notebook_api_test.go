@@ -2,10 +2,13 @@ package collie
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
@@ -59,7 +62,6 @@ func TestNotebookAggregation(t *testing.T) {
 		LastReport: "见 ~/out/shared.md", Artifacts: []ReportArtifact{{Name: "Hub copy", URI: "out/shared.md"}}}
 	f.sp.markWorkerDirtyLocked("hub-worker")
 	e := f.sp.addEntryLocked("collie", mainThread, "文档：[A](</reports/A B.pdf#page=1>)。", "", "")
-	e.At = time.Now().Add(time.Hour)
 	f.sp.addEntryLocked("user", mainThread, "[Win](file:///C:/repo/out/shared.md)", "", "")
 	f.sp.addEntryLocked("collie", "other-thread", "/reports/private.pdf", "", "")
 	f.sp.mu.Unlock()
@@ -76,19 +78,9 @@ func TestNotebookAggregation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var list struct {
-		Deliverables []notebookFile
-		Pins         []notebookPin
-	}
-	get := func(params string) []notebookFile {
-		t.Helper()
-		notebookResponse(t, h, "GET", notebookURL+params, "fixture", "", 200, &list)
-		return list.Deliverables
-	}
-	files := get("")
-	if list.Pins == nil || len(files) != 6 {
-		t.Fatalf("files = %+v, pins = %+v", files, list.Pins)
-	}
+	var list notebookView
+	notebookResponse(t, h, "GET", notebookURL, "fixture", "", 200, &list)
+	files := append(list.Today, list.Older...)
 	want := map[string]string{
 		"/reports/A B.pdf": "chat", "/var/old chat.md": "chat", "/home/hub/out/shared.md": "artifact",
 		`C:\repo\out\shared.md`: "artifact", `C:\repo\results.csv`: "report", `C:\repo\old.txt`: "artifact",
@@ -98,21 +90,22 @@ func TestNotebookAggregation(t *testing.T) {
 			t.Fatalf("unexpected file %+v", file)
 		}
 		delete(want, file.Path)
+		switch file.Name {
+		case "Windows copy":
+			if file.Worker != "author" || file.Machine != "win" || file.EntryID == "" {
+				t.Fatalf("lost provenance: %+v", file)
+			}
+		case "A B.pdf":
+			if file.EntryID != e.ID {
+				t.Fatalf("lost chat entry: %+v", file)
+			}
+		}
 		if i > 0 && files[i-1].UpdatedAt < file.UpdatedAt {
 			t.Fatalf("out of order: %+v", files)
 		}
 	}
-	if len(want) != 0 || files[0].EntryID != e.ID || files[len(files)-1].UpdatedAt != 42 {
+	if len(want) != 0 || files[len(files)-1].UpdatedAt != 42 {
 		t.Fatalf("missing %+v or bad time/link: %+v", want, files)
-	}
-	if got := get("?machine=win&q=SHARED"); len(got) != 1 || got[0].Name != "Windows copy" || got[0].Machine != "win" || got[0].Worker != "author" || got[0].EntryID == "" {
-		t.Fatalf("Win: %+v", got)
-	}
-	if got := get("?machine=hub&q=shared"); len(got) != 1 || got[0].Name != "Hub copy" || got[0].Machine != "" {
-		t.Fatalf("Hub: %+v", got)
-	}
-	if got := get("?q=missing"); got == nil || len(got) != 0 {
-		t.Fatalf("empty search: %+v", got)
 	}
 }
 
@@ -179,14 +172,14 @@ func TestNotebookIdenticalPathsOnDifferentMachines(t *testing.T) {
 		f.sp.addEntryLocked("collie", mainThread, strings.Join(mentions, " "), "", "")
 	}
 	f.sp.mu.Unlock()
-	var list struct{ Deliverables []notebookFile }
+	var list notebookView
 	notebookResponse(t, f.hub.Routes(), "GET", notebookURL, "fixture", "", 200, &list)
 	seen := map[[2]string]string{}
-	for _, item := range list.Deliverables {
+	for _, item := range list.Today {
 		seen[[2]string{item.Machine, strings.ToLower(item.Name)}] = item.EntryID
 	}
-	if len(list.Deliverables) != 2*len(names) {
-		t.Fatalf("unexpected deliverables: %+v", list.Deliverables)
+	if len(list.Today) != 2*len(names) {
+		t.Fatalf("unexpected deliverables: %+v", list.Today)
 	}
 	for _, name := range names {
 		hub, win := seen[[2]string{"", name}], seen[[2]string{"win", name}]
@@ -196,98 +189,178 @@ func TestNotebookIdenticalPathsOnDifferentMachines(t *testing.T) {
 	}
 }
 
-func TestNotebookPinsAndCredentials(t *testing.T) {
+func TestNotebookCredentialsAndContract(t *testing.T) {
 	f := newRuntimeFixture(t)
 	f.hub.auths.devices[hashToken("browser")] = &Device{ID: "phone", Kind: "browser"}
 	h := f.hub.Routes()
-	url := notebookURL + "/pins"
-	type result struct {
-		Pin     notebookPin
-		Created bool
+	notebookResponse(t, h, "GET", notebookURL, "", "", 401, nil)
+	notebookResponse(t, h, "GET", notebookURL, "win-fixture", "", 403, nil)
+	notebookResponse(t, h, "GET", notebookURL, "fixture", "", 200, nil)
+
+	var res map[string]any
+	notebookResponse(t, h, "GET", notebookURL, "browser", "", 200, &res)
+	want := map[string]any{
+		"date":               time.Now().Format(time.DateOnly),
+		"active":             map[string]any{"tasks": []any{}, "workers": []any{}, "pending": []any{}},
+		"today_deliverables": []any{}, "older_deliverables": []any{}, "older_total": float64(0),
 	}
-	post := func(token, body string) result {
+	if !reflect.DeepEqual(res, want) {
+		t.Fatalf("empty notebook = %+v", res)
+	}
+	// Only the static GET fallback matches these paths.
+	notebookResponse(t, h, "POST", notebookURL+"/pins", "fixture", "", 405, nil)
+	notebookResponse(t, h, "DELETE", notebookURL+"/pins/old", "fixture", "", 405, nil)
+}
+
+func TestNotebookActive(t *testing.T) {
+	f := newRuntimeFixture(t)
+	h := f.hub.Routes()
+	dir := filepath.Join(f.sp.memDir(), "tasks")
+	archived := filepath.Join(dir, "done")
+	if err := os.MkdirAll(archived, 0700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Truncate(time.Second)
+	writeTask := func(name, body string, at time.Time) {
 		t.Helper()
-		var res result
-		notebookResponse(t, h, "POST", url, token, body, 200, &res)
-		return res
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, at, at); err != nil {
+			t.Fatal(err)
+		}
 	}
-	entry := post("fixture", `{"kind":"entry","entry_id":"e9","title":"Saved","excerpt":"text"}`)
-	if !entry.Created || entry.Pin.ID == "" || entry.Pin.Excerpt != "text" || entry.Pin.CreatedAt <= 0 {
-		t.Fatal(entry)
+	writeTask("other.md", "# Second", now.Add(-time.Hour))
+	writeTask("done/archived.md", "# Archived", now)
+	writeTask("ignored.txt", "# Text", now)
+	writeTask("ship.md", "# 发布\r\n\r\n验证 Windows 与 Hub。\r\n- [x] Build\n* [~] Verify\n+ [ ] Ship\n[ ] Review\n- [X] File\n```go\n- [x] Example\n```", now)
+
+	attempt := f.spawn(t, "author", "approval-task")["attempt_id"].(string)
+	req := RequestSpec{RequestID: "q-approve", TaskID: "task", AttemptID: attempt, Kind: "approval", Prompt: "Allow export?", Blocking: true}
+	if _, err := f.sp.ledger.OpenTaskRequest("open-card", req); err != nil {
+		t.Fatal(err)
 	}
-	for _, tc := range []struct {
-		token  string
-		status int
-	}{{"", 401}, {"win-fixture", 403}} {
-		notebookResponse(t, h, "POST", url, tc.token, `{"kind":"entry","entry_id":"e2"}`, tc.status, nil)
-		notebookResponse(t, h, "DELETE", url+"/"+entry.Pin.ID, tc.token, "", tc.status, nil)
-		notebookResponse(t, h, "GET", notebookURL, tc.token, "", tc.status, nil)
+	f.sp.mu.Lock()
+	for _, status := range []string{"working", "starting", "blocked", "error", "gone", "idle", "done"} {
+		f.sp.st.Workers[status] = &Worker{Name: status, Kind: "agy", Machine: "win", Status: status, Task: "ship", LastError: "detail", CreatedAt: now.Add(-time.Hour), ReportAt: now}
 	}
-	again := post("browser", `{"kind":"entry","entry_id":" e9 ","note":"revised"}`)
-	if again.Created || again.Pin.ID != entry.Pin.ID || again.Pin.CreatedAt != entry.Pin.CreatedAt || again.Pin.Note != "revised" {
-		t.Fatal(again)
+	f.sp.st.Workers["author"].Ended = false
+	f.sp.st.Workers["author"].Status = "blocked"
+	f.sp.st.Workers["ended"] = &Worker{Name: "ended", Status: "error", Ended: true}
+	f.sp.st.Workers["stopped"] = &Worker{Name: "stopped", Status: "working", Stopped: true}
+	opt := f.sp.addEntryLocked("collie", mainThread, "Pick a date", "", "")
+	opt.Options = []string{"Today", "Tomorrow"}
+	check := f.sp.addEntryLocked("collie", "review", "Review export", "", "")
+	check.Check = true
+	closed := f.sp.addEntryLocked("collie", mainThread, "Already checked", "", "")
+	closed.Check = true
+	closed.Pick = &DecisionPick{State: PickStateCustom}
+	f.sp.mu.Unlock()
+
+	get := func() notebookActive {
+		t.Helper()
+		var v notebookView
+		notebookResponse(t, h, "GET", notebookURL+"?q=unrelated&machine=missing", "fixture", "", 200, &v)
+		return v.Active
 	}
-	file := post("fixture", `{"kind":"file","machine":"win","path":"~/internal/File.go"}`)
-	alias := post("browser", `{"kind":"file","machine":"win","path":"file:///c:/repo/internal/./FILE.go","title":"Review"}`)
-	hub := post("fixture", `{"kind":"file","path":"C:/repo/internal/File.go"}`)
-	if !file.Created || alias.Created || alias.Pin.ID != file.Pin.ID || alias.Pin.Title != "Review" || !hub.Created || hub.Pin.ID == file.Pin.ID {
-		t.Fatal(file, alias, hub)
+	a := get()
+	if len(a.Tasks) != 2 || a.Tasks[1].Title != "Second" {
+		t.Fatalf("tasks = %+v", a.Tasks)
+	}
+	wantTask := notebookTask{Path: "memory/tasks/ship.md", Title: "发布", Summary: "验证 Windows 与 Hub。",
+		UpdatedAt: now.UnixMilli(), Done: 2, Total: 5, Steps: []notebookStep{{"done", "Build"}, {"active", "Verify"}, {"todo", "Ship"}, {"todo", "Review"}}}
+	if !reflect.DeepEqual(a.Tasks[0], wantTask) {
+		t.Errorf("task = %+v", a.Tasks[0])
+	}
+	statuses := map[string]string{}
+	for _, w := range a.Workers {
+		statuses[w.Name] = w.Status
+		if w.Name != "author" && (w.Kind != "agy" || w.Machine != "win" || w.Task != "ship" || w.LastError != "detail" || w.UpdatedAt != now.UnixMilli()) {
+			t.Errorf("worker = %+v", w)
+		}
+	}
+	if !reflect.DeepEqual(statuses, map[string]string{"working": "working", "starting": "starting", "blocked": "blocked", "error": "error", "author": "blocked"}) {
+		t.Errorf("workers = %+v", statuses)
+	}
+	cards := map[string]string{}
+	for _, p := range a.Pending {
+		cards[p.EntryID] = p.Kind + " " + p.Title
+		if p.UpdatedAt <= 0 {
+			t.Errorf("card = %+v", p)
+		}
+	}
+	if !reflect.DeepEqual(cards, map[string]string{opt.ID: "opt Pick a date", check.ID: "check Review export", req.RequestID: "approval Allow export?"}) {
+		t.Errorf("pending = %+v", a.Pending)
 	}
 
-	for _, body := range []string{"{", "null", `{"kind":"other"}`, `{"kind":"entry","entry_id":" "}`, `{"kind":"file"}`, `{"kind":"file","path":"https://example.com/a.pdf"}`} {
-		notebookResponse(t, h, "POST", url, "fixture", body, 400, nil)
+	if err := os.Rename(filepath.Join(dir, "ship.md"), filepath.Join(archived, "ship.md")); err != nil {
+		t.Fatal(err)
 	}
-	var list struct{ Pins []notebookPin }
-	notebookResponse(t, h, "GET", notebookURL+"?machine=missing&q=absent", "browser", "", 200, &list)
-	if len(list.Pins) != 3 {
-		t.Fatal(list.Pins)
+	f.sp.mu.Lock()
+	f.sp.st.Workers["working"].Ended = true
+	reply := f.sp.addEntryLocked("user", mainThread, "Today", "", "")
+	reply.Re = &Quote{Entry: opt.ID}
+	f.sp.resolvePendingOnUserMessageLocked(reply)
+	f.sp.mu.Unlock()
+	f.sp.DismissAll("review")
+	if _, err := f.sp.ledger.ResolveTaskRequest("resolve-card", RequestDecision{RequestID: req.RequestID, TaskID: "task", AttemptID: attempt, Version: 1, ResolvedBy: "human", Resolution: "yes"}); err != nil {
+		t.Fatal(err)
 	}
-	for i := 1; i < len(list.Pins); i++ {
-		if list.Pins[i-1].CreatedAt < list.Pins[i].CreatedAt {
-			t.Fatal(list.Pins)
-		}
-	}
-	for _, tc := range []struct{ token, id string }{{"browser", file.Pin.ID}, {"fixture", entry.Pin.ID}} {
-		var res struct{ OK bool }
-		notebookResponse(t, h, "DELETE", url+"/"+tc.id, tc.token, "", 200, &res)
-		if !res.OK {
-			t.Fatal("missing delete acknowledgement")
-		}
-		notebookResponse(t, h, "DELETE", url+"/"+tc.id, tc.token, "", 404, nil)
+	a = get()
+	if len(a.Tasks) != 1 || a.Tasks[0].Title != "Second" || len(a.Workers) != 4 || len(a.Pending) != 0 {
+		t.Fatalf("after archive, end, and resolution: %+v", a)
 	}
 }
 
-func TestNotebookConcurrentPin(t *testing.T) {
+func TestNotebookDaySplitAndSearch(t *testing.T) {
 	f := newRuntimeFixture(t)
+	now := time.Now()
+	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	next := start.AddDate(0, 0, 1)
+	f.sp.mu.Lock()
+	add := func(machine, name string, at time.Time) {
+		e := f.sp.addEntryLocked("collie", mainThread, "/reports/"+name, "", "")
+		e.Machine, e.At = machine, at
+	}
+	for i := range 21 {
+		add("hub", fmt.Sprintf("today-%02d.pdf", i), start.Add(time.Duration(i)*time.Millisecond))
+	}
+	add("win", "end.pdf", next.Add(-time.Millisecond))
+	add("win", "future.pdf", next)
+	add("hub", "hub-DRAFT.pdf", start.Add(-time.Millisecond))
+	add("win", "win-Draft.md", start.Add(-2*time.Millisecond))
+	add("win", "minutes.txt", start.AddDate(0, 0, -2))
+	add("win", "old.go", start.Add(-time.Millisecond))
+	add("win", "today.js", start)
+	f.sp.mu.Unlock()
 	h := f.hub.Routes()
-	var wg sync.WaitGroup
-	const attempts = 8
-	results := make(chan *httptest.ResponseRecorder, attempts)
-	for i := 0; i < attempts; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			results <- notebookRequest(h, "POST", notebookURL+"/pins", "fixture", `{"kind":"entry","entry_id":"e1"}`)
-		}()
-	}
-	wg.Wait()
-	close(results)
-	created := 0
-	ids := map[string]bool{}
-	for rec := range results {
-		var res struct {
-			Pin     notebookPin
-			Created bool
-		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil || rec.Code != 200 {
-			t.Fatal(rec.Code, rec.Body.String(), err)
-		}
-		if res.Created {
-			created++
-		}
-		ids[res.Pin.ID] = true
-	}
-	if created != 1 || len(ids) != 1 {
-		t.Fatalf("%d created; IDs %v", created, ids)
+	for _, tc := range []struct {
+		params string
+		total  int
+		names  []string
+	}{
+		{"", 3, []string{"hub-DRAFT.pdf", "win-Draft.md", "minutes.txt"}},
+		{"?q=DrAfT", 3, []string{"hub-DRAFT.pdf", "win-Draft.md"}},
+		{"?machine=win&q=dRaFt", 2, []string{"win-Draft.md"}},
+		{"?machine=win&q=missing", 2, []string{}},
+		{"?machine=hub", 1, []string{"hub-DRAFT.pdf"}},
+		{"?machine=", 1, []string{"hub-DRAFT.pdf"}},
+		{"?machine=wi", 0, []string{}},
+	} {
+		t.Run(tc.params, func(t *testing.T) {
+			var v notebookView
+			notebookResponse(t, h, "GET", notebookURL+tc.params, "fixture", "", 200, &v)
+			if v.Date != start.Format(time.DateOnly) || len(v.Today) != 20 || v.Today[0].Name != "end.pdf" || v.Today[19].Name != "today-02.pdf" {
+				t.Fatalf("date %s, today = %+v", v.Date, v.Today)
+			}
+			names := []string{}
+			for _, f := range v.Older {
+				names = append(names, f.Name)
+			}
+			if v.Older == nil || v.OlderTotal != tc.total || !reflect.DeepEqual(names, tc.names) {
+				t.Fatalf("older_total %d, older = %+v", v.OlderTotal, v.Older)
+			}
+		})
 	}
 }

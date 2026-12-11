@@ -117,8 +117,6 @@ func (s *Server) Routes() http.Handler {
 	s.machineRoutes(mux, func(h http.HandlerFunc) http.Handler { return s.auth(s.routed(h)) })
 	s.superRoutes(mux)
 	api("GET /api/super/notebook", s.notebook)
-	api("POST /api/super/notebook/pins", s.pinNotebook)
-	api("DELETE /api/super/notebook/pins/{id}", s.unpinNotebook)
 	s.hubRoutes(mux)
 	return securityHeaders(cors(mux))
 }
