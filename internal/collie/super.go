@@ -479,6 +479,13 @@ func (sp *Super) addEntryFullLocked(role, thread, text, ref, tone string, re *Qu
 		check = false
 	}
 	e := &Entry{ID: sp.st.nextID("e"), Role: role, Thread: thread, Text: text, At: time.Now(), Ref: ref, Tone: tone, Re: re, Options: opts, Check: check}
+	if normalizeThreadID(thread) == mainThread {
+		if worker := sp.st.Workers[notebookEntryWorker(e)]; worker != nil {
+			e.Machine = firstNonEmpty(worker.Machine, "hub")
+		} else if role == "collie" {
+			e.Machine = firstNonEmpty(sp.routerActiveMachine, firstNonEmpty(sp.st.Settings.RouterMachine, "hub"))
+		}
+	}
 	sp.st.Entries = append(sp.st.Entries, e)
 	if role == "collie" || tone == "blocked" || tone == "error" {
 		sp.queueNotifyEntryLocked(e.ID, role, text, tone, re, check, opts...)

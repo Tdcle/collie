@@ -121,6 +121,7 @@ type DecisionPick struct {
 
 // Entry is one line of the human-facing super-agent conversation.
 type Entry struct {
+	Machine string `json:"machine,omitempty"` // Recorded file context for main chat. "hub" distinguishes local from older, unbound entries.
 	ProjectID string `json:"project_id,omitempty"`
 	ClientID string `json:"client_id,omitempty"` // correlates a browser send with its HTTP receipt and stream echo
 	ID     string    `json:"id"`

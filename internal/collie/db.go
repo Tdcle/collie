@@ -1,6 +1,7 @@
 package collie
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"log"
@@ -33,6 +34,14 @@ CREATE INDEX IF NOT EXISTS entries_thread_n ON entries(thread, n);
 CREATE INDEX IF NOT EXISTS entries_n ON entries(n);
 CREATE INDEX IF NOT EXISTS entries_client_id ON entries(json_extract(data,'$.client_id')) WHERE json_extract(data,'$.client_id') IS NOT NULL;
 CREATE TABLE IF NOT EXISTS timers   (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS notebook_pins (
+ id TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('entry','file')),
+ entry_id TEXT NOT NULL, title TEXT NOT NULL, excerpt TEXT NOT NULL, path TEXT NOT NULL,
+ machine TEXT NOT NULL, worker TEXT NOT NULL, note TEXT NOT NULL, created_at INTEGER NOT NULL,
+ path_key TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS notebook_entry_pin ON notebook_pins(entry_id) WHERE kind='entry';
+CREATE UNIQUE INDEX IF NOT EXISTS notebook_file_pin ON notebook_pins(machine,path_key) WHERE kind='file';
 `
 
 const projectMemorySchema = `
@@ -100,7 +109,11 @@ func idNum(id string) int64 {
 }
 
 func loadRows[T any](db *sql.DB, q string, into func(*T), args ...any) error {
-	rows, err := db.Query(q, args...)
+	return loadRowsContext(context.Background(), db, q, into, args...)
+}
+
+func loadRowsContext[T any](ctx context.Context, db *sql.DB, q string, into func(*T), args ...any) error {
+	rows, err := db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return err
 	}
