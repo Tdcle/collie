@@ -20,7 +20,7 @@ func epochText(n uint64) string {
 
 // Replaying the exact stored OpenSpec recovers a response lost during a
 // tunnel change. A negative transport result never authorizes a PTY fallback.
-func (sp *Super) launchEngine(ctx context.Context, w Worker, bin string) error {
+func (sp *Super) launchEngine(ctx context.Context, w Worker) error {
 	sp.engineLaunchMu.Lock()
 	defer sp.engineLaunchMu.Unlock()
 	sp.mu.Lock()
@@ -73,7 +73,7 @@ func (sp *Super) launchEngine(ctx context.Context, w Worker, bin string) error {
 	}
 	sp.st.recordWorkerStart(cur, "started", "")
 	sp.markKVDirtyLocked("worker_starts")
-	sp.ingestLocked("system", cur.Thread, routerName, workerBrief(bin, cur), "brief/"+cur.AttemptID, cur.Name, cur.Name)
+	sp.ingestLocked("system", cur.Thread, routerName, cur.brief(), "brief/"+cur.AttemptID, cur.Name, cur.Name)
 	sp.markWorkerDirtyLocked(cur.Name)
 	return sp.saveLocked()
 }
@@ -107,11 +107,7 @@ func (sp *Super) pollEngines(ctx context.Context) {
 
 func (sp *Super) pollEngine(ctx context.Context, w Worker) error {
 	if w.LaunchPending {
-		m, err := sp.s.herdr.machine(w.Machine)
-		if err != nil {
-			return err
-		}
-		return sp.launchEngine(ctx, w, sp.routerBinOn(m))
+		return sp.launchEngine(ctx, w)
 	}
 	page, snap, err := sp.enginePage(ctx, w)
 	if err != nil {

@@ -14,7 +14,6 @@ type deliveryCheckpoint struct {
 	AskedChat     bool
 	TriggerIDs    []string
 	WorkerAsked   map[string]time.Time
-	WorkerTurns   map[string]time.Time
 	RetryPane     string
 	RetryAt       time.Time
 	RetryChat     bool
@@ -22,7 +21,7 @@ type deliveryCheckpoint struct {
 }
 
 func (sp *Super) checkpointDeliveriesLocked() error {
-	cp := &deliveryCheckpoint{Seq: sp.st.Seq, AskedAt: sp.routerAskedAt, AskedChat: sp.routerAskedChat, WorkerAsked: sp.workerAskedAt, WorkerTurns: sp.workerTurnAt, RetryPane: sp.routerRetryPane, RetryAt: sp.routerRetryNextAt, RetryChat: sp.routerRetryWasChat, Retries: sp.routerRetries}
+	cp := &deliveryCheckpoint{Seq: sp.st.Seq, AskedAt: sp.routerAskedAt, AskedChat: sp.routerAskedChat, WorkerAsked: sp.workerAskedAt, RetryPane: sp.routerRetryPane, RetryAt: sp.routerRetryNextAt, RetryChat: sp.routerRetryWasChat, Retries: sp.routerRetries}
 	for name := range sp.workerRetryTimers {
 		cp.WorkerRetries = append(cp.WorkerRetries, name)
 	}
@@ -57,7 +56,6 @@ func (sp *Super) restoreDeliveries() error {
 	if cp.WorkerAsked != nil {
 		sp.workerAskedAt = cp.WorkerAsked
 	}
-	sp.workerTurnAt = cp.WorkerTurns
 	sp.routerRetryPane, sp.routerRetryNextAt, sp.routerRetryWasChat, sp.routerRetries = cp.RetryPane, cp.RetryAt, cp.RetryChat, cp.Retries
 	sp.routerRetrying = !cp.RetryAt.IsZero()
 	sp.restoredWorkerRetries = cp.WorkerRetries

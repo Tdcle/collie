@@ -111,6 +111,10 @@ func TestExternalListHashShortCircuit(t *testing.T) {
 
 	s := &Server{home: home, herdr: newHerdr("", "hub", home)}
 
+	// Discover this fixture even if a previous test cached sessions from a different home.
+	externalCache.Lock()
+	externalCache.at = time.Time{}
+	externalCache.Unlock()
 	// First request returns full sessions + hash.
 	rec1 := httptest.NewRecorder()
 	req1 := httptest.NewRequest("GET", "/api/external", nil)
@@ -123,7 +127,14 @@ func TestExternalListHashShortCircuit(t *testing.T) {
 	if err := json.Unmarshal(rec1.Body.Bytes(), &out1); err != nil {
 		t.Fatal(err)
 	}
-	if len(out1.Sessions) != 1 || out1.Hash == "" || out1.Unchanged {
+	// Other terminal sessions on this computer can also be visible.
+	matches := 0
+	for _, session := range out1.Sessions {
+		if session.ID == "cx-019a1234-5678-7abc-8def-0123456789ab" && session.Kind == "codex" && session.CanTakeOver {
+			matches++
+		}
+	}
+	if matches != 1 || out1.Hash == "" || out1.Unchanged {
 		t.Fatalf("first listExternal = %+v", out1)
 	}
 
@@ -176,7 +187,7 @@ func TestQuotaAwareDispatchAndRouterFailover(t *testing.T) {
 		ID: "mac", Name: "Mac", Home: "/Users/mac", Online: false, Agents: []string{"codex", "claude"},
 	}
 	hr.remote["win"] = &Machine{
-		ID: "win", Name: "Win", Home: `C:\Users\win`, Online: true, Agents: []string{"claude", "codex"},
+		ID: "win", Name: "Win", Home: `C:\Users\win`, Online: true, EngineCaps: []string{engineCapability}, Agents: []string{"claude", "codex"},
 	}
 	hr.mu.Unlock()
 

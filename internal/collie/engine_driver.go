@@ -10,6 +10,9 @@ import (
 // An empty driver is the legacy default on older worker rows.
 func structuredDriver(driver string) bool { return driver != "" && driver != "legacy" }
 
+// Claude is the only worker whose live session is a herdr pane.
+func (w *Worker) usesWorkerPane() bool { return w.Kind == "claude" && !structuredDriver(w.Driver) }
+
 type EngineDriver interface {
 	Caps() Capabilities
 	Events() <-chan EngineEvent

@@ -172,11 +172,11 @@ func TestWorkerErrorRetryAndQuotaHealthSuppression(t *testing.T) {
 	t.Run("hard quota health suppresses retry even on 429", func(t *testing.T) {
 		srv, sp, mock := newMockHerdrEnv(t, []mockHerdrPane{
 			{
-				name: "wk-q", paneID: "w2:p1", wsID: "w2", kind: "codex", status: "working", cwd: `C:\Users\dev\repo`,
+				name: "wk-q", paneID: "w2:p1", wsID: "w2", kind: "claude", status: "working", cwd: `C:\Users\dev\repo`,
 				screen: "API Error: 429 Too Many Requests\r\n❯ ",
 			},
 		})
-		// Seed hubQuotaState marking codex on local hub as exhausted.
+		// Seed hubQuotaState marking Claude on local hub as exhausted.
 		hubQuotaState.Lock()
 		prevMap := hubQuotaState.lastMap
 		prevAt := hubQuotaState.at
@@ -185,7 +185,7 @@ func TestWorkerErrorRetryAndQuotaHealthSuppression(t *testing.T) {
 		}
 		hubQuotaState.lastMap["hub"] = MachineQuota{
 			Agents: []AgentQuota{
-				{Kind: "codex", Status: "exhausted", Note: "0% remaining"},
+				{Kind: "claude", Status: "exhausted", Note: "0% remaining"},
 			},
 		}
 		hubQuotaState.at = time.Now()
@@ -200,7 +200,7 @@ func TestWorkerErrorRetryAndQuotaHealthSuppression(t *testing.T) {
 
 		sp.workerRetryWaits = []time.Duration{20 * time.Millisecond}
 		sp.st.Workers["wk-q"] = &Worker{
-			Name: "wk-q", Kind: "codex", Cwd: `C:\Users\dev\repo`, Task: "fix bug",
+			Name: "wk-q", Kind: "claude", Cwd: `C:\Users\dev\repo`, Task: "fix bug",
 			Thread: mainThread, PaneID: "w2:p1", WorkspaceID: "w2",
 			CreatedBy: routerName, CreatedAt: time.Now().Add(-time.Minute), Status: "working",
 		}
@@ -306,8 +306,8 @@ func TestWorkerGCHibernationAndVeto(t *testing.T) {
 	ctx := context.Background()
 
 	_, sp, mock := newMockHerdrEnv(t, []mockHerdrPane{
-		{name: "wk-idle", paneID: "w1:p1", wsID: "w1", kind: "codex", status: "done", cwd: `C:\Users\dev\repo`, session: "s-idle", screen: "All done.\r\n› "},
-		{name: "wk-bg", paneID: "w2:p1", wsID: "w2", kind: "agy", status: "done", cwd: `C:\Users\dev\repo`, session: "s-bg", screen: "❯ \r\n? for shortcuts · 1 task(s)\r\n"},
+		{name: "wk-idle", paneID: "w1:p1", wsID: "w1", kind: "claude", status: "done", cwd: `C:\Users\dev\repo`, session: "s-idle", screen: "All done.\r\n› "},
+		{name: "wk-bg", paneID: "w2:p1", wsID: "w2", kind: "claude", status: "done", cwd: `C:\Users\dev\repo`, session: "s-bg", screen: "❯ \r\n? for shortcuts · 1 task(s)\r\n"},
 		{name: "wk-keep", paneID: "w3:p1", wsID: "w3", kind: "claude", status: "done", cwd: `C:\Users\dev\repo`, session: "s-keep", screen: "❯ "},
 	})
 	now := time.Now()
@@ -316,12 +316,12 @@ func TestWorkerGCHibernationAndVeto(t *testing.T) {
 	sp.gc.activityCooldown = -1
 
 	sp.st.Workers["wk-idle"] = &Worker{
-		Name: "wk-idle", Kind: "codex", Cwd: `C:\Users\dev\repo`, Task: "old task",
+		Name: "wk-idle", Kind: "claude", Cwd: `C:\Users\dev\repo`, Task: "old task",
 		Thread: mainThread, PaneID: "w1:p1", WorkspaceID: "w1", Session: "s-idle",
 		CreatedBy: routerName, CreatedAt: idle3h, Status: "done", IdleSince: &idle3h,
 	}
 	sp.st.Workers["wk-bg"] = &Worker{
-		Name: "wk-bg", Kind: "agy", Cwd: `C:\Users\dev\repo`, Task: "bg task",
+		Name: "wk-bg", Kind: "claude", Cwd: `C:\Users\dev\repo`, Task: "bg task",
 		Thread: mainThread, PaneID: "w2:p1", WorkspaceID: "w2", Session: "s-bg",
 		CreatedBy: routerName, CreatedAt: idle3h, Status: "done", IdleSince: &idle3h,
 	}
@@ -332,8 +332,8 @@ func TestWorkerGCHibernationAndVeto(t *testing.T) {
 	}
 
 	live := map[string]liveAgent{
-		"wk-idle": {Pane: "w1:p1", Kind: "codex", Status: "done", Session: "s-idle"},
-		"wk-bg":   {Pane: "w2:p1", Kind: "agy", Status: "done", Session: "s-bg"},
+		"wk-idle": {Pane: "w1:p1", Kind: "claude", Status: "done", Session: "s-idle"},
+		"wk-bg":   {Pane: "w2:p1", Kind: "claude", Status: "done", Session: "s-bg"},
 		"wk-keep": {Pane: "w3:p1", Kind: "claude", Status: "done", Session: "s-keep"},
 	}
 

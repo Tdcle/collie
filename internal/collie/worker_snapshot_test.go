@@ -9,7 +9,7 @@ import (
 )
 
 func snapshotWorker(sp *Super, machine string) *Worker {
-	w := &Worker{Name: "wk", Kind: "agy", Cwd: `C:\Dev\Repo`, Machine: machine,
+	w := &Worker{Name: "wk", Kind: "claude", Cwd: `C:\Dev\Repo`, Machine: machine,
 		PaneID: join("w1:p1", machine), WorkspaceID: join("w1", machine),
 		Status: "working", Session: "session-a", CreatedAt: time.Now().Add(-time.Hour), Thread: mainThread}
 	sp.st.Workers[w.Name] = w
@@ -20,7 +20,7 @@ func TestWorkerMissesCountOnlySuccessfulMachinePolls(t *testing.T) {
 	ctx := context.Background()
 	srv, sp, _ := newMockHerdrEnv(t, []mockHerdrPane{
 		{name: routerName, paneID: "w0:p1", kind: "agy", status: "working"},
-		{name: "wk", paneID: "w1:p1", kind: "agy", status: "working"}, // same name on wrong machine
+		{name: "wk", paneID: "w1:p1", kind: "claude", status: "working"}, // same name on wrong machine
 	})
 	win, _, node := newMockHerdrEnv(t, nil)
 	srv.herdr.attach(&Machine{ID: "win", Online: true, conn: win.herdr.local.conn})
@@ -64,7 +64,7 @@ func TestWorkerMissesCountOnlySuccessfulMachinePolls(t *testing.T) {
 
 func TestWorkerUnnamedPaneOwnership(t *testing.T) {
 	ctx := context.Background()
-	pane := mockHerdrPane{paneID: "w1:p1", wsID: "w1", kind: "agy", status: "working", cwd: "c:/dev/repo", session: "session-a"}
+	pane := mockHerdrPane{paneID: "w1:p1", wsID: "w1", kind: "claude", status: "working", cwd: "c:/dev/repo", session: "session-a"}
 	for _, tc := range []struct {
 		name   string
 		change func(*mockHerdrPane)
@@ -76,7 +76,7 @@ func TestWorkerUnnamedPaneOwnership(t *testing.T) {
 		{"session omitted after disappearance", func(p *mockHerdrPane) { p.session = "" }, 1, false},
 		{"different explicit name", func(p *mockHerdrPane) { p.name = "other" }, 0, false},
 		{"different session", func(p *mockHerdrPane) { p.session = "other" }, 0, false},
-		{"different agent", func(p *mockHerdrPane) { p.kind = "claude" }, 0, false},
+		{"different agent", func(p *mockHerdrPane) { p.kind = "agy" }, 0, false},
 		{"different workspace", func(p *mockHerdrPane) { p.wsID = "w2" }, 0, false},
 		{"different cwd", func(p *mockHerdrPane) { p.cwd = "C:/other" }, 0, false},
 		{"insufficient identity", func(p *mockHerdrPane) { p.session, p.cwd = "", "" }, 0, false},
@@ -150,7 +150,7 @@ func TestWorkerStopAndGCBypassMissingGrace(t *testing.T) {
 func TestUnnamedObservationCannotRedirectBrief(t *testing.T) {
 	ctx := context.Background()
 	srv, sp, mock := newMockHerdrEnv(t, []mockHerdrPane{{
-		paneID: "w1:p1", wsID: "w1", kind: "agy", status: "working", cwd: "c:/dev/repo",
+		paneID: "w1:p1", wsID: "w1", kind: "claude", status: "working", cwd: "c:/dev/repo",
 	}})
 	w := snapshotWorker(sp, "")
 	queued := sp.Ingest("chat", mainThread, "human", "continue", "", w.Name, "")

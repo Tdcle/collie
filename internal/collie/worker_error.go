@@ -16,7 +16,6 @@ import (
 var workerRetryWait = []time.Duration{15 * time.Second, 45 * time.Second}
 
 const (
-	defaultWorkerFastSettleDelay   = 4 * time.Second
 	defaultWorkerBgRecheckInterval = 5 * time.Second
 	// workerRetryMark starts every automatic worker retry prompt. It intentionally
 	// contains no API error keywords or bracketed control prefix so wrapped prompt
@@ -29,11 +28,6 @@ const (
 type workerAPIError struct {
 	Message   string
 	Retryable bool
-}
-
-type workerStatusOverlay struct {
-	Status    string
-	LastError string
 }
 
 // quotaLimitExhaustedPattern matches explicit quota/usage limit exhaustion
@@ -386,13 +380,10 @@ func (sp *Super) detectWorkerAPIError(ctx context.Context, w *Worker, summary st
 	if w == nil {
 		return workerAPIError{}
 	}
-	if msg := sp.nativeWorkerStop(ctx, w); msg != "" {
-		return workerAPIError{Message: msg}
-	}
 	var apiErr workerAPIError
-	if msg := workerSummaryError(summary); msg != "" && nativeStopMessage(w.Kind, msg) == "" {
+	if msg := workerSummaryError(summary); msg != "" {
 		apiErr = classifyWorkerAPIError(msg)
-	} else if msg := sp.workerAgentError(ctx, w, summary); msg != "" && nativeStopMessage(w.Kind, msg) == "" {
+	} else if msg := sp.workerAgentError(ctx, w, summary); msg != "" {
 		apiErr = classifyWorkerAPIError(msg)
 	}
 	if apiErr.Message != "" && apiErr.Retryable && w != nil && sp != nil && sp.s != nil {
@@ -428,14 +419,8 @@ func (sp *Super) initWorkerRetryMapsLocked() {
 	if sp.workerRetryTimers == nil {
 		sp.workerRetryTimers = map[string]*time.Timer{}
 	}
-	if sp.workerRetryInFlight == nil {
-		sp.workerRetryInFlight = map[string]bool{}
-	}
 	if sp.workerRetrySentAt == nil {
 		sp.workerRetrySentAt = map[string]time.Time{}
-	}
-	if sp.workerTurnAt == nil {
-		sp.workerTurnAt = map[string]time.Time{}
 	}
 	if sp.workerBgCheckAt == nil {
 		sp.workerBgCheckAt = map[string]time.Time{}
@@ -452,7 +437,6 @@ func (sp *Super) cancelWorkerRetryLocked(name string) {
 		t.Stop()
 		delete(sp.workerRetryTimers, name)
 	}
-	delete(sp.workerRetryInFlight, name)
 	delete(sp.workerRetrySentAt, name)
 }
 
@@ -469,7 +453,6 @@ func (sp *Super) cancelAllWorkerRetries() {
 		}
 		delete(sp.workerRetryTimers, name)
 	}
-	clear(sp.workerRetryInFlight)
 	clear(sp.workerRetrySentAt)
 }
 
@@ -480,7 +463,6 @@ func (sp *Super) scheduleWorkerRetryLocked(name string, wait time.Duration, errM
 	if prev := sp.workerRetryTimers[name]; prev != nil {
 		prev.Stop()
 	}
-	delete(sp.workerRetryInFlight, name)
 	delete(sp.workerRetrySentAt, name)
 	if wait < 0 {
 		wait = 0
@@ -504,7 +486,6 @@ func (sp *Super) runWorkerRetry(name string, gen uint64, errMsg string) {
 		sp.mu.Unlock()
 		return
 	}
-	sp.workerRetryInFlight[name] = true
 	retryAttempt := w.RetryCount
 	sp.mu.Unlock()
 
@@ -522,11 +503,9 @@ func (sp *Super) runWorkerRetry(name string, gen uint64, errMsg string) {
 	}
 	w = sp.st.Workers[name]
 	if w == nil || w.Ended || w.Hibernating || w.Status != "retrying" {
-		delete(sp.workerRetryInFlight, name)
 		return
 	}
 	if err != nil {
-		delete(sp.workerRetryInFlight, name)
 		var he *HerdrError
 		if errors.As(err, &he) && (he.Code == "agent_blocked" || he.Code == "agent_not_ready") {
 			return
@@ -538,7 +517,6 @@ func (sp *Super) runWorkerRetry(name string, gen uint64, errMsg string) {
 	now := time.Now()
 	sp.initWorkerRetryMapsLocked()
 	sp.workerRetrySentAt[name] = now
-	sp.workerTurnAt[name] = now
 	sp.workerAskedAt[name] = now
 	sp.touchWorkerActivityLocked(name, now, true)
 	sp.changed()
@@ -570,98 +548,4 @@ func (sp *Super) failWorkerAPIErrorLocked(w *Worker, errMsg, summary string, ret
 	)
 	sp.ingestLocked("worker", w.Thread, w.Name, body, "", "", w.Name)
 	sp.changed()
-}
-
-// workerStatusOverrides returns active "error" / "retrying" status overlays
-// keyed by pane_id and worker name.
-func (sp *Super) workerStatusOverrides() (byPane, byName map[string]workerStatusOverlay) {
-	if sp == nil {
-		return nil, nil
-	}
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	if sp.st == nil {
-		return nil, nil
-	}
-	for _, w := range sp.st.Workers {
-		if w == nil || w.Ended || (w.Status != "error" && w.Status != "retrying") {
-			continue
-		}
-		ov := workerStatusOverlay{Status: w.Status, LastError: w.LastError}
-		if w.PaneID != "" {
-			if byPane == nil {
-				byPane = map[string]workerStatusOverlay{}
-			}
-			byPane[w.PaneID] = ov
-		}
-		if w.Name != "" {
-			if byName == nil {
-				byName = map[string]workerStatusOverlay{}
-			}
-			byName[w.Name] = ov
-		}
-	}
-	return byPane, byName
-}
-
-func (sp *Super) workerStatusOverrideForPane(pane string) (workerStatusOverlay, bool) {
-	if sp == nil || pane == "" {
-		return workerStatusOverlay{}, false
-	}
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	if sp.st == nil {
-		return workerStatusOverlay{}, false
-	}
-	for _, w := range sp.st.Workers {
-		if w == nil || w.Ended || (w.Status != "error" && w.Status != "retrying") {
-			continue
-		}
-		if w.PaneID == pane || w.Name == pane {
-			return workerStatusOverlay{Status: w.Status, LastError: w.LastError}, true
-		}
-	}
-	return workerStatusOverlay{}, false
-}
-
-// noteWorkerPrompted records an interactive manual prompt to a worker pane,
-// cancelling any pending automatic retry and clearing a previous error state.
-func (sp *Super) noteWorkerPrompted(paneOrName string) {
-	if sp == nil || paneOrName == "" {
-		return
-	}
-	now := time.Now()
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	if sp.st == nil {
-		return
-	}
-	var w *Worker
-	if cand := sp.st.Workers[paneOrName]; cand != nil && !cand.Ended {
-		w = cand
-	} else {
-		for _, cand := range sp.st.Workers {
-			if cand != nil && !cand.Ended && cand.PaneID == paneOrName {
-				w = cand
-				break
-			}
-		}
-	}
-	if w == nil {
-		return
-	}
-	sp.cancelWorkerRetryLocked(w.Name)
-	sp.initWorkerRetryMapsLocked()
-	delete(sp.workerBgCheckAt, w.Name)
-	sp.workerTurnAt[w.Name] = now
-	if w.Status == "error" || w.Status == "retrying" || w.Status == "waiting" {
-		w.Status = "idle"
-		w.LastError = ""
-		w.RetryCount = 0
-		sp.changed()
-	} else if w.RetryCount > 0 || w.LastError != "" {
-		w.LastError = ""
-		w.RetryCount = 0
-		sp.changed()
-	}
 }

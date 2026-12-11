@@ -130,7 +130,7 @@ func (sp *Super) recordAttemptAck(w *Worker, phase, state, pane, session string)
 	return err
 }
 
-func (sp *Super) finishWorkerLaunchLocked(w *Worker, v attemptReply, opErr error, bin, previousSession string) error {
+func (sp *Super) finishWorkerLaunchLocked(w *Worker, v attemptReply, opErr error, previousSession string) error {
 	if sp.st.Workers[w.Name] != w || !w.LaunchPending || w.Stopped || w.Ended {
 		return nil
 	}
@@ -205,7 +205,7 @@ func (sp *Super) finishWorkerLaunchLocked(w *Worker, v attemptReply, opErr error
 	if w.SpawnedFresh {
 		sp.s.markCollieWorkerSession(w.Kind, w.Machine, w.Session, "p:"+v.Pane)
 	}
-	sp.ingestLocked("system", w.Thread, routerName, workerBrief(bin, w), "brief/"+w.AttemptID, w.Name, w.Name)
+	sp.ingestLocked("system", w.Thread, routerName, w.brief(), "brief/"+w.AttemptID, w.Name, w.Name)
 	return nil
 }
 
@@ -215,7 +215,7 @@ func (sp *Super) reconcileLaunches(ctx context.Context) {
 	sp.mu.Lock()
 	var pending []Worker
 	for _, w := range sp.st.Workers {
-		if !structuredDriver(w.Driver) && (w.LaunchPending || w.DeliveryPending) && !w.Ended && !w.Stopped {
+		if w.usesWorkerPane() && (w.LaunchPending || w.DeliveryPending) && !w.Ended && !w.Stopped {
 			pending = append(pending, *w)
 		}
 	}
@@ -247,13 +247,9 @@ func (sp *Super) reconcileLaunches(ctx context.Context) {
 		if err != nil || v.State == "unconfirmed" {
 			continue
 		}
-		m, err := sp.s.herdr.machine(w.Machine)
-		if err != nil {
-			continue
-		}
 		sp.mu.Lock()
 		if cur := sp.st.Workers[w.Name]; cur != nil && cur.AttemptID == w.AttemptID {
-			if err := sp.finishWorkerLaunchLocked(cur, v, nil, sp.routerBinOn(m), w.Session); err != nil {
+			if err := sp.finishWorkerLaunchLocked(cur, v, nil, w.Session); err != nil {
 				log.Printf("reconcile launch %s: %v", w.AttemptID, err)
 			}
 		}

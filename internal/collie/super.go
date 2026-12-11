@@ -91,9 +91,7 @@ type Super struct {
 	workerBgRecheckInterval time.Duration              // optional test override for waiting-worker background recheck interval
 	workerRetryGen          map[string]uint64          // worker → monotonic retry generation token
 	workerRetryTimers       map[string]*time.Timer     // worker → active backoff retry timer
-	workerRetryInFlight     map[string]bool            // worker → retry prompt delivery in progress / just sent
 	workerRetrySentAt       map[string]time.Time       // worker → when the latest retry prompt was delivered
-	workerTurnAt            map[string]time.Time       // worker → when the current turn started
 	workerBgCheckAt         map[string]time.Time       // worker → last background footer check while waiting
 	gc                      workerGCState              // managed-worker lossless hibernation GC state
 	notifyBuf     []notice
@@ -874,9 +872,7 @@ func (sp *Super) tick(parent context.Context) {
 	type finished struct {
 		w           *Worker
 		blocked     bool
-		fromWorking bool
 		fromWaiting bool
-		nativeOnly  bool
 	}
 	type noAgentCheck struct {
 		w *Worker
@@ -903,7 +899,7 @@ func (sp *Super) tick(parent context.Context) {
 	}
 	// 2. Worker lifecycle → triggers for the router.
 	for _, w := range sp.st.Workers {
-		if structuredDriver(w.Driver) || w.Stopped || w.LaunchPending {
+		if !w.usesWorkerPane() || w.Stopped || w.LaunchPending {
 			delete(live, w.Name)
 			continue
 		}
@@ -1000,7 +996,6 @@ func (sp *Super) tick(parent context.Context) {
 		// Keep retrying workers shielded until their scheduled retry prompt is sent and settles.
 		if w.Status == "retrying" {
 			if a.Status == "working" {
-				delete(sp.workerRetryInFlight, w.Name)
 				w.Status = "working"
 				w.IdleSince = nil
 				sp.markWorkerDirtyLocked(w.Name)
@@ -1013,10 +1008,9 @@ func (sp *Super) tick(parent context.Context) {
 				sp.wakeSubscribersLocked()
 				fin = append(fin, finished{w: w, blocked: true})
 			} else if sent := sp.workerRetrySentAt[w.Name]; !sent.IsZero() && (a.Status == "done" || a.Status == "idle") && now.Sub(sent) >= 2*time.Second {
-				delete(sp.workerRetryInFlight, w.Name)
 				delete(sp.workerRetrySentAt, w.Name)
 				delete(sp.workerAskedAt, w.Name)
-				fin = append(fin, finished{w: w, fromWorking: true})
+				fin = append(fin, finished{w: w})
 			}
 			continue
 		}
@@ -1069,7 +1063,7 @@ func (sp *Super) tick(parent context.Context) {
 			if lastChk.IsZero() || now.Sub(lastChk) >= sp.bgRecheckInterval() {
 				sp.initWorkerRetryMapsLocked()
 				sp.workerBgCheckAt[w.Name] = now
-				fin = append(fin, finished{w: w, fromWorking: true, fromWaiting: true})
+				fin = append(fin, finished{w: w, fromWaiting: true})
 			}
 			continue
 		}
@@ -1088,7 +1082,7 @@ func (sp *Super) tick(parent context.Context) {
 			case (prev == "working" || prev == "waiting") && (a.Status == "done" || a.Status == "idle"):
 				delete(sp.workerAskedAt, w.Name)
 				if now.Sub(w.ReportAt) > 90*time.Second {
-					fin = append(fin, finished{w: w, fromWorking: true})
+					fin = append(fin, finished{w: w})
 				} else {
 					t := now
 					w.IdleSince = &t
@@ -1101,9 +1095,6 @@ func (sp *Super) tick(parent context.Context) {
 					t := now
 					w.IdleSince = &t
 				}
-			case a.Status == "done" && (prev == "idle" || prev == "starting"):
-				fin = append(fin, finished{w: w, nativeOnly: true})
-
 			}
 		} else if !asked.IsZero() && (a.Status == "done" || a.Status == "idle") && now.Sub(asked) >= 5*time.Second {
 			delete(sp.workerAskedAt, w.Name)
@@ -1166,9 +1157,7 @@ func (sp *Super) tick(parent context.Context) {
 			deliveries[target] = append(deliveries[target], t)
 		}
 	}
-	routerAlive := false
 	if ra, hasR := live[routerName]; hasR {
-		routerAlive = true
 		_, rm := split(ra.Pane)
 		if sp.routerActiveMachine == "" {
 			sp.routerActiveMachine = rm
@@ -1252,20 +1241,7 @@ func (sp *Super) tick(parent context.Context) {
 		sp.mu.Unlock()
 	}
 	for _, f := range fin {
-		if f.nativeOnly {
-			sp.mu.Lock()
-			w := *f.w
-			sp.mu.Unlock()
-			if msg := sp.nativeWorkerStop(ctx, &w); msg != "" {
-				sp.mu.Lock()
-				if sp.st.Workers[w.Name] == f.w && !f.w.Ended && f.w.Status == "done" && f.w.Session == w.Session && f.w.PaneID == w.PaneID {
-					sp.failWorkerAPIErrorLocked(f.w, msg, "", 0)
-				}
-				sp.mu.Unlock()
-			}
-			continue
-		}
-		sp.workerSettled(ctx, f.w, f.blocked, f.fromWorking, f.fromWaiting)
+		sp.workerSettled(ctx, f.w, f.blocked, f.fromWaiting)
 	}
 	for _, w := range dead {
 		sp.workerDead(ctx, w)
@@ -1297,6 +1273,7 @@ func (sp *Super) tick(parent context.Context) {
 		sp.mu.Lock()
 		wk := sp.st.Workers[target]
 		engine := wk != nil && structuredDriver(wk.Driver)
+		workerPane := wk != nil && wk.usesWorkerPane() && !wk.Ended && !wk.Stopped
 		sp.mu.Unlock()
 		if engine {
 			continue
@@ -1306,7 +1283,7 @@ func (sp *Super) tick(parent context.Context) {
 			continue
 		}
 		a, alive := live[target]
-		if !alive {
+		if !alive || (target != routerName && !workerPane) {
 			if target == routerName {
 				if slices.ContainsFunc(list, func(t *Trigger) bool { return t.OutboxID != "" }) && len(sp.pendingWakes(list)) == 0 {
 					continue
@@ -1350,7 +1327,7 @@ func (sp *Super) tick(parent context.Context) {
 	sp.checkDream(ctx, live, len(deliveries[routerName]) > 0)
 
 	// 5. Watchdog, standalone session notifications, low-quota alerts & idle worker GC.
-	sp.watchdog(ctx, live, routerAlive)
+	sp.watchdog(ctx, live)
 	sp.watchStandaloneSessions(ctx)
 	sp.checkQuotaAlerts(ctx)
 	sp.maybeRunWorkerGC(parent, live, snap.answered, now)
@@ -1754,7 +1731,7 @@ func (sp *Super) workerDead(ctx context.Context, w *Worker) {
 	if w.WorkspaceID != "" {
 		_ = sp.s.herdr.Call(ctx, "workspace.close", map[string]any{"workspace_id": w.WorkspaceID}, nil)
 	}
-	why := firstNonEmpty(nativeScreenStop(w.Kind, tail), deathReason(tail))
+	why := deathReason(tail)
 	if len([]rune(why)) > 200 {
 		why = string([]rune(why)[:200]) + "…"
 	}
@@ -1814,17 +1791,7 @@ func deathReason(screen string) string {
 	return loose
 }
 
-func isUnacceptedCollieDraft(summary string) bool {
-	if !strings.Contains(summary, "[collie] ") {
-		return false
-	}
-	return strings.Contains(summary, "You are worker ") ||
-		strings.Contains(summary, "› [collie]") ||
-		strings.Contains(summary, "❯ [collie]") ||
-		strings.Contains(summary, "> [collie]")
-}
-
-func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked, fromWorking, fromWaiting bool) {
+func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked, fromWaiting bool) {
 	sp.mu.Lock()
 	ask := sp.st.Settings.AskPermissions
 	snapshot := *w
@@ -1842,14 +1809,6 @@ func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked, fromWork
 		summary = sp.firstWorkerReply(ctx, &snapshot)
 	} else {
 		summary = sp.lastAssistant(ctx, &snapshot)
-	}
-	if !first && !blocked && !fromWorking && isUnacceptedCollieDraft(summary) {
-		sp.mu.Lock()
-		if !w.Ended && time.Since(w.CreatedAt) < 40*time.Second {
-			sp.workerAskedAt[w.Name] = time.Now()
-		}
-		sp.mu.Unlock()
-		return
 	}
 	var apiErr workerAPIError
 	if !blocked {
@@ -2077,7 +2036,7 @@ func (sp *Super) Show(id string) (string, bool) {
 		}
 		return b.String(), true
 	}
-	if w := sp.st.Workers[id]; w != nil {
+	if w, err := sp.lookupWorkerLocked(id); err == nil && w != nil {
 		fmt.Fprintf(&b, "worker %s (%s)\nstatus: %s  thread: %s  pane: %s  cwd: %s\ncreated: %s by %s\n", w.Name, w.Kind, w.Status, w.Thread, w.PaneID, w.Cwd, w.CreatedAt.Format("01-02 15:04"), w.CreatedBy)
 		fmt.Fprintf(&b, "\ntask:\n%s\n", w.Task)
 		if w.LastReport != "" {
@@ -2088,6 +2047,9 @@ func (sp *Super) Show(id string) (string, bool) {
 		}
 		if structuredDriver(w.Driver) {
 			b.WriteString(sp.showEngine(*w))
+			return b.String(), true
+		}
+		if w.historicalPTY {
 			return b.String(), true
 		}
 		fmt.Fprintf(&b, "\nterminal: herdr agent read %s --source recent-unwrapped --lines 80\n", w.Name)

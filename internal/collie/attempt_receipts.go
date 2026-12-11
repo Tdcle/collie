@@ -74,6 +74,9 @@ func (s *Server) attemptOperation(ctx context.Context, machine, id, op string, c
 		return v, errors.New("attempt receipt store unavailable")
 	}
 	if cmd != nil {
+		if cmd.Engine != "claude" {
+			return v, fmt.Errorf("PTY worker operation unsupported for %q", cmd.Engine)
+		}
 		raw, err := json.Marshal(cmd)
 		if err != nil {
 			return v, err
@@ -108,10 +111,16 @@ func (s *Server) attemptOperation(ctx context.Context, machine, id, op string, c
 	if err := json.Unmarshal([]byte(reply), &v); err != nil {
 		return v, err
 	}
-	if op == "start" && v.Pane != "" && v.State != "rejected" && (v.Session == "" || v.State == "unconfirmed") {
+	if op == "start" {
 		var original attemptCommand
 		if err := json.Unmarshal([]byte(command), &original); err != nil {
 			return v, err
+		}
+		if original.Engine != "claude" {
+			return v, ErrTaskTransition
+		}
+		if v.Pane == "" || v.State == "rejected" || (v.Session != "" && v.State != "unconfirmed") {
+			return v, nil
 		}
 		if sid := s.attemptSession(ctx, v.Pane, &original); sid != "" {
 			v.Session, v.State, v.Failure = sid, "confirmed", nil

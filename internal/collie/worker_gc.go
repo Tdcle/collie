@@ -80,7 +80,7 @@ func gcInt(v, def int) int {
 // isManagedWorker reports whether w was spawned by Collie/Router and is eligible
 // for lossless hibernation GC. Manual, adopted, system, legacy, and Keep workers are exempt.
 func isManagedWorker(w *Worker) bool {
-	return w != nil && !isHubSystemName(w.Name) && !w.Keep && (w.CreatedBy == routerName || w.CreatedBy == "router")
+	return w != nil && w.usesWorkerPane() && !isHubSystemName(w.Name) && !w.Keep && (w.CreatedBy == routerName || w.CreatedBy == "router")
 }
 
 func workerMachineID(w *Worker) string {

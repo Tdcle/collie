@@ -219,8 +219,8 @@ func (sp *Super) acknowledgeMemory(key, native string) error {
 	return err
 }
 
-func (sp *Super) pinWorkerMemory(w *Worker, bin string) error {
-	d, err := sp.memoryDelivery(w.Name, w.PaneID, w.Session, []*Trigger{{Text: w.Task}}, *w, true, workerBrief(bin, w))
+func (sp *Super) pinWorkerMemory(w *Worker) error {
+	d, err := sp.memoryDelivery(w.Name, w.PaneID, w.Session, []*Trigger{{Text: w.Task}}, *w, true, w.brief())
 	if err != nil {
 		return err
 	}

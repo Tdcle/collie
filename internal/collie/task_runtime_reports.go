@@ -20,6 +20,9 @@ func (sp *Super) reportWorker(source reportSource, name, text, taskID, attemptID
 	defer sp.mu.Unlock()
 	var receipt TaskReceipt
 	w := sp.st.Workers[name]
+	if w != nil && w.historicalPTY {
+		return receipt, ErrTaskTransition
+	}
 	if attemptID == "" && taskID != "" {
 		t, err := sp.ledger.GetTask(taskID)
 		if err != nil {
@@ -45,6 +48,9 @@ func (sp *Super) reportWorker(source reportSource, name, text, taskID, attemptID
 	a, err := sp.ledger.GetAttempt(attemptID)
 	if err != nil {
 		return receipt, err
+	}
+	if !structuredDriver(a.Driver) && engineDriverName(a.Engine) != "" {
+		return receipt, ErrTaskTransition
 	}
 	if source.machine != "" && (a.Machine != source.machine || (source.pane != "" && a.PaneID != "" && a.PaneID != source.pane)) {
 		return receipt, errNodeScope

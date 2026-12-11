@@ -16,12 +16,12 @@ import (
 
 // ---------------------------------------------------------------- watchdog
 
-func (sp *Super) watchdog(ctx context.Context, live map[string]liveAgent, routerAlive bool) {
+func (sp *Super) watchdog(ctx context.Context, live map[string]liveAgent) {
 	sp.mu.Lock()
 	stall := time.Duration(sp.st.Settings.StallMinutes) * time.Minute
 	var watch []*Worker
 	for _, w := range sp.st.Workers {
-		if !w.Ended && w.Status == "working" {
+		if w.usesWorkerPane() && !w.Ended && w.Status == "working" {
 			watch = append(watch, w)
 		}
 	}

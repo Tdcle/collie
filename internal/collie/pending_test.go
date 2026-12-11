@@ -217,16 +217,6 @@ func TestLarkCardNeedsYouWithOptions(t *testing.T) {
 	}
 }
 
-func TestIsUnacceptedCollieDraftAndInterruptDrain(t *testing.T) {
-	draft := ">_ OpenAI Codex (v0.171.0)\n  ~\\Documents\\ChatGPT\\SFD-Net 2\n› [collie] 1 new event#t139 · chat:main · system · from collie · 20:25  You are worker \"sfd-splits\""
-	if !isUnacceptedCollieDraft(draft) {
-		t.Fatalf("expected startup buffered draft to match isUnacceptedCollieDraft")
-	}
-	if isUnacceptedCollieDraft("已完成四组数据集划分，所有 SHA-256 校验通过。") {
-		t.Fatalf("normal assistant reply must not match isUnacceptedCollieDraft")
-	}
-}
-
 func TestCodexStreamDeltaCapture(t *testing.T) {
 	thread := "test-stream-thread-001"
 	clearCodexStream(thread)

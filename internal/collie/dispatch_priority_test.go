@@ -66,7 +66,7 @@ func TestDispatchPriorityAndProjectAwareness(t *testing.T) {
 	// Register two remote computers: Mac (online) and Win (online).
 	srv.herdr.mu.Lock()
 	srv.herdr.remote["mac1"] = &Machine{ID: "mac1", Name: "Mac", Home: "/Users/test", Online: true, Agents: []string{"codex", "claude"}}
-	srv.herdr.remote["wlc"] = &Machine{ID: "wlc", Name: "Win", Home: `C:\Users\26422`, Online: true, Agents: []string{"codex"}}
+	srv.herdr.remote["wlc"] = &Machine{ID: "wlc", Name: "Win", Home: `C:\Users\26422`, Online: true, EngineCaps: []string{engineCapability}, Agents: []string{"codex"}}
 	srv.herdr.mu.Unlock()
 
 	// Seed sidebar projects on Win and Mac.

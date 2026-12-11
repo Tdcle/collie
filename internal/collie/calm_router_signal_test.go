@@ -388,10 +388,10 @@ func TestRouterBatchForDeliveryPriorityAndAntiStarvation(t *testing.T) {
 		ctx := context.Background()
 		_, sp, mock := newMockHerdrEnv(t, []mockHerdrPane{
 			{name: routerName, paneID: "w0:p0", wsID: "w0", kind: "agy", status: "idle", cwd: "/tmp", screen: "❯ "},
-			{name: "aa-worker", paneID: "w1:p1", wsID: "w1", kind: "agy", status: "idle", cwd: "/tmp", screen: "❯ "},
+			{name: "aa-worker", paneID: "w1:p1", wsID: "w1", kind: "claude", status: "idle", cwd: "/tmp", screen: "❯ "},
 		})
 		sp.st.Workers["aa-worker"] = &Worker{
-			Name: "aa-worker", Kind: "agy", Cwd: "/tmp", Task: "bg",
+			Name: "aa-worker", Kind: "claude", Cwd: "/tmp", Task: "bg",
 			Thread: mainThread, PaneID: "w1:p1", WorkspaceID: "w1",
 			CreatedBy: routerName, CreatedAt: now.Add(-time.Minute), Status: "idle",
 		}
@@ -444,7 +444,7 @@ func TestWorkerFailureReachesSelectedRouterWithDuplicateName(t *testing.T) {
 
 func TestWorkerMissingDuringColdStart(t *testing.T) {
 	_, sp, mock := newMockHerdrEnv(t, []mockHerdrPane{{name: routerName, paneID: "w0:p0", wsID: "w0", kind: "agy", status: "idle"}})
-	w := &Worker{Name: "cold", Kind: "agy", PaneID: "w1:p1", WorkspaceID: "w1", Status: "waiting",
+	w := &Worker{Name: "cold", Kind: "claude", PaneID: "w1:p1", WorkspaceID: "w1", Status: "waiting",
 		CreatedAt: time.Now().Add(-12 * time.Second), FirstTurn: "queued", Thread: mainThread}
 	sp.st.Workers[w.Name] = w
 	for range 3 {

@@ -23,6 +23,7 @@ func engineFixture(t *testing.T, history int) *runtimeFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(f.node.closeEngines)
+	f.machine.Agents = []string{"codex"}
 	f.machine.EngineCaps = []string{engineCapability}
 	return f
 }
@@ -46,7 +47,7 @@ func waitEngine(t *testing.T, f *runtimeFixture, name string, until func(Worker)
 	return Worker{}
 }
 func TestEngineIntegrationResumeReplayAndAnswer(t *testing.T) {
-	t.Setenv("COLLIE_CODEX_DRIVER", appDriver)
+	t.Setenv("COLLIE_CODEX_DRIVER", "legacy")
 	f := engineFixture(t, 128)
 	res := f.post(t, "spawn", map[string]string{"resume": "cx-" + fixtureNativeThread + "@win", "task": "resume and inspect", "name": "runner", "model": "mock-model", "effort": "high"}, 202)
 	id := res["attempt_id"].(string)
@@ -130,8 +131,6 @@ func TestEngineIntegrationResumeReplayAndAnswer(t *testing.T) {
 	if err != nil || task.ReviewState != ReviewSubmitted {
 		t.Fatal(task, err)
 	}
-	// Turning off the rollout applies only to new dispatches.
-	f.sp.st.Settings.CodexDriver = "legacy"
 	f.post(t, "send", map[string]string{"to": "runner", "text": "second turn"}, 202)
 	second := waitEngine(t, f, "runner", func(w Worker) bool {
 		var n int
@@ -164,10 +163,7 @@ func TestEngineIntegrationResumeReplayAndAnswer(t *testing.T) {
 	if _, ok := f.node.engines.Lookup("runner"); ok {
 		t.Fatal("engine leaked")
 	}
-	f.spawn(t, "legacy", "fallback")
-	if f.worker.starts != 1 || f.sp.st.Workers["legacy"].Driver == appDriver {
-		t.Fatal("rollback did not use herdr")
-	}
+
 }
 
 // A real authenticated Upgrade and two independent yamux sessions share
@@ -220,7 +216,6 @@ func TestEngineYamuxReconnectReconcilesTruncatedInputs(t *testing.T) {
 		}
 	}
 	disconnect := connect()
-	t.Setenv("COLLIE_CODEX_DRIVER", appDriver)
 	f.post(t, "spawn", map[string]string{"machine": "win", "kind": "codex", "task": "fixture", "name": "wire"}, 202)
 	w := *f.sp.st.Workers["wire"]
 	if w.Driver != appDriver || w.PaneID != "" {
@@ -277,7 +272,6 @@ func TestEngineHubLocalDispatch(t *testing.T) {
 	defer f.hub.closeEngines()
 	f.hub.herdr.local.EngineCaps = []string{engineCapability}
 	localAgents(f.hub.home, true)
-	f.sp.st.Settings.CodexDriver = appDriver
 	f.post(t, "spawn", map[string]string{"kind": "codex", "machine": "hub", "cwd": f.hub.home, "task": "test local", "name": "localworker"}, 202)
 	w := waitEngine(t, f, "localworker", func(w Worker) bool { return w.Status == "blocked" })
 	if w.HandleID == "" || w.Machine != "" || w.PaneID != "" {
@@ -290,20 +284,12 @@ func TestEngineHubLocalDispatch(t *testing.T) {
 }
 
 func TestEngineGateAndPersistentConflict(t *testing.T) {
-	t.Setenv("COLLIE_CODEX_DRIVER", "")
+	t.Setenv("COLLIE_CODEX_DRIVER", "legacy")
 	f := engineFixture(t, 16)
-	if engineSelected("", "codex", f.machine) {
-		t.Fatal("enabled by default")
-	}
-	f.spawn(t, "legacy", "default")
-	if f.worker.starts != 1 {
-		t.Fatal("default did not start pane")
-	}
-	t.Setenv("COLLIE_CODEX_DRIVER", appDriver)
 	f.machine.EngineCaps = nil
-	f.post(t, "spawn", map[string]string{"machine": "win", "kind": "codex", "name": "oldnode", "task": "test"}, 202)
-	if f.worker.starts != 2 {
-		t.Fatal("old node did not start pane")
+	f.post(t, "spawn", map[string]string{"machine": "win", "kind": "codex", "name": "oldnode", "task": "test"}, 400)
+	if f.worker.starts != 0 || f.sp.st.Workers["oldnode"] != nil {
+		t.Fatal("missing capability created a worker")
 	}
 	f.machine.EngineCaps = []string{engineCapability}
 	f.post(t, "spawn", map[string]any{"machine": "win", "kind": "codex", "task": "test", "args": []string{"--unknown"}}, 400)
@@ -373,46 +359,19 @@ func TestEnginePromptMemoryAndCriteria(t *testing.T) {
 	f := engineFixture(t, 32)
 	memoryCatalog(t, f)
 	f.post(t, "project-memory/commit", memoryCommand{Project: "project", Layer: "current", Slug: "current", Content: "approved fixture memory", Reason: "checked"}, 200)
-	for _, driver := range []string{appDriver, "legacy"} {
-		f.sp.st.Settings.CodexDriver = driver
-		f.post(t, "spawn", map[string]any{"name": driver, "machine": "win", "kind": "codex", "cwd": "C:/repo", "task": "inspect the checkout", "acceptance": []AcceptanceCriterion{{ID: "proof", Check: "show the test result"}}}, 202)
-		w := *f.sp.st.Workers[driver]
-		var prompt string
-		if driver == appDriver {
-			waitEngine(t, f, w.Name, func(w Worker) bool { return w.FirstTurn == "delivered" })
-			if err := f.sp.db.QueryRow("SELECT text FROM engine_prompts WHERE handle_id=?", w.HandleID).Scan(&prompt); err != nil {
-				t.Fatal(err)
-			}
-		} else {
-			for _, tr := range f.sp.st.Triggers {
-				if tr.Key == "brief/"+w.AttemptID {
-					f.sp.deliver(context.Background(), w.Name, w.PaneID, []*Trigger{tr})
-					break
-				}
-			}
-			if len(f.worker.prompts) != 1 {
-				t.Fatal(f.worker.prompts)
-			}
-			prompt = f.worker.prompts[0].text
-		}
-		for _, term := range []string{"approved fixture memory", "inspect the checkout", `"id":"proof","check":"show the test result"`} {
-			if !strings.Contains(prompt, term) {
-				t.Fatal(driver, prompt)
-			}
-		}
-		for _, term := range []string{"You are worker", "How this works:", " report --attempt-id ", "BLOCKED:"} {
-			if strings.Contains(prompt, term) != (driver == "legacy") {
-				t.Fatal(driver, prompt)
-			}
-		}
+	f.post(t, "spawn", map[string]any{"name": "runner", "machine": "win", "kind": "codex", "cwd": "C:/repo", "task": "inspect the checkout", "acceptance": []AcceptanceCriterion{{ID: "proof", Check: "show the test result"}}}, 202)
+	w := waitEngine(t, f, "runner", func(w Worker) bool { return w.FirstTurn == "delivered" })
+	var prompt string
+	if err := f.sp.db.QueryRow("SELECT text FROM engine_prompts WHERE handle_id=?", w.HandleID).Scan(&prompt); err != nil {
+		t.Fatal(err)
 	}
+	requireContent(t, prompt, []string{"approved fixture memory", "inspect the checkout", `"id":"proof","check":"show the test result"`}, []string{"You are worker", "How this works:", " report --attempt-id ", "BLOCKED:"})
 }
 
 func TestEngineCompletionOutcomes(t *testing.T) {
 	for _, status := range []string{"explicit", "progress", "failed", "interrupted", "empty"} {
 		t.Run(status, func(t *testing.T) {
 			f := engineFixture(t, 32)
-			f.sp.st.Settings.CodexDriver = appDriver
 			mode := "completion-" + status
 			if status == "explicit" || status == "progress" {
 				mode = "completion-completed"
@@ -479,22 +438,19 @@ func TestEngineCompletionOutcomes(t *testing.T) {
 	}
 }
 
-func TestPhaseBDispatchCompletionAndRollback(t *testing.T) {
+func TestDefaultAgyAndPiWorkerDispatch(t *testing.T) {
 	for _, kind := range []string{"agy", "pi"} {
 		t.Run(kind, func(t *testing.T) {
 			f := engineFixture(t, 128)
 			dir := t.TempDir()
 			driver := engineDriverName(kind)
 			env := "COLLIE_" + strings.ToUpper(kind) + "_DRIVER"
-			t.Setenv(env, "")
+			t.Setenv(env, "legacy")
 			f.machine.Home = dir
 			f.machine.Agents = []string{kind}
 			f.machine.EngineCaps = []string{kind + ":" + driver + ":v1"}
 			f.node.engines.factories = map[string]func() EngineDriver{driver: func() EngineDriver { return phaseBDriver(kind, "dialog", dir) }}
-			if engineSelected("", kind, f.machine) {
-				t.Fatal("rollout enabled by default")
-			}
-			t.Setenv(env, driver)
+			f.post(t, "settings", map[string]any{"settings": map[string]string{kind + "_driver": "legacy", "codex_driver": "obsolete"}}, 200)
 			spawn := func(name string) {
 				f.post(t, "spawn", map[string]string{"machine": "win", "kind": kind, "name": name, "cwd": dir, "task": "native completion"}, 202)
 			}
@@ -529,23 +485,51 @@ func TestPhaseBDispatchCompletionAndRollback(t *testing.T) {
 			}
 			f.post(t, "stop", map[string]any{"worker": w.Name, "force": true}, 200)
 			f.machine.EngineCaps = nil
-			spawn("oldnode")
-			if f.worker.starts != 1 {
-				t.Fatal("missing capability did not fall back")
-			}
-			f.machine.EngineCaps = []string{kind + ":" + driver + ":v1"}
-			settings := func(p map[string]string, status int) { f.post(t, "settings", map[string]any{"settings": p}, status) }
-			settings(map[string]string{"codex_driver": appDriver, "pi_driver": piDriver, "agy_driver": acpDriver}, 200)
-			settings(map[string]string{kind + "_driver": "invalid"}, 400)
-			settings(map[string]string{kind + "_driver": "legacy"}, 200)
-			saved := f.sp.settings()
-			if saved.CodexDriver != appDriver || kind == "agy" && saved.PiDriver != piDriver || kind == "pi" && saved.AgyDriver != acpDriver {
-				t.Fatal(saved)
-			}
-			spawn("rollback")
-			if f.worker.starts != 2 {
-				t.Fatal("explicit legacy lost to environment")
+			f.post(t, "spawn", map[string]string{"machine": "win", "kind": kind, "name": "oldnode", "task": "reject"}, 400)
+			if f.worker.starts != 0 || f.sp.st.Workers["oldnode"] != nil {
+				t.Fatal("missing capability created a worker")
 			}
 		})
+	}
+}
+
+func TestRetiredWorkerHistorySurvivesResume(t *testing.T) {
+	f := engineFixture(t, 16)
+	const name = "codex-1"
+	raw := `{"name":"codex-1","kind":"codex","driver":"","machine":"win","pane":"old:p1@win","workspace_id":"old@win","status":"retrying","launch_pending":true,"session":"` + fixtureNativeThread + `","last_report":"saved report","thread":"chat:main"}`
+	if _, err := f.sp.db.Exec("INSERT INTO workers(name,created_at,data) VALUES(?,0,?)", name, raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.sp.db.Exec("INSERT OR REPLACE INTO kv VALUES('settings',?)", `{"router_kind":"codex","codex_driver":"legacy","pi_driver":"unknown","agy_driver":"legacy"}`); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	f.sp.st, err = loadState(f.sp.db, f.hub.home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	show, ok := f.sp.Show(name)
+	if !ok || !strings.Contains(show, "saved report") || !strings.Contains(show, "old:p1@win") || strings.Contains(show, "herdr agent read") {
+		t.Fatal(show)
+	}
+	f.post(t, "stop", map[string]string{"worker": name}, 409)
+	f.post(t, "send", map[string]string{"to": name, "text": "stale command"}, 409)
+	f.sp.tick(t.Context())
+	if err := saveState(f.sp.db, f.sp.st, nil); err != nil {
+		t.Fatal(err)
+	}
+	// A record evicted from the working set still owns its historical name.
+	delete(f.sp.st.Workers, name)
+	if cold, ok := f.sp.Show(name); !ok || cold != show {
+		t.Fatal(cold)
+	}
+	f.post(t, "spawn", map[string]string{"resume": name, "task": "continue"}, 202)
+	w := f.sp.st.Workers["codex-2"]
+	if w == nil || w.Session != fixtureNativeThread || w.Driver != appDriver || w.PaneID != "" || f.worker.starts != 0 {
+		t.Fatal(w)
+	}
+	var saved string
+	if err := f.sp.db.QueryRow("SELECT data FROM workers WHERE name=?", name).Scan(&saved); err != nil || saved != raw {
+		t.Fatal(saved, err)
 	}
 }

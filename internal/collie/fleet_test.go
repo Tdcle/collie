@@ -312,7 +312,7 @@ func TestWorkerSettledBlockedDoesNotHoldLockDuringChoicesRPC(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		sp.workerSettled(ctx, w, true, true, false)
+		sp.workerSettled(ctx, w, true, false)
 		close(done)
 	}()
 
@@ -351,7 +351,7 @@ func TestSpawnStartedChannelBuffersFastFailure(t *testing.T) {
 	s.herdr.attach(&Machine{
 		ID:     "node",
 		Online: true,
-		Agents: []string{"codex"},
+		Agents: []string{"claude"},
 		conn: &herdrConn{dial: func(context.Context) (net.Conn, error) {
 			client, server := net.Pipe()
 			go node.serveConn(server)
@@ -359,7 +359,7 @@ func TestSpawnStartedChannelBuffersFastFailure(t *testing.T) {
 		}},
 	})
 
-	_, started, err := sp.Spawn("codex", `C:\repo`, "task", mainThread, "fastfail", "human", "node", "", "", nil, false, "", true)
+	_, started, err := sp.Spawn("claude", `C:\repo`, "task", mainThread, "fastfail", "human", "node", "", "", nil, false, "", true)
 	if err != nil {
 		t.Fatalf("Spawn returned sync err: %v", err)
 	}

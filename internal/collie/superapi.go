@@ -14,13 +14,11 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -272,18 +270,12 @@ func (s *Server) superWorkerDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sp.mu.Unlock()
-	var raw []byte
-	err := sp.db.QueryRowContext(r.Context(), "SELECT data FROM workers WHERE name=?", name).Scan(&raw)
+	worker, err := readStoredWorker(r.Context(), sp.db, name)
 	if errors.Is(err, sql.ErrNoRows) {
 		http.NotFound(w, r)
 		return
 	}
 	if err != nil {
-		fail(w, err)
-		return
-	}
-	var worker Worker
-	if err := json.Unmarshal(raw, &worker); err != nil {
 		fail(w, err)
 		return
 	}
@@ -632,7 +624,7 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		body.Kind, body.Cwd, session = old.Kind, old.Cwd, old.Session
 		m := old.Machine
 		body.Machine = &m
-		if body.Name == "" {
+		if body.Name == "" && !old.historicalPTY {
 			body.Name = old.Name
 		}
 		if body.Model == "" && body.Effort == "" {
@@ -743,6 +735,9 @@ func (sp *Super) queueWorkerAt(to, text, thread, pane string) (string, error) {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	wk := sp.st.Workers[to]
+	if wk != nil && wk.historicalPTY {
+		return "", fmt.Errorf("historical worker %s is read-only", to)
+	}
 	if wk == nil || wk.Ended || (pane != "" && wk.PaneID != pane && !(structuredDriver(wk.Driver) && pane == wk.engineExternalID())) {
 		return "", nil
 	}
@@ -949,8 +944,7 @@ func (s *Server) superSubscribe(w http.ResponseWriter, r *http.Request) {
 // stopDrainTimings configures superStop's post-report graceful drain behavior.
 // When a worker has just called `collie report`, its agent CLI still needs a
 // short window to finish streaming and flushing its closing assistant reply;
-// sending Esc + workspace.close immediately truncates that reply mid-sentence
-// (e.g. Antigravity writes status:"CANCELED" with an unclosed Markdown line).
+// sending Esc + workspace.close immediately truncates that reply mid-sentence.
 type stopDrainTimings struct {
 	freshWindow time.Duration
 	maxWait     time.Duration
@@ -959,28 +953,12 @@ type stopDrainTimings struct {
 	escSettle   time.Duration
 }
 
-var (
-	defaultStopDrainTimings = stopDrainTimings{
-		freshWindow: 90 * time.Second,
-		maxWait:     30 * time.Second,
-		poll:        350 * time.Millisecond,
-		idleSettle:  1500 * time.Millisecond,
-		escSettle:   700 * time.Millisecond,
-	}
-	stopDrainTimingsMu       sync.RWMutex
-	stopDrainTimingsOverride = map[*Super]stopDrainTimings{}
-)
-
-func stopTimingsFor(sp *Super) stopDrainTimings {
-	if sp != nil {
-		stopDrainTimingsMu.RLock()
-		cfg, ok := stopDrainTimingsOverride[sp]
-		stopDrainTimingsMu.RUnlock()
-		if ok {
-			return cfg
-		}
-	}
-	return defaultStopDrainTimings
+var defaultStopDrainTimings = stopDrainTimings{
+	freshWindow: 90 * time.Second,
+	maxWait:     30 * time.Second,
+	poll:        350 * time.Millisecond,
+	idleSettle:  1500 * time.Millisecond,
+	escSettle:   700 * time.Millisecond,
 }
 
 func hasTriggerForWorkerAfterLocked(triggers []*Trigger, workerName string, after time.Time) bool {
@@ -1057,35 +1035,8 @@ func (s *Server) waitForPostReportDrain(ctx context.Context, sp *Super, wk *Work
 		return true
 	}
 	deadline := time.Now().Add(cfg.maxWait)
-	canonKind := canonicalSessionKind(wk.Kind)
-	localPane, machine := split(wk.PaneID)
 	var idleSince time.Time
 	var sawWorking bool
-
-	resolveAgyPath := func() string {
-		if machine != "" || canonKind != "agy" {
-			return ""
-		}
-		brain := filepath.Join(s.agyCLIHome(), "brain")
-		if wk.Session != "" {
-			if p := s.agyTranscriptByID(brain, wk.Session); p != "" {
-				return p
-			}
-		}
-		if p := claimedTranscriptForPane(localPane); p != "" {
-			if wk.Session == "" {
-				wk.Session = agySessionIDFromPath(p)
-			}
-			return p
-		}
-		if p, _ := s.findTranscript("agy", "", "", localPane, wk.Cwd); p != "" {
-			if wk.Session == "" {
-				wk.Session = agySessionIDFromPath(p)
-			}
-			return p
-		}
-		return ""
-	}
 
 	for {
 		if ctx.Err() != nil {
@@ -1098,20 +1049,9 @@ func (s *Server) waitForPostReportDrain(ctx context.Context, sp *Super, wk *Work
 		if blocked {
 			return true
 		}
-		agySettled, agyPending := false, false
-		if canonKind == "agy" && machine == "" {
-			if p := resolveAgyPath(); p != "" {
-				agySettled, agyPending = agyPostReportReplyState(p, wk.ReportAt)
-			}
-		}
-		if agySettled {
-			return false
-		}
 		if known && !working {
-			if !agyPending {
-				if sawWorking || time.Since(wk.ReportAt) >= cfg.idleSettle {
-					return false
-				}
+			if sawWorking || time.Since(wk.ReportAt) >= cfg.idleSettle {
+				return false
 			}
 			if idleSince.IsZero() {
 				idleSince = time.Now()
@@ -1123,7 +1063,7 @@ func (s *Server) waitForPostReportDrain(ctx context.Context, sp *Super, wk *Work
 				sawWorking = true
 			}
 			idleSince = time.Time{}
-			if !known && !agyPending {
+			if !known {
 				return true
 			}
 		}
@@ -1162,7 +1102,7 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sp := s.sup
-	cfg := stopTimingsFor(sp)
+	cfg := defaultStopDrainTimings
 	now := time.Now()
 	sp.requestMu.Lock()
 	sp.mu.Lock()
@@ -1171,6 +1111,12 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 		sp.mu.Unlock()
 		sp.requestMu.Unlock()
 		writeJSON(w, 404, map[string]any{"error": "unknown worker"})
+		return
+	}
+	if wk.historicalPTY {
+		sp.mu.Unlock()
+		sp.requestMu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "historical worker is read-only"})
 		return
 	}
 	wkCopy := *wk
@@ -1188,7 +1134,7 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	shouldDrain := !body.Force &&
+	shouldDrain := wkCopy.usesWorkerPane() && !body.Force &&
 		wkCopy.PaneID != "" &&
 		!wkCopy.Stopped &&
 		!wkCopy.Ended &&
@@ -1210,8 +1156,8 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 	sp.mu.Unlock()
 	sp.requestMu.Unlock()
 
-	if wkCopy.Session == "" && wkCopy.PaneID != "" {
-		// herdr does not always know (Antigravity): ask the pane's machine.
+	if wkCopy.usesWorkerPane() && wkCopy.Session == "" && wkCopy.PaneID != "" {
+		// The pane owner can have a newer session binding.
 		local, m := split(wkCopy.PaneID)
 		if ps := s.titlesFor(m, r.Context())[local]; ps.Session != "" {
 			wkCopy.Session = ps.Session
@@ -1224,22 +1170,13 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 	if shouldDrain {
 		needEsc = s.waitForPostReportDrain(r.Context(), sp, &wkCopy, cfg)
 	}
-	if wkCopy.PaneID != "" && needEsc {
-		// Esc stops the turn it is on, the way you would before closing it:
-		// Codex's turn lives in a shared daemon and would carry on without
-		// its window.
+	if wkCopy.usesWorkerPane() && wkCopy.PaneID != "" && needEsc {
 		s.herdr.Call(r.Context(), "pane.send_keys", map[string]any{"pane_id": wkCopy.PaneID, "keys": []string{"esc"}}, nil)
 		if cfg.escSettle > 0 {
 			time.Sleep(cfg.escSettle)
 		}
 	}
-	if !structuredDriver(wkCopy.Driver) && kinds[wkCopy.Kind] == "codex" && wkCopy.Session != "" {
-		// Its turn runs in Codex's shared daemon and outlives the terminal.
-		if err := s.stopCodexTurn(r.Context(), wkCopy.Machine, wkCopy.Session); err != nil {
-			log.Printf("stop %s: interrupt its codex turn: %v", wkCopy.Name, err)
-		}
-	}
-	if wkCopy.WorkspaceID != "" {
+	if wkCopy.usesWorkerPane() && wkCopy.WorkspaceID != "" {
 		s.herdr.Call(r.Context(), "workspace.close", map[string]any{"workspace_id": wkCopy.WorkspaceID}, nil)
 	}
 	sp.mu.Lock()
@@ -1281,7 +1218,7 @@ func (s *Server) superShow(w http.ResponseWriter, r *http.Request) {
 			s.sup.mu.Lock()
 			wk := s.sup.st.Workers[id]
 			pane := ""
-			if wk != nil {
+			if wk != nil && wk.usesWorkerPane() {
 				pane = wk.PaneID
 			}
 			s.sup.mu.Unlock()
@@ -1785,24 +1722,6 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	routerChanged := false
 	if body.Settings != nil {
 		ns := *body.Settings
-		for _, opt := range []struct {
-			key, driver, previous string
-			value                 *string
-		}{
-			{"codex_driver", appDriver, old.CodexDriver, &ns.CodexDriver},
-			{"agy_driver", acpDriver, old.AgyDriver, &ns.AgyDriver},
-			{"pi_driver", piDriver, old.PiDriver, &ns.PiDriver},
-		} {
-			switch *opt.value {
-			case "":
-				*opt.value = opt.previous
-			case "legacy", opt.driver:
-			default:
-				sp.mu.Unlock()
-				runtimeHTTPError(w, fmt.Errorf("%s must be legacy or %s", opt.key, opt.driver))
-				return
-			}
-		}
 		if _, ok := kinds[ns.RouterKind]; !ok {
 			ns.RouterKind = sp.st.Settings.RouterKind
 		}

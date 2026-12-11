@@ -1679,12 +1679,6 @@ func compactNoSpace(s string) string {
 	return b.String()
 }
 
-// extractStreamingBubble extracts ONLY an actively streaming assistant message
-// at the very bottom of the terminal transcript and reconstructs rich Markdown.
-func extractStreamingBubble(screen string) (text, screenPhase string) {
-	return extractStreamingBubbleANSI(screen)
-}
-
 func activityLine(screen string) (text, meta, streaming, streamPhase string) {
 	streaming, streamPhase = extractStreamingBubbleANSI(screen)
 	plain := stripANSICodes(screen)
@@ -1947,11 +1941,6 @@ func boolStr(b bool) string {
 // worker summaries.
 func (s *Server) lastMessage(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if kind := r.URL.Query().Get("stop_kind"); kind != "" {
-		since, _ := time.Parse(time.RFC3339Nano, r.URL.Query().Get("since"))
-		writeJSON(w, 200, map[string]string{"stop": s.paneNativeStop(r.Context(), id, kind, r.URL.Query().Get("session"), since)})
-		return
-	}
 	if brief := r.URL.Query().Get("worker_brief"); brief != "" {
 		reply := s.workerReply(r.Context(), id, brief, map[string]*transcript{})
 		writeJSON(w, 200, map[string]string{"worker_reply": reply})

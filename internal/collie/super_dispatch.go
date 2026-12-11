@@ -16,7 +16,10 @@ var workerNameRe = regexp.MustCompile(`[^a-z0-9_-]+`)
 func (sp *Super) resumeFrom(name string) (*Worker, error) {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
-	w := sp.st.Workers[name]
+	w, err := sp.lookupWorkerLocked(name)
+	if err != nil {
+		return nil, err
+	}
 	switch {
 	case w == nil:
 		return nil, fmt.Errorf("no worker named %s", name)
@@ -27,6 +30,18 @@ func (sp *Super) resumeFrom(name string) (*Worker, error) {
 	}
 	c := *w
 	return &c, nil
+}
+
+// Consult SQLite for names outside the bounded in-memory history.
+func (sp *Super) lookupWorkerLocked(name string) (*Worker, error) {
+	if w := sp.st.Workers[name]; w != nil || sp.db == nil {
+		return w, nil
+	}
+	w, err := readStoredWorker(context.Background(), sp.db, name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return w, err
 }
 
 // machineCanRun checks whether computer `m` is online, has `wantKind` (or any
@@ -48,7 +63,7 @@ func (sp *Super) machineCanRun(m *Machine, wantKind string, checkQuota ...bool) 
 	}
 	if wantKind != "" {
 		canon, ok := kinds[wantKind]
-		if !ok {
+		if !ok || !m.supportsWorker(canon) {
 			return false, ""
 		}
 		if have != nil && !slices.Contains(have, canon) {
@@ -61,11 +76,8 @@ func (sp *Super) machineCanRun(m *Machine, wantKind string, checkQuota ...bool) 
 		}
 		return true, wantKind
 	}
-	if have == nil {
-		return true, "codex"
-	}
 	for _, cand := range []string{"codex", "claude", "agy", "pi"} {
-		if slices.Contains(have, cand) {
+		if m.supportsWorker(cand) && (have == nil || slices.Contains(have, cand)) {
 			if strictQuota && sp.s != nil {
 				if bad, _ := sp.s.isAgentUnusableForDispatch(m.ID, cand); bad {
 					continue
@@ -89,7 +101,7 @@ func (sp *Super) healthyFallbackKindOn(m *Machine, skipKind string) string {
 	}
 	skipCanon := kinds[skipKind]
 	for _, cand := range []string{"codex", "claude", "agy", "pi"} {
-		if cand == skipCanon || (have != nil && !slices.Contains(have, cand)) {
+		if cand == skipCanon || !m.supportsWorker(cand) || (have != nil && !slices.Contains(have, cand)) {
 			continue
 		}
 		if sp.s != nil {
@@ -295,32 +307,38 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	if thread == "" {
 		thread = mainThread
 	}
-	if name == "" {
-		base := kind
-		if base == "antigravity" {
-			base = "agy"
+	autoName := name == ""
+	var previous *Worker
+	for i := 1; ; i++ {
+		if autoName {
+			name = fmt.Sprintf("%s-%d", kinds[kind], i)
+		} else {
+			name = strings.Trim(workerNameRe.ReplaceAllString(strings.ToLower(name), "-"), "-")
 		}
-		for i := 1; ; i++ {
-			n := fmt.Sprintf("%s-%d", base, i)
-			if w := sp.st.Workers[n]; w == nil || (!independent && w.Ended) {
-				name = n
-				break
-			}
+		if !nameRe.MatchString(name) || name == routerName {
+			sp.mu.Unlock()
+			return nil, nil, fmt.Errorf("invalid worker name %q", name)
+		}
+		previous, err = sp.lookupWorkerLocked(name)
+		if err != nil {
+			sp.mu.Unlock()
+			return nil, nil, err
+		}
+		if !autoName || previous == nil || (!independent && previous.Ended && !previous.historicalPTY) {
+			break
 		}
 	}
-	name = strings.Trim(workerNameRe.ReplaceAllString(strings.ToLower(name), "-"), "-")
-	if !nameRe.MatchString(name) || name == routerName {
+	if previous != nil && previous.historicalPTY {
 		sp.mu.Unlock()
-		return nil, nil, fmt.Errorf("invalid worker name %q", name)
+		return nil, nil, fmt.Errorf("worker name %s belongs to a historical PTY worker", name)
 	}
-	previous := sp.st.Workers[name]
 	if previous != nil && !previous.Ended {
 		sp.mu.Unlock()
 		return nil, nil, fmt.Errorf("worker %s already exists", name)
 	}
 	anchor := startAgentAnchor{sessionID: resume}
 	var previousSession string
-	if !independent && (id.PreviousAttemptID == "" || resume != "") && previous != nil && (id.PreviousAttemptID == "" || previous.AttemptID == id.PreviousAttemptID) && previous.Machine == m.ID && kinds[previous.Kind] == kinds[kind] &&
+	if kinds[kind] == "claude" && !independent && (id.PreviousAttemptID == "" || resume != "") && previous != nil && (id.PreviousAttemptID == "" || previous.AttemptID == id.PreviousAttemptID) && previous.Machine == m.ID && kinds[previous.Kind] == kinds[kind] &&
 		(previous.PaneID == "" || machineOf(previous.PaneID) == m.ID) && (previous.WorkspaceID == "" || machineOf(previous.WorkspaceID) == m.ID) {
 		previousSession = previous.Session
 		anchor.paneID, anchor.wsID = previous.PaneID, previous.WorkspaceID
@@ -358,10 +376,11 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	}
 	w.ReviewOfTaskID = id.ReviewOfTaskID
 	engineKind := kinds[kind]
-	settings := sp.st.Settings
-	setting := map[string]string{"codex": settings.CodexDriver, "agy": settings.AgyDriver, "pi": settings.PiDriver}[engineKind]
-	if engineSelected(setting, engineKind, m) {
-		driver := engineDriverName(engineKind)
+	if driver := engineDriverName(engineKind); driver != "" {
+		if !m.supportsWorker(engineKind) {
+			sp.mu.Unlock()
+			return nil, nil, fmt.Errorf("%s does not advertise %s:%s:v1", firstNonEmpty(m.Name, "Hub"), engineKind, driver)
+		}
 		var mode string
 		if driver == acpDriver {
 			switch {
@@ -376,7 +395,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		}
 		if len(extraArgs) > 0 {
 			sp.mu.Unlock()
-			return nil, nil, fmt.Errorf("%s cannot map extraArgs %q; select legacy for these arguments", driver, extraArgs)
+			return nil, nil, fmt.Errorf("%s cannot map extraArgs %q", driver, extraArgs)
 		}
 		w.Driver = driver
 		w.EngineOpen = &OpenSpec{Driver: driver, Mode: mode, WorkerID: name, ThreadID: resume, Cwd: dir, Model: model, Effort: effort}
@@ -402,11 +421,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		sp.mu.Unlock()
 		return nil, nil, err
 	}
-	bin := sp.bin
-	if !m.Local {
-		bin = firstNonEmpty(m.Bin, "collie")
-	}
-	if err := sp.pinWorkerMemory(w, bin); err != nil {
+	if err := sp.pinWorkerMemory(w); err != nil {
 		sp.mu.Unlock()
 		return nil, nil, err
 	}
@@ -441,7 +456,6 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	ask := sp.st.Settings.AskPermissions
 	launchWorker := *w
 	sp.mu.Unlock()
-	wargs := append(withBypass(modelArgs(kind, model, effort), kind, ask), extraArgs...)
 
 	started := make(chan error, 1)
 	go func() {
@@ -449,17 +463,17 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		defer cancel()
 
 		if structuredDriver(launchWorker.Driver) {
-			started <- sp.launchEngine(ctx, launchWorker, bin)
+			started <- sp.launchEngine(ctx, launchWorker)
 			return
 		}
-		args := append(resumeArgs(kinds[kind], resume), wargs...)
-		if kinds[kind] == "claude" {
-			args = append(args, "--allowedTools", strings.Join(collieAllow(bin), ","))
-		}
-		cmd := attemptCommand{TaskID: launchWorker.TaskID, AttemptID: launchWorker.AttemptID, Engine: kinds[kind], Name: name, Cwd: dir, Args: args, Pane: anchor.paneID, Workspace: anchor.wsID, Session: anchor.sessionID, Resume: resume}
+		args := resumeArgs("claude", resume)
+		args = append(args, withBypass(modelArgs("claude", model, effort), "claude", ask)...)
+		args = append(args, extraArgs...)
+		args = append(args, "--allowedTools", strings.Join(collieAllow(sp.routerBinOn(m)), ","))
+		cmd := attemptCommand{TaskID: launchWorker.TaskID, AttemptID: launchWorker.AttemptID, Engine: "claude", Name: name, Cwd: dir, Args: args, Pane: anchor.paneID, Workspace: anchor.wsID, Session: anchor.sessionID, Resume: resume}
 		result, opErr := sp.workerOperation(ctx, launchWorker, "start", &cmd)
 		sp.mu.Lock()
-		err := sp.finishWorkerLaunchLocked(w, result, opErr, bin, previousSession)
+		err := sp.finishWorkerLaunchLocked(w, result, opErr, previousSession)
 		sp.mu.Unlock()
 		started <- err
 	}()
@@ -491,23 +505,11 @@ func (w *Worker) briefHeader() string {
 	return fmt.Sprintf("You are worker %q, managed by Collie (thread %s, dispatched %s). Your task:", w.Name, w.Thread, w.CreatedAt.UTC().Format(time.RFC3339Nano))
 }
 
-func workerBrief(bin string, w *Worker) string {
+func (w *Worker) brief() string {
 	if structuredDriver(w.Driver) {
 		return strings.TrimSpace(w.Task)
 	}
-	report := shellBin(bin) + " report"
-	if w.AttemptID != "" && (w.Machine == "" || w.NodeReceipts) {
-		report += " --attempt-id " + w.AttemptID
-	}
-	return fmt.Sprintf(`%s
-
-%s
-
-How this works:
-- Collie relays between you and the human, through %s "…".
-- When the task is done, report the outcome: what you found or changed, and where the details are.
-- When you need what only the human can give (a decision, access), or the same failure keeps coming back after a few different approaches, report "BLOCKED: <what you need> · tried: <what you tried> · I'd pick: <your choice>". Collie decides or asks them, and tells you.
-- Follow-ups for your thread arrive as messages starting with [collie].`, w.briefHeader(), strings.TrimSpace(w.Task), report)
+	return w.briefHeader() + "\n\n" + strings.TrimSpace(w.Task)
 }
 
 func (sp *Super) Report(name, text string) error {

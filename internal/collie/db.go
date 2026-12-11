@@ -133,6 +133,37 @@ func loadRowsContext[T any](ctx context.Context, db *sql.DB, q string, into func
 
 const upsertWorkerStarts = `INSERT INTO kv(k,v) VALUES('worker_starts',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`
 
+// Older snapshots can have a pane instead of pane_id and no driver.
+type storedWorker struct {
+	Worker
+	Pane string `json:"pane"`
+}
+
+func (row *storedWorker) historyView() *Worker {
+	w := &row.Worker
+	w.PaneID = firstNonEmpty(w.PaneID, row.Pane)
+	if w.Driver == "" {
+		w.Driver = "legacy"
+	}
+	if w.Driver == "legacy" && engineDriverName(kinds[w.Kind]) != "" {
+		// Preserve the stored status and pane for display, without taking ownership.
+		w.Ended, w.historicalPTY = true, true
+	}
+	return w
+}
+
+func readStoredWorker(ctx context.Context, db *sql.DB, name string) (*Worker, error) {
+	var raw []byte
+	if err := db.QueryRowContext(ctx, "SELECT data FROM workers WHERE name=?", name).Scan(&raw); err != nil {
+		return nil, err
+	}
+	var row storedWorker
+	if err := json.Unmarshal(raw, &row); err != nil {
+		return nil, err
+	}
+	return row.historyView(), nil
+}
+
 func loadState(db *sql.DB, home string) (*State, error) {
 	st := defaultState(home)
 	kv := map[string]string{}
@@ -200,10 +231,8 @@ func loadState(db *sql.DB, home string) (*State, error) {
 	loadRows(db, `SELECT data FROM (SELECT data, n FROM entries ORDER BY n DESC LIMIT 600) ORDER BY n`, func(e *Entry) { st.Entries = append(st.Entries, e) })
 	loadRows(db, `SELECT data FROM threads ORDER BY last_at DESC LIMIT 500`, func(t *Thread) { st.Threads[t.ID] = t })
 	startsChanged := false
-	loadWorker := func(w *Worker) {
-		if w.Driver == "" {
-			w.Driver = "legacy"
-		}
+	loadWorker := func(row *storedWorker) {
+		w := row.historyView()
 		st.Workers[w.Name] = w
 		// v0.2.61 wrote Note only on failure. stop changed the status to gone
 		// but retained that diagnostic; a normal stop left Note empty.
@@ -419,6 +448,9 @@ func saveStateDelta(db *sql.DB, st *State, delta *stateDelta) error {
 		}
 		if delta.full {
 			for _, w := range st.Workers {
+				if w.historicalPTY {
+					continue
+				}
 				if _, err := stmt.Exec(w.Name, w.CreatedAt.Unix(), js(w)); err != nil {
 					stmt.Close()
 					return err
@@ -427,7 +459,7 @@ func saveStateDelta(db *sql.DB, st *State, delta *stateDelta) error {
 		} else {
 			for name := range delta.workers {
 				w := st.Workers[name]
-				if w == nil {
+				if w == nil || w.historicalPTY {
 					continue
 				}
 				if _, err := stmt.Exec(w.Name, w.CreatedAt.Unix(), js(w)); err != nil {

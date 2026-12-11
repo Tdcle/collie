@@ -16,7 +16,7 @@ import (
 
 func submitForReview(t *testing.T, f *runtimeFixture) string {
 	t.Helper()
-	res := f.post(t, "spawn", map[string]any{"machine": "win", "task": "original goal\nDeploy the release.", "kind": "codex", "model": "test-model", "cwd": "C:/repo", "name": "implementer", "task_id": "task", "acceptance": []AcceptanceCriterion{{"A", "already verified behavior"}, {"B", "missing behavior"}}}, 202)
+	res := f.post(t, "spawn", map[string]any{"machine": "win", "task": "original goal\nDeploy the release.", "kind": "claude", "model": "test-model", "cwd": "C:/repo", "name": "implementer", "task_id": "task", "acceptance": []AcceptanceCriterion{{"A", "already verified behavior"}, {"B", "missing behavior"}}}, 202)
 	f.sp.tick(context.Background())
 	id := res["attempt_id"].(string)
 	f.post(t, "report", map[string]any{"attempt_id": id, "text": "IMPLEMENTER_SELF_ASSESSMENT", "artifacts": []ReportArtifact{{"BIASED_LABEL", "git:abc123"}, {"log", "output/test.log"}}}, 200)
@@ -105,7 +105,7 @@ func TestTargetedReworkEndedSession(t *testing.T) {
 			res := f.post(t, "ledger/rework", targetedBody(id), 200)
 			delivery := res["delivery"].(map[string]any)
 			next := ledgerOK[TaskAttempt](t)(f.sp.ledger.GetAttempt(delivery["attempt_id"].(string)))
-			if delivery["mode"] != expectedMode || next.ReworkMode != expectedMode || next.PreviousAttemptID != id || next.TaskID != "task" || next.AttemptID == id || next.Machine != "win" || next.Engine != "codex" || next.RequestedModel != "test-model" || next.Seq != 2 {
+			if delivery["mode"] != expectedMode || next.ReworkMode != expectedMode || next.PreviousAttemptID != id || next.TaskID != "task" || next.AttemptID == id || next.Machine != "win" || next.Engine != "claude" || next.RequestedModel != "test-model" || next.Seq != 2 {
 				t.Fatal(res, next)
 			}
 			var raw string
@@ -161,7 +161,7 @@ func TestIndependentReviewCLIAndFirstPacket(t *testing.T) {
 	f.worker.panes = nil
 	f.worker.startSession = "separate-review-session"
 	f.post(t, "spawn", map[string]any{"review_of_task_id": "task", "resume": "implementer", "machine": "win"}, 400)
-	err := cliSpawn([]string{"--review-of", "task", "--task-id", "review", "--machine", "win", "--kind", "codex", "--cwd", "C:/repo", "--name", "implementer", "DO_NOT_COPY_CALLER_BRIEF"})
+	err := cliSpawn([]string{"--review-of", "task", "--task-id", "review", "--machine", "win", "--kind", "claude", "--cwd", "C:/repo", "--name", "implementer", "DO_NOT_COPY_CALLER_BRIEF"})
 	if err != nil {
 		t.Fatal(err)
 	}

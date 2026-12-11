@@ -75,7 +75,7 @@ func (sp *Super) pollApprovals(ctx context.Context, live map[string]liveAgent) e
 	var workers []Worker
 	for _, w := range sp.st.Workers {
 		a, ok := live[w.Name]
-		if !structuredDriver(w.Driver) && w.AttemptID != "" && !w.Ended && !w.Stopped && ok && a.Pane == w.PaneID && (a.Status == "blocked" || w.ApprovalID != "") {
+		if w.usesWorkerPane() && w.AttemptID != "" && !w.Ended && !w.Stopped && ok && a.Pane == w.PaneID && (a.Status == "blocked" || w.ApprovalID != "") {
 			workers = append(workers, *w)
 		}
 	}

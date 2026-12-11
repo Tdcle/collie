@@ -59,17 +59,18 @@ func newRuntimeFixture(t *testing.T) *runtimeFixture {
 	}
 	t.Cleanup(func() { node.receipts.Close() })
 	worker.startSession = "original-native-session"
-	old, ok := binCache.Load("codex")
-	binCache.Store("codex", "fixture-codex")
-	t.Cleanup(func() {
-		if ok {
-			binCache.Store("codex", old)
-		} else {
-			binCache.Delete("codex")
-		}
-	})
+	for _, kind := range []string{"claude", "codex"} {
+		old, ok := binCache.Swap(kind, "fixture-"+kind)
+		t.Cleanup(func() {
+			if ok {
+				binCache.Store(kind, old)
+			} else {
+				binCache.Delete(kind)
+			}
+		})
+	}
 	tunnel := &attemptTunnel{handler: node.NodeRoutes()}
-	machine := &Machine{ID: "win", Name: "Windows", OS: "windows", Home: "C:/repo", Online: true, Agents: []string{"codex"}, attemptReceipts: true, client: &http.Client{Transport: tunnel}, conn: node.herdr.local.conn}
+	machine := &Machine{ID: "win", Name: "Windows", OS: "windows", Home: "C:/repo", Online: true, Agents: []string{"claude"}, attemptReceipts: true, client: &http.Client{Transport: tunnel}, conn: node.herdr.local.conn}
 	hub.herdr.attach(machine)
 	api := http.NewServeMux()
 	hub.web = fstest.MapFS{}
@@ -105,7 +106,7 @@ func (f *runtimeFixture) postAs(t *testing.T, token, path string, body any, stat
 }
 func (f *runtimeFixture) spawn(t *testing.T, name, request string) map[string]any {
 	t.Helper()
-	return f.post(t, "spawn", map[string]string{"by": "human", "machine": "win", "kind": "codex", "task": "test task", "name": name, "request_id": request, "task_id": "task"}, 202)
+	return f.post(t, "spawn", map[string]string{"by": "human", "machine": "win", "kind": "claude", "task": "test task", "name": name, "request_id": request, "task_id": "task"}, 202)
 }
 func (f *runtimeFixture) report(t *testing.T, id, event, text string) {
 	t.Helper()
@@ -263,6 +264,7 @@ func TestTaskRuntimeE2ERouterLock(t *testing.T) {
 		t.Fatalf("silent drift: %v %v", m, err)
 	}
 	st.RouterMachine = "win"
+	f.machine.Agents = []string{"codex"}
 	if m, _, err := f.sp.resolveRouterTarget(st); m != nil || err == nil {
 		t.Fatalf("silent engine change: %v %v", m, err)
 	}
@@ -286,5 +288,38 @@ func TestTaskRuntimeE2ERouterLock(t *testing.T) {
 	}
 	if len(f.router.prompts) != 0 || f.sp.st.Triggers[len(f.sp.st.Triggers)-1].Status != "queued" {
 		t.Fatal("event did not wait for pinned router")
+	}
+}
+
+func TestRouterRestartsAndReceivesChatWithoutWorkerEngines(t *testing.T) {
+	f := newRuntimeFixture(t)
+	f.sp.st.Settings.RouterKind = "codex"
+	f.router.startSession = "router-session"
+	if err := f.sp.RestartRouter(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		f.sp.mu.Lock()
+		launching, fresh := f.sp.routerLaunching, f.sp.routerFresh
+		f.sp.mu.Unlock()
+		if !launching {
+			if !fresh {
+				t.Fatalf("router failed to start: %+v", f.sp.st.Entries)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("router launch timed out")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	f.sp.Ingest("chat", mainThread, "you", "check router delivery", "", routerName, "")
+	f.sp.tick(t.Context())
+	f.router.mu.Lock()
+	defer f.router.mu.Unlock()
+	if f.router.starts != 1 || len(f.router.closedWS) != 1 || f.router.closedWS[0] != "r" || len(f.router.prompts) != 1 ||
+		f.router.prompts[0].target != "new:p1" || !strings.Contains(f.router.prompts[0].text, "check router delivery") {
+		t.Fatalf("starts=%d closed=%v prompts=%v", f.router.starts, f.router.closedWS, f.router.prompts)
 	}
 }

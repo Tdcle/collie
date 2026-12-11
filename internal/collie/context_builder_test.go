@@ -126,7 +126,7 @@ func TestMemoryProposalDispatchAndRouterDelta(t *testing.T) {
 			t.Fatal(f.worker.prompts)
 		}
 	}
-	f.post(t, "spawn", map[string]string{"machine": "win", "kind": "codex", "cwd": "C:/repo", "task": "next task", "name": "next", "request_id": "next"}, 202)
+	f.post(t, "spawn", map[string]string{"machine": "win", "kind": "claude", "cwd": "C:/repo", "task": "next task", "name": "next", "request_id": "next"}, 202)
 	next := f.sp.st.Workers["next"]
 	for _, tr := range f.sp.st.Triggers {
 		if tr.Key == "brief/"+next.AttemptID {

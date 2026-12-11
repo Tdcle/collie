@@ -46,9 +46,11 @@ func (s *Server) closeEngines() {
 }
 
 func (w Worker) engineRef() SessionRef { return SessionRef{w.Name, w.HandleID, w.Epoch, w.Session} }
-func engineSelected(setting, kind string, m *Machine) bool {
+
+// supportsWorker reports whether the node can launch this kind of worker.
+func (m *Machine) supportsWorker(kind string) bool {
 	driver := engineDriverName(kind)
-	return driver != "" && firstNonEmpty(setting, envOr("COLLIE_"+strings.ToUpper(kind)+"_DRIVER", "legacy")) == driver && slices.Contains(m.EngineCaps, kind+":"+driver+":v1")
+	return driver == "" || slices.Contains(m.EngineCaps, kind+":"+driver+":v1")
 }
 func engineDriverName(kind string) string {
 	switch kind {
