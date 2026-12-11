@@ -232,8 +232,31 @@ func (s *Server) selfUpdate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]any{"error": "找不到自己的程序文件：" + err.Error()})
 		return
 	}
-	if err := downloadRelease(r.Context(), latest, exe); err != nil {
+	tmp, err := stageRelease(r.Context(), latest, exe)
+	if err != nil {
 		writeJSON(w, 502, map[string]any{"error": "更新失败：" + err.Error()})
+		return
+	}
+	defer os.Remove(tmp)
+	var release func()
+	if s.sup != nil {
+		release, err = s.sup.drainDeliveries()
+		if err != nil {
+			fail(w, err)
+			return
+		}
+	}
+	if err := replaceBinary(tmp, exe); err != nil {
+		if release != nil {
+			s.sup.st.restart = nil
+			s.sup.markKVDirtyLocked("restart_deliveries")
+			clearErr := s.sup.saveLocked()
+			release()
+			if clearErr != nil {
+				log.Printf("clear abandoned restart checkpoint: %v", clearErr)
+			}
+		}
+		fail(w, err)
 		return
 	}
 	log.Printf("updated %s → %s; restarting", version, latest)
@@ -248,9 +271,9 @@ func (s *Server) selfUpdate(w http.ResponseWriter, r *http.Request) {
 	}()
 }
 
-// downloadRelease puts release tag's binary for this platform at exe,
+// stageRelease downloads a sibling of exe for atomic replacement,
 // checked against the release's checksums and by running it once.
-func downloadRelease(ctx context.Context, tag, exe string) error {
+func stageRelease(ctx context.Context, tag, exe string) (string, error) {
 	asset := releaseAssetFor(runtime.GOOS, runtime.GOARCH)
 	base := "https://github.com/" + releaseRepo() + "/releases/download/" + tag + "/"
 	c := &http.Client{Timeout: 5 * time.Minute}
@@ -284,7 +307,7 @@ func downloadRelease(ctx context.Context, tag, exe string) error {
 	}
 	resp, err := get("checksums.txt")
 	if err != nil {
-		return err
+		return "", err
 	}
 	want := ""
 	sc := bufio.NewScanner(resp.Body)
@@ -295,17 +318,17 @@ func downloadRelease(ctx context.Context, tag, exe string) error {
 	}
 	resp.Body.Close()
 	if want == "" {
-		return fmt.Errorf("%s 没有 %s 的版本", tag, asset)
+		return "", fmt.Errorf("%s 没有 %s 的版本", tag, asset)
 	}
 	resp, err = get(asset)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer resp.Body.Close()
 	tmp := exe + ".new"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
 	if err != nil {
-		return err
+		return "", err
 	}
 	h := sha256.New()
 	_, err = io.Copy(io.MultiWriter(f, h), resp.Body)
@@ -323,11 +346,10 @@ func downloadRelease(ctx context.Context, tag, exe string) error {
 			err = fmt.Errorf("新版本在这台电脑上跑不起来：%v %s", rerr, strings.TrimSpace(string(out)))
 		}
 	}
-	if err == nil {
-		err = replaceBinary(tmp, exe)
-	}
+
 	if err != nil {
 		os.Remove(tmp)
+		return "", err
 	}
-	return err
+	return tmp, nil
 }

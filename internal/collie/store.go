@@ -208,6 +208,7 @@ type workerStart struct {
 }
 
 type State struct {
+	restart *deliveryCheckpoint // private SQLite checkpoint, excluded from public snapshots
 	WorkerStarts map[string]map[string]workerStart `json:"worker_starts,omitempty"`
 	Seq          int                               `json:"seq"`
 	Triggers     []*Trigger                        `json:"triggers"`
@@ -259,7 +260,12 @@ func workerRecency(w *Worker) time.Time {
 func (st *State) trim() {
 	const keepTriggers, keepEntries = 600, 600
 	if n := len(st.Triggers); n > keepTriggers {
-		st.Triggers = append([]*Trigger(nil), st.Triggers[n-keepTriggers:]...)
+		older := st.Triggers[:n-keepTriggers]
+		kept := make([]*Trigger, 0, keepTriggers)
+		for _, t := range older {
+			if t.Status == "queued" { kept = append(kept, t) }
+		}
+		st.Triggers = append(kept, st.Triggers[n-keepTriggers:]...)
 	}
 	if n := len(st.Entries); n > keepEntries {
 		st.Entries = append([]*Entry(nil), st.Entries[n-keepEntries:]...)

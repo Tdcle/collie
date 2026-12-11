@@ -165,6 +165,9 @@ func loadState(db *sql.DB, home string) (*State, error) {
 		json.Unmarshal([]byte(raw), &st.WorkerStarts)
 	}
 
+	if raw := kv["restart_deliveries"]; raw != "" {
+		if err := json.Unmarshal([]byte(raw), &st.restart); err != nil { return nil, err }
+	}
 	var trig []*Trigger
 	err = loadRows(db, `SELECT data FROM (SELECT data, n FROM triggers ORDER BY n DESC LIMIT 600) ORDER BY n`, func(t *Trigger) { trig = append(trig, t) })
 	if err != nil {
@@ -296,6 +299,12 @@ func saveStateDelta(db *sql.DB, st *State, delta *stateDelta) error {
 		if err := putKV("seq", strconv.Itoa(st.Seq)); err != nil {
 			stmt.Close()
 			return err
+		}
+		if delta.kv["restart_deliveries"] || (delta.full && st.restart != nil) {
+			if err := putKV("restart_deliveries", js(st.restart)); err != nil {
+				stmt.Close()
+				return err
+			}
 		}
 		if delta.full || delta.kv["settings"] {
 			if err := putKV("settings", js(st.Settings)); err != nil {

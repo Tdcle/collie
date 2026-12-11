@@ -491,6 +491,8 @@ func (sp *Super) scheduleWorkerRetryLocked(name string, wait time.Duration, errM
 }
 
 func (sp *Super) runWorkerRetry(name string, gen uint64, errMsg string) {
+	sp.deliveryGate.RLock()
+	defer sp.deliveryGate.RUnlock()
 	sp.mu.Lock()
 	if sp.workerRetryGen[name] != gen {
 		sp.mu.Unlock()

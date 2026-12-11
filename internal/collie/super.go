@@ -29,6 +29,10 @@ type Super struct {
 	db         *sql.DB
 	flushTimes flushHistory
 	ledger     *TaskLedger
+	deliveryGate sync.RWMutex // tick and retry RPCs drain before a controlled restart
+	restoredWorkerRetries []string
+	recoverySeq int
+	routerRetryPane string
 	memoryMu   sync.Mutex // serialize project memory commits through projection publication
 	spawnMu    sync.Mutex
 	requestMu  sync.Mutex
@@ -152,6 +156,10 @@ func newSuper(s *Server, dir string) (*Super, error) {
 		log.Printf("project memory projections: %v", err)
 	}
 	if sp.st, err = loadState(db, s.home); err != nil {
+		return nil, err
+	}
+	if err := sp.restoreDeliveries(); err != nil {
+		db.Close()
 		return nil, err
 	}
 	return sp, nil
@@ -630,7 +638,10 @@ func (sp *Super) Run(ctx context.Context) {
 						log.Printf("super tick panic: %v", r)
 					}
 				}()
-				sp.tick(ctx)
+				// A graceful shutdown drains a submitted RPC through its receipt.
+				turn, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				defer cancel()
+				sp.tick(turn)
 			}()
 		}
 	}
@@ -827,6 +838,10 @@ func (sp *Super) reconcileWorkerConnections() {
 }
 
 func (sp *Super) tick(parent context.Context) {
+	sp.deliveryGate.RLock()
+	defer sp.deliveryGate.RUnlock()
+	if parent.Err() != nil { return }
+	sp.resumeDeliveryRetries()
 	sp.reconcileWorkerConnections()
 	sp.reconcileLaunches(parent)
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
@@ -1144,7 +1159,7 @@ func (sp *Super) tick(parent context.Context) {
 		if sp.routerActiveMachine == "" {
 			sp.routerActiveMachine = rm
 		}
-	} else if !sp.routerAskedAt.IsZero() && len(sp.lastRouter) > 0 && sp.handover == nil && sp.dream == nil {
+	} else if snap.answered[routerMachineID(sp.st.Settings)] && !sp.routerAskedAt.IsZero() && len(sp.lastRouter) > 0 && sp.handover == nil && sp.dream == nil {
 		// The Router process exited back to a shell or lost its pane before
 		// answering the latest batch of triggers! Re-queue any batch triggers
 		// when Collie hasn't replied since routerAskedAt, so user messages and
@@ -1165,6 +1180,9 @@ func (sp *Super) tick(parent context.Context) {
 			for _, t := range sp.lastRouter {
 				if t != nil && t.OutboxID == "" && t.Status == "delivered" {
 					t.Status = "queued"
+					if sp.st.trigger(t.ID) == nil {
+						sp.st.Triggers = append(sp.st.Triggers, t)
+					}
 					if !contains(t.Targets, routerName) {
 						t.Targets = append(t.Targets, routerName)
 					}
@@ -1262,7 +1280,7 @@ func (sp *Super) tick(parent context.Context) {
 		return targets[i] < targets[j]
 	})
 	for _, target := range targets {
-		list := deliveries[target]
+		list := sp.recoveryBatch(deliveries[target])
 		if target == routerName && (routerLaunching || sp.handingOver() || sp.dreaming()) {
 			continue
 		}

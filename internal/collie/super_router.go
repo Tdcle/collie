@@ -798,6 +798,7 @@ func (sp *Super) scheduleRouterRetryLocked(wait time.Duration, wasChat bool, pan
 	}
 	sp.routerRetrying = true
 	sp.routerRetryWasChat = wasChat
+	sp.routerRetryPane = pane
 	sp.routerRetryNextAt = time.Now().Add(wait)
 	sp.routerRetryTimer = time.AfterFunc(wait, func() {
 		sp.runRouterRetry(gen, wasChat, pane)
@@ -808,6 +809,8 @@ func (sp *Super) scheduleRouterRetryLocked(wait time.Duration, wasChat bool, pan
 // runRouterRetry nudges Collie to carry on after a transient error, unless
 // another turn, reply, or restart has already superseded it.
 func (sp *Super) runRouterRetry(gen uint64, wasChat bool, pane string) {
+	sp.deliveryGate.RLock()
+	defer sp.deliveryGate.RUnlock()
 	sp.mu.Lock()
 	if sp.routerRetryGen != gen {
 		sp.mu.Unlock()

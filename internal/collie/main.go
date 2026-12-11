@@ -112,11 +112,14 @@ func serve() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go sup.Run(ctx)
+	runDone := make(chan struct{})
+	go func() { defer close(runDone); sup.Run(ctx) }()
 	go srv.watchEndings(ctx)
 
 	hs := &http.Server{Handler: srv.Routes(), ReadHeaderTimeout: 10 * time.Second}
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		srv.auths.save()
 		sc, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -126,7 +129,13 @@ func serve() {
 	if err := hs.Serve(ln); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
-	sup.flush()
+	<-shutdownDone
+	<-runDone
+	if release, err := sup.drainDeliveries(); err != nil {
+		log.Printf("save shutdown deliveries: %v", err)
+	} else {
+		defer release()
+	}
 	os.Remove(filepath.Join(dir, "addr"))
 }
 
