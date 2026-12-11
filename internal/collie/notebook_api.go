@@ -67,7 +67,6 @@ func (s *Server) notebookMachines() map[string]Machine {
 }
 
 var (
-	notebookExt  = regexp.MustCompile(`(?i)\.(?:[a-z][a-z0-9]{0,12}|7z)$`)
 	notebookLine = regexp.MustCompile(`(?i)(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)$`)
 	// Consume links (including their labels), flags and code as whole tokens:
 	// a local-looking substring inside a URL or shell argument is not a file.
@@ -78,8 +77,7 @@ var (
 		"[^\u3000\\s，。；、：（）【】()<>\x60\"',;]+")
 )
 
-// Explicit artifacts and pins may name an extensionless file. Inferred paths
-// need a file extension and a path component to distinguish them from prose.
+// Inferred paths need a directory component to distinguish them from prose.
 func notebookPath(raw, cwd string, m Machine, structured bool) (string, string) {
 	p := strings.TrimSpace(raw)
 	if strings.HasPrefix(strings.ToLower(p), "file://") {
@@ -99,7 +97,7 @@ func notebookPath(raw, cwd string, m Machine, structured bool) (string, string) 
 	if strings.Contains(tail, ":") || strings.HasPrefix(strings.ToLower(slash), "www.") {
 		return "", ""
 	}
-	if !structured && (!notebookExt.MatchString(slash) || !strings.Contains(slash, "/")) {
+	if !structured && !strings.Contains(slash, "/") {
 		return "", ""
 	}
 	// Reject domain-like relative URLs and hidden directories in inferred text.
@@ -209,10 +207,40 @@ func (n *notebookFiles) chatMachine(raw, fallback string) string {
 	return fallback
 }
 
+// Apply the automatic deliverable policy to the resolved path, including for
+// explicit artifacts. Artifact labels are for display and pins are user-selected.
+func notebookDeliverable(p string) bool {
+	slash := strings.ToLower(strings.ReplaceAll(p, `\`, "/"))
+	dir, name := path.Split(slash)
+	switch name {
+	case "router.md", "agents.md", "skill.md", "readme.md", "changelog.md", "upstream_sync.md", "claude.md", "index.md":
+		return false
+	}
+	if strings.Contains("/"+dir, "/memory/tasks/") {
+		return false
+	}
+	for _, part := range strings.Split(dir, "/") {
+		switch part {
+		case "internal", "web", "scripts", ".git", ".github", "node_modules", ".system_generated", ".cache",
+			"tmp", "temp", "%temp%", "%tmp%", "build", "dist", "bin":
+			return false
+		}
+	}
+	switch path.Ext(name) {
+	case ".md", ".pdf", ".docx", ".doc", ".txt", ".tex", ".rtf", ".html", ".htm",
+		".xlsx", ".xls", ".csv", ".tsv", ".pptx", ".ppt",
+		".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".zip", ".tgz":
+		return true
+	case ".gz":
+		return strings.HasSuffix(name, ".tar.gz")
+	}
+	return false
+}
+
 func (n *notebookFiles) add(item notebookFile, raw, cwd string, structured bool) {
 	item.Machine = notebookMachine(item.Machine)
 	p, key := notebookPath(raw, cwd, n.machines[item.Machine], structured)
-	if p == "" {
+	if p == "" || !notebookDeliverable(p) {
 		return
 	}
 	item.Path, item.Name = p, firstNonEmpty(item.Name, baseOfPath(p))
