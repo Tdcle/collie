@@ -407,6 +407,7 @@
         let changed = false;
         if (nextSup) {
           sup = normSup(nextSup);
+          if (typeof syncSuperRoleHighlight === "function") syncSuperRoleHighlight();
           changed = true;
         }
         if (nextState) {
@@ -476,6 +477,7 @@
         renderSuper();
         if (typeof refreshRoleMentionPop === "function") refreshRoleMentionPop();
       }
+      if (typeof syncSuperRoleHighlight === "function") syncSuperRoleHighlight();
     });
     ev.addEventListener("state", (e) => {
       if (!touchSSE()) return;

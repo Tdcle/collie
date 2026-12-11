@@ -2689,6 +2689,7 @@
           const res = await api("/api/super/settings", { body: { settings: { roles: nextRoles } } });
           roleProfiles = Array.isArray(res?.settings?.roles) ? res.settings.roles.map(normalizeRoleClient) : nextRoles.map(normalizeRoleClient);
           sup.roles = roleProfiles.map((r) => ({ ...r }));
+          if (typeof syncSuperRoleHighlight === "function") syncSuperRoleHighlight();
           roleEditor = null;
           renderRoleProfilesSection();
           toast("身份卡已保存");
@@ -2951,6 +2952,7 @@
         const res = await api("/api/super/settings", { body: { settings: { roles: nextRoles } } });
         roleProfiles = Array.isArray(res?.settings?.roles) ? res.settings.roles.map(normalizeRoleClient) : nextRoles.map(normalizeRoleClient);
         sup.roles = roleProfiles.map((r) => ({ ...r }));
+        if (typeof syncSuperRoleHighlight === "function") syncSuperRoleHighlight();
         if (roleEditor && roleEditor.mode === "edit") {
           if (roleEditor.index === idx) roleEditor = null;
           else if (roleEditor.index > idx) roleEditor.index -= 1;

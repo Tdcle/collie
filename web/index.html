@@ -256,7 +256,10 @@
           <div class="role-mention-pop" id="role-mention-pop" role="listbox" aria-label="身份卡补全" hidden></div>
           <div class="re-draft" id="re-draft" hidden><span class="re-who">Collie</span><span class="re-t"></span><button type="button" title="取消引用">×</button></div>
           <div class="files" hidden></div>
-          <textarea id="super-input" rows="1" placeholder="告诉 Collie 你要做什么，让它拆解并派给合适的电脑执行…" enterkeyhint="send"></textarea>
+          <div class="super-input-wrap" id="super-input-wrap">
+            <div class="super-input-hl" id="super-input-hl" aria-hidden="true"></div>
+            <textarea id="super-input" rows="1" placeholder="告诉 Collie 你要做什么，让它拆解并派给合适的电脑执行…" enterkeyhint="send"></textarea>
+          </div>
           <div class="cbar">
             <button type="button" class="icon-btn attach" title="添加图片或文件（支持粘贴与拖拽）">
               <svg viewBox="0 0 24 24"><path d="M21.44 11.05l-8.49 8.49a5.5 5.5 0 0 1-7.78-7.78l9.19-9.19a3.5 3.5 0 0 1 4.95 4.95l-9.2 9.19a1.5 1.5 0 0 1-2.12-2.12l8.49-8.48"/></svg>

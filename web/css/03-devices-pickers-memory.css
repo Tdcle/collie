@@ -71,7 +71,8 @@
 
 :root[data-text="small"] { --msg-fs: 14px; --msg-fs-m: 14.5px; }
 :root[data-text="large"] { --msg-fs: 17px; --msg-fs-m: 17px; }
-:root[data-text="large"] .composer textarea { font-size: 16px; }
+:root[data-text="large"] .composer textarea,
+:root[data-text="large"] .super-input-hl { font-size: 16px; }
 
 /* preferences */
 .prefs { display: grid; gap: 14px; }

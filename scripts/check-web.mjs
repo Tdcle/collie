@@ -3845,6 +3845,95 @@ async function runRoleMentionAutocompleteTests() {
   assert.equal(pop.hidden, true, "When sup.roles is empty, @ should not open mention menu");
   fireInput("@前");
   assert.equal(pop.hidden, true, "When sup.roles is empty, @前 should not open mention menu");
+  // 12f. Composer mirror highlight (#super-input-hl) + sent user bubble chip (.rm-chip)
+  const idxHtml = fs.readFileSync("web/index.html", "utf8");
+  const convCss = fs.readFileSync("web/css/01-conversation-composer.css", "utf8");
+  assert(idxHtml.includes('id="super-input-wrap"') && idxHtml.includes('id="super-input-hl"') && idxHtml.includes('<textarea id="super-input"'),
+    "Composer must keep native <textarea id=\"super-input\"> paired with #super-input-wrap and #super-input-hl");
+  assert(!idxHtml.includes('id="super-input" contenteditable') && !idxHtml.includes('contenteditable="true" id="super-input"'),
+    "#super-input must never be converted to contenteditable");
+  assert(convCss.includes(".super-input-hl mark.rm-hl") && convCss.includes(".msg.user .rm-chip"),
+    "01-conversation-composer.css must define .super-input-hl mark.rm-hl and .msg.user .rm-chip");
+
+  // Restore roles (including an ASCII role `example` and `front` to test email & suffix boundaries)
+  const hlRoles = [
+    ...initialRoles,
+    { name: "example", note: "测试邮箱防误伤", machine: "", kind: "codex", model: "", effort: "" },
+    { name: "front", note: "测试ASCII后缀边界", machine: "", kind: "codex", model: "", effort: "" },
+  ];
+  sseSuperHandler({
+    data: JSON.stringify({
+      router: { alive: true, status: "idle", kind: "codex" },
+      entries: [
+        {
+          id: "u-rm-1",
+          role: "user",
+          text: "让@前端 把UI改一下，也请@前端视觉 评审，联系 test@example.com，不要改 `@前端` 和\n```\n@前端\n```",
+          at: "2026-12-11T12:00:00Z",
+        },
+      ],
+      workers: [],
+      pending: [],
+      roles: hlRoles,
+    }),
+  });
+
+  const wrap = getEl("#super-input-wrap");
+  const hl = getEl("#super-input-hl");
+  const thread = getEl("#super-thread");
+
+  // Composer: confirmed @role highlights with <mark class="rm-hl">
+  fireInput("让@前端 把UI改一下");
+  assert.equal(wrap.classList.contains("has-role-hl"), true, "Confirmed @前端 in #super-input should activate .has-role-hl");
+  assert.equal(hl.innerHTML, '让<mark class="rm-hl">@前端</mark> 把UI改一下', "Mirror layer must wrap @前端 in <mark class=\"rm-hl\">");
+
+  // Composer: longest-name-first (@前端视觉 before @前端) and ASCII suffix guard (@frontend must not match @front)
+  fireInput("让@前端视觉 和 @frontend 对比");
+  assert.equal(wrap.classList.contains("has-role-hl"), true);
+  assert.equal(hl.innerHTML, '让<mark class="rm-hl">@前端视觉</mark> 和 @frontend 对比',
+    "Mirror layer must prefer longest role name and avoid matching @front inside @frontend");
+
+  // Composer: scrollTop syncs to mirror layer
+  input.scrollTop = 48;
+  for (const fn of (listeners.get("#super-input:scroll") || [])) fn({ target: input });
+  assert.equal(hl.scrollTop, 48, "Mirror layer scrollTop must stay synced with #super-input");
+
+  // Composer: email test@example.com must NOT highlight even when role `example` exists
+  fireInput("联系 test@example.com 获取帮助");
+  assert.equal(wrap.classList.contains("has-role-hl"), false, "Email test@example.com must not activate mirror highlight");
+  assert.equal(hl.innerHTML, "", "Mirror layer must clear when no confirmed @role matches");
+
+  // Composer: SSE roles cleared -> active highlight clears immediately
+  fireInput("让@前端 把UI改一下");
+  assert.equal(wrap.classList.contains("has-role-hl"), true);
+  sseSuperHandler({ data: JSON.stringify({ router: { alive: true, status: "idle", kind: "codex" }, entries: [], workers: [], pending: [], roles: [] }) });
+  assert.equal(wrap.classList.contains("has-role-hl"), false, "Clearing sup.roles via SSE must deactivate composer highlight");
+  assert.equal(hl.innerHTML, "", "Clearing sup.roles via SSE must clear mirror layer HTML");
+
+  // Sent human message bubble: renders .rm-chip for prose mentions, ignores email & inline/fenced code blocks
+  sseSuperHandler({
+    data: JSON.stringify({
+      router: { alive: true, status: "idle", kind: "codex" },
+      entries: [
+        {
+          id: "u-rm-2",
+          role: "user",
+          text: "让@前端 把UI改一下，也请@前端视觉 评审，联系 test@example.com，不要改 `@前端` 和\n```\n@前端\n```",
+          at: "2026-12-11T12:01:00Z",
+        },
+      ],
+      workers: [],
+      pending: [],
+      roles: hlRoles,
+    }),
+  });
+  const bubbleHtml = thread.innerHTML;
+  assert(bubbleHtml.includes('<span class="rm-chip">@前端</span>'), "Sent user message bubble must render .rm-chip for @前端");
+  assert(bubbleHtml.includes('<span class="rm-chip">@前端视觉</span>'), "Sent user message bubble must prefer longest match @前端视觉");
+  assert.equal((bubbleHtml.match(/<span class="rm-chip">@前端<\/span>/g) || []).length, 1,
+    "Inline code `@前端` and fenced code block @前端 must NOT be highlighted as .rm-chip");
+  assert(!bubbleHtml.includes('<span class="rm-chip">@example</span>'), "Email test@example.com must NOT be highlighted as .rm-chip in user bubble");
+  assert(bubbleHtml.includes("test@example.com"), "Email address text must remain intact in user bubble");
 }
 
 await runRoleMentionAutocompleteTests();

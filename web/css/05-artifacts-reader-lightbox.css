@@ -406,7 +406,8 @@ body.reader-mode .app { grid-template-columns: minmax(0, 1fr) !important; }
   :root[data-mobile-immersive="1"] .crew { padding: 4px 10px; }
   :root[data-mobile-immersive="1"] .thread { padding: 12px 12px 12px; }
   :root[data-mobile-immersive="1"] .composer { padding: 4px 8px max(6px, env(safe-area-inset-bottom)); }
-  :root[data-mobile-immersive="1"] .composer textarea { min-height: 38px; padding: 8px 12px 3px; }
+  :root[data-mobile-immersive="1"] .composer textarea,
+  :root[data-mobile-immersive="1"] .super-input-hl { min-height: 38px; padding: 8px 12px 3px; }
   :root[data-mobile-immersive="1"] .cbar { padding: 2px 8px 6px; }
   :root[data-mobile-immersive="1"] .router-pop { top: 44px; }
 
@@ -504,7 +505,8 @@ body.reader-mode .app { grid-template-columns: minmax(0, 1fr) !important; }
 
   :root[data-mobile-scale] .composer { padding: calc(5px * var(--ms)) calc(10px * var(--ms)) max(calc(10px * var(--ms)), env(safe-area-inset-bottom)); }
   :root[data-mobile-scale] .cbox { border-radius: calc(16px * var(--ms)); }
-  :root[data-mobile-scale] .composer textarea { min-height: calc(42px * var(--ms)); padding: calc(10px * var(--ms)) calc(13px * var(--ms)) calc(4px * var(--ms)); line-height: 1.45; }
+  :root[data-mobile-scale] .composer textarea,
+  :root[data-mobile-scale] .super-input-hl { min-height: calc(42px * var(--ms)); padding: calc(10px * var(--ms)) calc(13px * var(--ms)) calc(4px * var(--ms)); line-height: 1.45; }
   :root[data-mobile-scale] .cbar { padding: calc(3px * var(--ms)) calc(8px * var(--ms)) calc(7px * var(--ms)); gap: calc(5px * var(--ms)); }
   :root[data-mobile-scale] .cbar .icon-btn { width: calc(30px * var(--ms)); height: calc(30px * var(--ms)); }
   :root[data-mobile-scale] .send { width: calc(32px * var(--ms)); height: calc(32px * var(--ms)); }

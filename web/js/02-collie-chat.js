@@ -307,10 +307,11 @@
   }
   function cachedUserText(text, foldKey) {
     const isOpen = expandedUserMsgs.has(foldKey) ? 1 : 0;
-    const key = `${foldKey}\0${isOpen}\0${text || ""}`;
+    const rSig = roleNamesSig();
+    const key = `${foldKey}\0${isOpen}\0${rSig}\0${text || ""}`;
     let hit = superUserCache.get(key);
     if (hit === undefined) {
-      hit = userText(text, foldKey);
+      hit = userText(text, foldKey, { highlightRoles: true });
       if (superUserCache.size >= 600) superUserCache.delete(superUserCache.keys().next().value);
       superUserCache.set(key, hit);
     }
@@ -2685,9 +2686,112 @@
     if (ev.key === "Escape" && pendingOpen) { pendingOpen = false; renderPendingBar(); }
   });
 
-  // ───────────────────────────── @ role mention autocomplete (main chat composer)
+  // ───────────────────────────── @ role mention autocomplete & mirror highlight (main chat composer)
   const ROLE_MENTION_KIND_LABEL = { codex: "Codex", agy: "Antigravity", antigravity: "Antigravity", pi: "Pi", claude: "Claude" };
   let roleMentionState = { open: false, atIdx: -1, endIdx: -1, query: "", items: [], activeIdx: 0 };
+
+  function isASCIIAlphaNum(ch) {
+    if (!ch) return false;
+    const c = ch.charCodeAt(0);
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+  }
+
+  function roleNamesSig() {
+    const roles = Array.isArray(sup?.roles) ? sup.roles : [];
+    if (!roles.length) return "";
+    let out = "";
+    for (let i = 0; i < roles.length; i++) {
+      const n = String(roles[i]?.name || "").trim();
+      if (n) out += (out ? "\u0001" : "") + n;
+    }
+    return out;
+  }
+
+  // Matches confirmed @<role.name> mentions using the exact same boundary &
+  // longest-name-first rules as internal/collie/role_profiles.go.
+  function findRoleMentionRanges(text, roles = sup?.roles) {
+    const src = String(text || "");
+    if (!src || !src.includes("@")) return [];
+    const list = Array.isArray(roles) ? roles : [];
+    if (!list.length) return [];
+    const names = [];
+    for (const r of list) {
+      const n = typeof r === "string" ? r.trim() : String(r?.name || "").trim();
+      if (n) names.push(n);
+    }
+    if (!names.length) return [];
+    const ranges = [];
+    for (let pos = 0; pos < src.length;) {
+      const at = src.indexOf("@", pos);
+      if (at < 0) break;
+      pos = at + 1;
+      if (at > 0 && isASCIIAlphaNum(src[at - 1])) continue;
+      let bestLen = 0;
+      for (const name of names) {
+        if (name.length <= bestLen || !src.startsWith(name, pos)) continue;
+        const end = pos + name.length;
+        if (end < src.length && isASCIIAlphaNum(name[name.length - 1]) && isASCIIAlphaNum(src[end])) {
+          continue; // @front is not a mention inside @frontend
+        }
+        bestLen = name.length;
+      }
+      if (bestLen > 0) {
+        ranges.push({ start: at, end: pos + bestLen, text: src.slice(at, pos + bestLen) });
+        pos += bestLen;
+      }
+    }
+    return ranges;
+  }
+
+  function renderSuperRoleHighlightHTML(text) {
+    const src = String(text || "");
+    const ranges = findRoleMentionRanges(src);
+    if (!ranges.length) return { active: false, html: "" };
+    let html = "";
+    let cur = 0;
+    for (const r of ranges) {
+      if (r.start > cur) html += esc(src.slice(cur, r.start));
+      html += `<mark class="rm-hl">${esc(r.text)}</mark>`;
+      cur = r.end;
+    }
+    if (cur < src.length) html += esc(src.slice(cur));
+    if (src.endsWith("\n")) html += "\u200b";
+    return { active: true, html };
+  }
+
+  function syncSuperRoleHighlightScroll() {
+    const input = $("#super-input");
+    const hl = $("#super-input-hl");
+    if (!input || !hl) return;
+    hl.scrollTop = input.scrollTop || 0;
+    hl.scrollLeft = input.scrollLeft || 0;
+  }
+
+  function syncSuperRoleHighlight() {
+    const input = $("#super-input");
+    const wrap = $("#super-input-wrap");
+    const hl = $("#super-input-hl");
+    if (!input || !wrap || !hl) return;
+    const { active, html } = renderSuperRoleHighlightHTML(input.value || "");
+    wrap.classList?.toggle("has-role-hl", active);
+    if (hl._lastHtml !== html) {
+      hl._lastHtml = html;
+      hl.innerHTML = html;
+    }
+    if (active) {
+      if (hl.style) {
+        const sbw = (typeof input.offsetWidth === "number" && typeof input.clientWidth === "number" && input.clientWidth > 0)
+          ? Math.max(0, input.offsetWidth - input.clientWidth)
+          : 0;
+        hl.style.right = sbw ? `${sbw}px` : "0px";
+      }
+      syncSuperRoleHighlightScroll();
+    } else {
+      if (hl.style) hl.style.right = "0px";
+      hl.scrollTop = 0;
+      hl.scrollLeft = 0;
+    }
+  }
 
   function roleMentionMetaLabel(role) {
     const k = String(role?.kind || "").trim().toLowerCase();
@@ -2800,13 +2904,16 @@
   const superInputEl = $("#super-input");
   const roleMentionPopEl = $("#role-mention-pop");
   if (superInputEl) {
-    superInputEl.addEventListener("input", () => refreshRoleMentionPop());
+    superInputEl._syncMirror = syncSuperRoleHighlight;
+    superInputEl.addEventListener("input", () => { refreshRoleMentionPop(); syncSuperRoleHighlight(); });
+    superInputEl.addEventListener("scroll", () => syncSuperRoleHighlightScroll(), { passive: true });
     superInputEl.addEventListener("click", () => refreshRoleMentionPop());
     superInputEl.addEventListener("keyup", (e) => {
       if (roleMentionState.open && ["ArrowUp", "ArrowDown", "Enter", "Tab", "Escape"].includes(e.key)) return;
       refreshRoleMentionPop();
     });
     superInputEl.addEventListener("blur", () => closeRoleMention());
+    window.addEventListener("resize", () => syncSuperRoleHighlight(), { passive: true });
     superInputEl.addEventListener("keydown", (e) => {
       if (!roleMentionState.open || !roleMentionState.items.length) return;
       if (e.isComposing || e.keyCode === 229) return;

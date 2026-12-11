@@ -33,7 +33,11 @@
   const sendKeys = (keys) => sendToPane("keys", { keys });
   const sendText = (text) => sendToPane("text", { text });
 
-  function grow(el) { el.style.height = "auto"; el.style.height = Math.min(el.scrollHeight, innerHeight * 0.4) + "px"; }
+  function grow(el) {
+    el.style.height = "auto";
+    el.style.height = Math.min(el.scrollHeight, innerHeight * 0.4) + "px";
+    if (typeof el._syncMirror === "function") el._syncMirror();
+  }
   // Files go to the machine where the agent runs, then their paths ride
   // along in the message (agents read images and files by path).
   function uploadFileToMachine(file, name, m) {
@@ -345,7 +349,34 @@
       + `<span class="lc-body"><span class="lc-title">${esc(lnk.title)}</span><span class="lc-host">${esc(lnk.host)}</span></span>`
       + `${LINK_ICONS.ext}</a>`;
   }
-  function formatUserProseWithLinks(rawBody, cardLinks) {
+  function applyRoleChipsToUserProse(str, hold) {
+    if (!str || !str.includes("@") || typeof findRoleMentionRanges !== "function") return str;
+    const codeRe = /```[\s\S]*?(?:```|$)|`[^`\n]+`/g;
+    let out = "";
+    let last = 0;
+    const transformPlain = (seg) => {
+      const ranges = findRoleMentionRanges(seg);
+      if (!ranges.length) return seg;
+      let res = "";
+      let cur = 0;
+      for (const r of ranges) {
+        if (r.start > cur) res += seg.slice(cur, r.start);
+        res += hold(`<span class="rm-chip">${esc(r.text)}</span>`);
+        cur = r.end;
+      }
+      if (cur < seg.length) res += seg.slice(cur);
+      return res;
+    };
+    let m;
+    while ((m = codeRe.exec(str)) !== null) {
+      if (m.index > last) out += transformPlain(str.slice(last, m.index));
+      out += m[0];
+      last = m.index + m[0].length;
+    }
+    if (last < str.length) out += transformPlain(str.slice(last));
+    return out;
+  }
+  function formatUserProseWithLinks(rawBody, cardLinks, opts = {}) {
     if (!rawBody) return "";
     const keptLines = [];
     for (const line of rawBody.split("\n")) {
@@ -384,6 +415,9 @@
         if (!p) return raw;
         return hold(`<a class="u-url-pill" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer" title="${esc(p.url)}">${LINK_ICONS[p.kind] || LINK_ICONS.web}<span>${esc(p.title)}</span>${LINK_ICONS.ext}</a>`) + tail;
       });
+    if (opts.highlightRoles) {
+      processed = applyRoleChipsToUserProse(processed, hold);
+    }
     processed = withImages(esc(processed));
     return processed.replace(/\u0002(\d+)\u0002/g, (_, idx) => tokens[+idx] || "");
   }
@@ -410,7 +444,7 @@
     }
   });
 
-  function userText(t, foldKey = "") {
+  function userText(t, foldKey = "", opts = {}) {
     let body = String(t || "");
     let attPaths = [];
     const attIdx = body.lastIndexOf("附件：\n");
@@ -442,7 +476,7 @@
         body = body.slice(0, refIdx).trimEnd();
       }
     }
-    const proseHTML = formatUserProseWithLinks(body, cardLinks);
+    const proseHTML = formatUserProseWithLinks(body, cardLinks, opts);
     const lineCount = body ? body.split("\n").length : 0;
     const isLongUser = Boolean(proseHTML && (body.length > 260 || lineCount > 6));
     const effKey = foldKey || `h:${body.length}:${body.slice(0, 24)}`;
