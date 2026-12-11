@@ -2448,4 +2448,246 @@ async function runP2FrontendTests() {
 
 await runP2FrontendTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index).");
+// 9. Task Deliverables Strip (multi-machine same-name preservation, same-machine dedup, zero-artifact non-render, click open/download params)
+async function runDeliverablesStripTests() {
+  const listeners = new Map();
+  const els = new Map();
+  const fileFetches = [];
+  const makeEl = (id = "") => {
+    const classes = new Set();
+    const el = {
+      id, hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false,
+      dataset: {}, style: { setProperty() {} },
+      classList: {
+        add(...cs) { for (const c of cs) classes.add(c); },
+        remove(...cs) { for (const c of cs) classes.delete(c); },
+        toggle(c, force) { const next = force === undefined ? !classes.has(c) : !!force; if (next) classes.add(c); else classes.delete(c); return next; },
+        contains: (c) => classes.has(c),
+      },
+      children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 0, clientHeight: 600, offsetWidth: 260,
+      selectedOptions: [],
+      addEventListener(ev, fn) {
+        const k = `${id}:${ev}`;
+        if (!listeners.has(k)) listeners.set(k, []);
+        listeners.get(k).push(fn);
+      },
+      removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+      setAttribute() {}, removeAttribute() {}, focus() {}, select() {}, click() {},
+      scrollTo() {},
+      getBoundingClientRect() { return { left: 0, top: 0, right: 900, bottom: 40, width: 80, height: 32 }; },
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      closest: () => null,
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+    };
+    el.parentElement = el;
+    el.parentNode = el;
+    return el;
+  };
+  const getEl = (s) => {
+    if (!els.has(s)) els.set(s, makeEl(s));
+    return els.get(s);
+  };
+  const now = new Date().toISOString();
+  const snap = {
+    router: { alive: true, status: "idle", kind: "codex", machine: "" },
+    entries: [
+      // Turn 1: worker with NO real file deliverables (only CLI flags, git URI, URL, /dev/null)
+      { id: "d-u1", role: "user", text: "跑个空检查", at: now },
+      { id: "d-sp0", role: "event", tone: "spawn", ref: "w_empty", text: "w_empty 启动：检查状态", at: now },
+      { id: "d-dn0", role: "event", tone: "done", ref: "w_empty", text: "w_empty 回报：执行 /usr/bin/python3 --out=/dev/null 见 https://example.com/a.pdf", at: now },
+      { id: "d-c1", role: "collie", text: "空检查完成，无产物。", at: now },
+      // Turn 2: Hub + Win workers producing same-named report.md + duplicate same-machine mentions + Win CSV/DOCX
+      { id: "d-u2", role: "user", text: "双端汇总报告", at: now },
+      { id: "d-sp1", role: "event", tone: "spawn", ref: "w_hub", text: "w_hub 启动：生成 Hub 报告", at: now },
+      { id: "d-dn1", role: "event", tone: "done", ref: "w_hub", text: "w_hub 回报：已写入 ~/proj/report.md", at: now },
+      { id: "d-sp2", role: "event", tone: "spawn", ref: "w_win", text: "w_win 启动：生成 Win 报告", at: now },
+      { id: "d-dn2", role: "event", tone: "done", ref: "w_win", text: "w_win 回报：见 [Win 报告](<C:/Users/26422/proj/report.md>) 与 `C:\\Users\\26422\\proj\\metrics.csv`", at: now },
+      { id: "d-c2", role: "collie", text: "双端报告已汇总完成。", at: now },
+    ],
+    pending: [],
+    workers: [
+      {
+        name: "w_empty", kind: "codex", machine: "", cwd: "/home/ubuntu/proj", status: "gone", ended: true,
+        artifacts: [{ name: "commit", uri: "git:deadbeef" }],
+        last_report: "运行 --flag=foo.txt 写入 /dev/null，参考 https://example.com/test.csv",
+      },
+      {
+        name: "w_hub", kind: "codex", machine: "", cwd: "/home/ubuntu/proj", status: "gone", ended: true,
+        artifacts: [{ name: "Hub 汇总", uri: "file:///home/ubuntu/proj/report.md" }],
+        last_report: "同步输出到 /home/ubuntu/proj/report.md 与 ~/proj/report.md",
+      },
+      {
+        name: "w_win", kind: "codex", machine: "win", cwd: "C:\\Users\\26422\\proj", status: "gone", ended: true,
+        artifacts: [{ uri: "report.md" }],
+        last_report: "同时产出 `C:\\Users\\26422\\proj\\metrics.csv` 和 C:\\Users\\26422\\proj\\deck.docx",
+      },
+    ],
+  };
+
+  const ctx = {
+    console,
+    setTimeout: (fn) => { Promise.resolve().then(fn); return 1; },
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    cancelAnimationFrame() {},
+    URL: class extends URL {
+      static createObjectURL() { return "blob:test-deliv"; }
+      static revokeObjectURL() {}
+    },
+    URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
+    innerWidth: 1280, innerHeight: 800, isSecureContext: true,
+    navigator: { platform: "Win32", clipboard: { writeText: async () => {} } },
+    localStorage: { getItem: () => null, setItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    location: {
+      href: "https://hub.example/#/collie",
+      origin: "https://hub.example",
+      pathname: "/",
+      search: "",
+      hash: "#/collie",
+      hostname: "hub.example",
+      protocol: "https:",
+      replace(h) { this.hash = h; },
+      reload() {},
+    },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    MutationObserver: class { observe() {} },
+    EventSource: class {
+      static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
+      constructor() { this.readyState = 1; }
+      addEventListener() {}
+      close() { this.readyState = 2; }
+    },
+    Event: class { constructor(t) { this.type = t; } },
+    dispatchEvent() {},
+    addEventListener() {},
+    document: {
+      hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null,
+      hasFocus: () => true,
+      getElementById: (id) => getEl("#" + id),
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      createElement: (t) => makeEl(t),
+      addEventListener() {},
+    },
+    fetch: async (u) => {
+      const url = String(u);
+      if (url.includes("/api/file?")) {
+        fileFetches.push(url);
+        return {
+          ok: true, status: 200,
+          headers: { get: (k) => k === "X-File-Kind" ? "markdown" : k === "X-File-Size" ? "12" : "" },
+          blob: async () => new Blob(["# hello"]),
+        };
+      }
+      if (url.includes("/api/super")) {
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => snap };
+      }
+      if (url.includes("/api/external")) {
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ sessions: [] }) };
+      }
+      return {
+        ok: true, status: 200, headers: { get: () => "" },
+        json: async () => ({
+          ok: true,
+          machines: [
+            { id: "", name: "Hub", os: "linux/amd64", home: "/home/ubuntu", local: true, online: true, agents: ["codex"] },
+            { id: "win", name: "Win", os: "windows", home: "C:\\Users\\26422", local: false, online: true, agents: ["codex"] },
+          ],
+          agents: [], shells: [], projects: [], sessions: [], hubs: [], results: [], session_meta: {},
+        }),
+      };
+    },
+  };
+  ctx.window = ctx;
+  ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+  vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+  vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+  vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+  const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
+  const appJS = '/* Collie */\n(() => {\n  "use strict";\n'
+    + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
+    + "})();\n";
+  vm.runInContext(appJS, ctx, { filename: "web/app.js" });
+  await new Promise((r) => setTimeout(r, 50));
+
+  const html = getEl("#super-thread").innerHTML;
+
+  // 9a. Zero-artifact turn must NOT render any .deliv-strip
+  const stripMatches = html.match(/<details class="deliv-strip"/g) || [];
+  assert.equal(stripMatches.length, 1, "Only the turn with real deliverables should render .deliv-strip (zero-artifact turn must render nothing)");
+  assert(!html.includes('deliv-strip" data-deliv-id="dlv-d-c1"'), "Zero-artifact turn d-c1 must not render a deliverables strip");
+  const stripStart = html.indexOf('<details class="deliv-strip"');
+  const stripEnd = html.indexOf("</details>", stripStart);
+  const stripHtml = html.slice(stripStart, stripEnd);
+  assert(!stripHtml.includes("deadbeef") && !stripHtml.includes("/dev/null") && !stripHtml.includes("foo.txt") && !stripHtml.includes("example.com"),
+    "CLI flags, /dev/null, URLs, and git URIs must not leak into deliverables");
+
+  // 9b. Collapsed by default, count = 4 (Hub report.md + Win report.md + Win metrics.csv + Win deck.docx)
+  assert(html.includes('<details class="deliv-strip" data-deliv-id="dlv-d-c2">'), "Deliverables strip must be collapsed by default (no open attribute)");
+  assert(html.includes('<span class="deliv-count">4</span>'), "Expected exactly 4 deduplicated deliverables (Hub report.md, Win report.md, Win metrics.csv, Win deck.docx)");
+  assert(html.includes('<span class="deliv-more">+2</span>'), "Collapsed preview should show 2 filename chips + +2 overflow counter");
+
+  // 9c. Multi-machine same-name preservation & same-machine dedup
+  const hubReportCount = (html.match(/data-deliv-open="\/home\/ubuntu\/proj\/report\.md" data-deliv-machine=""/g) || []).length;
+  const winReportCount = (html.match(/data-deliv-open="C:\\Users\\26422\\proj\\report\.md" data-deliv-machine="win"/g) || []).length;
+  assert.equal(hubReportCount, 1, "Hub report.md (mentioned 3 times as file://, abs, and ~/) must deduplicate to 1 item");
+  assert.equal(winReportCount, 1, "Win report.md (structured relative + Markdown link) must deduplicate to 1 item separately from Hub");
+  assert(html.includes('<span class="deliv-machine" title="来源机器：Hub">Hub</span>'), "Hub deliverable must carry Hub machine tag");
+  assert(html.includes('<span class="deliv-machine" title="来源机器：Win">Win</span>'), "Win deliverable must carry Win machine tag");
+
+  // 9d. Click preview on Win report.md -> routes to #/file?path=...&machine=win
+  const clickHandlers = listeners.get("#super-thread:click") || [];
+  const fireClick = (matchSel, node) => {
+    for (const fn of clickHandlers) {
+      fn({
+        preventDefault() {},
+        stopPropagation() {},
+        target: { closest: (s) => (s === matchSel ? node : null) },
+      });
+    }
+  };
+  fireClick("[data-deliv-preview]", { dataset: { delivPreview: "C:\\Users\\26422\\proj\\report.md", delivMachine: "win" } });
+  const winHash = new URL(ctx.location.hash.replace(/^#/, ""), "https://hub.example");
+  assert.equal(winHash.pathname, "/file", "Clicking preview on Win deliverable must open wide reader #/file");
+  assert.equal(winHash.searchParams.get("path"), "C:\\Users\\26422\\proj\\report.md", "Win preview hash must preserve exact path");
+  assert.equal(winHash.searchParams.get("machine"), "win", "Win preview hash must preserve machine=win");
+
+  // 9e. Click preview on Hub report.md -> openFile fetches Hub (/api/file without machine=win)
+  fileFetches.length = 0;
+  fireClick("[data-deliv-preview]", { dataset: { delivPreview: "/home/ubuntu/proj/report.md", delivMachine: "" } });
+  await new Promise((r) => setTimeout(r, 30));
+  assert(fileFetches.some((u) => u.includes("path=%2Fhome%2Fubuntu%2Fproj%2Freport.md") && !u.includes("machine=win")),
+    "Clicking preview on Hub deliverable must fetch from Hub first");
+
+  // 9f. Click non-previewable Win deck.docx row -> downloads from Win with machine=win&download=1
+  fileFetches.length = 0;
+  fireClick("[data-deliv-open]", {
+    dataset: { delivOpen: "C:\\Users\\26422\\proj\\deck.docx", delivMachine: "win" },
+    querySelector: () => null,
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert(fileFetches.some((u) => u.includes("deck.docx") && u.includes("machine=win") && u.includes("download=1")),
+    "Clicking non-previewable Win .docx deliverable must download directly from machine=win");
+
+  // 9g. Click download button on Hub report.md -> downloads from Hub ONLY (no machine=win)
+  fileFetches.length = 0;
+  fireClick("[data-deliv-dl]", {
+    dataset: { delivDl: "/home/ubuntu/proj/report.md", delivMachine: "" },
+    classList: { add() {}, remove() {} },
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert(fileFetches.some((u) => u.includes("path=%2Fhome%2Fubuntu%2Fproj%2Freport.md") && u.includes("download=1") && !u.includes("machine=win")),
+    "Clicking download on Hub deliverable must download directly from Hub");
+}
+
+await runDeliverablesStripTests();
+
+console.log("Frontend runtime smoke test passed (login + #/collie + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip).");

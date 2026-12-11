@@ -45,6 +45,127 @@
 .art-btn.busy { opacity: .5; pointer-events: none; }
 .art-btn svg { width: 14.5px; height: 14.5px; }
 
+/* ─── Collapsible Task Deliverables Strip (Alpine Slate, inline, zero-screen when empty) ─── */
+.deliv-strip {
+  margin: 6px 0 2px 41px;
+  max-width: calc(100% - 41px);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg-2) 52%, var(--surface));
+  min-width: 0;
+  box-sizing: border-box;
+  overflow: hidden;
+  transition: border-color .14s, background .14s;
+}
+.deliv-strip[open] {
+  background: var(--surface);
+  border-color: var(--line-2);
+}
+.deliv-sum {
+  display: flex; align-items: center; gap: 6px;
+  padding: 5.5px 10px;
+  list-style: none; cursor: pointer; user-select: none;
+  font-size: 12px; color: var(--fg-2);
+  min-width: 0; max-width: 100%; box-sizing: border-box;
+  transition: background .12s, color .12s;
+}
+.deliv-sum::-webkit-details-marker { display: none; }
+.deliv-sum:hover { background: var(--bg-2); color: var(--fg); }
+.deliv-chev {
+  width: 12px; height: 12px; flex: none;
+  fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round;
+  color: var(--fg-3); transition: transform .15s ease;
+}
+.deliv-strip[open] .deliv-chev { transform: rotate(90deg); }
+.deliv-ico {
+  width: 13px; height: 13px; flex: none;
+  fill: none; stroke: currentColor; stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round;
+  color: var(--signal);
+}
+.deliv-title { font-weight: 600; color: var(--fg); flex: none; white-space: nowrap; }
+.deliv-count {
+  flex: none; padding: 1px 6px; border-radius: 999px;
+  background: var(--signal-soft); color: var(--signal);
+  font: 650 11px/1.35 var(--mono); font-variant-numeric: tabular-nums;
+}
+.deliv-previews {
+  display: inline-flex; align-items: center; gap: 4px;
+  min-width: 0; flex: 1; overflow: hidden;
+}
+.deliv-chip {
+  min-width: 0; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  padding: 1.5px 6px; border-radius: 5px;
+  background: var(--surface); border: 1px solid var(--line);
+  font: 500 11px/1.35 var(--mono); color: var(--fg-3);
+}
+.deliv-more {
+  flex: none; font: 600 11px/1 var(--mono); color: var(--fg-3);
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.deliv-list {
+  border-top: 1px solid var(--line);
+  display: grid;
+  min-width: 0;
+}
+.deliv-item {
+  display: flex; align-items: center; gap: 8px;
+  padding: 6.5px 10px;
+  border-bottom: 1px solid var(--line);
+  cursor: pointer; min-width: 0; max-width: 100%; box-sizing: border-box;
+  transition: background .12s;
+}
+.deliv-item:last-child { border-bottom: 0; }
+.deliv-item:hover { background: color-mix(in srgb, var(--bg-2) 64%, var(--surface)); }
+.deliv-ext {
+  flex: none; min-width: 34px; height: 22px; padding: 0 5px; border-radius: 6px;
+  display: grid; place-items: center; font: 700 9.5px/1 var(--mono); letter-spacing: .02em;
+  background: var(--bg-3); color: var(--fg-2); border: 1px solid var(--line);
+}
+.deliv-ext.is-pdf { background: color-mix(in srgb, #ef4444 12%, var(--surface)); color: #dc2626; border-color: color-mix(in srgb, #ef4444 26%, transparent); }
+[data-theme="dark"] .deliv-ext.is-pdf { color: #f87171; }
+.deliv-ext.is-table { background: color-mix(in srgb, #10b981 13%, var(--surface)); color: #059669; border-color: color-mix(in srgb, #10b981 26%, transparent); }
+[data-theme="dark"] .deliv-ext.is-table { color: #34d399; }
+.deliv-ext.is-doc { background: var(--signal-soft); color: var(--signal); border-color: color-mix(in srgb, var(--signal) 26%, transparent); }
+.deliv-ext.is-slide { background: color-mix(in srgb, #f59e0b 14%, var(--surface)); color: #d97706; border-color: color-mix(in srgb, #f59e0b 28%, transparent); }
+[data-theme="dark"] .deliv-ext.is-slide { color: #fbbf24; }
+.deliv-ext.is-zip { background: color-mix(in srgb, #8b5cf6 13%, var(--surface)); color: #7c3aed; border-color: color-mix(in srgb, #8b5cf6 26%, transparent); }
+[data-theme="dark"] .deliv-ext.is-zip { color: #a78bfa; }
+.deliv-ext.is-code { background: color-mix(in srgb, #0ea5e9 12%, var(--surface)); color: #0284c7; border-color: color-mix(in srgb, #0ea5e9 26%, transparent); }
+[data-theme="dark"] .deliv-ext.is-code { color: #38bdf8; }
+.deliv-main { min-width: 0; flex: 1; display: grid; gap: 1px; }
+.deliv-name {
+  font-size: 12.5px; font-weight: 600; color: var(--fg);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.deliv-path {
+  font-size: 10.5px; color: var(--fg-3);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.deliv-machine {
+  flex: none; max-width: 72px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  padding: 2px 6.5px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--bg-2);
+  font: 550 10.5px/1.25 var(--sans); color: var(--fg-2);
+}
+.deliv-acts { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+.deliv-btn {
+  width: 26px; height: 26px; border-radius: 6px; border: 1px solid transparent;
+  background: transparent; color: var(--fg-3); display: grid; place-items: center; cursor: pointer;
+  transition: background .12s, color .12s, border-color .12s;
+}
+.deliv-btn:hover { background: var(--bg-2); color: var(--fg); border-color: var(--line); }
+.deliv-btn.busy { opacity: .5; pointer-events: none; }
+.deliv-btn svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+@media (max-width: 760px) {
+  .deliv-strip { margin-left: 0; max-width: 100%; }
+  .deliv-sum { padding: 5.5px 8px; gap: 5px; }
+  .deliv-chip { max-width: 112px; }
+  .deliv-item { padding: 6px 8px; gap: 6px; }
+  .deliv-ext { min-width: 30px; height: 20px; font-size: 9px; }
+  .deliv-machine { max-width: 56px; padding: 1.5px 5px; font-size: 10px; }
+  .deliv-btn { width: 24px; height: 24px; }
+}
+
 .fv-toolbar {
   display: flex; align-items: center; gap: 8px; padding: 8px 14px;
   border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--bg-2) 55%, var(--surface));

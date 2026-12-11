@@ -1,6 +1,7 @@
   // ───────────────────────────── Collie (super-agent) view
   let superSig = "";
   const expandedEvents = new Set();
+  const openDeliverables = new Set();
   const workerDetailCache = new Map(); // workerName -> full worker object
   const workerDetailState = new Map(); // workerName -> "loading" | "error"
   function resolveWorker(w) {
@@ -30,6 +31,253 @@
     } finally {
       if (view === "collie") renderSuper({ preservePos: true });
     }
+  }
+
+  // ───────────────────────────── Task Deliverables Strip (collapsible, zero-screen when empty)
+  const DELIV_DL_ONLY_EXTS = new Set([
+    "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+    "zip", "tar", "gz", "tgz", "7z", "rar",
+    "mp4", "mov", "webm", "m4v",
+  ]);
+  const DELIV_BADGE_META = {
+    pdf: { badge: "PDF", tone: "is-pdf", canPreview: true },
+    csv: { badge: "CSV", tone: "is-table", canPreview: true },
+    tsv: { badge: "TSV", tone: "is-table", canPreview: true },
+    xls: { badge: "XLS", tone: "is-table", canPreview: false },
+    xlsx: { badge: "XLSX", tone: "is-table", canPreview: false },
+    doc: { badge: "DOC", tone: "is-doc", canPreview: false },
+    docx: { badge: "DOCX", tone: "is-doc", canPreview: false },
+    ppt: { badge: "PPT", tone: "is-slide", canPreview: false },
+    pptx: { badge: "PPTX", tone: "is-slide", canPreview: false },
+    zip: { badge: "ZIP", tone: "is-zip", canPreview: false },
+    tar: { badge: "TAR", tone: "is-zip", canPreview: false },
+    gz: { badge: "GZ", tone: "is-zip", canPreview: false },
+    tgz: { badge: "TGZ", tone: "is-zip", canPreview: false },
+    "7z": { badge: "7Z", tone: "is-zip", canPreview: false },
+    rar: { badge: "RAR", tone: "is-zip", canPreview: false },
+    mp4: { badge: "MP4", tone: "is-zip", canPreview: false },
+    mov: { badge: "MOV", tone: "is-zip", canPreview: false },
+    webm: { badge: "WEBM", tone: "is-zip", canPreview: false },
+    m4v: { badge: "M4V", tone: "is-zip", canPreview: false },
+    tex: { badge: "TeX", tone: "is-code", canPreview: true },
+    bib: { badge: "BIB", tone: "is-code", canPreview: true },
+    ipynb: { badge: "IPYNB", tone: "is-code", canPreview: true },
+    html: { badge: "HTML", tone: "is-code", canPreview: true },
+    htm: { badge: "HTML", tone: "is-code", canPreview: true },
+    json: { badge: "JSON", tone: "is-code", canPreview: true },
+    md: { badge: "MD", tone: "is-doc", canPreview: true },
+    markdown: { badge: "MD", tone: "is-doc", canPreview: true },
+    png: { badge: "IMG", tone: "is-doc", canPreview: true },
+    jpg: { badge: "IMG", tone: "is-doc", canPreview: true },
+    jpeg: { badge: "IMG", tone: "is-doc", canPreview: true },
+    gif: { badge: "IMG", tone: "is-doc", canPreview: true },
+    webp: { badge: "IMG", tone: "is-doc", canPreview: true },
+    svg: { badge: "SVG", tone: "is-code", canPreview: true },
+  };
+  const DELIV_VALID_EXT_RE = /\.(?:[A-Za-z][A-Za-z0-9]{0,9}|7z)$/i;
+  const DELIV_SYS_PATH_RE = /^\/(?:dev|proc|sys|bin|sbin|usr\/bin|usr\/sbin|usr\/local\/bin)\//i;
+  const DELIV_INTERNAL_RE = /[\\\/]\.(?:claude|codex|collie|gemini)[\\\/]/i;
+  const DELIV_MD_ANGLE_RE = /!?\[[^\]\n]*\]\(<(?:file:\/\/\/?)?((?:~[\\/]|\/|[A-Za-z]:[\\/])[^>#\r\n]+)(?:#[^>\r\n]*)?>\)/gi;
+  const DELIV_MD_LINK_RE = /!?\[[^\]\n]*\]\((?:file:\/\/\/?)?((?:~[\\/]|\/|[A-Za-z]:[\\/])[^)\s"#]+)(?:#[^)\s"]*)?\)/gi;
+  const DELIV_IMG_TOKEN_RE = /\[image:((?:~[\\/]|\/|[A-Za-z]:[\\/])[^\]\r\n]+\.(?:png|jpe?g|gif|webp|svg|bmp))\]/gi;
+  const DELIV_ANGLE_RE = /(?<!\]\()<(?:file:\/\/\/?)?((?:~[\\/]|\/|[A-Za-z]:[\\/])[^>#\r\n]+\.(?:[A-Za-z][A-Za-z0-9]{0,9}|7z))(?:#[^>\r\n]*)?>/gi;
+  const DELIV_SPACED_RE = /(?:^|[\s(（"':：])((?:~[\\/]|\/(?:Users|home|root|tmp|var|opt|private)[\\/]|[A-Za-z]:[\\/])[^\r\n`"'<>|*?]+\.(?:pdf|docx?|xlsx?|pptx?|csv|tsv|zip|tar|tgz|gz|7z|rar|mp4|mov|webm|m4v))(?=$|[\s)）"'，。,;；])/gim;
+  const DELIV_BARE_RE = /(?:^|[\s(（：，、；>])((?:(?:~|\/)[\w.\-+@%~\u4e00-\u9fff\/\\]*|[A-Za-z]:[\\/][\w.\-+@%~\u4e00-\u9fff\/\\]*)[\\/][\w.\-+@%~\u4e00-\u9fff]+\.(?:[A-Za-z][A-Za-z0-9]{0,9}|7z))(?![\w\/\\])/g;
+
+  function delivExtOf(p) {
+    const clean = String(p || "").split(/[?#]/)[0].replace(/:\d+(?:[-:]\d+)?$/, "");
+    const dot = clean.lastIndexOf(".");
+    return dot >= 0 ? clean.slice(dot + 1).toLowerCase() : "";
+  }
+  function delivStripFileURI(raw) {
+    let s = String(raw || "").trim();
+    if (s.startsWith("<") && s.endsWith(">")) s = s.slice(1, -1).trim();
+    if (/^file:\/\//i.test(s)) {
+      s = s.replace(/^file:\/\/\/(?=[A-Za-z]:[\\/])/i, "").replace(/^file:\/\//i, "");
+      try { s = decodeURI(s); } catch {}
+    } else if (/%[0-9A-Fa-f]{2}/.test(s)) {
+      try { s = decodeURI(s); } catch {}
+    }
+    return s.replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:[-:]\d+)?)$/i, "").trim();
+  }
+  function delivValidFilePath(p, allowInternal = false) {
+    if (!p || p.length > 512) return false;
+    if (/^https?:\/\//i.test(p) || /^[A-Za-z][A-Za-z0-9+.-]{1,}:/.test(p)) return false;
+    if (p.startsWith("//") || /[\u0000-\u001F<>"'`*?;$&|()]/.test(p)) return false;
+    if (DELIV_SYS_PATH_RE.test(p)) return false;
+    if (!allowInternal && DELIV_INTERNAL_RE.test(p)) return false;
+    if (!DELIV_VALID_EXT_RE.test(p)) return false;
+    const stripped = p.replace(/^(?:~[\\/]|[A-Za-z]:[\\/]|\/)/, "");
+    const segs = stripped.split(/[\\/]/);
+    if (segs.some((seg) => !seg || seg === "." || /^\.{2,}$/.test(seg))) return false;
+    return true;
+  }
+  function delivResolveStructuredPath(raw, cwd = "") {
+    const s = delivStripFileURI(raw);
+    if (!s || /^[A-Za-z][A-Za-z0-9+.-]{1,}:/.test(s) || /^https?:\/\//i.test(s)) return "";
+    if (/^(?:~[\\/]|\/|[A-Za-z]:[\\/])/.test(s)) {
+      return delivValidFilePath(s, true) ? s : "";
+    }
+    if (s.startsWith("-") || /[\u0000-\u001F<>"'`*?;$&|()]/.test(s)) return "";
+    const rel = s.replace(/^(?:\.[\\/])+/, "");
+    if (!rel || !DELIV_VALID_EXT_RE.test(rel)) return "";
+    if (rel.split(/[\\/]/).some((seg) => !seg || seg === "." || /^\.{2,}$/.test(seg))) return "";
+    const base = String(cwd || "").trim().replace(/[\\/]+$/, "");
+    if (!base) return rel;
+    const sep = /^[A-Za-z]:[\\/]/.test(base) ? "\\" : "/";
+    const joined = base + sep + rel.replace(/[\\/]/g, sep);
+    return delivValidFilePath(joined, true) ? joined : "";
+  }
+  function delivParseInlineCode(raw) {
+    const s = delivStripFileURI(raw);
+    if (!s || !/^(?:~[\\/]|\/|[A-Za-z]:[\\/])/.test(s)) return "";
+    const isWin = /^[A-Za-z]:[\\/]/.test(s);
+    if (!isWin && /\s/.test(s) && !s.startsWith("~/") && !s.startsWith("/Users/") && !s.startsWith("/home/") && !s.startsWith("/tmp/")) return "";
+    return delivValidFilePath(s, false) ? s : "";
+  }
+  function extractDeliverablePathsFromText(text) {
+    if (!text) return [];
+    const stripped = String(text).replace(/```[\s\S]*?(```|$)/g, " ");
+    const hits = [];
+    const push = (raw, allowInternal = false) => {
+      const p = delivStripFileURI(raw);
+      if (delivValidFilePath(p, allowInternal)) hits.push(p);
+    };
+    for (const m of stripped.matchAll(DELIV_MD_ANGLE_RE)) push(m[1], false);
+    for (const m of stripped.matchAll(DELIV_MD_LINK_RE)) push(m[1], false);
+    for (const m of stripped.matchAll(DELIV_IMG_TOKEN_RE)) push(m[1], true);
+    for (const m of stripped.matchAll(/`([^`\n]+)`/g)) {
+      const p = delivParseInlineCode(m[1]);
+      if (p) hits.push(p);
+    }
+    const noLinks = stripped
+      .replace(/!?\[[^\]\n]*\]\(<[^>\r\n]+>\)/g, " ")
+      .replace(/!?\[[^\]\n]*\]\([^)\n]+\)/g, " ")
+      .replace(/`[^`\n]+`/g, " ");
+    for (const m of noLinks.matchAll(DELIV_ANGLE_RE)) push(m[1], false);
+    for (const m of noLinks.matchAll(DELIV_SPACED_RE)) push(m[1], false);
+    for (const m of noLinks.matchAll(DELIV_BARE_RE)) push(m[1], false);
+    return hits;
+  }
+  function deliverableMachineObj(machineId) {
+    const id = String(machineId || "").trim();
+    return (state.machines || []).find((m) => (m.local ? "" : m.id) === id || m.id === id) || null;
+  }
+  function deliverableMachineLabel(machineId) {
+    const id = String(machineId || "").trim();
+    const m = deliverableMachineObj(id);
+    if (m?.name) return m.name;
+    return id || "Hub";
+  }
+  function normDeliverableKey(machine, path) {
+    const mId = String(machine || "").trim();
+    const mObj = deliverableMachineObj(mId);
+    let norm = tilde(delivStripFileURI(path), mObj?.home);
+    norm = norm.replace(/\\/g, "/").replace(/\/+/g, "/").replace(/\/\.\//g, "/").replace(/\/$/, "");
+    if (/^[A-Za-z]:\//.test(norm) || /^windows/i.test(mObj?.os || "")) {
+      norm = norm.toLowerCase();
+    }
+    return `${mId}\0${norm}`;
+  }
+  function collectWorkerDeliverables(workerNames, reportEvents = []) {
+    const names = [...new Set((workerNames || []).filter((n) => n && n !== ROUTER && !n.startsWith("h:")))];
+    if (!names.length) return [];
+    const seen = new Set();
+    const out = [];
+    const addItem = (rawPath, machine, label = "") => {
+      if (!rawPath || out.length >= 24) return;
+      const mId = String(machine || "").trim();
+      const key = normDeliverableKey(mId, rawPath);
+      if (seen.has(key)) return;
+      seen.add(key);
+      const ext = delivExtOf(rawPath);
+      const isVid = Boolean(window.CollieArtifacts?.isVideoPath?.(rawPath));
+      const baseMeta = DELIV_BADGE_META[ext] || {
+        badge: (ext || "FILE").slice(0, 5).toUpperCase(),
+        tone: "is-code",
+        canPreview: !isVid && !DELIV_DL_ONLY_EXTS.has(ext),
+      };
+      const mObj = deliverableMachineObj(mId);
+      const fname = rawPath.split(/[\\/]/).pop() || rawPath;
+      out.push({
+        path: rawPath,
+        machine: mId,
+        machineLabel: deliverableMachineLabel(mId),
+        name: (label && label.trim() && label.trim() !== rawPath) ? label.trim() : fname,
+        fname,
+        shortPath: tilde(rawPath, mObj?.home),
+        ext,
+        meta: baseMeta,
+        canPreview: Boolean(baseMeta.canPreview && !isVid && !DELIV_DL_ONLY_EXTS.has(ext)),
+      });
+    };
+    for (const name of names) {
+      const rawW = (sup.workers || []).find((x) => x.name === name);
+      const w = resolveWorker(rawW);
+      const defMachine = String(w?.machine || "");
+      const cwd = w?.cwd || "";
+      if (Array.isArray(w?.artifacts)) {
+        for (const a of w.artifacts) {
+          const isStr = typeof a === "string";
+          const rawUri = isStr ? a : (a?.uri || a?.path || "");
+          const resolved = delivResolveStructuredPath(rawUri, cwd);
+          if (!resolved) continue;
+          const itemMachine = !isStr && a?.machine != null ? String(a.machine) : defMachine;
+          addItem(resolved, itemMachine, isStr ? "" : (a?.name || ""));
+        }
+      }
+      if (w?.last_report) {
+        for (const p of extractDeliverablePathsFromText(w.last_report)) {
+          addItem(p, defMachine);
+        }
+      }
+      for (const ev of reportEvents) {
+        if (ev?.ref !== name || !ev.text) continue;
+        for (const p of extractDeliverablePathsFromText(ev.text)) {
+          addItem(p, defMachine);
+        }
+      }
+    }
+    return out;
+  }
+  function renderDeliverablesStrip(stripId, items) {
+    if (!items || !items.length) return "";
+    const isOpen = openDeliverables.has(stripId);
+    const chevSvg = `<svg class="deliv-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>`;
+    const fileIco = `<svg class="deliv-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`;
+    const eyeIco = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.8"/></svg>`;
+    const dlIco = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0l-4-4m4 4l4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>`;
+    const previewChips = items.slice(0, 2).map((it) => `<span class="deliv-chip">${esc(it.fname)}</span>`).join("")
+      + (items.length > 2 ? `<span class="deliv-more">+${items.length - 2}</span>` : "");
+    const rowsHtml = items.map((it) => `<div class="deliv-item" data-deliv-open="${esc(it.path)}" data-deliv-machine="${esc(it.machine)}" title="${esc(it.machineLabel + " · " + it.shortPath)}">`
+      + `<span class="deliv-ext ${esc(it.meta.tone)}">${esc(it.meta.badge)}</span>`
+      + `<span class="deliv-main"><span class="deliv-name">${esc(it.name)}</span><span class="deliv-path mono">${esc(it.shortPath)}</span></span>`
+      + `<span class="deliv-machine" title="来源机器：${esc(it.machineLabel)}">${esc(it.machineLabel)}</span>`
+      + `<span class="deliv-acts">`
+      + (it.canPreview ? `<button type="button" class="deliv-btn" data-deliv-preview="${esc(it.path)}" data-deliv-machine="${esc(it.machine)}" title="在线预览" aria-label="在线预览">${eyeIco}</button>` : "")
+      + `<button type="button" class="deliv-btn" data-deliv-dl="${esc(it.path)}" data-deliv-machine="${esc(it.machine)}" title="下载到本地" aria-label="下载到本地">${dlIco}</button>`
+      + `</span></div>`).join("");
+    return `<details class="deliv-strip" data-deliv-id="${esc(stripId)}"${isOpen ? " open" : ""}>`
+      + `<summary class="deliv-sum">${chevSvg}${fileIco}<span class="deliv-title">交付物</span><span class="deliv-count">${items.length}</span><span class="deliv-previews">${previewChips}</span></summary>`
+      + `<div class="deliv-list">${rowsHtml}</div></details>`;
+  }
+  function openDeliverable(path, machine, triggerEl = null, forceDownload = false) {
+    if (!path) return;
+    const ext = artifactUI?.extOf ? artifactUI.extOf(path) : delivExtOf(path);
+    const isVid = Boolean(window.CollieArtifacts?.isVideoPath?.(path));
+    const canPreview = !isVid && !DELIV_DL_ONLY_EXTS.has(ext);
+    const knownMachine = machine === undefined || machine === null ? undefined : String(machine);
+    if (forceDownload || !canPreview) {
+      if (artifactUI?.downloadArtifact) {
+        artifactUI.downloadArtifact(path, knownMachine, triggerEl);
+      }
+      return;
+    }
+    if (knownMachine) {
+      location.hash = wideFileHash(path, knownMachine);
+      return;
+    }
+    openFile(path, triggerEl);
   }
   const superMdCache = new Map();
   const superUserCache = new Map();
@@ -1074,13 +1322,19 @@
         return `<a class="re${isExcerpt ? " is-excerpt" : ""}" ${attr} title="${esc(qText)}"><span class="re-who">${esc(q.who)}</span>${esc(display)}</a>`;
       };
       const EV_BADGE = { spawn: "派出", done: "回报", blocked: "待确认", error: "异常" };
-      // Sync user-expanded collie-proc drawers currently in DOM before rebuilding
+      // Sync user-expanded collie-proc drawers & deliverables strips currently in DOM before rebuilding
       if (box.querySelectorAll) {
         for (const d of box.querySelectorAll("details.collie-proc")) {
           const pid = d.dataset?.procId;
           if (!pid) continue;
           if (d.open) openSuperProcs.add(pid);
           else openSuperProcs.delete(pid);
+        }
+        for (const d of box.querySelectorAll("details.deliv-strip")) {
+          const did = d.dataset?.delivId;
+          if (!did) continue;
+          if (d.open) openDeliverables.add(did);
+          else openDeliverables.delete(did);
         }
       }
 
@@ -1259,10 +1513,29 @@
         prev = "event";
       };
 
+      const emitDeliverablesForProc = (procItems, anchorId) => {
+        if (!procItems.length) return;
+        const workerNames = [];
+        const reportEvents = [];
+        for (const it of procItems) {
+          const ev = it.e;
+          if (ev.role !== "event" || !ev.ref || ev.ref === ROUTER || ev.ref.startsWith("h:") || ev.ref.startsWith("x:") || ev.ref.startsWith("p:")) continue;
+          workerNames.push(ev.ref);
+          if (ev.tone === "done" || ev.tone === "blocked") reportEvents.push(ev);
+        }
+        if (!workerNames.length) return;
+        const items = collectWorkerDeliverables(workerNames, reportEvents);
+        if (!items.length) return;
+        const stripId = "dlv-" + (anchorId || procItems[0].e.id || procItems[0].ei);
+        pushChunk(`deliv:${stripId}`, renderDeliverablesStrip(stripId, items));
+      };
+
       const flushUnanchoredProc = (procBuf, isLiveTail) => {
         if (!procBuf.length) return;
+        const snapshot = procBuf.slice();
         if (isLiveTail || !prefs.fold()) {
           for (const it of procBuf) emitRawItem(it);
+          emitDeliverablesForProc(snapshot, snapshot[snapshot.length - 1]?.e?.id || snapshot[0]?.ei);
           procBuf.length = 0;
           return;
         }
@@ -1272,17 +1545,25 @@
         const hasCollieText = procBuf.some((x) => x.e.role === "collie");
         if (!hasCollieText) {
           emitProcDrawer(procBuf, null);
+          emitDeliverablesForProc(snapshot, snapshot[0]?.e?.id || snapshot[0]?.ei);
         } else {
           let evBuf = [];
           for (const it of procBuf) {
             if (it.e.role === "event") {
               evBuf.push(it);
             } else {
-              if (evBuf.length) { emitProcDrawer(evBuf, it); evBuf = []; }
+              if (evBuf.length) {
+                emitProcDrawer(evBuf, it);
+                emitDeliverablesForProc(evBuf, evBuf[0]?.e?.id || evBuf[0]?.ei);
+                evBuf = [];
+              }
               emitRawItem(it);
             }
           }
-          if (evBuf.length) emitProcDrawer(evBuf, null);
+          if (evBuf.length) {
+            emitProcDrawer(evBuf, null);
+            emitDeliverablesForProc(evBuf, evBuf[0]?.e?.id || evBuf[0]?.ei);
+          }
         }
         procBuf.length = 0;
       };
@@ -1353,6 +1634,9 @@
           }
           for (const fm of formalItems) {
             emitRawItem(fm);
+          }
+          if (combinedProc.length) {
+            emitDeliverablesForProc(combinedProc, formalItems[0]?.e?.id || combinedProc[0]?.e?.id || combinedProc[0]?.ei);
           }
           vi = look;
           continue;
@@ -1552,6 +1836,26 @@
       e.preventDefault();
       e.stopPropagation();
       loadWorkerDetail(workerRetry.dataset.workerRetry);
+      return;
+    }
+    const delivDl = e.target.closest("[data-deliv-dl]");
+    if (delivDl) {
+      e.preventDefault();
+      e.stopPropagation();
+      openDeliverable(delivDl.dataset.delivDl, delivDl.dataset.delivMachine, delivDl, true);
+      return;
+    }
+    const delivPrev = e.target.closest("[data-deliv-preview]");
+    if (delivPrev) {
+      e.preventDefault();
+      e.stopPropagation();
+      openDeliverable(delivPrev.dataset.delivPreview, delivPrev.dataset.delivMachine, delivPrev, false);
+      return;
+    }
+    const delivRow = e.target.closest("[data-deliv-open]");
+    if (delivRow) {
+      e.preventDefault();
+      openDeliverable(delivRow.dataset.delivOpen, delivRow.dataset.delivMachine, delivRow.querySelector("[data-deliv-dl]"), false);
       return;
     }
     const evToggle = e.target.closest(".ev-toggle[data-ev-toggle]");
@@ -2046,7 +2350,7 @@
   });
 
   // Lightweight text-selection quote trigger (desktop floating capsule + touch composer strip)
-  const SEL_QUOTE_IGNORE = ".re, .msg-acts, .reply-opts, .decision-wrap, .reply-receipt, .artifact-cards, button, input, textarea, select";
+  const SEL_QUOTE_IGNORE = ".re, .msg-acts, .reply-opts, .decision-wrap, .reply-receipt, .artifact-cards, .deliv-strip, button, input, textarea, select";
   let pendingSelQuote = null; // { entryId, text }
   let selQuoteTimer = 0;
   const isTouchSelectionMode = () => {
