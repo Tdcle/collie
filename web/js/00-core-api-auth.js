@@ -373,7 +373,7 @@
     state = mergedState();
     renderSide();
   }
-  let sup = { router: { status: "asleep" }, entries: [], workers: [], queued: 0 };
+  let sup = { router: { status: "asleep" }, entries: [], workers: [], roles: [], queued: 0 };
   let prevStatus = new Map();
   let view = null;     // "collie" | "auto" | "pane" | null
   let current = null;  // pane id when view === "pane"
@@ -472,7 +472,10 @@
       if (!touchSSE()) return;
       sup = normSup(JSON.parse(e.data));
       renderSide();
-      if (view === "collie") renderSuper();
+      if (view === "collie") {
+        renderSuper();
+        if (typeof refreshRoleMentionPop === "function") refreshRoleMentionPop();
+      }
     });
     ev.addEventListener("state", (e) => {
       if (!touchSSE()) return;
@@ -624,7 +627,7 @@
 
   function normSup(s) {
     s.hasPending = Array.isArray(s.pending);
-    s.entries ||= []; s.workers ||= []; s.pending ||= []; s.router ||= { status: "asleep" };
+    s.entries ||= []; s.workers ||= []; s.pending ||= []; s.roles = Array.isArray(s.roles) ? s.roles : []; s.router ||= { status: "asleep" };
     return s;
   }
   const isWorker = (name) => sup.workers.some((w) => w.name === name && !w.ended);

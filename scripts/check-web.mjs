@@ -3464,7 +3464,41 @@ async function runRoleProfilesTests() {
     await new Promise((r) => setTimeout(r, 40));
   };
 
-  // 11a. Existing role profiles render inside settings page
+  // 11a. Existing role profiles render inside settings page & obsolete watchdog card is removed
+  const settingsBodyHtml = getEl("#panel-body").innerHTML;
+  assert(!settingsBodyHtml.includes("执行策略与看门狗"), "Settings should not render obsolete 执行策略与看门狗 card");
+  assert(!settingsBodyHtml.includes('name="reply_chars"') && !settingsBodyHtml.includes('name="stall_minutes"') && !settingsBodyHtml.includes('name="bypass"') && !settingsBodyHtml.includes('name="paused"'),
+    "Settings should not render reply_chars/stall_minutes/bypass/paused controls");
+  assert(settingsBodyHtml.includes("Collie 协调大脑") && settingsBodyHtml.includes("默认派活偏好") && settingsBodyHtml.includes("记忆轮转与夜间整理") && settingsBodyHtml.includes("外部消息通知"),
+    "Settings should preserve core sections after removing watchdog card");
+
+  // Submitting #settings-form should not require or send watchdog/execution fields
+  savedPayloads.length = 0;
+  const settingsForm = {
+    id: "settings-form",
+    classList: { contains: () => false },
+    router_machine: { value: "" },
+    router_kind: { value: "codex" },
+    router_args: { value: "" },
+    router_model: { value: "gpt-5.4" },
+    router_effort: { value: "medium" },
+    worker_kind: { value: "codex" },
+    worker_cwd: { value: "~" },
+    worker_model: { value: "gpt-5.4" },
+    worker_effort: { value: "medium" },
+    worker_machine: { value: "wlc" },
+    rotate_pct: { value: "60" },
+    dream_at: { value: "04:00" },
+    notify_webhook: { value: "" },
+    notify_lark: { checked: false },
+    notify_level: { value: "normal" },
+  };
+  await firePanelSubmit(settingsForm);
+  assert.equal(savedPayloads.length, 1, "Submitting #settings-form should POST /api/super/settings");
+  for (const k of ["reply_chars", "stall_minutes", "ask_permissions", "paused"]) {
+    assert(!(k in savedPayloads[0].settings), `Settings submit payload must omit removed field ${k}`);
+  }
+
   assert(roleSecHtml.includes("身份卡") && roleSecHtml.includes("新增身份卡"), "Settings should render 身份卡 header and add button");
   assert(roleSecHtml.includes("前端") && roleSecHtml.includes("Win") && roleSecHtml.includes("Codex") && roleSecHtml.includes("gpt-5.4") && roleSecHtml.includes("思考 高") && roleSecHtml.includes("负责 UI 与样式"),
     "First role card should render name, machine Win, kind, model, effort, and note");
@@ -3569,4 +3603,250 @@ async function runRoleProfilesTests() {
 
 await runRoleProfilesTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + top-right notebook v2 + #/settings role profiles + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip).");
+// 12. Main chat composer `@` role mention autocomplete tests
+async function runRoleMentionAutocompleteTests() {
+  const listeners = new Map();
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const els = new Map();
+  let sseSuperHandler = null;
+  let sayPostCount = 0;
+
+  const makeEl = (id = "") => {
+    const el = {
+      id, hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false, disabled: false,
+      selectionStart: 0, selectionEnd: 0,
+      dataset: {}, style: { setProperty() {} },
+      classList: {
+        _set: new Set(),
+        add(...cs) { cs.forEach((c) => this._set.add(c)); },
+        remove(...cs) { cs.forEach((c) => this._set.delete(c)); },
+        toggle(c, f) { if (f === undefined) { if (this._set.has(c)) this._set.delete(c); else this._set.add(c); } else if (f) this._set.add(c); else this._set.delete(c); },
+        contains(c) { return this._set.has(c); },
+      },
+      children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 40, clientHeight: 600, offsetWidth: 420,
+      selectedOptions: [],
+      addEventListener(ev, fn) {
+        const k = `${id}:${ev}`;
+        if (!listeners.has(k)) listeners.set(k, []);
+        listeners.get(k).push(fn);
+      },
+      removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+      setAttribute() {}, removeAttribute() {}, focus() {}, select() {}, click() {},
+      setSelectionRange(s, e) { this.selectionStart = s; this.selectionEnd = e; },
+      scrollTo() {}, scrollIntoView() {},
+      getBoundingClientRect() { return { left: 0, top: 0, right: 900, bottom: 40, width: 420, height: 32 }; },
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      closest: () => null,
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+    };
+    el.parentElement = el;
+    el.parentNode = el;
+    return el;
+  };
+  const getEl = (s) => {
+    if (!els.has(s)) els.set(s, makeEl(s));
+    return els.get(s);
+  };
+
+  const initialRoles = [
+    { name: "前端视觉", note: "前端视觉设计与切图", machine: "wlc", kind: "agy", model: "gemini-2.5-pro", effort: "medium" },
+    { name: "前端", note: "负责 UI 与交互实现", machine: "wlc", kind: "codex", model: "gpt-5.4", effort: "high" },
+    { name: "后端", note: "Go 服务与单测", machine: "hub", kind: "pi", model: "pi-deep", effort: "high" },
+  ];
+
+  const ctx = {
+    console,
+    setTimeout: (fn) => { Promise.resolve().then(fn); return 1; },
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    cancelAnimationFrame() {},
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
+    innerWidth: 1440, innerHeight: 900, isSecureContext: true,
+    navigator: { platform: "MacIntel", clipboard: { writeText: async () => {} } },
+    localStorage: { getItem: () => null, setItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {} },
+    location: {
+      href: "https://hub.example/#/collie",
+      origin: "https://hub.example",
+      pathname: "/",
+      search: "",
+      hash: "#/collie",
+      hostname: "hub.example",
+      protocol: "https:",
+      replace(h) { this.hash = h; },
+      reload() {},
+    },
+    history: { state: null, replaceState(s, _t, h) { this.state = s; if (h) ctx.location.hash = h; } },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    MutationObserver: class { observe() {} },
+    EventSource: class {
+      static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
+      constructor() { this.readyState = 1; }
+      addEventListener(ev, fn) { if (ev === "super") sseSuperHandler = fn; }
+      close() { this.readyState = 2; }
+    },
+    Event: class { constructor(t) { this.type = t; } },
+    dispatchEvent() {},
+    addEventListener(ev, fn) {
+      if (!winListeners.has(ev)) winListeners.set(ev, []);
+      winListeners.get(ev).push(fn);
+    },
+    document: {
+      hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null,
+      hasFocus: () => true,
+      getElementById: (id) => getEl("#" + id),
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      createElement: (t) => makeEl(t),
+      addEventListener(ev, fn) {
+        if (!docListeners.has(ev)) docListeners.set(ev, []);
+        docListeners.get(ev).push(fn);
+      },
+    },
+    fetch: async (u, opts = {}) => {
+      const url = String(u);
+      const method = (opts.method || "GET").toUpperCase();
+      if (url.includes("/api/session")) {
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true }) };
+      }
+      if (url.includes("/api/super/say") && method === "POST") {
+        sayPostCount++;
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ entry: "e-say-1" }) };
+      }
+      if (url.includes("/api/super")) {
+        return {
+          ok: true, status: 200, headers: { get: () => "" },
+          json: async () => ({ router: { alive: true, status: "idle", kind: "codex" }, entries: [], workers: [], pending: [], roles: initialRoles }),
+        };
+      }
+      if (url.includes("/api/external")) {
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ sessions: [] }) };
+      }
+      return {
+        ok: true, status: 200, headers: { get: () => "" },
+        json: async () => ({
+          ok: true,
+          machines: [
+            { id: "", name: "Hub", os: "linux/amd64", home: "/home/ubuntu", local: true, online: true, agents: ["codex", "agy", "pi"] },
+            { id: "wlc", name: "Win", os: "windows", home: "C:\\Users\\26422", local: false, online: true, agents: ["codex", "agy", "pi"] },
+          ],
+          agents: [], shells: [], projects: [], sessions: [], hubs: [], results: [], session_meta: {},
+        }),
+      };
+    },
+  };
+  ctx.window = ctx;
+  ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+  vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+  vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+  vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+  const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
+  const appJS = '/* Collie */\n(() => {\n  "use strict";\n'
+    + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
+    + "})();\n";
+  vm.runInContext(appJS, ctx, { filename: "web/app.js" });
+  await new Promise((r) => setTimeout(r, 80));
+
+  const input = getEl("#super-input");
+  const pop = getEl("#role-mention-pop");
+  const fireInput = (val, pos = val.length) => {
+    input.value = val;
+    input.selectionStart = pos;
+    input.selectionEnd = pos;
+    for (const fn of (listeners.get("#super-input:input") || [])) fn({ target: input });
+  };
+  const fireKeydown = (key, extra = {}) => {
+    let stopped = false;
+    const ev = {
+      key,
+      shiftKey: false,
+      metaKey: false,
+      ctrlKey: false,
+      isComposing: false,
+      keyCode: 0,
+      defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; },
+      stopImmediatePropagation() { stopped = true; },
+      ...extra,
+    };
+    for (const fn of (listeners.get("#super-input:keydown") || [])) {
+      fn(ev);
+      if (stopped) break;
+    }
+    return { ev, stopped };
+  };
+
+  // 12a. Typing `让@前` pops up filtered role mention list (Chinese prefix allowed)
+  fireInput("让@前");
+  assert.equal(pop.hidden, false, "Typing 让@前 should open #role-mention-pop");
+  assert(pop.innerHTML.includes("@前端视觉") && pop.innerHTML.includes("Antigravity · Win") && pop.innerHTML.includes("前端视觉设计与切图"),
+    "First match should display @前端视觉, Antigravity · Win, and note");
+  assert(pop.innerHTML.includes("@前端") && pop.innerHTML.includes("Codex · Win"),
+    "Second match should display @前端 and Codex · Win");
+  assert(!pop.innerHTML.includes("@后端"), "Unmatched role @后端 should be filtered out");
+
+  // 12b. ArrowDown + Enter selects `@前端` -> replaces with `让@前端 `, closes menu, does NOT send message
+  const downRes = fireKeydown("ArrowDown");
+  assert.equal(downRes.ev.defaultPrevented, true, "ArrowDown should preventDefault");
+  assert(pop.innerHTML.includes('class="rm-item is-active" role="option" aria-selected="true" data-role-idx="1"'),
+    "ArrowDown should highlight index 1 (@前端)");
+  const enterRes = fireKeydown("Enter");
+  assert.equal(enterRes.ev.defaultPrevented, true, "Enter on open mention menu must preventDefault");
+  assert.equal(enterRes.stopped, true, "Enter on open mention menu must stopImmediatePropagation");
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(input.value, "让@前端 ", "Enter should replace @前 with @前端 and trailing space");
+  assert.equal(input.selectionStart, "让@前端 ".length, "Cursor should sit right after trailing space");
+  assert.equal(pop.hidden, true, "Mention menu should close after completion");
+  assert.equal(sayPostCount, 0, "Completing mention with Enter must NOT trigger /api/super/say");
+
+  // 12c. Email `test@example.com` must NOT open mention menu
+  fireInput("test@example.com");
+  assert.equal(pop.hidden, true, "Email test@example.com should not trigger role mention menu");
+
+  // 12d. Tab & click completion + Esc / trailing space close
+  fireInput("@后");
+  assert.equal(pop.hidden, false, "Typing @后 should open mention menu");
+  const escRes = fireKeydown("Escape");
+  assert.equal(escRes.ev.defaultPrevented, true);
+  assert.equal(pop.hidden, true, "Escape should close mention menu");
+
+  fireInput("@后");
+  assert.equal(pop.hidden, false);
+  const tabRes = fireKeydown("Tab");
+  assert.equal(tabRes.ev.defaultPrevented, true);
+  assert.equal(input.value, "@后端 ", "Tab should complete @后端 ");
+  assert.equal(pop.hidden, true);
+  assert.equal(sayPostCount, 0, "Tab completion must not send message");
+
+  // Clicking an option completes it
+  fireInput("请@前");
+  assert.equal(pop.hidden, false);
+  for (const fn of (listeners.get("#role-mention-pop:click") || [])) {
+    fn({
+      preventDefault() {},
+      stopPropagation() {},
+      target: { closest: (s) => (s === "[data-role-idx]" ? { dataset: { roleIdx: "1" } } : null) },
+    });
+  }
+  assert.equal(input.value, "请@前端 ", "Clicking mention option should complete @前端 ");
+  assert.equal(pop.hidden, true);
+
+  // 12e. When sup.roles becomes empty (via SSE super push), `@` stays silent
+  assert(typeof sseSuperHandler === "function", "SSE super listener should be registered");
+  sseSuperHandler({ data: JSON.stringify({ router: { alive: true, status: "idle", kind: "codex" }, entries: [], workers: [], pending: [], roles: [] }) });
+  fireInput("@");
+  assert.equal(pop.hidden, true, "When sup.roles is empty, @ should not open mention menu");
+  fireInput("@前");
+  assert.equal(pop.hidden, true, "When sup.roles is empty, @前 should not open mention menu");
+}
+
+await runRoleMentionAutocompleteTests();
+
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip).");

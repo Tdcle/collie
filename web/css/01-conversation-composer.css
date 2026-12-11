@@ -1305,10 +1305,46 @@ a.event:hover, .event.expandable:hover { background: var(--bg-2); border-color: 
   .pending-item .pending-x { width: 32px; height: 32px; }
 }
 .cbox {
+  position: relative;
   display: flex; flex-direction: column; min-width: 0;
   border: 1px solid var(--line-2); border-radius: 18px; background: var(--surface);
   box-shadow: var(--shadow);
   transition: border-color .16s, box-shadow .16s;
+}
+#super-composer:has(#role-mention-pop:not([hidden])) .super-jump { opacity: 0; pointer-events: none; }
+.role-mention-pop {
+  position: absolute; left: 0; right: 0; bottom: calc(100% + 6px); z-index: 30;
+  max-width: 100%; box-sizing: border-box;
+  max-height: min(240px, 42vh); overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
+  padding: 4px; border-radius: 13px;
+  border: 1px solid var(--line-2); background: var(--surface); box-shadow: var(--shadow-lg);
+  animation: pending-up .12s ease-out;
+}
+.role-mention-pop[hidden] { display: none !important; }
+.rm-item {
+  width: 100%; display: flex; flex-direction: column; gap: 2px; min-width: 0;
+  padding: 8px 10px; border: 0; border-radius: 9px; background: transparent;
+  text-align: left; color: var(--fg); cursor: pointer;
+  transition: background .1s;
+}
+.rm-item:hover { background: var(--bg-2); }
+.rm-item.is-active { background: var(--signal-soft); }
+.rm-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; width: 100%; }
+.rm-name {
+  font-size: 13px; font-weight: 650; color: var(--fg);
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.rm-item.is-active .rm-name { color: var(--signal); }
+.rm-meta {
+  flex: none; max-width: 55%; font-size: 11.5px; color: var(--fg-3);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.rm-note {
+  font-size: 12px; line-height: 1.4; color: var(--fg-3);
+  min-width: 0; width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+@media (pointer: coarse) {
+  .rm-item { padding: 10px 11px; }
 }
 .cbox:focus-within {
   border-color: color-mix(in srgb, var(--signal) 55%, var(--line-2));

@@ -608,6 +608,7 @@
 
     input.addEventListener("input", () => { grow(input); syncComposerBtn(form); });
     input.addEventListener("keydown", (e) => {
+      if (e.defaultPrevented) return;
       if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return;
       const mod = e.metaKey || e.ctrlKey;
       // "mod": Enter makes a new line and ⌘/Ctrl+Enter sends.

@@ -2685,7 +2685,175 @@
     if (ev.key === "Escape" && pendingOpen) { pendingOpen = false; renderPendingBar(); }
   });
 
+  // ───────────────────────────── @ role mention autocomplete (main chat composer)
+  const ROLE_MENTION_KIND_LABEL = { codex: "Codex", agy: "Antigravity", antigravity: "Antigravity", pi: "Pi", claude: "Claude" };
+  let roleMentionState = { open: false, atIdx: -1, endIdx: -1, query: "", items: [], activeIdx: 0 };
+
+  function roleMentionMetaLabel(role) {
+    const k = String(role?.kind || "").trim().toLowerCase();
+    const kindLabel = ROLE_MENTION_KIND_LABEL[k] || (role?.kind ? String(role.kind).trim() : "");
+    const machineLabel = typeof roleMachineLabel === "function"
+      ? roleMachineLabel(role?.machine || "")
+      : (String(role?.machine || "").trim() || "跟随项目");
+    return [kindLabel, machineLabel].filter(Boolean).join(" · ");
+  }
+
+  function findRoleMentionAtCursor(input) {
+    if (!input) return null;
+    const val = String(input.value || "");
+    const start = typeof input.selectionStart === "number" ? input.selectionStart : val.length;
+    const end = typeof input.selectionEnd === "number" ? input.selectionEnd : start;
+    if (start !== end || start <= 0) return null;
+    const before = val.slice(0, start);
+    const m = /@([^\s@]*)$/.exec(before);
+    if (!m) return null;
+    const atIdx = m.index;
+    if (atIdx > 0 && /[A-Za-z0-9]/.test(before[atIdx - 1])) return null;
+    return { atIdx, endIdx: start, query: m[1] };
+  }
+
+  function matchMentionRoles(query) {
+    const roles = Array.isArray(sup?.roles) ? sup.roles : [];
+    if (!roles.length) return [];
+    const q = String(query || "").trim().toLowerCase();
+    const out = [];
+    for (const r of roles) {
+      const name = String(r?.name || "").trim();
+      if (!name) continue;
+      const note = String(r?.note || "").trim();
+      if (!q || name.toLowerCase().includes(q) || note.toLowerCase().includes(q)) {
+        out.push({ ...r, name, note });
+      }
+    }
+    return out;
+  }
+
+  function closeRoleMention() {
+    const pop = $("#role-mention-pop");
+    roleMentionState = { open: false, atIdx: -1, endIdx: -1, query: "", items: [], activeIdx: 0 };
+    if (pop) {
+      pop.hidden = true;
+      pop.innerHTML = "";
+    }
+  }
+
+  function renderRoleMentionPop() {
+    const pop = $("#role-mention-pop");
+    if (!pop) return;
+    if (!roleMentionState.open || !roleMentionState.items.length) {
+      pop.hidden = true;
+      pop.innerHTML = "";
+      return;
+    }
+    const active = Math.max(0, Math.min(roleMentionState.activeIdx, roleMentionState.items.length - 1));
+    roleMentionState.activeIdx = active;
+    pop.innerHTML = roleMentionState.items.map((r, i) => {
+      const isAct = i === active;
+      const meta = roleMentionMetaLabel(r);
+      return `<button type="button" class="rm-item${isAct ? " is-active" : ""}" role="option" aria-selected="${isAct ? "true" : "false"}" data-role-idx="${i}">`
+        + `<div class="rm-top"><span class="rm-name">@${esc(r.name)}</span>${meta ? `<span class="rm-meta">${esc(meta)}</span>` : ""}</div>`
+        + (r.note ? `<div class="rm-note">${esc(r.note)}</div>` : "")
+        + `</button>`;
+    }).join("");
+    pop.hidden = false;
+    const actEl = pop.querySelector?.(`.rm-item[data-role-idx="${active}"]`);
+    actEl?.scrollIntoView?.({ block: "nearest" });
+  }
+
+  function refreshRoleMentionPop() {
+    const input = $("#super-input");
+    if (!input || input.disabled) { closeRoleMention(); return; }
+    const hit = findRoleMentionAtCursor(input);
+    if (!hit) { closeRoleMention(); return; }
+    const items = matchMentionRoles(hit.query);
+    if (!items.length) { closeRoleMention(); return; }
+    const prevName = roleMentionState.open ? roleMentionState.items[roleMentionState.activeIdx]?.name : "";
+    let activeIdx = 0;
+    if (prevName) {
+      const kept = items.findIndex((x) => x.name === prevName);
+      if (kept >= 0) activeIdx = kept;
+    }
+    roleMentionState = { open: true, atIdx: hit.atIdx, endIdx: hit.endIdx, query: hit.query, items, activeIdx };
+    renderRoleMentionPop();
+  }
+
+  function applyRoleMention(idx) {
+    const input = $("#super-input");
+    if (!input || !roleMentionState.open) return false;
+    const role = roleMentionState.items[idx];
+    if (!role) return false;
+    const val = String(input.value || "");
+    const { atIdx, endIdx } = roleMentionState;
+    const insert = `@${role.name} `;
+    const nextVal = val.slice(0, atIdx) + insert + val.slice(endIdx);
+    const nextPos = atIdx + insert.length;
+    input.value = nextVal;
+    input.setSelectionRange?.(nextPos, nextPos);
+    closeRoleMention();
+    grow(input);
+    syncComposerBtn($("#super-composer"));
+    saveSuperDraft();
+    input.focus?.();
+    return true;
+  }
+
+  const superInputEl = $("#super-input");
+  const roleMentionPopEl = $("#role-mention-pop");
+  if (superInputEl) {
+    superInputEl.addEventListener("input", () => refreshRoleMentionPop());
+    superInputEl.addEventListener("click", () => refreshRoleMentionPop());
+    superInputEl.addEventListener("keyup", (e) => {
+      if (roleMentionState.open && ["ArrowUp", "ArrowDown", "Enter", "Tab", "Escape"].includes(e.key)) return;
+      refreshRoleMentionPop();
+    });
+    superInputEl.addEventListener("blur", () => closeRoleMention());
+    superInputEl.addEventListener("keydown", (e) => {
+      if (!roleMentionState.open || !roleMentionState.items.length) return;
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        e.stopImmediatePropagation?.();
+        roleMentionState.activeIdx = (roleMentionState.activeIdx + 1) % roleMentionState.items.length;
+        renderRoleMentionPop();
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        e.stopImmediatePropagation?.();
+        roleMentionState.activeIdx = (roleMentionState.activeIdx - 1 + roleMentionState.items.length) % roleMentionState.items.length;
+        renderRoleMentionPop();
+        return;
+      }
+      if (e.key === "Enter" || e.key === "Tab") {
+        e.preventDefault();
+        e.stopImmediatePropagation?.();
+        applyRoleMention(roleMentionState.activeIdx);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopImmediatePropagation?.();
+        closeRoleMention();
+      }
+    });
+  }
+  if (roleMentionPopEl) {
+    roleMentionPopEl.addEventListener("mousedown", (e) => e.preventDefault());
+    roleMentionPopEl.addEventListener("click", (e) => {
+      const btn = e.target?.closest?.("[data-role-idx]");
+      if (!btn) return;
+      e.preventDefault();
+      e.stopPropagation?.();
+      const idx = Number(btn.dataset?.roleIdx);
+      if (Number.isInteger(idx)) applyRoleMention(idx);
+    });
+  }
+  document.addEventListener("click", (e) => {
+    if (roleMentionState.open && !e.target?.closest?.("#super-composer")) closeRoleMention();
+  });
+
   bindComposer($("#super-composer"), $("#super-input"), async (text) => {
+    closeRoleMention();
     const re = replyTo;
     setReply(null, { focus: false });
     await sendSuper(text, re, true);

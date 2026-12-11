@@ -2581,19 +2581,6 @@
         </div>
       </section>
 
-      <section class="card set-sec">
-        <header>
-          <span class="set-ico"><svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg></span>
-          <div class="set-head-txt"><h4>执行策略与看门狗</h4><p>控制 Collie 回复篇幅、无进展超时检测与命令执行权限策略。</p></div>
-        </header>
-        <div class="set-grid">
-          <label>日常回复字数目标<input name="reply_chars" type="number" min="40" step="20" value="${s.reply_chars || 200}"><small>日常简报的建议字数上限；当你要求详细展开时不受此限</small></label>
-          <label>卡死巡检阈值（分钟）<input name="stall_minutes" type="number" min="0" value="${s.stall_minutes}"><small>子任务持续无输出超过该时长即提醒；填 0 关闭</small></label>
-        </div>
-        <label class="check"><input type="checkbox" name="bypass" ${s.ask_permissions ? "" : "checked"}> 免确认自动执行：Collie 与派出的子 Agent 直接运行命令和修改文件，不逐步中断询问（重启 Collie 及新派任务生效）</label>
-        <label class="check"><input type="checkbox" name="paused" ${s.paused ? "checked" : ""}> 暂停事件投递：新消息与触发器照常入队暂存，恢复后再交给 Agent 处理</label>
-      </section>
-
       <div class="set-actions">
         <button type="button" class="btn small" data-act="router-restart">重启 Collie</button>
         <span class="set-hint">保存后全局生效</span>
@@ -2701,6 +2688,7 @@
         try {
           const res = await api("/api/super/settings", { body: { settings: { roles: nextRoles } } });
           roleProfiles = Array.isArray(res?.settings?.roles) ? res.settings.roles.map(normalizeRoleClient) : nextRoles.map(normalizeRoleClient);
+          sup.roles = roleProfiles.map((r) => ({ ...r }));
           roleEditor = null;
           renderRoleProfilesSection();
           toast("身份卡已保存");
@@ -2723,14 +2711,16 @@
           worker_kind: f.worker_kind.value, worker_cwd: f.worker_cwd.value,
           worker_model: f.worker_model.value === "__custom" ? "" : f.worker_model.value, worker_effort: f.worker_effort.value,
           worker_machine: f.worker_machine ? f.worker_machine.value : (cur.worker_machine || ""),
-          reply_chars: +f.reply_chars.value, stall_minutes: +f.stall_minutes.value,
           rotate_pct: +f.rotate_pct.value, dream_at: f.dream_at.value,
-          notify_webhook: f.notify_webhook.value.trim(), notify_lark: f.notify_lark.checked, notify_level: f.notify_level.value, paused: f.paused.checked,
-          ask_permissions: !f.bypass.checked,
+          notify_webhook: f.notify_webhook.value.trim(), notify_lark: f.notify_lark.checked, notify_level: f.notify_level.value,
         };
+        delete s.reply_chars;
+        delete s.stall_minutes;
+        delete s.ask_permissions;
+        delete s.paused;
         saveLastModel(s.router_kind, s.router_machine, s.router_model, s.router_effort);
         saveLastModel(s.worker_kind, s.worker_machine, s.worker_model, s.worker_effort);
-        const relaunch = s.router_machine !== (cur.router_machine || "") || s.router_kind !== cur.router_kind || s.router_model !== (cur.router_model || "") || s.router_effort !== (cur.router_effort || "") || s.router_args.join(" ") !== (cur.router_args || []).join(" ") || s.ask_permissions !== !!cur.ask_permissions;
+        const relaunch = s.router_machine !== (cur.router_machine || "") || s.router_kind !== cur.router_kind || s.router_model !== (cur.router_model || "") || s.router_effort !== (cur.router_effort || "") || s.router_args.join(" ") !== (cur.router_args || []).join(" ");
         const shouldRestart = relaunch && !!(sup.router?.alive || sup.router?.status === "failed");
         const res = await api("/api/super/settings", { body: { settings: s, restart: shouldRestart } });
         renderTarget(true);
@@ -2960,6 +2950,7 @@
       try {
         const res = await api("/api/super/settings", { body: { settings: { roles: nextRoles } } });
         roleProfiles = Array.isArray(res?.settings?.roles) ? res.settings.roles.map(normalizeRoleClient) : nextRoles.map(normalizeRoleClient);
+        sup.roles = roleProfiles.map((r) => ({ ...r }));
         if (roleEditor && roleEditor.mode === "edit") {
           if (roleEditor.index === idx) roleEditor = null;
           else if (roleEditor.index > idx) roleEditor.index -= 1;
