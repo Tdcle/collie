@@ -282,7 +282,16 @@ func (s *Server) superWorkerDetail(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"worker": json.RawMessage(raw)})
+	var worker Worker
+	if err := json.Unmarshal(raw, &worker); err != nil {
+		fail(w, err)
+		return
+	}
+	if err := worker.loadReportArtifacts(sp.db); err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"worker": worker})
 }
 
 func (s *Server) snapshotForRequest(r *http.Request) superView {

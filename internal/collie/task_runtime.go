@@ -345,6 +345,7 @@ func (sp *Super) bindExistingSessionLocked(w *Worker, goal, key string) error {
 		}
 	}
 	w.TaskID, w.AttemptID, w.ApprovalID = bound.TaskID, bound.AttemptID, ""
+	w.Artifacts = nil
 	w.ReworkMode, w.ReviewOfTaskID = "", ""
 	w.DeliveryPending = false
 	sp.markWorkerDirtyLocked(w.Name)

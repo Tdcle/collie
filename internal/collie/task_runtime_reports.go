@@ -84,10 +84,41 @@ func (sp *Super) recordReportLocked(a TaskAttempt, text, eventID string, artifac
 	}
 	if !result.AuditOnly {
 		if w := sp.st.Workers[a.WorkerName]; w != nil && w.AttemptID == a.AttemptID {
+			w.addReportArtifacts(artifacts)
 			sp.noteReportLocked(w, text)
 		}
 	}
 	return r, nil
+}
+
+func (w *Worker) addReportArtifacts(artifacts []ReportArtifact) {
+	if len(artifacts) == 0 {
+		return
+	}
+	seen := make(map[string]bool, len(w.Artifacts))
+	for _, a := range w.Artifacts {
+		seen[a.URI] = true
+	}
+	for _, a := range artifacts {
+		if a.URI != "" && !seen[a.URI] {
+			w.Artifacts = append(w.Artifacts, a)
+			seen[a.URI] = true
+		}
+	}
+}
+
+// Rebuild the projection from committed reports when loading a worker. This
+// also covers older worker rows and a restart before the worker was flushed.
+func (w *Worker) loadReportArtifacts(db *sql.DB) error {
+	if w.AttemptID == "" {
+		return nil
+	}
+	w.Artifacts = nil
+	return loadRows(db, `SELECT json_extract(payload_json,'$.artifacts') FROM task_events
+ WHERE attempt_id=? AND audit_only=0 AND kind IN ('report_result','report_progress')
+ AND json_array_length(payload_json,'$.artifacts')>0 ORDER BY seq`, func(batch *[]ReportArtifact) {
+		w.addReportArtifacts(*batch)
+	}, w.AttemptID)
 }
 
 func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {

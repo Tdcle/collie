@@ -77,6 +77,7 @@ type Worker struct {
 	MachineOffline bool `json:"machine_offline,omitempty"`
 	FirstTurn  string     `json:"first_turn,omitempty"` // queued, delivered, or reported (until its pane settles)
 	LastReport string     `json:"last_report,omitempty"`
+	Artifacts  []ReportArtifact `json:"artifacts,omitempty"`
 	ReportAt   time.Time  `json:"report_at,omitempty"`
 	IdleSince  *time.Time `json:"idle_since,omitempty"`
 	Ended      bool       `json:"ended,omitempty"`

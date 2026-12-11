@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -134,7 +135,9 @@ func TestNodeCLIReportWithArtifactAndLedger(t *testing.T) {
 		t.Fatal(err)
 	}
 	const artifact = "file:///fixture/result.txt"
-	if err := cliReport([]string{"--attempt-id", id, "--artifact", artifact, "done"}); err != nil {
+	const draft = "file:///fixture/draft.txt"
+	f.post(t, "report", map[string]any{"attempt_id": id, "text": "BLOCKED: review draft", "artifacts": []ReportArtifact{{Name: "Draft", URI: draft}}}, 200)
+	if err := cliReport([]string{"--attempt-id", id, "--artifact", artifact, "--artifact", draft, "--artifact", artifact, "done"}); err != nil {
 		t.Fatal(err)
 	}
 	var stored string
@@ -144,6 +147,53 @@ func TestNodeCLIReportWithArtifactAndLedger(t *testing.T) {
 	if err := cliLedger([]string{"accept", "--attempt-id", id, "task"}); err != nil {
 		t.Fatal(err)
 	}
+	f.sp.st.Workers["worker"].Ended = true
+	want := []ReportArtifact{{Name: "Draft", URI: draft}, {URI: artifact}}
+	check := func(path string) {
+		t.Helper()
+		req := httptest.NewRequest("GET", path, nil)
+		req.Header.Set("Authorization", "Bearer fixture")
+		rec := httptest.NewRecorder()
+		f.api.ServeHTTP(rec, req)
+		var result struct {
+			Workers []Worker `json:"workers"`
+			Worker  Worker   `json:"worker"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || rec.Code != 200 {
+			t.Fatalf("%s: %d %s (%v)", path, rec.Code, rec.Body, err)
+		}
+		w := result.Worker
+		if path != "/api/super/worker/worker" {
+			if len(result.Workers) != 1 {
+				t.Fatalf("%s: got %d workers", path, len(result.Workers))
+			}
+			w = result.Workers[0]
+		}
+		if w.Name != "worker" || !slices.Equal(w.Artifacts, want) || w.DetailPending != strings.HasSuffix(path, "?workers=index") {
+			t.Fatalf("%s: worker %q, detail_pending=%v, artifacts=%+v", path, w.Name, w.DetailPending, w.Artifacts)
+		}
+	}
+	check("/api/super")
+	check("/api/super?workers=index")
+	check("/api/super/worker/worker")
+
+	// Older worker rows have no projection. Both startup and archived detail
+	// must recover the same ordered list from the ledger.
+	if err := f.sp.flush(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.sp.db.Exec("UPDATE workers SET data=json_remove(data,'$.artifacts') WHERE name='worker'"); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := loadState(f.sp.db, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := reloaded.Workers["worker"]; w == nil || !slices.Equal(w.Artifacts, want) {
+		t.Fatalf("reloaded worker: %+v", w)
+	}
+	delete(f.sp.st.Workers, "worker")
+	check("/api/super/worker/worker")
 }
 
 func TestNodeAttemptScope(t *testing.T) {

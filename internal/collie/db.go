@@ -223,6 +223,11 @@ func loadState(db *sql.DB, home string) (*State, error) {
 	if err != nil {
 		return nil, err
 	}
+	for _, w := range st.Workers {
+		if err := w.loadReportArtifacts(db); err != nil {
+			return nil, err
+		}
+	}
 	if startsChanged {
 		history, err := json.Marshal(st.WorkerStarts)
 		if err != nil {
