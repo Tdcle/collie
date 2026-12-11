@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -40,64 +41,108 @@ func notebookResponse(t *testing.T, h http.Handler, method, url, token, body str
 	}
 }
 
+// Temp and tmp are excluded even for real files. Put t.TempDir outside the
+// system temp tree so tests can also exercise actual Hub deliverables.
+func notebookReportDir(t *testing.T) string {
+	t.Helper()
+	parent, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"TMP", "TEMP", "TMPDIR"} {
+		t.Setenv(key, parent)
+	}
+	return t.TempDir()
+}
+
+func writeNotebookReport(t *testing.T, dir, name string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte("report"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 func TestNotebookAggregation(t *testing.T) {
+	dir := notebookReportDir(t)
+	pdf := writeNotebookReport(t, dir, "A B.pdf")
+	png := writeNotebookReport(t, dir, "figure.png")
+	md := writeNotebookReport(t, dir, "shared.md")
+	history := writeNotebookReport(t, dir, "old chat.md")
+	if err := os.Mkdir(filepath.Join(dir, "folder.pdf"), 0700); err != nil {
+		t.Fatal(err)
+	}
 	f := newRuntimeFixture(t)
-	f.hub.herdr.local.Home = "/home/hub"
+	f.hub.herdr.local.Home = dir
 	h := f.hub.Routes()
 	id := f.spawn(t, "author", "notebook-task")["attempt_id"].(string)
 	f.post(t, "report", map[string]any{"attempt_id": id, "text": "BLOCKED: draft", "artifacts": []ReportArtifact{
-		{Name: "Windows copy", URI: "file:///C:/repo/out/shared.md"},
-		{URI: "file:///C:/repo/old.txt"}, {URI: "git:3e22"},
-		{Name: "report.pdf", URI: "file:///C:/repo/wlc.pending.exe"},
-		{URI: "out/main.go"}, {URI: "out/UPSTREAM_SYNC.md"},
+		{Name: "Windows copy", URI: "file:///D:/DeskBox/out/shared.md"}, {URI: "file:///D:/DeskBox/old.txt"},
+		{Name: "report.pdf", URI: "file:///D:/DeskBox/wlc.pending.exe"}, {URI: "git:3e22"},
+		{URI: "out/relative.pdf"}, {URI: "D:/DeskBox/notes/plan.pdf"},
 	}}, 200)
-	f.post(t, "report", map[string]any{"attempt_id": id, "text": `见 [结果](<C:/repo/out/Shared.MD>)，以及 C:\repo\results.csv`}, 200)
-
-	// The ledger must retain the actual artifact time even when last_report changes.
+	f.post(t, "report", map[string]any{"attempt_id": id, "text": `见 D:\DeskBox\worker-only.csv`}, 200)
 	if _, err := f.sp.db.Exec("UPDATE task_events SET created_at=42 WHERE attempt_id=? AND kind='report_progress'", id); err != nil {
 		t.Fatal(err)
 	}
+
 	f.sp.mu.Lock()
-	f.sp.st.Workers["hub-worker"] = &Worker{Name: "hub-worker", Cwd: "/home/hub", Thread: mainThread, CreatedAt: time.Now(), ReportAt: time.Now(),
-		LastReport: "见 ~/out/shared.md", Artifacts: []ReportArtifact{{Name: "Hub copy", URI: "out/shared.md"}}}
+	f.sp.st.Workers["hub-worker"] = &Worker{Name: "hub-worker", Cwd: dir, Thread: mainThread, CreatedAt: time.Now(), ReportAt: time.Now(),
+		LastReport: "~/internal-discussion.md", Artifacts: []ReportArtifact{{Name: "Hub copy", URI: "~/shared.md"}, {URI: "~/missing.pdf"}}}
 	f.sp.markWorkerDirtyLocked("hub-worker")
-	e := f.sp.addEntryLocked("collie", mainThread, "文档：[A](</reports/A B.pdf#page=1>)。", "", "")
-	f.sp.addEntryLocked("user", mainThread, "[Win](file:///C:/repo/out/shared.md)", "", "")
-	f.sp.addEntryLocked("collie", "other-thread", "/reports/private.pdf", "", "")
+	e := f.sp.addEntryLocked("collie", mainThread, "文档：[A](<~/A B.pdf#page=1>)，~/folder.pdf /root/ghost.pdf ~/missing.png", "", "")
+	e.Machine = "hub"
+	f.sp.routerActiveMachine = "win"
+	win := f.sp.addEntryLocked("collie", mainThread, `交付 D:\DeskBox\文件夹\大论文\fig5.png 和 D:/DeskBox/out/shared.md`, "", "")
+	noise := `D:\DeskBox\ignored.pdf`
+	f.sp.addEntryLocked("user", mainThread, noise, "", "").Machine = "win"
+	f.sp.addEntryLocked("event", mainThread, noise, "author", "done").Machine = "win"
+	f.sp.addEntryLocked("collie", mainThread, noise, "", "").Interim = true
+	f.sp.addEntryLocked("collie", "other-thread", noise, "", "").Machine = "win"
 	f.sp.mu.Unlock()
 	if err := f.sp.flush(); err != nil {
 		t.Fatal(err)
 	}
-	// Include an older row that never entered the in-memory conversation window.
-	older := Entry{ID: "e0", Thread: mainThread, Role: "user", At: time.UnixMilli(60), Text: "[history](/var/old%20chat.md#L2)"}
+	// Store a historical main-chat reply with attachments absent from its text.
+	older := map[string]any{"id": "e0", "thread": mainThread, "role": "collie", "at": time.UnixMilli(60),
+		"text": "[history](~/old%20chat.md#L2)", "files": []any{png, map[string]string{
+			"name": "Remote attachment", "path": "D:/DeskBox/slides.pptx", "machine": "win",
+		}, "~/attachment-ghost.pdf", "relative.pdf"}}
 	data, err := json.Marshal(older)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.sp.db.Exec("INSERT INTO entries VALUES(?,?,?,?,?)", older.ID, 0, older.At.Unix(), mainThread, string(data)); err != nil {
+	if _, err := f.sp.db.Exec("INSERT INTO entries VALUES(?,?,?,?,?)", "e0", 0, 0, mainThread, string(data)); err != nil {
 		t.Fatal(err)
 	}
 
 	var list notebookView
 	notebookResponse(t, h, "GET", notebookURL, "fixture", "", 200, &list)
 	files := append(list.Today, list.Older...)
-	want := map[string]string{
-		"/reports/A B.pdf": "chat", "/var/old chat.md": "chat", "/home/hub/out/shared.md": "artifact",
-		`C:\repo\out\shared.md`: "artifact", `C:\repo\results.csv`: "report", `C:\repo\old.txt`: "artifact",
+	want := map[[2]string]string{
+		{"", pdf}: "chat", {"", png}: "chat", {"", md}: "artifact", {"", history}: "chat",
+		{"win", `D:\DeskBox\out\shared.md`}: "artifact", {"win", `D:\DeskBox\old.txt`}: "artifact",
+		{"win", `D:\DeskBox\文件夹\大论文\fig5.png`}: "chat", {"win", `D:\DeskBox\slides.pptx`}: "chat",
 	}
 	for i, file := range files {
-		if want[file.Path] != file.Source {
+		key := [2]string{file.Machine, file.Path}
+		if want[key] != file.Source {
 			t.Fatalf("unexpected file %+v", file)
 		}
-		delete(want, file.Path)
-		switch file.Name {
-		case "Windows copy":
-			if file.Worker != "author" || file.Machine != "win" || file.EntryID == "" {
-				t.Fatalf("lost provenance: %+v", file)
+		delete(want, key)
+		switch file.Path {
+		case `D:\DeskBox\out\shared.md`:
+			if file.Name != "Windows copy" || file.Worker != "author" || file.EntryID != win.ID {
+				t.Fatalf("lost artifact provenance: %+v", file)
 			}
-		case "A B.pdf":
+		case pdf:
 			if file.EntryID != e.ID {
 				t.Fatalf("lost chat entry: %+v", file)
+			}
+		case png, history, `D:\DeskBox\slides.pptx`:
+			if file.EntryID != "e0" {
+				t.Fatalf("lost historical entry: %+v", file)
 			}
 		}
 		if i > 0 && files[i-1].UpdatedAt < file.UpdatedAt {
@@ -105,52 +150,61 @@ func TestNotebookAggregation(t *testing.T) {
 		}
 	}
 	if len(want) != 0 || files[len(files)-1].UpdatedAt != 42 {
-		t.Fatalf("missing %+v or bad time/link: %+v", want, files)
+		t.Fatalf("missing %+v or bad artifact time: %+v", want, files)
 	}
 }
 
 func TestNotebookTextExtraction(t *testing.T) {
-	body := "见 [手册](<./docs/my report.pdf>) 与 [表](data.csv)，再看 /reports/draft.tex:81。 " +
+	body := "memory/okr.md notes/collie.md [手册](<./docs/my report.pdf>) [表](data.csv) /root/.collie/router/memory/instructions.md\n" +
+		"````md\n```json\nC:\\repo\\report.pdf\nC:\\DeskBox\\code-only.pdf\n```\n/reports/still-in-fence.md\n````\n" +
+		"~~~sh\n/reports/tilde-fence.md\n~~~\n" +
+		"示例 `/docs/command.pdf` ``cat `/docs/nested.pdf` here``；" +
+		"示例 {\"nested\":[{\"path\":\"/docs/object.pdf\"}]} 和 [\"/docs/array.pdf\"]。\n" +
+		"open('/docs/argument.pdf') 和 const p = \"/docs/assignment.pdf\"，/docs/.private/report.md\n" +
 		"运行 /usr/bin/tool.sh --out=/dev/null --flag=/docs/fake.md --label=\"/docs/not this.pdf\"。 " +
 		"https://example.com/files/a.pdf [标签 /docs/fake.pdf](https://example.com/x.pdf) " +
 		"file://remote/docs/z.pdf /docs/.codex/result.md .cache/hidden.pdf /dev/null git:abc README.md example.com/a.pdf " +
-		"\x60cat /docs/command.pdf\x60 \x60\x60\x60sh\n/docs/code.pdf\n\x60\x60\x60 \x60C:\\Docs\\final deck.pptx\x60"
-	n := notebookFiles{machines: map[string]Machine{}, files: map[[2]string]notebookFile{}}
-	n.addText(notebookFile{Source: "chat"}, body, "/repo")
-	want := []string{"/repo/docs/my report.pdf", "/repo/data.csv", "/reports/draft.tex", `C:\Docs\final deck.pptx`}
-	if len(n.files) != len(want) {
-		t.Fatalf("extracted %+v", n.files)
+		"见 [文档](</reports/my report.pdf>) 与 /reports/draft.tex:81。 D:\\DeskBox\\文件夹\\大论文\\fig5.png"
+	// Remote ownership keeps these rejections independent of Hub os.Stat.
+	n := notebookFiles{files: map[[2]string]notebookFile{}}
+	n.addEntry(&notebookEntry{Entry: Entry{Role: "collie", Machine: "wlc", Text: body}})
+	var paths []string
+	for _, f := range n.files {
+		paths = append(paths, f.Path)
 	}
-	for _, p := range want {
-		key := p
-		if isWindowsPath(p) {
-			key = windowsPathKey(p)
-		}
-		if f := n.files[[2]string{"", key}]; f.Path != p {
-			t.Errorf("missing %q: %+v", p, f)
-		}
+	sort.Strings(paths)
+	want := []string{"/reports/draft.tex", "/reports/my report.pdf", `D:\DeskBox\文件夹\大论文\fig5.png`}
+	if !reflect.DeepEqual(paths, want) {
+		t.Fatalf("extracted %q, want %q", paths, want)
 	}
 }
 
 func TestNotebookDeliverableFilter(t *testing.T) {
-	for _, name := range strings.Fields("slides.pptx slides.ppt sheet.xlsx sheet.xls data.tsv article.doc notes.txt draft.rtf " +
-		"export.HTML export.htm photo.jpg scan.jpeg figure.webp plot.svg demo.gif archive.zip archive.TAR.GZ archive.tgz") {
-		if !notebookDeliverable("/reports/" + name) {
-			t.Errorf("filtered deliverable %q", name)
+	n := notebookFiles{files: map[[2]string]notebookFile{}}
+	for _, ext := range strings.Fields("md tex pdf docx doc xlsx xls csv tsv pptx ppt png jpg jpeg webp svg gif HTML htm txt rtf zip TAR.GZ tgz") {
+		raw := "/reports/final." + ext
+		n.add(notebookFile{Machine: "wlc", Source: "artifact"}, raw)
+		if _, ok := n.files[[2]string{"wlc", raw}]; !ok {
+			t.Errorf("filtered deliverable %q", raw)
 		}
 	}
-	for _, raw := range []string{
-		"src/main.go", "app.js", "module.mjs", "style.css", "run.ps1", "wlc.pending.exe", "config.json",
-		"trace.log", "archive.gz", "archive.tar.gz.bin", "no-extension", "UPSTREAM_SYNC.md", "SKILL.md",
-		"ROUTER.md", "AGENTS.md", "ReadMe.MD", "Changelog.md", "CLAUDE.md", "index.md",
-		"internal/template.html", "web/icon.svg", "scripts/usage.txt", "build/results.csv", "dist/summary.pdf",
-		"/tmp/report.md", `%TEMP%\draft.tex`, `C:\Users\me\AppData\Local\Temp\summary.docx`,
-		".git/draft.md", "node_modules/plot.png", "memory/tasks/old/draft.md", ".system_generated/logs/export.csv",
-	} {
+	rejected := []string{
+		"memory/okr.md", "notes/collie.md", "docs/x.md", "relative.pdf", `D:drive-relative.md`, `\root-relative.pdf`,
+		`C:\repo\report.pdf`, "c:/REPO/report.pdf", "file:///C:/repo/report.pdf", "/path/to/manual.pdf", "/your/draft.tex",
+		"/reports/.../draft.md", "/root/.collie/router/memory/instructions.md", "file:///D:/DeskBox/notes/../draft.pdf",
+		"/exports/UPSTREAM_SYNC.md", "/exports/SKILL.md", "/exports/ROUTER.md", "/exports/AGENTS.md",
+		"/exports/ReadMe.MD", "/exports/Changelog.md", "/exports/CLAUDE.md", "/exports/index.md",
+		"/src/main.go", "/src/app.js", "/src/module.mjs", "/src/style.css", "/src/run.ps1", "/src/wlc.pending.exe",
+		"/src/config.json", "/src/trace.log", "/src/archive.gz", "/src/archive.tar.gz.bin", "/src/no-extension",
+	}
+	for _, part := range strings.Fields(".collie memory notes dreams tasks skills tmp Temp .git node_modules .system_generated internal web scripts build dist") {
+		rejected = append(rejected, "~/"+part+"/draft.md", "/home/"+part+"/draft.md", `D:\DeskBox\`+strings.ToUpper(part)+`\draft.md`)
+	}
+	for _, raw := range rejected {
 		t.Run(raw, func(t *testing.T) {
 			n := notebookFiles{files: map[[2]string]notebookFile{}}
-			n.add(notebookFile{Source: "artifact", Name: "report.pdf"}, raw, "/repo", true)
-			n.addText(notebookFile{Source: "report"}, "[file](<"+raw+">)", "/repo")
+			n.add(notebookFile{Source: "artifact", Machine: "wlc", Name: "report.pdf"}, raw)
+			n.addEntry(&notebookEntry{Entry: Entry{Role: "collie", Machine: "wlc", Text: "[file](<" + raw + ">)"}})
 			if len(n.files) != 0 {
 				t.Fatalf("included %+v", n.files)
 			}
@@ -160,32 +214,21 @@ func TestNotebookDeliverableFilter(t *testing.T) {
 
 func TestNotebookIdenticalPathsOnDifferentMachines(t *testing.T) {
 	f := newRuntimeFixture(t)
-	names := []string{"report.md", "paper.pdf", "fig5.png", "results.csv", "summary.docx", "chapter5.tex"}
-	var mentions []string
-	for _, name := range names {
-		p := "C:/repo/out/" + name
-		mentions = append(mentions, p, strings.ToUpper(p))
-	}
+	p := `D:\DeskBox\文件夹\大论文\fig5.png`
 	f.sp.mu.Lock()
-	for _, machine := range []string{"hub", "win"} {
+	for _, machine := range []string{"win", "wlc"} {
 		f.sp.routerActiveMachine = machine
-		f.sp.addEntryLocked("collie", mainThread, strings.Join(mentions, " "), "", "")
+		f.sp.addEntryLocked("collie", mainThread, p+" "+strings.ToUpper(strings.ReplaceAll(p, `\`, "/")), "", "")
 	}
 	f.sp.mu.Unlock()
 	var list notebookView
 	notebookResponse(t, f.hub.Routes(), "GET", notebookURL, "fixture", "", 200, &list)
-	seen := map[[2]string]string{}
+	seen := map[string]string{}
 	for _, item := range list.Today {
-		seen[[2]string{item.Machine, strings.ToLower(item.Name)}] = item.EntryID
+		seen[item.Machine] = item.EntryID
 	}
-	if len(list.Today) != 2*len(names) {
-		t.Fatalf("unexpected deliverables: %+v", list.Today)
-	}
-	for _, name := range names {
-		hub, win := seen[[2]string{"", name}], seen[[2]string{"win", name}]
-		if hub == "" || win == "" || hub == win {
-			t.Errorf("%s: hub entry %q, win entry %q", name, hub, win)
-		}
+	if len(list.Today) != 2 || seen["win"] == "" || seen["wlc"] == "" || seen["win"] == seen["wlc"] {
+		t.Fatalf("expected one entry per machine, got %+v", list.Today)
 	}
 }
 
@@ -314,13 +357,20 @@ func TestNotebookActive(t *testing.T) {
 }
 
 func TestNotebookDaySplitAndSearch(t *testing.T) {
+	dir := notebookReportDir(t)
 	f := newRuntimeFixture(t)
+
 	now := time.Now()
 	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	next := start.AddDate(0, 0, 1)
 	f.sp.mu.Lock()
 	add := func(machine, name string, at time.Time) {
-		e := f.sp.addEntryLocked("collie", mainThread, "/reports/"+name, "", "")
+		p := "/reports/" + name
+		if machine == "hub" {
+			p = writeNotebookReport(t, dir, name)
+		}
+		e := f.sp.addEntryLocked("collie", mainThread, "[file](<"+p+">)", "", "")
+
 		e.Machine, e.At = machine, at
 	}
 	for i := range 21 {

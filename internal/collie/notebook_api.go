@@ -3,6 +3,7 @@ package collie
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"os"
@@ -100,85 +101,128 @@ func (s *Server) notebookMachines() map[string]Machine {
 }
 
 var (
-	notebookLine = regexp.MustCompile(`(?i)(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)$`)
-	// Consume links (including their labels), flags and code as whole tokens:
-	// a local-looking substring inside a URL or shell argument is not a file.
-	notebookTokens = regexp.MustCompile("(?s)\x60\x60\x60.*?(?:\x60\x60\x60|$)|" +
-		`!?\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|([^)\s]+))(?:\s+"[^"\n]*")?\s*\)|` +
-		"[-]{1,2}[^\\s\u3002，；]*=(?:\"[^\"\\n]*\"|'[^'\\n]*'|\x60[^\x60\\n]*\x60|[^\\s，；。]+)|" +
-		"\x60([^\x60\\n]*)\x60|" + `"([^"\n]+)"|'([^'\n]+)'|<([^>\n]+)>|` +
+	notebookLine   = regexp.MustCompile(`(?i)(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)$`)
+	notebookMarkup = regexp.MustCompile("[\x60{\\[]|~~~")
+	// Consume links (including labels), shell flags, assignments and
+	// quoted function arguments as whole tokens.
+	notebookTokens = regexp.MustCompile(`!?\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|([^)\s]+))(?:\s+"[^"\n]*")?\s*\)|` +
+		`[-]{1,2}[^\s。，；]*=(?:"[^"\n]*"|'[^'\n]*'|[^\s，；。]+)|` +
+		`[A-Za-z_][\w.]*\s*(?:=|\()\s*(?:"[^"\n]*"|'[^'\n]*')|` +
+		`"([^"\n]+)"|'([^'\n]+)'|<([^>\n]+)>|` +
 		"[^\u3000\\s，。；、：（）【】()<>\x60\"',;]+")
 )
 
-// Inferred paths need a directory component to distinguish them from prose.
-func notebookPath(raw, cwd string, m Machine, structured bool) (string, string) {
+// Skip a fenced block or a backtick span as a unit, including any links
+// inside. A shorter backtick run cannot close a longer delimiter.
+func notebookAfterCode(body string) string {
+	char := body[:1]
+	rest := strings.TrimLeft(body, char)
+	marker := body[:len(body)-len(rest)]
+	if len(marker) >= 3 {
+		info, lines, multiline := strings.Cut(rest, "\n")
+		if multiline && !strings.Contains(info, marker) {
+			for lines != "" {
+				var line string
+				line, lines, _ = strings.Cut(lines, "\n")
+				line = strings.TrimSpace(line)
+				if strings.HasPrefix(line, marker) && strings.Trim(line, char) == "" {
+					return lines
+				}
+			}
+			return ""
+		}
+	}
+	for {
+		i := strings.Index(rest, char)
+		if i < 0 {
+			return ""
+		}
+		run := rest[i:]
+		rest = strings.TrimLeft(run, char)
+		if len(run)-len(rest) == len(marker) {
+			return rest
+		}
+	}
+}
+
+func notebookProse(body string) string {
+	var prose strings.Builder
+	for {
+		mark := notebookMarkup.FindStringIndex(body)
+		if mark == nil {
+			prose.WriteString(body)
+			return prose.String()
+		}
+		prose.WriteString(body[:mark[0]])
+		body = body[mark[0]:]
+		if body[0] == '`' || body[0] == '~' {
+			body = notebookAfterCode(body)
+		} else {
+			dec := json.NewDecoder(strings.NewReader(body))
+			var snippet json.RawMessage
+			if err := dec.Decode(&snippet); err != nil {
+				// A Markdown label, for example, is ordinary text.
+				prose.WriteByte(body[0])
+				body = body[1:]
+				continue
+			}
+			body = body[dec.InputOffset():]
+		}
+		prose.WriteByte(' ')
+	}
+}
+
+func notebookPath(raw string, m Machine) string {
 	p := strings.TrimSpace(raw)
 	if strings.HasPrefix(strings.ToLower(p), "file://") {
-		p = agyCLIWorkspace(p)
+		u, err := url.Parse(p)
+		if err != nil || u.User != nil || (u.Host != "" && !strings.EqualFold(u.Host, "localhost")) ||
+			u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || !strings.HasPrefix(u.Path, "/") {
+			return ""
+		}
+		p = u.Path
+		if len(p) >= 3 && isAlpha(p[1]) && p[2] == ':' {
+			p = p[1:]
+		}
 	}
 	p = stripExtendedPrefix(p)
-	if p == "" || strings.HasPrefix(p, "-") || strings.HasPrefix(p, "#") || strings.HasPrefix(p, "//") ||
-		strings.HasSuffix(p, "/") || strings.HasSuffix(p, `\`) ||
-		strings.ContainsAny(p, "<>\"|\x60*?=;$") || strings.IndexFunc(p, unicode.IsControl) >= 0 {
-		return "", ""
-	}
 	slash := strings.ReplaceAll(p, `\`, "/")
+	drive := len(slash) >= 3 && isAlpha(slash[0]) && slash[1:3] == ":/"
 	tail := slash
-	if isWindowsPath(p) && len(p) >= 2 && p[1] == ':' {
+	if drive {
 		tail = slash[2:]
 	}
-	if strings.Contains(tail, ":") || strings.HasPrefix(strings.ToLower(slash), "www.") {
-		return "", ""
-	}
-	if !structured && !strings.Contains(slash, "/") {
-		return "", ""
-	}
-	// Reject domain-like relative URLs and hidden directories in inferred text.
-	first, _, hasDir := strings.Cut(slash, "/")
-	if !structured {
-		if hasDir && (strings.ContainsAny(first, " \t") || (strings.Contains(first, ".") && !strings.HasPrefix(first, "."))) {
-			return "", ""
-		}
-		for _, dir := range strings.Split(slash[:strings.LastIndex(slash, "/")], "/") {
-			if strings.HasPrefix(dir, ".") && dir != "." && dir != ".." {
-				return "", ""
-			}
-		}
-	}
-	if slash == "~" || path.Base(slash) == "." || path.Base(slash) == ".." || isDriveRoot(p) {
-		return "", ""
+	if strings.HasPrefix(slash, "//") || strings.ContainsAny(tail, "<>\"|\x60*?=;$:") ||
+		strings.IndexFunc(p, unicode.IsControl) >= 0 || !notebookDeliverable(slash) {
+		return ""
 	}
 	switch {
-	case strings.HasPrefix(slash, "~/") && m.Home != "":
-		p = expandIn(m.Home, slash)
-	case isWindowsPath(p):
-		p = winClean(p)
-	case strings.HasPrefix(slash, "/"), strings.HasPrefix(slash, "~/"), cwd == "":
-		p = path.Clean(slash)
-	default:
-		p = expandIn(cwd, slash)
-	}
-	for _, prefix := range []string{"/dev/", "/proc/", "/sys/", "/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/"} {
-		if strings.HasPrefix(p, prefix) {
-			return "", ""
+	case drive:
+		return winClean(p)
+	case strings.HasPrefix(p, "~/"):
+		if m.Home == "" {
+			if clean := path.Clean(slash); strings.HasPrefix(clean, "~/") {
+				return clean
+			}
+			return ""
 		}
+		return expandIn(m.Home, slash)
+	case strings.HasPrefix(p, "/"):
+		return path.Clean(slash)
 	}
-	key := p
-	if isWindowsPath(p) || m.isWindows() {
-		key = windowsPathKey(p)
-	}
-	return p, key
+	return ""
 }
 
 func notebookTextPaths(body string, emit func(string)) {
 	if !strings.ContainsAny(body, `/\[`) {
 		return
 	}
-	for _, match := range notebookTokens.FindAllStringSubmatch(body, -1) {
+	for _, match := range notebookTokens.FindAllStringSubmatch(notebookProse(body), -1) {
 		token := match[0]
-		if strings.HasPrefix(token, "\x60\x60\x60") || strings.HasPrefix(token, "-") {
+		if strings.HasPrefix(token, "-") {
 			continue
 		}
+
 		link := match[1] != "" || match[2] != ""
 		for _, value := range match[1:] {
 			if value != "" {
@@ -197,12 +241,15 @@ func notebookTextPaths(body string, emit func(string)) {
 			}
 		}
 		token = notebookLine.ReplaceAllString(strings.TrimRight(token, ".!?"), "")
-		// A Markdown destination can be relative, including a single filename.
-		// Keep the prose noise rules (including hidden directories) for links.
-		if link && !strings.ContainsAny(token, `/\:`) {
-			token = "./" + token
+		dir, _ := path.Split(strings.ReplaceAll(token, `\`, "/"))
+		hidden := false
+		for part := range strings.SplitSeq(dir, "/") {
+			if strings.HasPrefix(part, ".") && part != "." && part != ".." {
+				hidden = true
+				break
+			}
 		}
-		if strings.ContainsAny(token, `/\`) {
+		if !hidden && strings.ContainsAny(token, `/\`) {
 			emit(token)
 		}
 	}
@@ -211,33 +258,6 @@ func notebookTextPaths(body string, emit func(string)) {
 type notebookFiles struct {
 	machines map[string]Machine
 	files    map[[2]string]notebookFile
-}
-
-// Legacy chat messages and user messages can lack a machine binding. An
-// absolute path under exactly one advertised home supplies that context.
-func (n *notebookFiles) chatMachine(raw, fallback string) string {
-	if strings.HasPrefix(strings.ToLower(raw), "file://") {
-		raw = agyCLIWorkspace(raw)
-	}
-	if !path.IsAbs(raw) && !isWindowsPath(raw) {
-		return fallback
-	}
-	match, found := "", false
-	for id, m := range n.machines {
-		if m.Home == "" || isWindowsPath(m.Home) != isWindowsPath(raw) {
-			continue
-		}
-		if rel := tildeIn(m.Home, raw); strings.HasPrefix(rel, "~/") || strings.HasPrefix(rel, `~\`) {
-			if found {
-				return fallback
-			}
-			match, found = id, true
-		}
-	}
-	if found {
-		return match
-	}
-	return fallback
 }
 
 // Apply the automatic deliverable policy to the resolved path, including for
@@ -249,12 +269,20 @@ func notebookDeliverable(p string) bool {
 	case "router.md", "agents.md", "skill.md", "readme.md", "changelog.md", "upstream_sync.md", "claude.md", "index.md":
 		return false
 	}
-	if strings.Contains("/"+dir, "/memory/tasks/") {
+	if (len(slash) >= 3 && slash[1] == ':' && strings.HasPrefix(slash[2:], "/repo/")) ||
+		strings.HasPrefix(slash, "/path/to/") || strings.HasPrefix(slash, "/your/") {
 		return false
 	}
+	for _, prefix := range []string{"/dev/", "/proc/", "/sys/", "/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/"} {
+		if strings.HasPrefix(slash, prefix) {
+			return false
+		}
+	}
+
 	for _, part := range strings.Split(dir, "/") {
 		switch part {
-		case "internal", "web", "scripts", ".git", ".github", "node_modules", ".system_generated", ".cache",
+		case ".collie", "memory", "notes", "dreams", "tasks", "skills", "...", "…", ".codex",
+			"internal", "web", "scripts", ".git", ".github", "node_modules", ".system_generated", ".cache",
 			"tmp", "temp", "%temp%", "%tmp%", "build", "dist", "bin":
 			return false
 		}
@@ -270,18 +298,32 @@ func notebookDeliverable(p string) bool {
 	return false
 }
 
-func (n *notebookFiles) add(item notebookFile, raw, cwd string, structured bool) {
+func (n *notebookFiles) add(item notebookFile, raw string) {
 	item.Machine = notebookMachine(item.Machine)
-	p, key := notebookPath(raw, cwd, n.machines[item.Machine], structured)
+	m := n.machines[item.Machine]
+	p := notebookPath(raw, m)
 	if p == "" || !notebookDeliverable(p) {
 		return
 	}
+	if item.Machine == "" {
+		if !filepath.IsAbs(p) {
+			return
+		}
+		info, err := os.Stat(p)
+		if err != nil || !info.Mode().IsRegular() {
+			return
+		}
+	}
+	key := p
+	if isWindowsPath(p) || m.isWindows() {
+		key = windowsPathKey(p)
+	}
+
 	item.Path, item.Name = p, firstNonEmpty(item.Name, baseOfPath(p))
 	id := [2]string{item.Machine, key}
 	if prev, ok := n.files[id]; ok {
 		// Keep the strongest provenance and the time of the latest mention.
-		rank := map[string]int{"artifact": 3, "report": 2, "chat": 1}
-		if rank[prev.Source] > rank[item.Source] || (prev.Source == item.Source && prev.UpdatedAt >= item.UpdatedAt) {
+		if (prev.Source == "artifact" && item.Source != "artifact") || (prev.Source == item.Source && prev.UpdatedAt >= item.UpdatedAt) {
 			prev, item = item, prev
 		}
 		item.UpdatedAt = max(item.UpdatedAt, prev.UpdatedAt)
@@ -290,21 +332,42 @@ func (n *notebookFiles) add(item notebookFile, raw, cwd string, structured bool)
 	n.files[id] = item
 }
 
-func (n *notebookFiles) addText(item notebookFile, body, cwd string) {
-	notebookTextPaths(body, func(p string) { n.add(item, p, cwd, false) })
+// Entry in older stores has no typed Files field. Read attachments alongside
+// the stored entry without dropping its text when an attachment is malformed.
+type notebookEntry struct {
+	Entry
+	Files []json.RawMessage `json:"files"`
+}
+
+func (n *notebookFiles) addEntry(e *notebookEntry) {
+	if e.Role != "collie" || e.Interim {
+		return
+	}
+	item := notebookFile{Source: "chat", EntryID: e.ID, Worker: notebookEntryWorker(&e.Entry), Machine: e.Machine, UpdatedAt: e.At.UnixMilli()}
+	for _, raw := range e.Files {
+		var file struct {
+			Path    string  `json:"path"`
+			URI     string  `json:"uri"`
+			Name    string  `json:"name"`
+			Machine *string `json:"machine"`
+		}
+		if err := json.Unmarshal(raw, &file); err != nil {
+			if err := json.Unmarshal(raw, &file.Path); err != nil {
+				continue
+			}
+		}
+		attachment := item
+		attachment.Name = file.Name
+		if file.Machine != nil {
+			attachment.Machine = *file.Machine
+		}
+		n.add(attachment, firstNonEmpty(file.Path, file.URI))
+	}
+	notebookTextPaths(e.Text, func(p string) { n.add(item, p) })
 }
 
 func (n *notebookFiles) collect(ctx context.Context, db *sql.DB) error {
-	workers := map[string]*Worker{}
-	var ordered []*Worker
-	if err := loadRowsContext(ctx, db, `SELECT data FROM workers
-		ORDER BY max(created_at,coalesce(unixepoch(json_extract(data,'$.report_at')),0)) DESC,name`, func(w *Worker) {
-		workers[w.Name] = w
-		ordered = append(ordered, w)
-	}); err != nil {
-		return err
-	}
-	rows, err := db.QueryContext(ctx, `SELECT a.attempt_id,a.worker_name,a.machine,a.cwd,e.created_at,
+	rows, err := db.QueryContext(ctx, `SELECT a.attempt_id,a.worker_name,a.machine,e.created_at,
 		json_extract(j.value,'$.uri'),coalesce(json_extract(j.value,'$.name'),'')
 		FROM task_events e JOIN task_attempts a ON a.attempt_id=e.attempt_id,
 		json_each(e.payload_json,'$.artifacts') j
@@ -317,58 +380,33 @@ func (n *notebookFiles) collect(ctx context.Context, db *sql.DB) error {
 	recorded := map[[2]string]bool{}
 	for rows.Next() {
 		item := notebookFile{Source: "artifact"}
-		var attempt, cwd, uri string
-		if err := rows.Scan(&attempt, &item.Worker, &item.Machine, &cwd, &item.UpdatedAt, &uri, &item.Name); err != nil {
+		var attempt, uri string
+		if err := rows.Scan(&attempt, &item.Worker, &item.Machine, &item.UpdatedAt, &uri, &item.Name); err != nil {
 			return err
 		}
-		if w := workers[item.Worker]; cwd == "" && w != nil && w.AttemptID == attempt {
-			cwd = w.Cwd
-		}
 		recorded[[2]string{attempt, uri}] = true
-		n.add(item, uri, cwd, true)
+		n.add(item, uri)
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	ended := 0
-	for _, w := range ordered {
+	// Older workers may have structured artifacts without a ledger event.
+	if err := loadRowsContext(ctx, db, `SELECT data FROM workers WHERE json_array_length(data, '$.artifacts') > 0
+		ORDER BY max(created_at,coalesce(unixepoch(json_extract(data,'$.report_at')),0)) DESC,name`, func(w *Worker) {
 		at := w.ReportAt
 		if at.IsZero() {
 			at = w.CreatedAt
 		}
-		item := notebookFile{Source: "report", Machine: w.Machine, Worker: w.Name, UpdatedAt: at.UnixMilli()}
-		if w.Ended {
-			ended++
-		}
-		if !w.Ended || ended <= keepEndedWorkers {
-			n.addText(item, w.LastReport, w.Cwd)
-		}
 		for _, a := range w.Artifacts {
-			if recorded[[2]string{w.AttemptID, a.URI}] {
-				continue
+			if !recorded[[2]string{w.AttemptID, a.URI}] {
+				n.add(notebookFile{Source: "artifact", Machine: w.Machine, Worker: w.Name, UpdatedAt: at.UnixMilli(), Name: a.Name}, a.URI)
 			}
-			item.Source, item.Name = "artifact", a.Name
-			n.add(item, a.URI, w.Cwd, true)
 		}
+	}); err != nil {
+		return err
 	}
-	return loadRowsContext(ctx, db, `SELECT data FROM entries WHERE thread IN (?, '') ORDER BY n DESC`, func(e *Entry) {
-		worker := notebookEntryWorker(e)
-		if e.Role == "event" && (worker == "" || (e.Tone != "done" && e.Tone != "blocked")) {
-			return
-		}
-		machine, cwd := e.Machine, ""
-		if w := workers[worker]; w != nil && !w.CreatedAt.After(e.At) && (machine == "" || notebookMachine(machine) == notebookMachine(w.Machine)) {
-			machine, cwd = w.Machine, w.Cwd
-		}
-		item := notebookFile{Source: "chat", EntryID: e.ID, Worker: worker, Machine: machine, UpdatedAt: e.At.UnixMilli()}
-		notebookTextPaths(e.Text, func(p string) {
-			file := item
-			if worker == "" && machine == "" {
-				file.Machine = n.chatMachine(p, machine)
-			}
-			n.add(file, p, cwd, false)
-		})
-	}, mainThread)
+	return loadRowsContext(ctx, db, `SELECT data FROM entries WHERE thread IN (?, '') AND json_extract(data,'$.role')='collie'
+		ORDER BY n DESC`, n.addEntry, mainThread)
 }
 
 var notebookCheckbox = regexp.MustCompile(`^(?:(?:[-+*]|[0-9]+[.)])\s+)?\[([xX~ ])\]\s+(.+)$`)
