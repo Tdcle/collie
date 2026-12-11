@@ -221,6 +221,7 @@
       tmrCount.textContent = sup.timers || "";
     }
     $("#nav-collie").classList.toggle("active", view === "collie");
+    $("#nav-notebook")?.classList.toggle("active", view === "notebook");
     $("#nav-eval")?.classList.toggle("active", view === "eval");
     $("#nav-memory")?.classList.toggle("active", view === "memory");
     $("#nav-timers")?.classList.toggle("active", view === "timers");
@@ -241,7 +242,7 @@
   });
 
   // ───────────────────────────── routing & scroll restoration
-  const PANEL_VIEWS = new Set(["eval", "memory", "timers", "hooks", "settings"]);
+  const PANEL_VIEWS = new Set(["notebook", "eval", "memory", "timers", "hooks", "settings"]);
   let navCur = typeof history.state?.collieIdx === "number" ? history.state.collieIdx : 0;
   let booted = false;
   const scrollByRoute = new Map(); // routeKey -> { top, atBottom }
@@ -352,6 +353,7 @@
     else if (hPath.startsWith("#/h/")) { next = "ext"; id = "h:" + decodeURIComponent(hPath.slice(4)); }
     else if (hPath === "#/file") { next = "file"; id = (hQuery?.get("path") || "") + "@" + (hQuery?.get("machine") || ""); }
     else if (hPath === "#/collie") next = "collie";
+    else if (hPath === "#/notebook") next = "notebook";
     else if (hPath === "#/eval" || hPath.startsWith("#/eval/")) { next = "eval"; }
     else if (hPath === "#/trace" || hPath.startsWith("#/trace/")) { replaceHash("#/eval"); h = "#/eval"; next = "eval"; }
     else if (hPath === "#/memory" || hPath.startsWith("#/memory/")) { next = "memory"; subTab = hPath.slice(9); if (["active", "notes", "skills", "archive"].includes(subTab)) { memTab = subTab; store.set("memTab", subTab); } }
@@ -363,7 +365,7 @@
       let dest = "#/collie";
       if (!booted && !h) {
         const last = store.get("last", "#/collie");
-        const ok = last.startsWith("#/p/") ? !!find(decodeURIComponent(last.slice(4))) : /^#\/(collie|eval|trace|memory|timers|hooks|settings|devices)(\/[a-z]+)?$/.test(last);
+        const ok = last.startsWith("#/p/") ? !!find(decodeURIComponent(last.slice(4))) : /^#\/(collie|notebook|eval|trace|memory|timers|hooks|settings|devices)(\/[a-z]+)?$/.test(last);
         if (ok) dest = last;
       }
       replaceHash(dest);
@@ -412,7 +414,7 @@
     renderSide();
     const saved = scrollByRoute.get(routeKeyFor(next, id));
     pendingScrollRestore = !jumpEntry && saved && !saved.atBottom ? { key: routeKeyFor(next, id), top: saved.top, until: Date.now() + 1200 } : null;
-    if (next === "collie") { renderSuper({ onRouteEnter: !jumpEntry, preservePos: !!jumpEntry }); renderTarget(true); syncSuperDraftUI?.(); if (!narrow()) $("#super-input").focus(); }
+    if (next === "collie") { renderSuper({ onRouteEnter: !jumpEntry, preservePos: !!jumpEntry }); renderTarget(true); syncSuperDraftUI?.(); syncNotebookPins?.(); if (!narrow()) $("#super-input").focus(); }
     if (PANEL_VIEWS.has(next)) openPanel(next);
     if (next === "devices") openDevices();
     if (next === "ext") openExt(id);

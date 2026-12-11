@@ -2690,4 +2690,386 @@ async function runDeliverablesStripTests() {
 
 await runDeliverablesStripTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip).");
+// 10. Delivery Notebook (#/notebook) + Main Chat Pin Toggle
+async function runNotebookTests() {
+  const listeners = new Map();
+  const winListeners = new Map();
+  const notebookFetches = [];
+  const pinPosts = [];
+  const pinDeletes = [];
+  const fileFetches = [];
+  let pinSeq = 10;
+
+  const initialDeliverables = [
+    {
+      path: "/home/ubuntu/out/plan.md",
+      name: "plan.md",
+      machine: "",
+      worker: "w_hub",
+      entry_id: "e42",
+      source: "artifact",
+      updated_at: Date.parse("2026-12-11T06:10:00Z"),
+    },
+    {
+      path: "C:\\Users\\26422\\proj\\summary.md",
+      name: "summary.md",
+      machine: "wlc",
+      worker: "w_doc",
+      entry_id: "e43",
+      source: "report",
+      updated_at: Date.parse("2026-12-11T06:20:00Z"),
+    },
+    {
+      path: "C:\\Users\\26422\\proj\\deck.docx",
+      name: "deck.docx",
+      machine: "wlc",
+      worker: "w_doc",
+      entry_id: "e43",
+      source: "chat",
+      updated_at: Date.parse("2026-12-11T06:25:00Z"),
+    },
+  ];
+  let pinsStore = [
+    {
+      id: "pin-init-1",
+      kind: "entry",
+      entry_id: "e42",
+      title: "发布前必须验证双端视口零横向溢出",
+      excerpt: "发布前必须验证双端视口零横向溢出，桌面 1440x900 与手机 375x812 均通过。",
+      path: "",
+      machine: "",
+      worker: "",
+      note: "",
+      created_at: Date.parse("2026-12-11T06:12:00Z"),
+    },
+  ];
+
+  const snap = {
+    router: { status: "idle", alive: true, kind: "codex", model: "gpt-5.4" },
+    workers: [],
+    entries: [
+      { id: "e41", role: "user", at: "2026-12-11T06:00:00Z", text: "帮我整理发布验收结论" },
+      { id: "e42", role: "collie", at: "2026-12-11T06:05:00Z", text: "发布前必须验证双端视口零横向溢出，桌面 1440x900 与手机 375x812 均通过。" },
+      { id: "e43", role: "collie", at: "2026-12-11T06:15:00Z", text: "# 交付汇总\n这是第二条**重点结论**，包含 `summary.md` 的验证结果。" },
+    ],
+    pending: [],
+    delivery: {},
+  };
+
+  const makeEl = (id = "") => {
+    const classes = new Set();
+    const attrs = new Map();
+    const el = {
+      id, hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false,
+      dataset: {}, style: { setProperty() {} },
+      classList: {
+        add(...xs) { xs.forEach((x) => classes.add(x)); },
+        remove(...xs) { xs.forEach((x) => classes.delete(x)); },
+        toggle(x, f) { const on = f === undefined ? !classes.has(x) : Boolean(f); if (on) classes.add(x); else classes.delete(x); return on; },
+        contains(x) { return classes.has(x); },
+      },
+      children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 800, clientHeight: 600, offsetWidth: 260,
+      selectedOptions: [],
+      addEventListener(ev, fn) {
+        const k = `${id}:${ev}`;
+        if (!listeners.has(k)) listeners.set(k, []);
+        listeners.get(k).push(fn);
+      },
+      removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); },
+      focus() {}, select() {},
+      click() {
+        if (this.href) fileFetches.push(this.href);
+      },
+      scrollTo() {},
+      getBoundingClientRect() { return { left: 0, top: 0, right: 900, bottom: 40, width: 80, height: 32 }; },
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      closest: () => null,
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+    };
+    el.parentElement = el;
+    el.parentNode = el;
+    return el;
+  };
+  const els = new Map();
+  const getEl = (s) => {
+    if (!els.has(s)) els.set(s, makeEl(s));
+    return els.get(s);
+  };
+
+  const ctx = {
+    console,
+    setTimeout: (fn) => { Promise.resolve().then(fn); return 1; },
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    cancelAnimationFrame() {},
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
+    innerWidth: 1440, innerHeight: 900, isSecureContext: true,
+    navigator: { platform: "MacIntel", clipboard: { writeText: async () => {} } },
+    localStorage: { getItem: () => null, setItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {} },
+    location: {
+      href: "https://hub.example/#/collie",
+      origin: "https://hub.example",
+      pathname: "/",
+      search: "",
+      hash: "#/collie",
+      hostname: "hub.example",
+      protocol: "https:",
+      replace(h) { this.hash = h; },
+      reload() {},
+    },
+    history: { state: null, replaceState(s, _t, h) { this.state = s; if (h) ctx.location.hash = h; } },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    MutationObserver: class { observe() {} },
+    EventSource: class {
+      static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
+      constructor() { this.readyState = 1; }
+      addEventListener() {}
+      close() { this.readyState = 2; }
+    },
+    Event: class { constructor(t) { this.type = t; } },
+    dispatchEvent() {},
+    addEventListener(ev, fn) {
+      if (!winListeners.has(ev)) winListeners.set(ev, []);
+      winListeners.get(ev).push(fn);
+    },
+    document: {
+      hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null,
+      hasFocus: () => true,
+      getElementById: (id) => getEl("#" + id),
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      createElement: (t) => makeEl(t),
+      addEventListener() {},
+    },
+    fetch: async (u, opts = {}) => {
+      const url = String(u);
+      const method = String(opts.method || "GET").toUpperCase();
+      if (url.includes("/api/session")) {
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true }) };
+      }
+      if (url.includes("/api/super/notebook/pins") && method === "POST") {
+        const body = JSON.parse(opts.body || "{}");
+        pinPosts.push(body);
+        const existing = body.kind === "entry"
+          ? pinsStore.find((p) => p.kind === "entry" && p.entry_id === body.entry_id)
+          : pinsStore.find((p) => p.kind === "file" && p.machine === (body.machine || "") && p.path === body.path);
+        const pin = existing
+          ? { ...existing, ...body }
+          : {
+              id: `pin-${++pinSeq}`,
+              kind: body.kind,
+              entry_id: body.entry_id || "",
+              title: body.title || "",
+              excerpt: body.excerpt || "",
+              path: body.path || "",
+              machine: body.machine || "",
+              worker: body.worker || "",
+              note: body.note || "",
+              created_at: Date.parse("2026-12-11T06:30:00Z") + pinSeq,
+            };
+        pinsStore = [pin, ...pinsStore.filter((p) => p.id !== pin.id)];
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ pin, created: !existing }) };
+      }
+      if (url.includes("/api/super/notebook/pins/") && method === "DELETE") {
+        const id = decodeURIComponent(url.split("/api/super/notebook/pins/")[1]);
+        pinDeletes.push(id);
+        pinsStore = pinsStore.filter((p) => p.id !== id);
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true }) };
+      }
+      if (url.includes("/api/super/notebook")) {
+        notebookFetches.push(url);
+        const parsed = new URL(url, "https://hub.example");
+        const hasM = parsed.searchParams.has("machine");
+        const mParam = parsed.searchParams.get("machine");
+        const qParam = (parsed.searchParams.get("q") || "").toLowerCase();
+        const filtered = initialDeliverables.filter((d) => {
+          if (hasM) {
+            const want = mParam === "hub" ? "" : (mParam || "");
+            if ((d.machine || "") !== want) return false;
+          }
+          if (qParam && !`${d.name} ${d.path}`.toLowerCase().includes(qParam)) return false;
+          return true;
+        });
+        return {
+          ok: true, status: 200, headers: { get: () => "" },
+          json: async () => ({ deliverables: filtered, pins: pinsStore }),
+        };
+      }
+      if (url.includes("/api/file?")) {
+        fileFetches.push(url);
+        return {
+          ok: true, status: 200,
+          headers: { get: (k) => k === "X-File-Kind" ? "markdown" : k === "X-File-Size" ? "16" : "" },
+          blob: async () => new Blob(["# plan"]),
+        };
+      }
+      if (url.includes("/api/super")) {
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => snap };
+      }
+      if (url.includes("/api/external")) {
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ sessions: [] }) };
+      }
+      return {
+        ok: true, status: 200, headers: { get: () => "" },
+        json: async () => ({
+          ok: true,
+          machines: [
+            { id: "", name: "Hub", os: "linux/amd64", home: "/home/ubuntu", local: true, online: true, agents: ["codex"] },
+            { id: "wlc", name: "Win", os: "windows", home: "C:\\Users\\26422", local: false, online: true, agents: ["codex"] },
+          ],
+          agents: [], shells: [], projects: [], sessions: [], hubs: [], results: [], session_meta: {},
+        }),
+      };
+    },
+  };
+  ctx.window = ctx;
+  ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+  vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+  vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+  vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+  const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
+  const appJS = '/* Collie */\n(() => {\n  "use strict";\n'
+    + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
+    + "})();\n";
+  vm.runInContext(appJS, ctx, { filename: "web/app.js" });
+  await new Promise((r) => setTimeout(r, 60));
+
+  const emitHash = async (nextHash) => {
+    ctx.location.hash = nextHash;
+    for (const fn of (winListeners.get("hashchange") || [])) fn();
+    await new Promise((r) => setTimeout(r, 40));
+  };
+  const fireClick = async (elId, matchSel, node) => {
+    for (const fn of (listeners.get(`${elId}:click`) || [])) {
+      await fn({
+        preventDefault() {},
+        stopPropagation() {},
+        target: { closest: (s) => (s === matchSel ? node : null) },
+      });
+    }
+    await new Promise((r) => setTimeout(r, 30));
+  };
+
+  // 10a. Entering #/collie syncs pins so e42 is already marked pinned, e43 is unpinned
+  assert(notebookFetches.includes("/api/super/notebook"), "Entering #/collie should sync notebook pins");
+  const superHtml1 = getEl("#super-thread").innerHTML;
+  assert(superHtml1.includes('class="pin-btn is-pinned" data-pin-entry="e42" aria-pressed="true"'),
+    "Pinned message e42 should render as pinned on #/collie");
+  assert(superHtml1.includes('class="pin-btn" data-pin-entry="e43" aria-pressed="false"'),
+    "Unpinned message e43 should render as unpinned on #/collie");
+
+  // 10b. Clicking pin button on e43 in #/collie sends POST /api/super/notebook/pins with clean title/excerpt
+  await fireClick("#super-thread", "[data-pin-entry]", { dataset: { pinEntry: "e43" } });
+  assert.equal(pinPosts.length, 1, "Expected 1 POST to /api/super/notebook/pins for e43");
+  assert.equal(pinPosts[0].kind, "entry");
+  assert.equal(pinPosts[0].entry_id, "e43");
+  assert.equal(pinPosts[0].title, "交付汇总");
+  assert(pinPosts[0].excerpt.includes("这是第二条重点结论") && pinPosts[0].excerpt.length <= 240);
+  assert(getEl("#super-thread").innerHTML.includes('class="pin-btn is-pinned" data-pin-entry="e43" aria-pressed="true"'),
+    "e43 pin button should flip to pinned state immediately");
+
+  // 10c. Clicking pin button on e43 again sends DELETE and flips back to unpinned
+  await fireClick("#super-thread", "[data-pin-entry]", { dataset: { pinEntry: "e43" } });
+  assert.equal(pinDeletes.length, 1, "Expected 1 DELETE for unpinning e43");
+  assert(getEl("#super-thread").innerHTML.includes('class="pin-btn" data-pin-entry="e43" aria-pressed="false"'),
+    "e43 pin button should flip back to unpinned after DELETE");
+
+  // 10d. Route to #/notebook -> highlights nav, shows panel, renders pins + deliverables + machine pills + source labels
+  await emitHash("#/notebook");
+  assert(getEl("#nav-notebook").classList.contains("active"), "#nav-notebook should be active on #/notebook");
+  assert.equal(getEl("#v-panel").hidden, false, "#v-panel should be visible on #/notebook");
+  assert.equal(getEl("#panel-name").textContent, "交付本");
+  const nbHtml = getEl("#panel-body").innerHTML;
+  assert(nbHtml.includes('id="nb-pins-cnt">1<'), "Pins section should show count 1");
+  assert(nbHtml.includes('id="nb-deliv-cnt">3<'), "Deliverables section should show count 3");
+  assert(nbHtml.includes("发布前必须验证双端视口零横向溢出"), "Entry pin card should show title");
+  assert(nbHtml.includes('data-nb-machine-filter="__all"') && nbHtml.includes('data-nb-machine-filter=""') && nbHtml.includes('data-nb-machine-filter="wlc"'),
+    "Machine filter pills should include 全部, Hub, and Win (wlc)");
+  assert(nbHtml.includes(">产物<") && nbHtml.includes(">汇报<") && nbHtml.includes(">对话<"),
+    "Deliverables should render Chinese source labels 产物/汇报/对话");
+
+  // 10e. Machine filter pills trigger ?machine=hub and ?machine=wlc
+  notebookFetches.length = 0;
+  await fireClick("#panel-body", "[data-nb-machine-filter]", { dataset: { nbMachineFilter: "" } });
+  assert(notebookFetches.some((u) => u.includes("machine=hub")), "Hub pill should fetch ?machine=hub");
+  assert(getEl("#panel-body").innerHTML.includes('id="nb-deliv-cnt">1<'), "Hub filter should show 1 deliverable");
+
+  notebookFetches.length = 0;
+  await fireClick("#panel-body", "[data-nb-machine-filter]", { dataset: { nbMachineFilter: "wlc" } });
+  assert(notebookFetches.some((u) => u.includes("machine=wlc")), "Win pill should fetch ?machine=wlc");
+  assert(getEl("#panel-body").innerHTML.includes('id="nb-deliv-cnt">2<'), "Win filter should show 2 deliverables");
+
+  // Reset to all + test search input debounce -> ?q=summary
+  await fireClick("#panel-body", "[data-nb-machine-filter]", { dataset: { nbMachineFilter: "__all" } });
+  notebookFetches.length = 0;
+  for (const fn of (listeners.get("#panel-body:input") || [])) {
+    fn({ target: { id: "nb-search", value: "summary", matches: (s) => s === "#nb-search", closest: () => null } });
+  }
+  await new Promise((r) => setTimeout(r, 40));
+  assert(notebookFetches.some((u) => u.includes("q=summary")), "Search input should fetch ?q=summary");
+  assert(getEl("#panel-body").innerHTML.includes('id="nb-deliv-cnt">1<'), "Search 'summary' should match 1 deliverable");
+
+  // Clear search back to all
+  for (const fn of (listeners.get("#panel-body:input") || [])) {
+    fn({ target: { id: "nb-search", value: "", matches: (s) => s === "#nb-search", closest: () => null } });
+  }
+  await new Promise((r) => setTimeout(r, 40));
+
+  // 10f. Pinning a file deliverable syncs with pins section immediately, then unpinning reverts both
+  pinPosts.length = 0;
+  await fireClick("#panel-body", "[data-nb-pin-file]", {
+    dataset: { nbPinFile: "C:\\Users\\26422\\proj\\summary.md", nbMachine: "wlc", nbWorker: "w_doc" },
+  });
+  assert.equal(pinPosts.length, 1);
+  assert.deepEqual(pinPosts[0], { kind: "file", machine: "wlc", path: "C:\\Users\\26422\\proj\\summary.md", worker: "w_doc" });
+  const afterFilePinHtml = getEl("#panel-body").innerHTML;
+  assert(afterFilePinHtml.includes('id="nb-pins-cnt">2<'), "Pins count should update to 2 immediately");
+  assert(afterFilePinHtml.includes('data-nb-pin-file="C:\\Users\\26422\\proj\\summary.md"') && afterFilePinHtml.includes(">已收藏<"),
+    "Pinned deliverable button should flip to 已收藏");
+
+  const filePinId = pinsStore.find((p) => p.kind === "file")?.id;
+  assert(filePinId, "Created file pin must have an id");
+  pinDeletes.length = 0;
+  await fireClick("#panel-body", "[data-nb-unpin]", { dataset: { nbUnpin: filePinId } });
+  assert.deepEqual(pinDeletes, [filePinId]);
+  assert(getEl("#panel-body").innerHTML.includes('id="nb-pins-cnt">1<'), "Pins count should return to 1 after unpin");
+
+  // 10g. Preview & Download actions (Hub openFile, remote wide reader #/file, downloadArtifact)
+  fileFetches.length = 0;
+  await fireClick("#panel-body", "[data-nb-preview]", { dataset: { nbPreview: "/home/ubuntu/out/plan.md", nbMachine: "" } });
+  assert(fileFetches.some((u) => u.includes("plan.md") && !u.includes("machine=wlc")),
+    "Hub file preview should call openFile against Hub");
+
+  fileFetches.length = 0;
+  await fireClick("#panel-body", "[data-nb-dl]", {
+    dataset: { nbDl: "C:\\Users\\26422\\proj\\deck.docx", nbMachine: "wlc" },
+    classList: { add() {}, remove() {} },
+  });
+  assert(fileFetches.some((u) => u.includes("deck.docx") && u.includes("machine=wlc") && u.includes("download=1")),
+    "Remote file download should pass machine=wlc and download=1");
+
+  await fireClick("#panel-body", "[data-nb-preview]", { dataset: { nbPreview: "C:\\Users\\26422\\proj\\summary.md", nbMachine: "wlc" } });
+  const previewHash = new URL(ctx.location.hash.replace(/^#/, ""), "https://hub.example");
+  assert.equal(previewHash.pathname, "/file");
+  assert.equal(previewHash.searchParams.get("path"), "C:\\Users\\26422\\proj\\summary.md");
+  assert.equal(previewHash.searchParams.get("machine"), "wlc");
+
+  // 10h. Clicking entry pin jumps back to #/collie?entry=e42
+  await emitHash("#/notebook");
+  await fireClick("#panel-body", "[data-nb-jump]", { dataset: { nbJump: "e42" } });
+  assert.equal(ctx.location.hash, "#/collie?entry=e42", "Clicking entry pin should navigate to #/collie?entry=e42");
+}
+
+await runNotebookTests();
+
+console.log("Frontend runtime smoke test passed (login + #/collie + #/notebook + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip).");

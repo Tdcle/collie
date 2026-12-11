@@ -278,17 +278,17 @@ kbd {
 .create-btn:hover svg { color: var(--signal); }
 .create-btn:active { transform: scale(.985); }
 
-/* Bottom-Left 4-Button Utility Dock */
+/* Bottom-Left Utility Dock */
 .side-dock {
-  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px;
-  padding: 6px 8px max(8px, env(safe-area-inset-bottom));
+  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 3px;
+  padding: 6px 6px max(8px, env(safe-area-inset-bottom));
   border-top: 1px solid var(--line);
   background: color-mix(in srgb, var(--bg-2) 82%, var(--surface));
 }
 .dock-btn {
   position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
-  min-width: 0; padding: 6px 2px 5px; border-radius: 9px; text-decoration: none;
-  border: 1px solid transparent; color: var(--fg-2); font-size: 11px; font-weight: 500;
+  min-width: 0; padding: 6px 1px 5px; border-radius: 9px; text-decoration: none;
+  border: 1px solid transparent; color: var(--fg-2); font-size: 10.5px; font-weight: 500;
   transition: background .12s, border-color .12s, color .12s, box-shadow .12s;
 }
 .dock-btn svg { width: 16px; height: 16px; color: var(--fg-3); transition: color .12s; }

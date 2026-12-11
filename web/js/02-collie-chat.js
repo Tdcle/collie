@@ -279,6 +279,39 @@
     }
     openFile(path, triggerEl);
   }
+  const SUPER_PIN_ICO = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3.5h12a1.5 1.5 0 0 1 1.5 1.5v16l-7.5-4.5L4.5 21V5A1.5 1.5 0 0 1 6 3.5z"/></svg>`;
+  function superPinBtnHTML(e) {
+    if (!e?.id) return "";
+    const pinned = Boolean(typeof findEntryPin === "function" && findEntryPin(e.id));
+    return `<button type="button" class="pin-btn${pinned ? " is-pinned" : ""}" data-pin-entry="${esc(e.id)}" aria-pressed="${pinned ? "true" : "false"}" title="${pinned ? "已收藏（点击取消）" : "收藏到交付本"}">${SUPER_PIN_ICO}</button>`;
+  }
+  function superMsgActs(e, at) {
+    if (!e?.id) return "";
+    return `<div class="msg-acts">
+      <button type="button" data-copy="${esc(e.id)}" title="复制">${ICON_COPY}</button>
+      <button type="button" class="re-btn" data-re="${esc(e.id)}" title="引用回复">${ICON_QUOTE}</button>
+      ${superPinBtnHTML(e)}
+      ${at ? `<span class="t">${esc(sepTime(at))}</span>` : ""}</div>`;
+  }
+  function superMineActs(e, at) {
+    if (!e?.id) return "";
+    return `<div class="msg-acts">${at ? `<span class="t">${esc(sepTime(at))}</span>` : ""}
+      ${superPinBtnHTML(e)}
+      <button type="button" data-copy="${esc(e.id)}" title="复制">${ICON_COPY}</button></div>`;
+  }
+  function syncSuperPinButtons() {
+    const box = $("#super-thread");
+    if (!box) return;
+    const btns = box.querySelectorAll ? box.querySelectorAll("[data-pin-entry]") : [];
+    for (const b of btns) {
+      const eid = b.dataset?.pinEntry;
+      const pinned = Boolean(eid && typeof findEntryPin === "function" && findEntryPin(eid));
+      b.classList?.toggle?.("is-pinned", pinned);
+      b.setAttribute?.("aria-pressed", pinned ? "true" : "false");
+      b.title = pinned ? "已收藏（点击取消）" : "收藏到交付本";
+    }
+    if (view === "collie") renderSuper({ preservePos: true });
+  }
   const superMdCache = new Map();
   const superUserCache = new Map();
   function cachedCollieMd(e) {
@@ -1350,7 +1383,7 @@
       const renderCollieSay = (e, ei, cont, inDrawer = false) => {
         const at = +new Date(e.at) || 0;
         const { rendered, media } = cachedCollieMd(e);
-        const tailExtras = `${media}${replyOpts(e, ei)}${msgActs(e, at)}`;
+        const tailExtras = `${media}${replyOpts(e, ei)}${superMsgActs(e, at)}`;
         const resHTML = `<div class="say${cont ? " cont" : ""}${inDrawer ? " in-proc" : ""}"><span class="avatar">${cont ? "" : `<img src="/icon.svg" alt="">`}</span><div class="msg assistant" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${quote(e)}${rendered}${tailExtras}</div></div>`;
         sinceUser++; lastEvent = ""; lastCollie = e.id; sinceCollie = 0;
         return resHTML;
@@ -1591,7 +1624,7 @@
           }
           pushChunk(
             `user:${e.id || e.body?.client_id || vi}`,
-            `<div class="mine"><div class="msg user" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${quote(e)}${cachedUserText(e.text, "s:" + (e.id || vi))}</div>${receipt ? `<small class="send-state">${receipt}</small>` : ""}${mineActs(e, at)}</div>`
+            `<div class="mine"><div class="msg user" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${quote(e)}${cachedUserText(e.text, "s:" + (e.id || vi))}</div>${receipt ? `<small class="send-state">${receipt}</small>` : ""}${superMineActs(e, at)}</div>`
           );
           lastUser = e.id; sinceUser = 0; lastEvent = ""; sinceCollie++; lastQuoted = "";
           vi++;
@@ -2522,6 +2555,20 @@
   }
 
   $("#super-thread").addEventListener("click", async (ev) => {
+    const pinBtn = ev.target.closest("[data-pin-entry]");
+    if (pinBtn) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const eid = pinBtn.dataset.pinEntry;
+      const entry = chatEntries().find((x) => x.id === eid)
+        || liveEntries().find((x) => x.id === eid)
+        || (sup.entries || []).find((x) => x.id === eid);
+      if (entry && typeof pinEntryToNotebook === "function") {
+        try { await pinEntryToNotebook(entry); }
+        catch (err) { toast(err.message || "收藏操作失败", "attn"); }
+      }
+      return;
+    }
     const retry = ev.target.closest("[data-retry-say]");
     if (retry) {
       const mine = pendingSays.find((m) => m.body.client_id === retry.dataset.retrySay);
