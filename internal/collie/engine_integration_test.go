@@ -86,7 +86,7 @@ func TestEngineIntegrationResumeReplayAndAnswer(t *testing.T) {
 	if err = f.hub.engineCall(context.Background(), w, "events", "", nil, &page, url.Values{"after": {"0"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err = f.sp.ledger.consumeEnginePage(w, page, SessionSnapshot{}); err != nil {
+	if _, err = f.sp.ledger.consumeEnginePage(w, page, SessionSnapshot{}); err != nil {
 		t.Fatal(err)
 	}
 	var total int
@@ -116,7 +116,8 @@ func TestEngineIntegrationResumeReplayAndAnswer(t *testing.T) {
 	}
 	f.post(t, "answer", workerAnswer{"runner", "blue", question.ID, 1}, 200)
 	f.post(t, "answer", workerAnswer{"runner", "blue", question.ID, 1}, 409)
-	waitEngine(t, f, "runner", func(w Worker) bool { return w.Status == "idle" })
+	w = waitEngine(t, f, "runner", func(w Worker) bool { return w.Status == "idle" })
+	assertEngineReport(t, f, w, "result from turn-1", 1)
 	a, err := f.sp.ledger.GetAttempt(id)
 	if err != nil || a.Driver != appDriver || a.Epoch != w.Epoch || a.HandleID != w.HandleID || a.ActualModel != "mock-model" || a.ActualEffort != "high" || a.PaneID != "" {
 		t.Fatal(a, err)
@@ -126,13 +127,13 @@ func TestEngineIntegrationResumeReplayAndAnswer(t *testing.T) {
 		t.Fatal(show)
 	}
 	task, err := f.sp.ledger.GetTask(a.TaskID)
-	if err != nil || task.ReviewState != ReviewPending {
+	if err != nil || task.ReviewState != ReviewSubmitted {
 		t.Fatal(task, err)
 	}
 	// Turning off the rollout applies only to new dispatches.
 	f.sp.st.Settings.CodexDriver = "legacy"
 	f.post(t, "send", map[string]string{"to": "runner", "text": "second turn"}, 202)
-	waitEngine(t, f, "runner", func(w Worker) bool {
+	second := waitEngine(t, f, "runner", func(w Worker) bool {
 		var n int
 		f.sp.db.QueryRow("SELECT count(*) FROM engine_events WHERE handle_id=? AND json_extract(event,'$.kind')='turnCompleted'", w.HandleID).Scan(&n)
 		return n == 2
@@ -141,13 +142,20 @@ func TestEngineIntegrationResumeReplayAndAnswer(t *testing.T) {
 	if strings.Contains(show, "tokens: 42") {
 		t.Fatal("stale usage", show)
 	}
-	f.postAs(t, "win-fixture", "report", map[string]string{"attempt_id": id, "text": "verified"}, 200)
-	f.post(t, "tasks/"+a.TaskID+"/accept", map[string]string{"attempt_id": id}, 200)
+	assertEngineReport(t, f, second, "result from turn-2", 1)
+	if second.AttemptID == id {
+		t.Fatal("second submission reused a terminal attempt")
+	}
+	var prompt string
+	if err := f.sp.db.QueryRow("SELECT text FROM engine_prompts WHERE handle_id=? AND turn_id='turn-2'", w.HandleID).Scan(&prompt); err != nil || prompt != "second turn" {
+		t.Fatal(prompt, err)
+	}
+	f.post(t, "tasks/"+second.TaskID+"/accept", map[string]string{"attempt_id": second.AttemptID}, 200)
 	f.post(t, "send", map[string]string{"to": "runner", "text": "new task, same conversation"}, 202)
 	successor := waitEngine(t, f, "runner", func(w Worker) bool {
 		var n int
 		f.sp.db.QueryRow("SELECT count(*) FROM engine_events WHERE attempt_id=? AND json_extract(event,'$.kind')='turnCompleted'", w.AttemptID).Scan(&n)
-		return w.AttemptID != id && n == 1
+		return w.AttemptID != second.AttemptID && n == 1
 	})
 	if successor.engineRef() != w.engineRef() {
 		t.Fatal("follow-up replaced its engine", successor)
@@ -320,5 +328,153 @@ func TestEngineGateAndPersistentConflict(t *testing.T) {
 	spec.Cwd = "other"
 	if out = post(spec); out.Code != 409 {
 		t.Fatal(out.Code, out.Body.String())
+	}
+}
+
+func assertEngineReport(t *testing.T, f *runtimeFixture, w Worker, want string, count int) {
+	t.Helper()
+	if want != "" && (w.FirstTurn != "reported" || w.LastReport != want) {
+		t.Fatalf("worker projection: %+v", w)
+	}
+	var wakes int
+	err := f.sp.db.QueryRow("SELECT count(*) FROM task_outbox WHERE attempt_id=? AND event_kind IN ('report_result','report_progress')", w.AttemptID).Scan(&wakes)
+	if err != nil || wakes != count {
+		t.Fatalf("report wakes = %d, want %d: %v", wakes, count, err)
+	}
+	for range 2 {
+		if err := f.sp.projectOutboxLocked(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var triggers, queued int
+	for _, tr := range f.sp.st.Triggers {
+		if tr.SourceAttemptID == w.AttemptID && strings.HasPrefix(tr.OutboxID, "report/") {
+			if tr.Status == "queued" {
+				queued++
+				if !contains(tr.Targets, routerName) || !strings.Contains(tr.Text, want) {
+					t.Fatal(tr)
+				}
+			}
+			if tr.Thread != w.Thread {
+				t.Fatal(tr)
+			}
+			triggers++
+		}
+	}
+	if want != "" && queued != 1 {
+		t.Fatalf("queued report triggers = %d, want 1", queued)
+	}
+	if triggers != count {
+		t.Fatalf("router triggers = %d, want %d", triggers, count)
+	}
+}
+
+func TestEnginePromptMemoryAndCriteria(t *testing.T) {
+	f := engineFixture(t, 32)
+	memoryCatalog(t, f)
+	f.post(t, "project-memory/commit", memoryCommand{Project: "project", Layer: "current", Slug: "current", Content: "approved fixture memory", Reason: "checked"}, 200)
+	for _, driver := range []string{appDriver, "legacy"} {
+		f.sp.st.Settings.CodexDriver = driver
+		f.post(t, "spawn", map[string]any{"name": driver, "machine": "win", "kind": "codex", "cwd": "C:/repo", "task": "inspect the checkout", "acceptance": []AcceptanceCriterion{{ID: "proof", Check: "show the test result"}}}, 202)
+		w := *f.sp.st.Workers[driver]
+		var prompt string
+		if driver == appDriver {
+			waitEngine(t, f, w.Name, func(w Worker) bool { return w.FirstTurn == "delivered" })
+			if err := f.sp.db.QueryRow("SELECT text FROM engine_prompts WHERE handle_id=?", w.HandleID).Scan(&prompt); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			for _, tr := range f.sp.st.Triggers {
+				if tr.Key == "brief/"+w.AttemptID {
+					f.sp.deliver(context.Background(), w.Name, w.PaneID, []*Trigger{tr})
+					break
+				}
+			}
+			if len(f.worker.prompts) != 1 {
+				t.Fatal(f.worker.prompts)
+			}
+			prompt = f.worker.prompts[0].text
+		}
+		for _, term := range []string{"approved fixture memory", "inspect the checkout", `"id":"proof","check":"show the test result"`} {
+			if !strings.Contains(prompt, term) {
+				t.Fatal(driver, prompt)
+			}
+		}
+		for _, term := range []string{"You are worker", "How this works:", " report --attempt-id ", "BLOCKED:"} {
+			if strings.Contains(prompt, term) != (driver == "legacy") {
+				t.Fatal(driver, prompt)
+			}
+		}
+	}
+}
+
+func TestEngineCompletionOutcomes(t *testing.T) {
+	for _, status := range []string{"explicit", "progress", "failed", "interrupted", "empty"} {
+		t.Run(status, func(t *testing.T) {
+			f := engineFixture(t, 32)
+			f.sp.st.Settings.CodexDriver = appDriver
+			mode := "completion-" + status
+			if status == "explicit" || status == "progress" {
+				mode = "completion-completed"
+			}
+			dir := t.TempDir()
+			f.node.engines.factory = func() EngineDriver { return mockDriver(mode, dir) }
+			f.post(t, "spawn", map[string]string{"name": "runner", "machine": "win", "kind": "codex", "thread": "project-thread", "task": "work"}, 202)
+			w := waitEngine(t, f, "runner", func(w Worker) bool { return w.FirstTurn == "delivered" })
+			var want string
+			if status == "explicit" || status == "progress" {
+				want = "artifact attached"
+				if status == "progress" {
+					want = "BLOCKED: please confirm"
+				}
+				f.postAs(t, "win-fixture", "report", map[string]any{"attempt_id": w.AttemptID, "text": want, "artifacts": []ReportArtifact{{URI: "file:///fixture"}}}, 200)
+			}
+			w = waitEngine(t, f, "runner", func(w Worker) bool {
+				var n int
+				if err := f.sp.db.QueryRow("SELECT count(*) FROM task_events WHERE attempt_id=? AND kind='engine_turn_completed'", w.AttemptID).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				return n == 1
+			})
+			// Re-ingest the whole page, as after a lost response.
+			var page EngineEventPage
+			if err := f.hub.engineCall(context.Background(), w, "events", "", nil, &page, url.Values{"after": {"0"}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.sp.ledger.consumeEnginePage(w, page, SessionSnapshot{}); err != nil {
+				t.Fatal(err)
+			}
+			var tokens int
+			if err := f.sp.db.QueryRow("SELECT json_extract(payload_json,'$.payload.usage.total.totalTokens') FROM task_events WHERE attempt_id=? AND kind='engine_turn_completed'", w.AttemptID).Scan(&tokens); err != nil || tokens != 123 {
+				t.Fatal(tokens, err)
+			}
+			a := ledgerOK[TaskAttempt](t)(f.sp.ledger.GetAttempt(w.AttemptID))
+			if a.ActualModel != "mock-model" || a.ActualEffort != "high" {
+				t.Fatal(a)
+			}
+			if want != "" {
+				if len(w.Artifacts) != 1 || w.Artifacts[0].URI != "file:///fixture" {
+					t.Fatal(w.Artifacts)
+				}
+				assertEngineReport(t, f, w, want, 1)
+				if status == "progress" {
+					f.post(t, "send", map[string]string{"to": w.Name, "text": "confirmed"}, 202)
+					second := waitEngine(t, f, w.Name, func(w Worker) bool { return w.LastReport == "result from turn-2" })
+					if second.AttemptID != w.AttemptID {
+						t.Fatal("progress report replaced attempt")
+					}
+					assertEngineReport(t, f, second, "result from turn-2", 2)
+				}
+				return
+			}
+			task := ledgerOK[Task](t)(f.sp.ledger.GetTask(w.TaskID))
+			if w.FirstTurn == "reported" || w.LastReport != "" || task.ReviewState != ReviewPending {
+				t.Fatal(w, task)
+			}
+			if status != "empty" && (a.Status != status || task.ScheduleState != ScheduleTerminal) {
+				t.Fatal(a, task)
+			}
+			assertEngineReport(t, f, w, "", 0)
+		})
 	}
 }

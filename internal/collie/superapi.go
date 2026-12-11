@@ -287,7 +287,7 @@ func (s *Server) superWorkerDetail(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	if err := worker.loadReportArtifacts(sp.db); err != nil {
+	if err := worker.loadReports(sp.db); err != nil {
 		fail(w, err)
 		return
 	}
@@ -759,7 +759,7 @@ func (sp *Super) queueWorkerAt(to, text, thread, pane string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if task.ScheduleState == ScheduleTerminal && wk.Driver == appDriver {
+		if task.ScheduleState == ScheduleTerminal && structuredDriver(wk.Driver) {
 			// A report can precede the final native event. Bind the follow-up once the previous turn has drained.
 			return sp.ingestLocked("router", thread, routerName, text, "", to, "").ID, nil
 		}
@@ -1174,7 +1174,7 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	wkCopy := *wk
-	if wkCopy.Driver == appDriver && !wkCopy.Ended {
+	if structuredDriver(wkCopy.Driver) && !wkCopy.Ended {
 		sp.mu.Unlock()
 		err := sp.stopEngine(r.Context(), wkCopy)
 		sp.mu.Lock()
@@ -1233,7 +1233,7 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 			time.Sleep(cfg.escSettle)
 		}
 	}
-	if wkCopy.Driver != appDriver && kinds[wkCopy.Kind] == "codex" && wkCopy.Session != "" {
+	if !structuredDriver(wkCopy.Driver) && kinds[wkCopy.Kind] == "codex" && wkCopy.Session != "" {
 		// Its turn runs in Codex's shared daemon and outlives the terminal.
 		if err := s.stopCodexTurn(r.Context(), wkCopy.Machine, wkCopy.Session); err != nil {
 			log.Printf("stop %s: interrupt its codex turn: %v", wkCopy.Name, err)
@@ -2132,7 +2132,7 @@ func (s *Server) answerWorker(w http.ResponseWriter, r *http.Request, body worke
 	defer sp.requestMu.Unlock()
 	sp.mu.Lock()
 	wk := sp.st.Workers[body.Worker]
-	if wk != nil && wk.Driver == appDriver && !wk.Ended && !wk.Stopped {
+	if wk != nil && structuredDriver(wk.Driver) && !wk.Ended && !wk.Stopped {
 		native := body.RequestID == ""
 		if !native {
 			card, e := sp.ledger.GetRequest(body.RequestID)

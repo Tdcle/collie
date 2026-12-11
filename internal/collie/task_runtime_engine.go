@@ -82,7 +82,7 @@ func (sp *Super) pollEngines(ctx context.Context) {
 	sp.mu.Lock()
 	var workers []Worker
 	for _, w := range sp.st.Workers {
-		if w.Driver == appDriver && !w.Ended && !w.Stopped {
+		if structuredDriver(w.Driver) && !w.Ended && !w.Stopped {
 			workers = append(workers, *w)
 		}
 	}
@@ -148,7 +148,7 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 		sp.requestMu.Unlock()
 		return nil
 	}
-	err := sp.ledger.consumeEnginePage(w, page, snap)
+	err := sp.consumeEnginePageLocked(cur, page, snap)
 	var list []*Trigger
 	if err == nil {
 		var card string
@@ -191,11 +191,15 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 					}
 					if task.ScheduleState == ScheduleTerminal && cur.FirstTurn != "queued" {
 						key := "followup/" + t.ID
-						goal := t.Text
-						t.Text += "\n\nReport this follow-up with collie report --attempt-id " + (spawnIdentity{RequestID: key}).attempt()
-						sp.markTriggerDirtyLocked(t.ID)
-						if err = sp.bindExistingSessionLocked(cur, goal, key); err != nil {
-							t.Text = goal
+						var replay bool
+						err = sp.db.QueryRow("SELECT EXISTS(SELECT 1 FROM engine_deliveries WHERE attempt_id=? AND trigger_id=?)", cur.AttemptID, t.ID).Scan(&replay)
+						if err != nil {
+							break
+						}
+						if !replay {
+							err = sp.bindExistingSessionLocked(cur, t.Text, key)
+						}
+						if err != nil {
 							break
 						}
 					}
@@ -210,6 +214,14 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 	sp.requestMu.Unlock()
 	if err == nil && len(list) > 0 {
 		sp.deliverBound(ctx, w.Name, "", list, &w, w.Session)
+	}
+	return err
+}
+
+func (sp *Super) consumeEnginePageLocked(w *Worker, page EngineEventPage, snap SessionSnapshot) error {
+	summary, err := sp.ledger.consumeEnginePage(*w, page, snap)
+	if err == nil && summary != "" {
+		sp.noteReportLocked(w, summary)
 	}
 	return err
 }
@@ -234,7 +246,14 @@ func (sp *Super) engineUnavailable(w Worker, err error) error {
 	return err
 }
 
-func (sp *Super) engineSend(ctx context.Context, w Worker, key, text string, first bool) error {
+func (sp *Super) engineSend(ctx context.Context, w Worker, key, triggerID, text string, first bool) error {
+	// Pin the baseline before the child can run a report command. Transport
+	// retries share the original baseline, including across a Hub restart.
+	if _, err := sp.db.Exec(`INSERT INTO engine_deliveries(op_id,attempt_id,trigger_id,after_seq,report_seq)
+ SELECT ?,?,?,(SELECT coalesce(max(seq),0) FROM engine_events WHERE handle_id=?),coalesce(max(seq),0)
+ FROM task_events WHERE attempt_id=? ON CONFLICT(op_id) DO NOTHING`, key, w.AttemptID, triggerID, w.HandleID, w.AttemptID); err != nil {
+		return err
+	}
 	var turn TurnRef
 	if err := sp.s.engineCall(ctx, w, "send", key, SendSpec{w.engineRef(), text}, &turn, nil); err != nil {
 		return err
@@ -245,14 +264,18 @@ func (sp *Super) engineSend(ctx context.Context, w Worker, key, text string, fir
 	if _, err := sp.db.Exec("INSERT INTO engine_prompts(handle_id,turn_id,text) VALUES(?,?,?) ON CONFLICT DO NOTHING", w.HandleID, turn.TurnID, text); err != nil {
 		return err
 	}
-	if !first {
-		return nil
-	}
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	cur := sp.st.Workers[w.Name]
 	if cur == nil || cur.AttemptID != w.AttemptID {
 		return ErrTaskTransition
+	}
+	if !first {
+		if cur.FirstTurn == "" {
+			cur.FirstTurn = "delivered"
+			sp.markWorkerDirtyLocked(cur.Name)
+		}
+		return nil
 	}
 	return sp.confirmBriefLocked(cur, attemptReply{AttemptID: w.AttemptID, Session: w.Session, State: "confirmed"})
 }
@@ -315,7 +338,13 @@ func (sp *Super) stopEngine(ctx context.Context, w Worker) error {
 	if err != nil {
 		return err
 	}
-	return sp.ledger.consumeEnginePage(w, page, final)
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	cur := sp.st.Workers[w.Name]
+	if cur == nil || cur.AttemptID != w.AttemptID || cur.engineRef() != w.engineRef() {
+		return ErrTaskTransition
+	}
+	return sp.consumeEnginePageLocked(cur, page, final)
 }
 
 func (sp *Super) engineAnswer(ctx context.Context, w Worker, body workerAnswer, by string) error {

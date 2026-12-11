@@ -1,6 +1,7 @@
 package collie
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -119,6 +120,10 @@ func (l *TaskLedger) RecordNodeReceipt(key string, n NodeReceipt) (TaskReceipt, 
 // Seq orders reports within an attempt. Until acceptance or replacement,
 // a worker can amend its submission, including one inferred from a native turn.
 func (l *TaskLedger) Report(p ReportPayloadV1) (TaskReceipt, error) {
+	return l.transaction(func(tx *sql.Tx) (TaskReceipt, error) { return reportInTx(tx, p) })
+}
+
+func reportInTx(tx *sql.Tx, p ReportPayloadV1) (TaskReceipt, error) {
 	pair, err := json.Marshal([2]string{p.AttemptID, p.EventID})
 	if err != nil {
 		return TaskReceipt{}, err
@@ -129,7 +134,7 @@ func (l *TaskLedger) Report(p ReportPayloadV1) (TaskReceipt, error) {
 	if blocked {
 		c.requestID = "q-" + hashToken(key)
 	}
-	return l.apply(key, c, p, func(m *ledgerMutation) error {
+	return applyLedgerTx(tx, key, c, p, func(m *ledgerMutation) error {
 		if p.EventID == "" || p.Seq < 1 || (p.Kind != "progress" && p.Kind != "result") {
 			return ErrTaskTransition
 		}

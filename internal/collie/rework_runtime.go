@@ -68,7 +68,7 @@ func (sp *Super) continueRework(receipt TaskReceipt) (reworkDelivery, error) {
 	}
 	task.Revision = reviewed.Revision
 	brief := reworkBrief(task)
-	if !reserved && matches && !w.Ended && !w.Stopped && (w.PaneID != "" || w.Driver == appDriver && w.HandleID == old.HandleID && w.Epoch == old.Epoch) && (old.NativeSessionID == "" || w.Session == "" || old.NativeSessionID == w.Session) {
+	if !reserved && matches && !w.Ended && !w.Stopped && (w.PaneID != "" || structuredDriver(w.Driver) && w.HandleID == old.HandleID && w.Epoch == old.Epoch) && (old.NativeSessionID == "" || w.Session == "" || old.NativeSessionID == w.Session) {
 		defer sp.mu.Unlock()
 		cmd := ledgerCommand{receiptKind: dispatchAccepted, eventKind: "rework_send", taskID: task.TaskID, attemptID: old.AttemptID}
 		_, err = sp.ledger.apply(key, cmd, struct {

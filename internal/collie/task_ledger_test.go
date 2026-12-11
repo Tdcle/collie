@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -503,5 +504,39 @@ func TestTaskLedgerTaskAndAttemptIsolation(t *testing.T) {
 	// The rejected report never claimed the worker's real event identity.
 	p.TaskID = "t"
 	ok(l.Report(p))
+	ledgerAxes(t, l, ScheduleTerminal, ReviewSubmitted)
+}
+
+func TestEngineCompletionRollsBackAndRestoresWorker(t *testing.T) {
+	l := testLedgerAt(t, filepath.Join(t.TempDir(), "herd.db"))
+	ok := ledgerOK[TaskReceipt](t)
+	ok(l.Dispatch("dispatch", ledgerContract()))
+	w := Worker{Name: "worker", Machine: "win", TaskID: "t", AttemptID: "a", Driver: "fixture-rpc", Session: "session", HandleID: "handle", Epoch: 1, FirstTurn: "delivered"}
+	ok(l.StartAttempt("start", AttemptSpec{TaskID: w.TaskID, AttemptID: w.AttemptID, Machine: w.Machine, Driver: w.Driver, HandleID: w.HandleID, Epoch: w.Epoch, WorkerName: w.Name}))
+	event := TurnCompleted{EventHeader: EventHeader{TurnRef: TurnRef{SessionRef: w.engineRef(), TurnID: "turn"}, Sequence: 1}, Status: "completed", FinalText: `verified
+with evidence`}
+	raw := ledgerOK[[]byte](t)(MarshalEngineEvent(event))
+	page := EngineEventPage{Records: []EngineRecord{{Cursor: 1, Event: raw}}}
+	exec := ledgerOK[sql.Result](t)
+	exec(l.db.Exec(`CREATE TRIGGER reject_engine_wake BEFORE INSERT ON task_outbox WHEN NEW.event_kind='report_result'
+ BEGIN SELECT RAISE(ABORT,'fixture outbox failure'); END`))
+	if _, err := l.consumeEnginePage(w, page, SessionSnapshot{}); err == nil || !strings.Contains(err.Error(), "fixture outbox failure") {
+		t.Fatalf("expected outbox failure, got %v", err)
+	}
+	var events int
+	if err := l.db.QueryRow("SELECT count(*) FROM engine_events").Scan(&events); err != nil || events != 0 {
+		t.Fatal(events, err)
+	}
+	ledgerAxes(t, l, ScheduleStarting, ReviewPending)
+	exec(l.db.Exec("DROP TRIGGER reject_engine_wake"))
+	if got := ledgerOK[string](t)(l.consumeEnginePage(w, page, SessionSnapshot{})); got != event.FinalText {
+		t.Fatal(got)
+	}
+	if got := ledgerOK[string](t)(l.consumeEnginePage(w, page, SessionSnapshot{})); got != "" {
+		t.Fatal("replayed report", got)
+	}
+	if err := w.loadReports(l.db); err != nil || w.LastReport != event.FinalText || w.FirstTurn != "reported" || w.ReportAt.IsZero() {
+		t.Fatal(w, err)
+	}
 	ledgerAxes(t, l, ScheduleTerminal, ReviewSubmitted)
 }

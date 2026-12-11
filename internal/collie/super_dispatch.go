@@ -369,7 +369,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 			w.EngineOpen.Sandbox = "danger-full-access"
 		}
 	}
-	w.NodeReceipts = m.attemptReceipts || w.Driver == appDriver
+	w.NodeReceipts = m.attemptReceipts || structuredDriver(w.Driver)
 	w.LaunchPending = true
 	if err := sp.registerDispatch(w, id, model, effort); err != nil {
 		sp.mu.Unlock()
@@ -421,7 +421,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 
-		if launchWorker.Driver == appDriver {
+		if structuredDriver(launchWorker.Driver) {
 			started <- sp.launchEngine(ctx, launchWorker, bin)
 			return
 		}
@@ -465,6 +465,9 @@ func (w *Worker) briefHeader() string {
 }
 
 func workerBrief(bin string, w *Worker) string {
+	if structuredDriver(w.Driver) {
+		return strings.TrimSpace(w.Task)
+	}
 	report := shellBin(bin) + " report"
 	if w.AttemptID != "" && (w.Machine == "" || w.NodeReceipts) {
 		report += " --attempt-id " + w.AttemptID
@@ -488,7 +491,7 @@ func (sp *Super) Report(name, text string) error {
 func (sp *Super) noteReportLocked(w *Worker, text string) {
 	name := w.Name
 	delete(sp.workerAskedAt, name)
-	if w.FirstTurn != "" {
+	if w.FirstTurn != "" || structuredDriver(w.Driver) {
 		w.FirstTurn = "reported"
 	}
 	w.LastReport, w.ReportAt = text, time.Now()

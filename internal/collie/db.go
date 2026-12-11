@@ -225,7 +225,7 @@ func loadState(db *sql.DB, home string) (*State, error) {
 			result, detail = "failed", w.Note
 		case w.Status == "blocked":
 			result = "blocked"
-		case w.PaneID != "" || w.Driver == appDriver && w.HandleID != "":
+		case w.PaneID != "" || structuredDriver(w.Driver) && w.HandleID != "":
 			result = "started"
 		}
 		st.recordWorkerStart(w, result, detail)
@@ -240,7 +240,7 @@ func loadState(db *sql.DB, home string) (*State, error) {
 		return nil, err
 	}
 	for _, w := range st.Workers {
-		if err := w.loadReportArtifacts(db); err != nil {
+		if err := w.loadReports(db); err != nil {
 			return nil, err
 		}
 	}

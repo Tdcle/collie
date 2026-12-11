@@ -109,9 +109,24 @@ func (w *Worker) addReportArtifacts(artifacts []ReportArtifact) {
 
 // Rebuild the projection from committed reports when loading a worker. This
 // also covers older worker rows and a restart before the worker was flushed.
-func (w *Worker) loadReportArtifacts(db *sql.DB) error {
+func (w *Worker) loadReports(db *sql.DB) error {
 	if w.AttemptID == "" {
 		return nil
+	}
+	if structuredDriver(w.Driver) {
+		var summary string
+		var at int64
+		err := db.QueryRow(`SELECT json_extract(payload_json,'$.summary'),created_at FROM task_events
+ WHERE attempt_id=? AND audit_only=0 AND seq>0 ORDER BY seq DESC LIMIT 1`, w.AttemptID).Scan(&summary, &at)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil {
+			w.FirstTurn, w.LastReport = "reported", summary
+			if w.ReportAt.UnixMilli() != at {
+				w.ReportAt = time.UnixMilli(at)
+			}
+		}
 	}
 	w.Artifacts = nil
 	return loadRows(db, `SELECT json_extract(payload_json,'$.artifacts') FROM task_events

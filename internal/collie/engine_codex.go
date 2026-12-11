@@ -32,9 +32,28 @@ func (e *EngineError) Unwrap() error { return e.Cause }
 type codexEngineTurn struct {
 	id                                         string
 	started, interruptWanted, interruptRunning bool
+	finalText, unphasedText                    string
 	usage                                      *Usage
 	ctx                                        context.Context
 	cancel                                     context.CancelFunc
+}
+
+type codexTurnItem struct {
+	ID, Type, Phase, Text string
+}
+
+// Older models omit phase. Only their trailing assistant item can stand in
+// for a declared final answer; an earlier preamble may precede tool calls.
+func (t *codexEngineTurn) completedItem(item codexTurnItem) {
+	t.unphasedText = ""
+	if item.Type == "agentMessage" {
+		switch item.Phase {
+		case "final_answer":
+			t.finalText = item.Text
+		case "":
+			t.unphasedText = item.Text
+		}
+	}
 }
 
 type engineInput struct {
@@ -499,6 +518,7 @@ func (d *CodexAppServerDriver) onFrame(m rpcFrame) error {
 			ID     string          `json:"id"`
 			Status string          `json:"status"`
 			Error  json.RawMessage `json:"error"`
+			Items  []codexTurnItem `json:"items"`
 		} `json:"turn"`
 		TokenUsage *Usage          `json:"tokenUsage"`
 		RequestID  json.RawMessage `json:"requestId"`
@@ -562,9 +582,12 @@ func (d *CodexAppServerDriver) onFrame(m rpcFrame) error {
 	case "item/agentMessage/delta":
 		d.emit(Delta{d.header(id), p.ItemID, p.Delta})
 	case "item/started", "item/completed":
-		var item struct{ ID, Type string }
+		var item codexTurnItem
 		if err := json.Unmarshal(p.Item, &item); err != nil {
 			return err
+		}
+		if m.Method == "item/completed" {
+			t.completedItem(item)
 		}
 		if codexToolItem(item.Type) {
 			d.emit(ToolActivity{d.header(id), item.ID, item.Type, strings.TrimPrefix(m.Method, "item/"), p.Item})
@@ -584,7 +607,10 @@ func (d *CodexAppServerDriver) onFrame(m rpcFrame) error {
 			d.emit(event)
 		}
 		clear(d.pending)
-		d.emit(TurnCompleted{d.header(id), p.Turn.Status, d.run, t.usage, p.Turn.Error})
+		for _, item := range p.Turn.Items {
+			t.completedItem(item)
+		}
+		d.emit(TurnCompleted{EventHeader: d.header(id), Status: p.Turn.Status, RunInfo: d.run, Usage: t.usage, Error: p.Turn.Error, FinalText: firstNonEmpty(t.finalText, t.unphasedText)})
 	}
 	return nil
 }

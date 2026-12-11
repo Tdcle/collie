@@ -215,7 +215,7 @@ func (sp *Super) reconcileLaunches(ctx context.Context) {
 	sp.mu.Lock()
 	var pending []Worker
 	for _, w := range sp.st.Workers {
-		if w.Driver != appDriver && (w.LaunchPending || w.DeliveryPending) && !w.Ended && !w.Stopped {
+		if !structuredDriver(w.Driver) && (w.LaunchPending || w.DeliveryPending) && !w.Ended && !w.Stopped {
 			pending = append(pending, *w)
 		}
 	}
@@ -342,12 +342,16 @@ func (sp *Super) bindExistingSessionLocked(w *Worker, goal, key string) error {
 	if err := sp.registerDispatch(&bound, id, w.Model, w.Effort); err != nil {
 		return err
 	}
-	if w.Driver == appDriver || w.PaneID != "" {
+	if structuredDriver(w.Driver) || w.PaneID != "" {
 		if err := sp.recordAttemptAck(&bound, "start", "confirmed", w.PaneID, w.Session); err != nil {
 			return err
 		}
 	}
 	w.TaskID, w.AttemptID, w.ApprovalID = bound.TaskID, bound.AttemptID, ""
+	if structuredDriver(w.Driver) {
+		// The new attempt shares a conversation, but owns its own report.
+		w.FirstTurn, w.LastReport, w.ReportAt = "", "", time.Time{}
+	}
 	w.Artifacts = nil
 	w.ReworkMode, w.ReviewOfTaskID = "", ""
 	w.DeliveryPending = false

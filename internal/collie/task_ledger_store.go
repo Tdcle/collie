@@ -41,7 +41,7 @@ func (l *TaskLedger) GetTask(id string) (Task, error) { return readTask(l.db, id
 
 func readAttempt(db ledgerReader, id string) (TaskAttempt, error) {
 	var a TaskAttempt
-	err := db.QueryRow(`SELECT coalesce(nullif(driver,''),'legacy'),handle_id,CASE WHEN driver='app-server' THEN cast(instance_epoch AS INTEGER) ELSE 0 END,rework_mode,previous_attempt_id,cwd,attempt_id,task_id,seq,machine,engine,requested_model,actual_model,actual_effort,effort,
+	err := db.QueryRow(`SELECT coalesce(nullif(driver,''),'legacy'),handle_id,CASE WHEN driver NOT IN ('','legacy') THEN cast(instance_epoch AS INTEGER) ELSE 0 END,rework_mode,previous_attempt_id,cwd,attempt_id,task_id,seq,machine,engine,requested_model,actual_model,actual_effort,effort,
  worker_name,pane_id,native_session_id,instance_epoch,status,started_at,ended_at,ack_state FROM task_attempts WHERE attempt_id=?`, id).
 		Scan(&a.Driver, &a.HandleID, &a.Epoch, &a.ReworkMode, &a.PreviousAttemptID, &a.Cwd, &a.AttemptID, &a.TaskID, &a.Seq, &a.Machine, &a.Engine, &a.RequestedModel, &a.ActualModel, &a.ActualEffort, &a.Effort, &a.WorkerName,
 			&a.PaneID, &a.NativeSessionID, &a.InstanceEpoch, &a.Status, &a.StartedAt, &a.EndedAt, &a.AckState)

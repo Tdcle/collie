@@ -7,6 +7,9 @@ import (
 	"fmt"
 )
 
+// An empty driver is the legacy default on older worker rows.
+func structuredDriver(driver string) bool { return driver != "" && driver != "legacy" }
+
 type EngineDriver interface {
 	Caps() Capabilities
 	Events() <-chan EngineEvent
@@ -149,6 +152,7 @@ type TurnCompleted struct {
 	RunInfo     RunInfo         `json:"runInfo"`
 	Usage       *Usage          `json:"usage"`
 	Error       json.RawMessage `json:"error,omitempty"`
+	FinalText   string          `json:"finalText,omitempty"` // Final assistant answer for this turn.
 }
 
 type Fault struct {

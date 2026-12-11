@@ -73,6 +73,25 @@ func mockEngine(mode string) error {
 	}
 	turn := ""
 	turnEvent := func(method, status string) {
+		if method == "turn/completed" && mode == "fast-complete" {
+			items := []map[string]string{{"type": "agentMessage", "text": "old model preamble"}, {"type": "commandExecution", "id": "tool"}}
+			if turn == "turn-1" {
+				items = append(items, map[string]string{"type": "agentMessage", "text": "legacy final"})
+			}
+			if turn == "turn-2" {
+				items = append(items, map[string]string{"type": "agentMessage", "phase": "partial_answer", "text": "partial only"})
+			}
+			notify(method, map[string]any{"threadId": thread, "turn": map[string]any{"id": turn, "status": status, "items": items}})
+			return
+		}
+		if method == "turn/completed" && (mode == "integration" || strings.HasPrefix(mode, "completion-")) {
+			item := map[string]string{"id": "comment", "type": "agentMessage", "phase": "commentary", "text": "working"}
+			notify("item/completed", map[string]any{"threadId": thread, "turnId": turn, "item": item})
+			if mode != "completion-empty" {
+				item = map[string]string{"id": "final", "type": "agentMessage", "phase": "final_answer", "text": "result from " + turn}
+				notify("item/completed", map[string]any{"threadId": thread, "turnId": turn, "item": item})
+			}
+		}
 		notify(method, map[string]any{"threadId": thread, "turn": map[string]string{"id": turn, "status": status}})
 	}
 	normalParams := func() map[string]any { return map[string]any{"threadId": thread, "turnId": turn, "itemId": "item-1"} }
@@ -186,6 +205,14 @@ func mockEngine(mode string) error {
 				} else {
 					turnEvent("turn/completed", "completed")
 				}
+			case "completion-failed", "completion-interrupted", "completion-completed", "completion-empty":
+				p["tokenUsage"] = Usage{Total: TokenCounts{TotalTokens: 123}}
+				notify("thread/tokenUsage/updated", p)
+				status := strings.TrimPrefix(mode, "completion-")
+				if status == "empty" {
+					status = "completed"
+				}
+				turnEvent("turn/completed", status)
 			case "overflow":
 				for range 400 {
 					p["delta"] = "chunk"
@@ -364,6 +391,15 @@ func TestEngineCodexLifecycle(t *testing.T) {
 				e := nextEngineEvent[TurnCompleted](t, ctx, d)
 				if e.TurnRef != turn || e.Status != "completed" || e.RunInfo != (RunInfo{"mock-model", "high", "fast", "mock"}) {
 					t.Fatal(e)
+				}
+				if mode == "fast-complete" {
+					want := ""
+					if i == 1 {
+						want = "legacy final"
+					}
+					if e.FinalText != want {
+						t.Fatalf("turn %d final text = %q, want %q", i, e.FinalText, want)
+					}
 				}
 				switch i {
 				case 1:

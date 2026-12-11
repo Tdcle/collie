@@ -903,7 +903,7 @@ func (sp *Super) tick(parent context.Context) {
 	}
 	// 2. Worker lifecycle → triggers for the router.
 	for _, w := range sp.st.Workers {
-		if w.Driver == appDriver || w.Stopped || w.LaunchPending {
+		if structuredDriver(w.Driver) || w.Stopped || w.LaunchPending {
 			delete(live, w.Name)
 			continue
 		}
@@ -1296,7 +1296,7 @@ func (sp *Super) tick(parent context.Context) {
 	for _, target := range targets {
 		sp.mu.Lock()
 		wk := sp.st.Workers[target]
-		engine := wk != nil && wk.Driver == appDriver
+		engine := wk != nil && structuredDriver(wk.Driver)
 		sp.mu.Unlock()
 		if engine {
 			continue
@@ -1492,7 +1492,7 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 	}
 	sp.mu.Lock()
 	fresh := target == routerName && sp.routerFresh
-	var firstBrief string
+	var firstBrief bool
 	var contextWorker Worker
 	if expected != nil {
 		cur := sp.st.Workers[target]
@@ -1503,18 +1503,25 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 	}
 	if w := sp.st.Workers[target]; w != nil {
 		contextWorker = *w
-		if w.FirstTurn == "queued" {
-			firstBrief = w.briefHeader()
+		firstBrief = w.FirstTurn == "queued"
+		// A fast completion can commit before the native send receipt reaches the Hub.
+		if structuredDriver(w.Driver) && list[0].Key == "brief/"+w.AttemptID {
+			firstBrief = true
 		}
 	}
 	sp.mu.Unlock()
-	if contextWorker.DeliveryPending && firstBrief != "" {
+	if contextWorker.DeliveryPending && firstBrief {
 		return
 	}
-	if firstBrief != "" {
+	if firstBrief {
 		// A follow-up can arrive while the agent is still starting. Its
 		// initial instructions must head the first delivered batch.
-		i := slices.IndexFunc(list, func(t *Trigger) bool { return t.Source == "system" && firstLine(t.Text) == firstBrief })
+		i := slices.IndexFunc(list, func(t *Trigger) bool {
+			if structuredDriver(contextWorker.Driver) {
+				return t.Key == "brief/"+contextWorker.AttemptID
+			}
+			return t.Source == "system" && firstLine(t.Text) == contextWorker.briefHeader()
+		})
 		if i < 0 {
 			return
 		}
@@ -1583,7 +1590,7 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 				b.WriteString("\n\n---\n\n")
 			}
 			text := strings.TrimSpace(t.Text)
-			if t.Source != "system" && !strings.HasPrefix(text, "You are worker ") {
+			if !structuredDriver(contextWorker.Driver) && t.Source != "system" && !strings.HasPrefix(text, "You are worker ") {
 				b.WriteString("[Collie 补充指令]\n")
 			}
 			b.WriteString(text)
@@ -1596,7 +1603,7 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 		if len(nativeSession) > 0 {
 			session = nativeSession[0]
 		}
-		d, e := sp.memoryDelivery(target, pane, session, list, contextWorker, fresh || firstBrief != "", b.String())
+		d, e := sp.memoryDelivery(target, pane, session, list, contextWorker, fresh || firstBrief, b.String())
 		if e != nil {
 			log.Printf("resolve prompt memory: %v", e)
 			return
@@ -1620,9 +1627,9 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 		}()
 	}
 	var err error
-	firstAttempt := firstBrief != "" && contextWorker.AttemptID != ""
-	if contextWorker.Driver == appDriver {
-		err = sp.engineSend(ctx, contextWorker, packetKey, b.String(), firstAttempt)
+	firstAttempt := firstBrief && contextWorker.AttemptID != ""
+	if structuredDriver(contextWorker.Driver) {
+		err = sp.engineSend(ctx, contextWorker, packetKey, list[0].ID, b.String(), firstAttempt)
 	} else if firstAttempt {
 		if pane != contextWorker.PaneID {
 			return
@@ -1640,7 +1647,7 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 	if err != nil {
 		log.Printf("deliver to %s: %v", target, err)
 		var rejection *engineHTTPError
-		if contextWorker.Driver == appDriver && errors.As(err, &rejection) && rejection.status >= 400 && rejection.status < 500 {
+		if structuredDriver(contextWorker.Driver) && errors.As(err, &rejection) && rejection.status >= 400 && rejection.status < 500 {
 			// This durable operation was rejected. Replaying its ID can only
 			// return the same result, so surface it and release the queue.
 			for _, t := range list {
@@ -2079,7 +2086,7 @@ func (sp *Super) Show(id string) (string, bool) {
 		if w.Note != "" {
 			fmt.Fprintf(&b, "\nnote: %s\n", w.Note)
 		}
-		if w.Driver == appDriver {
+		if structuredDriver(w.Driver) {
 			b.WriteString(sp.showEngine(*w))
 			return b.String(), true
 		}

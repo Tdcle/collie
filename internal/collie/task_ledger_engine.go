@@ -19,49 +19,54 @@ CREATE TABLE IF NOT EXISTS engine_inputs(
  button_id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL UNIQUE REFERENCES task_requests(request_id),handle_id TEXT NOT NULL,epoch INTEGER NOT NULL,
  turn_id TEXT NOT NULL,native_id TEXT NOT NULL,event BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS engine_native_input ON engine_inputs(handle_id,epoch,turn_id,native_id);
+-- Capture the report sequence before sending, including retries after a lost ACK.
+CREATE TABLE IF NOT EXISTS engine_deliveries(
+ op_id TEXT PRIMARY KEY,attempt_id TEXT NOT NULL,trigger_id TEXT NOT NULL,after_seq INTEGER NOT NULL,report_seq INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS engine_deliveries_attempt ON engine_deliveries(attempt_id,after_seq);
 CREATE TABLE IF NOT EXISTS engine_prompts(handle_id TEXT NOT NULL,turn_id TEXT NOT NULL,text TEXT NOT NULL,PRIMARY KEY(handle_id,turn_id));
 `
 
 // The cursor, raw typed event, input binding and its task projection are
 // committed together. Rollback leaves the previous cursor safe to replay.
-func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap SessionSnapshot) error {
+func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap SessionSnapshot) (string, error) {
 	if len(page.Records) == 0 && !page.Truncated && !page.Done {
-		return nil
+		return "", nil
 	}
 	tx, err := l.db.Begin()
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer tx.Rollback()
 	attempt, err := readAttempt(tx, w.AttemptID)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if attempt.Driver != appDriver || attempt.HandleID != w.HandleID || attempt.Epoch != w.Epoch || attempt.Machine != w.Machine || attempt.TaskID != w.TaskID {
-		return ErrTaskTransition
+	if !structuredDriver(attempt.Driver) || attempt.Driver != w.Driver || attempt.HandleID != w.HandleID || attempt.Epoch != w.Epoch || attempt.Machine != w.Machine || attempt.TaskID != w.TaskID {
+		return "", ErrTaskTransition
 	}
 	task, err := readTask(tx, w.TaskID)
 	if err != nil {
-		return err
+		return "", err
 	}
 	m := ledgerMutation{tx: tx, task: task, now: time.Now().UnixMilli()}
+	var report string
 	changed := false
 	for _, r := range page.Records {
 		e, err := UnmarshalEngineEvent(r.Event)
 		if err != nil {
-			return err
+			return "", err
 		}
 		h := e.Header()
 		if h.SessionRef != w.engineRef() || h.Sequence == 0 || r.Cursor == 0 {
-			return errors.New("foreign engine event")
+			return "", errors.New("foreign engine event")
 		}
 		res, err := tx.Exec("INSERT INTO engine_events(machine,attempt_id,handle_id,epoch,seq,cursor,event) VALUES(?,?,?,?,?,?,?) ON CONFLICT(machine,attempt_id,epoch,seq) DO NOTHING", w.Machine, w.AttemptID, w.HandleID, w.Epoch, h.Sequence, r.Cursor, []byte(r.Event))
 		if err != nil {
-			return err
+			return "", err
 		}
 		n, err := res.RowsAffected()
 		if err != nil {
-			return err
+			return "", err
 		}
 		if n == 0 {
 			continue
@@ -72,6 +77,13 @@ func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap Sess
 		case *TurnCompleted:
 			err = m.engineRun(w, v.RunInfo)
 			if err == nil {
+				var summary string
+				summary, err = m.completeEngineTurn(w, v)
+				if summary != "" {
+					report = summary
+				}
+			}
+			if err == nil {
 				err = m.engineAudit(w, r.Event, h.Sequence, "engine_turn_completed", "")
 			}
 		case *InputRequest:
@@ -81,27 +93,73 @@ func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap Sess
 			}
 		}
 		if err != nil {
-			return err
+			return "", err
 		}
 	}
 	if (page.Truncated || page.Done) && m.currentAttempt(w.AttemptID) {
 		if err = m.engineRun(w, snap.RunInfo); err != nil {
-			return err
+			return "", err
 		}
 		if err = m.reconcileEngineInputs(w, snap); err != nil {
-			return err
+			return "", err
 		}
 		changed = true
 	}
-	if changed {
+	if changed && m.currentAttempt(w.AttemptID) {
 		if err = m.refreshSchedule(); err != nil {
-			return err
+			return "", err
 		}
 		if _, err = tx.Exec("UPDATE tasks SET schedule_state=?,revision=revision+1,updated_at=? WHERE task_id=?", m.task.ScheduleState, m.now, w.TaskID); err != nil {
-			return err
+			return "", err
 		}
 	}
-	return tx.Commit()
+	return report, tx.Commit()
+}
+
+// seq orders formal reports. A delivery remembers the sequence before its native
+// send so a progress report from a previous turn cannot suppress this turn.
+func (m *ledgerMutation) completeEngineTurn(w Worker, v *TurnCompleted) (string, error) {
+	if !m.currentAttempt(w.AttemptID) || v.TurnID == "" {
+		return "", nil
+	}
+	switch v.Status {
+	case "completed":
+		if strings.TrimSpace(v.FinalText) == "" {
+			return "", nil
+		}
+	case "failed", "interrupted":
+	default:
+		return "", nil
+	}
+	var seq int
+	var reported bool
+	err := m.tx.QueryRow(`SELECT coalesce(max(seq),0)+1,
+ EXISTS(SELECT 1 FROM task_events WHERE attempt_id=?1 AND audit_only=0 AND seq >
+ coalesce((SELECT report_seq FROM engine_deliveries WHERE attempt_id=?1 AND after_seq<?2 ORDER BY after_seq DESC,rowid DESC LIMIT 1),0))
+ OR EXISTS(SELECT 1 FROM task_events WHERE attempt_id=?1 AND kind='engine_turn_completed'
+ AND json_extract(payload_json,'$.header.turnId')=?3)
+ FROM task_events WHERE attempt_id=?1`, w.AttemptID, v.Sequence, v.TurnID).Scan(&seq, &reported)
+	if err != nil || reported {
+		return "", err
+	}
+	if v.Status == "failed" || v.Status == "interrupted" {
+		if err := m.cancelRequests(); err != nil {
+			return "", err
+		}
+		if _, err := m.tx.Exec("UPDATE task_attempts SET status=?,ended_at=? WHERE attempt_id=?", v.Status, m.now, w.AttemptID); err != nil {
+			return "", err
+		}
+		m.task.ScheduleState = ScheduleTerminal
+		_, err := m.tx.Exec("UPDATE tasks SET schedule_state=?,revision=revision+1,updated_at=? WHERE task_id=?", m.task.ScheduleState, m.now, w.TaskID)
+		return "", err
+	}
+	id := fmt.Sprintf("native-%s/%d/%s", w.HandleID, w.Epoch, v.TurnID)
+	_, err = reportInTx(m.tx, ReportPayloadV1{TaskID: w.TaskID, AttemptID: w.AttemptID, EventID: id, Seq: seq, Kind: "result", Summary: v.FinalText})
+	if err != nil {
+		return "", err
+	}
+	m.task.ScheduleState, m.task.ReviewState = ScheduleTerminal, ReviewSubmitted
+	return v.FinalText, nil
 }
 
 // High-volume deltas live in engine_events. Turn boundaries and input cards

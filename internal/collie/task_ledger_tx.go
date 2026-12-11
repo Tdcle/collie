@@ -44,6 +44,27 @@ type ledgerMutation struct {
 // SQLite therefore serializes competing writers across connections as well as
 // goroutines. A failed reducer or outbox insert rolls back the claim too.
 func (l *TaskLedger) apply(key string, c ledgerCommand, payload any, reduce func(*ledgerMutation) error) (TaskReceipt, error) {
+	return l.transaction(func(tx *sql.Tx) (TaskReceipt, error) { return applyLedgerTx(tx, key, c, payload, reduce) })
+}
+
+func (l *TaskLedger) transaction(write func(*sql.Tx) (TaskReceipt, error)) (TaskReceipt, error) {
+	tx, err := l.db.Begin()
+	if err != nil {
+		return TaskReceipt{}, err
+	}
+	defer tx.Rollback()
+	receipt, err := write(tx)
+	// Conflicting replays persist their incident, just as accepted writes persist their receipt.
+	if err != nil && !errors.Is(err, ErrReceiptConflict) {
+		return TaskReceipt{}, err
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		return TaskReceipt{}, commitErr
+	}
+	return receipt, err
+}
+
+func applyLedgerTx(tx *sql.Tx, key string, c ledgerCommand, payload any, reduce func(*ledgerMutation) error) (TaskReceipt, error) {
 	var zero TaskReceipt
 	if strings.TrimSpace(key) == "" {
 		return zero, errors.New("missing receipt scope key")
@@ -59,11 +80,6 @@ func (l *TaskLedger) apply(key string, c ledgerCommand, payload any, reduce func
 		ScopeKey: key, Kind: c.receiptKind, TaskID: c.taskID, AttemptID: c.attemptID,
 		PayloadHash: fmt.Sprintf("%x", digest.Sum(nil)),
 	}
-	tx, err := l.db.Begin()
-	if err != nil {
-		return zero, err
-	}
-	defer tx.Rollback()
 	claim, err := tx.Exec(`INSERT INTO task_receipts(scope_key,kind,payload_hash,task_id,attempt_id,response_json,created_at)
  VALUES(?,?,?,?,?,'{}',0) ON CONFLICT(scope_key) DO NOTHING`, key, receipt.Kind, receipt.PayloadHash, c.taskID, c.attemptID)
 	if err != nil {
@@ -80,9 +96,6 @@ func (l *TaskLedger) apply(key string, c ledgerCommand, payload any, reduce func
 		}
 		if original.PayloadHash != receipt.PayloadHash || original.Kind != receipt.Kind {
 			if err := recordLedgerIncident(tx, "receipt_conflict", original.TaskID, original.AttemptID, key); err != nil {
-				return zero, err
-			}
-			if err := tx.Commit(); err != nil {
 				return zero, err
 			}
 			return zero, ErrReceiptConflict
@@ -139,9 +152,6 @@ func (l *TaskLedger) apply(key string, c ledgerCommand, payload any, reduce func
 		return zero, err
 	}
 	if _, err = tx.Exec(`UPDATE task_receipts SET response_json=?,created_at=? WHERE scope_key=?`, string(receipt.ResponseJSON), receipt.CreatedAt, key); err != nil {
-		return zero, err
-	}
-	if err = tx.Commit(); err != nil {
 		return zero, err
 	}
 	return receipt, nil
