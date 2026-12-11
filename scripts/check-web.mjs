@@ -2690,17 +2690,26 @@ async function runDeliverablesStripTests() {
 
 await runDeliverablesStripTests();
 
-// 10. Delivery Notebook (#/notebook) + Main Chat Pin Toggle
+// 10. Top-Right Floating Notebook Popover (v2) + Pin/Dock Removal
 async function runNotebookTests() {
+  const indexHtml = fs.readFileSync("web/index.html", "utf8");
+  assert(!indexHtml.includes('id="nav-notebook"'), "web/index.html must not contain #nav-notebook");
+  const dockMatch = indexHtml.match(/<nav class="side-dock"[\s\S]*?<\/nav>/);
+  assert(dockMatch, "Expected .side-dock nav in web/index.html");
+  const dockBtns = dockMatch[0].match(/class="dock-btn"/g) || [];
+  assert.equal(dockBtns.length, 4, "Bottom .side-dock must have exactly 4 buttons");
+  assert(indexHtml.includes('id="notebook-btn"') && indexHtml.includes('id="notebook-dot"') && indexHtml.includes('id="notebook-pop"'),
+    "web/index.html must include top-right #notebook-btn, #notebook-dot, and #notebook-pop");
+
   const listeners = new Map();
   const winListeners = new Map();
+  const docListeners = new Map();
   const notebookFetches = [];
-  const pinPosts = [];
-  const pinDeletes = [];
+  const memoryFetches = [];
   const fileFetches = [];
-  let pinSeq = 10;
+  const jumpedEntries = [];
 
-  const initialDeliverables = [
+  const todayDeliverables = [
     {
       path: "/home/ubuntu/out/plan.md",
       name: "plan.md",
@@ -2711,38 +2720,51 @@ async function runNotebookTests() {
       updated_at: Date.parse("2026-12-11T06:10:00Z"),
     },
     {
-      path: "C:\\Users\\26422\\proj\\summary.md",
-      name: "summary.md",
+      path: "C:\\Users\\26422\\proj\\today.md",
+      name: "today.md",
       machine: "wlc",
       worker: "w_doc",
       entry_id: "e43",
       source: "report",
       updated_at: Date.parse("2026-12-11T06:20:00Z"),
     },
+  ];
+  const olderDeliverables = [
+    {
+      path: "/home/ubuntu/out/old-hub.md",
+      name: "old-hub.md",
+      machine: "",
+      worker: "w_hub",
+      entry_id: "e20",
+      source: "chat",
+      updated_at: Date.parse("2026-12-10T09:00:00Z"),
+    },
+    {
+      path: "C:\\Users\\26422\\proj\\summary.md",
+      name: "summary.md",
+      machine: "wlc",
+      worker: "w_doc",
+      entry_id: "e21",
+      source: "report",
+      updated_at: Date.parse("2026-12-10T08:00:00Z"),
+    },
     {
       path: "C:\\Users\\26422\\proj\\deck.docx",
       name: "deck.docx",
       machine: "wlc",
       worker: "w_doc",
-      entry_id: "e43",
-      source: "chat",
-      updated_at: Date.parse("2026-12-11T06:25:00Z"),
+      entry_id: "e22",
+      source: "artifact",
+      updated_at: Date.parse("2026-12-09T08:00:00Z"),
     },
   ];
-  let pinsStore = [
-    {
-      id: "pin-init-1",
-      kind: "entry",
-      entry_id: "e42",
-      title: "发布前必须验证双端视口零横向溢出",
-      excerpt: "发布前必须验证双端视口零横向溢出，桌面 1440x900 与手机 375x812 均通过。",
-      path: "",
-      machine: "",
-      worker: "",
-      note: "",
-      created_at: Date.parse("2026-12-11T06:12:00Z"),
-    },
-  ];
+
+  let nbState = {
+    date: "2026-12-11",
+    active: { tasks: [], workers: [], pending: [] },
+    today_deliverables: [],
+    older_deliverables: [],
+  };
 
   const snap = {
     router: { status: "idle", alive: true, kind: "codex", model: "gpt-5.4" },
@@ -2762,10 +2784,11 @@ async function runNotebookTests() {
     const el = {
       id, hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false,
       dataset: {}, style: { setProperty() {} },
+      className: "",
       classList: {
-        add(...xs) { xs.forEach((x) => classes.add(x)); },
-        remove(...xs) { xs.forEach((x) => classes.delete(x)); },
-        toggle(x, f) { const on = f === undefined ? !classes.has(x) : Boolean(f); if (on) classes.add(x); else classes.delete(x); return on; },
+        add(...xs) { xs.forEach((x) => classes.add(x)); el.className = [...classes].join(" "); },
+        remove(...xs) { xs.forEach((x) => classes.delete(x)); el.className = [...classes].join(" "); },
+        toggle(x, f) { const on = f === undefined ? !classes.has(x) : Boolean(f); if (on) classes.add(x); else classes.delete(x); el.className = [...classes].join(" "); return on; },
         contains(x) { return classes.has(x); },
       },
       children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 800, clientHeight: 600, offsetWidth: 260,
@@ -2784,8 +2807,17 @@ async function runNotebookTests() {
         if (this.href) fileFetches.push(this.href);
       },
       scrollTo() {},
-      getBoundingClientRect() { return { left: 0, top: 0, right: 900, bottom: 40, width: 80, height: 32 }; },
-      querySelector: (s) => getEl(s),
+      scrollIntoView() { if (this.dataset?.eid) jumpedEntries.push(this.dataset.eid); },
+      getBoundingClientRect() { return { left: 0, top: 0, right: 1320, bottom: 48, width: 84, height: 30 }; },
+      querySelector: (s) => {
+        const m = /^\[data-eid="([^"]+)"\]$/.exec(s);
+        if (m) {
+          const target = makeEl(`entry:${m[1]}`);
+          target.dataset.eid = m[1];
+          return target;
+        }
+        return getEl(s);
+      },
       querySelectorAll: () => [],
       closest: () => null,
       showModal() { this.open = true; },
@@ -2847,41 +2879,14 @@ async function runNotebookTests() {
       querySelector: (s) => getEl(s),
       querySelectorAll: () => [],
       createElement: (t) => makeEl(t),
-      addEventListener() {},
+      addEventListener(ev, fn) {
+        if (!docListeners.has(ev)) docListeners.set(ev, []);
+        docListeners.get(ev).push(fn);
+      },
     },
-    fetch: async (u, opts = {}) => {
+    fetch: async (u) => {
       const url = String(u);
-      const method = String(opts.method || "GET").toUpperCase();
       if (url.includes("/api/session")) {
-        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true }) };
-      }
-      if (url.includes("/api/super/notebook/pins") && method === "POST") {
-        const body = JSON.parse(opts.body || "{}");
-        pinPosts.push(body);
-        const existing = body.kind === "entry"
-          ? pinsStore.find((p) => p.kind === "entry" && p.entry_id === body.entry_id)
-          : pinsStore.find((p) => p.kind === "file" && p.machine === (body.machine || "") && p.path === body.path);
-        const pin = existing
-          ? { ...existing, ...body }
-          : {
-              id: `pin-${++pinSeq}`,
-              kind: body.kind,
-              entry_id: body.entry_id || "",
-              title: body.title || "",
-              excerpt: body.excerpt || "",
-              path: body.path || "",
-              machine: body.machine || "",
-              worker: body.worker || "",
-              note: body.note || "",
-              created_at: Date.parse("2026-12-11T06:30:00Z") + pinSeq,
-            };
-        pinsStore = [pin, ...pinsStore.filter((p) => p.id !== pin.id)];
-        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ pin, created: !existing }) };
-      }
-      if (url.includes("/api/super/notebook/pins/") && method === "DELETE") {
-        const id = decodeURIComponent(url.split("/api/super/notebook/pins/")[1]);
-        pinDeletes.push(id);
-        pinsStore = pinsStore.filter((p) => p.id !== id);
         return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true }) };
       }
       if (url.includes("/api/super/notebook")) {
@@ -2890,17 +2895,28 @@ async function runNotebookTests() {
         const hasM = parsed.searchParams.has("machine");
         const mParam = parsed.searchParams.get("machine");
         const qParam = (parsed.searchParams.get("q") || "").toLowerCase();
-        const filtered = initialDeliverables.filter((d) => {
-          if (hasM) {
-            const want = mParam === "hub" ? "" : (mParam || "");
-            if ((d.machine || "") !== want) return false;
-          }
-          if (qParam && !`${d.name} ${d.path}`.toLowerCase().includes(qParam)) return false;
-          return true;
+        const machineFiltered = (nbState.older_deliverables || []).filter((d) => {
+          if (!hasM) return true;
+          const want = mParam === "hub" ? "" : (mParam || "");
+          return (d.machine || "") === want;
         });
+        const queryFiltered = machineFiltered.filter((d) => !qParam || `${d.name} ${d.path}`.toLowerCase().includes(qParam));
         return {
           ok: true, status: 200, headers: { get: () => "" },
-          json: async () => ({ deliverables: filtered, pins: pinsStore }),
+          json: async () => ({
+            date: nbState.date,
+            active: nbState.active,
+            today_deliverables: nbState.today_deliverables,
+            older_deliverables: queryFiltered,
+            older_total: machineFiltered.length,
+          }),
+        };
+      }
+      if (url.includes("/api/super/memory?file=")) {
+        memoryFetches.push(url);
+        return {
+          ok: true, status: 200, headers: { get: () => "" },
+          json: async () => ({ file: { path: "memory/tasks/release.md", text: "# 发布任务\n- [x] 验证前端\n- [~] 真机验收" } }),
         };
       }
       if (url.includes("/api/file?")) {
@@ -2959,117 +2975,175 @@ async function runNotebookTests() {
     }
     await new Promise((r) => setTimeout(r, 30));
   };
+  const fireKey = async (key) => {
+    for (const fn of (docListeners.get("keydown") || [])) {
+      fn({ key, preventDefault() {} });
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  };
 
-  // 10a. Entering #/collie syncs pins so e42 is already marked pinned, e43 is unpinned
-  assert(notebookFetches.includes("/api/super/notebook"), "Entering #/collie should sync notebook pins");
-  const superHtml1 = getEl("#super-thread").innerHTML;
-  assert(superHtml1.includes('class="pin-btn is-pinned" data-pin-entry="e42" aria-pressed="true"'),
-    "Pinned message e42 should render as pinned on #/collie");
-  assert(superHtml1.includes('class="pin-btn" data-pin-entry="e43" aria-pressed="false"'),
-    "Unpinned message e43 should render as unpinned on #/collie");
+  // 10a. Message bubbles on #/collie must NOT have pin buttons; dot is hidden when empty
+  const superHtml = getEl("#super-thread").innerHTML;
+  assert(!superHtml.includes("pin-btn") && !superHtml.includes("data-pin-entry"),
+    "Main chat bubbles must no longer render pin buttons");
+  assert.equal(getEl("#notebook-dot").hidden, true, "Dot should be hidden when there are no active items");
 
-  // 10b. Clicking pin button on e43 in #/collie sends POST /api/super/notebook/pins with clean title/excerpt
-  await fireClick("#super-thread", "[data-pin-entry]", { dataset: { pinEntry: "e43" } });
-  assert.equal(pinPosts.length, 1, "Expected 1 POST to /api/super/notebook/pins for e43");
-  assert.equal(pinPosts[0].kind, "entry");
-  assert.equal(pinPosts[0].entry_id, "e43");
-  assert.equal(pinPosts[0].title, "交付汇总");
-  assert(pinPosts[0].excerpt.includes("这是第二条重点结论") && pinPosts[0].excerpt.length <= 240);
-  assert(getEl("#super-thread").innerHTML.includes('class="pin-btn is-pinned" data-pin-entry="e43" aria-pressed="true"'),
-    "e43 pin button should flip to pinned state immediately");
-
-  // 10c. Clicking pin button on e43 again sends DELETE and flips back to unpinned
-  await fireClick("#super-thread", "[data-pin-entry]", { dataset: { pinEntry: "e43" } });
-  assert.equal(pinDeletes.length, 1, "Expected 1 DELETE for unpinning e43");
-  assert(getEl("#super-thread").innerHTML.includes('class="pin-btn" data-pin-entry="e43" aria-pressed="false"'),
-    "e43 pin button should flip back to unpinned after DELETE");
-
-  // 10d. Route to #/notebook -> highlights nav, shows panel, renders pins + deliverables + machine pills + source labels
-  await emitHash("#/notebook");
-  assert(getEl("#nav-notebook").classList.contains("active"), "#nav-notebook should be active on #/notebook");
-  assert.equal(getEl("#v-panel").hidden, false, "#v-panel should be visible on #/notebook");
-  assert.equal(getEl("#panel-name").textContent, "交付本");
-  const nbHtml = getEl("#panel-body").innerHTML;
-  assert(nbHtml.includes('id="nb-pins-cnt">1<'), "Pins section should show count 1");
-  assert(nbHtml.includes('id="nb-deliv-cnt">3<'), "Deliverables section should show count 3");
-  assert(nbHtml.includes("发布前必须验证双端视口零横向溢出"), "Entry pin card should show title");
-  assert(nbHtml.includes('data-nb-machine-filter="__all"') && nbHtml.includes('data-nb-machine-filter=""') && nbHtml.includes('data-nb-machine-filter="wlc"'),
-    "Machine filter pills should include 全部, Hub, and Win (wlc)");
-  assert(nbHtml.includes(">产物<") && nbHtml.includes(">汇报<") && nbHtml.includes(">对话<"),
-    "Deliverables should render Chinese source labels 产物/汇报/对话");
-
-  // 10e. Machine filter pills trigger ?machine=hub and ?machine=wlc
+  // 10b. Open popover when empty -> shows empty states and closes open #cmdk search dialog
+  getEl("#cmdk").open = true;
   notebookFetches.length = 0;
-  await fireClick("#panel-body", "[data-nb-machine-filter]", { dataset: { nbMachineFilter: "" } });
+  await fireClick("#notebook-btn", "#notebook-btn", getEl("#notebook-btn"));
+  assert.equal(getEl("#notebook-pop").hidden, false, "Clicking #notebook-btn should open #notebook-pop");
+  assert.equal(getEl("#cmdk").open, false, "Opening notebook should close #cmdk search dialog");
+  assert(notebookFetches.some((u) => u === "/api/super/notebook"), "Opening notebook should fetch GET /api/super/notebook");
+  const emptyHtml = getEl("#notebook-pop").innerHTML;
+  assert(emptyHtml.includes("小本本") && emptyHtml.includes("2026-12-11"), "Header should show 小本本 and date");
+  assert(emptyHtml.includes("暂无进行中事项"), "Empty active section should show 暂无进行中事项");
+  assert(emptyHtml.includes("今日暂无生成文件"), "Empty today section should show 今日暂无生成文件");
+  assert(!emptyHtml.includes("nb-older-details"), "Older details should not render when older_total === 0");
+
+  // Esc closes popover
+  await fireKey("Escape");
+  assert.equal(getEl("#notebook-pop").hidden, true, "Pressing Escape should close #notebook-pop");
+
+  // 10c. Soft neutral dot when only normal active task/worker exists
+  nbState = {
+    date: "2026-12-11",
+    active: {
+      tasks: [{
+        path: "memory/tasks/release.md",
+        title: "双端验收",
+        summary: "桌面与手机验收",
+        done: 2,
+        total: 4,
+        steps: [
+          { status: "done", text: "移除旧收藏" },
+          { status: "done", text: "实现右上角浮卡" },
+          { status: "active", text: "运行单测" },
+          { status: "todo", text: "真 Chrome 验收" },
+          { status: "todo", text: "第五条不展示" },
+        ],
+        updated_at: Date.parse("2026-12-11T08:00:00Z"),
+      }],
+      workers: [{
+        name: "w_ui",
+        kind: "codex",
+        machine: "wlc",
+        status: "working",
+        task: "重构小本本浮卡",
+        last_error: "",
+        updated_at: Date.parse("2026-12-11T08:05:00Z"),
+      }],
+      pending: [],
+    },
+    today_deliverables: todayDeliverables,
+    older_deliverables: olderDeliverables,
+  };
+  await fireClick("#notebook-btn", "#notebook-btn", getEl("#notebook-btn"));
+  assert.equal(getEl("#notebook-dot").hidden, false, "Dot should show for normal active tasks/workers");
+  assert(getEl("#notebook-dot").className.includes("is-active") && !getEl("#notebook-dot").className.includes("is-attn"),
+    "Normal active work should show soft neutral is-active dot");
+
+  // 10d. Accent dot when pending or blocked/error/failed worker exists
+  await fireClick("#notebook-pop", "#nb-close", getEl("#nb-close"));
+  assert.equal(getEl("#notebook-pop").hidden, true, "Clicking #nb-close should close #notebook-pop");
+
+  nbState.active.pending = [
+    { entry_id: "e42", kind: "opt", title: "是否立即发布到 Hub", updated_at: Date.parse("2026-12-11T08:10:00Z") },
+    { entry_id: "e43", kind: "check", title: "确认 375px 零横向溢出", updated_at: Date.parse("2026-12-11T08:09:00Z") },
+    { entry_id: "req-1", kind: "approval", title: "审批重启命令", updated_at: Date.parse("2026-12-11T08:08:00Z") },
+  ];
+  nbState.active.workers.push({
+    name: "w_blk",
+    kind: "claude",
+    machine: "",
+    status: "blocked",
+    task: "等待权限确认",
+    last_error: "需要用户授权",
+    updated_at: Date.parse("2026-12-11T08:06:00Z"),
+  });
+  await fireClick("#notebook-btn", "#notebook-btn", getEl("#notebook-btn"));
+  assert.equal(getEl("#notebook-dot").hidden, false);
+  assert(getEl("#notebook-dot").className.includes("is-attn"), "Pending/blocked items should light up is-attn dot");
+
+  const popHtml = getEl("#notebook-pop").innerHTML;
+  assert(popHtml.includes("待拍板") && popHtml.includes("是否立即发布到 Hub"), "Pending opt card should render");
+  assert(popHtml.includes("待确认") && popHtml.includes("确认 375px 零横向溢出"), "Pending check card should render");
+  assert(popHtml.includes("待审批") && popHtml.includes("审批重启命令"), "Pending approval card should render");
+  assert(popHtml.includes("w_blk") && popHtml.includes("卡住") && popHtml.includes("需要用户授权"),
+    "Blocked worker should render status badge and error detail");
+  assert(popHtml.includes("双端验收") && popHtml.includes("2/4") && popHtml.includes("✓") && popHtml.includes("●") && popHtml.includes("○"),
+    "Open task should render title, progress 2/4, and step icons");
+  assert(!popHtml.includes("第五条不展示"), "Task should only render first 4 steps");
+  assert(popHtml.includes("plan.md") && popHtml.includes("today.md") && popHtml.includes(">产物<") && popHtml.includes(">汇报<"),
+    "Today deliverables should render filename and Chinese source tags");
+  assert(popHtml.includes('<details class="nb-older" id="nb-older-details">') && popHtml.includes("查看更早 (3)"),
+    "Older deliverables <details> should be collapsed by default with count 3");
+
+  // 10e. Clicking pending opt closes popover and jumps/flashes e42 in main chat
+  await fireClick("#notebook-pop", "[data-nb-jump]", { dataset: { nbJump: "e42", nbPendingKind: "opt" } });
+  assert.equal(getEl("#notebook-pop").hidden, true, "Clicking pending item should close popover");
+  assert(getEl('#v-collie .msg[data-id="e42"]').classList.contains("flash"), "Clicking pending opt should jump to and highlight entry e42");
+
+  // 10f. Clicking task opens memory file preview via /api/super/memory?file=
+  await fireClick("#notebook-btn", "#notebook-btn", getEl("#notebook-btn"));
+  memoryFetches.length = 0;
+  await fireClick("#notebook-pop", "[data-nb-task-path]", {
+    dataset: { nbTaskPath: "memory/tasks/release.md", nbTaskTitle: "双端验收" },
+  });
+  assert.equal(getEl("#notebook-pop").hidden, true, "Clicking task should close popover");
+  assert(memoryFetches.some((u) => u.includes("memory%2Ftasks%2Frelease.md")), "Clicking task should fetch memory file");
+  assert(getEl("#fv-body").innerHTML.includes("发布任务"), "Task memory preview should render into #fv-body");
+
+  // 10g. Older fold: machine filter pills & debounced search
+  await fireClick("#notebook-btn", "#notebook-btn", getEl("#notebook-btn"));
+  notebookFetches.length = 0;
+  await fireClick("#notebook-pop", "[data-nb-machine-filter]", { dataset: { nbMachineFilter: "" } });
   assert(notebookFetches.some((u) => u.includes("machine=hub")), "Hub pill should fetch ?machine=hub");
-  assert(getEl("#panel-body").innerHTML.includes('id="nb-deliv-cnt">1<'), "Hub filter should show 1 deliverable");
+  assert(getEl("#notebook-pop").innerHTML.includes("old-hub.md") && !getEl("#notebook-pop").innerHTML.includes("summary.md"),
+    "Hub filter should show Hub older file only");
 
   notebookFetches.length = 0;
-  await fireClick("#panel-body", "[data-nb-machine-filter]", { dataset: { nbMachineFilter: "wlc" } });
+  await fireClick("#notebook-pop", "[data-nb-machine-filter]", { dataset: { nbMachineFilter: "wlc" } });
   assert(notebookFetches.some((u) => u.includes("machine=wlc")), "Win pill should fetch ?machine=wlc");
-  assert(getEl("#panel-body").innerHTML.includes('id="nb-deliv-cnt">2<'), "Win filter should show 2 deliverables");
+  assert(getEl("#notebook-pop").innerHTML.includes("summary.md") && getEl("#notebook-pop").innerHTML.includes("deck.docx"),
+    "Win filter should show Win older files");
 
-  // Reset to all + test search input debounce -> ?q=summary
-  await fireClick("#panel-body", "[data-nb-machine-filter]", { dataset: { nbMachineFilter: "__all" } });
+  await fireClick("#notebook-pop", "[data-nb-machine-filter]", { dataset: { nbMachineFilter: "__all" } });
   notebookFetches.length = 0;
-  for (const fn of (listeners.get("#panel-body:input") || [])) {
+  for (const fn of (listeners.get("#notebook-pop:input") || [])) {
     fn({ target: { id: "nb-search", value: "summary", matches: (s) => s === "#nb-search", closest: () => null } });
   }
   await new Promise((r) => setTimeout(r, 40));
   assert(notebookFetches.some((u) => u.includes("q=summary")), "Search input should fetch ?q=summary");
-  assert(getEl("#panel-body").innerHTML.includes('id="nb-deliv-cnt">1<'), "Search 'summary' should match 1 deliverable");
+  assert(getEl("#notebook-pop").innerHTML.includes("summary.md") && getEl("#notebook-pop").innerHTML.includes("查看更早 (3)"),
+    "Search should filter older list while keeping older_total");
 
-  // Clear search back to all
-  for (const fn of (listeners.get("#panel-body:input") || [])) {
-    fn({ target: { id: "nb-search", value: "", matches: (s) => s === "#nb-search", closest: () => null } });
-  }
-  await new Promise((r) => setTimeout(r, 40));
-
-  // 10f. Pinning a file deliverable syncs with pins section immediately, then unpinning reverts both
-  pinPosts.length = 0;
-  await fireClick("#panel-body", "[data-nb-pin-file]", {
-    dataset: { nbPinFile: "C:\\Users\\26422\\proj\\summary.md", nbMachine: "wlc", nbWorker: "w_doc" },
-  });
-  assert.equal(pinPosts.length, 1);
-  assert.deepEqual(pinPosts[0], { kind: "file", machine: "wlc", path: "C:\\Users\\26422\\proj\\summary.md", worker: "w_doc" });
-  const afterFilePinHtml = getEl("#panel-body").innerHTML;
-  assert(afterFilePinHtml.includes('id="nb-pins-cnt">2<'), "Pins count should update to 2 immediately");
-  assert(afterFilePinHtml.includes('data-nb-pin-file="C:\\Users\\26422\\proj\\summary.md"') && afterFilePinHtml.includes(">已收藏<"),
-    "Pinned deliverable button should flip to 已收藏");
-
-  const filePinId = pinsStore.find((p) => p.kind === "file")?.id;
-  assert(filePinId, "Created file pin must have an id");
-  pinDeletes.length = 0;
-  await fireClick("#panel-body", "[data-nb-unpin]", { dataset: { nbUnpin: filePinId } });
-  assert.deepEqual(pinDeletes, [filePinId]);
-  assert(getEl("#panel-body").innerHTML.includes('id="nb-pins-cnt">1<'), "Pins count should return to 1 after unpin");
-
-  // 10g. Preview & Download actions (Hub openFile, remote wide reader #/file, downloadArtifact)
+  // 10h. Preview & cross-machine download from notebook
   fileFetches.length = 0;
-  await fireClick("#panel-body", "[data-nb-preview]", { dataset: { nbPreview: "/home/ubuntu/out/plan.md", nbMachine: "" } });
+  await fireClick("#notebook-pop", "[data-nb-preview]", { dataset: { nbPreview: "/home/ubuntu/out/plan.md", nbMachine: "" } });
   assert(fileFetches.some((u) => u.includes("plan.md") && !u.includes("machine=wlc")),
     "Hub file preview should call openFile against Hub");
 
+  await fireClick("#notebook-btn", "#notebook-btn", getEl("#notebook-btn"));
   fileFetches.length = 0;
-  await fireClick("#panel-body", "[data-nb-dl]", {
+  await fireClick("#notebook-pop", "[data-nb-dl]", {
     dataset: { nbDl: "C:\\Users\\26422\\proj\\deck.docx", nbMachine: "wlc" },
     classList: { add() {}, remove() {} },
   });
   assert(fileFetches.some((u) => u.includes("deck.docx") && u.includes("machine=wlc") && u.includes("download=1")),
     "Remote file download should pass machine=wlc and download=1");
 
-  await fireClick("#panel-body", "[data-nb-preview]", { dataset: { nbPreview: "C:\\Users\\26422\\proj\\summary.md", nbMachine: "wlc" } });
+  await fireClick("#notebook-pop", "[data-nb-preview]", { dataset: { nbPreview: "C:\\Users\\26422\\proj\\summary.md", nbMachine: "wlc" } });
   const previewHash = new URL(ctx.location.hash.replace(/^#/, ""), "https://hub.example");
   assert.equal(previewHash.pathname, "/file");
   assert.equal(previewHash.searchParams.get("path"), "C:\\Users\\26422\\proj\\summary.md");
   assert.equal(previewHash.searchParams.get("machine"), "wlc");
 
-  // 10h. Clicking entry pin jumps back to #/collie?entry=e42
+  // 10i. Legacy #/notebook route must not activate panel view
   await emitHash("#/notebook");
-  await fireClick("#panel-body", "[data-nb-jump]", { dataset: { nbJump: "e42" } });
-  assert.equal(ctx.location.hash, "#/collie?entry=e42", "Clicking entry pin should navigate to #/collie?entry=e42");
+  assert.equal(getEl("#v-panel").hidden, true, "Legacy #/notebook must not open #v-panel");
 }
 
 await runNotebookTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + #/notebook + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip).");
+console.log("Frontend runtime smoke test passed (login + #/collie + top-right notebook v2 + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip).");

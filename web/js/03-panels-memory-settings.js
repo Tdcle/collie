@@ -220,11 +220,6 @@
   }
 
   const PANEL_META = {
-    notebook: {
-      name: "交付本",
-      sub: "收藏的关键结论与跨机交付物",
-      tabs: null,
-    },
     eval: {
       name: "运行评测",
       sub: "调度闭环健康与底层运行水位",
@@ -276,8 +271,6 @@
     body._memSig = "";
     body._evalSig = "";
     body._timerSig = "";
-    body._nbSig = "";
-    clearTimeout(nbSearchTimer);
     $("#panel-name").textContent = meta.name;
     $("#panel-sub").textContent = meta.sub;
     renderPanelTabs(which);
@@ -299,9 +292,7 @@
     const body = $("#panel-body");
     if (!body || view !== which) return;
     try {
-      if (which === "notebook") {
-        await loadNotebook();
-      } else if (which === "eval") {
+      if (which === "eval") {
         const reqWin = evalWindow;
         evalLoading = true;
         const r = await api(`/api/super/eval?window=${encodeURIComponent(reqWin)}`);
@@ -355,24 +346,42 @@
     } catch (err) { body.innerHTML = `<p class="panel-intro">${esc(err.message)}</p>`; }
   }
 
-  // ───────────────────────────── notebook (交付本：小本本收藏 + 自动交付物)
-  let nbPins = [];
-  let nbPinsLoaded = false;
-  let nbDeliverables = [];
+  // ───────────────────────────── notebook (主对话右上角轻量小本本浮卡)
+  let nbOpen = false;
+  let nbLoading = false;
+  let nbLoaded = false;
+  let nbDate = "";
+  let nbActive = { tasks: [], workers: [], pending: [] };
+  let nbToday = [];
+  let nbOlder = [];
+  let nbOlderTotal = 0;
+  let nbOlderOpen = false;
   let nbMachine = "__all"; // "__all" | "" (Hub) | "<machine_id>"
   let nbQuery = "";
   const nbKnownMachines = new Set();
   let nbFetchSeq = 0;
   let nbSearchTimer = null;
-  const nbBusyKeys = new Set();
 
   const NB_SOURCE_LABEL = { artifact: "产物", report: "汇报", chat: "对话" };
-  const NB_ICO_BOOKMARK = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3.5h12a1.5 1.5 0 0 1 1.5 1.5v16l-7.5-4.5L4.5 21V5A1.5 1.5 0 0 1 6 3.5z"/></svg>`;
-  const NB_ICO_MSG = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 6.5A2.5 2.5 0 0 1 7 4h10a2.5 2.5 0 0 1 2.5 2.5v7A2.5 2.5 0 0 1 17 16h-6.5L6 19.5V16H7a2.5 2.5 0 0 1-2.5-2.5z"/></svg>`;
+  const NB_PENDING_LABEL = { opt: "待拍板", check: "待确认", approval: "待审批" };
+  const NB_WORKER_LABEL = {
+    working: "执行中",
+    starting: "启动中",
+    waiting: "等待中",
+    retrying: "重试中",
+    blocked: "卡住",
+    error: "异常",
+    failed: "失败",
+    unknown: "待确认",
+    unconfirmed: "待确认",
+  };
+  const NB_ATTN_WORKER = new Set(["blocked", "error", "failed"]);
+  const NB_LIVE_WORKER = new Set(["working", "starting", "waiting", "blocked", "retrying", "error", "failed", "unknown", "unconfirmed"]);
   const NB_ICO_EYE = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.8"/></svg>`;
   const NB_ICO_DL = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0l-4-4m4 4l4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>`;
   const NB_ICO_X = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>`;
   const NB_ICO_SEARCH = `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M19.5 19.5l-3.6-3.6"/></svg>`;
+  const NB_ICO_CHEV = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>`;
 
   function nbMachineLabel(machineId) {
     const id = String(machineId || "").trim();
@@ -385,10 +394,6 @@
     const isVid = Boolean(window.CollieArtifacts?.isVideoPath?.(path));
     return !isVid && !DELIV_DL_ONLY_EXTS.has(ext);
   }
-  function nbFileBadge(path) {
-    const ext = delivExtOf(path);
-    return DELIV_BADGE_META[ext] || { badge: (ext || "FILE").slice(0, 5).toUpperCase(), tone: "is-code" };
-  }
   function nbFileName(p, fallback = "") {
     const s = String(fallback || "").trim();
     if (s && s !== p) return s;
@@ -399,44 +404,6 @@
     const mObj = deliverableMachineObj(machine);
     return tilde(p, mObj?.home);
   }
-  function findEntryPin(entryId) {
-    if (!entryId) return null;
-    return nbPins.find((p) => p && p.kind === "entry" && p.entry_id === entryId) || null;
-  }
-  function findFilePin(machine, path) {
-    if (!path) return null;
-    const m = String(machine || "").trim();
-    const exact = nbPins.find((p) => p && p.kind === "file" && String(p.machine || "").trim() === m && p.path === path);
-    if (exact) return exact;
-    const key = normDeliverableKey(m, path);
-    return nbPins.find((p) => p && p.kind === "file" && normDeliverableKey(p.machine, p.path) === key) || null;
-  }
-  function upsertNotebookPin(pin) {
-    if (!pin || !pin.id) return;
-    nbPins = [pin, ...nbPins.filter((p) => p && p.id !== pin.id)];
-    nbPinsLoaded = true;
-    if (pin.machine) nbKnownMachines.add(String(pin.machine).trim());
-  }
-  function removeNotebookPinLocal(id) {
-    nbPins = nbPins.filter((p) => p && p.id !== id);
-  }
-  function notebookEntryMeta(rawText) {
-    const plain = String(rawText || "")
-      .replace(/```[\s\S]*?```/g, (m) => m.replace(/```[a-zA-Z0-9_-]*\n?|```/g, " "))
-      .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
-      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-      .replace(/`([^`\n]+)`/g, "$1")
-      .replace(/^[ \t]*#{1,6}[ \t]+/gm, "")
-      .replace(/^[ \t]*>[ \t]?/gm, "")
-      .replace(/\*\*([^*]+)\*\*|__([^_]+)__/g, "$1$2")
-      .replace(/\r\n?/g, "\n")
-      .trim();
-    const firstLine = plain.split("\n").map((l) => l.trim()).find(Boolean) || "";
-    const title = Array.from(firstLine).slice(0, 60).join("").trim();
-    const flat = plain.replace(/\s+/g, " ").trim();
-    const excerpt = Array.from(flat).slice(0, 240).join("").trim();
-    return { title, excerpt };
-  }
   function notebookURL(machine = nbMachine, q = nbQuery) {
     const params = new URLSearchParams();
     if (machine === "") params.set("machine", "hub");
@@ -446,94 +413,21 @@
     const qs = params.toString();
     return qs ? `/api/super/notebook?${qs}` : "/api/super/notebook";
   }
-  async function syncNotebookPins(force = false) {
-    if (nbPinsLoaded && !force) return nbPins;
-    try {
-      const r = await api("/api/super/notebook");
-      if (Array.isArray(r?.pins)) {
-        nbPins = r.pins;
-        nbPinsLoaded = true;
-      }
-      if (Array.isArray(r?.deliverables)) {
-        for (const d of r.deliverables) {
-          if (d?.machine) nbKnownMachines.add(String(d.machine).trim());
-        }
-      }
-      syncSuperPinButtons?.();
-    } catch {}
-    return nbPins;
+  function notebookBadgeLevel() {
+    const supPending = Array.isArray(sup?.pending) ? sup.pending : [];
+    const supWorkers = (Array.isArray(sup?.workers) ? sup.workers : []).filter((w) => w && !w.ended && !w.stopped && NB_LIVE_WORKER.has(w.status));
+    if ((nbActive.pending?.length || 0) > 0 || supPending.length > 0) return "attn";
+    const workers = [...(nbActive.workers || []), ...supWorkers];
+    if (workers.some((w) => NB_ATTN_WORKER.has(w.status))) return "attn";
+    if ((nbActive.tasks?.length || 0) > 0 || workers.length > 0) return "active";
+    return "";
   }
-  async function pinEntryToNotebook(entry) {
-    if (!entry?.id) return null;
-    const key = "entry:" + entry.id;
-    if (nbBusyKeys.has(key)) return null;
-    nbBusyKeys.add(key);
-    try {
-      const existing = findEntryPin(entry.id);
-      if (existing) {
-        await api(`/api/super/notebook/pins/${encodeURIComponent(existing.id)}`, { method: "DELETE" });
-        removeNotebookPinLocal(existing.id);
-        syncSuperPinButtons?.();
-        if (view === "notebook") renderNotebookDOM();
-        toast("已取消收藏");
-        return { pinned: false, id: existing.id };
-      }
-      const { title, excerpt } = notebookEntryMeta(entry.text || "");
-      const r = await api("/api/super/notebook/pins", {
-        method: "POST",
-        body: { kind: "entry", entry_id: entry.id, title: title || entry.id, excerpt, note: "" },
-      });
-      if (r?.pin) upsertNotebookPin(r.pin);
-      syncSuperPinButtons?.();
-      if (view === "notebook") renderNotebookDOM();
-      toast("已收藏到交付本");
-      return { pinned: true, pin: r?.pin || null };
-    } finally {
-      nbBusyKeys.delete(key);
-    }
-  }
-  async function toggleFilePinNotebook(machine, path, worker = "") {
-    if (!path) return null;
-    const m = String(machine || "").trim();
-    const key = "file:" + normDeliverableKey(m, path);
-    if (nbBusyKeys.has(key)) return null;
-    nbBusyKeys.add(key);
-    try {
-      const existing = findFilePin(m, path);
-      if (existing) {
-        await api(`/api/super/notebook/pins/${encodeURIComponent(existing.id)}`, { method: "DELETE" });
-        removeNotebookPinLocal(existing.id);
-        if (view === "notebook") renderNotebookDOM();
-        toast("已取消收藏");
-        return { pinned: false, id: existing.id };
-      }
-      const r = await api("/api/super/notebook/pins", {
-        method: "POST",
-        body: { kind: "file", machine: m, path, worker: worker || "" },
-      });
-      if (r?.pin) upsertNotebookPin(r.pin);
-      if (view === "notebook") renderNotebookDOM();
-      toast("已收藏到交付本");
-      return { pinned: true, pin: r?.pin || null };
-    } finally {
-      nbBusyKeys.delete(key);
-    }
-  }
-  async function unpinNotebookById(id) {
-    if (!id) return false;
-    const key = "unpin:" + id;
-    if (nbBusyKeys.has(key)) return false;
-    nbBusyKeys.add(key);
-    try {
-      await api(`/api/super/notebook/pins/${encodeURIComponent(id)}`, { method: "DELETE" });
-      removeNotebookPinLocal(id);
-      syncSuperPinButtons?.();
-      if (view === "notebook") renderNotebookDOM();
-      toast("已取消收藏");
-      return true;
-    } finally {
-      nbBusyKeys.delete(key);
-    }
+  function syncNotebookBadge() {
+    const dot = $("#notebook-dot");
+    if (!dot) return;
+    const level = notebookBadgeLevel();
+    dot.hidden = !level;
+    dot.className = "nb-dot" + (level ? ` is-${level}` : "");
   }
   function nbMachineOptions() {
     const opts = [{ id: "__all", label: "全部" }, { id: "", label: "Hub" }];
@@ -550,142 +444,337 @@
     }
     return opts;
   }
-  function notebookPinsListHTML() {
-    if (!nbPins.length) {
-      return `<div class="nb-empty">暂无收藏，可在主对话或下方交付物中一键收藏。</div>`;
-    }
-    return `<div class="nb-list">${nbPins.map((p) => {
-      const ts = p.created_at ? sepTime(p.created_at) : "";
-      if (p.kind === "entry") {
-        const heading = p.title || (p.excerpt || "").split("\n")[0] || p.entry_id || "对话消息";
-        const showExcerpt = p.excerpt && p.excerpt.trim() !== heading.trim();
-        return `<div class="nb-row nb-pin-entry" data-nb-pin-id="${esc(p.id)}">
-          <button type="button" class="nb-entry-main" data-nb-jump="${esc(p.entry_id || "")}" title="跳转回主对话定位该消息">
-            <span class="nb-kind-ico">${NB_ICO_MSG}</span>
-            <span class="nb-main">
-              <span class="nb-title-line"><span class="nb-name">${esc(heading)}</span>${ts ? `<span class="nb-time">${esc(ts)}</span>` : ""}</span>
-              ${showExcerpt ? `<span class="nb-excerpt">${esc(p.excerpt)}</span>` : ""}
-            </span>
-          </button>
-          <span class="nb-acts">
-            <button type="button" class="nb-act-btn nb-unpin-btn" data-nb-unpin="${esc(p.id)}" title="取消收藏" aria-label="取消收藏">${NB_ICO_X}</button>
-          </span>
-        </div>`;
-      }
-      const mId = String(p.machine || "").trim();
-      const mLabel = nbMachineLabel(mId);
-      const badge = nbFileBadge(p.path);
-      const fname = nbFileName(p.path, p.title);
-      const spath = nbShortPath(p.path, mId);
-      const canPrev = nbCanPreview(p.path);
-      return `<div class="nb-row nb-pin-file" data-nb-pin-id="${esc(p.id)}" title="${esc(mLabel + " · " + spath)}">
-        <span class="deliv-ext ${esc(badge.tone)}">${esc(badge.badge)}</span>
-        <span class="nb-main">
-          <span class="nb-title-line"><span class="nb-name">${esc(fname)}</span><span class="nb-tag nb-tag-machine">${esc(mLabel)}</span>${ts ? `<span class="nb-time">${esc(ts)}</span>` : ""}</span>
-          <span class="nb-path mono">${esc(spath)}</span>
-        </span>
-        <span class="nb-acts">
-          ${canPrev ? `<button type="button" class="nb-act-btn" data-nb-preview="${esc(p.path)}" data-nb-machine="${esc(mId)}" title="预览" aria-label="预览">${NB_ICO_EYE}</button>` : ""}
-          <button type="button" class="nb-act-btn" data-nb-dl="${esc(p.path)}" data-nb-machine="${esc(mId)}" title="下载" aria-label="下载">${NB_ICO_DL}</button>
-          <button type="button" class="nb-act-btn nb-unpin-btn" data-nb-unpin="${esc(p.id)}" title="取消收藏" aria-label="取消收藏">${NB_ICO_X}</button>
-        </span>
-      </div>`;
-    }).join("")}</div>`;
-  }
   function notebookPillsHTML() {
     return nbMachineOptions().map((o) => `<button type="button" class="nb-pill${nbMachine === o.id ? " on" : ""}" data-nb-machine-filter="${esc(o.id)}">${esc(o.label)}</button>`).join("");
   }
-  function notebookDelivsListHTML() {
-    if (!nbDeliverables.length) {
-      const filtered = nbMachine !== "__all" || Boolean(nbQuery.trim());
-      return `<div class="nb-empty">${filtered ? "没有匹配的交付物。" : "暂无自动归集的交付物。"}</div>`;
+  function notebookActiveHTML() {
+    const pending = nbActive.pending || [];
+    const workers = nbActive.workers || [];
+    const tasks = nbActive.tasks || [];
+    if (!pending.length && !workers.length && !tasks.length) {
+      return `<div class="nb-empty-inline">暂无进行中事项</div>`;
     }
-    return `<div class="nb-list">${nbDeliverables.map((d) => {
+    const parts = [];
+    for (const p of pending) {
+      const kind = String(p.kind || "opt");
+      const kLabel = NB_PENDING_LABEL[kind] || "待处理";
+      const canJump = (kind === "opt" || kind === "check") && Boolean(p.entry_id);
+      const tag = canJump ? "button" : "div";
+      const attrs = canJump
+        ? `type="button" data-nb-jump="${esc(p.entry_id)}" data-nb-pending-kind="${esc(kind)}" title="定位到主对话消息"`
+        : `data-nb-pending-kind="${esc(kind)}"`;
+      parts.push(`<${tag} class="nb-card-item nb-pending-item${canJump ? " is-clickable" : ""}" ${attrs}>
+        <span class="nb-badge is-attn">${esc(kLabel)}</span>
+        <span class="nb-item-title">${esc(p.title || p.entry_id || "待处理")}</span>
+      </${tag}>`);
+    }
+    for (const w of workers) {
+      const attn = NB_ATTN_WORKER.has(w.status);
+      const sLabel = NB_WORKER_LABEL[w.status] || w.status || "执行中";
+      const mLabel = nbMachineLabel(w.machine);
+      const detail = attn && w.last_error ? w.last_error : (w.task || "");
+      parts.push(`<div class="nb-card-item nb-worker-item${attn ? " is-attn" : ""}" data-nb-worker="${esc(w.name || "")}">
+        <div class="nb-item-top">
+          <span class="nb-item-title">${esc(w.name || "助手")}</span>
+          <span class="nb-tag">${esc(mLabel)}</span>
+          <span class="nb-badge${attn ? " is-attn" : ""}">${esc(sLabel)}</span>
+        </div>
+        ${detail ? `<div class="nb-item-sub${attn && w.last_error ? " is-err" : ""}">${esc(detail)}</div>` : ""}
+      </div>`);
+    }
+    for (const t of tasks) {
+      const steps = Array.isArray(t.steps) ? t.steps.slice(0, 4) : [];
+      const prog = t.total > 0 ? `<span class="nb-prog mono">${t.done}/${t.total}</span>` : "";
+      const stepsHTML = steps.length
+        ? `<div class="nb-steps">${steps.map((s) => {
+            const st = s.status === "done" ? "done" : s.status === "active" ? "active" : "todo";
+            const ico = st === "done" ? "✓" : st === "active" ? "●" : "○";
+            return `<div class="nb-step is-${st}"><span class="nb-step-ico" aria-hidden="true">${ico}</span><span class="nb-step-txt">${esc(s.text || "")}</span></div>`;
+          }).join("")}</div>`
+        : (t.summary ? `<div class="nb-item-sub">${esc(t.summary)}</div>` : "");
+      parts.push(`<button type="button" class="nb-card-item nb-task-item is-clickable" data-nb-task-path="${esc(t.path || "")}" data-nb-task-title="${esc(t.title || "")}" title="预览任务记忆">
+        <div class="nb-item-top">
+          <span class="nb-item-title">${esc(t.title || nbFileName(t.path))}</span>
+          ${prog}
+        </div>
+        ${stepsHTML}
+      </button>`);
+    }
+    return `<div class="nb-active-list">${parts.join("")}</div>`;
+  }
+  function notebookDelivRowsHTML(list, emptyText) {
+    if (!list.length) {
+      return `<div class="nb-empty-inline">${esc(emptyText)}</div>`;
+    }
+    return `<div class="nb-deliv-list">${list.map((d) => {
       const mId = String(d.machine || "").trim();
       const mLabel = nbMachineLabel(mId);
-      const badge = nbFileBadge(d.path);
       const fname = nbFileName(d.path, d.name);
       const spath = nbShortPath(d.path, mId);
       const srcLabel = NB_SOURCE_LABEL[d.source] || "";
-      const ts = d.updated_at ? sepTime(d.updated_at) : "";
       const canPrev = nbCanPreview(d.path);
-      const pinned = Boolean(findFilePin(mId, d.path));
-      return `<div class="nb-row nb-deliv-row" title="${esc(mLabel + " · " + spath)}">
-        <span class="deliv-ext ${esc(badge.tone)}">${esc(badge.badge)}</span>
-        <span class="nb-main">
-          <span class="nb-title-line">
-            <span class="nb-name">${esc(fname)}</span>
-            <span class="nb-tag nb-tag-machine">${esc(mLabel)}</span>
+      return `<div class="nb-deliv-row" title="${esc(mLabel + " · " + spath)}">
+        <span class="nb-deliv-main">
+          <span class="nb-deliv-name">${esc(fname)}</span>
+          <span class="nb-deliv-meta">
+            <span class="nb-tag">${esc(mLabel)}</span>
             ${srcLabel ? `<span class="nb-tag nb-tag-src">${esc(srcLabel)}</span>` : ""}
-            ${ts ? `<span class="nb-time">${esc(ts)}</span>` : ""}
           </span>
-          <span class="nb-path mono">${esc(spath)}</span>
         </span>
         <span class="nb-acts">
           ${canPrev ? `<button type="button" class="nb-act-btn" data-nb-preview="${esc(d.path)}" data-nb-machine="${esc(mId)}" title="预览" aria-label="预览">${NB_ICO_EYE}</button>` : ""}
           <button type="button" class="nb-act-btn" data-nb-dl="${esc(d.path)}" data-nb-machine="${esc(mId)}" title="下载" aria-label="下载">${NB_ICO_DL}</button>
-          <button type="button" class="nb-pin-toggle${pinned ? " is-pinned" : ""}" data-nb-pin-file="${esc(d.path)}" data-nb-machine="${esc(mId)}" data-nb-worker="${esc(d.worker || "")}" aria-pressed="${pinned ? "true" : "false"}" title="${pinned ? "取消收藏" : "收藏到小本本"}">${NB_ICO_BOOKMARK}<span>${pinned ? "已收藏" : "收藏"}</span></button>
         </span>
       </div>`;
     }).join("")}</div>`;
   }
-  function notebookHTML() {
-    return `<div class="nb-page">
-      <section class="card nb-card" id="nb-pins-sec">
-        <div class="card-h">
-          <span class="card-h-main">${NB_ICO_BOOKMARK}<span>收藏</span><span class="nb-cnt" id="nb-pins-cnt">${nbPins.length}</span></span>
-        </div>
-        <div id="nb-pins-body">${notebookPinsListHTML()}</div>
-      </section>
-      <section class="card nb-card" id="nb-deliv-sec">
-        <div class="card-h">
-          <span class="card-h-main"><span>自动交付物</span><span class="nb-cnt" id="nb-deliv-cnt">${nbDeliverables.length}</span></span>
-        </div>
+  function notebookOlderHTML() {
+    const showOlder = nbOlderTotal > 0 || nbOlderOpen || nbMachine !== "__all" || Boolean(nbQuery.trim());
+    if (!showOlder) return "";
+    return `<details class="nb-older" id="nb-older-details"${nbOlderOpen ? " open" : ""}>
+      <summary class="nb-older-sum" id="nb-older-summary">
+        <span>查看更早 (${nbOlderTotal})</span>
+        ${NB_ICO_CHEV}
+      </summary>
+      <div class="nb-older-body">
         <div class="nb-toolbar">
           <div class="nb-search-wrap">
             ${NB_ICO_SEARCH}
-            <input type="search" id="nb-search" class="nb-search" value="${esc(nbQuery)}" placeholder="搜索文件名或路径…" autocomplete="off" spellcheck="false">
+            <input type="search" id="nb-search" class="nb-search" value="${esc(nbQuery)}" placeholder="搜索更早文件…" autocomplete="off" spellcheck="false">
           </div>
           <div class="nb-pills" id="nb-pills" role="group" aria-label="按机器筛选">${notebookPillsHTML()}</div>
         </div>
-        <div id="nb-deliv-body">${notebookDelivsListHTML()}</div>
-      </section>
-    </div>`;
+        <div id="nb-older-list">${notebookDelivRowsHTML(nbOlder, "没有匹配的更早文件")}</div>
+      </div>
+    </details>`;
   }
-  function renderNotebookDOM({ keepSearchFocus = false } = {}) {
-    const body = $("#panel-body");
-    if (!body || view !== "notebook") return;
-    if (keepSearchFocus && document.activeElement?.id === "nb-search") {
-      const pinsCnt = $("#nb-pins-cnt");
-      const pinsBody = $("#nb-pins-body");
-      const delivCnt = $("#nb-deliv-cnt");
-      const delivBody = $("#nb-deliv-body");
-      const pillsEl = $("#nb-pills");
-      if (pinsCnt) pinsCnt.textContent = String(nbPins.length);
-      if (pinsBody) pinsBody.innerHTML = notebookPinsListHTML();
-      if (delivCnt) delivCnt.textContent = String(nbDeliverables.length);
-      if (delivBody) delivBody.innerHTML = notebookDelivsListHTML();
-      if (pillsEl) pillsEl.innerHTML = notebookPillsHTML();
+  function notebookPopHTML() {
+    const activeCount = (nbActive.pending?.length || 0) + (nbActive.workers?.length || 0) + (nbActive.tasks?.length || 0);
+    const datePart = nbDate ? `<span class="nb-head-date">· ${esc(nbDate)}</span>` : "";
+    const bodyInner = nbLoading && !nbLoaded
+      ? `<div class="nb-empty-inline">加载中…</div>`
+      : `<section class="nb-sec" id="nb-active-sec">
+          <div class="nb-sec-head"><span>进行中</span>${activeCount ? `<span class="nb-cnt" id="nb-active-cnt">${activeCount}</span>` : ""}</div>
+          <div id="nb-active-body">${notebookActiveHTML()}</div>
+        </section>
+        <section class="nb-sec" id="nb-deliv-sec">
+          <div class="nb-sec-head"><span>今日产物</span>${nbToday.length ? `<span class="nb-cnt" id="nb-today-cnt">${nbToday.length}</span>` : ""}</div>
+          <div id="nb-today-body">${notebookDelivRowsHTML(nbToday, "今日暂无生成文件")}</div>
+          ${notebookOlderHTML()}
+        </section>`;
+    return `<header class="nb-head">
+      <div class="nb-head-title"><span>小本本</span>${datePart}</div>
+      <button type="button" class="icon-btn nb-close" id="nb-close" title="关闭" aria-label="关闭">${NB_ICO_X}</button>
+    </header>
+    <div class="nb-body">${bodyInner}</div>`;
+  }
+  function positionNotebookPop() {
+    const btn = $("#notebook-btn"), pop = $("#notebook-pop");
+    if (!pop || pop.hidden) return;
+    if (innerWidth <= 760) {
+      pop.style.left = "";
+      pop.style.top = "";
+      pop.style.maxHeight = "";
       return;
     }
-    body.innerHTML = notebookHTML();
+    const r = btn?.getBoundingClientRect?.() || { right: innerWidth - 16, bottom: 56 };
+    const popW = Math.min(340, innerWidth - 20);
+    const left = Math.max(10, Math.min(innerWidth - popW - 10, r.right - popW));
+    const top = Math.min(innerHeight - 160, Math.max(8, r.bottom + 8));
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+    pop.style.maxHeight = "calc(100vh - 96px)";
+  }
+  function renderNotebookPop({ keepSearchFocus = false } = {}) {
+    const pop = $("#notebook-pop");
+    if (!pop || !nbOpen) return;
+    if (keepSearchFocus && document.activeElement?.id === "nb-search") {
+      const olderList = $("#nb-older-list");
+      const pillsEl = $("#nb-pills");
+      const sumEl = $("#nb-older-summary");
+      if (olderList) olderList.innerHTML = notebookDelivRowsHTML(nbOlder, "没有匹配的更早文件");
+      if (pillsEl) pillsEl.innerHTML = notebookPillsHTML();
+      if (sumEl) sumEl.innerHTML = `<span>查看更早 (${nbOlderTotal})</span>${NB_ICO_CHEV}`;
+      return;
+    }
+    pop.innerHTML = notebookPopHTML();
+    positionNotebookPop();
+  }
+  function applyNotebookResponse(r) {
+    nbDate = typeof r?.date === "string" ? r.date : nbDate;
+    const act = r?.active || {};
+    nbActive = {
+      tasks: Array.isArray(act.tasks) ? act.tasks : [],
+      workers: Array.isArray(act.workers) ? act.workers : [],
+      pending: Array.isArray(act.pending) ? act.pending : [],
+    };
+    nbToday = Array.isArray(r?.today_deliverables) ? r.today_deliverables : [];
+    nbOlder = Array.isArray(r?.older_deliverables) ? r.older_deliverables : [];
+    nbOlderTotal = typeof r?.older_total === "number" ? r.older_total : nbOlder.length;
+    nbLoaded = true;
+    for (const d of [...nbToday, ...nbOlder]) {
+      if (d?.machine) nbKnownMachines.add(String(d.machine).trim());
+    }
+    for (const w of nbActive.workers) {
+      if (w?.machine) nbKnownMachines.add(String(w.machine).trim());
+    }
+    syncNotebookBadge();
   }
   async function loadNotebook({ keepSearchFocus = false } = {}) {
     const seq = ++nbFetchSeq;
-    const r = await api(notebookURL(nbMachine, nbQuery));
-    if (seq !== nbFetchSeq || view !== "notebook") return;
-    nbDeliverables = Array.isArray(r?.deliverables) ? r.deliverables : [];
-    nbPins = Array.isArray(r?.pins) ? r.pins : [];
-    nbPinsLoaded = true;
-    for (const d of nbDeliverables) {
-      if (d?.machine) nbKnownMachines.add(String(d.machine).trim());
+    nbLoading = true;
+    if (nbOpen && !nbLoaded) renderNotebookPop();
+    try {
+      const r = await api(notebookURL(nbMachine, nbQuery));
+      if (seq !== nbFetchSeq) return;
+      applyNotebookResponse(r);
+      if (nbOpen) renderNotebookPop({ keepSearchFocus });
+    } finally {
+      if (seq === nbFetchSeq) nbLoading = false;
     }
-    for (const p of nbPins) {
-      if (p?.machine) nbKnownMachines.add(String(p.machine).trim());
-    }
-    renderNotebookDOM({ keepSearchFocus });
-    syncSuperPinButtons?.();
   }
+  function prefetchNotebook() {
+    if (nbOpen) return;
+    loadNotebook().catch(() => {});
+  }
+  function toggleNotebookPop(open) {
+    const btn = $("#notebook-btn"), pop = $("#notebook-pop"), backdrop = $("#notebook-backdrop");
+    if (!pop) return;
+    const next = open === undefined ? !nbOpen : Boolean(open);
+    if (next === nbOpen && pop.hidden === !next) return;
+    nbOpen = next;
+    btn?.classList.toggle("active", next);
+    btn?.setAttribute("aria-expanded", next ? "true" : "false");
+    pop.hidden = !next;
+    if (backdrop) backdrop.hidden = !next;
+    if (next) {
+      const cmdkDlg = $("#cmdk");
+      if (cmdkDlg?.open) { try { cmdkDlg.close(); } catch {} }
+      const rp = $("#router-pop");
+      if (rp) rp.hidden = true;
+      if (typeof toggleQuotaPop === "function") toggleQuotaPop(false);
+      renderNotebookPop();
+      loadNotebook().catch((err) => toast(err.message || "加载小本本失败", "attn"));
+    } else {
+      clearTimeout(nbSearchTimer);
+    }
+  }
+  async function openMemoryTaskPreview(path, title = "") {
+    if (!path) return;
+    toggleNotebookPop(false);
+    const body = $("#fv-body");
+    if (!body) return;
+    const seq = ++fileSeq;
+    body.classList.remove("is-code", "is-flush");
+    currentOpenFile = null;
+    setFileHead("", "", false);
+    $("#fv-name").textContent = title || nbFileName(path);
+    $("#fv-path").textContent = path;
+    body.innerHTML = `<p class="fv-note muted">读取中…</p>`;
+    showFilePane();
+    try {
+      const file = await fetchMemoryFile(path, { revalidate: true });
+      if (seq !== fileSeq) return;
+      const text = String(file?.text || "");
+      setFileHead("Markdown", text, true);
+      const dlBtn = $("#fv-dl"), wideBtn = $("#fv-wide");
+      if (dlBtn) dlBtn.hidden = true;
+      if (wideBtn) wideBtn.hidden = true;
+      body.innerHTML = `<div class="msg assistant fv-md">${mdRender(text)}</div>`;
+    } catch (err) {
+      if (seq !== fileSeq) return;
+      body.innerHTML = `<p class="fv-note">${esc(err?.message || "读取失败")}</p>`;
+    }
+  }
+
+  $("#notebook-btn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleNotebookPop();
+  });
+  $("#notebook-backdrop")?.addEventListener("click", () => toggleNotebookPop(false));
+  $("#notebook-pop")?.addEventListener("input", (e) => {
+    if (e.target?.id === "nb-search" || e.target?.matches?.("#nb-search")) {
+      nbQuery = e.target.value || "";
+      clearTimeout(nbSearchTimer);
+      nbSearchTimer = setTimeout(() => {
+        if (nbOpen) loadNotebook({ keepSearchFocus: true }).catch((err) => toast(err.message, "attn"));
+      }, 220);
+    }
+  });
+  $("#notebook-pop")?.addEventListener("toggle", (e) => {
+    const det = e.target?.id === "nb-older-details" ? e.target : null;
+    if (det) nbOlderOpen = Boolean(det.open);
+  }, true);
+  $("#notebook-pop")?.addEventListener("click", async (e) => {
+    if (e.target.closest("#nb-close")) {
+      e.preventDefault();
+      toggleNotebookPop(false);
+      return;
+    }
+    const sumEl = e.target.closest("#nb-older-summary");
+    if (sumEl) {
+      const det = sumEl.closest("#nb-older-details") || $("#nb-older-details");
+      if (det) setTimeout(() => { nbOlderOpen = Boolean(det.open); }, 0);
+      return;
+    }
+    const nbMachineBtn = e.target.closest("[data-nb-machine-filter]");
+    if (nbMachineBtn) {
+      const nextM = nbMachineBtn.dataset.nbMachineFilter ?? "__all";
+      if (nbMachine !== nextM) {
+        nbMachine = nextM;
+        nbOlderOpen = true;
+        renderNotebookPop();
+        loadNotebook().catch((err) => toast(err.message, "attn"));
+      }
+      return;
+    }
+    const nbJumpBtn = e.target.closest("[data-nb-jump]");
+    if (nbJumpBtn) {
+      const eid = nbJumpBtn.dataset.nbJump;
+      toggleNotebookPop(false);
+      if (eid) {
+        if (view === "collie" && typeof jumpToEntry === "function") jumpToEntry(eid);
+        else location.hash = `#/collie?entry=${encodeURIComponent(eid)}`;
+      }
+      return;
+    }
+    const nbTaskBtn = e.target.closest("[data-nb-task-path]");
+    if (nbTaskBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      openMemoryTaskPreview(nbTaskBtn.dataset.nbTaskPath, nbTaskBtn.dataset.nbTaskTitle || "");
+      return;
+    }
+    const nbPrevBtn = e.target.closest("[data-nb-preview]");
+    if (nbPrevBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleNotebookPop(false);
+      openDeliverable(nbPrevBtn.dataset.nbPreview, nbPrevBtn.dataset.nbMachine || "", nbPrevBtn, false);
+      return;
+    }
+    const nbDlBtn = e.target.closest("[data-nb-dl]");
+    if (nbDlBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (artifactUI?.downloadArtifact) {
+        artifactUI.downloadArtifact(nbDlBtn.dataset.nbDl, nbDlBtn.dataset.nbMachine || "", nbDlBtn);
+      }
+      return;
+    }
+  });
+  document.addEventListener("click", (e) => {
+    if (!nbOpen) return;
+    if (e.target.closest?.("#notebook-pop") || e.target.closest?.("#notebook-btn")) return;
+    toggleNotebookPop(false);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && nbOpen) {
+      e.preventDefault();
+      toggleNotebookPop(false);
+    }
+  });
+  window.addEventListener("resize", positionNotebookPop);
 
   const EVAL_OVERALL_META = {
     healthy: { cls: "ok", label: "健康" },
@@ -2440,14 +2529,6 @@
   });
 
   $("#panel-body").addEventListener("input", (e) => {
-    if (e.target?.id === "nb-search" || e.target?.matches?.("#nb-search")) {
-      nbQuery = e.target.value || "";
-      clearTimeout(nbSearchTimer);
-      nbSearchTimer = setTimeout(() => {
-        if (view === "notebook") loadNotebook({ keepSearchFocus: true }).catch((err) => toast(err.message, "attn"));
-      }, 220);
-      return;
-    }
     if (e.target?.matches?.("[data-mem-arch-filter]")) {
       memArchiveFilter = e.target.value;
       if (memLastData && view === "memory" && memTab === "archive") {
@@ -2475,59 +2556,6 @@
   });
 
   $("#panel-body").addEventListener("click", async (e) => {
-    const nbMachineBtn = e.target.closest("[data-nb-machine-filter]");
-    if (nbMachineBtn) {
-      const nextM = nbMachineBtn.dataset.nbMachineFilter ?? "__all";
-      if (nbMachine !== nextM) {
-        nbMachine = nextM;
-        renderNotebookDOM();
-        loadNotebook().catch((err) => toast(err.message, "attn"));
-      }
-      return;
-    }
-    const nbJumpBtn = e.target.closest("[data-nb-jump]");
-    if (nbJumpBtn) {
-      const eid = nbJumpBtn.dataset.nbJump;
-      if (eid) location.hash = `#/collie?entry=${encodeURIComponent(eid)}`;
-      return;
-    }
-    const nbPrevBtn = e.target.closest("[data-nb-preview]");
-    if (nbPrevBtn) {
-      e.preventDefault();
-      e.stopPropagation();
-      openDeliverable(nbPrevBtn.dataset.nbPreview, nbPrevBtn.dataset.nbMachine || "", nbPrevBtn, false);
-      return;
-    }
-    const nbDlBtn = e.target.closest("[data-nb-dl]");
-    if (nbDlBtn) {
-      e.preventDefault();
-      e.stopPropagation();
-      if (artifactUI?.downloadArtifact) {
-        artifactUI.downloadArtifact(nbDlBtn.dataset.nbDl, nbDlBtn.dataset.nbMachine || "", nbDlBtn);
-      }
-      return;
-    }
-    const nbUnpinBtn = e.target.closest("[data-nb-unpin]");
-    if (nbUnpinBtn) {
-      e.preventDefault();
-      e.stopPropagation();
-      try { await unpinNotebookById(nbUnpinBtn.dataset.nbUnpin); }
-      catch (err) { toast(err.message || "取消收藏失败", "attn"); }
-      return;
-    }
-    const nbPinFileBtn = e.target.closest("[data-nb-pin-file]");
-    if (nbPinFileBtn) {
-      e.preventDefault();
-      e.stopPropagation();
-      try {
-        await toggleFilePinNotebook(
-          nbPinFileBtn.dataset.nbMachine || "",
-          nbPinFileBtn.dataset.nbPinFile,
-          nbPinFileBtn.dataset.nbWorker || ""
-        );
-      } catch (err) { toast(err.message || "收藏操作失败", "attn"); }
-      return;
-    }
     const reloadEl = e.target.closest("[data-mem-reload]");
     if (reloadEl) {
       const mp = reloadEl.dataset.memReload;

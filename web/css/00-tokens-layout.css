@@ -280,7 +280,7 @@ kbd {
 
 /* Bottom-Left Utility Dock */
 .side-dock {
-  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 3px;
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 3px;
   padding: 6px 6px max(8px, env(safe-area-inset-bottom));
   border-top: 1px solid var(--line);
   background: color-mix(in srgb, var(--bg-2) 82%, var(--surface));
