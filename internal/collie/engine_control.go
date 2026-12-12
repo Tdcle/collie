@@ -66,6 +66,7 @@ func engineDriverName(kind string) string {
 func (s *Server) engineCapabilities() []string {
 	var caps []string
 	if s.engines != nil {
+		caps = append(caps, receiptCap)
 		for _, kind := range []string{"codex", "agy", "pi"} {
 			if findBin(kind, s.home) != "" {
 				caps = append(caps, kind+":"+engineDriverName(kind)+":v1")
@@ -107,6 +108,7 @@ func (s *Server) engineOp(ctx context.Context, op string, q url.Values, body jso
 		return engineFailure(&engineHTTPError{503, "engine host unavailable"})
 	}
 	read := op == "snapshot" || op == "events"
+	var claimed SessionRef
 	if !read {
 		id := q.Get("opID")
 		if id == "" || len(id) > 256 || !json.Valid(body) {
@@ -123,7 +125,14 @@ func (s *Server) engineOp(ctx context.Context, op string, q url.Values, body jso
 			return engineFailure(err)
 		}
 		digest := hashToken(op + "\n" + string(normalized))
-		r, err := s.receipts.Exec("INSERT INTO engine_ops(op_id,digest) VALUES(?,?) ON CONFLICT DO NOTHING", id, digest)
+		if err = json.Unmarshal(body, &claimed); err != nil {
+			return engineFailure(err)
+		}
+		if q.Get("receiptOnly") == "1" {
+			return s.readEngineReceipt(ctx, id, op, digest, claimed)
+		}
+		now := time.Now().UnixMilli()
+		r, err := s.receipts.Exec(`INSERT INTO engine_ops(op_id,digest,claimed_at,updated_at,boot_id,result_state,session_ref) VALUES(?,?,?,?,?,'claimed',?) ON CONFLICT DO NOTHING`, id, digest, now, now, s.engines.bootID, refJSON(claimed))
 		if err != nil {
 			return engineStorageFailure(err)
 		}
@@ -132,23 +141,11 @@ func (s *Server) engineOp(ctx context.Context, op string, q url.Values, body jso
 			return engineStorageFailure(err)
 		}
 		if n == 0 {
-			var old string
-			var status int
-			var raw []byte
-			if err = s.receipts.QueryRow("SELECT digest,status,response FROM engine_ops WHERE op_id=?", id).Scan(&old, &status, &raw); err != nil {
-				return engineStorageFailure(err)
-			}
-			if old != digest {
-				return engineFailure(ErrReceiptConflict)
-			}
-			if status == 0 {
-				return engineFailure(&engineHTTPError{503, "engine operation unconfirmed"})
-			}
-			return status, raw
+			return s.readEngineReceipt(ctx, id, op, digest, claimed)
 		}
 		// Tunnel lifetime is independent of the child and of this claimed write.
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), engineBudget)
 		defer cancel()
 	}
 	var value any
@@ -156,7 +153,16 @@ func (s *Server) engineOp(ctx context.Context, op string, q url.Values, body jso
 	if op == "open" {
 		var spec OpenSpec
 		if err = json.Unmarshal(body, &spec); err == nil {
-			_, value, err = s.engines.Open(ctx, spec)
+			_, value, err = s.engines.open(ctx, spec, func(ref SessionRef) error {
+				claimed = ref
+				if e := s.updateEngineReceipt(q.Get("opID"), ref, 0, []byte("{}"), "claimed"); e != nil {
+					return &engineHTTPError{503, e.Error()}
+				}
+				return nil
+			})
+			if err == nil {
+				claimed = value.(SessionRef)
+			}
 		}
 	} else {
 		var ref SessionRef
@@ -219,7 +225,11 @@ func (s *Server) engineOp(ctx context.Context, op string, q url.Values, body jso
 		code, raw = engineFailure(err)
 	}
 	if !read {
-		if _, err = s.receipts.Exec("UPDATE engine_ops SET status=?,response=? WHERE op_id=?", code, []byte(raw), q.Get("opID")); err != nil {
+		state := "ok"
+		if code != 200 {
+			state = "failed"
+		}
+		if err = s.updateEngineReceipt(q.Get("opID"), claimed, code, raw, state); err != nil {
 			return engineStorageFailure(err)
 		}
 	}
@@ -302,4 +312,12 @@ func (s *Server) engineCall(ctx context.Context, w Worker, op, id string, in, ou
 		return json.Unmarshal(raw, out)
 	}
 	return nil
+}
+
+func (s *Server) nodeSupports(machine, cap string) bool {
+	if machine == "" {
+		return true
+	}
+	m, err := s.herdr.machine(machine)
+	return err == nil && slices.Contains(m.EngineCaps, cap)
 }

@@ -16,6 +16,7 @@ var (
 
 // The factory constructs a fresh, unopened driver for each reservation.
 type EngineManager struct {
+	bootID         string
 	mu             sync.Mutex
 	retired        []*EngineHandle // bounded replay for final events after process exit
 	active         map[string]*EngineHandle
@@ -29,7 +30,7 @@ func NewEngineManager(limit, history int, factory func() EngineDriver) (*EngineM
 	if limit < 1 || history < 1 || factory == nil {
 		return nil, errors.New("engine limit, history and driver factory are required")
 	}
-	return &EngineManager{active: make(map[string]*EngineHandle), limit: limit, history: history, factories: map[string]func() EngineDriver{appDriver: factory}}, nil
+	return &EngineManager{bootID: uuid4(), active: make(map[string]*EngineHandle), limit: limit, history: history, factories: map[string]func() EngineDriver{appDriver: factory}}, nil
 }
 
 type EngineRecord struct {
@@ -46,16 +47,19 @@ type EngineEventPage struct {
 
 type EngineHandle struct {
 	identity SessionRef // immutable reservation identity
-	driver EngineDriver
-	mu     sync.Mutex
-	ring   []EngineRecord
-	latest uint64
-	done   chan struct{}
+	driver   EngineDriver
+	mu       sync.Mutex
+	ring     []EngineRecord
+	latest   uint64
+	done     chan struct{}
 }
 
 // Open reserves capacity before starting the process. A handle remains
 // replayable by its owner after it is retired from the active worker index.
 func (m *EngineManager) Open(ctx context.Context, s OpenSpec) (*EngineHandle, SessionRef, error) {
+	return m.open(ctx, s, nil)
+}
+func (m *EngineManager) open(ctx context.Context, s OpenSpec, reserve func(SessionRef) error) (*EngineHandle, SessionRef, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, SessionRef{}, err
 	}
@@ -85,6 +89,17 @@ func (m *EngineManager) Open(ctx context.Context, s OpenSpec) (*EngineHandle, Se
 	h := &EngineHandle{identity: SessionRef{WorkerID: s.WorkerID, HandleID: s.HandleID, Epoch: s.Epoch}, driver: factory(), ring: make([]EngineRecord, m.history), done: make(chan struct{})}
 	m.active[s.WorkerID] = h
 	m.mu.Unlock()
+	if reserve != nil {
+		ref := h.identity
+		ref.ThreadID = s.ThreadID
+		if err := reserve(ref); err != nil {
+			m.mu.Lock()
+			delete(m.active, s.WorkerID)
+			close(h.done)
+			m.mu.Unlock()
+			return nil, SessionRef{}, err
+		}
+	}
 	go m.collect(s.WorkerID, h)
 	ref, err := h.driver.Open(ctx, s)
 	if err != nil {

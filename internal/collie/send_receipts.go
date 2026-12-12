@@ -79,6 +79,9 @@ func openSendReceipts(dir string) (*sql.DB, error) {
 		status TEXT NOT NULL DEFAULT 'unconfirmed', detail TEXT NOT NULL DEFAULT '')`)
 	if err == nil {
 		_, err = db.Exec(sidebarWatchSchema + attemptReceiptSchema + engineOpSchema)
+		if err == nil {
+			err = migrateEngineOps(db)
+		}
 	}
 	if err != nil {
 		db.Close()

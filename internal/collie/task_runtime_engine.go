@@ -299,13 +299,22 @@ func (sp *Super) engineUnavailable(w Worker, page EngineEventPage, err error) er
 func (sp *Super) engineSend(ctx context.Context, w Worker, key, triggerID, text string, first bool) error {
 	// Pin the baseline before the child can run a report command. Transport
 	// retries share the original baseline, including across a Hub restart.
-	if _, err := sp.db.Exec(`INSERT INTO engine_deliveries(op_id,attempt_id,trigger_id,after_seq,report_seq)
+	res, err := sp.db.Exec(`INSERT INTO engine_deliveries(op_id,attempt_id,trigger_id,after_seq,report_seq)
  SELECT ?,?,?,(SELECT coalesce(max(seq),0) FROM engine_events WHERE handle_id=?),coalesce(max(seq),0)
- FROM task_events WHERE attempt_id=? ON CONFLICT(op_id) DO NOTHING`, key, w.AttemptID, triggerID, w.HandleID, w.AttemptID); err != nil {
+ FROM task_events WHERE attempt_id=? ON CONFLICT(op_id) DO NOTHING`, key, w.AttemptID, triggerID, w.HandleID, w.AttemptID)
+	if err != nil {
 		return err
 	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	q := url.Values{}
+	if n == 0 && sp.s.nodeSupports(w.Machine, receiptCap) {
+		q.Set("receiptOnly", "1")
+	}
 	var turn TurnRef
-	if err := sp.s.engineCall(ctx, w, "send", key, SendSpec{w.engineRef(), text}, &turn, nil); err != nil {
+	if err := sp.s.engineCall(ctx, w, "send", key, SendSpec{w.engineRef(), text}, &turn, q); err != nil {
 		return err
 	}
 	if turn.SessionRef != w.engineRef() {
