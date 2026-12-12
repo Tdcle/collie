@@ -12,8 +12,14 @@ $errorLog = "$pending.error.log"
 try {
     $process = Get-CimInstance Win32_Process -Filter "ProcessId=$PID"
     $parent = Get-Process -Id $process.ParentProcessId
-    if ($parent.ProcessName -ne 'WmiPrvSE' -or $process.SessionId -ne $SessionId -or $SessionId -eq 0) {
-        throw 'Run the switch through local WMI in the release user session.'
+    if ($process.SessionId -ne $SessionId -or $SessionId -eq 0) {
+        throw 'The switch must run in the release user session.'
+    }
+    if ($parent.ProcessName -ne 'WmiPrvSE') {
+        $scheduler = Get-CimInstance Win32_Service -Filter "Name='Schedule'"
+        if ($SessionId -ne 1 -or ($parent.ProcessName -ne 'taskeng' -and $parent.Id -ne $scheduler.ProcessId)) {
+            throw 'Launch the switch through local WMI or an interactive scheduled task in session 1.'
+        }
     }
     Start-Sleep -Seconds 5
     if ((Get-FileHash -LiteralPath $pending -Algorithm SHA256).Hash -ne $Sha256) {

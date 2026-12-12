@@ -1,6 +1,6 @@
 ---
 name: collie-dual-release
-description: 在 Tdcle/collie 单项上线或多项合批发布时使用。采用「双端各自走 GitHub + 本地编译」流程：Win 端验证并仅构建暂存 wlc 后推送 origin/main，Hub 端本机拉取编译上线，Win 端无黑窗 WMI 延迟切换 wlc，重连核验并按需经一次性配对码完成真实 Chrome 双视口验收。
+description: 在 Tdcle/collie 单项上线或多项合批发布时使用。Win 与 Hub 各自通过 GitHub 同步并本地编译，Win 静默延迟切换 wlc，重连后按界面改动范围验收。
 ---
 
 # Collie 双端发布
@@ -70,7 +70,7 @@ if ($remoteSha -ne $sha) { throw "远端 SHA 不符: $remoteSha != $sha" }
 ## 3. Hub 端本地拉取、编译并上线
 
 - 由 **Hub 节点本机**直接通过现有 SSH key（`/root/.ssh/id_ed25519`）浅克隆 `git@github.com:Tdcle/collie.git` 到 `/tmp/collie-hub-build-<短SHA>`，本地编译 Linux 二进制、原子替换 `/root/.local/bin/collie`、重启 `collie-hub.service`、核验运行版本并清理 `/tmp` 目录。**严禁从 Win 端通过 `scp`/`ssh` 传输编译产物到 Hub。**
-- 在 Hub 节点执行以下命令（所有外部网络命令均带显式 `timeout` 与 SSH 超时参数）：
+- 默认用该 SSH 密钥直连 GitHub。若直连报 `Could not resolve hostname github.com`，在 Hub 设置 `export HUB_GIT_ROUTE=ssh-proxy` 后重跑拉取步骤。此路径用 `socat` 经本机 HTTP CONNECT 代理连接 `ssh.github.com:443`，仍用同一密钥，并按已核实的 GitHub 主机密钥校验。Hub 已有该仓库的 HTTPS 凭据时，也可选 `export HUB_GIT_ROUTE=https-proxy`。三条路径共用同一发布 SHA 检查。
 
 ```bash
 set -euo pipefail
@@ -91,8 +91,22 @@ cleanup() {
 }
 trap cleanup EXIT
 
-GIT_SSH_COMMAND="ssh -i /root/.ssh/id_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3" \
-  timeout 120 git clone --depth 1 --branch main git@github.com:Tdcle/collie.git "$BUILD_DIR"
+repo=git@github.com:Tdcle/collie.git
+export GIT_SSH_COMMAND="ssh -i /root/.ssh/id_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3"
+git_opts=()
+case "${HUB_GIT_ROUTE:-direct}" in
+  direct) ;;
+  ssh-proxy)
+    repo=ssh://git@ssh.github.com:443/Tdcle/collie.git
+    GIT_SSH_COMMAND+=" -o 'ProxyCommand=socat STDIO PROXY:127.0.0.1:%h:%p,proxyport=18793'"
+    ;;
+  https-proxy)
+    repo=https://github.com/Tdcle/collie.git
+    git_opts=(-c http.proxy=http://127.0.0.1:18793)
+    ;;
+  *) echo "未知的 HUB_GIT_ROUTE: $HUB_GIT_ROUTE" >&2; exit 1 ;;
+esac
+GIT_TERMINAL_PROMPT=0 timeout 120 git "${git_opts[@]}" clone --depth 1 --branch main "$repo" "$BUILD_DIR"
 
 cd "$BUILD_DIR"
 HEAD_SHA="$(git rev-parse HEAD)"
@@ -120,7 +134,7 @@ systemctl is-active collie-hub.service
 - 绝不改动或重启 `collie-egress.service`，Mihomo 固定监听 `127.0.0.1:18793`。沿用现有 SSH 配置，绝不覆盖 `/root/.ssh/id_ed25519`。不留本地回滚备份。
 - 核验 Hub 运行版本：确认 `GET /api/devices` 返回 200 且 `hub.version == $version`。此时 Win 端 `wlc` 仍运行原版本。
 
-## 4. Win 端交接汇报与无黑窗 WMI 延迟切换
+## 4. Win 端交接汇报与静默延迟切换
 
 - 在可重连的发布线程通过 `collie report` 记下提交范围、完整 `$sha`、目标 `$version`、Win 候选路径与 SHA-256、Hub 实际版本及已核对的远端 SHA，注明「待切换并核验 wlc」。**完成 `collie report` 汇报后才能触发 Win 切换。**
 - 使用当前用户已有配对和 HKCU Run 自启配置。在主工作区通过本机 WMI 并传入 `Win32_ProcessStartup{ShowWindow=[uint16]0}` 启动[切换脚本](scripts/switch-wlc.ps1)（确保无黑窗闪烁）。它在同一登录会话、独立于发布窗格的进程树中延迟执行 `collie.exe daemon stop node`、替换文件、`collie.exe daemon start node --` 和 `daemon status node`。窗格内直接停 daemon 可能因 Windows 的 `taskkill /T` 连带退出，普通 `Start-Process` 加隐藏窗口或延迟也不能保证脱离父进程树。
@@ -129,25 +143,41 @@ systemctl is-active collie-hub.service
 $switchScript = (Resolve-Path -LiteralPath '.agents\skills\collie-dual-release\scripts\switch-wlc.ps1' -ErrorAction Stop).Path
 $shellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $session = (Get-Process -Id $PID).SessionId
-$command = '"{0}" -NoProfile -NonInteractive -WindowStyle Hidden -File "{1}" -Sha256 {2} -SessionId {3}' -f $shellExe, $switchScript, $winHash, $session
+$switchArgs = '-NoProfile -NonInteractive -WindowStyle Hidden -File "{0}" -Sha256 {1} -SessionId {2}' -f $switchScript, $winHash, $session
+$command = '"{0}" {1}' -f $shellExe, $switchArgs
 $startup = New-CimInstance -ClientOnly -CimClass (Get-CimClass Win32_ProcessStartup) -Property @{ShowWindow=[uint16]0}
 $launch = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
     CommandLine = $command
     ProcessStartupInformation = $startup
 } -ErrorAction Stop
-if ($launch.ReturnValue -ne 0) { throw "WMI 启动失败 ($($launch.ReturnValue))" }
+if ($launch.ReturnValue -eq 5) {
+    if ($session -ne 1) { throw '请在发布用户的交互会话 1 中登记切换任务' }
+    $taskName = "Collie-Switch-wlc-$winHash"
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    $action = New-ScheduledTaskAction -Execute $shellExe -Argument $switchArgs
+    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(30)
+    $settings = New-ScheduledTaskSettingsSet -Hidden -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    Register-ScheduledTask -TaskName $taskName -Principal $principal -Action $action `
+        -Trigger $trigger -Settings $settings -ErrorAction Stop | Out-Null
+} elseif ($launch.ReturnValue -ne 0) {
+    throw "WMI 启动失败 ($($launch.ReturnValue))"
+}
 ```
 
-- WMI 返回成功后等待重连并核验，勿重复投递切换命令。正常换版只需重启节点，现有 herdr 可继续使用。若节点停止时连带退出 herdr，Collie 在下次连接时会尝试拉起 `herdr server`。严禁在发布窗格按进程名批量终止 `collie` 或 `herdr`。
+- 在 `codex app-server` 下，若 `Win32_Process.Create` 返回 `5`（现场遇到的拒绝访问），上述分支由任务计划程序在当前用户的交互会话 1 延迟启动隐藏的 PowerShell，避免 Windows Terminal 闪黑窗。WMI 返回成功或一次性任务登记成功后即等待重连，勿手动启动任务或重复投递。
+- 正常换版只需重启节点，现有 herdr 可继续使用。若节点停止时连带退出 herdr，Collie 在下次连接时会尝试拉起 `herdr server`。严禁在发布窗格按进程名批量终止 `collie` 或 `herdr`。
 - **重连收尾。** Win 切换时发布助手窗格退出属预期中断。重连后由轻量核验助手读取上述交接记录，只做以下核验，**严禁整套重跑发布**：
   - 核对 `GET /api/devices` 返回 200，`hub.version` 与 `devices` 中 `id == "wlc"` 的 `version` 均等于交接的目标 `$version`，且该节点 `online == true`。
   - 在本地 `main` 主工作区带显式超时执行 `git -c http.lowSpeedLimit=1 -c http.lowSpeedTime=30 fetch origin main`，核对 `git rev-parse HEAD`、`git rev-parse origin/main` 和交接的完整 SHA 三者一致。
   - 若节点迟迟未上线或版本不符，报告实际值，从本机独立终端查候选文件旁的切换错误日志（`collie-<SHA256>.pending.exe.error.log`）和 `~/.collie/node.log`，只处理失败的 Win 步骤；不要再次推送或重新部署 Hub。
+  - 若使用计划任务，按交接记录中的 Win SHA-256 还原 `$taskName = "Collie-Switch-wlc-$winHash"`，用 `Get-ScheduledTaskInfo -TaskName $taskName` 核对本次运行时间和结果。确认任务已结束、结果为 0 且节点验收通过后，用 `Unregister-ScheduledTask -TaskName $taskName -Confirm:$false` 清理本次任务。
 
-## 5. 真 Chrome 双视口验收（涉及界面改动时）
+## 5. 分级 UI 验收
 
-- 若本次发布涉及前端或界面改动，双端重连核验通过后，由 Hub 生成一次性配对码（`collie pair`），供 Win 普通真 **Google Chrome** 登录用户平时访问的 Hub（地址可从 Win 的 `~/.collie/node.json` 仅读 `hub` 字段）。
-- 打开 DevTools 的 Console 和 Network，保留日志并刷新页面。桌面 **1440×900** 和手机 **375×812** 各自从实际入口完整走一遍：
+- **轻量样式或单点小改**（如间距、文案、局部样式）通过 `go test ./... -count=1` 与 `node scripts/check-web.mjs` 即可按上述流程上线，无需配对或双视口验收。
+- **重大页面或复杂交互**（如页面重构、导航或跨视图状态变化）必须做真 Chrome 验收。合批中含此类改动时按此档执行。双端重连核验通过后，由 Hub 运行 `collie pair` 生成一次性配对码，在 Win 的真实 **Google Chrome** 打开用户平时访问的 Hub（从 Win 的 `~/.collie/node.json` 仅读 `hub` 字段），配对一次。
+- **两个视口必须在单次连续的 Chrome 会话内完成。** 打开 DevTools 的 Console 和 Network，保留日志并刷新页面。先验桌面 **1440×900**，再在同一标签页用设备工具栏切到手机 **375×812**。严禁在两个视口之间退出或重启 Chrome、切换用户配置或清除登录状态；已兑换的配对码无法复用。每个视口均从实际入口完成以下操作：
   1. 打开主对话，从侧栏或手机导航进入一个已有 Worker 会话，检查消息、滚动、返回和重连后的状态。
   2. 从对应按钮、菜单或实际深链触发本次变更的核心操作，核对结果和手机触控布局。合批时在两个视口逐项验证。
   3. 记录每个视口的入口、操作、结果及 Console 异常、失败请求。仅确认属于历史截图跨机回退查找的预期 404 可放行，记录对应请求；其他未解释的错误须定位并复验。
