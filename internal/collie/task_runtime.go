@@ -311,7 +311,9 @@ func (sp *Super) confirmBriefLocked(w *Worker, v attemptReply) error {
 	w.DeliveryPending = false
 	if w.FirstTurn == "queued" {
 		w.FirstTurn = "delivered"
-		sp.workerAskedAt[w.Name] = time.Now()
+		if w.LastError == "" {
+			sp.workerAskedAt[w.Name] = time.Now()
+		}
 	}
 	sp.markWorkerDirtyLocked(w.Name)
 	for _, t := range sp.st.Triggers {
@@ -347,6 +349,8 @@ func (sp *Super) bindExistingSessionLocked(w *Worker, goal, key string) error {
 	if structuredDriver(w.Driver) {
 		// The new attempt shares a conversation, but owns its own report.
 		w.FirstTurn, w.LastReport, w.ReportAt = "", "", time.Time{}
+		w.LastError, w.Status = "", "idle"
+		w.missedSnapshots = 0
 	}
 	w.Artifacts = nil
 	w.ReworkMode, w.ReviewOfTaskID = "", ""

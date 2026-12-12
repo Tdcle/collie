@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 )
 
 const engineLedgerSchema = `
@@ -37,18 +36,11 @@ func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap Sess
 		return "", err
 	}
 	defer tx.Rollback()
-	attempt, err := readAttempt(tx, w.AttemptID)
+	m, err := engineMutation(tx, w)
 	if err != nil {
 		return "", err
 	}
-	if !structuredDriver(attempt.Driver) || attempt.Driver != w.Driver || attempt.HandleID != w.HandleID || attempt.Epoch != w.Epoch || attempt.Machine != w.Machine || attempt.TaskID != w.TaskID {
-		return "", ErrTaskTransition
-	}
-	task, err := readTask(tx, w.TaskID)
-	if err != nil {
-		return "", err
-	}
-	m := ledgerMutation{tx: tx, task: task, now: time.Now().UnixMilli()}
+	var fatal *Fault
 	var report string
 	changed := false
 	for _, r := range page.Records {
@@ -86,6 +78,12 @@ func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap Sess
 			if err == nil {
 				err = m.engineAudit(w, r.Event, h.Sequence, "engine_turn_completed", "")
 			}
+		case *Fault:
+			// interrupt_failed is diagnostic only. An encoding fault can
+			// concern a single delta and is not evidence of process exit.
+			if v.Code == "transport_closed" || v.Code == "event_overflow" {
+				fatal = v
+			}
 		case *InputRequest:
 			if m.currentAttempt(w.AttemptID) {
 				err = m.engineInput(w, v)
@@ -93,6 +91,17 @@ func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap Sess
 			}
 		}
 		if err != nil {
+			return "", err
+		}
+	}
+	// Drain the whole page first. A real completion takes precedence
+	// over a fault or EOF in the same batch.
+	if (fatal != nil || page.Done) && m.currentAttempt(w.AttemptID) && !w.Stopped {
+		p := engineIncident{Status: "failed", Code: "engine_exited", Message: "engine exited without a result"}
+		if fatal != nil {
+			p.Code, p.TurnID, p.Message = fatal.Code, fatal.TurnID, firstNonEmpty(engineDiagnostic(fatal.Message), fatal.Code)
+		}
+		if err := m.failEngineAttempt(w, p); err != nil {
 			return "", err
 		}
 	}
@@ -119,15 +128,29 @@ func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap Sess
 // seq orders formal reports. A delivery remembers the sequence before its native
 // send so a progress report from a previous turn cannot suppress this turn.
 func (m *ledgerMutation) completeEngineTurn(w Worker, v *TurnCompleted) (string, error) {
-	if !m.currentAttempt(w.AttemptID) || v.TurnID == "" {
+	if !m.currentAttempt(w.AttemptID) {
 		return "", nil
 	}
+	if v.TurnID != "" {
+		// Follow-ups can share a handle. A repeated turn boundary with
+		// a new sequence must not settle the next attempt.
+		var seen bool
+		err := m.tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM task_events e JOIN task_attempts a USING(attempt_id)
+ WHERE a.handle_id=? AND a.instance_epoch=? AND e.kind='engine_turn_completed'
+ AND json_extract(e.payload_json,'$.header.turnId')=?)`, w.HandleID, epochText(w.Epoch), v.TurnID).Scan(&seen)
+		if err != nil || seen {
+			return "", err
+		}
+	}
 	switch v.Status {
+	case "failed", "interrupted":
+		// A progress report suppresses auto-submission, never a failure.
+		// A formal result already made currentAttempt false.
+		return "", m.failEngineAttempt(w, turnIncident(v))
 	case "completed":
-		if strings.TrimSpace(v.FinalText) == "" {
+		if v.TurnID == "" || strings.TrimSpace(v.FinalText) == "" {
 			return "", nil
 		}
-	case "failed", "interrupted":
 	default:
 		return "", nil
 	}
@@ -136,21 +159,8 @@ func (m *ledgerMutation) completeEngineTurn(w Worker, v *TurnCompleted) (string,
 	err := m.tx.QueryRow(`SELECT coalesce(max(seq),0)+1,
  EXISTS(SELECT 1 FROM task_events WHERE attempt_id=?1 AND audit_only=0 AND seq >
  coalesce((SELECT report_seq FROM engine_deliveries WHERE attempt_id=?1 AND after_seq<?2 ORDER BY after_seq DESC,rowid DESC LIMIT 1),0))
- OR EXISTS(SELECT 1 FROM task_events WHERE attempt_id=?1 AND kind='engine_turn_completed'
- AND json_extract(payload_json,'$.header.turnId')=?3)
- FROM task_events WHERE attempt_id=?1`, w.AttemptID, v.Sequence, v.TurnID).Scan(&seq, &reported)
+ FROM task_events WHERE attempt_id=?1`, w.AttemptID, v.Sequence).Scan(&seq, &reported)
 	if err != nil || reported {
-		return "", err
-	}
-	if v.Status == "failed" || v.Status == "interrupted" {
-		if err := m.cancelRequests(); err != nil {
-			return "", err
-		}
-		if _, err := m.tx.Exec("UPDATE task_attempts SET status=?,ended_at=? WHERE attempt_id=?", v.Status, m.now, w.AttemptID); err != nil {
-			return "", err
-		}
-		m.task.ScheduleState = ScheduleTerminal
-		_, err := m.tx.Exec("UPDATE tasks SET schedule_state=?,revision=revision+1,updated_at=? WHERE task_id=?", m.task.ScheduleState, m.now, w.TaskID)
 		return "", err
 	}
 	id := fmt.Sprintf("native-%s/%d/%s", w.HandleID, w.Epoch, v.TurnID)

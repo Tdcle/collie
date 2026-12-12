@@ -1606,24 +1606,22 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 		if structuredDriver(contextWorker.Driver) && errors.As(err, &rejection) && rejection.status >= 400 && rejection.status < 500 {
 			// This durable operation was rejected. Replaying its ID can only
 			// return the same result, so surface it and release the queue.
+			if cur := sp.st.Workers[target]; cur != nil && cur.AttemptID == contextWorker.AttemptID && cur.engineRef() == contextWorker.engineRef() && !cur.Ended && !cur.Stopped {
+				if e := sp.failEngineOperationLocked(cur, "send_rejected", err); e != nil {
+					log.Printf("record rejected engine delivery: %v", e)
+					return
+				}
+				if firstAttempt {
+					cur.FirstTurn = ""
+					sp.markWorkerDirtyLocked(target)
+				}
+			}
 			for _, t := range list {
 				t.Targets = remove(t.Targets, target)
 				if len(t.Targets) == 0 {
 					t.Status = "ignored"
 				}
 				sp.markTriggerDirtyLocked(t.ID)
-			}
-			if cur := sp.st.Workers[target]; cur != nil && cur.AttemptID == contextWorker.AttemptID && !cur.Ended {
-				cur.LastError = err.Error()
-				if firstAttempt {
-					cur.FirstTurn = ""
-					if e := sp.terminateWorkerLocked(cur); e != nil {
-						log.Printf("record rejected engine delivery: %v", e)
-					}
-				}
-				sp.markWorkerDirtyLocked(target)
-				sp.ingestLocked("worker", cur.Thread, target, err.Error(), "engine-rejected/"+packetKey, routerName, target)
-				sp.addEntryLocked("event", cur.Thread, err.Error(), target, "error")
 			}
 		}
 		return
@@ -1658,7 +1656,9 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 				w.FirstTurn = "delivered"
 				sp.markWorkerDirtyLocked(w.Name)
 			}
-			sp.workerAskedAt[target] = time.Now()
+			if w == nil || !structuredDriver(w.Driver) || w.LastError == "" {
+				sp.workerAskedAt[target] = time.Now()
+			}
 		}
 	}
 	for _, t := range list {

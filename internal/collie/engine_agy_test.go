@@ -128,6 +128,10 @@ func mockACP(mode string) error {
 			}
 			prompt = f.ID
 			rounds++
+			if mode == "acp-limit" {
+				reply(prompt, map[string]string{"stopReason": "max_tokens"})
+				continue
+			}
 			if mode == "acp-crash" {
 				if err := mockDescendant(); err != nil {
 					return err

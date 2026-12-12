@@ -749,11 +749,16 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		}
 		s.sup.mu.Unlock()
 	case <-time.After(8 * time.Second):
-		go func(name, thread string) {
+		// Structured launch failures already have a durable attempt wake.
+		go func(name, thread string, structured bool) {
 			if err := <-started; err != nil {
+				var rejected *engineHTTPError
+				if structured && errors.As(err, &rejected) && rejected.status < 500 {
+					return
+				}
 				s.sup.Ingest("worker", thread, name, fmt.Sprintf("worker %s failed to start: %v", name, err), "", "", name)
 			}
-		}(wk.Name, wk.Thread)
+		}(wk.Name, wk.Thread, structuredDriver(wk.Driver))
 	}
 	res := map[string]any{"task_id": wk.TaskID, "attempt_id": wk.AttemptID, "worker": wk.Name, "kind": wk.Kind, "status": status, "thread": wk.Thread,
 		"note": "worker launch requested; task delivery is pending. Report progress after the worker responds. A disconnect or launch failure will be reported to this thread"}

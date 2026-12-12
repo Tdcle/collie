@@ -66,6 +66,14 @@ func mockPi(mode string) error {
 			}
 			ack(map[string]string{"disposition": "started"})
 			rounds++
+			if mode == "pi-timeout" {
+				send(map[string]any{"type": "message_end", "message": map[string]any{
+					"role": "assistant", "stopReason": "error", "errorMessage": "fetch failed: Connect Timeout Error (timeout: 10000ms) (UND_ERR_CONNECT_TIMEOUT)",
+					"usage": map[string]int{"input": 0, "output": 0, "totalTokens": 0}, "content": []any{},
+				}})
+				end(false)
+				continue
+			}
 			if mode == "pi-crash" {
 				if err := mockDescendant(); err != nil {
 					return err

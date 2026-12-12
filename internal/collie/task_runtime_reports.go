@@ -120,6 +120,9 @@ func (w *Worker) loadReports(db *sql.DB) error {
 		return nil
 	}
 	if structuredDriver(w.Driver) {
+		if err := w.loadEngineFailure(db); err != nil {
+			return err
+		}
 		var summary string
 		var at int64
 		err := db.QueryRow(`SELECT json_extract(payload_json,'$.summary'),created_at FROM task_events
@@ -307,8 +310,8 @@ func (sp *Super) projectOutboxLocked() error {
 	if sp.ledger == nil {
 		return nil
 	}
-	// Lifecycle receipts feed the ledger view. Only reports and requests wake the router.
-	_, err := sp.db.Exec("UPDATE task_outbox SET status='delivered',delivered_at=? WHERE status='pending' AND event_kind NOT IN ('report_result','report_progress','request_opened','request_resolved','rework_send')", time.Now().UnixMilli())
+	// Lifecycle receipts feed the ledger view. Keep actionable events pending until their receiver accepts them.
+	_, err := sp.db.Exec("UPDATE task_outbox SET status='delivered',delivered_at=? WHERE status='pending' AND event_kind NOT IN ('attempt_failed','attempt_interrupted','report_result','report_progress','request_opened','request_resolved','rework_send')", time.Now().UnixMilli())
 	if err != nil {
 		return err
 	}
@@ -366,13 +369,20 @@ func (sp *Super) projectOutboxLocked() error {
 			continue
 		}
 		var msg string
-		if item.EventKind == "request_opened" {
+		switch item.EventKind {
+		case "attempt_failed", "attempt_interrupted":
+			var p engineIncident
+			if err := json.Unmarshal(item.PayloadJSON, &p); err != nil {
+				return err
+			}
+			msg = p.routerMessage(a)
+		case "request_opened":
 			req, err := sp.ledger.GetRequest(item.RequestID)
 			if err != nil {
 				return err
 			}
 			msg = fmt.Sprintf("worker %s is BLOCKED: %s", a.WorkerName, req.Prompt)
-		} else {
+		default:
 			var p ReportPayloadV1
 			if err := json.Unmarshal(item.PayloadJSON, &p); err != nil {
 				return err

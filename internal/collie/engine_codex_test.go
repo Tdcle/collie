@@ -185,6 +185,14 @@ func mockEngine(mode string) error {
 			turnEvent("turn/started", "inProgress")
 			p := normalParams()
 			switch mode {
+			case "completion-routing":
+				if turns == 1 {
+					notify("turn/completed", map[string]any{"threadId": thread, "turn": map[string]any{
+						"id": turn, "status": "failed", "error": map[string]any{"message": "workspace routing discovery failed", "codexErrorInfo": "other", "additionalDetails": nil, "misalignment": nil},
+					}})
+				} else {
+					turnEvent("turn/completed", "completed")
+				}
 			case "notification-variants":
 				notify("item/agentMessage/delta", []any{})
 				p["item"] = []string{"unknown item"}

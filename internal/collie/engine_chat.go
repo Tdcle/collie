@@ -153,10 +153,15 @@ func (c *engineChat) load(db *sql.DB, w Worker) error {
 			c.run = v.RunInfo
 			c.usage = v.Usage
 			c.status = v.Status
+			if v.Status == "failed" || v.Status == "interrupted" {
+				p := turnIncident(v)
+				m := item("tool", fmt.Sprint(h.Sequence))
+				m.Name, m.Output, m.Error = p.Code, p.Message, true
+			}
 		case *Fault:
 			m := item("tool", fmt.Sprint(h.Sequence))
 			m.Name = v.Code
-			m.Output = v.Message
+			m.Output = engineDiagnostic(v.Message)
 			m.Error = true
 		}
 	}

@@ -40,11 +40,7 @@ func (sp *Super) launchEngine(ctx context.Context, w Worker) error {
 	if err != nil {
 		var he *engineHTTPError
 		if errors.As(err, &he) && he.status < 500 {
-			cur.LaunchPending = false
-			cur.Ended = true
-			cur.Status = "failed"
-			cur.Note = err.Error()
-			if e := sp.terminateWorkerLocked(cur); e != nil {
+			if e := sp.failEngineOperationLocked(cur, "open_rejected", err); e != nil {
 				return e
 			}
 		} else {
@@ -111,7 +107,7 @@ func (sp *Super) pollEngine(ctx context.Context, w Worker) error {
 	}
 	page, snap, err := sp.enginePage(ctx, w)
 	if err != nil {
-		return sp.engineUnavailable(w, err)
+		return sp.engineUnavailable(w, page, err)
 	}
 	return sp.applyEnginePage(ctx, w, page, snap)
 }
@@ -144,7 +140,8 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 		sp.requestMu.Unlock()
 		return nil
 	}
-	err := sp.consumeEnginePageLocked(cur, page, snap)
+	cur.missedSnapshots = 0
+	err := sp.consumeEnginePageLocked(cur, page, snap, false)
 	var list []*Trigger
 	if err == nil {
 		var card string
@@ -160,12 +157,13 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 		switch {
 		case page.Done:
 			status = "gone"
-			err = sp.terminateWorkerLocked(cur)
-			cur.Ended = err == nil
+			cur.Ended = true
 		case card != "":
 			status = "blocked"
 		case snap.ActiveTurn != nil:
 			status = "working"
+		case cur.LastError != "":
+			status = "error"
 		}
 		if cur.Status != status || cur.ApprovalID != card {
 			cur.Status = status
@@ -173,7 +171,8 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 			sp.markWorkerDirtyLocked(w.Name)
 			sp.wakeSubscribersLocked()
 		}
-		if status == "idle" && observed >= snap.Sequence {
+		// A failed turn can leave its conversation open for a new attempt.
+		if (status == "idle" || status == "error") && !snap.Closed && observed >= snap.Sequence {
 			// One durable operation per trigger. A lost ACK cannot change its batch.
 			for _, t := range sp.st.Triggers {
 				if t.Status == "queued" && contains(t.Targets, w.Name) {
@@ -214,31 +213,76 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 	return err
 }
 
-func (sp *Super) consumeEnginePageLocked(w *Worker, page EngineEventPage, snap SessionSnapshot) error {
-	summary, err := sp.ledger.consumeEnginePage(*w, page, snap)
-	if err == nil && summary != "" {
-		sp.noteReportLocked(w, summary)
-	}
-	return err
-}
-
-func (sp *Super) engineUnavailable(w Worker, err error) error {
-	var he *engineHTTPError
-	if !errors.As(err, &he) || he.status != 404 {
+func (sp *Super) consumeEnginePageLocked(w *Worker, page EngineEventPage, snap SessionSnapshot, stopping bool) error {
+	// superStop holds requestMu through the final drain. Carry its intent
+	// only on this copy, before the live worker is marked Stopped.
+	owner := *w
+	owner.Stopped = stopping
+	summary, err := sp.ledger.consumeEnginePage(owner, page, snap)
+	if err != nil {
 		return err
 	}
+	if summary != "" {
+		sp.noteReportLocked(w, summary)
+	} else if !stopping && (len(page.Records) > 0 || page.Done) {
+		return sp.syncEngineFailureLocked(w)
+	}
+	return nil
+}
+
+func (sp *Super) syncEngineFailureLocked(w *Worker) error {
+	previous := w.LastError
+	if err := w.loadEngineFailure(sp.db); err != nil {
+		return err
+	}
+	if w.LastError != "" && w.LastError != previous {
+		delete(sp.workerAskedAt, w.Name)
+		sp.st.recordWorkerStart(w, "failed", w.LastError)
+		sp.markKVDirtyLocked("worker_starts")
+		sp.markWorkerDirtyLocked(w.Name)
+		sp.addEntryLocked("event", w.Thread, w.Name+" 执行异常："+w.LastError, w.Name, "error")
+	}
+	return nil
+}
+
+func (sp *Super) failEngineOperationLocked(w *Worker, code string, cause error) error {
+	if err := sp.ledger.failEngineOperation(*w, code, cause); err != nil {
+		return err
+	}
+	return sp.syncEngineFailureLocked(w)
+}
+
+func (sp *Super) engineUnavailable(w Worker, page EngineEventPage, err error) error {
+	sp.requestMu.Lock()
+	defer sp.requestMu.Unlock()
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	cur := sp.st.Workers[w.Name]
-	if cur != nil && cur.engineRef() == w.engineRef() && cur.AttemptID == w.AttemptID && !cur.Ended {
-		if e := sp.terminateWorkerLocked(cur); e != nil {
+	if cur == nil || cur.engineRef() != w.engineRef() || cur.AttemptID != w.AttemptID || cur.Ended || cur.Stopped {
+		return err
+	}
+	var he *engineHTTPError
+	if !errors.As(err, &he) || he.status != 404 {
+		cur.missedSnapshots = 0
+		return err
+	}
+	// A handle can disappear between fetching events and the snapshot.
+	// Keep the actual outcome, but never reconcile cards from a missing snapshot.
+	if len(page.Records) > 0 {
+		if e := sp.consumeEnginePageLocked(cur, EngineEventPage{Records: page.Records}, SessionSnapshot{}, false); e != nil {
 			return e
 		}
-		cur.Ended = true
-		cur.Status = "gone"
-		cur.Note = err.Error()
-		sp.markWorkerDirtyLocked(w.Name)
 	}
+	cur.missedSnapshots++
+	if cur.missedSnapshots < 3 {
+		return err
+	}
+	if e := sp.failEngineOperationLocked(cur, "handle_lost", err); e != nil {
+		return e
+	}
+	cur.Ended, cur.Status, cur.Note = true, "gone", engineDiagnostic(err.Error())
+	sp.markWorkerDirtyLocked(w.Name)
+	sp.wakeSubscribersLocked()
 	return err
 }
 
@@ -263,7 +307,7 @@ func (sp *Super) engineSend(ctx context.Context, w Worker, key, triggerID, text 
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	cur := sp.st.Workers[w.Name]
-	if cur == nil || cur.AttemptID != w.AttemptID {
+	if cur == nil || cur.AttemptID != w.AttemptID || cur.engineRef() != w.engineRef() || cur.Stopped || cur.Ended {
 		return ErrTaskTransition
 	}
 	if !first {
@@ -298,14 +342,28 @@ func (sp *Super) stopEngine(ctx context.Context, w Worker) error {
 		}
 		sp.mu.Unlock()
 	}
-	var snap SessionSnapshot
-	err := sp.s.engineCall(ctx, w, "snapshot", "", nil, &snap, nil)
+	// Preserve any outcome already emitted before this stop. Only the
+	// subsequent interrupt/close drain is an intentional termination.
+	before, snap, err := sp.enginePage(ctx, w)
 	if err != nil {
 		var he *engineHTTPError
 		if errors.As(err, &he) && he.status == 404 {
 			return nil
 		}
 		return err
+	}
+	if len(before.Records) > 0 || before.Done {
+		sp.mu.Lock()
+		cur := sp.st.Workers[w.Name]
+		if cur == nil || cur.AttemptID != w.AttemptID || cur.engineRef() != w.engineRef() {
+			sp.mu.Unlock()
+			return ErrTaskTransition
+		}
+		err = sp.consumeEnginePageLocked(cur, before, snap, false)
+		sp.mu.Unlock()
+		if err != nil {
+			return err
+		}
 	}
 	if snap.ActiveTurn != nil {
 		// Let the native turn acknowledge interruption before closing stdio.
@@ -340,7 +398,7 @@ func (sp *Super) stopEngine(ctx context.Context, w Worker) error {
 	if cur == nil || cur.AttemptID != w.AttemptID || cur.engineRef() != w.engineRef() {
 		return ErrTaskTransition
 	}
-	return sp.consumeEnginePageLocked(cur, page, final)
+	return sp.consumeEnginePageLocked(cur, page, final, true)
 }
 
 func (sp *Super) engineAnswer(ctx context.Context, w Worker, body workerAnswer, by string) error {
