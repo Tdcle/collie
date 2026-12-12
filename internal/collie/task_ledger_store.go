@@ -24,9 +24,9 @@ type ledgerReader interface{ QueryRow(string, ...any) *sql.Row }
 func readTask(db ledgerReader, id string) (Task, error) {
 	var t Task
 	var scope, acceptance, ceiling, progress []byte
-	err := db.QueryRow(`SELECT review_of_task_id,review_progress,task_id,parent_task_id,thread_id,project_id,role,contract_version,goal,
+	err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM task_events e WHERE e.task_id=tasks.task_id AND e.kind='dispatched' AND e.payload_json->>'high_impact'=1),review_of_task_id,review_progress,task_id,parent_task_id,thread_id,project_id,role,contract_version,goal,
  scope,acceptance,permission_ceiling,schedule_state,review_state,latest_attempt_id,revision,created_at,updated_at
- FROM tasks WHERE task_id=?`, id).Scan(&t.ReviewOfTaskID, &progress, &t.TaskID, &t.ParentTaskID, &t.ThreadID, &t.ProjectID, &t.Role, &t.ContractVersion, &t.Goal,
+ FROM tasks WHERE task_id=?`, id).Scan(&t.HighImpact, &t.ReviewOfTaskID, &progress, &t.TaskID, &t.ParentTaskID, &t.ThreadID, &t.ProjectID, &t.Role, &t.ContractVersion, &t.Goal,
 		&scope, &acceptance, &ceiling, &t.ScheduleState, &t.ReviewState, &t.LatestAttemptID, &t.Revision, &t.CreatedAt, &t.UpdatedAt)
 	if err != nil {
 		return t, err

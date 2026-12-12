@@ -298,6 +298,7 @@ func cliSpawn(args []string) error {
 	fs := flag.NewFlagSet("spawn", flag.ExitOnError)
 	requestID := fs.String("request-id", "", "stable dispatch request ID")
 	taskID := fs.String("task-id", "", "task ledger ID")
+	highImpact := fs.Bool("high-impact", false, "require explicit authorized review")
 	reviewOf := fs.String("review-of", "", "original task to review independently")
 	var criteria multiFlag
 	fs.Var(&criteria, "criterion", "acceptance criterion as ID=check (repeatable)")
@@ -325,6 +326,12 @@ func cliSpawn(args []string) error {
 		}
 	}
 	body := map[string]any{"cwd": *cwd, "name": *name, "task": t, "by": by(), "resume": *resume, "request_id": *requestID, "task_id": *taskID}
+	if *highImpact {
+		if err := requireReviewCap(); err != nil {
+			return err
+		}
+		body["high_impact"] = true
+	}
 	body["review_of_task_id"] = *reviewOf
 	var acceptance []AcceptanceCriterion
 	for _, entry := range criteria {
@@ -528,11 +535,11 @@ func cliReview(decision string, args []string) error {
 	attempt := fs.String("attempt-id", "", "submitted attempt to review")
 	request := fs.String("request-id", "", "stable review request ID for retries")
 	var note string
-	if decision == "ledger accept" || decision == "accept" {
-		fs.StringVar(&note, "note", "", "note to record with acceptance")
-	}
+	fs.StringVar(&note, "note", "", "review rationale")
+	revision := fs.Int64("revision", 0, "submitted revision from ledger pending")
+	authorize := fs.Bool("authorize-review", false, "explicitly authorize high-impact review")
 	var passed, failed multiFlag
-	fs.Var(&passed, "passed", "passed criterion ID (repeatable)")
+	fs.Var(&passed, "passed", "passed criterion ID or ID=evidence (repeatable)")
 	fs.Var(&failed, "failed", "failed criterion as ID=evidence (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -541,8 +548,9 @@ func cliReview(decision string, args []string) error {
 		return fmt.Errorf("usage: collie %s --attempt-id ATTEMPT TASK", decision)
 	}
 	var checks []ReportCheck
-	for _, id := range passed {
-		checks = append(checks, ReportCheck{ID: id, Outcome: "passed"})
+	for _, entry := range passed {
+		id, evidence, _ := strings.Cut(entry, "=")
+		checks = append(checks, ReportCheck{ID: id, Outcome: "passed", Evidence: evidence})
 	}
 	for _, entry := range failed {
 		id, evidence, ok := strings.Cut(entry, "=")
@@ -555,7 +563,15 @@ func cliReview(decision string, args []string) error {
 	if decision == "ledger rework" {
 		path = "/api/super/ledger/rework"
 	}
-	b, err := cliCall("POST", path, map[string]any{"attempt_id": *attempt, "task_id": fs.Arg(0), "request_id": *request, "checks": checks, "note": note})
+	body := map[string]any{"attempt_id": *attempt, "task_id": fs.Arg(0), "request_id": *request, "checks": checks, "note": note}
+	if *revision != 0 || *authorize {
+		if err := requireReviewCap(); err != nil {
+			return err
+		}
+		body["expected_revision"] = *revision
+		body["authorized"] = *authorize
+	}
+	b, err := cliCall("POST", path, body)
 	if err == nil {
 		printResult(b)
 	}
@@ -787,7 +803,7 @@ The human talks only to you; you keep the big picture and hand the work to worke
   agents read images and files by path.
 
 ## Memory
-Review project-scoped changes with collie project-memory proposals --status pending. Check the evidence and base revision, then approve or reject with --proposal-id and --reason. Dream archives current paragraphs marked [stale] or [过时] and task documents linked to accepted work. Find committed passages with collie project-memory search --project-id <id> --query <terms> (add --include-archive for history). Inspect committed documents with show --project-id, and undo a still-current revision with revert --rev-id and --reason.
+Review project-scoped changes with collie project-memory proposals --status pending. Check overdue and conflict flags per project, then approve or reject with --project-id, --proposal-id and --reason. Dream archives current paragraphs marked [stale] or [过时] and task documents linked to accepted work. Find committed passages with collie project-memory search --project-id <id> --query <terms> (add --include-archive for history). Inspect committed documents with show --project-id, and undo a still-current revision with revert --rev-id and --reason. Use show --archive then restore --project-id ID --rev-id ARCHIVE_REV --reason TEXT to restore the unchanged Dream source.
 
 Your memory lives in memory/ (this directory). It is all you keep between sessions:
 Collie starts you in a fresh session when your context fills up, and each session
@@ -816,7 +832,7 @@ tidies memory/. Its journal is in dreams/.
   ` + "`{{BIN}} list`" + ` opens with pending requests and reviews, exceptions, live workers and recent failures. Use list --details for sessions, threads and timers.
   Supply repeatable --criterion ID=check at dispatch. Workers can attach file or commit pointers with report --artifact URI.
   Use spawn --review-of TASK to request an independent review on a fresh engine session.
-  When the submission passes review, run ledger accept --attempt-id ATTEMPT [--note TEXT] TASK to record acceptance for the first-pass metric.
+  Use ledger pending for submissions and revisions. Record overall confirmation with ledger accept --attempt-id ATTEMPT --revision N --note TEXT TASK or add --passed ID=evidence for each check. Mark high-impact spawns with --high-impact. Only an authorized reviewer may add --authorize-review with a reason.
   Use ledger rework --attempt-id ATTEMPT --failed ID=evidence [--passed ID] TASK after review. Preserve recorded passes on later rounds.
   When escalation_suggested is true, change the contract, choose another implementer or ask the human.
   Follow this 4-tier dispatch priority strictly:

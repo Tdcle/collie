@@ -71,6 +71,19 @@ CREATE TABLE IF NOT EXISTS project_memory_proposals (
  author TEXT NOT NULL, source_task_id TEXT NOT NULL, source_attempt_id TEXT NOT NULL,
  reviewer TEXT, reason TEXT
 );
+CREATE VIEW IF NOT EXISTS dream_trace AS
+ SELECT a.project_id,a.rev_id AS archive,o.rev_id AS original,s.rev_id AS source_edit
+ FROM project_memory_revisions a JOIN project_memory_revisions o
+ ON o.project_id=a.project_id AND o.rev_id=substr(a.slug,7)
+ JOIN project_memory_revisions s ON (s.project_id,s.layer,s.slug,s.base_rev)=(o.project_id,o.layer,o.slug,o.new_rev)
+ WHERE a.layer='archive' AND a.slug GLOB 'dream-*' AND a.new_rev=1 AND o.layer IN ('current','tasks')
+ AND a.author='collie-dream' AND s.author=a.author AND s.reviewer=a.reviewer
+ AND a.reason='Dream incremental archive' AND s.reason=a.reason AND s.before_hash=o.after_hash;
+CREATE TABLE IF NOT EXISTS proposal_clock(proposal_id TEXT PRIMARY KEY, observed_at INTEGER NOT NULL, legacy INTEGER NOT NULL);
+CREATE TRIGGER IF NOT EXISTS proposal_stamp AFTER INSERT ON project_memory_proposals BEGIN
+ INSERT INTO proposal_clock VALUES(new.proposal_id,CAST(unixepoch('subsec')*1000 AS INTEGER),0);
+END;
+INSERT OR IGNORE INTO proposal_clock SELECT proposal_id,CAST(unixepoch('subsec')*1000 AS INTEGER),1 FROM project_memory_proposals;
 CREATE INDEX IF NOT EXISTS project_memory_proposal_queue ON project_memory_proposals(project_id,status);
 CREATE TABLE IF NOT EXISTS context_packets (
  packet_key TEXT PRIMARY KEY, session_key TEXT NOT NULL, project_id TEXT NOT NULL,

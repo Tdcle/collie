@@ -33,6 +33,12 @@ CREATE TABLE IF NOT EXISTS task_events (
  attempt_id TEXT NOT NULL, request_id TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL,
  audit_only INTEGER NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL
 );
+-- A downgraded Hub cannot silently accept a contract that explicitly
+-- requires the v2 authorization envelope. Other v1 reviews stay writable.
+CREATE TRIGGER IF NOT EXISTS require_authorized_review BEFORE INSERT ON task_events
+ WHEN new.kind='reviewed' AND new.audit_only=0 AND new.payload_json->>'authorized' IS NOT 1
+ AND EXISTS(SELECT 1 FROM task_events d WHERE d.task_id=new.task_id AND d.kind='dispatched' AND d.payload_json->>'high_impact'=1)
+ BEGIN SELECT RAISE(ABORT,'high-impact task requires authorized review'); END;
 CREATE INDEX IF NOT EXISTS task_events_task ON task_events(task_id, created_at);
 CREATE INDEX IF NOT EXISTS task_events_created ON task_events(created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS task_events_report ON task_events(attempt_id,event_id) WHERE seq > 0;

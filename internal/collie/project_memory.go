@@ -77,11 +77,14 @@ func (e ProjectMemoryEdit) validate() error {
 }
 
 type ProjectMemoryReview struct {
-	Reason string
-	Force  bool
+	Project string
+	Reason  string
+	Force   bool
 }
 
 type ProjectMemoryDoc struct {
+	SourceRevision  string `json:"source_rev_id,omitempty"`
+	RestoreRevision string `json:"restore_rev_id,omitempty"`
 	ProjectMemoryKey
 	SourceTaskID    string   `json:"source_task_id,omitempty"`
 	SourceAttemptID string   `json:"source_attempt_id,omitempty"`
@@ -94,9 +97,10 @@ type ProjectMemoryDoc struct {
 
 // ProjectMemoryDocs reads authoritative Markdown. Archive is opt-in.
 func (sp *Super) ProjectMemoryDocs(projectID string, includeArchive bool) ([]ProjectMemoryDoc, error) {
-	rows, err := sp.db.Query(`SELECT d.project_id,d.layer,d.slug,d.content,d.content_hash,d.rev,r.rev_id,r.source_task_id,r.source_attempt_id,coalesce(p.evidence_refs,'[]')
+	rows, err := sp.db.Query(`SELECT d.project_id,d.layer,d.slug,d.content,d.content_hash,d.rev,r.rev_id,r.source_task_id,r.source_attempt_id,coalesce(p.evidence_refs,'[]'),coalesce(a.original,''),coalesce(a.source_edit,'')
  FROM project_memory_docs d JOIN project_memory_revisions r ON (r.project_id,r.layer,r.slug,r.new_rev)=(d.project_id,d.layer,d.slug,d.rev)
  LEFT JOIN project_memory_proposals p ON p.proposal_id=r.proposal_id
+ LEFT JOIN dream_trace a ON a.archive=r.rev_id
  WHERE d.project_id=? AND (? OR d.layer!='archive') ORDER BY d.layer,d.slug`, projectID, includeArchive)
 	if err != nil {
 		return nil, err
@@ -106,7 +110,7 @@ func (sp *Super) ProjectMemoryDocs(projectID string, includeArchive bool) ([]Pro
 	for rows.Next() {
 		var d ProjectMemoryDoc
 		var refs string
-		if err := rows.Scan(&d.ProjectID, &d.Layer, &d.Slug, &d.Content, &d.ContentHash, &d.Rev, &d.RevisionID, &d.SourceTaskID, &d.SourceAttemptID, &refs); err != nil {
+		if err := rows.Scan(&d.ProjectID, &d.Layer, &d.Slug, &d.Content, &d.ContentHash, &d.Rev, &d.RevisionID, &d.SourceTaskID, &d.SourceAttemptID, &refs, &d.SourceRevision, &d.RestoreRevision); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(refs), &d.Evidence); err != nil {
@@ -197,12 +201,18 @@ func insertMemoryProposal(tx *sql.Tx, worker ProjectMemoryActor, edit ProjectMem
 	return id, nil
 }
 
-func (sp *Super) RejectProposal(actor ProjectMemoryActor, id, reason string) (err error) {
+func (sp *Super) RejectProposal(actor ProjectMemoryActor, id, reason string) error {
+	return sp.rejectProjectProposal(actor, "", id, reason)
+}
+func (sp *Super) rejectProjectProposal(actor ProjectMemoryActor, project, id, reason string) (err error) {
+	if strings.TrimSpace(reason) == "" {
+		return errors.New("review reason required")
+	}
 	defer func() { err = sp.recordMemoryConflict(err) }()
 	if !actor.canReview() {
 		return errMemoryReview
 	}
-	result, err := sp.db.Exec("UPDATE project_memory_proposals SET status='rejected',reviewer=?,reason=? WHERE proposal_id=? AND status='pending'", actor.Name, reason, id)
+	result, err := sp.db.Exec("UPDATE project_memory_proposals SET status='rejected',reviewer=?,reason=? WHERE proposal_id=? AND status='pending' AND (?='' OR project_id=?)", actor.Name, reason, id, project, project)
 	if err != nil {
 		return err
 	}
@@ -298,6 +308,9 @@ func (sp *Super) reviewProjectMemory(actor ProjectMemoryActor, review ProjectMem
 func applyMemoryChange(tx *sql.Tx, actor ProjectMemoryActor, review ProjectMemoryReview, c *memoryChange) (string, error) {
 	if err := c.load(tx); err != nil {
 		return "", err
+	}
+	if review.Project != "" && c.ProjectID != review.Project {
+		return "", ErrProjectMemoryConflict
 	}
 	if err := c.validate(); err != nil {
 		return "", err

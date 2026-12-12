@@ -201,6 +201,7 @@ func (sp *Super) Spawn(kind, cwd, task, thread, name, by, machine, model, effort
 }
 
 type spawnIdentity struct {
+	HighImpact                        bool
 	Identity                          *dispatchIdentity
 	Role                              string
 	RequestID, TaskID, Hash           string

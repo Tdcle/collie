@@ -33,6 +33,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("GET /api/super/project-memory/show", s.memoryShow)
 	api("GET /api/super/project-memory/proposals", s.memoryProposals)
 	api("POST /api/super/project-memory/{action}", s.memoryAction)
+	api("GET /api/super/ledger/pending", s.ledgerPending)
 	api("GET /api/super/ledger/storage", s.ledgerStorage)
 	api("POST /api/super/ledger/storage", s.ledgerStorage)
 	api("GET /api/super/ledger/events", s.ledgerEvents)
@@ -538,6 +539,7 @@ func (st Settings) lookupRole(name string) (RoleProfile, error) {
 
 func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 	var body struct {
+		HighImpact     bool                  `json:"high_impact,omitempty"`
 		ProjectID      string                `json:"project_id,omitempty"`
 		ProfileVersion string                `json:"profile_version,omitempty"`
 		Role           *string               `json:"role,omitempty"`
@@ -581,7 +583,7 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		sources["project"] = "explicit"
 	}
 	frozen := &dispatchIdentity{Sources: sources}
-	id := spawnIdentity{Identity: frozen, RequestID: body.RequestID, TaskID: body.TaskID, ReviewOfTaskID: body.ReviewOfTaskID, Acceptance: body.Acceptance}
+	id := spawnIdentity{HighImpact: body.HighImpact, Identity: frozen, RequestID: body.RequestID, TaskID: body.TaskID, ReviewOfTaskID: body.ReviewOfTaskID, Acceptance: body.Acceptance}
 	if id.RequestID == "" {
 		id.RequestID = uuid4()
 	}
@@ -1406,7 +1408,7 @@ func (s *Server) superShow(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) superList(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("capabilities") == "1" {
-		writeJSON(w, 200, []string{identityCap, "list:v2"})
+		writeJSON(w, 200, []string{identityCap, "list:v2", reviewCap})
 		return
 	}
 	s.sup.noteRouterStep("正在查看在线电脑与会话状态…")

@@ -57,11 +57,43 @@ func (m *ledgerMutation) reviewCriteria(r TaskReview) error {
 		return err
 	}
 	m.task.ReviewProgress, m.review = next, &next
-	m.payload, err = json.Marshal(struct {
+	return nil
+}
+
+func (t Task) requiresAuthorization() bool {
+	if t.HighImpact {
+		return true
+	}
+	for _, p := range t.PermissionCeiling {
+		switch strings.ToLower(strings.TrimSpace(p)) {
+		case "deploy", "production", "release", "publish", "delete", "destructive", "high-impact", "high_impact":
+			return true
+		}
+	}
+	return false
+}
+
+// Add provenance to the audit only, preserving legacy receipt hashes.
+func (m *ledgerMutation) reviewAudit(r TaskReview) error {
+	mode := "manual"
+	if len(r.Checks) > 0 {
+		mode = "evidence"
+		for _, c := range r.Checks {
+			if strings.TrimSpace(c.Evidence) == "" {
+				mode = "criteria"
+				break
+			}
+		}
+	}
+	raw, err := json.Marshal(struct {
 		TaskReview
-		ReviewProgress
-		Revision int64 `json:"revision"`
-	}{r, next, m.task.Revision + 1})
+		*ReviewProgress
+		Mode     string `json:"review_mode"`
+		Reviewer string `json:"reviewer"`
+		Base     int64  `json:"base_revision"`
+		Revision int64  `json:"revision"`
+	}{r, m.review, mode, firstNonEmpty(r.reviewer, "ledger"), m.task.Revision, m.task.Revision + 1})
+	m.payload = raw
 	return err
 }
 

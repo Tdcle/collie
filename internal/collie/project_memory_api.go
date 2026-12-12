@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const reviewGrantFile = ".collie-memory-review"
@@ -142,7 +143,7 @@ func (s *Server) memoryAction(w http.ResponseWriter, r *http.Request) {
 	}
 	actor, reviewer := s.memoryReviewer(r)
 	edit := ProjectMemoryEdit{ProjectMemoryKey: ProjectMemoryKey{c.Project, c.Layer, c.Slug}, Content: c.Content, BaseRev: c.Base, SourceTaskID: c.Task, SourceAttemptID: c.Attempt}
-	review := ProjectMemoryReview{Reason: c.Reason, Force: c.Force}
+	review := ProjectMemoryReview{Reason: c.Reason, Force: c.Force, Project: c.Project}
 	var id string
 	var err error
 	action := r.PathValue("action")
@@ -192,7 +193,9 @@ func (s *Server) memoryAction(w http.ResponseWriter, r *http.Request) {
 		case "approve":
 			id, err = s.sup.ApproveProposal(actor, c.Proposal, review)
 		case "reject":
-			err = s.sup.RejectProposal(actor, c.Proposal, c.Reason)
+			err = s.sup.rejectProjectProposal(actor, c.Project, c.Proposal, c.Reason)
+		case "restore":
+			id, err = s.sup.restoreDream(actor, c.Project, c.Revision, c.Reason)
 		case "revert":
 			id, err = s.sup.RevertProjectMemory(actor, c.Revision, review)
 		default:
@@ -273,6 +276,11 @@ func (s *Server) memoryShow(w http.ResponseWriter, r *http.Request) {
 }
 
 type memoryProposal struct {
+	Head     int64 `json:"current_rev"`
+	Conflict bool  `json:"conflict"`
+	Age      int64 `json:"age_seconds"`
+	Legacy   bool  `json:"age_lower_bound,omitempty"`
+	Overdue  bool  `json:"overdue"`
 	memoryCommand
 	Status   string `json:"status"`
 	Author   string `json:"author"`
@@ -285,8 +293,9 @@ func (s *Server) memoryProposals(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	rows, err := s.sup.db.QueryContext(r.Context(), `SELECT proposal_id,project_id,layer,slug,base_rev,proposed_content,evidence_refs,status,author,source_task_id,source_attempt_id,coalesce(reviewer,''),coalesce(reason,'')
- FROM project_memory_proposals WHERE (?1='' OR project_id=?1) AND (?2='' OR status=?2) ORDER BY rowid DESC`, q.Get("project_id"), q.Get("status"))
+	rows, err := s.sup.db.QueryContext(r.Context(), `SELECT proposal_id,project_id,layer,slug,base_rev,proposed_content,evidence_refs,status,author,source_task_id,source_attempt_id,coalesce(reviewer,''),coalesce(reason,''),
+ coalesce((SELECT rev FROM project_memory_docs d WHERE (d.project_id,d.layer,d.slug)=(p.project_id,p.layer,p.slug)),0),c.observed_at,c.legacy
+ FROM project_memory_proposals p JOIN proposal_clock c USING(proposal_id) WHERE (?1='' OR project_id=?1) AND (?2='' OR status=?2) ORDER BY project_id,c.observed_at,p.rowid`, q.Get("project_id"), q.Get("status"))
 	if err != nil {
 		memoryAPIError(w, err)
 		return
@@ -296,7 +305,10 @@ func (s *Server) memoryProposals(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var p memoryProposal
 		var raw string
-		err = rows.Scan(&p.Proposal, &p.Project, &p.Layer, &p.Slug, &p.Base, &p.Content, &raw, &p.Status, &p.Author, &p.Task, &p.Attempt, &p.Reviewer, &p.Reason)
+		err = rows.Scan(&p.Proposal, &p.Project, &p.Layer, &p.Slug, &p.Base, &p.Content, &raw, &p.Status, &p.Author, &p.Task, &p.Attempt, &p.Reviewer, &p.Reason, &p.Head, &p.Age, &p.Legacy)
+		p.Age = max(0, time.Now().UnixMilli()-p.Age) / 1000
+		p.Conflict = p.Status == "pending" && p.Head != p.Base
+		p.Overdue = p.Status == "pending" && p.Age >= 7*86400
 		if err == nil {
 			err = json.Unmarshal([]byte(raw), &p.Evidence)
 		}

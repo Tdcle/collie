@@ -145,8 +145,15 @@ func reportInTx(tx *sql.Tx, p ReportPayloadV1) (TaskReceipt, error) {
 		if a.TaskID != p.TaskID {
 			return ErrTaskTransition
 		}
-		canAmend := p.AttemptID == m.task.LatestAttemptID && !strings.HasPrefix(p.EventID, "native-") &&
+		canAmend := p.Kind == "result" && p.AttemptID == m.task.LatestAttemptID && !strings.HasPrefix(p.EventID, "native-") &&
 			(m.task.ReviewState == ReviewSubmitted || m.task.ReviewState == ReviewRework)
+			// A newer explicit block may correct a provisional native inference,
+		// never an explicit submission. The normal sequence check still applies.
+		if blocked && p.AttemptID == m.task.LatestAttemptID && m.task.ReviewState == ReviewSubmitted && !strings.HasPrefix(p.EventID, "native-") {
+			if err := tx.QueryRow(`SELECT coalesce((SELECT event_id GLOB 'native-*' FROM task_events WHERE attempt_id=? AND kind='report_result' AND audit_only=0 ORDER BY seq DESC LIMIT 1),0)`, p.AttemptID).Scan(&canAmend); err != nil {
+				return err
+			}
+		}
 		if !m.currentAttempt(p.AttemptID) && !canAmend {
 			m.auditOnly = true
 			return nil
@@ -185,11 +192,15 @@ func reportInTx(tx *sql.Tx, p ReportPayloadV1) (TaskReceipt, error) {
 }
 
 type TaskReview struct {
-	TaskID    string        `json:"task_id"`
-	AttemptID string        `json:"attempt_id"`
-	Checks    []ReportCheck `json:"checks,omitempty"`
-	Decision  ReviewState   `json:"decision"`
-	Note      string        `json:"note,omitempty"`
+	ExpectedRevision int64 `json:"expected_revision,omitempty"`
+	Authorized       bool  `json:"authorized,omitempty"`
+	reviewer         string
+	privileged       bool
+	TaskID           string        `json:"task_id"`
+	AttemptID        string        `json:"attempt_id"`
+	Checks           []ReportCheck `json:"checks,omitempty"`
+	Decision         ReviewState   `json:"decision"`
+	Note             string        `json:"note,omitempty"`
 }
 
 func (l *TaskLedger) Review(key string, r TaskReview) (TaskReceipt, error) {
@@ -198,15 +209,19 @@ func (l *TaskLedger) Review(key string, r TaskReview) (TaskReceipt, error) {
 		if r.AttemptID != m.task.LatestAttemptID || m.task.ReviewState != ReviewSubmitted {
 			return ErrTaskTransition
 		}
-		if len(r.Checks) == 0 && r.Decision == ReviewAccepted && len(m.task.FailedCriteria) == 0 {
-			for _, c := range m.task.Acceptance {
-				r.Checks = append(r.Checks, ReportCheck{ID: c.ID, Outcome: "passed"})
-			}
+		if r.ExpectedRevision != 0 && r.ExpectedRevision != m.task.Revision {
+			return ErrTaskTransition
+		}
+		if m.task.requiresAuthorization() && (!r.privileged || !r.Authorized || r.ExpectedRevision == 0 || strings.TrimSpace(r.Note) == "") {
+			return fmt.Errorf("%w: high-impact review requires an authorized reviewer, revision and rationale", errNodeScope)
 		}
 		if len(r.Checks) > 0 || len(m.task.FailedCriteria) > 0 {
 			if err := m.reviewCriteria(r); err != nil {
 				return err
 			}
+		}
+		if err := m.reviewAudit(r); err != nil {
+			return err
 		}
 		switch r.Decision {
 		case ReviewAccepted:

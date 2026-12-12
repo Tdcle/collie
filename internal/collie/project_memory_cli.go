@@ -9,7 +9,7 @@ import (
 )
 
 func cliProjectMemory(args []string) error {
-	const usage = "usage: collie project-memory propose|proposals|approve|reject|commit|revert|show|search [flags]"
+	const usage = "usage: collie project-memory propose|proposals|approve|reject|commit|revert|restore|show|search [flags]"
 	if len(args) == 0 {
 		return fmt.Errorf("%s", usage)
 	}
@@ -37,8 +37,8 @@ func cliProjectMemory(args []string) error {
 		fs.StringVar(&c.Task, "task-id", "", "source task")
 	case "approve", "reject":
 		fs.StringVar(&c.Proposal, "proposal-id", "", "proposal under review")
-	case "revert":
-		fs.StringVar(&c.Revision, "rev-id", "", "revision to undo")
+	case "revert", "restore":
+		fs.StringVar(&c.Revision, "rev-id", "", "revision to undo, or Dream archive revision to restore")
 	case "search":
 		fs.StringVar(&query, "query", "", "search committed passages")
 		fs.IntVar(&limit, "limit", 10, "maximum matching passages")
@@ -51,7 +51,7 @@ func cliProjectMemory(args []string) error {
 		return fmt.Errorf("unknown project-memory action %q", action)
 	}
 	switch action {
-	case "propose", "commit", "search", "show", "proposals":
+	case "propose", "commit", "search", "show", "proposals", "approve", "reject", "revert", "restore":
 		fs.StringVar(&c.Project, "project-id", "", "registered project ID")
 	}
 	switch action {
@@ -59,7 +59,7 @@ func cliProjectMemory(args []string) error {
 		fs.StringVar(&c.Attempt, "attempt-id", "", "source worker attempt")
 	}
 	switch action {
-	case "approve", "reject", "commit", "revert":
+	case "approve", "reject", "commit", "revert", "restore":
 		fs.StringVar(&c.Reason, "reason", "", "review rationale and evidence checked")
 	}
 	switch action {
@@ -68,6 +68,14 @@ func cliProjectMemory(args []string) error {
 	}
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
+	}
+	if action == "restore" && (c.Project == "" || c.Revision == "") {
+		return fmt.Errorf("restore requires --project-id and archive --rev-id")
+	}
+	if c.Project != "" && (action == "approve" || action == "reject" || action == "revert" || action == "restore") {
+		if err := requireReviewCap(); err != nil {
+			return err
+		}
 	}
 	if action == "propose" {
 		c.Attempt = firstNonEmpty(c.Attempt, os.Getenv("COLLIE_ATTEMPT_ID"))

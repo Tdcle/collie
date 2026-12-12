@@ -55,7 +55,7 @@ func cliEval(args []string) error {
 }
 
 func cliLedger(args []string) error {
-	const usage = "usage: collie ledger storage [--apply PREVIEW_DIGEST] | events [--task TASK_ID] [--limit N] | accept --attempt-id ATTEMPT [--note TEXT] TASK | rework --attempt-id ATTEMPT [--passed ID] --failed ID=evidence TASK"
+	const usage = "usage: collie ledger pending [--project-id ID] | storage [--apply PREVIEW_DIGEST] | events [--task TASK_ID] [--limit N] | accept --attempt-id ATTEMPT [--revision N] [--authorize-review] [--note TEXT] [--passed ID=evidence] TASK | rework --attempt-id ATTEMPT [--passed ID] --failed ID=evidence TASK"
 	if len(args) == 0 {
 		return fmt.Errorf("%s", usage)
 	}
@@ -65,6 +65,16 @@ func cliLedger(args []string) error {
 		return nil
 	case "accept", "rework":
 		return cliReview("ledger "+args[0], args[1:])
+	case "pending":
+		fs := flag.NewFlagSet("ledger pending", flag.ContinueOnError)
+		project := fs.String("project-id", "", "filter by project")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 {
+			return fmt.Errorf("%s", usage)
+		}
+		return cliDiagnostics("/api/super/ledger/pending", url.Values{"project_id": {*project}})
 	case "storage":
 		const path = "/api/super/ledger/storage"
 		if len(args) == 1 {

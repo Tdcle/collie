@@ -147,11 +147,13 @@ func (w *Worker) loadReports(db *sql.DB) error {
 
 func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		TaskID    string        `json:"task_id"`
-		Checks    []ReportCheck `json:"checks"`
-		Note      string        `json:"note"`
-		AttemptID string        `json:"attempt_id"`
-		RequestID string        `json:"request_id"`
+		ExpectedRevision int64         `json:"expected_revision"`
+		Authorized       bool          `json:"authorized"`
+		TaskID           string        `json:"task_id"`
+		Checks           []ReportCheck `json:"checks"`
+		Note             string        `json:"note"`
+		AttemptID        string        `json:"attempt_id"`
+		RequestID        string        `json:"request_id"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -171,7 +173,17 @@ func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sp := s.sup
-	if _, d := s.identity(r); d != nil && d.Kind == "machine" && !s.activeRouterGrant(d.ID, "router/cli/", r.Header.Get("X-Collie-Router-CLI")) {
+	master, d := s.identity(r)
+	reviewer := "hub"
+	if d != nil {
+		reviewer = d.Kind + "/" + d.ID
+	}
+	privileged := ownerIdentity(master, d) || d != nil && d.Kind == "machine" && s.activeRouterGrant(d.ID, "router/cli/", r.Header.Get("X-Collie-Router-CLI"))
+	if !privileged && (body.Authorized || d == nil) {
+		runtimeHTTPError(w, errNodeScope)
+		return
+	}
+	if !privileged {
 		// Nodes may review their own attempt or a task expressly assigned
 		// to a reviewer on this node. Check before consuming a review receipt.
 		var allowed bool
@@ -202,7 +214,7 @@ func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 			id = fmt.Sprintf("%s/submission/%d", id, seq)
 		}
 	}
-	receipt, err := sp.ledger.Review("review/"+id, TaskReview{TaskID: target, AttemptID: body.AttemptID, Decision: decision, Checks: body.Checks, Note: body.Note})
+	receipt, err := sp.ledger.Review("review/"+id, TaskReview{Authorized: body.Authorized, ExpectedRevision: body.ExpectedRevision, reviewer: reviewer, privileged: privileged, TaskID: target, AttemptID: body.AttemptID, Decision: decision, Checks: body.Checks, Note: body.Note})
 	if err != nil {
 		runtimeHTTPError(w, err)
 		return

@@ -50,7 +50,7 @@ func (sp *Super) dreamArchivePlans() ([]dreamArchivePlan, dreamCursor, error) {
  FROM changed c JOIN project_memory_docs d USING(project_id,layer,slug)
  JOIN project_memory_revisions r ON (r.project_id,r.layer,r.slug,r.new_rev)=(d.project_id,d.layer,d.slug,d.rev)
  LEFT JOIN tasks t ON d.layer='tasks' AND t.project_id=d.project_id AND t.task_id=coalesce(nullif(r.source_task_id,''),d.slug)
- WHERE d.content!='' AND EXISTS (SELECT 1 FROM kv,json_each(v) p WHERE k='projects' AND p.value->>'id'=d.project_id)
+ WHERE d.content!='' AND NOT EXISTS(SELECT 1 FROM dream_trace z WHERE z.source_edit=r.reverts_rev_id) AND EXISTS (SELECT 1 FROM kv,json_each(v) p WHERE k='projects' AND p.value->>'id'=d.project_id)
  ORDER BY d.project_id,d.layer,d.slug`, before.Revision, before.Event)
 	if err != nil {
 		return nil, end, err
@@ -188,4 +188,20 @@ func (sp *Super) archiveDreamChanges() error {
 	_, err = sp.db.Exec(`INSERT INTO kv(k,v) VALUES('dream_project_cursor',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v
  WHERE json_extract(excluded.v,'$.Revision')>=json_extract(kv.v,'$.Revision') AND json_extract(excluded.v,'$.Event')>=json_extract(kv.v,'$.Event')`, string(raw))
 	return err
+}
+
+// Reverse the source edit, not the archive document. Revert checks both
+// version and hash under the writer lock and preserves the archive's history.
+func (sp *Super) restoreDream(actor ProjectMemoryActor, project, archive, reason string) (string, error) {
+	if !actor.canReview() {
+		return "", errMemoryReview
+	}
+	if project == "" || archive == "" || strings.TrimSpace(reason) == "" {
+		return "", errors.New("project, archive revision and reason required")
+	}
+	var source string
+	if err := sp.db.QueryRow("SELECT source_edit FROM dream_trace WHERE project_id=? AND archive=?", project, archive).Scan(&source); err != nil {
+		return "", err
+	}
+	return sp.RevertProjectMemory(actor, source, ProjectMemoryReview{Project: project, Reason: reason})
 }

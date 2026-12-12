@@ -67,13 +67,15 @@ func (sp *Super) continueRework(receipt TaskReceipt) (reworkDelivery, error) {
 		return reworkDelivery{}, ErrTaskTransition
 	}
 	task.Revision = reviewed.Revision
-	brief := reworkBrief(task)
+	brief := fmt.Sprintf("Original submission revision %d. ", reviewed.Revision-1) + reworkBrief(task)
 	if !reserved && matches && !w.Ended && !w.Stopped && (w.PaneID != "" || structuredDriver(w.Driver) && w.HandleID == old.HandleID && w.Epoch == old.Epoch) && (old.NativeSessionID == "" || w.Session == "" || old.NativeSessionID == w.Session) {
 		defer sp.mu.Unlock()
 		cmd := ledgerCommand{receiptKind: dispatchAccepted, eventKind: "rework_send", taskID: task.TaskID, attemptID: old.AttemptID}
 		_, err = sp.ledger.apply(key, cmd, struct {
-			Text string `json:"text"`
-		}{brief}, func(m *ledgerMutation) error {
+			Text   string        `json:"text"`
+			Base   int64         `json:"base_revision"`
+			Failed []ReportCheck `json:"failed_criteria"`
+		}{brief, reviewed.Revision - 1, reviewed.FailedCriteria}, func(m *ledgerMutation) error {
 			if m.task.Revision != reviewed.Revision {
 				return ErrTaskTransition
 			}

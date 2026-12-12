@@ -241,6 +241,7 @@ func TestTaskRuntimeE2ELateAttempt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	f.post(t, "tasks/task/accept", map[string]string{"attempt_id": old}, 409)
 	f.report(t, old, "late", "obsolete")
 	after, err := f.sp.ledger.GetTask("task")
 	if err != nil || after.LatestAttemptID != next || after.Revision != before.Revision || after.ReviewState != ReviewAccepted {

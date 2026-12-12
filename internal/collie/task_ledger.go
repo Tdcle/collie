@@ -15,6 +15,7 @@ type AcceptanceCriterion struct {
 }
 
 type DispatchContractV1 struct {
+	HighImpact        bool                  `json:"high_impact,omitempty"`
 	TaskID            string                `json:"task_id"`
 	ReviewOfTaskID    string                `json:"review_of_task_id,omitempty"`
 	ParentTaskID      string                `json:"parent_task_id"`
