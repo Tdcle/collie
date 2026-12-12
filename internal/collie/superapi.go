@@ -337,22 +337,12 @@ func (s *Server) superEvents(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------- conversation
 
 func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		ProjectID string `json:"project_id"`
-		ClientID  string `json:"client_id"`
-		Text      string `json:"text"`
-		Machine   string `json:"machine"`  // one-off dispatch computer override; "" = auto
-		Kind      string `json:"kind"`     // one-off dispatch agent override; "" = auto
-		Model     string `json:"model"`    // one-off dispatch model override; "" = auto
-		Effort    string `json:"effort"`   // one-off dispatch effort override; "" = auto
-		Override  bool   `json:"override"` // true when selected via one-off composer bar
-		Re        string `json:"re"`       // original chat entry ID
-		QuoteText string `json:"quote_text"`
+	var body chatRequest
+	if !decode(w, r, &body) {
+		return
 	}
-	if !decode(w, r, &body) || strings.TrimSpace(body.Text) == "" {
-		if strings.TrimSpace(body.Text) == "" {
-			writeJSON(w, 400, map[string]any{"error": "empty message"})
-		}
+	if strings.TrimSpace(body.Text) == "" {
+		writeJSON(w, 400, map[string]any{"error": "empty message"})
 		return
 	}
 	if k := normSessionKind(body.Kind); k != "" && k != "auto" && kinds[k] == "" {
@@ -376,35 +366,22 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 400, map[string]any{"error": "发送标识无效"})
 			return
 		}
-		// A retry may arrive before the periodic flush, or after the original
-		// entry has left the in-memory window. Serialize both lookups with ingest.
-		var id string
-		for _, entry := range sp.st.Entries {
-			if entry.ClientID == body.ClientID {
-				id = entry.ID
-				break
-			}
-		}
-		if id == "" {
-			err = sp.db.QueryRowContext(r.Context(), `SELECT id FROM entries WHERE json_extract(data,'$.client_id') = ? LIMIT 1`, body.ClientID).Scan(&id)
-			if err != nil && err != sql.ErrNoRows {
-				sp.mu.Unlock()
-				writeJSON(w, 503, map[string]any{"error": "暂时无法核对收件记录"})
-				return
-			}
-		}
-		if id != "" {
+		receipt, err := sp.chatReceiptLocked(r.Context(), body)
+		if err != nil || receipt != nil {
 			sp.mu.Unlock()
-			writeJSON(w, 200, map[string]any{"entry": id})
+			switch {
+			case errors.Is(err, errChatConflict):
+				writeJSON(w, 409, map[string]string{"error": err.Error()})
+			case err != nil:
+				writeJSON(w, 503, map[string]string{"error": "暂时无法核对收件记录"})
+			default:
+				writeJSON(w, 200, receipt.response())
+			}
 			return
 		}
 	}
 	re := sp.collieQuoteLocked(body.Re)
 	re.selectExcerpt(body.QuoteText)
-	e := sp.addEntryReLocked("user", mainThread, body.Text, "", "", re)
-	e.ProjectID = body.ProjectID
-	e.ClientID = body.ClientID
-	sp.resolvePendingOnUserMessageLocked(e)
 	text := body.Text
 	if re != nil { // which of your messages they mean: Collie need not guess
 		text = re.promptContext() + "\n" + text
@@ -475,13 +452,13 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 		text += "\n\n[One-off dispatch target selected in composer for this message (Tier 2): spawn with " + strings.Join(hint, " ") + " — unless the human's message text above explicitly targets a different computer or a project located on another computer (Tier 1), in which case follow that project/computer.]"
 	}
 	text += roleMentionHint(body.Text, sp.st.Settings.Roles)
-	t := sp.ingestLocked("chat", mainThread, "you", text, "", "", e.ID)
-	t.MemoryProject = body.ProjectID
-	for _, p := range matchedProjs {
-		t.MemoryHints = append(t.MemoryHints, p.ID)
-	}
+	receipt, err := sp.commitChatLocked(body, re, text, matchedProjs)
 	sp.mu.Unlock()
-	writeJSON(w, 200, map[string]any{"entry": e.ID, "trigger": t.ID})
+	if err != nil {
+		writeJSON(w, 503, map[string]string{"error": "消息保存失败，请重试"})
+		return
+	}
+	writeJSON(w, 200, receipt.response())
 }
 
 func (s *Server) superReply(w http.ResponseWriter, r *http.Request) {

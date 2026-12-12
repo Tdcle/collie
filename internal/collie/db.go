@@ -33,6 +33,9 @@ CREATE TABLE IF NOT EXISTS entries  (id TEXT PRIMARY KEY, n INTEGER NOT NULL, at
 CREATE INDEX IF NOT EXISTS entries_thread_n ON entries(thread, n);
 CREATE INDEX IF NOT EXISTS entries_n ON entries(n);
 CREATE INDEX IF NOT EXISTS entries_client_id ON entries(json_extract(data,'$.client_id')) WHERE json_extract(data,'$.client_id') IS NOT NULL;
+CREATE TABLE IF NOT EXISTS chat_receipts (
+ client_id TEXT PRIMARY KEY, digest TEXT NOT NULL, entry_id TEXT NOT NULL, trigger_id TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS timers   (id TEXT PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS notebook_pins (
  id TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('entry','file')),
@@ -298,6 +301,7 @@ func loadState(db *sql.DB, home string) (*State, error) {
 // stateDelta describes which entities changed since the last flush.
 // When full is true, the entire in-memory working set is upserted.
 type stateDelta struct {
+	chat          *chatReceipt
 	full          bool
 	triggers      map[string]bool
 	entries       map[string]bool
@@ -528,6 +532,11 @@ func saveStateDelta(db *sql.DB, st *State, delta *stateDelta) error {
 		stmt.Close()
 	}
 
+	if c := delta.chat; c != nil && c.clientID != "" {
+		if _, err := tx.Exec(`INSERT INTO chat_receipts(client_id,digest,entry_id,trigger_id) VALUES(?,?,?,?)`, c.clientID, c.digest, c.entry, c.trigger); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
