@@ -397,6 +397,8 @@ func TestNotebookDaySplitAndSearch(t *testing.T) {
 		{"?machine=hub", 1, []string{"hub-DRAFT.pdf"}},
 		{"?machine=", 1, []string{"hub-DRAFT.pdf"}},
 		{"?machine=wi", 0, []string{}},
+		{"?offset=2", 3, []string{"minutes.txt"}},
+		{"?q=draft&offset=1", 3, []string{"win-Draft.md"}},
 	} {
 		t.Run(tc.params, func(t *testing.T) {
 			var v notebookView
@@ -412,5 +414,49 @@ func TestNotebookDaySplitAndSearch(t *testing.T) {
 				t.Fatalf("older_total %d, older = %+v", v.OlderTotal, v.Older)
 			}
 		})
+	}
+	var page notebookView
+	notebookResponse(t, h, "GET", notebookURL+"?today_offset=20", "fixture", "", 200, &page)
+	if page.TodayTotal != 22 || len(page.Today) != 2 || page.Today[0].Name != "today-01.pdf" {
+		t.Fatalf("today page: %+v", page)
+	}
+
+}
+
+func TestNotebookDirtyReplacementsDoNotFlush(t *testing.T) {
+	f := newRuntimeFixture(t)
+	h := f.hub.Routes()
+	f.sp.mu.Lock()
+	e := f.sp.addEntryLocked("collie", mainThread, "/reports/old.pdf", "", "")
+	e.Machine = "win"
+	f.sp.mu.Unlock()
+	if err := f.sp.flush(); err != nil {
+		t.Fatal(err)
+	}
+	var v notebookView
+	notebookResponse(t, h, "GET", notebookURL, "fixture", "", 200, &v)
+	if len(v.Today) != 1 {
+		t.Fatal(v)
+	}
+	f.sp.mu.Lock()
+	e.Text = "/reports/new.pdf"
+	f.sp.markEntryDirtyLocked(e.ID)
+	f.sp.st.Workers["w"] = &Worker{Name: "w", Machine: "win", CreatedAt: time.Now(), Artifacts: []ReportArtifact{{URI: "/reports/extra.pdf"}}}
+	f.sp.markWorkerDirtyLocked("w")
+	f.sp.mu.Unlock()
+	notebookResponse(t, h, "GET", notebookURL, "fixture", "", 200, &v)
+	if len(v.Today) != 2 || v.Today[0].Name == "old.pdf" || v.Today[1].Name == "old.pdf" {
+		t.Fatal(v)
+	}
+	var text string
+	if err := f.sp.db.QueryRow("SELECT json_extract(data,'$.text') FROM entries WHERE id=?", e.ID).Scan(&text); err != nil || text != "/reports/old.pdf" {
+		t.Fatal(text, err)
+	}
+	if err := f.sp.flush(); err != nil {
+		t.Fatal(err)
+	}
+	notebookResponse(t, h, "GET", notebookURL, "fixture", "", 200, &v)
+	if len(v.Today) != 2 {
+		t.Fatal(v)
 	}
 }

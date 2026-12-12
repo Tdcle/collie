@@ -29,6 +29,7 @@ type Super struct {
 	s                     *Server
 	db                    *sql.DB
 	flushTimes            flushHistory
+	notebookCache         notebookCache
 	ledger                *TaskLedger
 	deliveryGate          sync.RWMutex // tick and retry RPCs drain before a controlled restart
 	restoredWorkerRetries []string

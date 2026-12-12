@@ -441,7 +441,7 @@
       setTimeout(() => { toggleQuotaPop(true); loadQuotas(true); }, 80);
     }
     if (next === view && id === (next === "ext" ? extCur : current)) {
-      if (subTab && PANEL_VIEWS.has(next)) openPanel(next);
+      if (PANEL_VIEWS.has(next) && (panelRead?.route !== location.hash || panelRead?.tab !== PANEL_META[next]?.cur?.())) openPanel(next);
       if (jumpEntry) jumpToEntry(jumpEntry);
       return;
     }
@@ -449,7 +449,7 @@
     if ($("#app")?.classList.contains("has-file") && (next === "file" || matchMedia("(max-width: 1000px)").matches)) closeFilePane();
     if (view === "ext" && (next !== "ext" || id !== extCur)) { closeExt(); }
     if (view === "pane" && (next !== "pane" || id !== current)) closeStream();
-    if (PANEL_VIEWS.has(view) && next !== view) clearInterval(autoTimer);
+    if (PANEL_VIEWS.has(view) && next !== view) { clearInterval(autoTimer); cancelPanelRead(); }
     if (view === "devices" && next !== "devices") clearInterval(devTimer);
     if (next !== "collie") { pendingOpen = false; hideSelectionQuote?.(); toggleNotebookPop?.(false); }
     view = next;

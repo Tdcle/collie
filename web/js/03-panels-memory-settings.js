@@ -1,7 +1,31 @@
   // ───────────────────────────── panel views (运行评测 / 长期记忆 / 定时任务 / 外部触发 / 设置)
   let evalWindow = store.get("evalWindow", "24h"); // "24h" | "7d" | "all"
   if (!["24h", "7d", "all"].includes(evalWindow)) evalWindow = "24h";
-  let evalLoading = false;
+  let panelSeq = 0, panelRead = null;
+  function cancelPanelRead() {
+    panelRead?.controller.abort();
+    panelRead = null;
+  }
+  function beginPanelRead(which) {
+    cancelPanelRead();
+    const req = {
+      which, route: location.hash, tab: PANEL_META[which]?.cur?.(), window: evalWindow,
+      seq: ++panelSeq, controller: new AbortController(), loading: true,
+    };
+    req.current = () => req.seq === panelSeq && panelRead === req && view === which
+      && location.hash === req.route && req.tab === PANEL_META[which]?.cur?.() && req.window === evalWindow;
+    panelRead = req;
+    return req;
+  }
+  function panelEditing(which) {
+    if (which === "memory") return memEditing || memCreatingNote || memCreatingSkill || document.activeElement?.closest?.(".mem-arch-search");
+    if (which === "timers") {
+      const form = $("#timer-form");
+      return isTimerModalOpen() || document.activeElement?.closest?.("#timer-form")
+        || form?.text?.value?.trim() || (pickOpen && form?.contains(pickOpen));
+    }
+    return false;
+  }
   let memTab = store.get("memTab", "active");       // "active" | "notes" | "skills" | "archive"
   if (!["active", "notes", "skills", "archive"].includes(memTab)) memTab = "active";
   let memArchOpen = store.get("memArchOpen", true);
@@ -46,11 +70,12 @@
     }
     if (changed) memCacheVersion++;
   }
-  async function fetchMemoryFile(canonicalPath, { revalidate = false } = {}) {
+  async function fetchMemoryFile(canonicalPath, { revalidate = false, request = null } = {}) {
     if (!canonicalPath) return null;
     const cached = memFileCache.get(canonicalPath);
     if (cached && !revalidate) return cached.file;
-    if (memFileInflight.has(canonicalPath)) return memFileInflight.get(canonicalPath);
+    const key = (request?.seq || 0) + ":" + canonicalPath;
+    if (memFileInflight.has(key)) return memFileInflight.get(key);
     const p = (async () => {
       try {
         const urlPath = `/api/super/memory?file=${encodeURIComponent(canonicalPath)}`;
@@ -59,10 +84,11 @@
         if (req.hub) headers.Authorization = "Bearer " + req.hub.token;
         if (cached?.etag) headers["If-None-Match"] = cached.etag;
         const res = await fetch(req.url, {
-          method: "GET",
+          method: "GET", signal: request?.controller.signal,
           headers,
           credentials: req.hub ? "omit" : "same-origin",
         });
+        if (request && !request.current()) return null;
         if (!req.hub) noteBuild(res.headers.get("X-Collie-Web"));
         if (res.status === 304 && cached) {
           memFileErrors.delete(canonicalPath);
@@ -74,6 +100,7 @@
         }
         let data = {};
         try { data = await res.json(); } catch {}
+        if (request && !request.current()) return null;
         if (!res.ok) throw Object.assign(new Error(data?.error || res.statusText || "加载失败"), { status: res.status });
         const file = data?.file || { path: canonicalPath, text: "" };
         const etag = res.headers.get("ETag") || res.headers.get("etag") || "";
@@ -82,14 +109,15 @@
         memCacheVersion++;
         return file;
       } catch (err) {
+        if (request && !request.current()) return null;
         memFileErrors.set(canonicalPath, err?.message || "加载失败");
         memCacheVersion++;
         return cached?.file || null;
       } finally {
-        memFileInflight.delete(canonicalPath);
+        memFileInflight.delete(key);
       }
     })();
-    memFileInflight.set(canonicalPath, p);
+    memFileInflight.set(key, p);
     return p;
   }
   function memResolvedFile(row, kind = "file") {
@@ -175,8 +203,9 @@
       }
     }
     if (!toFetch.size) return Promise.resolve();
-    return Promise.all([...toFetch.entries()].map(([p, opts]) => fetchMemoryFile(p, { revalidate: opts.forceReval }))).then(() => {
-      if (view === "memory" && memLastData === r) renderMemoryDOM(r, memTab);
+    const request = panelRead;
+    return Promise.all([...toFetch.entries()].map(([p, opts]) => fetchMemoryFile(p, { request, revalidate: opts.forceReval }))).then(() => {
+      if (request?.current() && tab === memTab && memLastData === r) renderMemoryDOM(r, memTab);
     });
   }
   let settingsTab = store.get("settingsTab", "collie"); // "collie" | "local"
@@ -254,7 +283,7 @@
   $("#panel-tabs").addEventListener("click", (e) => {
     const t = e.target.closest("button")?.dataset.tab;
     const meta = PANEL_META[view];
-    if (!t || !meta?.tabs) return;
+    if (!t || !meta?.tabs || meta.cur() === t) return;
     meta.set(t);
     openPanel(view);
   });
@@ -268,6 +297,7 @@
     const panelEl = $("#panel");
     if (panelEl) panelEl.dataset.panelView = which;
     const body = $("#panel-body");
+    body.innerHTML = '<p class="panel-intro">加载中…</p>';
     body._memSig = "";
     body._evalSig = "";
     body._timerSig = "";
@@ -276,43 +306,38 @@
     renderPanelTabs(which);
     clearInterval(autoTimer);
     loadPanel(which);
-    if (which === "eval") autoTimer = setInterval(() => loadPanel("eval"), 15000);
-    if (which === "memory") autoTimer = setInterval(() => {
-      if (!memEditing && !memCreatingNote && !memCreatingSkill && !document.activeElement?.closest?.(".mem-arch-search")) {
-        loadPanel("memory");
-      }
-    }, 5000);
-    if (which === "timers") autoTimer = setInterval(() => {
-      const f = $("#timer-form");
-      if (!isTimerModalOpen() && !document.activeElement?.closest?.("#timer-form") && !f?.text?.value?.trim() && !(pickOpen && f?.contains(pickOpen))) loadPanel("timers");
-    }, 8000);
+    const interval = { eval: 15000, memory: 5000, timers: 8000 }[which];
+    if (interval) autoTimer = setInterval(() => {
+      if (!panelRead?.loading && !panelEditing(which)) loadPanel(which);
+    }, interval);
   }
 
   async function loadPanel(which = view) {
     const body = $("#panel-body");
     if (!body || view !== which) return;
+    const req = beginPanelRead(which);
+    const read = (path) => api(path, { signal: req.controller.signal });
+    const canRender = () => req.current() && !panelEditing(which);
     try {
       if (which === "eval") {
-        const reqWin = evalWindow;
-        evalLoading = true;
-        const r = await api(`/api/super/eval?window=${encodeURIComponent(reqWin)}`);
-        evalLoading = false;
-        if (view !== "eval" || reqWin !== evalWindow) return;
+        const reqWin = req.window;
+        const r = await read(`/api/super/eval?window=${encodeURIComponent(reqWin)}`);
+        if (!canRender()) return;
         const sig = reqWin + "|" + JSON.stringify(r);
         if (sig !== body._evalSig) {
           body._evalSig = sig;
           body.innerHTML = evalHTML(r);
         }
       } else if (which === "memory") {
-        const r = await api("/api/super/memory?meta=1");
-        if (view !== "memory" || memEditing || memCreatingNote || memCreatingSkill) return;
+        const r = await read("/api/super/memory?meta=1");
+        if (!canRender()) return;
         memLastData = r;
         renderPanelTabs("memory", r);
         renderMemoryDOM(r, memTab);
         hydrateMemoryTab(r, memTab, { revalidate: false });
       } else if (which === "timers") {
-        const r = await api("/api/super/timers");
-        if (view !== "timers") return;
+        const r = await read("/api/super/timers");
+        if (!canRender()) return;
         const ts = r.timers || [];
         timersData = ts;
         sup.timers = ts.filter((t) => t.enabled).length;
@@ -325,25 +350,32 @@
           enhanceSelects(body);
         }
       } else if (which === "hooks") {
-        const r = await api("/api/super/settings");
-        if (view !== "hooks") return;
+        const r = await read("/api/super/settings");
+        if (!canRender()) return;
         body.innerHTML = hooksHTML(r);
         enhanceSelects(body);
       } else if (which === "settings") {
         if (settingsTab === "local") {
           body.innerHTML = prefsHTML();
         } else {
-          const r = await api("/api/super/settings");
-          if (view !== "settings" || settingsTab !== "collie") return;
+          const r = await read("/api/super/settings");
+          if (!canRender()) return;
           body.innerHTML = settingsHTML(r);
           enhanceSelects(body);
-          api("/api/super/lark?fresh").then((l) => {
+          read("/api/super/lark?fresh").then((l) => {
+            if (!req.current()) return;
             const el = $("#lark-who");
             if (el) el.textContent = l.ready ? `发给 ${l.who || "lark-cli 登录的人"}（以机器人身份）` : `${l.problem}，所以不会发`;
           }).catch(() => {});
         }
       }
-    } catch (err) { body.innerHTML = `<p class="panel-intro">${esc(err.message)}</p>`; }
+    } catch (err) {
+      if (!canRender()) return;
+      body._memSig = body._evalSig = body._timerSig = "";
+      body.innerHTML = `<p class="panel-intro">${esc(err.message)}</p>`;
+    } finally {
+      if (req.current()) req.loading = false;
+    }
   }
 
   // ───────────────────────────── notebook (主对话右上角轻量小本本浮卡)
@@ -359,7 +391,8 @@
   let nbMachine = "__all"; // "__all" | "" (Hub) | "<machine_id>"
   let nbQuery = "";
   const nbKnownMachines = new Set();
-  let nbFetchSeq = 0;
+  let nbRequest = null, nbError = "";
+  let nbTodayOffset = 0, nbOlderOffset = 0, nbTodayTotal = 0, nbOlderMatches = 0;
   let nbSearchTimer = null;
 
   const NB_SOURCE_LABEL = { artifact: "产物", report: "汇报", chat: "对话" };
@@ -408,6 +441,8 @@
     const params = new URLSearchParams();
     if (machine === "") params.set("machine", "hub");
     else if (machine && machine !== "__all") params.set("machine", machine);
+    if (nbTodayOffset) params.set("today_offset", nbTodayOffset);
+    if (nbOlderOffset) params.set("offset", nbOlderOffset);
     const trimmed = String(q || "").trim();
     if (trimmed) params.set("q", trimmed);
     const qs = params.toString();
@@ -528,8 +563,20 @@
       </div>`;
     }).join("")}</div>`;
   }
+  function notebookPages(kind, offset, total) {
+    if (total <= 20 && !offset) return "";
+    const remaining = Math.max(0, total - offset - 20);
+    return `<div class="nb-pills">
+      ${offset ? `<button class="nb-pill" data-nb-page="${kind}" data-offset="${Math.max(0, offset - 20)}">上一页</button>` : ""}
+      <span class="muted">共 ${total} 条</span>
+      ${remaining ? `<button class="nb-pill" data-nb-page="${kind}" data-offset="${offset + 20}">还有 ${remaining} 条 · 下一页</button>` : ""}
+    </div>`;
+  }
+  function notebookHistoryHTML() {
+    return notebookDelivRowsHTML(nbOlder, "没有匹配的更早文件") + notebookPages("older", nbOlderOffset, nbOlderMatches);
+  }
   function notebookOlderHTML() {
-    const showOlder = nbOlderTotal > 0 || nbOlderOpen || nbMachine !== "__all" || Boolean(nbQuery.trim());
+    const showOlder = nbOlderOffset > 0 || nbOlderTotal > 0 || nbOlderOpen || nbMachine !== "__all" || Boolean(nbQuery.trim());
     if (!showOlder) return "";
     return `<details class="nb-older" id="nb-older-details"${nbOlderOpen ? " open" : ""}>
       <summary class="nb-older-sum" id="nb-older-summary">
@@ -544,15 +591,18 @@
           </div>
           <div class="nb-pills" id="nb-pills" role="group" aria-label="按机器筛选">${notebookPillsHTML()}</div>
         </div>
-        <div id="nb-older-list">${notebookDelivRowsHTML(nbOlder, "没有匹配的更早文件")}</div>
+        <div id="nb-older-list">${notebookHistoryHTML()}</div>
       </div>
     </details>`;
   }
   function notebookPopHTML() {
     const activeCount = (nbActive.pending?.length || 0) + (nbActive.workers?.length || 0) + (nbActive.tasks?.length || 0);
     const datePart = nbDate ? `<span class="nb-head-date">· ${esc(nbDate)}</span>` : "";
-    const bodyInner = nbLoading && !nbLoaded
-      ? `<div class="nb-empty-inline">加载中…</div>`
+    const status = nbError
+      ? `<div class="nb-empty-inline" role="status">${esc(nbError)} <button class="nb-pill" data-nb-retry>重试</button></div>`
+      : nbLoading ? '<div class="nb-empty-inline">加载中…</div>' : "";
+    const bodyInner = !nbLoaded
+      ? ""
       : `<section class="nb-sec" id="nb-active-sec">
           <div class="nb-sec-head"><span>进行中</span>${activeCount ? `<span class="nb-cnt" id="nb-active-cnt">${activeCount}</span>` : ""}</div>
           <div id="nb-active-body">${notebookActiveHTML()}</div>
@@ -560,13 +610,14 @@
         <section class="nb-sec" id="nb-deliv-sec">
           <div class="nb-sec-head"><span>今日产物</span>${nbToday.length ? `<span class="nb-cnt" id="nb-today-cnt">${nbToday.length}</span>` : ""}</div>
           <div id="nb-today-body">${notebookDelivRowsHTML(nbToday, "今日暂无生成文件")}</div>
+          ${notebookPages("today", nbTodayOffset, nbTodayTotal)}
           ${notebookOlderHTML()}
         </section>`;
     return `<header class="nb-head">
       <div class="nb-head-title"><span>小本本</span>${datePart}</div>
       <button type="button" class="icon-btn nb-close" id="nb-close" title="关闭" aria-label="关闭">${NB_ICO_X}</button>
     </header>
-    <div class="nb-body">${bodyInner}</div>`;
+    <div class="nb-body">${status}${bodyInner}</div>`;
   }
   function positionNotebookPop() {
     const btn = $("#notebook-btn"), pop = $("#notebook-pop");
@@ -588,21 +639,28 @@
   function renderNotebookPop({ keepSearchFocus = false } = {}) {
     const pop = $("#notebook-pop");
     if (!pop || !nbOpen) return;
-    if (keepSearchFocus && document.activeElement?.id === "nb-search") {
-      const olderList = $("#nb-older-list");
-      const pillsEl = $("#nb-pills");
-      const sumEl = $("#nb-older-summary");
-      if (olderList) olderList.innerHTML = notebookDelivRowsHTML(nbOlder, "没有匹配的更早文件");
-      if (pillsEl) pillsEl.innerHTML = notebookPillsHTML();
-      if (sumEl) sumEl.innerHTML = `<span>查看更早 (${nbOlderTotal})</span>${NB_ICO_CHEV}`;
-      return;
-    }
+    const search = keepSearchFocus && document.activeElement?.id === "nb-search" ? document.activeElement : null;
+    const pos = search?.selectionStart;
+    const top = pop.querySelector(".nb-body")?.scrollTop || 0;
     pop.innerHTML = notebookPopHTML();
+    if (search) {
+      const next = $("#nb-search");
+      next?.focus({ preventScroll: true });
+      if (pos != null) next?.setSelectionRange?.(pos, pos);
+      const body = pop.querySelector(".nb-body");
+      if (body) body.scrollTop = top;
+    }
     positionNotebookPop();
   }
   function applyNotebookResponse(r) {
     nbDate = typeof r?.date === "string" ? r.date : nbDate;
     const act = r?.active || {};
+    const partial = new Set(r?.partial || []);
+    nbError = partial.size ? "部分内容未更新" : "";
+    if (partial.has("tasks")) act.tasks = nbActive.tasks;
+    if (partial.has("approvals")) {
+      act.pending = [...(act.pending || []).filter((p) => p.kind !== "approval"), ...nbActive.pending.filter((p) => p.kind === "approval")];
+    }
     nbActive = {
       tasks: Array.isArray(act.tasks) ? act.tasks : [],
       workers: Array.isArray(act.workers) ? act.workers : [],
@@ -611,6 +669,8 @@
     nbToday = Array.isArray(r?.today_deliverables) ? r.today_deliverables : [];
     nbOlder = Array.isArray(r?.older_deliverables) ? r.older_deliverables : [];
     nbOlderTotal = typeof r?.older_total === "number" ? r.older_total : nbOlder.length;
+    nbTodayTotal = r.today_total ?? nbToday.length;
+    nbOlderMatches = r.older_matches ?? nbOlder.length;
     nbLoaded = true;
     for (const d of [...nbToday, ...nbOlder]) {
       if (d?.machine) nbKnownMachines.add(String(d.machine).trim());
@@ -620,18 +680,26 @@
     }
     syncNotebookBadge();
   }
-  async function loadNotebook({ keepSearchFocus = false } = {}) {
-    const seq = ++nbFetchSeq;
+  function loadNotebook({ keepSearchFocus = false } = {}) {
+    const url = notebookURL();
+    if (nbRequest?.url === url) return nbRequest.promise;
+    nbRequest?.controller.abort();
+    const req = nbRequest = { url, controller: new AbortController() };
     nbLoading = true;
+    nbError = "";
     if (nbOpen && !nbLoaded) renderNotebookPop();
-    try {
-      const r = await api(notebookURL(nbMachine, nbQuery));
-      if (seq !== nbFetchSeq) return;
-      applyNotebookResponse(r);
-      if (nbOpen) renderNotebookPop({ keepSearchFocus });
-    } finally {
-      if (seq === nbFetchSeq) nbLoading = false;
-    }
+    req.promise = api(url, { signal: req.controller.signal }).then((data) => {
+      if (nbRequest === req && url === notebookURL()) applyNotebookResponse(data);
+    }).catch(() => {
+      if (nbRequest !== req || url !== notebookURL()) return;
+      nbError = nbLoaded ? "刷新失败，部分内容可能已过期" : "小本本加载失败";
+    }).finally(() => {
+      if (nbRequest !== req) return;
+      nbRequest = null;
+      nbLoading = false;
+      if (url === notebookURL()) renderNotebookPop({ keepSearchFocus });
+    });
+    return req.promise;
   }
   function prefetchNotebook() {
     if (nbOpen) return;
@@ -695,6 +763,7 @@
   $("#notebook-pop")?.addEventListener("input", (e) => {
     if (e.target?.id === "nb-search" || e.target?.matches?.("#nb-search")) {
       nbQuery = e.target.value || "";
+      nbOlderOffset = 0;
       clearTimeout(nbSearchTimer);
       nbSearchTimer = setTimeout(() => {
         if (nbOpen) loadNotebook({ keepSearchFocus: true }).catch((err) => toast(err.message, "attn"));
@@ -711,6 +780,17 @@
       toggleNotebookPop(false);
       return;
     }
+    if (e.target.closest("[data-nb-retry]")) {
+      await loadNotebook();
+      return;
+    }
+    const page = e.target.closest("[data-nb-page]");
+    if (page) {
+      if (page.dataset.nbPage === "today") nbTodayOffset = Number(page.dataset.offset);
+      else { nbOlderOffset = Number(page.dataset.offset); nbOlderOpen = true; }
+      await loadNotebook();
+      return;
+    }
     const sumEl = e.target.closest("#nb-older-summary");
     if (sumEl) {
       const det = sumEl.closest("#nb-older-details") || $("#nb-older-details");
@@ -722,6 +802,7 @@
       const nextM = nbMachineBtn.dataset.nbMachineFilter ?? "__all";
       if (nbMachine !== nextM) {
         nbMachine = nextM;
+        nbOlderOffset = 0;
         nbOlderOpen = true;
         renderNotebookPop();
         loadNotebook().catch((err) => toast(err.message, "attn"));
@@ -765,7 +846,8 @@
   });
   document.addEventListener("click", (e) => {
     if (!nbOpen) return;
-    if (e.target.closest?.("#notebook-pop") || e.target.closest?.("#notebook-btn")) return;
+    // Retry and filters can replace the clicked button before this event bubbles.
+    if (e.composedPath?.().includes($("#notebook-pop")) || e.target.closest?.("#notebook-pop") || e.target.closest?.("#notebook-btn")) return;
     toggleNotebookPop(false);
   });
   document.addEventListener("keydown", (e) => {
@@ -2745,8 +2827,9 @@
     if (e.target?.matches?.("details.mem-fold[data-mem-path]") && e.target.open && memLastData?.meta_mode) {
       const mp = e.target.dataset.memPath;
       if (mp) {
-        fetchMemoryFile(mp, { revalidate: true }).then(() => {
-          if (view === "memory" && memLastData) renderMemoryDOM(memLastData, memTab);
+        const request = panelRead;
+        fetchMemoryFile(mp, { request, revalidate: true }).then(() => {
+          if (request?.current() && memLastData) renderMemoryDOM(memLastData, memTab);
         });
       }
     }
@@ -2815,8 +2898,9 @@
     if (reloadEl) {
       const mp = reloadEl.dataset.memReload;
       if (mp) {
-        await fetchMemoryFile(mp, { revalidate: true });
-        if (view === "memory" && memLastData) renderMemoryDOM(memLastData, memTab);
+        const request = panelRead;
+        await fetchMemoryFile(mp, { request, revalidate: true });
+        if (request?.current() && memLastData) renderMemoryDOM(memLastData, memTab);
       }
       return;
     }
@@ -2826,6 +2910,7 @@
       if (jumpEl.dataset.memNote) memSelNote = jumpEl.dataset.memNote;
       if (jumpEl.dataset.memSkill) memSelSkill = jumpEl.dataset.memSkill;
       PANEL_META.memory.set(targetTab);
+      beginPanelRead("memory").loading = false;
       renderPanelTabs("memory", memLastData);
       $("#panel-body")._memSig = "";
       if (memLastData) {
@@ -2838,6 +2923,7 @@
     }
     const selNoteEl = e.target.closest("[data-sel-note]");
     if (selNoteEl) {
+      beginPanelRead("memory").loading = false;
       memSelNote = selNoteEl.dataset.selNote;
       memEditing = false;
       $("#panel-body")._memSig = "";
@@ -2849,6 +2935,7 @@
     }
     const selSkillEl = e.target.closest("[data-sel-skill]");
     if (selSkillEl) {
+      beginPanelRead("memory").loading = false;
       memSelSkill = selSkillEl.dataset.selSkill;
       memEditing = false;
       $("#panel-body")._memSig = "";
@@ -2970,7 +3057,9 @@
       const box = t.closest("[data-path]");
       const mp = box?.dataset?.memPath;
       if (t.dataset.act === "mem-edit" && memLastData?.meta_mode && mp && !memFileCache.has(mp)) {
-        const loaded = await fetchMemoryFile(mp);
+        const request = panelRead;
+        const loaded = await fetchMemoryFile(mp, { request });
+        if (!request?.current()) return;
         const ta = box.querySelector(".mem-edit textarea");
         if (ta && loaded) ta.value = loaded.text || "";
       }
@@ -3028,7 +3117,9 @@
       const box = t.closest("[data-skill-slug]");
       const mp = box?.dataset?.memPath;
       if (t.dataset.act === "skill-edit" && memLastData?.meta_mode && mp && !memFileCache.has(mp)) {
-        const loaded = await fetchMemoryFile(mp);
+        const request = panelRead;
+        const loaded = await fetchMemoryFile(mp, { request });
+        if (!request?.current()) return;
         const ta = box.querySelector(".mem-skill-edit textarea");
         if (ta && loaded) ta.value = loaded.text || "";
       }

@@ -2634,6 +2634,7 @@ async function runNotebookTests() {
   const winListeners = new Map();
   const docListeners = new Map();
   const notebookFetches = [];
+  let notebookFailure = true;
   const memoryFetches = [];
   const fileFetches = [];
   const jumpedEntries = [];
@@ -2820,6 +2821,7 @@ async function runNotebookTests() {
       }
       if (url.includes("/api/super/notebook")) {
         notebookFetches.push(url);
+        if (notebookFailure) return { ok: false, status: 500, headers: { get: () => "" }, json: async () => ({ error: "离线" }) };
         const parsed = new URL(url, "https://hub.example");
         const hasM = parsed.searchParams.has("machine");
         const mParam = parsed.searchParams.get("machine");
@@ -2924,6 +2926,15 @@ async function runNotebookTests() {
   assert.equal(getEl("#notebook-pop").hidden, false, "Clicking #notebook-btn should open #notebook-pop");
   assert.equal(getEl("#cmdk").open, false, "Opening notebook should close #cmdk search dialog");
   assert(notebookFetches.some((u) => u === "/api/super/notebook"), "Opening notebook should fetch GET /api/super/notebook");
+  const failure = getEl("#notebook-pop").innerHTML;
+  assert(failure.includes("data-nb-retry") && !failure.includes("加载中…"));
+  notebookFailure = false;
+  await fireClick("#notebook-pop", "[data-nb-retry]", {});
+  // The retry click bubbles after the old button has been detached.
+  for (const fn of docListeners.get("click") || []) {
+    await fn({ target: { closest: () => null }, composedPath: () => [getEl("#notebook-pop")] });
+  }
+  assert.equal(getEl("#notebook-pop").hidden, false, "Retry must leave the popover open");
   const emptyHtml = getEl("#notebook-pop").innerHTML;
   assert(emptyHtml.includes("小本本") && emptyHtml.includes("2026-12-11"), "Header should show 小本本 and date");
   assert(emptyHtml.includes("暂无进行中事项"), "Empty active section should show 暂无进行中事项");

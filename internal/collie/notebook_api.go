@@ -11,7 +11,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
@@ -65,11 +67,14 @@ type notebookActive struct {
 }
 
 type notebookView struct {
-	Date       string         `json:"date"`
-	Active     notebookActive `json:"active"`
-	Today      []notebookFile `json:"today_deliverables"`
-	Older      []notebookFile `json:"older_deliverables"`
-	OlderTotal int            `json:"older_total"`
+	Date         string         `json:"date"`
+	Active       notebookActive `json:"active"`
+	Today        []notebookFile `json:"today_deliverables"`
+	Older        []notebookFile `json:"older_deliverables"`
+	OlderTotal   int            `json:"older_total"`
+	TodayTotal   int            `json:"today_total,omitempty"`
+	OlderMatches int            `json:"older_matches,omitempty"`
+	Partial      []string       `json:"partial,omitempty"`
 }
 
 func notebookMachine(id string) string {
@@ -339,7 +344,9 @@ type notebookEntry struct {
 	Files []json.RawMessage `json:"files"`
 }
 
-func (n *notebookFiles) addEntry(e *notebookEntry) {
+func (n *notebookFiles) addEntry(e *notebookEntry) { e.paths(n.add) }
+
+func (e *notebookEntry) paths(add func(notebookFile, string)) {
 	if e.Role != "collie" || e.Interim {
 		return
 	}
@@ -361,12 +368,45 @@ func (n *notebookFiles) addEntry(e *notebookEntry) {
 		if file.Machine != nil {
 			attachment.Machine = *file.Machine
 		}
-		n.add(attachment, firstNonEmpty(file.Path, file.URI))
+		add(attachment, firstNonEmpty(file.Path, file.URI))
 	}
-	notebookTextPaths(e.Text, func(p string) { n.add(item, p) })
+	notebookTextPaths(e.Text, func(p string) { add(item, p) })
 }
 
-func (n *notebookFiles) collect(ctx context.Context, db *sql.DB) error {
+// Cache extracted candidates only. Machine homes, local existence, date
+// boundaries and unflushed replacements are evaluated on every read.
+type notebookIndex struct {
+	reports, workers, entries []notebookFile
+	recorded                  map[[2]string]bool
+}
+
+type notebookCache struct {
+	mu      sync.Mutex
+	version [2]int64
+	index   *notebookIndex
+}
+
+func (c *notebookCache) read(ctx context.Context, db *sql.DB) (*notebookIndex, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// The Hub DB pool has one connection. total_changes covers that writer,
+	// data_version also invalidates on commits by other SQLite connections.
+	var version [2]int64
+	if err := db.QueryRowContext(ctx, "SELECT total_changes(), data_version FROM pragma_data_version").Scan(&version[0], &version[1]); err != nil {
+		return nil, err
+	}
+	if c.index != nil && c.version == version {
+		return c.index, nil
+	}
+	idx := &notebookIndex{recorded: map[[2]string]bool{}}
+	if err := idx.collect(ctx, db); err != nil {
+		return nil, err
+	}
+	c.version, c.index = version, idx
+	return idx, nil
+}
+
+func (n *notebookIndex) collect(ctx context.Context, db *sql.DB) error {
 	rows, err := db.QueryContext(ctx, `SELECT a.attempt_id,a.worker_name,a.machine,e.created_at,
 		json_extract(j.value,'$.uri'),coalesce(json_extract(j.value,'$.name'),'')
 		FROM task_events e JOIN task_attempts a ON a.attempt_id=e.attempt_id,
@@ -377,15 +417,16 @@ func (n *notebookFiles) collect(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	defer rows.Close()
-	recorded := map[[2]string]bool{}
+
 	for rows.Next() {
 		item := notebookFile{Source: "artifact"}
 		var attempt, uri string
 		if err := rows.Scan(&attempt, &item.Worker, &item.Machine, &item.UpdatedAt, &uri, &item.Name); err != nil {
 			return err
 		}
-		recorded[[2]string{attempt, uri}] = true
-		n.add(item, uri)
+		n.recorded[[2]string{attempt, uri}] = true
+		item.Path = uri
+		n.reports = append(n.reports, item)
 	}
 	if err := rows.Err(); err != nil {
 		return err
@@ -393,20 +434,86 @@ func (n *notebookFiles) collect(ctx context.Context, db *sql.DB) error {
 	// Older workers may have structured artifacts without a ledger event.
 	if err := loadRowsContext(ctx, db, `SELECT data FROM workers WHERE json_array_length(data, '$.artifacts') > 0
 		ORDER BY max(created_at,coalesce(unixepoch(json_extract(data,'$.report_at')),0)) DESC,name`, func(w *Worker) {
-		at := w.ReportAt
-		if at.IsZero() {
-			at = w.CreatedAt
-		}
-		for _, a := range w.Artifacts {
-			if !recorded[[2]string{w.AttemptID, a.URI}] {
-				n.add(notebookFile{Source: "artifact", Machine: w.Machine, Worker: w.Name, UpdatedAt: at.UnixMilli(), Name: a.Name}, a.URI)
-			}
-		}
+		n.workers = append(n.workers, n.workerFiles(w)...)
 	}); err != nil {
 		return err
 	}
 	return loadRowsContext(ctx, db, `SELECT data FROM entries WHERE thread IN (?, '') AND json_extract(data,'$.role')='collie'
-		ORDER BY n DESC`, n.addEntry, mainThread)
+		ORDER BY n DESC`, func(e *notebookEntry) {
+		e.paths(func(f notebookFile, raw string) {
+			f.Path = strings.Clone(raw)
+			n.entries = append(n.entries, f)
+		})
+	}, mainThread)
+}
+
+func (idx *notebookIndex) workerFiles(w *Worker) []notebookFile {
+	at := w.ReportAt
+	if at.IsZero() {
+		at = w.CreatedAt
+	}
+	var files []notebookFile
+	for _, a := range w.Artifacts {
+		if !idx.recorded[[2]string{w.AttemptID, a.URI}] {
+			files = append(files, notebookFile{Source: "artifact", Machine: w.Machine, Worker: w.Name, UpdatedAt: at.UnixMilli(), Name: a.Name, Path: a.URI})
+		}
+	}
+	return files
+}
+
+func (sp *Super) notebookFiles(ctx context.Context, machines map[string]Machine) (*notebookFiles, error) {
+	// Copy before reading the DB so a concurrent flush cannot leave a gap.
+	// Dirty rows replace their persisted counterpart, including removed paths.
+	entries := map[string]notebookEntry{}
+	workers := map[string]Worker{}
+	sp.mu.Lock()
+	for _, e := range sp.st.Entries {
+		if e == nil || (!sp.dirtyFull && !sp.dirtyEntries[e.ID]) {
+			continue
+		}
+		snapshot := *e
+		if e.Re != nil {
+			re := *e.Re
+			snapshot.Re = &re
+		}
+		entries[e.ID] = notebookEntry{Entry: snapshot}
+	}
+	for name, w := range sp.st.Workers {
+		if w == nil || (!sp.dirtyFull && !sp.dirtyWorkers[name]) {
+			continue
+		}
+		workers[name] = Worker{Name: w.Name, Machine: w.Machine, AttemptID: w.AttemptID, CreatedAt: w.CreatedAt, ReportAt: w.ReportAt, Artifacts: append([]ReportArtifact(nil), w.Artifacts...)}
+	}
+	sp.mu.Unlock()
+	idx, err := sp.notebookCache.read(ctx, sp.db)
+	if err != nil {
+		return nil, err
+	}
+	n := &notebookFiles{machines, map[[2]string]notebookFile{}}
+	for _, f := range idx.reports {
+		n.add(f, f.Path)
+	}
+	for _, f := range idx.workers {
+		if _, dirty := workers[f.Worker]; !dirty {
+			n.add(f, f.Path)
+		}
+	}
+	for _, w := range workers {
+		for _, f := range idx.workerFiles(&w) {
+			n.add(f, f.Path)
+		}
+	}
+	for _, f := range idx.entries {
+		if _, dirty := entries[f.EntryID]; !dirty {
+			n.add(f, f.Path)
+		}
+	}
+	for _, e := range entries {
+		if normalizeThreadID(e.Thread) == mainThread {
+			n.addEntry(&e)
+		}
+	}
+	return n, nil
 }
 
 var notebookCheckbox = regexp.MustCompile(`^(?:(?:[-+*]|[0-9]+[.)])\s+)?\[([xX~ ])\]\s+(.+)$`)
@@ -594,19 +701,24 @@ func (n *notebookFiles) dayView(now time.Time, params url.Values) notebookView {
 			return a.Path < b.Path
 		})
 	}
-	if len(view.Today) > 20 {
-		view.Today = view.Today[:20]
+	view.TodayTotal = len(view.Today)
+	view.OlderMatches = len(view.Older)
+	page := func(files []notebookFile, key string) []notebookFile {
+		offset, err := strconv.Atoi(params.Get(key))
+		if err != nil || offset < 0 {
+			offset = 0
+		}
+		offset = min(offset, len(files))
+		return files[offset:min(len(files), offset+20)]
 	}
+	view.Today = page(view.Today, "today_offset")
+	view.Older = page(view.Older, "offset")
 	return view
 }
 
 func (s *Server) notebook(w http.ResponseWriter, r *http.Request) {
-	n := notebookFiles{s.notebookMachines(), map[[2]string]notebookFile{}}
-	if err := s.sup.flush(); err != nil {
-		fail(w, err)
-		return
-	}
-	if err := n.collect(r.Context(), s.sup.db); err != nil {
+	n, err := s.sup.notebookFiles(r.Context(), s.notebookMachines())
+	if err != nil {
 		fail(w, err)
 		return
 	}
@@ -615,13 +727,12 @@ func (s *Server) notebook(w http.ResponseWriter, r *http.Request) {
 	view.Active = s.sup.notebookLive(now)
 	tasks, err := s.sup.notebookTasks()
 	if err != nil {
-		fail(w, err)
-		return
+		view.Partial = append(view.Partial, "tasks")
+	} else {
+		view.Active.Tasks = tasks
 	}
-	view.Active.Tasks = tasks
 	if err := view.Active.addApprovals(r.Context(), s.sup.db); err != nil {
-		fail(w, err)
-		return
+		view.Partial = append(view.Partial, "approvals")
 	}
 	writeJSON(w, http.StatusOK, view)
 }
