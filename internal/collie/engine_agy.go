@@ -41,11 +41,32 @@ type acpSession struct {
 		CurrentValue json.RawMessage
 	}
 	Models struct {
-		CurrentModelID string
+		CurrentModelID  string
+		AvailableModels []struct {
+			ModelID string `json:"modelId"`
+		}
 	}
 	Modes struct {
 		CurrentModeID string
 	}
+}
+
+func (s *acpSession) hasConfigOption(category string) bool {
+	for _, c := range s.ConfigOptions {
+		if c.Category == category || c.ID == category {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *acpSession) hasAvailableModel(id string) bool {
+	for _, m := range s.Models.AvailableModels {
+		if m.ModelID == id {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *acpSession) configure(ctx context.Context, r *engineRPC, id, category, want string) (string, error) {
@@ -181,11 +202,29 @@ func (d *AgyAcpDriver) Open(ctx context.Context, s OpenSpec) (SessionRef, error)
 			}
 		}
 		_, err = session.configure(ctx, r, id, "mode", mode)
-		if err == nil {
-			run.Model, err = session.configure(ctx, r, id, "model", s.Model)
+		wantModel, wantEffort := s.Model, s.Effort
+		combinedEffort := false
+		if wantModel != "" && wantEffort != "" && !session.hasConfigOption("thought_level") && !strings.HasSuffix(wantModel, "-"+wantEffort) {
+			candidate := wantModel + "-" + wantEffort
+			if len(session.Models.AvailableModels) == 0 || (session.hasAvailableModel(candidate) && !session.hasAvailableModel(wantModel)) {
+				wantModel = candidate
+				combinedEffort = true
+			}
 		}
 		if err == nil {
-			run.ReasoningEffort, err = session.configure(ctx, r, id, "thought_level", s.Effort)
+			run.Model, err = session.configure(ctx, r, id, "model", wantModel)
+			if err != nil && combinedEffort {
+				// Fall back to base model if ACP server rejects combined ID.
+				combinedEffort = false
+				run.Model, err = session.configure(ctx, r, id, "model", s.Model)
+			}
+		}
+		if err == nil {
+			if combinedEffort {
+				run.ReasoningEffort = wantEffort
+			} else if wantEffort == "" || session.hasConfigOption("thought_level") {
+				run.ReasoningEffort, err = session.configure(ctx, r, id, "thought_level", wantEffort)
+			}
 		}
 	}
 	return d.opened(s, id, run, err)

@@ -75,6 +75,10 @@ func (m *ModelInfo) check(model, effort string) error {
 	levels := m.DefaultEfforts
 	if model != "" {
 		found, verified := false, false
+		combined := ""
+		if effort != "" {
+			combined = model + "-" + effort
+		}
 		for _, o := range m.Models {
 			if o.Note != "当前默认" {
 				verified = true
@@ -82,6 +86,12 @@ func (m *ModelInfo) check(model, effort string) error {
 			if o.ID == model || o.Label == model {
 				found = true
 				levels = o.Efforts
+				break
+			}
+			if combined != "" && (o.ID == combined || o.Label == combined) {
+				found = true
+				levels = []string{effort}
+				break
 			}
 		}
 		if verified && !found {
