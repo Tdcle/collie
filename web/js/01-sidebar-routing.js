@@ -121,7 +121,15 @@
     const days = Math.round((new Date(d).setHours(0, 0, 0, 0) - new Date().setHours(0, 0, 0, 0)) / 864e5);
     return days === 0 ? hm : days === 1 ? "明天 " + hm : `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
   }
+  let sideVersion = "";
+  function sidebarVersion() {
+    const r = sup.router || {};
+    const spawns = sup.entries.filter(e => e.tone === "spawn").map(e => e.ref);
+    return JSON.stringify([frames.state, r.kind, r.model, r.machine, r.effort, r.status, r.replied, sup.queued, sup.timers,
+      sup.follow, activePending().map(p => p.id), spawns, sup.workers]);
+  }
   function renderSide() {
+    sideVersion = sidebarVersion();
     quotaUI.syncTarget();
     const allMachines = (state.machines || [{ id: "", name: "本机", local: true, online: state.ok }]);
     const workMachines = allMachines.filter((m) => !isAgentlessHub(m));

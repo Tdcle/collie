@@ -1378,6 +1378,7 @@ async function runScrollAndWrapTests() {
       pending: [], workers: [],
     }),
   });
+  for (const fn of pendingRAFs.splice(0)) fn?.();
   assert.equal(superScroller.scrollTop, 300, "Scrolled-up reader must NOT be pulled to bottom on new event");
 
   // Case 2: Reader at bottom -> tall new Collie reply brings its top into view instead of jumping to scrollHeight.
@@ -1396,6 +1397,7 @@ async function runScrollAndWrapTests() {
       pending: [], workers: [],
     }),
   });
+  for (const fn of pendingRAFs.splice(0)) fn?.();
   // Expected: curTop (1790) + (er.top 220 - sr.top 0) - 20 = 1990, clamped to maxTop (1800)
   assert.equal(superScroller.scrollTop, 1800, "Tall reply while at bottom should align near reply top (clamped to maxTop) instead of raw scrollHeight");
 

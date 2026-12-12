@@ -715,7 +715,7 @@
       const cls = t.error ? "err" : (t.output || noOutputEnded ? "" : "pending");
       return `<details class="tool ${cls}" data-i="${k}" ${open.has(String(k)) ? "open" : ""}>`
         + `<summary><span class="tname">${esc(t.name)}</span><span class="targ">${esc(t.input)}</span>${noOutputEnded ? `<span class="tstate" style="flex:none;font-size:11.5px;white-space:nowrap">已结束（无输出记录）</span>` : ""}</summary>`
-        + (t.output ? `<pre>${esc(t.output)}</pre>` : "") + `</details>`;
+        + (t.output ? `<pre data-tool-output="${esc(t.output)}"></pre>` : "") + `</details>`;
     };
     if (run.length <= 3 || !prefs.fold()) {
       return `<div class="tools">${run.map((t, k) => row(t, start + k)).join("")}</div>`;
@@ -743,7 +743,7 @@
       } else {
         const pm = procItems[p].m;
         const rCls = (pm.phase === "reasoning" ? " reasoning" : "") + (pm.streaming ? " streaming" : "");
-        const pmRendered = md(pm.text);
+        const pmRendered = md(pm.text, pm.streaming);
         out += `<div class="msg-note${rCls}">${pmRendered}${imagesIn(pm.text)}${artifactsIn(pm.text, pmRendered)}</div>`;
         p++;
       }
@@ -900,7 +900,7 @@
         }
         flushProcessGroup(procBuf, procStart, segWorking);
         procBuf = [];
-        const rendered = md(mk.text);
+        const rendered = md(mk.text, mk.streaming);
         const extraImgs = imagesIn(mk.text);
         const extraArts = mk.streaming ? "" : artifactsIn(mk.text, rendered);
         const ak = makeAnchorKey("a", mk.text, anchorCounts);
@@ -911,22 +911,28 @@
       i = segEnd;
     }
     if (el._loadingEarlier) blocks.unshift(`<div class="earlier-row">加载中…</div>`);
-    const sig = blocks.join("");
-    if (sig === el._sig) return;
+    const old = el._blocks;
+    if (old && blocks.length === old.length && blocks.every((b, i) => b === old[i])) return;
     const sc = scroller(el);
     // Batched read phase BEFORE DOM write when scrolled up reading history.
     const preAnchor = (!was && !el._loadingEarlier && !el._restoringEarlier) ? captureThreadAnchor(el, sc) : null;
-    el._sig = sig;
-    const old = el._blocks;
-    if (old && el.children.length === old.length && el.lastElementChild === el._last) {
-      // Keep what did not change (and its open/closed state); redraw from
-      // the first block that did.
-      let k = 0;
-      while (k < old.length && k < blocks.length && old[k] === blocks[k]) k++;
-      while (el.children.length > k) el.lastElementChild.remove();
-      el.insertAdjacentHTML("beforeend", blocks.slice(k).join(""));
+    if (old && el.children.length === old.length && el.lastElementChild === el._last && typeof Node !== "undefined" && el instanceof Node) {
+      const pool = new Map();
+      for (let k = 0; k < old.length; k++) {
+        if (!pool.has(old[k])) pool.set(old[k], []);
+        pool.get(old[k]).push(el.children[k]);
+      }
+      const nodes = blocks.map(b => pool.get(b)?.shift());
+      for (const stale of pool.values()) for (const n of stale) n.remove();
+      blocks.forEach((b, k) => {
+        const cur = el.children[k];
+        if (nodes[k]) {
+          if (cur !== nodes[k]) el.insertBefore(nodes[k], cur || null);
+        } else if (cur) cur.insertAdjacentHTML("beforebegin", b);
+        else el.insertAdjacentHTML("beforeend", b);
+      });
     } else {
-      el.innerHTML = sig;
+      el.innerHTML = blocks.join("");
     }
     el._blocks = blocks; el._last = el.lastElementChild;
     if (was) {
@@ -2230,14 +2236,40 @@
     return `<ol class="md-steps" aria-label="执行步骤">${lis}</ol>`;
   }
 
+  document.addEventListener("toggle", (ev) => {
+    const d = ev.target;
+    if (!d.open || !d.matches?.("details.tool, details.large-table")) return;
+    const pre = d.querySelector("pre[data-tool-output]");
+    if (pre) {
+      pre.textContent = pre.dataset.toolOutput;
+      pre.removeAttribute("data-tool-output");
+    }
+    const table = d.querySelector("[data-table-body]");
+    if (table) {
+      table.innerHTML = table.dataset.tableBody;
+      table.removeAttribute("data-table-body");
+    }
+  }, true);
+
   const mdCache = new Map();
-  function md(src) {
+  const mdBudget = 4 << 20;
+  let mdBytes = 0;
+  function md(src, streaming = false) {
     const key = String(src || "");
-    let out = mdCache.get(key);
-    if (out === undefined) {
-      out = mdRender(key);
-      if (mdCache.size > 3000) mdCache.delete(mdCache.keys().next().value);
-      mdCache.set(key, out);
+    if (streaming) return mdRender(key);
+    const hit = mdCache.get(key);
+    if (hit) return hit.out;
+    const out = mdRender(key);
+    // Charge UTF-16 storage for both key and rendered value.
+    const bytes = 2 * (key.length + out.length) + 64;
+    if (bytes <= mdBudget) {
+      while (mdBytes + bytes > mdBudget) {
+        const oldest = mdCache.keys().next().value;
+        mdBytes -= mdCache.get(oldest).bytes;
+        mdCache.delete(oldest);
+      }
+      mdCache.set(key, { out, bytes });
+      mdBytes += bytes;
     }
     return out;
   }
@@ -2545,8 +2577,13 @@
       flushPara(); flushList();
       return out.join("");
     };
-    return parseBlockLines(text.split("\n"), 0)
+    const html = parseBlockLines(text.split("\n"), 0)
       .replace(/\u0000(\d+)\u0000/g, (_, n) => blocks[+n])
       .replace(/\u0003(\d+)\u0003/g, (_, n) => inlineMath[+n]);
+    return html.replace(/<div class="md-table"><table>[\s\S]*?<\/table><\/div>/g, table => {
+      const rows = table.split("<tr>").length - 2;
+      if (rows <= 40 && table.length < 32768) return table;
+      return `<details class="large-table"><summary>展开表格 · ${rows} 行</summary><div data-table-body="${esc(table)}"></div></details>`;
+    });
   }
 

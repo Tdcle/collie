@@ -1,5 +1,4 @@
   // ───────────────────────────── Collie (super-agent) view
-  let superSig = "";
   const expandedEvents = new Set();
   const workerDetailCache = new Map(); // workerName -> full worker object
   const workerDetailState = new Map(); // workerName -> "loading" | "error"
@@ -14,7 +13,7 @@
     if (workerDetailCache.has(name)) return workerDetailCache.get(name);
     if (workerDetailState.get(name) === "loading") return null;
     workerDetailState.set(name, "loading");
-    if (view === "collie") renderSuper({ preservePos: true });
+    if (view === "collie") scheduleSuperRender({ preservePos: true });
     try {
       const r = await api(`/api/super/worker/${encodeURIComponent(name)}`);
       if (r?.worker) {
@@ -28,7 +27,7 @@
       workerDetailState.set(name, "error");
       return null;
     } finally {
-      if (view === "collie") renderSuper({ preservePos: true });
+      if (view === "collie") scheduleSuperRender({ preservePos: true });
     }
   }
 
@@ -77,32 +76,9 @@
     return `<div class="msg-acts">${at ? `<span class="t">${esc(sepTime(at))}</span>` : ""}
       <button type="button" data-copy="${esc(e.id)}" title="复制">${ICON_COPY}</button></div>`;
   }
-  const superMdCache = new Map();
-  const superUserCache = new Map();
-  function cachedCollieMd(e) {
-    const text = e.text || "";
-    const key = (e.id || "") + "\0" + text;
-    let hit = superMdCache.get(key);
-    if (!hit) {
-      const rendered = md(text);
-      hit = { rendered, media: `${imagesIn(text)}${artifactsIn(text, rendered)}` };
-      if (superMdCache.size >= 600) superMdCache.delete(superMdCache.keys().next().value);
-      superMdCache.set(key, hit);
-    }
-    return hit;
-  }
-  function cachedUserText(text, foldKey) {
-    const isOpen = expandedUserMsgs.has(foldKey) ? 1 : 0;
-    const rSig = roleNamesSig();
-    const key = `${foldKey}\0${isOpen}\0${rSig}\0${text || ""}`;
-    let hit = superUserCache.get(key);
-    if (hit === undefined) {
-      hit = userText(text, foldKey, { highlightRoles: true });
-      if (superUserCache.size >= 600) superUserCache.delete(superUserCache.keys().next().value);
-      superUserCache.set(key, hit);
-    }
-    return hit;
-  }
+  // Keep only the current window of rows. Compare the exact inputs so an
+  // edited message, local fold or delivery receipt invalidates just that row.
+  let superRows = new Map();
   function patchSuperChunks(box, chunks) {
     const prevMap = box._chunkMap;
     if (!(prevMap instanceof Map) || box.children.length !== prevMap.size) return false;
@@ -402,13 +378,13 @@
     if (openInlineDecisionId === id) openInlineDecisionId = "";
     if (replyTo?.entry === id && !replyTo.excerpt && !$("#super-input")?.value?.trim()) setReply(null);
     renderSide();
-    if (view === "collie") renderSuper();
+    scheduleSuperRender();
     try {
       await api("/api/super/dismiss", { body: { id } });
     } catch (err) {
       dismissedLocal.delete(id);
       renderSide();
-      if (view === "collie") renderSuper();
+      scheduleSuperRender();
       toast(err.message, "attn");
     }
   }
@@ -423,13 +399,13 @@
     openInlineDecisionId = "";
     if (replyTo?.entry && ids.includes(replyTo.entry) && !replyTo.excerpt && !$("#super-input")?.value?.trim()) setReply(null);
     renderSide();
-    if (view === "collie") renderSuper();
+    scheduleSuperRender();
     try {
       await api("/api/super/dismiss-all", { body: { thread: "chat:main" } });
     } catch (err) {
       for (const id of ids) dismissedLocal.delete(id);
       renderSide();
-      if (view === "collie") renderSuper();
+      scheduleSuperRender();
       toast(err.message, "attn");
     } finally {
       dismissAllBusy = false;
@@ -486,9 +462,7 @@
       ? anchorWindow.entries.slice(0, overlapIdx).filter((e) => !e.id || !liveIds.has(e.id))
       : anchorWindow.entries.filter((e) => !e.id || !liveIds.has(e.id));
     olderMore = anchorWindow.more;
-    for (const e of older) {
-      if (e.id) seenSuperIds.add(e.id);
-    }
+
     anchorWindow = null;
     newerBusy = false;
     newerFailed = false;
@@ -655,7 +629,7 @@
         if (batch.length) {
           const have = new Set(older.map((e) => e.id).filter(Boolean));
           const add = batch.filter((e) => !e.id || !have.has(e.id));
-          for (const be of add) { if (be.id) seenSuperIds.add(be.id); }
+
           if (add.length) {
             older = [...add, ...older];
             added = true;
@@ -856,7 +830,7 @@
     }
   }
   let superPrimed = false;
-  const seenSuperIds = new Set();
+  let seenSuperIds = new Set();
   const openSuperProcs = new Set();
   let superRenderRAF = 0;
   let superRenderQueued = false;
@@ -871,6 +845,18 @@
     superRenderPendingOpts = null;
   }
 
+  let renderedRoles = "";
+  function flushSnapshot(opts) {
+    if (sideVersion !== sidebarVersion()) renderSide();
+    if (view === "collie") renderSuper(opts);
+    const roles = JSON.stringify(sup.roles);
+    if (roles !== renderedRoles) {
+      renderedRoles = roles;
+      if (view === "collie") refreshRoleMentionPop();
+      syncSuperRoleHighlight();
+    }
+  }
+
   function scheduleSuperRender(opts) {
     if (opts && typeof opts === "object") {
       superRenderPendingOpts = {
@@ -883,7 +869,7 @@
     if (typeof requestAnimationFrame !== "function") {
       const o = superRenderPendingOpts;
       superRenderPendingOpts = null;
-      if (view === "collie") renderSuper(o);
+      flushSnapshot(o);
       return;
     }
     if (superRenderQueued) return;
@@ -893,12 +879,13 @@
       superRenderQueued = false;
       const o = superRenderPendingOpts;
       superRenderPendingOpts = null;
-      if (view === "collie") renderSuper(o);
+      flushSnapshot(o);
     });
     if (superRenderQueued) superRenderRAF = id;
   }
 
   function renderSuper(force) {
+    if (superRenderQueued && sideVersion !== sidebarVersion()) renderSide();
     const queuedOpts = superRenderPendingOpts;
     cancelScheduledSuperRender();
     const rawOpts = typeof force === "object" && force
@@ -915,19 +902,14 @@
 
     const r = sup.router || {};
     let newestCollieId = "";
-    if (!superPrimed && sup.entries.length) {
-      for (const e of sup.entries) { if (e.id) seenSuperIds.add(e.id); }
-      superPrimed = true;
-    } else if (superPrimed && sup.entries.length) {
-      let newestCollie = null;
-      for (const e of sup.entries) {
-        if (e.id && !seenSuperIds.has(e.id)) {
-          seenSuperIds.add(e.id);
-          if (e.role === "collie") newestCollie = e;
-        }
-      }
-      if (newestCollie?.id) newestCollieId = newestCollie.id;
+    const ids = new Set();
+    for (const e of sup.entries) {
+      if (!e.id) continue;
+      ids.add(e.id);
+      if (superPrimed && e.role === "collie" && !seenSuperIds.has(e.id)) newestCollieId = e.id;
     }
+    seenSuperIds = ids;
+    if (ids.size) superPrimed = true;
     $("#router-kind").textContent = KIND_LABEL[r.kind] || r.kind || "claude";
     const whereEl = $("#router-where"), whereSep = $("#router-where-sep");
     const showWhere = r.machine ? machineName(r.machine) : ((state.machines || []).some((m) => !m.local) && !isAgentlessHub((state.machines || [])[0]) ? machineName("") : "");
@@ -999,6 +981,17 @@
     const allEntries = chatEntries();
     let prevRole = "";
     const chunks = [];
+    const nextRows = new Map();
+    const day = new Date().toDateString(), roleVersion = roleNamesSig();
+    const row = (e, context, build) => {
+      if (!e.id) return build();
+      const old = superRows.get(e.id);
+      const version = JSON.stringify([day, e.role, e.at, context]);
+      const item = old && old.version === version && old.text === e.text
+        ? old : { version, text: e.text, html: build() };
+      nextRows.set(e.id, item);
+      return item.html;
+    };
     const chunkKeyCounts = new Map();
     const pushChunk = (baseKey, chunkHtml) => {
       if (!chunkHtml) return;
@@ -1155,9 +1148,13 @@
 
       const renderCollieSay = (e, ei, cont, inDrawer = false) => {
         const at = +new Date(e.at) || 0;
-        const { rendered, media } = cachedCollieMd(e);
-        const tailExtras = `${media}${replyOpts(e, ei)}${superMsgActs(e, at)}`;
-        const resHTML = `<div class="say${cont ? " cont" : ""}${inDrawer ? " in-proc" : ""}"><span class="avatar">${cont ? "" : `<img src="/icon.svg" alt="">`}</span><div class="msg assistant" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${quote(e)}${rendered}${tailExtras}</div></div>`;
+        const q = quote(e);
+        const options = e.options?.length || e.check ? replyOpts(e, ei) : "";
+        const resHTML = row(e, [cont, inDrawer, q, options, e.interim], () => {
+          const rendered = md(e.text, e.interim);
+          const media = imagesIn(e.text) + artifactsIn(e.text, rendered);
+          return `<div class="say${cont ? " cont" : ""}${inDrawer ? " in-proc" : ""}"><span class="avatar">${cont ? "" : `<img src="/icon.svg" alt="">`}</span><div class="msg assistant" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${q}${rendered}${media}${options}${superMsgActs(e, at)}</div></div>`;
+        });
         sinceUser++; lastEvent = ""; lastCollie = e.id; sinceCollie = 0;
         return resHTML;
       };
@@ -1373,9 +1370,10 @@
             if (connected && delivery === "delivered" && e.id === waitingID && (!chatEntryIds || chatEntryIds.has(e.id)) && r.alive && !r.replied) receipt += " · 等待回复";
             if (!connected) receipt += " · 等待同步";
           }
+          const q = quote(e), foldKey = "s:" + (e.id || vi);
           pushChunk(
             `user:${e.id || e.body?.client_id || vi}`,
-            `<div class="mine"><div class="msg user" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${quote(e)}${cachedUserText(e.text, "s:" + (e.id || vi))}</div>${receipt ? `<small class="send-state">${receipt}</small>` : ""}${superMineActs(e, at)}</div>`
+            row(e, [q, receipt, roleVersion, expandedUserMsgs.has(foldKey)], () => `<div class="mine"><div class="msg user" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${q}${userText(e.text, foldKey, { highlightRoles: true })}</div>${receipt ? `<small class="send-state">${receipt}</small>` : ""}${superMineActs(e, at)}</div>`)
           );
           lastUser = e.id; sinceUser = 0; lastEvent = ""; sinceCollie++; lastQuoted = "";
           vi++;
@@ -1460,20 +1458,28 @@
     } else if (isDetached) {
       pushChunk("earlier-bot", `<div class="earlier-row">${canLoadNewer() ? `<button type="button" class="btn ghost small" data-load-newer>加载后续消息</button>` : ""}<button type="button" class="btn ghost small" data-return-live>回到最新对话 ↓</button></div>`);
     }
-    const html = chunks.map((c) => c.html).join("");
+    superRows = nextRows;
     const activeInline = activeInlineDecisionInput(box);
     let preservedActiveInline = false;
-    if (html !== superSig || forceDom) {
-      superSig = html;
-      if (activeInline && patchSuperAroundActiveInline(box, scroller, html, activeInline)) {
-        preservedActiveInline = true;
-        box._chunkMap = null;
-      } else if (!forceDom && typeof Node !== "undefined" && box instanceof Node && patchSuperChunks(box, chunks)) {
+    const prevChunks = box._chunks;
+    if (forceDom || !prevChunks || chunks.length !== prevChunks.length ||
+        chunks.some((c, i) => c.key !== prevChunks[i].key || c.html !== prevChunks[i].html)) {
+      box._chunks = chunks;
+      const liveRow = activeInline && directChildOf(box, activeInline);
+      const changingInput = liveRow && !chunks.some(c => c.key === liveRow._chunkKey && c.html === liveRow._chunkHtml);
+      if (!forceDom && !changingInput && typeof Node !== "undefined" && box instanceof Node && patchSuperChunks(box, chunks)) {
         syncInlineDecisionInputs(box);
       } else {
-        box.innerHTML = html;
-        indexSuperChunks(box, chunks);
-        syncInlineDecisionInputs(box);
+        const html = chunks.map(c => c.html).join("");
+        if (activeInline && patchSuperAroundActiveInline(box, scroller, html, activeInline)) {
+          preservedActiveInline = true;
+          box._chunkMap = null;
+          box._chunks = null;
+        } else {
+          box.innerHTML = html;
+          indexSuperChunks(box, chunks);
+          syncInlineDecisionInputs(box);
+        }
       }
       if (flashEntry.until > Date.now() && flashEntry.id) {
         box.querySelector(`.msg[data-id="${CSS.escape(flashEntry.id)}"]`)?.classList.add("flash");
@@ -2281,7 +2287,7 @@
       if (pick) { pick.sending = false; pick.uncertain = mine.phase === "uncertain"; }
       saveOutbox();
       renderSide();
-      if (view === "collie") renderSuper();
+      scheduleSuperRender();
     }
   }
 

@@ -502,7 +502,7 @@
     if (signal.aborted || frame !== frames[domain]) return false;
     if (domain === "super") {
       sup = normSup(data);
-      syncSuperRoleHighlight();
+      scheduleSuperRender();
     } else {
       setLocalState(data);
     }
@@ -511,9 +511,8 @@
   async function refreshSnapshot(domain) {
     if (!await readSnapshot(domain).catch(() => false) || isLoginVisible()) return;
     if (domain === "state") notifyTransitions(state);
-    renderSide();
+    scheduleSuperRender();
     if (view === "pane") renderHead();
-    if (view === "collie") scheduleSuperRender();
   }
   function reconcileLiveSnapshot() {
     refreshSnapshot("super");
@@ -566,12 +565,7 @@
       if (!touchSSE()) return;
       frames.super++;
       sup = normSup(JSON.parse(e.data));
-      renderSide();
-      if (view === "collie") {
-        renderSuper();
-        if (typeof refreshRoleMentionPop === "function") refreshRoleMentionPop();
-      }
-      if (typeof syncSuperRoleHighlight === "function") syncSuperRoleHighlight();
+      scheduleSuperRender();
     });
     ev.addEventListener("state", (e) => {
       if (!touchSSE()) return;
@@ -580,9 +574,8 @@
       const next = mergedState();
       notifyTransitions(next);
       state = next;
-      renderSide();
       if (view === "pane") renderHead();
-      if (view === "collie") scheduleSuperRender();
+      scheduleSuperRender();
     });
     ev.onopen = () => {
       if (ev !== liveEv) return;
