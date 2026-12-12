@@ -313,6 +313,7 @@
     }, interval);
   }
 
+  const evalPanelCache = new Map();
   $("#panel-body")?.addEventListener("click", ev => {
     if (ev.target.closest("[data-panel-retry]")) loadPanel();
   });
@@ -321,7 +322,17 @@
     if (!body || view !== which) return;
     const req = beginPanelRead(which);
     const scope = JSON.stringify([which, req.window, req.tab, req.route]);
-    if (body._loadedPanel !== scope) body.innerHTML = readStateHTML("loading");
+    if (which === "eval" && evalPanelCache.has(req.window)) {
+      const cached = evalPanelCache.get(req.window);
+      const cachedSig = req.window + "|" + JSON.stringify(cached);
+      if (cachedSig !== body._evalSig || body._loadedPanel !== scope) {
+        body._evalSig = cachedSig;
+        body.innerHTML = evalHTML(cached);
+        body._loadedPanel = scope;
+      }
+    } else if (body._loadedPanel !== scope) {
+      body.innerHTML = readStateHTML("loading");
+    }
     const read = (path) => api(path, { signal: req.controller.signal });
     const canRender = () => req.current() && !panelEditing(which);
     try {
@@ -329,6 +340,7 @@
         const reqWin = req.window;
         const r = await read(`/api/super/eval?window=${encodeURIComponent(reqWin)}`);
         if (!canRender()) return;
+        evalPanelCache.set(reqWin, r);
         const sig = reqWin + "|" + JSON.stringify(r);
         if (sig !== body._evalSig) {
           body._evalSig = sig;

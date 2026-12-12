@@ -58,6 +58,10 @@ type Server struct {
 	activeSSE atomic.Int64
 	sseHub    *stateBroadcaster
 	sseTick   time.Duration // optional test override for stateBroadcaster interval
+
+	evalCacheMu sync.Mutex
+	evalStorage evalStorageCache
+	evalInfra   evalInfraCache
 }
 
 func (s *Server) markStarted(pane string) {

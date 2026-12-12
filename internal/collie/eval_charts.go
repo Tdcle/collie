@@ -121,6 +121,19 @@ type evalInfraChart struct {
 	CertNotAfter string   `json:"cert_not_after,omitempty"`
 }
 
+type evalInfraCache struct {
+	at         time.Time
+	refreshing bool
+	val        evalInfraChart
+}
+
+type evalStorageCache struct {
+	at         time.Time
+	refreshing bool
+	sizes      map[string]int64
+	wal        int64
+}
+
 type evalCharts struct {
 	Trend      []evalTrendBucket   `json:"trend"`
 	Outcomes   evalOutcomeCounts   `json:"outcomes"`
@@ -297,7 +310,7 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 			FROM project_memory_proposals WHERE status='pending'`, overdueCut).Scan(&c.Memory.PendingProposals, &c.Memory.OverdueProposals)
 		_ = s.sup.db.QueryRowContext(ctx, `SELECT count(*) FROM task_outbox WHERE status='pending'`).Scan(&c.Brain.PendingOutbox)
 
-		if sizes, wal, err := storageSizes(ctx, s.sup.db); err == nil {
+		if sizes, wal, ok := s.cachedStorageSizes(ctx); ok {
 			c.Storage.WALBytes = wal
 			for k, v := range sizes {
 				c.Storage.TotalBytes += v
@@ -447,9 +460,9 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 		s.sup.mu.Unlock()
 	}
 
-	// Cached cluster quotas & auth status (non-blocking).
+	// Cached cluster quotas & auth status (non-blocking; refreshes asynchronously when stale).
 	if s.herdr != nil {
-		mqs, _ := s.collectClusterQuotas(ctx, false)
+		mqs, _ := s.cachedClusterQuotas()
 		for _, mq := range mqs {
 			mName := mq.Name
 			if mName == "" {
@@ -534,24 +547,120 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 		}
 	}
 
-	// Fast local infra checks (proxy 127.0.0.1:18793 + local HTTPS cert if listening on :443).
-	c.Infra.ProxyAddr = "127.0.0.1:18793"
-	if conn, err := net.DialTimeout("tcp", c.Infra.ProxyAddr, 150*time.Millisecond); err == nil {
-		c.Infra.ProxyUp = true
+	// Cached local infra checks (proxy 127.0.0.1:18793 + local HTTPS cert if listening on :443).
+	c.Infra = s.cachedEvalInfra()
+	return c
+}
+
+func (s *Server) cachedStorageSizes(ctx context.Context) (map[string]int64, int64, bool) {
+	if s == nil || s.sup == nil || s.sup.db == nil {
+		return nil, 0, false
+	}
+	s.evalCacheMu.Lock()
+	has := !s.evalStorage.at.IsZero()
+	fresh := has && time.Since(s.evalStorage.at) < 60*time.Second
+	if has {
+		sizes := make(map[string]int64, len(s.evalStorage.sizes))
+		for k, v := range s.evalStorage.sizes {
+			sizes[k] = v
+		}
+		wal := s.evalStorage.wal
+		trigger := !fresh && !s.evalStorage.refreshing
+		if trigger {
+			s.evalStorage.refreshing = true
+		}
+		s.evalCacheMu.Unlock()
+		if trigger {
+			go func() {
+				defer func() {
+					s.evalCacheMu.Lock()
+					s.evalStorage.refreshing = false
+					s.evalCacheMu.Unlock()
+				}()
+				bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				if sz, w, err := storageSizes(bgCtx, s.sup.db); err == nil {
+					s.evalCacheMu.Lock()
+					s.evalStorage.sizes = sz
+					s.evalStorage.wal = w
+					s.evalStorage.at = time.Now()
+					s.evalCacheMu.Unlock()
+				}
+			}()
+		}
+		return sizes, wal, true
+	}
+	s.evalCacheMu.Unlock()
+
+	sizes, wal, err := storageSizes(ctx, s.sup.db)
+	if err != nil {
+		return nil, 0, false
+	}
+	s.evalCacheMu.Lock()
+	s.evalStorage.sizes = sizes
+	s.evalStorage.wal = wal
+	s.evalStorage.at = time.Now()
+	s.evalCacheMu.Unlock()
+	return sizes, wal, true
+}
+
+func probeEvalInfra() evalInfraChart {
+	inf := evalInfraChart{ProxyAddr: "127.0.0.1:18793"}
+	if conn, err := net.DialTimeout("tcp", inf.ProxyAddr, 120*time.Millisecond); err == nil {
+		inf.ProxyUp = true
 		_ = conn.Close()
 	}
-	if d := (&net.Dialer{Timeout: 250 * time.Millisecond}); d != nil {
-		if tc, err := tls.DialWithDialer(d, "tcp", "127.0.0.1:443", &tls.Config{InsecureSkipVerify: true}); err == nil {
-			if st := tc.ConnectionState(); len(st.PeerCertificates) > 0 {
-				notAfter := st.PeerCertificates[0].NotAfter
-				days := time.Until(notAfter).Hours() / 24.0
-				c.Infra.CertDaysLeft = &days
-				c.Infra.CertNotAfter = notAfter.In(time.Local).Format("01-02 15:04")
-			}
-			_ = tc.Close()
+	d := &net.Dialer{Timeout: 180 * time.Millisecond}
+	if tc, err := tls.DialWithDialer(d, "tcp", "127.0.0.1:443", &tls.Config{InsecureSkipVerify: true}); err == nil {
+		if st := tc.ConnectionState(); len(st.PeerCertificates) > 0 {
+			notAfter := st.PeerCertificates[0].NotAfter
+			days := time.Until(notAfter).Hours() / 24.0
+			inf.CertDaysLeft = &days
+			inf.CertNotAfter = notAfter.In(time.Local).Format("01-02 15:04")
 		}
+		_ = tc.Close()
 	}
-	return c
+	return inf
+}
+
+func (s *Server) cachedEvalInfra() evalInfraChart {
+	if s == nil {
+		return probeEvalInfra()
+	}
+	s.evalCacheMu.Lock()
+	has := !s.evalInfra.at.IsZero()
+	fresh := has && time.Since(s.evalInfra.at) < 60*time.Second
+	if has {
+		val := s.evalInfra.val
+		trigger := !fresh && !s.evalInfra.refreshing
+		if trigger {
+			s.evalInfra.refreshing = true
+		}
+		s.evalCacheMu.Unlock()
+		if trigger {
+			go func() {
+				defer func() {
+					s.evalCacheMu.Lock()
+					s.evalInfra.refreshing = false
+					s.evalCacheMu.Unlock()
+				}()
+				v := probeEvalInfra()
+				s.evalCacheMu.Lock()
+				s.evalInfra.val = v
+				s.evalInfra.at = time.Now()
+				s.evalCacheMu.Unlock()
+			}()
+		}
+		return val
+	}
+	s.evalCacheMu.Unlock()
+
+	v := probeEvalInfra()
+	s.evalCacheMu.Lock()
+	s.evalInfra.val = v
+	s.evalInfra.at = time.Now()
+	s.evalCacheMu.Unlock()
+	return v
 }
 
 func fmtPct(p float64) string {

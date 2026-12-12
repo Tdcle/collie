@@ -333,6 +333,31 @@ func (s *Server) listQuotas(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, reply)
 }
 
+func (s *Server) cachedClusterQuotas() ([]MachineQuota, time.Time) {
+	hubQuotaState.Lock()
+	list := append([]MachineQuota(nil), hubQuotaState.list...)
+	at := hubQuotaState.at
+	needRefresh := (at.IsZero() || time.Since(at) >= 30*time.Second) && !hubQuotaState.refreshing
+	if needRefresh {
+		hubQuotaState.refreshing = true
+	}
+	hubQuotaState.Unlock()
+
+	if needRefresh {
+		go func() {
+			defer func() {
+				hubQuotaState.Lock()
+				hubQuotaState.refreshing = false
+				hubQuotaState.Unlock()
+			}()
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			s.collectClusterQuotas(ctx, false)
+		}()
+	}
+	return list, at
+}
+
 func (s *Server) collectClusterQuotas(parent context.Context, fresh bool) ([]MachineQuota, time.Time) {
 	machines := map[string]Machine{}
 	var onlineSigParts []string
