@@ -1,45 +1,63 @@
   // ───────────────────────────── agents in other terminals (outside herdr)
   let ext = [], extHash = "", extTimer, extStream = null, extCur = null;
-  async function loadExternal(force = false) {
-    if (!force && document.hidden && ext.length) return;
-    let changed = false;
-    try {
-      const q = !force && extHash && ext.length ? `?hash=${encodeURIComponent(extHash)}` : "";
-      const r = await api("/api/external" + q);
-      if (!r.unchanged) {
-        extHash = r.hash || r.etag || "";
-        ext = r.sessions || [];
-        changed = true;
-      }
-    } catch { return; }
-    if (hubs.length) {
-      const remoteExt = (await fromHubs("/api/external", "ext")).flat();
-      ext = ext.filter((x) => !x.hub).concat(remoteExt);
-      changed = true;
-    }
-    if (changed) {
-      renderSide();
-      if (view === "ext") renderExtHead();
-    }
-  }
-
-  // The same list from every other hub, ids tagged; a hub that doesn't
-  // answer keeps what it showed last until it is marked offline.
-  async function fromHubs(path, field) {
-    return Promise.all(hubs.map(async (h) => {
-      const r = remote.get(h.key);
-      if (!r) return [];
-      if (!r.online) return (r[field] = []);
-      try {
-        const d = await api(path, { hub: h });
-        r[field] = (d.sessions || []).map((e) => ({ ...tagIds(e, h.key), id: tagged(e.id, h.key), hub: h.key }));
-      } catch {}
-      return r[field] || [];
-    }));
-  }
-
-  // ───────────────────────────── ended sessions: read them, continue them
   let hist = [], histHash = "";
+  const listReads = new Map();
+  function cancelList(field) {
+    frames[field]++;
+    listReads.get(field)?.controller.abort();
+    listReads.delete(field);
+  }
+  function cancelLists() { cancelList("ext"); cancelList("hist"); }
+  const loadExternal = (force = false) => loadList("ext", force);
+  const loadHistory = (force = false) => loadList("hist", force);
+  async function loadList(field, force) {
+    if (isLoginVisible() || (!force && document.hidden)) return;
+    const active = listReads.get(field);
+    if (active && (!force || active.force)) return active.promise;
+    if (active) cancelList(field);
+    const read = { controller: new AbortController(), force };
+    listReads.set(field, read);
+    read.promise = fetchList(field, force, read.controller.signal)
+      .catch(() => {}) // Offline: keep the last complete list.
+      .finally(() => { if (listReads.get(field) === read) listReads.delete(field); });
+    return read.promise;
+  }
+  async function fetchList(field, force, signal) {
+    const frame = ++frames[field];
+    const external = field === "ext";
+    const path = external ? "/api/external" : "/api/history";
+    const prev = external ? ext : hist;
+    const hash = external ? extHash : histHash;
+    const q = !force && hash && prev.length ? "?hash=" + encodeURIComponent(hash) : "";
+    const result = await api(path + q, { signal });
+    if (signal.aborted || frame !== frames[field]) return;
+    const others = await Promise.all(hubs.map(async (h) => {
+      const r = remote.get(h.key);
+      if (!r?.online) return [];
+      const es = r.es;
+      try {
+        const d = await api(path, { hub: h, signal });
+        if (signal.aborted || frame !== frames[field] || remote.get(h.key) !== r || es !== r.es || !r.online) return [];
+        return (d.sessions || []).map((e) => ({ ...e, id: tagged(e.id, h.key), hub: h.key }));
+      } catch { return prev.filter((x) => x.hub === h.key); }
+    }));
+    if (signal.aborted || frame !== frames[field]) return;
+    if (result.unchanged && !others.length) return;
+    const local = result.unchanged ? prev.filter((x) => !x.hub) : result.sessions || [];
+    const rows = local.concat(others.flat());
+    const nextHash = result.unchanged ? hash : result.hash || result.etag || "";
+    if (external) {
+      ext = rows;
+      extHash = nextHash;
+      if (view === "ext") renderExtHead();
+    } else {
+      hist = rows;
+      histHash = nextHash;
+      if (view === "collie") scheduleSuperRender();
+      if (view === "ext" && extCur?.startsWith("h:")) renderHistHead(extCur.slice(2));
+    }
+    renderSide();
+  }
   // workerHist: the ended session named name that a line at time at was
   // about: the first of that name to end after it.
   const workerHist = (name, at) => {
@@ -59,29 +77,6 @@
     }
     return best;
   };
-  async function loadHistory(force = false) {
-    if (!force && document.hidden && hist.length) return;
-    let changed = false;
-    try {
-      const q = !force && histHash && hist.length ? `?hash=${encodeURIComponent(histHash)}` : "";
-      const r = await api("/api/history" + q);
-      if (!r.unchanged) {
-        histHash = r.hash || r.etag || "";
-        hist = r.sessions || [];
-        changed = true;
-      }
-    } catch { return; }
-    if (hubs.length) {
-      const remoteHist = (await fromHubs("/api/history", "hist")).flat();
-      hist = hist.filter((x) => !x.hub).concat(remoteHist);
-      changed = true;
-    }
-    if (changed) {
-      renderSide();
-      if (view === "collie") scheduleSuperRender();
-      if (view === "ext" && extCur?.startsWith("h:")) renderHistHead(extCur.slice(2));
-    }
-  }
   const ago = (t) => {
     const s = (Date.now() - new Date(t)) / 1000;
     return s < 90 ? "刚刚" : s < 3600 ? Math.round(s / 60) + " 分钟前" : s < 86400 ? Math.round(s / 3600) + " 小时前" : Math.round(s / 86400) + " 天前";
@@ -230,6 +225,7 @@
         const matched = ext.find((x) => x.kind === "codex" && x.session === h.session && (x.machine || "") === (h.machine || ""));
         if (matched) {
           await api(`/api/history/${encodeURIComponent(h.id)}/delete`, { body: {} }).catch(() => {});
+          cancelList("hist");
           hist = hist.filter((x) => x.id !== h.id);
           histHash = "";
           renderHist();
@@ -254,6 +250,7 @@
     if (r.warning) toast(r.warning, "attn");
     await api(`/api/history/${encodeURIComponent(h.id)}/delete`, { body: {} }).catch(() => {});
     await api("/api/sessions/archive", { body: { kind: h.kind, machine: h.machine || "", session: h.session, hist_id: h.id, archived: false } }).catch(() => {});
+    cancelList("hist");
     hist = hist.filter((x) => x.id !== h.id);
     histHash = "";
     renderHist();
@@ -685,6 +682,7 @@
     addPendingThreadMsg($("#x-thread"), text);
     if (e.can_send && !(wantCustomRun && !e.live && e.can_take_over && e.kind !== "codex")) {
       const prevLive = e.live, prevStatus = e.status;
+      cancelList("ext");
       e.live = true;
       e.status = "working";
       renderExt();
@@ -719,6 +717,7 @@
     }
     if (r.warning) toast(r.warning, "attn");
     await api("/api/sessions/archive", { body: { kind: e.kind, machine: e.machine || "", session: e.session, ext_id: e.id, archived: false } }).catch(() => {});
+    cancelList("ext");
     ext = ext.filter((x) => x.id !== e.id);
     renderExt();
     location.hash = "#/p/" + encodeURIComponent(r.pane_id);
@@ -796,6 +795,7 @@
         if (!st.live || st.status !== "working") el._streaming = null;
         const cur = ext.find((x) => x.id === id);
         if (cur) {
+          cancelList("ext");
           cur.live = !!st.live;
           cur.status = st.status || "";
           if (typeof st.can_send === "boolean") cur.can_send = st.can_send;
@@ -1323,7 +1323,7 @@
           value: b.dataset.name || "",
           onSave: async (newName) => {
             await api(`/api/devices/${encodeURIComponent(id)}/rename`, { body: { name: newName } });
-            try { setLocalState(await api("/api/state")); renderSide(); renderTarget(true); } catch {}
+            try { await readSnapshot("state"); renderSide(); renderTarget(true); } catch {}
             loadDevices();
             toast(`已改名为「${newName}」`);
           },
@@ -1335,7 +1335,7 @@
         await api(`/api/devices/${encodeURIComponent(delId)}/delete`, { body: {} });
         if (sideMachine === delId) { sideMachine = "all"; store.set("sideMachine", "all"); }
         try {
-          setLocalState(await api("/api/state"));
+          await readSnapshot("state");
           await Promise.all([loadExternal(), loadHistory()]);
           renderSide();
           renderTarget(true);

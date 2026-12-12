@@ -124,6 +124,7 @@
     if (!r.hub) noteBuild(res.headers.get("X-Collie-Web"));
     let data = {};
     try { data = await res.json(); } catch {}
+    if (opts.signal?.aborted) throw opts.signal.reason;
     if (res.status === 401) {
       if (r.hub) throw Object.assign(new Error(`${r.hub.name} 不认这个浏览器了，在「设备」里重新添加它`), { status: 401, code: data?.code || "" });
       showLogin(); throw Object.assign(new Error("请重新登录后发送"), { status: 401, code: data?.code || "" });
@@ -315,6 +316,11 @@
 
   // ───────────────────────────── auth
   function showLogin() {
+    liveBooted = false;
+    resetSnapshots();
+    hubLoadSeq++;
+    for (const r of remote.values()) disconnectHub(r);
+    remote.clear();
     if (liveEvRetryTimer) { clearTimeout(liveEvRetryTimer); liveEvRetryTimer = 0; }
     if (liveEv) {
       const prev = liveEv;
@@ -397,29 +403,66 @@
     renderSide();
     if (view === "pane") renderHead();
   }
+  function disconnectHub(r) {
+    clearTimeout(r.gone);
+    clearTimeout(r.retry);
+    const es = r.es;
+    r.es = null;
+    es?.close();
+  }
   function connectHub(h) {
     let r = remote.get(h.key);
-    if (!r) { r = { state: tagState({}, h, false) }; remote.set(h.key, r); }
-    r.es?.close();
+    if (!r) {
+      r = { state: tagState({}, h, false), url: h.url, token: h.token };
+      remote.set(h.key, r);
+    }
+    disconnectHub(r);
     const es = r.es = openES("/api/events", h);
-    let gone;
+    const current = () => remote.get(h.key) === r && r.es === es;
+    // Carry the original deadline through retries so a sustained outage still goes grey.
+    const markOffline = () => {
+      if (!current()) return;
+      r.online = false;
+      r.state = tagState({ ...(r.raw || {}), agents: [], shells: [] }, h, false);
+      remoteChanged();
+    };
+    if (r.offlineAt && r.online) r.gone = setTimeout(markOffline, Math.max(0, r.offlineAt - Date.now()));
     es.addEventListener("state", (e) => {
-      clearTimeout(gone);
+      if (!current()) return;
+      clearTimeout(r.gone);
+      r.offlineAt = 0;
       r.online = true; r.raw = JSON.parse(e.data);
       r.state = tagState(r.raw, h, true);
       remoteChanged();
     });
     es.onerror = () => {
-      // A blip reconnects by itself; only a hub that stays away goes grey.
-      clearTimeout(gone);
-      gone = setTimeout(() => { r.online = false; r.state = tagState({ ...(r.raw || {}), agents: [], shells: [] }, h, false); remoteChanged(); }, 8000);
-      if (es.readyState === EventSource.CLOSED && r.es === es) setTimeout(() => { if (r.es === es) connectHub(h); }, 5000);
+      if (!current()) return;
+      if (!r.offlineAt) {
+        r.offlineAt = Date.now() + 8000;
+        r.gone = setTimeout(markOffline, 8000);
+      }
+      if (es.readyState === EventSource.CLOSED) {
+        clearTimeout(r.retry);
+        r.retry = setTimeout(() => { if (current()) connectHub(h); }, 5000);
+      }
     };
   }
+  let hubLoadSeq = 0;
   async function loadHubs() {
-    try { hubs = (await api("/api/hubs")).hubs || []; } catch { return; }
-    for (const [k, r] of remote) if (!hubs.some((h) => h.key === k)) { r.es?.close(); remote.delete(k); }
-    for (const h of hubs) if (!remote.get(h.key)?.es || remote.get(h.key).url !== h.url) { connectHub(h); remote.get(h.key).url = h.url; }
+    const seq = ++hubLoadSeq;
+    let next;
+    try { next = (await api("/api/hubs")).hubs || []; } catch { return; }
+    if (seq !== hubLoadSeq) return;
+    hubs = next;
+    for (const [k, r] of remote) {
+      if (hubs.some((h) => h.key === k && h.url === r.url && h.token === r.token)) continue;
+      disconnectHub(r);
+      remote.delete(k);
+      cancelLists();
+      ext = ext.filter((x) => x.hub !== k);
+      hist = hist.filter((x) => x.hub !== k);
+    }
+    for (const h of hubs) if (!remote.has(h.key)) connectHub(h);
     state = mergedState();
     renderSide();
   }
@@ -443,41 +486,40 @@
   let lastHiddenAt = 0;
   let lastSSERecoverAt = 0;
   let sseWatchdogTimer = 0;
-  let sseReconcileInFlight = null;
-
+  // A connection owns its requests. A newer REST read or SSE frame invalidates
+  // only its own domain, even when another snapshot is still on the wire.
+  const frames = { super: 0, state: 0, ext: 0, hist: 0 };
+  let generation = new AbortController();
+  function resetSnapshots() {
+    generation.abort();
+    generation = new AbortController();
+    cancelLists();
+  }
+  async function readSnapshot(domain) {
+    const frame = ++frames[domain];
+    const { signal } = generation;
+    const data = await api(domain === "super" ? "/api/super?workers=index" : "/api/state", { signal });
+    if (signal.aborted || frame !== frames[domain]) return false;
+    if (domain === "super") {
+      sup = normSup(data);
+      syncSuperRoleHighlight();
+    } else {
+      setLocalState(data);
+    }
+    return true;
+  }
+  async function refreshSnapshot(domain) {
+    if (!await readSnapshot(domain).catch(() => false) || isLoginVisible()) return;
+    if (domain === "state") notifyTransitions(state);
+    renderSide();
+    if (view === "pane") renderHead();
+    if (view === "collie") scheduleSuperRender();
+  }
   function reconcileLiveSnapshot() {
-    if (sseReconcileInFlight || !liveBooted || isLoginVisible()) return sseReconcileInFlight;
-    sseReconcileInFlight = (async () => {
-      try {
-        const [nextSup, nextState] = await Promise.all([
-          api("/api/super?workers=index").catch(() => null),
-          api("/api/state").catch(() => null),
-        ]);
-        if (isLoginVisible()) return;
-        let changed = false;
-        if (nextSup) {
-          sup = normSup(nextSup);
-          if (typeof syncSuperRoleHighlight === "function") syncSuperRoleHighlight();
-          changed = true;
-        }
-        if (nextState) {
-          localState = nextState;
-          const next = mergedState();
-          notifyTransitions(next);
-          state = next;
-          changed = true;
-        }
-        if (changed) {
-          renderSide();
-          if (view === "pane") renderHead();
-          if (view === "collie") scheduleSuperRender();
-        }
-        loadExternal();
-      } finally {
-        sseReconcileInFlight = null;
-      }
-    })();
-    return sseReconcileInFlight;
+    refreshSnapshot("super");
+    refreshSnapshot("state");
+    loadExternal();
+    loadHistory();
   }
 
   function recoverSSE(reason, { force = false } = {}) {
@@ -506,6 +548,7 @@
   }
 
   function connect() {
+    resetSnapshots();
     if (liveEvRetryTimer) { clearTimeout(liveEvRetryTimer); liveEvRetryTimer = 0; }
     if (liveEv) {
       const prev = liveEv;
@@ -521,6 +564,7 @@
     ev.addEventListener("ping", () => { touchSSE(); });
     ev.addEventListener("super", (e) => {
       if (!touchSSE()) return;
+      frames.super++;
       sup = normSup(JSON.parse(e.data));
       renderSide();
       if (view === "collie") {
@@ -531,6 +575,7 @@
     });
     ev.addEventListener("state", (e) => {
       if (!touchSSE()) return;
+      frames.state++;
       localState = JSON.parse(e.data);
       const next = mergedState();
       notifyTransitions(next);
@@ -567,20 +612,22 @@
 
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
+      cancelLists();
       lastHiddenAt = Date.now();
       return;
     }
     const now = Date.now();
     const hiddenMs = lastHiddenAt > 0 ? (now - lastHiddenAt) : 0;
     lastHiddenAt = 0;
-    loadExternal();
     if (!liveBooted || isLoginVisible()) return;
     const quietMs = lastSSEActivityAt > 0 ? (now - lastSSEActivityAt) : 0;
     const evNotOpen = !liveEv || liveEv.readyState !== esOpenState();
     const evStale = evNotOpen || hiddenMs >= SSE_FOCUS_STALE_MS || quietMs >= SSE_FOCUS_STALE_MS;
     if (evStale) {
-      recoverSSE("visible");
+      if (recoverSSE("visible")) return;
     }
+    loadExternal();
+    loadHistory();
   });
   addEventListener("pageshow", (e) => {
     if (!liveBooted || isLoginVisible()) return;

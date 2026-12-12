@@ -102,7 +102,7 @@
       else toast("模型与思考强度已更新");
       const oldMsgs = threadCache.get("p:" + v.pane_id);
       if (oldMsgs && r.pane_id) keepThread("p:" + r.pane_id, oldMsgs);
-      try { setLocalState(await api("/api/state")); renderSide(); } catch {}
+      try { await readSnapshot("state"); renderSide(); } catch {}
       if (r.pane_id && r.pane_id !== current) {
         location.hash = "#/p/" + encodeURIComponent(r.pane_id);
       } else {

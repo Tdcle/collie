@@ -862,6 +862,21 @@ async function runSSERecoveryTests() {
   if (!es2.closed || esList.length !== 4) {
     throw new Error(`Expected visibilitychange after 25s background to recycle stale SSE, got count=${esList.length}`);
   }
+  // A slow reconciliation must not rewind an intervening stream frame.
+  const originalFetch = ctx.fetch;
+  let release;
+  ctx.fetch = (u, opts) => String(u).includes("/api/super?")
+    ? new Promise((resolve) => { release = () => resolve(originalFetch(u, opts)); })
+    : originalFetch(u, opts);
+  nowMs += 5000;
+  fireWin("online");
+  esList.at(-1).emit("super", JSON.stringify({ ...superSnapshot, entries: [
+    ...superSnapshot.entries, { id: "e4", role: "collie", text: "新帧不回退", at: isoAt() },
+  ] }));
+  release();
+  await new Promise((r) => setTimeout(r, 30));
+  assert(threadEl._children.some((c) => c.outerHTML.includes("新帧不回退")));
+
 }
 
 await runSSERecoveryTests();

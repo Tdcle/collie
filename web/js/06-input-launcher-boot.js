@@ -664,7 +664,7 @@
     let v = find(current);
     if (!v) {
       // The page may be behind (e.g. the hub restarted); look again before giving up.
-      try { setLocalState(await api("/api/state")); renderSide(); } catch {}
+      try { await readSnapshot("state"); renderSide(); } catch {}
       v = find(current) || { pane_id: current, is_agent: false };
     }
     if (!text.trim()) { sendKeys(["enter"]); return; }
@@ -743,7 +743,7 @@
   }
 
   async function refreshSessionMeta() {
-    try { setLocalState(await api("/api/state")); } catch {}
+    try { await readSnapshot("state"); } catch {}
     renderSide();
     if (view === "pane") renderHead();
     if (view === "ext") renderExtHead();
@@ -809,8 +809,8 @@
       ext_id: target.ext_id || "", hist_id: target.hist_id || "",
       kind: target.kind || "", machine: target.machine || "", session: target.session || "",
     } });
-    if (target.ext_id) ext = ext.filter((x) => x.id !== target.ext_id);
-    if (target.hist_id) { hist = hist.filter((x) => x.id !== target.hist_id); histHash = ""; }
+    if (target.ext_id) { cancelList("ext"); ext = ext.filter((x) => x.id !== target.ext_id); }
+    if (target.hist_id) { cancelList("hist"); hist = hist.filter((x) => x.id !== target.hist_id); histHash = ""; }
     await refreshSessionMeta();
     if (target.activeNow) location.hash = "#/collie";
     toast("已删除会话");
@@ -1717,9 +1717,9 @@
       history.replaceState(null, "", location.pathname + location.hash);
     }
     try { await api("/api/session"); } catch { return; }
-    try { sup = normSup(await api("/api/super?workers=index")); } catch {}
+    try { await readSnapshot("super"); } catch {}
     restoreSuperDraft?.();
-    try { setLocalState(await api("/api/state")); } catch {}
+    try { await readSnapshot("state"); } catch {}
     await loadHubs();
     $("#login").hidden = true;
     $("#app").hidden = false;
