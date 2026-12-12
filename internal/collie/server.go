@@ -27,14 +27,14 @@ import (
 
 type Server struct {
 	engines *EngineManager
-	seen  seenPanes // panes you have opened here since they finished
-	herdr *Herdr
-	token string
-	home  string
-	web   fs.FS
-	sup   *Super
-	auths *Auth // hub only: paired devices and computers
-	node  bool  // serving the node API inside a tunnel (no auth, no super)
+	seen    seenPanes // panes you have opened here since they finished
+	herdr   *Herdr
+	token   string
+	home    string
+	web     fs.FS
+	sup     *Super
+	auths   *Auth // hub only: paired devices and computers
+	node    bool  // serving the node API inside a tunnel (no auth, no super)
 
 	receipts *sql.DB // durable claims on this hub or node
 
@@ -224,6 +224,18 @@ func (s *Server) auth(h http.Handler) http.Handler {
 		if !ownerIdentity(master, d) && (d.Kind != "machine" || !s.machineAllowed(r, d)) {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "credential does not permit this operation"})
 			return
+		}
+		if d != nil && r.Method == http.MethodGet {
+			life := s.auths.credentialContext(d.Hash)
+			if life == nil {
+				writeJSON(w, 401, map[string]string{"error": "unauthorized"})
+				return
+			}
+			ctx, cancel := context.WithCancel(r.Context())
+			defer cancel()
+			stop := context.AfterFunc(life, cancel)
+			defer stop()
+			r = r.WithContext(ctx)
 		}
 		if !s.node {
 			// Which web app the hub serves: an open page that sees it change offers to reload.

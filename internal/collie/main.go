@@ -130,7 +130,15 @@ func serve() {
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
-		<-ctx.Done()
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for ctx.Err() == nil {
+			select {
+			case <-ticker.C:
+				srv.auths.save()
+			case <-ctx.Done():
+			}
+		}
 		srv.auths.save()
 		sc, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()

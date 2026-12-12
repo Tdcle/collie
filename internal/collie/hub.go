@@ -11,6 +11,7 @@ import (
 	"encoding/base32"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -216,11 +217,15 @@ type Auth struct {
 	db     *sql.DB
 	master string
 
-	mu      sync.Mutex
-	devices map[string]*Device // by hash
-	codes   map[string]pairCode
-	hubName string
-	dirty   bool
+	writer    sync.Mutex // always before mu when both are needed
+	revision  uint64
+	sessions  map[string]context.CancelFunc
+	lifetimes map[string]context.Context
+	mu        sync.Mutex
+	devices   map[string]*Device // by hash
+	codes     map[string]pairCode
+	hubName   string
+	dirty     bool
 }
 
 func newAuth(db *sql.DB, master string) *Auth {
@@ -243,28 +248,34 @@ func (a *Auth) HubName() string {
 	return a.hubName
 }
 
-func (a *Auth) setHubName(name string) {
+func (a *Auth) setHubName(name string) error {
+	a.writer.Lock()
+	defer a.writer.Unlock()
+	if _, err := a.db.Exec(`INSERT INTO kv(k,v) VALUES('hub_name',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, name); err != nil {
+		return err
+	}
 	a.mu.Lock()
 	a.hubName = name
 	a.mu.Unlock()
-	if _, err := a.db.Exec(`INSERT INTO kv(k,v) VALUES('hub_name',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, name); err != nil {
-		log.Printf("save hub_name: %v", err)
-	}
+	return nil
 }
 
-func (a *Auth) rename(id, name string) *Device {
+func (a *Auth) rename(id, name string) (*Device, error) {
+	a.writer.Lock()
+	defer a.writer.Unlock()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for _, d := range a.devices {
+	for h, d := range a.devices {
 		if d.ID == id {
-			d.Name = name
-			d.Renamed = true
-			a.dirty = true
 			cp := *d
-			return &cp
+			cp.Name, cp.Renamed = name, true
+			if err := a.replaceLocked(h, cp); err != nil {
+				return nil, err
+			}
+			return &cp, nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func hashToken(t string) string { h := sha256.Sum256([]byte(t)); return hex.EncodeToString(h[:]) }
@@ -289,9 +300,39 @@ func (a *Auth) who(token string) (master bool, d *Device) {
 	d = a.devices[hashToken(token)]
 	if d != nil && time.Since(d.LastSeen) > time.Minute {
 		d.LastSeen = time.Now()
-		a.dirty = true
+		a.markDirtyLocked()
 	}
-	return false, d
+	if d == nil {
+		return false, nil
+	}
+	cp := *d
+	cp.Hash = hashToken(token)
+	return false, &cp
+}
+
+// Bind long-lived streams to the credential, including across token rotation.
+func (a *Auth) credentialContext(hash string) context.Context {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.devices[hash] == nil {
+		return nil
+	}
+	if a.lifetimes == nil {
+		a.lifetimes = make(map[string]context.Context)
+		a.sessions = make(map[string]context.CancelFunc)
+	}
+	if a.lifetimes[hash] == nil {
+		a.lifetimes[hash], a.sessions[hash] = context.WithCancel(context.Background())
+	}
+	return a.lifetimes[hash]
+}
+
+func (a *Auth) cancelLocked(hash string) {
+	if cancel := a.sessions[hash]; cancel != nil {
+		cancel()
+		delete(a.sessions, hash)
+		delete(a.lifetimes, hash)
+	}
 }
 
 func (a *Auth) newCode(kind string) (string, time.Time) {
@@ -358,6 +399,8 @@ func sameMachineIdentity(d *Device, name, osName, hostname, home string) bool {
 // Re-pairing an already-registered physical machine rotates its token in-place
 // and preserves its ID, custom display name, and projects instead of creating a duplicate.
 func (a *Auth) redeem(code, kind, name, osName, hostname, home string) (*Device, string, bool, error) {
+	a.writer.Lock()
+	defer a.writer.Unlock()
 	code = strings.ToUpper(strings.TrimSpace(code))
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -368,7 +411,6 @@ func (a *Auth) redeem(code, kind, name, osName, hostname, home string) (*Device,
 	if p.kind != kind {
 		return nil, "", false, fmt.Errorf("这个配对码不是给%s用的", map[string]string{"browser": "手机或浏览器", "machine": "电脑"}[kind])
 	}
-	delete(a.codes, code)
 	token := randomToken()
 	newHash := hashToken(token)
 	now := time.Now()
@@ -376,7 +418,8 @@ func (a *Auth) redeem(code, kind, name, osName, hostname, home string) (*Device,
 	if kind == "machine" {
 		for oldHash, existing := range a.devices {
 			if sameMachineIdentity(existing, name, osName, hostname, home) {
-				delete(a.devices, oldHash)
+				cp := *existing
+				existing = &cp
 				existing.Hash = newHash
 				existing.LastSeen = now
 				if osName != "" {
@@ -391,9 +434,10 @@ func (a *Auth) redeem(code, kind, name, osName, hostname, home string) (*Device,
 				if !existing.Renamed && name != "" {
 					existing.Name = name
 				}
-				a.devices[newHash] = existing
-				a.dirty = true
-				cp := *existing
+				if err := a.replaceLocked(oldHash, cp); err != nil {
+					return nil, "", false, err
+				}
+				delete(a.codes, code)
 				return &cp, token, true, nil
 			}
 		}
@@ -414,8 +458,10 @@ func (a *Auth) redeem(code, kind, name, osName, hostname, home string) (*Device,
 		CreatedAt: now,
 		LastSeen:  now,
 	}
-	a.devices[d.Hash] = d
-	a.dirty = true
+	if err := a.replaceLocked("", *d); err != nil {
+		return nil, "", false, err
+	}
+	delete(a.codes, code)
 	cp := *d
 	return &cp, token, false, nil
 }
@@ -446,35 +492,86 @@ func (a *Auth) list() []Device {
 	return out
 }
 
-func (a *Auth) remove(id string) *Device {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+var errDeviceStore = errors.New("设备状态保存失败，请重试")
+
+func (a *Auth) markDirtyLocked() { a.revision++; a.dirty = true }
+
+func (a *Auth) snapshotLocked(exclude string) ([]Device, uint64) {
+	list := make([]Device, 0, len(a.devices))
 	for h, d := range a.devices {
-		if d.ID == id {
-			delete(a.devices, h)
-			a.dirty = true
-			return d
+		if h != exclude {
+			cp := *d
+			cp.Hash = h
+			list = append(list, cp)
 		}
+	}
+	return list, a.revision
+}
+
+func (a *Auth) writeDevices(list []Device) error {
+	b, err := json.Marshal(list)
+	if err == nil {
+		_, err = a.db.Exec(`INSERT INTO kv(k,v) VALUES('devices',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, string(b))
+	}
+	if err != nil {
+		log.Printf("save devices: %v", err)
+		return errDeviceStore
 	}
 	return nil
 }
 
-func (a *Auth) save() {
+// Both locks held. Never publish a new credential before its commit.
+func (a *Auth) replaceLocked(old string, next Device) error {
+	list, _ := a.snapshotLocked(old)
+	if err := a.writeDevices(append(list, next)); err != nil {
+		return err
+	}
+	if old != next.Hash {
+		a.cancelLocked(old)
+	}
+	delete(a.devices, old)
+	a.devices[next.Hash] = &next
+	a.revision++
+	a.dirty = false
+	return nil
+}
+
+// Revoke before waiting for a pending writer. A failed write keeps the
+// revocation in memory and the periodic writer will retry.
+func (a *Auth) remove(id string) (*Device, error) {
+	a.mu.Lock()
+	for h, d := range a.devices {
+		if d.ID == id {
+			a.cancelLocked(h)
+			delete(a.devices, h)
+			a.markDirtyLocked()
+			a.mu.Unlock()
+			return d, a.save()
+		}
+	}
+	a.mu.Unlock()
+	return nil, nil
+}
+
+func (a *Auth) save() error {
+	a.writer.Lock()
+	defer a.writer.Unlock()
 	a.mu.Lock()
 	if !a.dirty {
 		a.mu.Unlock()
-		return
+		return nil
 	}
-	list := make([]*Device, 0, len(a.devices))
-	for _, d := range a.devices {
-		list = append(list, d)
-	}
-	a.dirty = false
+	list, rev := a.snapshotLocked("")
 	a.mu.Unlock()
-	b, _ := json.Marshal(list)
-	if _, err := a.db.Exec(`INSERT INTO kv(k,v) VALUES('devices',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, string(b)); err != nil {
-		log.Printf("save devices: %v", err)
+	if err := a.writeDevices(list); err != nil {
+		return err
 	}
+	a.mu.Lock()
+	if a.revision == rev {
+		a.dirty = false
+	}
+	a.mu.Unlock()
+	return nil
 }
 
 // ---------------------------------------------------------------- addresses
@@ -496,7 +593,7 @@ func (a *Auth) noteMachineMeta(id, osName, home, hostname string) {
 		}
 	}
 	if changed {
-		a.dirty = true
+		a.markDirtyLocked()
 	}
 	a.mu.Unlock()
 	if changed {
@@ -689,6 +786,10 @@ func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
 	}
 	d, token, rebound, err := s.auths.redeem(body.Code, string(body.Kind), name, strings.TrimSpace(body.OS), strings.TrimSpace(body.Hostname), strings.TrimSpace(body.Home))
 	if err != nil {
+		if errors.Is(err, errDeviceStore) {
+			writeJSON(w, 503, map[string]string{"error": err.Error()})
+			return
+		}
 		time.Sleep(500 * time.Millisecond)
 		writeJSON(w, 401, map[string]any{"error": err.Error()})
 		return
@@ -696,7 +797,7 @@ func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
 	if rebound && d.Kind == "machine" && s.herdr != nil {
 		s.herdr.detach(d.ID, nil)
 	}
-	go s.auths.save()
+
 	if d.Kind == "browser" && !body.WantToken {
 		setTokenCookie(w, r, token)
 		writeJSON(w, 200, map[string]any{"ok": true, "id": d.ID, "name": d.Name})
@@ -781,12 +882,19 @@ func (s *Server) renameDevice(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("id")
 	if id == "hub" {
-		s.auths.setHubName(name)
+		if err := s.auths.setHubName(name); err != nil {
+			writeJSON(w, 503, map[string]string{"error": errDeviceStore.Error()})
+			return
+		}
 		s.herdr.RenameMachine("hub", name)
 		writeJSON(w, 200, map[string]any{"ok": true, "name": name})
 		return
 	}
-	d := s.auths.rename(id, name)
+	d, err := s.auths.rename(id, name)
+	if err != nil {
+		writeJSON(w, 503, map[string]string{"error": err.Error()})
+		return
+	}
 	if d == nil {
 		writeJSON(w, 404, map[string]any{"error": "找不到这台设备"})
 		return
@@ -794,12 +902,19 @@ func (s *Server) renameDevice(w http.ResponseWriter, r *http.Request) {
 	if d.Kind == "machine" {
 		s.herdr.RenameMachine(d.ID, name)
 	}
-	go s.auths.save()
+
 	writeJSON(w, 200, map[string]any{"ok": true, "name": name})
 }
 
 func (s *Server) deleteDevice(w http.ResponseWriter, r *http.Request) {
-	d := s.auths.remove(r.PathValue("id"))
+	d, err := s.auths.remove(r.PathValue("id"))
+	if err != nil {
+		if d.Kind == "machine" {
+			s.herdr.detach(d.ID, nil)
+		}
+		writeJSON(w, 503, map[string]string{"error": err.Error()})
+		return
+	}
 	if d == nil {
 		writeJSON(w, 404, map[string]any{"error": "not found"})
 		return
@@ -807,7 +922,7 @@ func (s *Server) deleteDevice(w http.ResponseWriter, r *http.Request) {
 	if d.Kind == "machine" {
 		s.purgeMachineData(d.ID)
 	}
-	go s.auths.save()
+
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -872,6 +987,11 @@ func (s *Server) nodeConnect(w http.ResponseWriter, r *http.Request) {
 		s.auths.noteMachineMeta(d.ID, m.OS, m.Home, strings.TrimSpace(r.Header.Get("X-Collie-Hostname")))
 	}
 	s.herdr.attach(m)
+	if _, current := s.identity(r); current == nil || current.Hash != d.Hash {
+		s.herdr.detach(m.ID, m)
+		sess.Close()
+		return
+	}
 	if s.sup != nil {
 		go s.sup.onNodeConnected(m.ID)
 	}
