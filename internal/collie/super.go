@@ -153,6 +153,10 @@ func newSuper(s *Server, dir string) (*Super, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := sp.scanMissingBindings(); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return sp, nil
 }
 

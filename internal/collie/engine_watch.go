@@ -1,0 +1,283 @@
+package collie
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"time"
+)
+
+// The event cursor and boundary marker share the ledger transaction. Probe
+// time is separate: a responsive engine can still be making no progress.
+const watchSchema = `
+CREATE TABLE IF NOT EXISTS engine_turn_watch(
+ attempt_id TEXT NOT NULL, turn_id TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0,
+ started_at INTEGER NOT NULL, event_at INTEGER NOT NULL DEFAULT 0, probe_at INTEGER NOT NULL DEFAULT 0,
+ report_at INTEGER NOT NULL DEFAULT 0, checked_at INTEGER NOT NULL DEFAULT 0,
+ phase TEXT NOT NULL DEFAULT 'active', tool INTEGER NOT NULL DEFAULT 0,
+ fresh INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(attempt_id,turn_id)
+);
+CREATE TRIGGER IF NOT EXISTS watch_end_attempt AFTER UPDATE OF ended_at ON task_attempts
+ WHEN NEW.ended_at>0 BEGIN
+ UPDATE task_outbox SET status='cancelled' WHERE attempt_id=NEW.attempt_id AND status='pending' AND event_kind='attempt_attention';
+END;
+CREATE TRIGGER IF NOT EXISTS watch_formal_report AFTER INSERT ON task_events
+ WHEN NEW.audit_only=0 AND NEW.kind IN ('report_result','report_progress') BEGIN
+ UPDATE engine_turn_watch SET report_at=NEW.created_at
+ WHERE rowid=(SELECT rowid FROM engine_turn_watch WHERE attempt_id=NEW.attempt_id ORDER BY seq DESC,rowid DESC LIMIT 1);
+
+END;
+`
+
+type turnActivity struct {
+	seq  uint64
+	tool *bool
+}
+
+// Collapse high-volume delta pages before writing the per-turn watermarks.
+func (m *ledgerMutation) recordActivity(w Worker, turns map[string]turnActivity) error {
+	for id, a := range turns {
+		_, err := m.tx.Exec(`INSERT INTO engine_turn_watch(attempt_id,turn_id,seq,started_at,event_at,tool,report_at)
+ VALUES(?1,?2,?3,?4,?4,coalesce(?5,0),coalesce((SELECT max(created_at) FROM task_events WHERE attempt_id=?1 AND audit_only=0 AND kind IN ('report_progress','report_result') AND seq>coalesce((SELECT report_seq FROM engine_deliveries WHERE attempt_id=?1 AND after_seq<?3 ORDER BY after_seq DESC,rowid DESC LIMIT 1),0)),0))
+ ON CONFLICT(attempt_id,turn_id) DO UPDATE SET seq=excluded.seq,event_at=excluded.event_at,
+ tool=coalesce(?5,tool),report_at=max(report_at,excluded.report_at)
+ WHERE excluded.seq>=seq`, w.AttemptID, id, a.seq, m.now, a.tool)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *ledgerMutation) emptyBoundary(w Worker, v *TurnCompleted) error {
+	if w.Stopped {
+		return nil
+	}
+	_, err := m.tx.Exec(`INSERT INTO engine_turn_watch(attempt_id,turn_id,seq,started_at,phase)
+ VALUES(?,?,?,?,'empty') ON CONFLICT(attempt_id,turn_id) DO UPDATE SET phase='empty',fresh=0,seq=excluded.seq`, w.AttemptID, v.TurnID, v.Sequence, m.now)
+	return err
+}
+
+type turnWatch struct {
+	turn, phase                            string
+	seq                                    uint64
+	started, event, probe, report, checked int64
+	tool, blocked, result, progress        bool
+	fresh                                  int
+}
+
+func (sp *Super) watchEngineLocked(w *Worker, snap *SessionSnapshot, now time.Time) error {
+	if w.Stopped || w.Ended || w.AttemptID == "" {
+		return nil
+	}
+	ms := now.UnixMilli()
+	if snap != nil {
+		if snap.SessionRef != w.engineRef() || snap.Closed {
+			return nil
+		}
+		if active := snap.ActiveTurn; active != nil {
+			if active.SessionRef != w.engineRef() {
+				return nil
+			}
+			if _, err := sp.db.Exec(`INSERT INTO engine_turn_watch(attempt_id,turn_id,started_at,seq)
+ VALUES(?,?,?,?) ON CONFLICT DO NOTHING`, w.AttemptID, active.TurnID, ms, snap.Sequence); err != nil {
+				return err
+			}
+		}
+	}
+	var a turnWatch
+	err := sp.db.QueryRow(`SELECT turn_id,phase,seq,started_at,event_at,probe_at,report_at,checked_at,tool,fresh,
+ EXISTS(SELECT 1 FROM task_requests WHERE attempt_id=?1 AND status='open'),
+ EXISTS(SELECT 1 FROM task_events WHERE attempt_id=?1 AND audit_only=0 AND kind='report_result'),
+ EXISTS(SELECT 1 FROM task_events WHERE attempt_id=?1 AND audit_only=0 AND kind='report_progress'
+ AND seq>coalesce((SELECT report_seq FROM engine_deliveries WHERE attempt_id=?1 AND after_seq<watch.seq ORDER BY after_seq DESC,rowid DESC LIMIT 1),0))
+ FROM engine_turn_watch watch JOIN tasks t ON t.latest_attempt_id=watch.attempt_id
+ WHERE watch.attempt_id=?1 AND t.schedule_state NOT IN ('terminal','queued')
+ ORDER BY seq DESC,watch.rowid DESC LIMIT 1`, w.AttemptID).Scan(&a.turn, &a.phase, &a.seq, &a.started, &a.event, &a.probe, &a.report, &a.checked, &a.tool, &a.fresh, &a.blocked, &a.result, &a.progress)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil || a.result {
+		return err
+	}
+	last := max(a.event, a.started)
+	if snap != nil {
+		if snap.Sequence < a.seq {
+			return nil
+		}
+		a.blocked = a.blocked || len(snap.Pending) > 0
+		switch a.phase {
+		case "empty":
+			// Only later, caught-up snapshots count. A subsequent turn supersedes this boundary.
+			if snap.ActiveTurn != nil || snap.Sequence != a.seq || a.blocked || ms <= max(a.event, a.probe) {
+				if ms > a.probe {
+					_, err = sp.db.Exec("UPDATE engine_turn_watch SET probe_at=?,fresh=0 WHERE attempt_id=? AND turn_id=?", ms, w.AttemptID, a.turn)
+				}
+				return err
+			}
+			a.fresh = min(2, a.fresh+1)
+		case "active":
+			if snap.ActiveTurn == nil || snap.ActiveTurn.TurnID != a.turn {
+				return nil
+			}
+		}
+		if ms-last >= 120000 && a.checked < last {
+			a.checked = ms
+		}
+		if _, err = sp.db.Exec(`UPDATE engine_turn_watch SET probe_at=?,checked_at=?,fresh=? WHERE attempt_id=? AND turn_id=?`, ms, a.checked, a.fresh, w.AttemptID, a.turn); err != nil {
+			return err
+		}
+	}
+	if snap != nil && snap.Sequence > a.seq {
+		// The server has advanced beyond the drained event page.
+		return nil
+	}
+	if a.phase == "empty" {
+		if snap == nil || a.fresh < 2 || a.blocked {
+			return nil
+		}
+		reason := "已完成但没有正式结论"
+		if a.progress {
+			reason = "只收到进度，未收到正式结论"
+		}
+		return sp.attentionLocked(*w, a.turn, "empty", reason+"，请核对结果")
+	}
+	if ms-last < 120000 {
+		return nil
+	}
+	// A normal events+snapshot poll is already a probe. Failed probes never
+	// advance probe_at or authorize a retry, interrupt, or model change.
+	if a.checked < last || (snap == nil && ms-a.checked >= 120000) {
+		if _, err = sp.db.Exec("UPDATE engine_turn_watch SET checked_at=? WHERE attempt_id=? AND turn_id=?", ms, w.AttemptID, a.turn); err != nil {
+			return err
+		}
+		if a.checked < last {
+			return nil
+		}
+	}
+	if ms-max(last, a.report) < 600000 {
+		return nil
+	}
+	reason := "活动轮无新事件"
+	switch {
+	case snap == nil:
+		reason = "节点离线或探测失败"
+	case a.blocked:
+		reason = "任务阻塞，等待答复"
+	case a.tool:
+		reason = "工具仍在运行"
+	}
+	return sp.attentionLocked(*w, a.turn, "silent", reason+"，10 分钟未见新进展，任务未中止")
+}
+
+// Event reads may fail independently from the snapshot RPC. Once a turn
+// has been quiet for two minutes, also try the snapshot directly, with
+// a short budget and no control-plane operation.
+func (sp *Super) probeQuiet(ctx context.Context, w Worker) *SessionSnapshot {
+	var due bool
+	now := time.Now().UnixMilli()
+	err := sp.db.QueryRow(`SELECT phase='active' AND max(started_at,event_at,checked_at,probe_at)<=?
+ FROM engine_turn_watch WHERE attempt_id=? ORDER BY seq DESC,rowid DESC LIMIT 1`, now-120000, w.AttemptID).Scan(&due)
+	if err != nil || !due || ctx.Err() != nil {
+		return nil
+	}
+	probe, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var snap SessionSnapshot
+	err = sp.s.engineCall(probe, w, "snapshot", "", nil, &snap, nil)
+	if err != nil || snap.SessionRef != w.engineRef() {
+		return nil
+	}
+	return &snap
+}
+
+func (sp *Super) watchUnavailable(w Worker, snap *SessionSnapshot) {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	cur := sp.st.Workers[w.Name]
+	if cur != nil && cur.AttemptID == w.AttemptID && cur.engineRef() == w.engineRef() {
+		if err := sp.watchEngineLocked(cur, snap, time.Now()); err != nil {
+			log.Printf("engine watch: %v", err)
+		}
+	}
+}
+
+// Store the audit, human notice and router wake together. The stable key
+// survives both repeated polling and a restart before the next Super flush.
+func (sp *Super) attentionLocked(w Worker, turn, code, reason string) error {
+	key := "attention/" + hashToken(w.AttemptID+"\x00"+turn+"\x00"+code)
+	var sent bool
+	if err := sp.db.QueryRow("SELECT EXISTS(SELECT 1 FROM task_events WHERE scope_key=?)", key).Scan(&sent); err != nil || sent {
+		return err
+	}
+	tx, err := sp.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	summary := fmt.Sprintf("%s 待核：%s（任务 %s）", w.Name, reason, w.TaskID)
+	now := time.Now()
+	raw, _ := json.Marshal(map[string]string{"summary": summary, "turn_id": turn, "code": code})
+	res, err := tx.Exec(`INSERT INTO task_events(scope_key,event_id,task_id,attempt_id,request_id,seq,kind,audit_only,payload_json,created_at)
+ SELECT ?1,?1,task_id,?2,'',0,'attempt_attention',1,?3,?4 FROM tasks WHERE task_id=?5 AND latest_attempt_id=?2 AND schedule_state NOT IN ('terminal','queued')
+ ON CONFLICT(scope_key) DO NOTHING`, key, w.AttemptID, string(raw), now.UnixMilli(), w.TaskID)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	if _, err = tx.Exec(`INSERT INTO task_outbox(outbox_id,task_id,attempt_id,request_id,thread_id,event_kind,payload_json,status,created_at)
+ VALUES(?,?,?,'',?,'attempt_attention',?,'pending',?)`, key, w.TaskID, w.AttemptID, w.Thread, string(raw), now.UnixMilli()); err != nil {
+		return err
+	}
+	seq := sp.st.Seq + 1
+	e := &Entry{ID: fmt.Sprintf("e%d", seq), Role: "event", Thread: w.Thread, Text: summary, At: now, Ref: w.Name, Tone: "blocked"}
+	data, _ := json.Marshal(e)
+	if _, err = tx.Exec("INSERT INTO entries(id,n,at,thread,data) VALUES(?,?,?,?,?)", e.ID, seq, now.Unix(), e.Thread, string(data)); err != nil {
+		return err
+	}
+	if _, err = tx.Exec("INSERT INTO kv(k,v) VALUES('seq',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", seq); err != nil {
+		return err
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	sp.st.Seq = seq
+	sp.st.Entries = append(sp.st.Entries, e)
+	sp.queueNotifyEntryLocked(e.ID, e.Role, e.Text, e.Tone, nil, false)
+	sp.wakeSubscribersLocked()
+	return nil
+}
+
+func (sp *Super) scanMissingBindings() error {
+	rows, err := sp.db.Query(`SELECT a.worker_name,a.attempt_id,a.task_id,t.thread_id FROM task_attempts a
+ JOIN tasks t ON t.latest_attempt_id=a.attempt_id AND a.task_id=t.task_id
+ WHERE a.status='starting' AND a.ended_at=0 AND t.schedule_state NOT IN ('terminal','queued')`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var missing []Worker
+	for rows.Next() {
+		var w Worker
+		if err = rows.Scan(&w.Name, &w.AttemptID, &w.TaskID, &w.Thread); err != nil {
+			return err
+		}
+		if bound := sp.st.Workers[w.Name]; bound == nil || bound.AttemptID != w.AttemptID {
+			missing = append(missing, w)
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	for _, w := range missing {
+		if err = sp.attentionLocked(w, "", "binding", "启动记录缺少 Worker 绑定，请核对原请求，勿重复派单"); err != nil {
+			return err
+		}
+	}
+	return nil
+}

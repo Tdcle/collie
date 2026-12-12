@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-const engineLedgerSchema = `
+const engineLedgerSchema = watchSchema + `
 CREATE TABLE IF NOT EXISTS engine_events(
  machine TEXT NOT NULL,attempt_id TEXT NOT NULL,handle_id TEXT NOT NULL,epoch INTEGER NOT NULL,seq INTEGER NOT NULL,
  cursor INTEGER NOT NULL,event BLOB NOT NULL,
@@ -40,6 +40,7 @@ func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap Sess
 	if err != nil {
 		return "", err
 	}
+	turns := map[string]turnActivity{}
 	var fatal *Fault
 	var report string
 	changed := false
@@ -62,6 +63,15 @@ func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap Sess
 		}
 		if n == 0 {
 			continue
+		}
+		if _, ready := e.(*Ready); !ready {
+			a := turns[h.TurnID]
+			a.seq = h.Sequence
+			if tool, ok := e.(*ToolActivity); ok {
+				running := tool.Phase != "completed" && tool.Phase != "failed"
+				a.tool = &running
+			}
+			turns[h.TurnID] = a
 		}
 		switch v := e.(type) {
 		case *Ready:
@@ -122,6 +132,9 @@ func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap Sess
 			return "", err
 		}
 	}
+	if err := m.recordActivity(w, turns); err != nil {
+		return "", err
+	}
 	return report, tx.Commit()
 }
 
@@ -148,7 +161,10 @@ func (m *ledgerMutation) completeEngineTurn(w Worker, v *TurnCompleted) (string,
 		// A formal result already made currentAttempt false.
 		return "", m.failEngineAttempt(w, turnIncident(v))
 	case "completed":
-		if v.TurnID == "" || strings.TrimSpace(v.FinalText) == "" {
+		if strings.TrimSpace(v.FinalText) == "" {
+			return "", m.emptyBoundary(w, v)
+		}
+		if v.TurnID == "" {
 			return "", nil
 		}
 	default:

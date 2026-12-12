@@ -89,6 +89,7 @@ func (sp *Super) pollEngines(ctx context.Context) {
 		}
 		if w.Machine != "" {
 			if _, err := sp.s.herdr.machine(w.Machine); err != nil {
+				sp.watchUnavailable(w, nil)
 				continue
 			}
 		}
@@ -96,6 +97,11 @@ func (sp *Super) pollEngines(ctx context.Context) {
 		err := sp.pollEngine(c, w)
 		cancel()
 		if err != nil && ctx.Err() == nil {
+			// Keep a separate budget for an overdue snapshot, even when
+			// fetching events consumed the entire per-worker deadline.
+			if !w.LaunchPending {
+				sp.watchUnavailable(w, sp.probeQuiet(ctx, w))
+			}
 			log.Printf("engine %s: %v", w.Name, err)
 		}
 	}
@@ -142,6 +148,9 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 	}
 	cur.missedSnapshots = 0
 	err := sp.consumeEnginePageLocked(cur, page, snap, false)
+	if err == nil && !page.Done && (snap.ActiveTurn != nil || len(page.Records) == 0) {
+		err = sp.watchEngineLocked(cur, &snap, time.Now())
+	}
 	var list []*Trigger
 	if err == nil {
 		var card string
@@ -262,16 +271,17 @@ func (sp *Super) engineUnavailable(w Worker, page EngineEventPage, err error) er
 		return err
 	}
 	var he *engineHTTPError
-	if !errors.As(err, &he) || he.status != 404 {
-		cur.missedSnapshots = 0
-		return err
-	}
+
 	// A handle can disappear between fetching events and the snapshot.
 	// Keep the actual outcome, but never reconcile cards from a missing snapshot.
 	if len(page.Records) > 0 {
 		if e := sp.consumeEnginePageLocked(cur, EngineEventPage{Records: page.Records}, SessionSnapshot{}, false); e != nil {
 			return e
 		}
+	}
+	if !errors.As(err, &he) || he.status != 404 {
+		cur.missedSnapshots = 0
+		return err
 	}
 	cur.missedSnapshots++
 	if cur.missedSnapshots < 3 {
@@ -309,6 +319,9 @@ func (sp *Super) engineSend(ctx context.Context, w Worker, key, triggerID, text 
 	cur := sp.st.Workers[w.Name]
 	if cur == nil || cur.AttemptID != w.AttemptID || cur.engineRef() != w.engineRef() || cur.Stopped || cur.Ended {
 		return ErrTaskTransition
+	}
+	if _, err := sp.db.Exec(`INSERT INTO engine_turn_watch(attempt_id,turn_id,started_at,seq) SELECT ?,?,?,after_seq FROM engine_deliveries WHERE op_id=? ON CONFLICT DO NOTHING`, w.AttemptID, turn.TurnID, time.Now().UnixMilli(), key); err != nil {
+		return err
 	}
 	if !first {
 		if cur.FirstTurn == "" {

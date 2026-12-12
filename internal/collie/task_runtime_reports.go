@@ -311,7 +311,7 @@ func (sp *Super) projectOutboxLocked() error {
 		return nil
 	}
 	// Lifecycle receipts feed the ledger view. Keep actionable events pending until their receiver accepts them.
-	_, err := sp.db.Exec("UPDATE task_outbox SET status='delivered',delivered_at=? WHERE status='pending' AND event_kind NOT IN ('attempt_failed','attempt_interrupted','report_result','report_progress','request_opened','request_resolved','rework_send')", time.Now().UnixMilli())
+	_, err := sp.db.Exec("UPDATE task_outbox SET status='delivered',delivered_at=? WHERE status='pending' AND event_kind NOT IN ('attempt_attention','attempt_failed','attempt_interrupted','report_result','report_progress','request_opened','request_resolved','rework_send')", time.Now().UnixMilli())
 	if err != nil {
 		return err
 	}
@@ -370,6 +370,12 @@ func (sp *Super) projectOutboxLocked() error {
 		}
 		var msg string
 		switch item.EventKind {
+		case "attempt_attention":
+			var p struct{ Summary string }
+			if err := json.Unmarshal(item.PayloadJSON, &p); err != nil {
+				return err
+			}
+			msg = p.Summary + "。请先核实状态，不要自动重派或中止。"
 		case "attempt_failed", "attempt_interrupted":
 			var p engineIncident
 			if err := json.Unmarshal(item.PayloadJSON, &p); err != nil {
