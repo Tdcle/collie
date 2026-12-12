@@ -938,13 +938,29 @@
       <circle class="mon-spark-dot" cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="2.2"/>
     </svg>`;
   }
+  function monSmoothPath(pts) {
+    if (!pts.length) return "";
+    if (pts.length === 1) return `M${pts[0][0].toFixed(1)},${pts[0][1].toFixed(1)}`;
+    let d = `M${pts[0][0].toFixed(1)},${pts[0][1].toFixed(1)}`;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const p0 = pts[Math.max(0, i - 1)], p1 = pts[i], p2 = pts[i + 1], p3 = pts[Math.min(pts.length - 1, i + 2)];
+      const minY = Math.min(p1[1], p2[1]), maxY = Math.max(p1[1], p2[1]);
+      const clampY = (y) => Math.max(minY, Math.min(maxY, y));
+      const cp1x = p1[0] + (p2[0] - p0[0]) / 6;
+      const cp1y = clampY(p1[1] + (p2[1] - p0[1]) / 6);
+      const cp2x = p2[0] - (p3[0] - p1[0]) / 6;
+      const cp2y = clampY(p2[1] - (p3[1] - p1[1]) / 6);
+      d += ` C${cp1x.toFixed(1)},${cp1y.toFixed(1)} ${cp2x.toFixed(1)},${cp2y.toFixed(1)} ${p2[0].toFixed(1)},${p2[1].toFixed(1)}`;
+    }
+    return d;
+  }
   function monTrendLineSVG(buckets) {
     const list = Array.isArray(buckets) ? buckets : [];
     const maxV = Math.max(...list.map((b) => Number(b.total) || 0), 0);
     if (!list.length || maxV === 0) {
       return `<div class="mon-chart-empty">当前窗口暂无任务趋势样本</div>`;
     }
-    const W = 380, H = 122, padL = 26, padR = 14, padT = 12, padB = 22;
+    const W = 380, H = 128, padL = 26, padR = 14, padT = 12, padB = 22;
     const plotW = W - padL - padR, plotH = H - padT - padB;
     const stepX = list.length > 1 ? plotW / (list.length - 1) : 0;
     const yAt = (v) => padT + plotH * (1 - (Number(v) || 0) / maxV);
@@ -960,9 +976,10 @@
 
     const totPts = list.map((b, i) => [xAt(i), yAt(b.total)]);
     const failPts = list.map((b, i) => [xAt(i), yAt(b.failed)]);
-    const toPolyline = (pts) => pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+    const totPath = monSmoothPath(totPts);
+    const failPath = monSmoothPath(failPts);
     const baseY = (padT + plotH).toFixed(1);
-    const areaPath = `M${totPts[0][0].toFixed(1)},${baseY} ${totPts.map(([x, y]) => `L${x.toFixed(1)},${y.toFixed(1)}`).join(" ")} L${totPts[totPts.length - 1][0].toFixed(1)},${baseY} Z`;
+    const areaPath = `${totPath} L${totPts[totPts.length - 1][0].toFixed(1)},${baseY} L${totPts[0][0].toFixed(1)},${baseY} Z`;
     const hasFail = list.some((b) => (Number(b.failed) || 0) > 0);
 
     const xLabels = list.map((b, i) => {
@@ -972,23 +989,40 @@
       return `<text class="mon-axis-lbl" x="${xAt(i).toFixed(1)}" y="${H - 5}" text-anchor="${anchor}">${esc(b.label || "")}</text>`;
     }).join("");
 
-    const dots = list.map((b, i) => {
+    const slotW = list.length > 1 ? stepX : plotW;
+    const dotsAndHits = list.map((b, i) => {
       const tot = Number(b.total) || 0, comp = Number(b.completed) || 0, fail = Number(b.failed) || 0, canc = Number(b.cancelled) || 0;
-      const x = xAt(i).toFixed(1);
-      const tip = `${esc(b.label || "")}：总 ${tot}（完成 ${comp} · 故障 ${fail} · 取消 ${canc}）`;
+      const p95 = Number(b.p95_ms) || 0;
+      const x = xAt(i);
+      const hx = Math.max(padL - 6, x - slotW / 2);
+      const hw = Math.min(W - padR + 6 - hx, slotW);
+      const rows = [
+        `总任务|${tot}|sig`,
+        `已完成|${comp}|ok`,
+        fail > 0 ? `故障/中断|${fail}|err` : "",
+        canc > 0 ? `已取消|${canc}|muted` : "",
+        p95 > 0 ? `唤醒 P95|${(p95 / 1000).toFixed(2)}s|` : "",
+      ].filter(Boolean).join(";");
       return `<g>
-        <title>${tip}</title>
-        ${tot > 0 ? `<circle class="mon-pt is-sig" cx="${x}" cy="${yAt(tot).toFixed(1)}" r="2.8"/>` : ""}
-        ${fail > 0 ? `<circle class="mon-pt is-err" cx="${x}" cy="${yAt(fail).toFixed(1)}" r="2.6"/>` : ""}
+        <circle class="mon-pt is-sig${tot === 0 ? " is-zero" : ""}" data-mon-pt="${i}" cx="${x.toFixed(1)}" cy="${yAt(tot).toFixed(1)}" r="2.6"/>
+        ${hasFail ? `<circle class="mon-pt is-err${fail === 0 ? " is-zero" : ""}" data-mon-pt="${i}" cx="${x.toFixed(1)}" cy="${yAt(fail).toFixed(1)}" r="2.4"/>` : ""}
+        <rect class="mon-hit" x="${hx.toFixed(1)}" y="${padT}" width="${Math.max(8, hw).toFixed(1)}" height="${plotH}" data-mon-idx="${i}" data-mon-x="${x.toFixed(1)}" data-mon-tip-title="${esc(b.label || "")}" data-mon-tip-rows="${esc(rows)}"/>
       </g>`;
     }).join("");
 
     return `<svg class="mon-line-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="任务吞吐与故障折线图">
+      <defs>
+        <linearGradient id="mon-area-grad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="var(--mc-primary)" stop-opacity=".16"/>
+          <stop offset="100%" stop-color="var(--mc-primary)" stop-opacity="0"/>
+        </linearGradient>
+      </defs>
       ${gridLines}
-      <path class="mon-area is-sig" d="${areaPath}"/>
-      <polyline class="mon-line is-sig" points="${toPolyline(totPts)}"/>
-      ${hasFail ? `<polyline class="mon-line is-err" points="${toPolyline(failPts)}"/>` : ""}
-      ${dots}
+      <line class="mon-crosshair" x1="0" y1="${padT}" x2="0" y2="${baseY}" hidden/>
+      <path class="mon-area" d="${areaPath}"/>
+      <path class="mon-line is-sig" d="${totPath}"/>
+      ${hasFail ? `<path class="mon-line is-err" d="${failPath}"/>` : ""}
+      ${dotsAndHits}
       ${xLabels}
     </svg>
     <div class="mon-legend mon-legend-line">
@@ -1081,7 +1115,7 @@
         ["故障/中断", oc.failed || 0, "is-err"],
       ];
       const ocBar = ocTotal > 0
-        ? `<div class="mon-stack-bar" role="img" aria-label="任务结局分布">${ocSegs.filter(([, v]) => v > 0).map(([lbl, v, cls]) => `<span class="mon-stack-seg ${cls}" style="flex:${v}" title="${lbl} ${v} 项 (${((v * 100) / ocTotal).toFixed(1)}%)"></span>`).join("")}</div>
+        ? `<div class="mon-stack-bar" role="img" aria-label="任务结局分布">${ocSegs.filter(([, v]) => v > 0).map(([lbl, v, cls]) => `<span class="mon-stack-seg ${cls}" style="flex:${v}" data-mon-tip-title="任务结局 · ${lbl}" data-mon-tip-rows="数量|${v} 项|${cls.replace("is-", "")};占比|${((v * 100) / ocTotal).toFixed(1)}%|"></span>`).join("")}</div>
            <div class="mon-legend">${ocSegs.filter(([, v]) => v > 0).map(([lbl, v, cls]) => `<span class="mon-leg-item"><i class="mon-leg-dot ${cls}"></i>${lbl} <b>${v}</b></span>`).join("")}</div>`
         : `<div class="mon-chart-empty">当前窗口暂无任务样本</div>`;
 
@@ -1097,7 +1131,8 @@
         const pct = has ? Math.min(100, Math.max(4, (Number(val) / (lim * 1.25)) * 100)) : 0;
         const cls = !has ? "is-nodata" : (Number(val) >= lim * 2 ? "is-err" : (Number(val) >= lim ? "is-warn" : "is-ok"));
         const txt = has ? (unit === "ms" ? `${Number(val).toFixed(1)} ms` : `${Number(val).toFixed(2)} s`) : "—";
-        return `<div class="mon-meter-row">
+        const tipRows = `实测|${txt}|${cls.replace("is-", "")};参考阈值|< ${lim} ${unit}|`;
+        return `<div class="mon-meter-row" data-mon-tip-title="${lbl}" data-mon-tip-rows="${esc(tipRows)}">
           <div class="mon-meter-head"><span>${lbl}</span><b class="${cls}">${txt}</b></div>
           <div class="mon-meter-track"><span class="mon-meter-fill ${cls}" style="width:${pct.toFixed(1)}%"></span></div>
         </div>`;
@@ -1111,7 +1146,8 @@
         const cls = pct == null ? "is-nodata" : (pct >= 90 ? "is-ok" : (pct >= 75 ? "is-warn" : "is-err"));
         const rateTxt = pct == null ? "—" : `${pct.toFixed(1)}%`;
         const durTxt = e.timed_tasks ? `${Number(e.total_s || 0).toFixed(0)}s` : "—";
-        return `<div class="mon-eng-row">
+        const tipRows = `通过/已决|${e.accepted || 0} / ${e.outcomes || 0}|${cls.replace("is-", "")};窗口任务|${e.tasks || 0} 项|;累计耗时|${durTxt}|`;
+        return `<div class="mon-eng-row" data-mon-tip-title="引擎 · ${name}" data-mon-tip-rows="${esc(tipRows)}">
           <div class="mon-eng-head">
             <span class="mon-eng-name">${name}</span>
             <span class="mon-eng-meta">${e.tasks || 0} 任务 · 耗时 ${durTxt}</span>
@@ -1130,17 +1166,17 @@
         <span class="mon-node-stat">${n.local ? `SSE 活跃 ${ch.sse_active ?? 0}` : (n.online ? `在线 · 连接 ${n.connections} / 重连 ${n.reconnects}` : "当前离线")}</span>
       </div>`).join("") + (mTrunc ? `<div class="mon-node-foot">事件截断：<b>${esc(mTrunc.display || "0")}</b> · 窗口 ${esc(win)}</div>` : "");
 
-      // Zone 3: Storage breakdown + SQLite pool health
+      // Zone 3: Storage breakdown (cohesive Alpine Slate tonal ramp) + SQLite pool health
       const st = ch.storage || {};
       const stTotal = Math.max(0, Number(st.total_bytes) || 0);
       const stSegs = [
-        ["engine_events", st.engine_events_bytes || 0, "is-sig"],
-        ["entries", st.entries_bytes || 0, "is-ok"],
-        ["triggers", st.triggers_bytes || 0, "is-warn"],
-        ["其他表", st.other_bytes || 0, "is-muted"],
+        ["engine_events", st.engine_events_bytes || 0, "is-s1"],
+        ["entries", st.entries_bytes || 0, "is-s2"],
+        ["triggers", st.triggers_bytes || 0, "is-s3"],
+        ["其他表", st.other_bytes || 0, "is-s4"],
       ];
       const stBar = stTotal > 0
-        ? `<div class="mon-stack-bar" role="img" aria-label="数据库存储构成">${stSegs.filter(([, v]) => v > 0).map(([lbl, v, cls]) => `<span class="mon-stack-seg ${cls}" style="flex:${v}" title="${lbl}: ${monFmtBytes(v)} (${((v * 100) / stTotal).toFixed(1)}%)"></span>`).join("")}</div>
+        ? `<div class="mon-stack-bar" role="img" aria-label="数据库存储构成">${stSegs.filter(([, v]) => v > 0).map(([lbl, v, cls]) => `<span class="mon-stack-seg ${cls}" style="flex:${v}" data-mon-tip-title="存储 · ${lbl}" data-mon-tip-rows="占用空间|${monFmtBytes(v)}|${cls.replace("is-", "")};占总库比|${((v * 100) / stTotal).toFixed(1)}%|"></span>`).join("")}</div>
            <div class="mon-legend">${stSegs.filter(([, v]) => v > 0).map(([lbl, v, cls]) => `<span class="mon-leg-item"><i class="mon-leg-dot ${cls}"></i>${lbl} <b>${monFmtBytes(v)}</b> (${((v * 100) / stTotal).toFixed(0)}%)</span>`).join("")}</div>`
         : `<div class="mon-chart-empty">暂无存储统计</div>`;
 
@@ -1267,6 +1303,7 @@
       ${anomHTML}
       ${rawDetailsHTML}
       ${futureHTML}
+      <div class="mon-tip" id="mon-tip" hidden></div>
     </div>`;
   }
 
@@ -3160,8 +3197,60 @@
     }
   }, true);
 
-  // Floating hover tooltip for SVG nodes in `#/memory` flowchart
+  // Floating hover tooltip for SVG nodes in `#/memory` flowchart & `#/eval` charts
+  function clearMonHover() {
+    const monTip = $("#mon-tip");
+    if (monTip) monTip.hidden = true;
+    const body = $("#panel-body");
+    if (!body) return;
+    body.querySelectorAll?.(".mon-crosshair")?.forEach((el) => { el.setAttribute("hidden", ""); });
+    body.querySelectorAll?.(".mon-pt.is-active")?.forEach((el) => el.classList.remove("is-active"));
+  }
   $("#panel-body").addEventListener("pointermove", (e) => {
+    const monTip = $("#mon-tip");
+    if (monTip) {
+      const target = e.target?.closest?.("[data-mon-tip-rows]");
+      if (target) {
+        const title = target.dataset.monTipTitle || "";
+        const rows = (target.dataset.monTipRows || "").split(";").filter(Boolean);
+        const sig = title + "\n" + rows.join(";");
+        if (monTip._sig !== sig) {
+          monTip._sig = sig;
+          monTip.innerHTML = `${title ? `<div class="mon-tip-t">${esc(title)}</div>` : ""}<div class="mon-tip-rows">${rows.map((row) => {
+            const [k, v, tone] = row.split("|");
+            return `<div class="mon-tip-row"><span>${tone ? `<i class="mon-leg-dot is-${esc(tone)}"></i>` : ""}${esc(k || "")}</span><b>${esc(v || "")}</b></div>`;
+          }).join("")}</div>`;
+        }
+        monTip.hidden = false;
+        const page = monTip.parentElement;
+        const wrap = page.getBoundingClientRect();
+        const tw = monTip.offsetWidth || 168, th = monTip.offsetHeight || 72;
+        let x = e.clientX - wrap.left + 12;
+        let y = e.clientY - wrap.top - th - 10;
+        if (x + tw > wrap.width - 8) x = Math.max(8, e.clientX - wrap.left - tw - 12);
+        if (y < 6) y = Math.min(wrap.height - th - 6, e.clientY - wrap.top + 14);
+        monTip.style.left = `${Math.round(x)}px`;
+        monTip.style.top = `${Math.round(y)}px`;
+
+        const svg = target.closest?.(".mon-line-svg");
+        if (svg && target.dataset.monIdx != null) {
+          const idx = target.dataset.monIdx;
+          const chLine = svg.querySelector(".mon-crosshair");
+          if (chLine && target.dataset.monX) {
+            chLine.setAttribute("x1", target.dataset.monX);
+            chLine.setAttribute("x2", target.dataset.monX);
+            chLine.removeAttribute("hidden");
+          }
+          svg.querySelectorAll(".mon-pt.is-active").forEach((el) => el.classList.remove("is-active"));
+          svg.querySelectorAll(`.mon-pt[data-mon-pt="${idx}"]`).forEach((el) => el.classList.add("is-active"));
+        } else {
+          page.querySelectorAll?.(".mon-crosshair")?.forEach((el) => el.setAttribute("hidden", ""));
+          page.querySelectorAll?.(".mon-pt.is-active")?.forEach((el) => el.classList.remove("is-active"));
+        }
+        return;
+      }
+      clearMonHover();
+    }
     const tipEl = $("#mem-flow-tip");
     if (!tipEl) return;
     const g = e.target?.closest?.("[data-mf-tip]");
@@ -3187,6 +3276,7 @@
     tipEl.style.top = `${Math.round(y)}px`;
   });
   $("#panel-body").addEventListener("pointerleave", () => {
+    clearMonHover();
     const tipEl = $("#mem-flow-tip");
     if (tipEl) tipEl.hidden = true;
   });
