@@ -182,15 +182,23 @@
       .filter((m) => m.body?.client_id && typeof m.text === "string")
       .map((m) => ({ ...m, phase: "uncertain" }));
   } catch {}
+  let storageWarned = false;
+  function storageWarning() {
+    if (!storageWarned) toast("本地存储不可用，刷新可能丢失草稿或待确认消息", "attn");
+    storageWarned = true;
+  }
   function saveOutbox() {
     try {
       sessionStorage.setItem("collie.outbox", JSON.stringify(pendingSays.filter((m) => !m.id)));
-    } catch {}
+    } catch { storageWarning(); }
   }
   // Items dismissed locally via × or 已看 before the hub's next stream frame lands.
   const dismissedLocal = new Set();
   // Optimistic local picks for --opt cards before the hub's next stream frame lands.
   const pickedReplyOpts = new Map(); // entryId -> { state, text, at, sending }
+  for (const m of pendingSays) {
+    if (m.decision) pickedReplyOpts.set(m.body.re, { state: m.decision, text: m.text, at: m.at, uncertain: true });
+  }
   // Currently open inline free-reply box on a decision card, plus draft text per card.
   let openInlineDecisionId = "";
   let composingInlineId = "";
@@ -1069,7 +1077,7 @@
             const isDismissed = res.state === "dismissed";
             const isSuperseded = res.state === "superseded";
             const isCustom = res.state === "custom";
-            const lbl = isSuperseded ? "已被新选项顶替"
+            const lbl = res.uncertain ? "收件未确认" : isSuperseded ? "已被新选项顶替"
               : isDismissed ? "已划掉："
               : isCustom ? "已文字回复"
               : "已选：";
@@ -2014,7 +2022,9 @@
     return s ? `“${s}”` : "";
   }
   let replyTo = null;
+  let draftRevision = 0;
   function saveSuperDraft() {
+    draftRevision++;
     try {
       const text = $("#super-input")?.value || "";
       const re = replyTo ? {
@@ -2025,10 +2035,17 @@
       } : null;
       if (!text && !re) sessionStorage.removeItem(SUPER_DRAFT_KEY);
       else sessionStorage.setItem(SUPER_DRAFT_KEY, JSON.stringify({ text, re }));
-    } catch {}
+    } catch { storageWarning(); }
   }
-  function clearSuperDraft() {
-    try { sessionStorage.removeItem(SUPER_DRAFT_KEY); } catch {}
+  function takeSuperDraft() {
+    closeRoleMention();
+    const draft = { revision: draftRevision, re: replyTo, override: overrideOpen ? target : null };
+    replyTo = null;
+    syncSuperDraftUI();
+    return draft;
+  }
+  function draftUntouched(draft) {
+    return draft.revision === draftRevision && !replyTo && !$("#super-input").value;
   }
   function syncSuperDraftUI() {
     const box = $("#re-draft");
@@ -2198,8 +2215,7 @@
   $("#super-thread")?.parentElement?.addEventListener("scroll", () => { if (pendingSelQuote) hideSelectionQuote(); }, { passive: true });
   document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && pendingSelQuote) hideSelectionQuote(); });
 
-  async function sendSuper(text, re, restoreRe) {
-    const ov = overrideOpen && target ? { ...target } : null;
+  async function sendSuper(text, re, ov, decision = "") {
     const sendMachine = ov?.machine || "";
     const sendKind = ov?.kind || "";
     const sendModel = sendKind ? (ov?.model || "") : "";
@@ -2218,28 +2234,21 @@
       ...(normRe?.excerpt && normRe.text ? { quote_text: normRe.text } : {}),
       machine: sendMachine, kind: sendKind, model: sendModel, effort: sendEffort, override: hasOverride,
     };
-    const mine = { id: "", role: "user", text, at: new Date().toISOString(), re: normRe, body };
+    const mine = { id: "", role: "user", text, at: new Date().toISOString(), re: normRe, body, decision };
     pendingSays.push(mine);
-    try {
-      await postSay(mine);
-    } catch (err) {
-      if (restoreRe && normRe && !replyTo) {
-        const orig = chatEntries().find((x) => x.id === normRe.entry) || normRe;
-        setReply(orig, { focus: false, ...(normRe.excerpt ? { excerptText: normRe.text } : {}) });
-      }
-      throw err;
-    }
-    // Single-use override: reset back to automatic dispatch right after sending!
-    if (overrideOpen) {
+    await postSay(mine);
+    // Each picker change creates a new target. Only consume the submitted one.
+    if (ov && target === ov) {
       overrideOpen = false;
       target = null;
       renderTarget();
     }
-    return mine.phase !== "uncertain";
   }
 
   async function postSay(mine) {
-    if (mine.phase === "sending") return;
+    if (mine.phase === "sending" || mine.id) return;
+    const pick = mine.decision && pickedReplyOpts.get(mine.body.re);
+    if (pick) { pick.sending = true; pick.uncertain = false; }
     mine.phase = "sending";
     saveOutbox();
     renderSide();
@@ -2260,14 +2269,16 @@
       mine.phase = "received";
     } catch (err) {
       // The stream can prove acceptance even when the HTTP response is lost.
-      if (!pendingSays.includes(mine)) return;
-      if (err.status >= 400 && err.status < 500) {
+      if (!pendingSays.includes(mine)) { mine.phase = "received"; return; }
+      if (err.status >= 400 && err.status < 500 && err.status !== 408) {
         pendingSays = pendingSays.filter((m) => m !== mine);
+        if (pick) pickedReplyOpts.delete(mine.body.re);
         throw new Error("发送失败：" + err.message);
       }
       mine.phase = "uncertain";
     } finally {
       clearTimeout(timer);
+      if (pick) { pick.sending = false; pick.uncertain = mine.phase === "uncertain"; }
       saveOutbox();
       renderSide();
       if (view === "collie") renderSuper();
@@ -2281,7 +2292,11 @@
       if (mine) {
         try { await postSay(mine); }
         catch (err) {
-          if (!$("#super-input").value) { $("#super-input").value = mine.text; $("#super-input").dispatchEvent(new Event("input")); }
+          if (mine.decision === "custom") {
+            inlineDecisionDrafts.set(mine.body.re, mine.text);
+            openInlineDecisionId = mine.body.re;
+            renderSuper();
+          } else if (!mine.decision && !$("#super-input").value) { $("#super-input").value = mine.text; $("#super-input").dispatchEvent(new Event("input")); }
           toast(err.message, "attn");
         }
       }
@@ -2328,21 +2343,29 @@
     grp.dataset.busy = "1";
     grp.querySelectorAll("button").forEach((x) => { x.disabled = true; });
     const id = grp.dataset.entry, text = b.dataset.opt;
+    await submitDecision(id, text, false);
+  });
+  async function submitDecision(id, text, inline) {
+    if (pickedReplyOpts.has(id) || pendingSays.some((m) => m.decision && m.body.re === id)) return;
+    const e = chatEntries().find((x) => x.id === id);
+    if (e?.pick?.state && e.pick.state !== "receded") return;
+    const decision = inline && !e?.options?.includes(text) ? "custom" : "picked";
     if (openInlineDecisionId === id) openInlineDecisionId = "";
     if (replyTo?.entry === id) setReply(null);
-    pickedReplyOpts.set(id, { state: "picked", text, at: new Date().toISOString(), sending: true });
-    const e = chatEntries().find((x) => x.id === id);
+    pickedReplyOpts.set(id, { state: decision, text, at: new Date().toISOString(), sending: true });
     try {
-      const received = await sendSuper(text, e ? { entry: e.id, who: "Collie", text: e.text } : { entry: id, who: "Collie", text: "" }, false);
-      if (!received) { pickedReplyOpts.delete(id); renderSuper(); return; }
-      const curPick = pickedReplyOpts.get(id);
-      if (curPick) curPick.sending = false;
+      await sendSuper(text, { entry: id, who: "Collie", text: e?.text || "" }, overrideOpen ? target : null, decision);
+      inlineDecisionDrafts.delete(id);
     } catch (err) {
       pickedReplyOpts.delete(id);
+      if (inline) {
+        inlineDecisionDrafts.set(id, text);
+        openInlineDecisionId = id;
+      }
       renderSuper();
       toast(err.message, "attn");
     }
-  });
+  }
   $("#super-thread").addEventListener("compositionstart", (ev) => {
     const inp = ev.target.closest?.("input[data-inline-input]");
     if (inp) composingInlineId = inp.dataset.inlineInput || "";
@@ -2386,27 +2409,8 @@
     const id = form.dataset.inlineBox;
     const inp = form.querySelector("input[data-inline-input]");
     const text = (inp?.value || "").trim();
-    if (!text) return;
-    openInlineDecisionId = "";
-    if (composingInlineId === id) composingInlineId = "";
-    inlineDecisionDrafts.delete(id);
-    if (replyTo?.entry === id) setReply(null);
-    const e = chatEntries().find((x) => x.id === id);
-    const opts = Array.isArray(e?.options) ? e.options : [];
-    const hitOpt = opts.find((o) => o === text);
-    pickedReplyOpts.set(id, { state: hitOpt ? "picked" : "custom", text, at: new Date().toISOString(), sending: true });
-    try {
-      const received = await sendSuper(text, e ? { entry: e.id, who: "Collie", text: e.text } : { entry: id, who: "Collie", text: "" }, false);
-      if (!received) { pickedReplyOpts.delete(id); renderSuper(); return; }
-      const curPick = pickedReplyOpts.get(id);
-      if (curPick) curPick.sending = false;
-    } catch (err) {
-      pickedReplyOpts.delete(id);
-      inlineDecisionDrafts.set(id, text);
-      openInlineDecisionId = id;
-      renderSuper();
-      toast(err.message, "attn");
-    }
+    if (!text || composingInlineId === id) return;
+    await submitDecision(id, text, true);
   });
 
   $("#pending-wrap")?.addEventListener("click", (ev) => {
@@ -2699,11 +2703,13 @@
     if (roleMentionState.open && !e.target?.closest?.("#super-composer")) closeRoleMention();
   });
 
-  bindComposer($("#super-composer"), $("#super-input"), async (text) => {
-    closeRoleMention();
-    const re = replyTo;
-    setReply(null, { focus: false });
-    await sendSuper(text, re, true);
-    clearSuperDraft();
+  bindComposer($("#super-composer"), $("#super-input"), async (text, draft) => {
+    const receipt = sendSuper(text, draft.re, draft.override);
+    // postSay has written the outbox synchronously. Reload can retry by ID.
+    if (!storageWarned && draftUntouched(draft)) {
+      try { sessionStorage.removeItem(SUPER_DRAFT_KEY); } catch { storageWarning(); }
+    }
+    await receipt;
+    if (storageWarned && draftUntouched(draft) && !pendingSays.some((m) => !m.id)) saveSuperDraft();
   }, (draftText) => resolveSuperUploadMachine(draftText));
 

@@ -2136,7 +2136,7 @@ async function runP2FrontendTests() {
   const sseUrls = [];
   const sseHandlers = new Map();
   const fetchLog = [];
-  let sayPayload = null;
+  let sayPayload = null, pauseSay;
   let workerDetailCalls = 0;
   let memMetaCalls = 0;
   const memFileCalls = [];
@@ -2286,6 +2286,7 @@ async function runP2FrontendTests() {
       }
       if (u === "/api/super/say") {
         sayPayload = JSON.parse(opts.body || "{}");
+        if (pauseSay) await pauseSay;
         return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true, entry: "m3" }) };
       }
       if (u === "/api/super/worker/w_done") {
@@ -2459,6 +2460,21 @@ async function runP2FrontendTests() {
   assert.equal(superInput.value, "", "Successful send must clear composer input");
   assert.equal(getEl("#re-draft").hidden, true, "Successful send must clear #re-draft");
   assert.equal(ss.has("collie.superDraft"), false, "Successful send must clear collie.superDraft from sessionStorage");
+  let ack;
+  pauseSay = new Promise((resolve) => { ack = resolve; });
+  const typeDraft = (value) => {
+    superInput.value = value;
+    for (const fn of listeners.get("#super-input:input")) fn({ target: superInput });
+  };
+  typeDraft("A");
+  const sending = composerForm._submit();
+  await new Promise((r) => setTimeout(r, 10));
+  typeDraft("B");
+  ack();
+  await sending;
+  assert.equal(sayPayload.text, "A");
+  assert.equal(JSON.parse(ss.get("collie.superDraft")).text, "B");
+
 }
 
 await runP2FrontendTests();

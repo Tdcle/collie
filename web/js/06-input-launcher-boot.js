@@ -177,7 +177,7 @@
     const origPlaceholder = ta?.placeholder || "";
     const draw = () => {
       const hasAny = (form._links.length + form._files.length) > 0;
-      box.hidden = !hasAny || Boolean(form._filesHidden);
+      box.hidden = !hasAny;
       const linksHTML = form._links.map((l, i) => `<span class="file link-chip" title="${esc(l.url)}">`
         + `<a class="lc-open" href="${esc(l.url)}" target="_blank" rel="noopener noreferrer">`
         + `<span class="lc-ico">${LINK_ICONS[l.kind] || LINK_ICONS.web}</span>`
@@ -234,7 +234,7 @@
           const needLead = s > 0 && !/\s$/.test(ta.value.slice(0, s)) ? " " : "";
           const ins = needLead + lnk.url;
           ta.setRangeText(ins, s, ePos, "end");
-          grow(ta);
+          ta.dispatchEvent(new Event("input"));
           ta.focus();
         }
         draw();
@@ -265,7 +265,7 @@
         if (selected && !/^https?:\/\//i.test(selected)) {
           e.preventDefault();
           ta.setRangeText(`[${selected}](${links[0].url})`, selStart, selEnd, "end");
-          grow(ta);
+          ta.dispatchEvent(new Event("input"));
           syncComposerBtn(form);
           return;
         }
@@ -291,16 +291,9 @@
         addLinks(parsed);
       }
     });
-    form._clearFiles = () => {
-      form._files.forEach((f) => f.thumb && URL.revokeObjectURL(f.thumb));
-      form._files = [];
-      form._links = [];
-      draw();
-    };
+    form._drawFiles = draw;
   }
-  async function withFiles(form, text) {
-    const files = form._files || [];
-    const links = form._links || [];
+  async function withFiles(files, links, text, desiredM) {
     let out = text.trim();
     if (links.length) {
       const linkLines = links.map((l) => (l.title && !l.isFallback) ? `- [${l.title}](${l.url})` : `- ${l.url}`).join("\n");
@@ -309,7 +302,6 @@
     if (!files.length) return out;
     await Promise.all(files.map((f) => f.done));
     if (files.some((f) => f.err)) throw new Error("有文件没传上去，移除后再发");
-    const desiredM = form._machine ? form._machine(out) : undefined;
     if (desiredM !== undefined) {
       await Promise.all(files.map(async (f) => {
         if (f.rawFile && f.machine !== desiredM) {
@@ -531,7 +523,7 @@
     if (!form) return;
     const btn = $(".send", form), input = $("textarea", form);
     if (!btn || !input) return;
-    const hasFiles = Boolean(((form._files?.length || 0) + (form._links?.length || 0)) > 0 && !form._filesHidden);
+    const hasFiles = Boolean(((form._files?.length || 0) + (form._links?.length || 0)) > 0);
     const hasDraft = Boolean(input.value.trim()) || hasFiles;
     const canInput = !input.disabled;
 
@@ -561,7 +553,7 @@
       }
     }
 
-    if (running && !hasDraft) {
+    if (running && !hasDraft && !form._sending) {
       btn.classList.add("is-stop");
       btn.type = "button";
       btn.disabled = Boolean(form._interrupting);
@@ -594,44 +586,43 @@
 
     const submitNow = async () => {
       if (form._sending || input.disabled) return;
-      const hasFiles = Boolean(((form._files?.length || 0) + (form._links?.length || 0)) > 0 && !form._filesHidden);
+      const hasFiles = Boolean(((form._files?.length || 0) + (form._links?.length || 0)) > 0);
       const rawShell = form.id === "composer" && Boolean(find(current) && !find(current).is_agent);
       const rawDraft = input.value;
       if (!rawDraft.trim() && !hasFiles && !rawShell) return;
 
-      // Clear textarea & file strip synchronously (<1ms) before any async await,
-      // and guard against trailing IME compositionend re-committing rawDraft.
+      // Detach the submitted batch before the first await. New chips belong
+      // to the next draft, even while uploads or the receipt are outstanding.
       form._sending = true;
       form._abortRequested = false;
-      form._filesHidden = true;
-      const fileBox = $(".files", form);
-      if (fileBox) fileBox.hidden = true;
+      const files = form._files?.splice(0) || [];
+      const links = form._links?.splice(0) || [];
+      const desiredM = files.length ? form._machine?.(rawDraft) : undefined;
       input.value = "";
+      const draft = input === superInputEl ? takeSuperDraft() : null;
+      form._drawFiles?.();
       grow(input);
-      requestAnimationFrame(() => {
-        if (form._sending && input.value === rawDraft) {
-          input.value = "";
-          grow(input);
-          syncComposerBtn(form);
-        }
-      });
       syncComposerBtn(form);
 
       const preparing = form.id === "super-composer" && hasFiles ? $("#super-preparing") : null;
       if (preparing) preparing.hidden = false;
       try {
-        const text = await withFiles(form, rawDraft);
+        const text = await withFiles(files, links, rawDraft, desiredM);
         if (preparing) preparing.hidden = true;
-        await send(text);
-        form._filesHidden = false;
-        form._clearFiles?.();
+        await send(text, draft);
+        for (const f of files) if (f.thumb) URL.revokeObjectURL(f.thumb);
         if (form._abortRequested && form.id === "x-composer" && extCur && !extCur.startsWith("h:")) {
           api(`/api/external/${encodeURIComponent(extCur)}/interrupt`, { body: {} }).catch(() => {});
         }
       } catch (err) {
-        form._filesHidden = false;
-        if (fileBox && ((form._files?.length || 0) + (form._links?.length || 0)) > 0) fileBox.hidden = false;
-        if (!input.value) { input.value = rawDraft; grow(input); if (form.id === "super-composer") saveSuperDraft?.(); }
+        form._files?.unshift(...files);
+        form._links?.unshift(...links);
+        form._drawFiles?.();
+        if (draft ? draftUntouched(draft) : !input.value) {
+          input.value = rawDraft;
+          if (draft) setReply(draft.re, { focus: false });
+          grow(input);
+        }
         toast(err.message, "attn");
       } finally {
         if (preparing) preparing.hidden = true;
