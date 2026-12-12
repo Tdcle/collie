@@ -889,18 +889,20 @@
         </header>
         <div class="eval-grid">
           ${metrics.map((m) => {
-            const st = EVAL_STATUS_META[m.status] || EVAL_STATUS_META.nodata;
+            const noData = m.status === "nodata" || m.sample_count === 0;
+            const st = noData ? EVAL_STATUS_META.nodata : EVAL_STATUS_META[m.status] || EVAL_STATUS_META.nodata;
             const showHint = Boolean(m.hint && (m.status === "warn" || m.status === "crit" || m.expected === "观察值"));
             return `<article class="eval-card is-${st.cls}" data-metric="${esc(m.id || "")}" title="${esc(m.hint || "")}">
               <div class="eval-card-top">
                 <span class="eval-label">${esc(m.label || "")}</span>
                 <span class="eval-dot is-${st.cls}" title="${st.label}" aria-label="${st.label}"></span>
               </div>
-              <div class="eval-val">${esc(m.display || "—")}</div>
+              <div class="eval-val">${esc(noData ? "—" : m.display || "—")}</div>
               <div class="eval-meta">
                 <span>预期 ${esc(m.expected || "—")}</span>
                 <span>样本 ${esc(String(m.sample_count ?? 0))}</span>
               </div>
+              <p class="eval-hint">${esc(m.scope || win)} · 分母 ${esc(m.denominator || "—")}</p>
               ${showHint ? `<p class="eval-hint">${esc(m.hint)}</p>` : ""}
             </article>`;
           }).join("")}
@@ -937,6 +939,7 @@
       <div class="eval-bar">
         <div class="eval-status-group">
           <span class="eval-overall is-${ov.cls}"><span class="eval-dot is-${ov.cls}"></span><span>${ov.label}</span></span>
+          ${r?.started_at ? `<span class="eval-time">Hub 启动 ${esc(fullTime(r.started_at))}</span>` : ""}
           ${r?.generated_at ? `<span class="eval-time">更新于 ${esc(when(r.generated_at))}</span>` : ""}
         </div>
         <div class="eval-controls">

@@ -89,9 +89,6 @@ func (s *Server) addRuntime(r *evalReport, since int64) {
 	}
 	r.add(1, percentMetric("win_online_pct", "Windows 节点当前在线率", "分母为已知 Windows 节点，检查离线节点的 collie node 服务与 Hub 连通性。", online, total), "")
 	samples := connections
-	if total > 0 && samples == 0 {
-		samples = 1
-	} // a live registry observation with zero new connections
 	r.add(1, metric("win_connections", "Windows 隧道连接次数", "观察值", "当前 Hub 进程在窗口内成功建立的 Windows 隧道（含重连）。", float64(connections), fmt.Sprint(connections), "ok", samples), "")
 	r.add(1, metric("win_reconnects", "Windows 隧道重连次数", "= 0", "检查窗口内的隧道断开及重连日志，计数从 Hub 启动起。", float64(reconnects), fmt.Sprint(reconnects), upperStatus(float64(reconnects), 1, 5), samples), "")
 	times := s.sup.flushTimes.snapshot(since)
@@ -109,6 +106,12 @@ func (s *Server) addRuntime(r *evalReport, since int64) {
 	} {
 		ms := float64(v.d) / float64(time.Millisecond)
 		r.add(1, metric(v.id, v.label, "<20ms", "取窗口内最近 256 次状态事务，检查 herd.db 的锁等待和磁盘写入延迟。", ms, fmt.Sprintf("%.2fms", ms), upperStatus(ms, 20, 100), len(times)), "")
+	}
+	if l := s.sup.ledger; l != nil {
+		l.pages.Lock()
+		pages, gaps := l.pages.committed, l.pages.truncated
+		l.pages.Unlock()
+		r.add(1, countMetric("engine_truncations", "引擎事件截断次数", "已提交页报告游标缺段，非工具正文缩略。", gaps, pages, 3), "")
 	}
 	sse := s.activeSSE.Load()
 	r.add(1, metric("sse_active", "SSE 活跃连接数", "观察值", "当前 Hub 上已建立的事件流（含转发），可对照打开的客户端。", float64(sse), fmt.Sprint(sse), "ok", 1), "")

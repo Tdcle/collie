@@ -144,7 +144,17 @@ func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap Sess
 	if err := m.recordActivity(w, turns); err != nil {
 		return "", err
 	}
-	return report, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	// Count committed pages only. A retry after rollback is not another gap.
+	l.pages.Lock()
+	l.pages.committed++
+	if page.Truncated {
+		l.pages.truncated++
+	}
+	l.pages.Unlock()
+	return report, nil
 }
 
 // seq orders formal reports. A delivery remembers the sequence before its native

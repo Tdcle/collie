@@ -90,13 +90,19 @@ func TestEvalIdleAndHealthy(t *testing.T) {
 	now := time.Now()
 	sp.flushTimes.record(now, 3*time.Millisecond)
 	evalTask(t, sp.ledger, "t", now.Add(-time.Minute), 500*time.Millisecond, "confirmed")
+	noObservations := map[string]bool{
+		"engine_truncations": true, "oldest_unconfirmed_s": true, "result_delivery_p95_s": true,
+		"oldest_result_wait_s": true, "delivery_engine_breakdown": true, "delivery_first_pass_pct": true,
+		"delivery_avg_rework_rounds": true, "delivery_escalation_count": true, "dream_archive_count": true,
+		"overdue_requests": true, "duplicate_wakes": true,
+	}
 	r = getEval(t, s, "?window=all")
 	if r.OverallStatus != "healthy" || len(r.Anomalies) != 0 {
 		t.Fatal(r)
 	}
 	for _, section := range r.Sections {
 		for _, m := range section.Metrics {
-			if section.ID == "memory" || m.ID == "delivery_engine_breakdown" || m.ID == "delivery_first_pass_pct" || m.ID == "delivery_avg_rework_rounds" {
+			if section.ID == "memory" || noObservations[m.ID] {
 				assertMetric(t, r, m.ID, "nodata", 0)
 				continue
 			}
@@ -292,7 +298,7 @@ func TestEvalReconciledAttemptAndClosedRequest(t *testing.T) {
 	assertMetric(t, r, "dispatch_first_success", "crit", 0)
 	assertMetric(t, r, "delivery_p95_s", "nodata", 0)
 	assertMetric(t, r, "unconfirmed_tasks", "ok", 0)
-	assertMetric(t, r, "overdue_requests", "ok", 0)
+	assertMetric(t, r, "overdue_requests", "nodata", 0)
 	assertMetric(t, r, "receipt_conflicts", "ok", 0)
 	assertMetric(t, getEval(t, s, "?window=7d"), "receipt_conflicts", "warn", 1)
 }
@@ -319,8 +325,11 @@ func TestEvalPendingLaunchAndFlush(t *testing.T) {
 	if n := len(sp.flushTimes.snapshot(0)); n != 1 {
 		t.Fatalf("idle flush recorded as a write: %d samples", n)
 	}
-	ok(l.TerminateTask("failed/t", "t"))
-	assertMetric(t, getEval(t, s, ""), "dispatch_first_success", "crit", 0)
+	ok(l.TerminateTask("cancel/t", "t"))
+	r := getEval(t, s, "")
+	assertMetric(t, r, "dispatch_first_success", "nodata", 0)
+	assertMetric(t, r, "active_cancellations", "ok", 1)
+	assertMetric(t, r, "execution_failures", "ok", 0)
 }
 
 func TestEvalCLIAndLedgerRoutes(t *testing.T) {

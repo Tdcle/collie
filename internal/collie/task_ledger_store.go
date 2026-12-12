@@ -4,11 +4,18 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"sync"
 	"time"
 )
 
 // TaskLedger shares the herd.db handle. It has no transport or scheduler hooks.
-type TaskLedger struct{ db *sql.DB }
+type TaskLedger struct {
+	db    *sql.DB
+	pages struct {
+		sync.Mutex
+		committed, truncated int
+	}
+}
 
 func NewTaskLedger(db *sql.DB) *TaskLedger { return &TaskLedger{db: db} }
 

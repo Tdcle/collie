@@ -11,7 +11,11 @@ import (
 	"time"
 )
 
+var hubStartedAt = time.Now().UTC()
+
 type Metric struct {
+	Scope       string           `json:"scope"`
+	Denominator string           `json:"denominator"`
 	ID          string           `json:"id"`
 	Label       string           `json:"label"`
 	Value       *float64         `json:"value"`
@@ -40,6 +44,7 @@ type evalAnomaly struct {
 }
 
 type evalReport struct {
+	StartedAt     time.Time     `json:"started_at"`
 	Window        string        `json:"window"`
 	GeneratedAt   time.Time     `json:"generated_at"`
 	OverallStatus string        `json:"overall_status"`
@@ -101,6 +106,7 @@ func countMetric(id, label, hint string, count, samples, crit int) Metric {
 func rank(n int, p float64) int { return int(math.Ceil(p*float64(n))) - 1 }
 
 func (r *evalReport) add(section int, m Metric, task string) {
+	m.Scope, m.Denominator = metricBasis(m.ID, r.Window)
 	s := &r.Sections[section]
 	s.Metrics = append(s.Metrics, m)
 	switch m.Status {
@@ -136,7 +142,7 @@ func (s *Server) superEval(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
-	r := evalReport{Window: window, GeneratedAt: now, OverallStatus: "idle", Anomalies: []evalAnomaly{}, Sections: []evalSection{
+	r := evalReport{StartedAt: hubStartedAt, Window: window, GeneratedAt: now, OverallStatus: "idle", Anomalies: []evalAnomaly{}, Sections: []evalSection{
 		{"dispatch", "调度闭环健康", true, []Metric{}}, {"runtime", "底层运行水位", true, []Metric{}},
 		{"memory", "记忆与注入效果", true, []Metric{}}, {"delivery", "模型交付与效率", true, []Metric{}},
 	}}
@@ -180,7 +186,7 @@ func (r *evalReport) readLedger(ctx context.Context, db *sql.DB, since int64) er
 		if err := tx.QueryRowContext(ctx, q.sql, q.args...).Scan(&samples, &count, &task); err != nil {
 			return err
 		}
-		r.add(0, countMetric(q.id, q.label, q.hint, count, counterSamples(samples, n), 3), task)
+		r.add(0, countMetric(q.id, q.label, q.hint, count, samples, 3), task)
 	}
 	var duplicates, wakes int
 	var task string
@@ -191,7 +197,10 @@ func (r *evalReport) readLedger(ctx context.Context, db *sql.DB, since int64) er
 	if err != nil {
 		return err
 	}
-	r.add(0, countMetric("duplicate_wakes", "重复唤醒", "按 duplicate_wake 的 source_key 核对重复投递的 outbox 记录。", duplicates, counterSamples(wakes+duplicates, n), 3), task)
+	r.add(0, countMetric("duplicate_wakes", "重复唤醒", "按 duplicate_wake 的 source_key 核对重复投递的 outbox 记录。", duplicates, wakes+duplicates, 3), task)
+	if err := r.outcomeMetrics(ctx, tx, since, now); err != nil {
+		return err
+	}
 	if err := r.memoryMetrics(ctx, tx, since, now); err != nil {
 		return err
 	}
@@ -201,19 +210,10 @@ func (r *evalReport) readLedger(ctx context.Context, db *sql.DB, since int64) er
 	return tx.Commit()
 }
 
-// A query with no qualifying rows still measures a zero counter when the
-// cohort contains work. Distinguish that one observation from an empty DB.
-func counterSamples(rows, tasks int) int {
-	if rows == 0 && tasks > 0 {
-		return 1
-	}
-	return rows
-}
-
 func (r *evalReport) dispatchMetrics(ctx context.Context, tx *sql.Tx, since int64) (int, error) {
 	// The cohort is the dispatched task. A confirmed launch and a confirmed
 	// first prompt are distinct facts. Old phase-less receipts represent launch.
-	rows, err := tx.QueryContext(ctx, `SELECT t.task_id,t.created_at,coalesce(a.ended_at,0)>0 OR t.schedule_state='terminal',
+	rows, err := tx.QueryContext(ctx, `SELECT t.task_id,t.created_at,(coalesce(a.ended_at,0)>0 OR t.schedule_state='terminal') AND coalesce(a.status,'') NOT IN ('cancelled','superseded'),
 	 max(CASE WHEN coalesce(e.payload_json->>'phase','start')='start' AND e.payload_json->>'ack_state'='confirmed' AND r.scope_key IS NOT NULL THEN 1 ELSE 0 END),
 	 max(CASE WHEN coalesce(e.payload_json->>'phase','start')='start' AND e.payload_json->>'ack_state'='unconfirmed' AND r.scope_key IS NOT NULL THEN 1 ELSE 0 END),
 	 min(CASE WHEN e.payload_json->>'phase'='deliver' AND e.payload_json->>'ack_state'='confirmed' THEN r.created_at END)
@@ -256,7 +256,7 @@ func (r *evalReport) dispatchMetrics(ctx context.Context, tx *sql.Tx, since int6
 	if err := rows.Err(); err != nil {
 		return 0, err
 	}
-	r.add(0, percentMetric("dispatch_first_success", "派发一次成功率", "按已有启动回执或已结束的首次 attempt 统计，检查缺失确认或曾出现 unconfirmed 的启动。", good, decided), failed)
+	r.add(0, percentMetric("dispatch_first_success", "派发一次成功率", "按首次尝试启动回执或终态统计，未收到回执就取消或被替换的尝试除外。", good, decided), failed)
 	sort.Slice(times, func(i, j int) bool { return times[i].ms < times[j].ms })
 	for _, p := range []int{50, 95} {
 		var d delivery

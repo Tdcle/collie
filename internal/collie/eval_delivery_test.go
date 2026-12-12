@@ -145,3 +145,42 @@ func TestProjectIntentDenominator(t *testing.T) {
 		t.Fatal(m)
 	}
 }
+
+func TestEvalOutcomeDenominatorsAndWakeReceipt(t *testing.T) {
+	s, sp, _ := newMockHerdrEnv(t, nil)
+	exec := ledgerOK[sql.Result](t)
+	now := time.Now().Add(-time.Minute).UnixMilli()
+	for _, status := range []string{"failed", "interrupted", "cancelled", "superseded", "completed"} {
+		evalTask(t, sp.ledger, status, time.Now().Add(-time.Hour), time.Second, "confirmed")
+		exec(sp.db.Exec("UPDATE task_attempts SET engine='pi',status=?,ended_at=? WHERE task_id=?", status, now, status))
+	}
+	exec(sp.db.Exec("UPDATE tasks SET review_state='submitted' WHERE task_id='completed'"))
+	for i := 1; i <= 20; i++ {
+		id := fmt.Sprint(i)
+		exec(sp.db.Exec(`INSERT INTO task_outbox VALUES(?, 'completed','completed-a','','','report_result','{}','delivered',?,?)`, id, now, now+int64(i*1000)))
+		exec(sp.db.Exec("INSERT INTO router_wake_receipts VALUES(?,'delivered')", id))
+	}
+	sp.ledger.pages.Lock()
+	sp.ledger.pages.committed, sp.ledger.pages.truncated = 5, 1
+	sp.ledger.pages.Unlock()
+	r := getEval(t, s, "")
+	if r.StartedAt.IsZero() {
+		t.Fatal("missing restart time")
+	}
+	for _, sec := range r.Sections {
+		for _, m := range sec.Metrics {
+			if m.Scope == "" || m.Denominator == "" || m.SampleCount == 0 && m.Display != "—" {
+				t.Fatal(m)
+			}
+		}
+	}
+	assertMetric(t, r, "active_cancellations", "ok", 1)
+	assertMetric(t, r, "execution_failures", "warn", 2)
+	assertMetric(t, r, "awaiting_review", "ok", 1)
+	assertMetric(t, r, "engine_truncations", "warn", 1)
+	assertMetric(t, r, "result_delivery_p95_s", "ok", 19)
+	pi := assertMetric(t, r, "delivery_engine_breakdown", "ok", 5).Engines[2]
+	if pi.Reviewed != 2 || pi.Accepted != 0 || pi.SuccessPct == nil || *pi.SuccessPct != 0 {
+		t.Fatal(pi)
+	}
+}
