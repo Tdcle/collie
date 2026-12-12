@@ -895,3 +895,10 @@ dialog.sheet.launch-sheet { width: min(560px, 94vw); }
 }
 
 
+
+.read-state { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 12px; color: var(--fg-3); font-size: 13px; overflow-wrap: anywhere; }
+.read-state[data-read-state="error"] { color: var(--err); }
+.read-state[data-read-state="stale"] { color: var(--attn); }
+@media (max-width: 760px) {
+  .read-state button, .rm-item, .cmdk-item { min-height: 40px; min-width: 40px; }
+}

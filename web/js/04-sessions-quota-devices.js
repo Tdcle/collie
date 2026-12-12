@@ -893,7 +893,7 @@
   }
   function closeMobileScalePop() {
     const pop = $("#mobile-scale-pop"), btn = $("#mobile-scale-btn");
-    if (pop) pop.hidden = true;
+    if (pop && !pop.hidden) { pop.hidden = true; restoreFocus(btn); }
     if (btn) {
       btn.classList.remove("open");
       btn.setAttribute("aria-expanded", "false");

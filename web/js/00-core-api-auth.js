@@ -212,7 +212,17 @@
   // Every <select> keeps its value (forms read it as before) but shows a quiet
   // button and a menu that matches the app; on a phone the menu is a sheet.
   // Options may carry data-glyph (agent icon), data-dot (status) and data-sub.
+  const optionID = (prefix, key) => prefix + "-" + Array.from(String(key), c => c.codePointAt(0).toString(36)).join("-");
+  function syncOptions(input, open, id) {
+    input?.setAttribute?.("aria-expanded", String(open));
+    if (open && id) input?.setAttribute?.("aria-activedescendant", id);
+    else input?.removeAttribute?.("aria-activedescendant");
+  }
+  function restoreFocus(el) {
+    if (el?.isConnected && !el.closest("[hidden]")) el.focus({ preventScroll: true });
+  }
   const pickPop = document.createElement("div");
+  pickPop.id = "pick-options";
   pickPop.className = "pick-pop"; pickPop.hidden = true; pickPop.setAttribute("role", "listbox");
   const pickBack = document.createElement("div");
   pickBack.className = "pick-back"; pickBack.hidden = true;
@@ -236,6 +246,8 @@
     b.className = "pick" + (sel.dataset.pick ? " " + sel.dataset.pick : "");
     if (sel.title) b.title = sel.title;
     b.setAttribute("aria-haspopup", "listbox");
+    b.setAttribute("aria-controls", "pick-options");
+    b.setAttribute("aria-expanded", "false");
     b.innerHTML = `<span class="pv"></span><svg class="pc" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg>`;
     sel._pick = b;
     sel.classList.add("picked");
@@ -254,7 +266,7 @@
     // to live inside it to show.
     const host = sel.closest("dialog[open]") || document.body;
     if (pickPop.parentNode !== host) host.append(pickBack, pickPop);
-    const row = (o) => `<button type="button" class="po${o.selected ? " on" : ""}" role="option" data-v="${esc(o.value)}" ${o.disabled ? "disabled" : ""}>
+    const row = (o) => `<button type="button" class="po${o.selected ? " on" : ""}" role="option" id="${optionID("pick", o.value)}" aria-selected="${o.selected}" data-v="${esc(o.value)}" ${o.disabled ? "disabled" : ""}>
       ${optIcon(o)}<span class="pl"><span>${esc(o.textContent)}</span>${o.dataset.sub ? `<small>${esc(o.dataset.sub)}</small>` : ""}</span>
       <svg class="ck" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></button>`;
     let html = sel.dataset.title ? `<div class="ph">${esc(sel.dataset.title)}</div>` : "";
@@ -289,8 +301,12 @@
     pickPop.hidden = true;
     pickBack.hidden = true;
     sel._pick.setAttribute("aria-expanded", "false");
-    if (refocus) sel._pick.focus({ preventScroll: true });
+    pickPop.removeAttribute?.("aria-activedescendant");
+    if (refocus !== false) restoreFocus(sel._pick);
   }
+  pickPop.addEventListener("focusin", e => {
+    if (e.target.id) pickPop.setAttribute("aria-activedescendant", e.target.id);
+  });
   pickPop.addEventListener("click", (e) => {
     const o = e.target.closest(".po");
     if (!o || !pickOpen) return;
@@ -308,7 +324,7 @@
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       items[(i + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus();
-    } else if (e.key === "Escape" || e.key === "Tab") { e.preventDefault(); closePick(true); }
+    } else if (e.key === "Escape" || e.key === "Tab") { e.preventDefault(); e.stopPropagation(); closePick(true); }
   });
   pickBack.addEventListener("click", () => closePick());
   document.addEventListener("mousedown", (e) => {
@@ -325,7 +341,12 @@
   $$("select").forEach(enhance);
 
 
+  function readStateHTML(state, message, retry = "") {
+    const text = message || ({ empty: "暂无内容", loading: "加载中…", stale: "内容已过期", error: "加载失败" })[state];
+    return `<div class="read-state" data-read-state="${state}" role="status">${esc(text)}${retry ? ` <button type="button" class="btn small" data-${retry}>重试</button>` : ""}</div>`;
+  }
   function toast(msg, kind = "") {
+    if (kind === "attn" && $$("#toasts .attn").some(el => el.textContent === msg)) return;
     const t = document.createElement("div");
     t.className = "toast " + kind;
     t.textContent = msg;

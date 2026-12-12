@@ -297,7 +297,8 @@
     const panelEl = $("#panel");
     if (panelEl) panelEl.dataset.panelView = which;
     const body = $("#panel-body");
-    body.innerHTML = '<p class="panel-intro">加载中…</p>';
+    body.innerHTML = readStateHTML("loading");
+    body._loadedPanel = "";
     body._memSig = "";
     body._evalSig = "";
     body._timerSig = "";
@@ -312,10 +313,15 @@
     }, interval);
   }
 
+  $("#panel-body")?.addEventListener("click", ev => {
+    if (ev.target.closest("[data-panel-retry]")) loadPanel();
+  });
   async function loadPanel(which = view) {
     const body = $("#panel-body");
     if (!body || view !== which) return;
     const req = beginPanelRead(which);
+    const scope = JSON.stringify([which, req.window, req.tab, req.route]);
+    if (body._loadedPanel !== scope) body.innerHTML = readStateHTML("loading");
     const read = (path) => api(path, { signal: req.controller.signal });
     const canRender = () => req.current() && !panelEditing(which);
     try {
@@ -369,10 +375,16 @@
           }).catch(() => {});
         }
       }
+      if (canRender()) {
+        body._loadedPanel = scope;
+        body.querySelector?.("[data-read-state=stale]")?.remove?.();
+      }
     } catch (err) {
       if (!canRender()) return;
       body._memSig = body._evalSig = body._timerSig = "";
-      body.innerHTML = `<p class="panel-intro">${esc(err.message)}</p>`;
+      if (body._loadedPanel === scope) {
+        if (!body.querySelector?.("[data-panel-retry]")) body.insertAdjacentHTML("afterbegin", readStateHTML("stale", "刷新失败，显示上次内容", "panel-retry"));
+      } else body.innerHTML = readStateHTML("error", err.message, "panel-retry");
     } finally {
       if (req.current()) req.loading = false;
     }
@@ -598,9 +610,9 @@
   function notebookPopHTML() {
     const activeCount = (nbActive.pending?.length || 0) + (nbActive.workers?.length || 0) + (nbActive.tasks?.length || 0);
     const datePart = nbDate ? `<span class="nb-head-date">· ${esc(nbDate)}</span>` : "";
-    const status = nbError
-      ? `<div class="nb-empty-inline" role="status">${esc(nbError)} <button class="nb-pill" data-nb-retry>重试</button></div>`
-      : nbLoading ? '<div class="nb-empty-inline">加载中…</div>' : "";
+    const status = nbError ? readStateHTML(nbLoaded ? "stale" : "error", nbError, "nb-retry")
+      : nbLoading ? readStateHTML("loading")
+      : nbLoaded && !activeCount && !nbToday.length && !nbOlder.length ? readStateHTML("empty", "暂无进行中的任务或产物") : "";
     const bodyInner = !nbLoaded
       ? ""
       : `<section class="nb-sec" id="nb-active-sec">
@@ -642,7 +654,9 @@
     const search = keepSearchFocus && document.activeElement?.id === "nb-search" ? document.activeElement : null;
     const pos = search?.selectionStart;
     const top = pop.querySelector(".nb-body")?.scrollTop || 0;
+    const hadFocus = pop.contains?.(document.activeElement);
     pop.innerHTML = notebookPopHTML();
+    if (hadFocus && !search) $("#nb-close")?.focus?.({ preventScroll: true });
     if (search) {
       const next = $("#nb-search");
       next?.focus({ preventScroll: true });
@@ -710,6 +724,7 @@
     if (!pop) return;
     const next = open === undefined ? !nbOpen : Boolean(open);
     if (next === nbOpen && pop.hidden === !next) return;
+    if (next) pop._return = document.activeElement === document.body ? btn : document.activeElement;
     nbOpen = next;
     btn?.classList.toggle("active", next);
     btn?.setAttribute("aria-expanded", next ? "true" : "false");
@@ -719,12 +734,15 @@
       const cmdkDlg = $("#cmdk");
       if (cmdkDlg?.open) { try { cmdkDlg.close(); } catch {} }
       const rp = $("#router-pop");
-      if (rp) rp.hidden = true;
+      if (rp && !rp.hidden) toggleRouterPop(false);
       if (typeof toggleQuotaPop === "function") toggleQuotaPop(false);
       renderNotebookPop();
-      loadNotebook().catch((err) => toast(err.message || "加载小本本失败", "attn"));
+      $("#nb-close")?.focus?.({ preventScroll: true });
+      loadNotebook();
     } else {
       clearTimeout(nbSearchTimer);
+      restoreFocus(pop._return || btn);
+      pop._return = null;
     }
   }
   async function openMemoryTaskPreview(path, title = "") {
@@ -733,26 +751,32 @@
     const body = $("#fv-body");
     if (!body) return;
     const seq = ++fileSeq;
+    const signal = beginFile("pane");
+    const request = { seq: "preview-" + seq, controller: transfers.pane, current: () => seq === fileSeq && !signal.aborted };
+    if (body.dataset) body.dataset.fileMachine = "";
     body.classList.remove("is-code", "is-flush");
     currentOpenFile = null;
     setFileHead("", "", false);
     $("#fv-name").textContent = title || nbFileName(path);
     $("#fv-path").textContent = path;
-    body.innerHTML = `<p class="fv-note muted">读取中…</p>`;
+    body.innerHTML = readStateHTML("loading");
     showFilePane();
     try {
-      const file = await fetchMemoryFile(path, { revalidate: true });
-      if (seq !== fileSeq) return;
+      const file = await fetchMemoryFile(path, { revalidate: true, request });
+      if (!request.current()) return;
+      if (!file) throw new Error(memFileErrors.get(path) || "读取失败");
       const text = String(file?.text || "");
       setFileHead("Markdown", text, true);
       const dlBtn = $("#fv-dl"), wideBtn = $("#fv-wide");
       if (dlBtn) dlBtn.hidden = true;
       if (wideBtn) wideBtn.hidden = true;
-      body.innerHTML = `<div class="msg assistant fv-md">${mdRender(text)}</div>`;
+      body.innerHTML = (memFileErrors.has(path) ? readStateHTML("stale", "刷新失败，显示上次内容", "memory-retry") : "")
+        + (text ? `<div class="msg assistant fv-md">${mdRender(text)}</div>` : readStateHTML("empty"));
     } catch (err) {
       if (seq !== fileSeq) return;
-      body.innerHTML = `<p class="fv-note">${esc(err?.message || "读取失败")}</p>`;
+      body.innerHTML = readStateHTML("error", err?.message, "memory-retry");
     }
+    body.querySelector?.("[data-memory-retry]")?.addEventListener("click", () => openMemoryTaskPreview(path, title));
   }
 
   $("#notebook-btn")?.addEventListener("click", (e) => {
@@ -952,7 +976,7 @@
           </button>
         </div>
       </div>
-      ${activeHTML}
+      ${activeHTML || readStateHTML("empty", "暂无评估数据")}
       ${anomHTML}
       ${futureHTML}
     </div>`;

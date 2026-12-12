@@ -1723,13 +1723,16 @@
     const pop = $("#router-pop"), btn = $("#router-cfg-btn");
     if (!pop) return;
     const open = forceOpen === undefined ? pop.hidden : !!forceOpen;
+    if (open && pop.hidden) pop._return = document.activeElement === document.body ? btn : document.activeElement;
     pop.hidden = !open;
     btn?.classList.toggle("open", open);
-    if (!open) return;
+    btn?.setAttribute("aria-expanded", String(open));
+    if (!open) { restoreFocus(pop._return || btn); pop._return = null; return; }
     const f = $("#router-quick-form");
     let s;
     try { s = (await api("/api/super/settings")).settings; }
-    catch (err) { toast(err.message, "attn"); pop.hidden = true; btn?.classList.remove("open"); return; }
+    catch (err) { if (!pop.hidden) { toast(err.message, "attn"); toggleRouterPop(false); } return; }
+    if (pop.hidden) return;
     const ms = runnableMachines(s.router_machine || "");
     const mWrap = $("#rq-machine-wrap");
     const showM = ms.length > 1 || (state.machines || []).some((m) => !m.local);
@@ -2324,10 +2327,12 @@
     }
     const cancelInline = ev.target.closest("[data-inline-cancel]");
     if (cancelInline) {
+      const id = openInlineDecisionId;
       ev.preventDefault();
       openInlineDecisionId = "";
       composingInlineId = "";
       renderSuper();
+      restoreFocus($(`[data-toggle-inline="${CSS.escape(id)}"]`));
       return;
     }
     const ack = ev.target.closest(".reply-ack[data-ack]");
@@ -2396,6 +2401,7 @@
       ev.preventDefault();
       openInlineDecisionId = "";
       renderSuper();
+      restoreFocus($(`[data-toggle-inline="${CSS.escape(id)}"]`));
     }
   });
   $("#super-thread").addEventListener("submit", async (ev) => {
@@ -2573,6 +2579,7 @@
   }
 
   function closeRoleMention() {
+    syncOptions($("#super-input"), false);
     const pop = $("#role-mention-pop");
     roleMentionState = { open: false, atIdx: -1, endIdx: -1, query: "", items: [], activeIdx: 0 };
     if (pop) {
@@ -2585,8 +2592,7 @@
     const pop = $("#role-mention-pop");
     if (!pop) return;
     if (!roleMentionState.open || !roleMentionState.items.length) {
-      pop.hidden = true;
-      pop.innerHTML = "";
+      closeRoleMention();
       return;
     }
     const active = Math.max(0, Math.min(roleMentionState.activeIdx, roleMentionState.items.length - 1));
@@ -2594,12 +2600,13 @@
     pop.innerHTML = roleMentionState.items.map((r, i) => {
       const isAct = i === active;
       const meta = roleMentionMetaLabel(r);
-      return `<button type="button" class="rm-item${isAct ? " is-active" : ""}" role="option" aria-selected="${isAct ? "true" : "false"}" data-role-idx="${i}">`
+      return `<button type="button" class="rm-item${isAct ? " is-active" : ""}" role="option" aria-selected="${isAct ? "true" : "false"}" data-role-idx="${i}" tabindex="-1" id="${optionID("mention", r.name)}">`
         + `<div class="rm-top"><span class="rm-name">@${esc(r.name)}</span>${meta ? `<span class="rm-meta">${esc(meta)}</span>` : ""}</div>`
         + (r.note ? `<div class="rm-note">${esc(r.note)}</div>` : "")
         + `</button>`;
     }).join("");
     pop.hidden = false;
+    syncOptions($("#super-input"), true, optionID("mention", roleMentionState.items[active].name));
     const actEl = pop.querySelector?.(`.rm-item[data-role-idx="${active}"]`);
     actEl?.scrollIntoView?.({ block: "nearest" });
   }

@@ -1759,7 +1759,7 @@
   }
   // ───────────────────────────── command palette (⌘K / Ctrl+K) + cross-machine full-text search
   const cmdk = $("#cmdk"), cmdkInput = $("#cmdk-input"), cmdkList = $("#cmdk-list");
-  let cmdkItems = [], cmdkIdx = 0;
+  let cmdkItems = [], cmdkIdx = 0, cmdkError = "";
   let cmdkSearchQ = "", cmdkSearchHits = [], cmdkSearchBusy = false, cmdkSearchTimer = null, cmdkSearchSeq = 0, cmdkSearchCtrl = null;
   function abortCmdkSearch() {
     if (cmdkSearchCtrl) {
@@ -1798,6 +1798,7 @@
       cmdkSearchHits = r.results || [];
     } catch (err) {
       if (err?.name === "AbortError" || seq !== cmdkSearchSeq) return;
+      cmdkError = "历史正文检索失败";
       cmdkSearchHits = [];
     } finally {
       if (cmdkSearchCtrl === ctrl) cmdkSearchCtrl = null;
@@ -1813,7 +1814,7 @@
     const groups = [];
 
     const projItems = (state.projects || []).map((p) => ({
-      ico: GLYPHS.folder,
+      key: "project/" + p.id, ico: GLYPHS.folder,
       title: `${p.name} · 新建会话`,
       sub: `${machineName(p.machine)} · ${tilde(p.cwd)} · 默认 ${KIND_LABEL[p.kind] || p.kind}`,
       meta: "项目",
@@ -1845,7 +1846,7 @@
         const ck = canonSessKey(a.kind, a.machine, a.session);
         if (ck) cmdkSeen.add(ck);
         return {
-          ico: glyph(a), title: title(a), sub: `${KIND_LABEL[a.kind] || a.kind} · ${machineName(a.machine)} · ${tilde(a.cwd)}`,
+          key: "pane/" + a.pane_id, ico: glyph(a), title: title(a), sub: `${KIND_LABEL[a.kind] || a.kind} · ${machineName(a.machine)} · ${tilde(a.cwd)}`,
           meta: STATUS_LABEL[a.status] || a.status, dot: a.status,
           run: () => { location.hash = "#/p/" + encodeURIComponent(a.pane_id); },
         };
@@ -1854,7 +1855,7 @@
         const ck = canonSessKey(e.kind, e.machine, e.session);
         if (ck) cmdkSeen.add(ck);
         return {
-          ico: GLYPHS[e.kind] || GLYPHS.agent, title: extName(e), sub: `${KIND_LABEL[e.kind] || e.kind} · ${machineName(e.machine)}`,
+          key: "ext/" + e.id, ico: GLYPHS[e.kind] || GLYPHS.agent, title: extName(e), sub: `${KIND_LABEL[e.kind] || e.kind} · ${machineName(e.machine)}`,
           meta: EXT_STATE[e.status] || "运行中", dot: e.status || "unknown",
           run: () => { location.hash = "#/x/" + encodeURIComponent(e.id); },
         };
@@ -1873,7 +1874,7 @@
         if (ck) cmdkSeen.add(ck);
         const ts = (ck && extUpdatedMap.get(ck)) || Date.now();
         return {
-          t: new Date(ts), ico: glyph(a), title: title(a),
+          t: new Date(ts), key: "pane/" + a.pane_id, ico: glyph(a), title: title(a),
           sub: `${KIND_LABEL[a.kind] || a.kind} · ${machineName(a.machine)} · ${tilde(a.cwd)}`, meta: ago(new Date(ts).toISOString()),
           run: () => { location.hash = "#/p/" + encodeURIComponent(a.pane_id); },
         };
@@ -1883,7 +1884,7 @@
         if (ck && cmdkSeen.has(ck)) return [];
         if (ck) cmdkSeen.add(ck);
         return [{
-          t: new Date(e.updated || e.started), ico: GLYPHS[e.kind] || GLYPHS.agent, title: extName(e),
+          t: new Date(e.updated || e.started), key: "ext/" + e.id, ico: GLYPHS[e.kind] || GLYPHS.agent, title: extName(e),
           sub: `${KIND_LABEL[e.kind] || e.kind} · ${machineName(e.machine)} · ${tilde(e.cwd)}`, meta: ago(e.updated || e.started),
           run: () => { location.hash = "#/x/" + encodeURIComponent(e.id); },
         }];
@@ -1893,7 +1894,7 @@
         if (ck && cmdkSeen.has(ck)) return [];
         if (ck) cmdkSeen.add(ck);
         return [{
-          t: new Date(h.ended), ico: GLYPHS[h.kind] || GLYPHS.agent, title: histName(h),
+          t: new Date(h.ended), key: "history/" + h.id, ico: GLYPHS[h.kind] || GLYPHS.agent, title: histName(h),
           sub: `${KIND_LABEL[h.kind] || h.kind} · ${machineName(h.machine)} · ${tilde(h.cwd)}`, meta: ago(h.ended),
           run: () => { location.hash = "#/h/" + encodeURIComponent(h.id); },
         }];
@@ -1906,7 +1907,7 @@
       const ftItems = cmdkSearchHits.map((h) => {
         const where = h.kind === "collie" ? "Collie 主对话" : `${KIND_LABEL[h.kind] || h.kind} · ${machineName(h.machine)}${h.cwd ? " · " + tilde(h.cwd) : ""}`;
         return {
-          ico: h.kind === "collie" ? GLYPHS.collie : (GLYPHS[h.kind] || GLYPHS.agent),
+          key: "hit/" + h.hash, ico: h.kind === "collie" ? GLYPHS.collie : (GLYPHS[h.kind] || GLYPHS.agent),
           title: h.title || "会话",
           sub: where,
           snippet: h.snippet || "",
@@ -1924,6 +1925,8 @@
     const rawQ = cmdkInput.value;
     const needle = (rawQ || "").trim();
     const groups = buildCmdkItems(rawQ);
+    const ids = new Map();
+    cmdkIdx = Math.max(0, Math.min(cmdkIdx, groups.reduce((n, g) => n + g[1].length, 0) - 1));
     cmdkItems = [];
     let html = "";
     for (const [sec, list] of groups) {
@@ -1934,8 +1937,12 @@
       }
       for (const it of list) {
         const idx = cmdkItems.length;
+        const key = it.key || it.title;
+        const ordinal = ids.get(key) || 0;
+        ids.set(key, ordinal + 1);
+        it.option = optionID("cmd-" + ordinal, key);
         cmdkItems.push(it);
-        html += `<button type="button" class="cmdk-item${idx === cmdkIdx ? " on" : ""}" data-ci="${idx}">
+        html += `<button type="button" class="cmdk-item${idx === cmdkIdx ? " on" : ""}" data-ci="${idx}" id="${it.option}" tabindex="-1" role="option" aria-selected="${idx === cmdkIdx}">
           <span class="ci-ico">${it.ico}</span>
           <span class="ci-main">
             <div class="ci-title">${highlightMatchHTML(it.title, needle)}</div>
@@ -1946,7 +1953,9 @@
         </button>`;
       }
     }
-    cmdkList.innerHTML = html || (cmdkSearchBusy ? `<div class="cmdk-empty">正在跨电脑检索历史对话正文…</div>` : `<div class="cmdk-empty">没有找到匹配的会话、操作或对话内容</div>`);
+    cmdkList.innerHTML = html + (cmdkError ? readStateHTML("error", cmdkError)
+      : cmdkSearchBusy ? readStateHTML("loading") : html ? "" : readStateHTML("empty", "没有找到匹配的会话、操作或对话内容"));
+    syncOptions(cmdkInput, true, cmdkItems[cmdkIdx]?.option);
     cmdkList.querySelector(".cmdk-item.on")?.scrollIntoView({ block: "nearest" });
   }
   function openCmdk() {
@@ -1959,6 +1968,7 @@
     cmdkSearchQ = "";
     cmdkSearchHits = [];
     cmdkSearchBusy = false;
+    cmdkError = "";
     cmdkInput.value = "";
     cmdkIdx = 0;
     renderCmdk();
@@ -1968,6 +1978,7 @@
   $("#cmdk-btn")?.addEventListener("click", openCmdk);
   $("#cmdk-close")?.addEventListener("click", () => cmdk?.close());
   cmdk?.addEventListener("close", () => {
+    syncOptions(cmdkInput, false);
     clearTimeout(cmdkSearchTimer);
     abortCmdkSearch();
     cmdkSearchSeq++;
@@ -1984,6 +1995,10 @@
   cmdkInput?.addEventListener("input", () => {
     cmdkIdx = 0;
     const q = cmdkInput.value.trim();
+    cmdkError = "";
+    cmdkSearchSeq++;
+    abortCmdkSearch();
+    cmdkSearchHits = [];
     clearTimeout(cmdkSearchTimer);
     if ([...q].length < 2) {
       abortCmdkSearch();

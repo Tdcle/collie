@@ -1453,15 +1453,15 @@
     body.classList.remove("is-code", "is-flush");
     $("#" + prefix + "-name").textContent = fname;
     pathEl.textContent = path;
-    body.innerHTML = `<p class="fv-note muted">${path ? "读取中…" : "未指定文件"}</p>`;
+    body.innerHTML = path ? readStateHTML("loading") : readStateHTML("empty", "未指定文件");
     if (!path) return;
     try {
       machine ??= await chooseFileMachine(path, signal);
       if (!current()) return;
-      if (machine === null) { body.textContent = "未选择电脑"; return; }
+      if (machine === null) { body.innerHTML = readStateHTML("empty", "未选择电脑"); return; }
       const meta = previous ? { ...previous, signal } : await fileMeta(path, machine, signal);
       if (!current()) return;
-      if (!meta) { body.textContent = "未选择电脑"; return; }
+      if (!meta) { body.innerHTML = readStateHTML("empty", "未选择电脑"); return; }
       machine = meta.machine;
       const f = await readPreview(path, meta, offset);
       if (!current() || !f) return;
@@ -1478,7 +1478,8 @@
         return url;
       };
       setHead("", "", false);
-      if (f.kind === "image") {
+      if (!f.size) { body.innerHTML = readStateHTML("empty", "空文件"); }
+      else if (f.kind === "image") {
         const ext = path.split(".").pop().toLowerCase();
         const src = setObjectURL(new Blob([f.blob], { type: IMG_TYPE[ext] || "image/" + ext }));
         body.innerHTML = `<div class="fv-img rv-img"><img src="${src}" data-wide-img="${esc(path)}" alt="${esc(fname)}"></div>`;
@@ -1510,7 +1511,7 @@
       if (sc) sc.scrollTop = sc.scrollLeft = 0;
     } catch (e) {
       if (!current()) return;
-      body.innerHTML = `<p class="fv-note">${esc(e.message)} <button class="btn small">重试</button></p>`;
+      body.innerHTML = readStateHTML(e.status === 409 ? "stale" : "error", e.message, "file-retry");
       const retry = body.querySelector("button");
       if (retry) retry.onclick = () => { if (current()) previewFile(path, machine, wide); };
     }
@@ -2149,13 +2150,14 @@
     clearTimeout(paneTimer);
     // Until it has been dragged: a little under half the window.
     setFileW(Math.max(Math.min(store.get("fileW", 0) || innerWidth * 0.45, fileMax()), 360));
-    if (pane.hidden) { pane.hidden = false; pane.offsetWidth; }
+    if (pane.hidden) { pane._return = document.activeElement; pane.hidden = false; pane.offsetWidth; }
     $("#app").classList.add("has-file");
   }
   function closeFilePane() {
     $("#app").classList.remove("has-file");
     fileSeq++;
     transfers.pane?.abort();
+    restoreFocus(pane._return);
     clearTimeout(paneTimer);
     paneTimer = setTimeout(() => {
       pane.hidden = true;

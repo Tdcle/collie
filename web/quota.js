@@ -217,6 +217,10 @@
     function toggleQuotaPop(open) {
       if (!quotaPop || !quotaBtn) return;
       const want = open ?? quotaPop.hidden;
+      if (want && quotaPop.hidden) quotaPop._return = document.activeElement === document.body ? quotaBtn : document.activeElement;
+      if (!want && !quotaPop.hidden && quotaPop.contains?.(document.activeElement)) {
+        (quotaPop._return?.isConnected ? quotaPop._return : quotaBtn).focus?.({ preventScroll: true });
+      }
       quotaPop.hidden = !want;
       quotaBtn.classList.toggle("active", want);
       quotaBtn.setAttribute("aria-expanded", String(want));

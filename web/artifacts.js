@@ -218,8 +218,12 @@
           if (headSetter) headSetter("HTML", htmlText, true);
           body.classList.add("is-flush");
           const renderHTMLMode = (mode) => {
-            const seg = `<div class="fv-seg" role="tablist" aria-label="HTML 查看方式">
+            if (f.signal?.aborted) return;
+            const interactive = mode === "interactive";
+            if (interactive && !window.confirm("仅本次预览允许该文件在隔离沙箱内运行内联脚本。请确认你信任文件来源。")) return;
+            const seg = `<div class="fv-seg" role="group" aria-label="HTML 查看方式">
               <button type="button" class="fv-seg-btn ${mode === "preview" ? "active" : ""}" data-html-mode="preview">预览</button>
+              ${f.size === f.blob?.size ? `<button type="button" class="fv-seg-btn ${interactive ? "active" : ""}" data-html-mode="interactive">交互预览</button>` : ""}
               <button type="button" class="fv-seg-btn ${mode === "source" ? "active" : ""}" data-html-mode="source">源码</button>
             </div>`;
             if (mode === "source") {
@@ -238,12 +242,19 @@
               body.innerHTML = `${makeToolbar("HTML 源码 · " + fmtSize(f.size), seg)}${srcHTML}`;
             } else {
               body.classList.remove("is-code");
-              body.innerHTML = `${makeToolbar("沙箱网页预览 · " + fmtSize(f.size), seg)}<iframe class="fv-pdf fv-html" sandbox="allow-scripts allow-forms allow-popups allow-modals" referrerpolicy="no-referrer" title="${esc(path)}"></iframe>`;
+              body.innerHTML = `${makeToolbar("沙箱网页预览 · " + fmtSize(f.size), seg)}<iframe class="fv-pdf fv-html" sandbox="${interactive ? "allow-scripts" : ""}" referrerpolicy="no-referrer" title="${esc(path)}"></iframe>`;
               const frame = body.querySelector("iframe.fv-html");
-              if (frame) frame.srcdoc = htmlText;
+              const policy = "default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'"
+                + (interactive ? "; script-src 'unsafe-inline'" : "");
+              if (frame) frame.srcdoc = `<meta http-equiv="Content-Security-Policy" content="${policy}">` + htmlText;
             }
             body.querySelectorAll("[data-html-mode]").forEach((btn) => {
-              btn.addEventListener("click", () => renderHTMLMode(btn.dataset.htmlMode));
+              btn.setAttribute("aria-pressed", String(btn.dataset.htmlMode === mode));
+              btn.addEventListener("click", () => {
+                if (btn.dataset.htmlMode === mode) return;
+                renderHTMLMode(btn.dataset.htmlMode);
+                body.querySelector("[aria-pressed=true]")?.focus({ preventScroll: true });
+              });
             });
           };
           renderHTMLMode("preview");

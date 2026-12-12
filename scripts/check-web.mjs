@@ -294,8 +294,8 @@ function runScenario(authed, initHash = "#/collie?quotas=1") {
   const appJS = '/* Collie — web console + super-agent for herdr. No build step, no framework. */\n(() => {\n  "use strict";\n'
     + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
     + "})();\n";
-  vm.runInContext(appJS, ctx, { filename: "web/app.js" });
-  return { getEl, listeners, updateRouter: router => onSuper({ data: JSON.stringify({ router, workers: [], entries: [] }) }) };
+  vm.runInContext(appJS.replace("  boot();\n})();", "  window.fixture = { mdRender, artifactUI, routeReq }; boot();\n})();"), ctx, { filename: "web/app.js" });
+  return { fixture: ctx.fixture, getEl, listeners, updateRouter: router => onSuper({ data: JSON.stringify({ router, workers: [], entries: [] }) }) };
 }
 
 // 1. Unauthenticated visitor must see #login!
@@ -311,6 +311,21 @@ const auth = runScenario(true);
 await new Promise((r) => setTimeout(r, 50));
 if (auth.getEl("#app").hidden !== false || auth.getEl("#v-collie").hidden !== false) {
   throw new Error("Expected #app and #v-collie to be visible when authenticated");
+}
+// Inert fixtures: text must survive Markdown, math, file titles and CSV as text.
+{
+  const { mdRender, artifactUI, routeReq } = auth.fixture;
+  const literal = "<sample-note> & \"quoted\"";
+  const html = mdRender("# " + literal + "\n\n[标签](odd:sample)\n\n```txt\n" + literal + "\n```\n\n$\\frac{a}{\\sqrt{b}}$");
+  assert(!html.includes("<sample-note>") && !html.includes('href="odd:') && html.includes("&lt;sample-note&gt;") && html.includes("<math"));
+  const body = { classList: { add() {}, remove() {} }, querySelector: () => null, querySelectorAll: () => [] };
+  const opts = { body, pathEl: {}, setHead() {} };
+  await artifactUI.renderRichFilePane("fixture.csv", { kind: "csv", text: "head,value\ntext,<sample-note>", size: 30 }, null, opts);
+  assert(body.innerHTML.includes("&lt;sample-note&gt;") && !body.innerHTML.includes("<sample-note>"));
+  await artifactUI.renderRichFilePane(literal + ".html", { kind: "html", text: "<p>sample</p>", size: 13, blob: { size: 13 } }, null, opts);
+  assert(body.innerHTML.includes('sandbox=""') && !body.innerHTML.includes("allow-scripts") && body.innerHTML.includes('data-html-mode="interactive"'));
+  assert(!body.innerHTML.includes("<sample-note>"));
+  assert.equal(routeReq("/api/file?path=a!other").hub, null);
 }
 const threadHTML = auth.getEl("#super-thread").innerHTML;
 if (!threadHTML.includes("artifact-cards") || !threadHTML.includes("art-badge is-table")) {

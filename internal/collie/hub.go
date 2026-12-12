@@ -159,6 +159,10 @@ func (s *Server) forwardWithProject(w http.ResponseWriter, r *http.Request, mach
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
+			if path == "/api/file" && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/html") {
+				// Enforce the same restrictive policy for older nodes.
+				setHTMLSandboxHeaders(resp.Header)
+			}
 			if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 				s.activeSSE.Add(1)
 				streaming = true

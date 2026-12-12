@@ -25,7 +25,7 @@ const (
 	fileTextMax     = 1 << 20
 	fileHTMLMax     = 5 << 20
 	fileArtifactMax = 100 << 20
-	htmlSandboxCSP  = "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads"
+	htmlSandboxCSP  = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'"
 )
 
 func isHTMLPath(p string) bool {
