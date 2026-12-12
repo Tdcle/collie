@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -126,58 +127,43 @@ func isMirroredSkillDir(dir string) bool {
 	return err == nil
 }
 
-func copySkillDirAsMirror(srcDir, dstDir string) {
-	_ = os.RemoveAll(dstDir)
-	_ = os.MkdirAll(dstDir, 0o700)
-	filepath.WalkDir(srcDir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || p == srcDir {
-			return nil
-		}
-		rel, rerr := filepath.Rel(srcDir, p)
-		if rerr != nil {
-			return nil
-		}
-		if d.Name() == collieMirrorMarker || d.Name() == collieManagedMarker {
-			return nil
-		}
-		target := filepath.Join(dstDir, rel)
-		if d.IsDir() {
-			_ = os.MkdirAll(target, 0o700)
-			return nil
-		}
-		if b, err := os.ReadFile(p); err == nil {
-			_ = os.MkdirAll(filepath.Dir(target), 0o700)
-			_ = os.WriteFile(target, b, 0o600)
-		}
-		return nil
-	})
-	_ = os.WriteFile(filepath.Join(dstDir, collieMirrorMarker), []byte("mirrored from canonical skill store\n"), 0o600)
+func skillFile(rel string) bool {
+	return filepath.Base(rel) != collieMirrorMarker && filepath.Base(rel) != collieManagedMarker
 }
 
-func copySkillDirClean(srcDir, dstDir string) {
-	_ = os.MkdirAll(dstDir, 0o700)
-	filepath.WalkDir(srcDir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || p == srcDir {
-			return nil
+func copySkillDirAsMirror(srcDir, dstDir string) {
+	if _, e := os.Lstat(dstDir); e == nil && !isMirroredSkillDir(dstDir) {
+		return
+	}
+	files, e := scanTree(srcDir, skillFile, nil)
+	if e != nil {
+		log.Print(e)
+		return
+	}
+	// Mirror state is local metadata, never part of a router collection.
+	state := filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(dstDir)))), "sync", hashToken(dstDir)+".json")
+	if e = applyManifest(dstDir, state, manifest("mirror", files, nil), skillFile, false); e != nil {
+		log.Print(e)
+		return
+	}
+	if e = replaceSyncFile(filepath.Join(dstDir, collieMirrorMarker), []byte("mirrored from canonical skill store\n")); e != nil {
+		log.Print(e)
+	}
+}
+func copySkillDirClean(srcDir, dstDir string) error {
+	files, e := scanTree(srcDir, skillFile, nil)
+	if e != nil {
+		return e
+	}
+	for _, f := range files {
+		if e = checkMemoryPath(dstDir, f.Path); e != nil {
+			return e
 		}
-		rel, rerr := filepath.Rel(srcDir, p)
-		if rerr != nil {
-			return nil
+		if e = replaceSyncFile(filepath.Join(dstDir, f.Path), []byte(f.Text)); e != nil {
+			return e
 		}
-		if d.Name() == collieMirrorMarker || d.Name() == collieManagedMarker {
-			return nil
-		}
-		target := filepath.Join(dstDir, rel)
-		if d.IsDir() {
-			_ = os.MkdirAll(target, 0o700)
-			return nil
-		}
-		if b, err := os.ReadFile(p); err == nil {
-			_ = os.MkdirAll(filepath.Dir(target), 0o700)
-			_ = os.WriteFile(target, b, 0o600)
-		}
-		return nil
-	})
+	}
+	return nil
 }
 
 // normalizeRouterSkills ensures canonical skills in `skills/<slug>` (shared) and
@@ -230,7 +216,6 @@ func normalizeRouterSkills(routerDir string) {
 		}
 	}
 
-	routerSlugs := map[string]bool{}
 	if entries, err := os.ReadDir(agentsRoot); err == nil {
 		for _, e := range entries {
 			if !e.IsDir() || !validSkillSlug(e.Name()) || sharedSlugs[e.Name()] {
@@ -238,29 +223,17 @@ func normalizeRouterSkills(routerDir string) {
 			}
 			adir := filepath.Join(agentsRoot, e.Name())
 			if isMirroredSkillDir(adir) {
-				// Stale mirror of a removed/demoted shared skill.
-				_ = os.RemoveAll(adir)
+
 				continue
 			}
 			if !isFile(filepath.Join(adir, "SKILL.md")) {
 				continue
 			}
-			routerSlugs[e.Name()] = true
+
 			copySkillDirAsMirror(adir, filepath.Join(claudeRoot, e.Name()))
 		}
 	}
 
-	// Clean stale mirrors in .claude/skills.
-	if entries, err := os.ReadDir(claudeRoot); err == nil {
-		for _, e := range entries {
-			if !e.IsDir() {
-				continue
-			}
-			if !sharedSlugs[e.Name()] && !routerSlugs[e.Name()] && isMirroredSkillDir(filepath.Join(claudeRoot, e.Name())) {
-				_ = os.RemoveAll(filepath.Join(claudeRoot, e.Name()))
-			}
-		}
-	}
 }
 
 func readSkillEntry(dir, slug, scope string, meta bool) *collieSkill {
@@ -359,78 +332,122 @@ func (sp *Super) panelSkills(meta bool) []*collieSkill {
 	return out
 }
 
-func (sp *Super) collectSharedSkillBundles() []sharedSkillBundle {
-	rdir := sp.routerDir()
-	sharedRoot := filepath.Join(rdir, "skills")
-	var bundles []sharedSkillBundle
-	entries, err := os.ReadDir(sharedRoot)
+func skillPath(p string) bool {
+	slug, rel, ok := strings.Cut(p, "/")
+	return ok && validSkillSlug(slug) && skillFile(rel)
+}
+func (sp *Super) sharedManifest() (treeManifest, error) {
+	root := filepath.Join(sp.routerDir(), "skills")
+	entries, err := os.ReadDir(root)
 	if err != nil {
-		return nil
+		return treeManifest{}, err
 	}
-	for _, e := range entries {
-		if !e.IsDir() || !validSkillSlug(e.Name()) {
+	all := []routerSyncItem{}
+	for _, d := range entries {
+		if !d.IsDir() || !validSkillSlug(d.Name()) {
 			continue
 		}
-		sdir := filepath.Join(sharedRoot, e.Name())
-		if !isFile(filepath.Join(sdir, "SKILL.md")) {
-			continue
+		dir := filepath.Join(root, d.Name())
+		if _, e := os.Stat(filepath.Join(dir, "SKILL.md")); e != nil {
+			return treeManifest{}, e
 		}
-		files := collectFileTree(sdir, func(rel string) bool {
-			base := filepath.Base(rel)
-			return base != collieMirrorMarker && base != collieManagedMarker
-		}, nil)
-		if len(files) > 0 {
-			bundles = append(bundles, sharedSkillBundle{Slug: e.Name(), Files: files})
+		files, e := scanTree(dir, skillFile, nil)
+		if e != nil {
+			return treeManifest{}, e
+		}
+		for _, f := range files {
+			f.Path = d.Name() + "/" + f.Path
+			all = append(all, f)
 		}
 	}
-	sort.Slice(bundles, func(i, j int) bool { return bundles[i].Slug < bundles[j].Slug })
-	return bundles
+	return sp.outbound(all, true)
 }
 
-// applySharedSkillsToHome writes Collie-managed shared skills into the user's
-// ~/.agents/skills, ~/.codex/skills, and ~/.claude/skills directories on a host.
-// Pre-existing user or system skills without `.collie-managed` are NEVER touched.
-func applySharedSkillsToHome(home string, bundles []sharedSkillBundle) error {
-	if strings.TrimSpace(home) == "" {
-		return nil
-	}
-	roots := []string{
-		filepath.Join(home, ".agents", "skills"),
-		filepath.Join(home, ".codex", "skills"),
-		filepath.Join(home, ".claude", "skills"),
-	}
-	want := map[string]sharedSkillBundle{}
+func legacySkills(bundles []sharedSkillBundle) treeManifest {
+	files := []routerSyncItem{}
 	for _, b := range bundles {
-		if validSkillSlug(b.Slug) {
-			want[b.Slug] = b
+		for _, f := range b.Files {
+			f.Path = b.Slug + "/" + f.Path
+			files = append(files, f)
 		}
 	}
-	for _, root := range roots {
-		if err := os.MkdirAll(root, 0o700); err != nil {
-			continue
+	return manifest("hub", files, nil)
+}
+func applySharedSkillsToHome(home string, bundles []sharedSkillBundle) error {
+	return installSkills(home, legacySkills(bundles), true)
+}
+func installSkills(home string, m treeManifest, legacy bool) error {
+	if home == "" {
+		return fmt.Errorf("missing skills home")
+	}
+	if e := m.validate("hub", skillPath); e != nil {
+		return e
+	}
+	for _, folder := range []string{".agents", ".codex", ".claude"} {
+		root := filepath.Join(home, folder, "skills")
+		if e := checkMemoryPath(home, filepath.Join(folder, "skills")); e != nil {
+			return e
 		}
-		// 1. Install or update wanted skills (skipping any non-Collie directory of the same name).
-		for slug, bundle := range want {
-			dst := filepath.Join(root, slug)
-			if st, err := os.Stat(dst); err == nil && st.IsDir() {
-				if _, mErr := os.Stat(filepath.Join(dst, collieManagedMarker)); mErr != nil {
-					// Owned by user / external installer — never clobber!
-					continue
-				}
+		managed := map[string]bool{}
+		check := func(path string) error {
+			slug, _, _ := strings.Cut(path, "/")
+			if _, ok := managed[slug]; ok {
+				return nil
 			}
-			_ = applyFileTree(dst, bundle.Files, []string{"."}, nil, nil)
-			_ = os.WriteFile(filepath.Join(dst, collieManagedMarker), []byte("managed by collie hub\n"), 0o600)
+			dir := filepath.Join(root, slug)
+			st, e := os.Lstat(dir)
+			if os.IsNotExist(e) {
+				managed[slug] = true
+				return nil
+			}
+			if e != nil {
+				return e
+			}
+			if !st.IsDir() {
+				managed[slug] = false
+				return nil
+			}
+			marker, e := os.Lstat(filepath.Join(dir, collieManagedMarker))
+			if e != nil && !os.IsNotExist(e) {
+				return e
+			}
+			managed[slug] = e == nil && marker.Mode().IsRegular()
+			return nil
 		}
-		// 2. Remove stale Collie-managed skills no longer in `want`.
-		if entries, err := os.ReadDir(root); err == nil {
-			for _, e := range entries {
-				if !e.IsDir() || want[e.Name()].Slug != "" {
-					continue
-				}
-				dst := filepath.Join(root, e.Name())
-				if _, mErr := os.Stat(filepath.Join(dst, collieManagedMarker)); mErr == nil {
-					_ = os.RemoveAll(dst)
-				}
+		files := []routerSyncItem{}
+		dead := hashes{}
+		for _, f := range m.Files {
+			if e := check(f.Path); e != nil {
+				return e
+			}
+			slug, _, _ := strings.Cut(f.Path, "/")
+			if managed[slug] {
+				files = append(files, f)
+			}
+		}
+		for p, h := range m.Deleted {
+			if e := check(p); e != nil {
+				return e
+			}
+			slug, _, _ := strings.Cut(p, "/")
+			if managed[slug] {
+				dead[p] = h
+			}
+		}
+		state := filepath.Join(home, ".collie", "sync", folder+"-skills.json")
+		if e := applyManifest(root, state, manifest("hub", files, dead), skillPath, legacy); e != nil {
+			return e
+		}
+		for slug, ok := range managed {
+			if !ok {
+				continue
+			}
+			dir := filepath.Join(root, slug)
+			if !isFile(filepath.Join(dir, "SKILL.md")) {
+				continue
+			}
+			if e := replaceSyncFile(filepath.Join(dir, collieManagedMarker), []byte("managed by collie hub\n")); e != nil {
+				return e
 			}
 		}
 	}
@@ -439,53 +456,80 @@ func applySharedSkillsToHome(home string, bundles []sharedSkillBundle) error {
 
 func (s *Server) skillsSync(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Skills []sharedSkillBundle `json:"skills"`
+		Skills   []sharedSkillBundle
+		Manifest treeManifest
 	}
-	if !decode(w, r, &body) {
+	if e := decodeSync(r.Body, &body); e != nil {
+		fail(w, e)
 		return
 	}
-	if err := applySharedSkillsToHome(s.home, body.Skills); err != nil {
-		writeJSON(w, 500, map[string]any{"error": err.Error()})
+	legacy := !strings.HasSuffix(r.URL.Path, "/v2")
+	m := body.Manifest
+	if legacy {
+		m = legacySkills(body.Skills)
+	}
+	if e := installSkills(s.home, m, legacy); e != nil {
+		fail(w, e)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "count": len(body.Skills)})
+	writeJSON(w, 200, map[string]any{"ok": true, "hash": m.Hash})
 }
 
-func (sp *Super) syncSharedSkillsToNode(ctx context.Context, machineID string, bundles []sharedSkillBundle) {
-	if machineID == "" || sp.s == nil || sp.s.herdr == nil {
-		return
+func (sp *Super) syncSharedSkillsToNode(ctx context.Context, id string, m treeManifest) error {
+	if !sp.s.nodeSupports(id, treeCap) {
+		return nil
 	}
-	client, err := sp.s.herdr.Client(machineID)
-	if err != nil {
-		return
+	client, e := sp.s.herdr.Client(id)
+	if e != nil {
+		return e
 	}
-	b, _ := json.Marshal(map[string]any{"skills": bundles})
-	cctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	b, _ := json.Marshal(map[string]any{"manifest": m})
+	c, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(cctx, "POST", "http://node/api/skills-sync", bytes.NewReader(b))
-	if err != nil {
-		return
+	req, e := http.NewRequestWithContext(c, "POST", "http://node/api/skills-sync/v2", bytes.NewReader(b))
+	if e != nil {
+		return e
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if resp, err := client.Do(req); err == nil {
-		resp.Body.Close()
+	resp, e := client.Do(req)
+	if e != nil {
+		return e
 	}
+	var ack struct {
+		OK   bool
+		Hash string
+	}
+	if e = syncReply(resp, &ack); e != nil {
+		return e
+	}
+	if !ack.OK || ack.Hash != m.Hash {
+		return fmt.Errorf("unverified skill sync")
+	}
+	return nil
 }
 
 func (sp *Super) syncSharedSkillsAllNodes() {
 	if sp == nil || sp.s == nil {
 		return
 	}
-	bundles := sp.collectSharedSkillBundles()
-	_ = applySharedSkillsToHome(sp.s.home, bundles)
+	m, e := sp.sharedManifest()
+	if e != nil {
+		log.Print(e)
+		return
+	}
+	if e = installSkills(sp.s.home, m, false); e != nil {
+		log.Print(e)
+	}
 	if sp.s.herdr == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	for _, m := range sp.s.herdr.Machines() {
-		if !m.Local && m.Online && m.ID != "" {
-			sp.syncSharedSkillsToNode(ctx, m.ID, bundles)
+	for _, node := range sp.s.herdr.Machines() {
+		if !node.Local && node.Online && node.ID != "" {
+			if e = sp.syncSharedSkillsToNode(ctx, node.ID, m); e != nil {
+				log.Print(e)
+			}
 		}
 	}
 }
@@ -514,58 +558,45 @@ func (sp *Super) seedMissingSkillsFromNode(ctx context.Context, machineID string
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(cctx, "GET", "http://node/api/router-sync", nil)
+	u := "http://node/api/router-sync"
+	v2 := sp.s.nodeSupports(machineID, treeCap)
+	if v2 {
+		u += "?v=2"
+	}
+	req, _ := http.NewRequestWithContext(cctx, "GET", u, nil)
 	resp, err := client.Do(req)
 	if err != nil {
 		return
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return
-	}
 	var out struct {
-		Files []routerSyncItem `json:"files"`
+		Files    []routerSyncItem
+		Manifest treeManifest
 	}
-	if json.NewDecoder(resp.Body).Decode(&out) != nil {
+	if err = syncReply(resp, &out); err != nil {
+		log.Print(err)
 		return
 	}
-
-	rdir := sp.routerDir()
-	imported := false
-	for _, it := range out.Files {
-		if !isSafeRouterRel(it.Path) || !routerSkillPullRel(it.Path) {
-			continue
+	if v2 {
+		if err = out.Manifest.validate("node", routerEditableRel); err != nil {
+			log.Print(err)
+			return
 		}
-		// Extract slug to check if Hub already has this skill in either scope.
-		var slug string
-		switch {
-		case strings.HasPrefix(it.Path, "skills/"):
-			slug = strings.SplitN(strings.TrimPrefix(it.Path, "skills/"), "/", 2)[0]
-		case strings.HasPrefix(it.Path, ".agents/skills/"):
-			slug = strings.SplitN(strings.TrimPrefix(it.Path, ".agents/skills/"), "/", 2)[0]
-		case strings.HasPrefix(it.Path, ".claude/skills/"):
-			slug = strings.SplitN(strings.TrimPrefix(it.Path, ".claude/skills/"), "/", 2)[0]
-		}
-		if !validSkillSlug(slug) {
-			continue
-		}
-		if isFile(filepath.Join(rdir, "skills", slug, "SKILL.md")) || isFile(filepath.Join(rdir, ".agents", "skills", slug, "SKILL.md")) {
-			// If we're still importing sibling files of the same newly imported slug, allow missing files.
-			dst := filepath.Join(rdir, filepath.FromSlash(it.Path))
-			if isFile(dst) {
-				continue
-			}
-		}
-		dst := filepath.Join(rdir, filepath.FromSlash(it.Path))
-		if _, err := os.Stat(dst); os.IsNotExist(err) {
-			_ = os.MkdirAll(filepath.Dir(dst), 0o700)
-			if os.WriteFile(dst, []byte(it.Text), 0o600) == nil {
-				imported = true
-			}
+		out.Files = out.Manifest.Files
+	}
+	files := []routerSyncItem{}
+	deleted, err := loadHashes(sp.syncState("deleted"))
+	if err != nil {
+		log.Print(err)
+		return
+	}
+	for _, f := range out.Files {
+		if routerSkillPullRel(f.Path) && deleted[f.Path] == "" {
+			files = append(files, f)
 		}
 	}
-	if imported {
-		normalizeRouterSkills(rdir)
+	if err = applyManifest(sp.routerDir(), sp.syncState("seed/"+machineID), manifest("node", files, nil), routerSkillPullRel, true); err != nil {
+		log.Print(err)
+		return
 	}
 	sp.mu.Lock()
 	sp.seededSkillNodes[machineID] = true
@@ -580,8 +611,13 @@ func (sp *Super) onNodeConnected(machineID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	sp.seedMissingSkillsFromNode(ctx, machineID)
-	bundles := sp.collectSharedSkillBundles()
-	sp.syncSharedSkillsToNode(ctx, machineID, bundles)
+	m, e := sp.sharedManifest()
+	if e == nil {
+		e = sp.syncSharedSkillsToNode(ctx, machineID, m)
+	}
+	if e != nil {
+		log.Print(e)
+	}
 }
 
 func (sp *Super) syncActiveRouterNodeAsync() {
@@ -640,29 +676,44 @@ func (s *Server) superSaveSkill(w http.ResponseWriter, r *http.Request) {
 		prevSlug = slug
 	}
 	prevScope := strings.TrimSpace(body.PrevScope)
-	if validSkillSlug(prevSlug) && (prevSlug != slug || (prevScope != "" && prevScope != scope)) {
+	moving := prevSlug != slug || prevScope != "" && prevScope != scope
+	var dead []routerSyncItem
+	var dirs []string
+	if moving {
+		if !validSkillSlug(prevSlug) {
+			fail(w, fmt.Errorf("invalid previous skill"))
+			return
+		}
+		var err error
+		dead, dirs, err = collectSkillDelete(rdir, prevSlug, targetDir)
+		if err != nil {
+			fail(w, err)
+			return
+		}
 		oldDir := filepath.Join(rdir, "skills", prevSlug)
 		if prevScope == "router" {
 			oldDir = filepath.Join(rdir, ".agents", "skills", prevSlug)
 		}
-		if oldDir != targetDir && isFile(filepath.Join(oldDir, "SKILL.md")) {
-			copySkillDirClean(oldDir, targetDir)
-			_ = os.RemoveAll(oldDir)
+		if !isFile(filepath.Join(oldDir, "SKILL.md")) {
+			fail(w, fmt.Errorf("missing previous skill %s", prevSlug))
+			return
 		}
-		_ = os.RemoveAll(filepath.Join(rdir, ".claude", "skills", prevSlug))
-		if prevScope == "shared" && scope == "router" {
-			_ = os.RemoveAll(filepath.Join(rdir, "skills", prevSlug))
-		} else if prevScope == "router" && scope == "shared" {
-			_ = os.RemoveAll(filepath.Join(rdir, ".agents", "skills", prevSlug))
+		if _, err = os.Lstat(targetDir); err == nil && !(prevSlug == slug && isMirroredSkillDir(targetDir)) {
+			fail(w, fmt.Errorf("target skill already exists: %s", slug))
+			return
+		} else if err != nil && !os.IsNotExist(err) {
+			fail(w, err)
+			return
 		}
-	} else if scope == "router" {
-		// Ensure it doesn't remain duplicated in shared skills/
-		_ = os.RemoveAll(filepath.Join(rdir, "skills", slug))
-	} else if scope == "shared" {
-		// Remove non-mirror copy in .agents/skills before normalizeRouterSkills mirrors it cleanly
-		_ = os.RemoveAll(filepath.Join(rdir, ".agents", "skills", slug))
+		files, err := scanTree(oldDir, skillFile, nil)
+		if err == nil {
+			err = applyManifest(targetDir, sp.syncState("move/"+targetDir), manifest("move", files, nil), skillFile, false)
+		}
+		if err != nil {
+			fail(w, err)
+			return
+		}
 	}
-
 	if err := os.MkdirAll(targetDir, 0o700); err != nil {
 		fail(w, err)
 		return
@@ -672,9 +723,15 @@ func (s *Server) superSaveSkill(w http.ResponseWriter, r *http.Request) {
 	if _, _, _ = parseSkillMarkdown(text); !strings.HasPrefix(text, "---\n") {
 		text = fmt.Sprintf("---\nname: %s\ndescription: 自定义技能\n---\n\n%s", slug, text)
 	}
-	if err := os.WriteFile(filepath.Join(targetDir, "SKILL.md"), []byte(text), 0o600); err != nil {
+	if err := replaceSyncFile(filepath.Join(targetDir, "SKILL.md"), []byte(text)); err != nil {
 		fail(w, err)
 		return
+	}
+	if moving {
+		if err := sp.deleteSkillFiles(rdir, dead, dirs); err != nil {
+			fail(w, err)
+			return
+		}
 	}
 	normalizeRouterSkills(rdir)
 	sp.syncActiveRouterNodeAsync()
@@ -696,11 +753,92 @@ func (s *Server) superDeleteSkill(w http.ResponseWriter, r *http.Request) {
 	}
 	sp := s.sup
 	rdir := sp.routerDir()
-	_ = os.RemoveAll(filepath.Join(rdir, "skills", slug))
-	_ = os.RemoveAll(filepath.Join(rdir, ".agents", "skills", slug))
-	_ = os.RemoveAll(filepath.Join(rdir, ".claude", "skills", slug))
+	dead, dirs, err := collectSkillDelete(rdir, slug, "")
+	if err == nil {
+		err = sp.deleteSkillFiles(rdir, dead, dirs)
+	}
+	if err != nil {
+		fail(w, err)
+		return
+	}
 	normalizeRouterSkills(rdir)
 	sp.syncActiveRouterNodeAsync()
 	go sp.syncSharedSkillsAllNodes()
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// Remove only directories proven empty after the explicit file deletes.
+// A new or previously unreadable file must never be removed recursively.
+func removeEmptySkillDirs(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			return fmt.Errorf("untracked file in skill %q", entry.Name())
+		}
+		if err = removeEmptySkillDirs(filepath.Join(dir, entry.Name())); err != nil {
+			return err
+		}
+	}
+	return os.Remove(dir)
+}
+
+func collectSkillDelete(root, slug, except string) (dead []routerSyncItem, dirs []string, err error) {
+	shared := isFile(filepath.Join(root, "skills", slug, "SKILL.md"))
+	for _, prefix := range []string{"skills/", ".agents/skills/", ".claude/skills/"} {
+		dir := filepath.Join(root, prefix, slug)
+		if dir == except {
+			continue
+		}
+		if _, e := os.Lstat(dir); os.IsNotExist(e) {
+			continue
+		} else if e != nil {
+			return nil, nil, e
+		}
+		// Never claim a same-name user directory as a mirror.
+		if prefix == ".claude/skills/" || shared && prefix == ".agents/skills/" {
+			if !isMirroredSkillDir(dir) {
+				continue
+			}
+		} else if !isFile(filepath.Join(dir, "SKILL.md")) {
+			return nil, nil, fmt.Errorf("incomplete skill %s", dir)
+		}
+		files, e := scanTree(dir, nil, nil)
+		if e != nil {
+			return nil, nil, e
+		}
+		dirs = append(dirs, dir)
+		for _, f := range files {
+			f.Path = prefix + slug + "/" + f.Path
+			dead = append(dead, f)
+		}
+	}
+	return dead, dirs, nil
+}
+
+func (sp *Super) deleteSkillFiles(root string, dead []routerSyncItem, dirs []string) error {
+	if e := sp.recordDeletes(dead); e != nil {
+		return e
+	}
+	for _, f := range dead {
+		path := filepath.Join(root, f.Path)
+		current, e := os.ReadFile(path)
+		if e != nil || string(current) != f.Text {
+			return fmt.Errorf("skill changed during deletion: %s", f.Path)
+		}
+		if e = os.Remove(path); e != nil {
+			return e
+		}
+	}
+	for _, dir := range dirs {
+		if e := removeEmptySkillDirs(dir); e != nil {
+			return e
+		}
+	}
+	return nil
 }

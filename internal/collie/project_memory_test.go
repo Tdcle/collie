@@ -355,14 +355,21 @@ func TestProjectMemorySyncAndLegacyAPI(t *testing.T) {
 	for _, allow := range []func(string) bool{nil, routerEditableRel} {
 		root := sp.routerDir()
 		files := []routerSyncItem{{"memory/projects/project/current/status.md", "old"}, {"memory/notes/../projects/project/current/status.md", "old"}, {"memory/projects/project/current/new.md", "old"}, {"memory/notes/live.md", "notes"}}
-		if err := applyRouterTree(root, files, []string{"memory"}, allow); err != nil {
+		state := sp.syncState("test")
+		if e := applyManifest(root, state, manifest("hub", files, nil), routerSyncFilter(allow), false); e == nil {
+			t.Fatal("accepted protected path")
+		}
+		if err := applyManifest(root, state, manifest("hub", files[3:], nil), routerSyncFilter(allow), false); err != nil {
 			t.Fatal(err)
 		}
-		collected := collectRouterTree(root, allow)
+		collected, err := scanTree(root, routerSyncFilter(allow), routerProjectRel)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if len(collected) != 1 || collected[0].Path != "memory/notes/live.md" {
 			t.Fatalf("sync leaked files: %+v", collected)
 		}
-		if err := applyRouterTree(root, nil, []string{"memory"}, allow); err != nil {
+		if err := applyManifest(root, state, manifest("hub", []routerSyncItem{}, hashes{"memory/notes/live.md": hashToken("notes")}), routerSyncFilter(allow), false); err != nil {
 			t.Fatal(err)
 		}
 		assertProjection(t, sp, edit)

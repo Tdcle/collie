@@ -212,6 +212,12 @@ func (s *Server) superDeleteMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := filepath.Join(s.sup.memDir(), filepath.FromSlash(rel))
+	if b, e := os.ReadFile(p); e == nil {
+		if e = s.sup.recordDeletes([]routerSyncItem{{"memory/" + rel, string(b)}}); e != nil {
+			fail(w, e)
+			return
+		}
+	}
 	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 		fail(w, err)
 		return

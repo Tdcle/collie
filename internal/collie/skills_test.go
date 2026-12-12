@@ -1,6 +1,7 @@
 package collie
 
 import (
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -84,7 +85,7 @@ func TestApplySharedSkillsPreservesUserSkills(t *testing.T) {
 	os.MkdirAll(userSkill, 0o700)
 	os.WriteFile(filepath.Join(userSkill, "SKILL.md"), []byte("user owned lark-doc"), 0o600)
 
-	// Pre-existing stale Collie-managed skill should be cleaned up when removed from bundles.
+	// Pre-existing stale Collie-managed skill survives a legacy omission.
 	staleCollie := filepath.Join(home, ".agents", "skills", "old-collie-skill")
 	os.MkdirAll(staleCollie, 0o700)
 	os.WriteFile(filepath.Join(staleCollie, "SKILL.md"), []byte("old"), 0o600)
@@ -120,7 +121,75 @@ func TestApplySharedSkillsPreservesUserSkills(t *testing.T) {
 	if string(gotUser) != "user owned lark-doc" {
 		t.Fatalf("user skill was overwritten: %q", string(gotUser))
 	}
-	if _, err := os.Stat(staleCollie); !os.IsNotExist(err) {
-		t.Fatalf("expected stale .collie-managed skill to be removed")
+	if _, err := os.Stat(filepath.Join(staleCollie, "SKILL.md")); err != nil {
+		t.Fatalf("omission removed managed skill")
+	}
+}
+
+func TestManagedSkillExplicitTreeDelete(t *testing.T) {
+	home := t.TempDir()
+	sp := &Super{dir: t.TempDir()}
+	root := filepath.Join(sp.routerDir(), "skills", "example")
+	for _, name := range []string{"SKILL.md", "scripts/nested/test.sh"} {
+		if e := replaceSyncFile(filepath.Join(root, name), []byte("one")); e != nil {
+			t.Fatal(e)
+		}
+	}
+	initial, e := sp.sharedManifest()
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = installSkills(home, initial, false); e != nil {
+		t.Fatal(e)
+	}
+	s := &Server{sup: sp}
+	out := httptest.NewRecorder()
+	s.superDeleteSkill(out, httptest.NewRequest("POST", "/", strings.NewReader(`{"slug":"example"}`)))
+	if out.Code != 200 {
+		t.Fatal(out.Body.String())
+	}
+	m, e := sp.sharedManifest()
+	if e != nil || len(m.Deleted) != 2 || len(m.Files) != 0 {
+		t.Fatal(m, e)
+	}
+	if e = installSkills(home, m, false); e != nil {
+		t.Fatal(e)
+	}
+	for _, dir := range []string{".agents", ".codex", ".claude"} {
+		for _, f := range initial.Files {
+			if _, e = os.Stat(filepath.Join(home, dir, "skills", f.Path)); !os.IsNotExist(e) {
+				t.Fatal("file survived explicit delete", f, e)
+			}
+		}
+	}
+}
+
+func TestSkillRenameProtectsUnmanagedAndIncomplete(t *testing.T) {
+	sp := &Super{dir: t.TempDir()}
+	s := &Server{sup: sp}
+	root := sp.routerDir()
+	write := func(p, body string) {
+		t.Helper()
+		if e := replaceSyncFile(filepath.Join(root, p), []byte(body)); e != nil {
+			t.Fatal(e)
+		}
+	}
+	write("skills/foo/SKILL.md", "source")
+	write(".claude/skills/foo/SKILL.md", "personal")
+	write("skills/foo/scripts/nested.sh", strings.Repeat("x", syncFileLimit+1))
+	move := func() int {
+		out := httptest.NewRecorder()
+		s.superSaveSkill(out, httptest.NewRequest("POST", "/", strings.NewReader(`{"slug":"bar","prev_slug":"foo","scope":"shared","prev_scope":"shared","text":"moved"}`)))
+		return out.Code
+	}
+	if move() == 200 || !isFile(filepath.Join(root, "skills/foo/SKILL.md")) {
+		t.Fatal("incomplete move")
+	}
+	write("skills/foo/scripts/nested.sh", "valid")
+	if move() != 200 || !isFile(filepath.Join(root, "skills/bar/scripts/nested.sh")) {
+		t.Fatal("move failed")
+	}
+	if b, e := os.ReadFile(filepath.Join(root, ".claude/skills/foo/SKILL.md")); e != nil || string(b) != "personal" {
+		t.Fatal("unmanaged mirror modified")
 	}
 }

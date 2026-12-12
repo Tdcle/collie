@@ -8,11 +8,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
-	"io/fs"
+
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -60,10 +58,6 @@ func isSafeRouterRel(rel string) bool {
 	return true
 }
 
-func collectRouterTree(root string, allow func(rel string) bool) []routerSyncItem {
-	return collectFileTree(root, routerSyncFilter(allow), routerProjectRel)
-}
-
 func routerProjectRel(rel string) bool {
 	first, rest, _ := strings.Cut(rel, "/")
 	return strings.EqualFold(strings.TrimRight(first, " ."), "memory") && projectMemoryRel(rest)
@@ -73,103 +67,6 @@ func routerSyncFilter(allow func(string) bool) func(string) bool {
 	return func(rel string) bool {
 		return !routerProjectRel(rel) && (allow == nil || allow(rel))
 	}
-}
-
-func collectFileTree(root string, allow, skipDir func(rel string) bool) []routerSyncItem {
-	var out []routerSyncItem
-	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		rel, rerr := filepath.Rel(root, p)
-		if rerr != nil || rel == "." {
-			return nil
-		}
-		rel = filepath.ToSlash(rel)
-		if d.IsDir() {
-			if strings.HasPrefix(rel, ".git") || (skipDir != nil && skipDir(rel)) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if allow != nil && !allow(rel) {
-			return nil
-		}
-		fi, err := d.Info()
-		if err != nil || !fi.Mode().IsRegular() || fi.Size() > 512<<10 {
-			return nil
-		}
-		b, err := os.ReadFile(p)
-		if err != nil {
-			return nil
-		}
-		out = append(out, routerSyncItem{Path: rel, Text: string(b)})
-		return nil
-	})
-	return out
-}
-
-func applyRouterTree(root string, files []routerSyncItem, cleanSubdirs []string, allow func(rel string) bool) error {
-	return applyFileTree(root, files, cleanSubdirs, routerSyncFilter(allow), routerProjectRel)
-}
-
-func applyFileTree(root string, files []routerSyncItem, cleanSubdirs []string, allow, skipDir func(rel string) bool) error {
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		return err
-	}
-	keep := map[string]bool{}
-	for _, it := range files {
-		if !isSafeRouterRel(it.Path) || (allow != nil && !allow(it.Path)) {
-			continue
-		}
-		clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(it.Path)))
-		if err := checkMemoryPath(root, filepath.FromSlash(clean)); err != nil {
-			continue
-		}
-		keep[clean] = true
-		dst := filepath.Join(root, filepath.FromSlash(clean))
-		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-			return err
-		}
-		if prev, err := os.ReadFile(dst); err == nil && string(prev) == it.Text {
-			continue
-		}
-		if err := os.WriteFile(dst, []byte(it.Text), 0o600); err != nil {
-			return err
-		}
-	}
-	for _, sub := range cleanSubdirs {
-		if sub != "." {
-			if err := checkMemoryPath(root, filepath.FromSlash(sub)); err != nil {
-				continue
-			}
-		}
-		base := filepath.Join(root, filepath.FromSlash(sub))
-		filepath.WalkDir(base, func(p string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return nil
-			}
-			rel, rerr := filepath.Rel(root, p)
-			if rerr != nil {
-				return nil
-			}
-			rel = filepath.ToSlash(rel)
-			if d.IsDir() {
-				if skipDir != nil && skipDir(rel) {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if strings.HasSuffix(rel, "/.keep") || rel == "memory/messages.md" {
-				return nil
-			}
-			if !keep[rel] && (allow == nil || allow(rel)) {
-				_ = os.Remove(p)
-			}
-			return nil
-		})
-	}
-	return nil
 }
 
 func routerEditableRel(rel string) bool {
@@ -190,17 +87,22 @@ func (s *Server) routerSync(w http.ResponseWriter, r *http.Request) {
 	dir := s.nodeRouterDir()
 	if r.Method == http.MethodGet {
 		q := r.URL.Query()
-		resp := map[string]any{
-			"dir":   dir,
-			"files": collectRouterTree(dir, routerEditableRel),
+		files, err := scanTree(dir, routerEditableRel, routerProjectRel)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		resp := map[string]any{"dir": dir}
+		if q.Get("v") == "2" {
+			resp["manifest"] = manifest("node", files, nil)
+		} else {
+			resp["files"] = files
 		}
 		if sess := q.Get("session"); sess != "" {
 			kind := q.Get("kind")
 			if kind == "antigravity" {
 				kind = "agy"
 			}
-			win, _ := fmt.Sscanf(q.Get("window"), "%d")
-			_ = win
 			var cwin int
 			fmt.Sscanf(q.Get("window"), "%d", &cwin)
 			if path, format := s.findTranscript(kind, "id", sess, q.Get("pane"), dir); path != "" {
@@ -212,17 +114,28 @@ func (s *Server) routerSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Files []routerSyncItem `json:"files"`
+		Files    []routerSyncItem
+		Manifest treeManifest
 	}
-	if !decode(w, r, &body) {
+	if err := decodeSync(r.Body, &body); err != nil {
+		fail(w, err)
 		return
 	}
-	if err := applyRouterTree(dir, body.Files, []string{"memory", "dreams", "dream", "skills", ".agents/skills", ".claude/skills"}, nil); err != nil {
-		writeJSON(w, 500, map[string]any{"error": err.Error()})
+	legacy := !strings.HasSuffix(r.URL.Path, "/v2")
+	m := body.Manifest
+	if legacy {
+		m = manifest("hub", body.Files, nil)
+	}
+	if err := m.validate("hub", routerSyncFilter(nil)); err != nil {
+		fail(w, err)
+		return
+	}
+	if err := applyManifest(dir, filepath.Join(collieDir(), "sync", "router.json"), m, routerSyncFilter(nil), legacy); err != nil {
+		fail(w, err)
 		return
 	}
 	normalizeRouterSkills(dir)
-	writeJSON(w, 200, map[string]any{"ok": true, "dir": dir})
+	writeJSON(w, 200, map[string]any{"ok": true, "dir": dir, "hash": m.Hash})
 }
 
 func (sp *Super) routerDirOn(m *Machine) string {
@@ -253,36 +166,55 @@ func (sp *Super) pushRouterToNode(ctx context.Context, machine string) (string, 
 	if err != nil {
 		return "", err
 	}
-	files := collectRouterTree(sp.routerDir(), nil)
+	// Old POST prunes files even if its client omits the cleanup list.
+	if !sp.s.nodeSupports(machine, treeCap) {
+		mc, e := sp.s.herdr.machine(machine)
+		if e != nil {
+			return "", e
+		}
+		return sp.routerDirOn(mc), nil
+	}
+	files, err := scanTree(sp.routerDir(), routerSyncFilter(nil), routerProjectRel)
+	if err != nil {
+		return "", err
+	}
 	if sp.s.token != "" {
 		files = append(files, routerSyncItem{reviewGrantFile, sp.s.reviewGrant(machine)})
 		files = append(files, routerSyncItem{routerCLIGrantFile, sp.s.machineGrant("router/cli/", machine)})
 	}
-	b, _ := json.Marshal(map[string]any{"files": files})
+	m, err := sp.outbound(files, false)
+	if err != nil {
+		return "", err
+	}
+	b, _ := json.Marshal(map[string]any{"manifest": m})
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(cctx, "POST", "http://node/api/router-sync", bytes.NewReader(b))
+	req, _ := http.NewRequestWithContext(cctx, "POST", "http://node/api/router-sync/v2", bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return "", fmt.Errorf("node router-sync (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	var ack struct {
+		Dir, Hash string
+		OK        bool
 	}
-	var out struct {
-		Dir string `json:"dir"`
+	if e := syncReply(resp, &ack); e != nil {
+		return "", e
 	}
-	json.NewDecoder(resp.Body).Decode(&out)
-	if out.Dir != "" {
-		return out.Dir, nil
+	if !ack.OK || ack.Hash != m.Hash || ack.Dir == "" {
+		return "", fmt.Errorf("unverified router sync")
 	}
-	if mc, err := sp.s.herdr.machine(machine); err == nil {
-		return sp.routerDirOn(mc), nil
+	base := hashes{}
+	for _, f := range files {
+		if routerEditableRel(f.Path) {
+			base[f.Path] = hashToken(f.Text)
+		}
 	}
-	return "~/.collie/router", nil
+	if err = saveHashes(sp.syncState("router/"+machine), base); err != nil {
+		return "", err
+	}
+	return ack.Dir, nil
 }
 
 func (sp *Super) pullRouterFromNode(ctx context.Context, machine, kind, session, pane string, window int) (ctxUsage, error) {
@@ -294,6 +226,10 @@ func (sp *Super) pullRouterFromNode(ctx context.Context, machine, kind, session,
 		return ctxUsage{}, err
 	}
 	q := url.Values{}
+	legacy := !sp.s.nodeSupports(machine, treeCap)
+	if !legacy {
+		q.Set("v", "2")
+	}
 	if session != "" {
 		q.Set("session", session)
 		q.Set("kind", kind)
@@ -313,18 +249,24 @@ func (sp *Super) pullRouterFromNode(ctx context.Context, machine, kind, session,
 	if err != nil {
 		return ctxUsage{}, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return ctxUsage{}, fmt.Errorf("node router-sync status %d", resp.StatusCode)
-	}
 	var out struct {
-		Files []routerSyncItem `json:"files"`
-		Usage ctxUsage         `json:"usage"`
+		Files    []routerSyncItem
+		Manifest treeManifest
+		Usage    ctxUsage
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if e := syncReply(resp, &out); e != nil {
+		return ctxUsage{}, e
+	}
+	m := out.Manifest
+	if legacy {
+		m = manifest("node", out.Files, nil)
+	}
+	if err = m.validate("node", routerEditableRel); err != nil {
 		return ctxUsage{}, err
 	}
-	_ = applyRouterTree(sp.routerDir(), out.Files, []string{"memory", "dreams", "skills", ".agents/skills"}, routerEditableRel)
+	if err = applyManifest(sp.routerDir(), sp.syncState("router/"+machine), m, routerEditableRel, legacy); err != nil {
+		return ctxUsage{}, err
+	}
 	normalizeRouterSkills(sp.routerDir())
 	sp.writeMessages()
 	go sp.syncSharedSkillsAllNodes()

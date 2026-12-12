@@ -64,7 +64,7 @@ func engineDriverName(kind string) string {
 	return ""
 }
 func (s *Server) engineCapabilities() []string {
-	var caps []string
+	caps := []string{treeCap}
 	if s.engines != nil {
 		caps = append(caps, receiptCap)
 		for _, kind := range []string{"codex", "agy", "pi"} {
