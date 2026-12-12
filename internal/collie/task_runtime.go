@@ -31,7 +31,8 @@ func runtimeHTTPError(w http.ResponseWriter, err error) {
 }
 
 func (sp *Super) registerDispatch(w *Worker, id spawnIdentity, model, effort string) error {
-	contract := DispatchContractV1{TaskID: w.TaskID, ThreadID: w.Thread, Role: "worker", ContractVersion: 1, Goal: w.Task, Acceptance: id.Acceptance, ReviewOfTaskID: id.ReviewOfTaskID}
+	w.Task = uniqueBrief(w.Task)
+	contract := DispatchContractV1{TaskID: w.TaskID, ThreadID: w.Thread, Role: "worker", ContractVersion: 1, Goal: w.Task, Acceptance: uniqueCriteria(id.Acceptance), ReviewOfTaskID: id.ReviewOfTaskID}
 	t, err := sp.ledger.GetTask(w.TaskID)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -62,8 +63,10 @@ func (sp *Super) registerDispatch(w *Worker, id spawnIdentity, model, effort str
 	if t.TaskID != "" {
 		contract = t.DispatchContractV1
 	}
-	if len(contract.Acceptance) > 0 && id.PreviousAttemptID == "" && id.ReviewOfTaskID == "" {
-		w.Task += contractContext(DispatchContractV1{Acceptance: contract.Acceptance}, w.Task)
+	if id.PreviousAttemptID == "" && id.ReviewOfTaskID == "" {
+		// Permission ceilings and scope remain mandatory without any project
+		// documents, even when optional memory injection is disabled.
+		w.Task += contractContext(contract, w.Task)
 	}
 	_, err = sp.ledger.StartAttempt("start/"+id.RequestID, AttemptSpec{Identity: w.Identity, Driver: w.Driver, HandleID: w.HandleID, Epoch: w.Epoch, ReworkMode: w.ReworkMode, Cwd: w.Cwd, PreviousAttemptID: id.PreviousAttemptID, DispatchHash: id.Hash, TaskID: w.TaskID, AttemptID: w.AttemptID, Machine: w.Machine, Engine: kinds[w.Kind], RequestedModel: model, Effort: effort, WorkerName: w.Name})
 	return err

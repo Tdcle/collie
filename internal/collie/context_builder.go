@@ -57,7 +57,40 @@ func contextTokens(s string) int {
 	return (units + 2) / 3
 }
 
+// Collapse only identical complete briefs. Line-level deduplication could
+// change code examples, ordered steps or the scope of a constraint.
+func uniqueBrief(text string) string {
+	trimmed := strings.TrimSpace(text)
+	for _, sep := range []string{"\n\n---\n\n", "\n\n"} {
+		parts := strings.Split(trimmed, sep)
+		for n := 1; n <= len(parts)/2; n++ {
+			if len(parts)%n != 0 {
+				continue
+			}
+			unit := strings.Join(parts[:n], sep)
+			if strings.Repeat(unit+sep, len(parts)/n) == trimmed+sep {
+				return unit
+			}
+		}
+	}
+	return text
+}
+
+func uniqueCriteria(criteria []AcceptanceCriterion) []AcceptanceCriterion {
+	seen := map[AcceptanceCriterion]bool{}
+	var out []AcceptanceCriterion
+	for _, c := range criteria {
+		if !seen[c] {
+			seen[c] = true
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 func contractContext(c DispatchContractV1, brief string) string {
+	c.Acceptance = uniqueCriteria(c.Acceptance)
+	c.Goal = uniqueBrief(c.Goal)
 	var parts []string
 	if c.Goal != "" && !strings.Contains(brief, c.Goal) {
 		parts = append(parts, "Goal: "+c.Goal)
@@ -93,6 +126,13 @@ func BuildContext(req ContextRequest) ContextPacket {
 	if req.Router {
 		p.Budget = routerContextBudget
 	}
+	if !req.Router && req.Brief != "" {
+		p.Bytes = len(req.Brief)
+		p.Tokens = contextTokens(req.Brief)
+		if p.Tokens > p.Budget {
+			p.Reasons = []string{fmt.Sprintf("mandatory brief %d > %d tokens", p.Tokens, p.Budget)}
+		}
+	}
 	if req.Disabled {
 		p.Match = "disabled"
 		return p
@@ -124,7 +164,7 @@ func BuildContext(req ContextRequest) ContextPacket {
 	}
 	cost := func(extra string) int { return contextTokens(base + p.Text + extra) }
 	if cost("") >= p.Budget {
-		p.Reasons = []string{"mandatory brief exhausts worker budget"}
+		p.Reasons = []string{fmt.Sprintf("mandatory brief %d + contract %d tokens, budget %d", contextTokens(base), contextTokens(p.Text), p.Budget)}
 		// An oversized mandatory contract is delivered intact. No memory is added.
 		p.Bytes = len(base + p.Text)
 		p.Tokens = cost("")
@@ -195,9 +235,16 @@ func BuildContext(req ContextRequest) ContextPacket {
 		}
 		return a.doc.Slug < b.doc.Slug
 	})
+	seenDocs := map[ContextSource]bool{}
+	seenRefs := map[string]bool{}
 	var refs []string
 	for _, item := range items {
 		d := item.doc
+		source := ContextSource{d.ProjectID, d.Layer, d.Slug, d.Rev}
+		if seenDocs[source] {
+			continue
+		}
+		seenDocs[source] = true
 		header := fmt.Sprintf("\n[%s/%s rev %d]\n", d.Layer, d.Slug, d.Rev)
 		if len(p.Sources) == 0 {
 			intro := "\n\n[Committed project memory: " + id + "]"
@@ -227,6 +274,11 @@ func BuildContext(req ContextRequest) ContextPacket {
 			continue
 		}
 		for _, ref := range d.Evidence {
+			ref = strings.TrimSpace(ref)
+			if ref == "" || seenRefs[ref] || strings.Contains(base, ref) || strings.Contains(body, ref) {
+				continue
+			}
+			seenRefs[ref] = true
 			refs = append(refs, "\nEvidence ("+d.Layer+"/"+d.Slug+"): "+ref)
 		}
 	}

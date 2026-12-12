@@ -1404,12 +1404,13 @@ func (s *Server) superShow(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) superList(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("capabilities") == "1" {
-		writeJSON(w, 200, []string{identityCap})
+		writeJSON(w, 200, []string{identityCap, "list:v2"})
 		return
 	}
 	s.sup.noteRouterStep("正在查看在线电脑与会话状态…")
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	io.WriteString(w, s.sup.List())
+	q := r.URL.Query()
+	io.WriteString(w, s.sup.list(listOptions{history: q.Get("history") == "1", details: q.Get("details") == "1", project: q.Get("project"), status: q.Get("status")}))
 }
 
 func (s *Server) superTriggers(w http.ResponseWriter, r *http.Request) {

@@ -124,7 +124,10 @@ collie answer <worker> <choice>                    # 回答 Worker 终端里的�
 collie subscribe [--off] <worker> <thread>
 collie stop <worker>
 collie show <trigger | thread | worker>            # 查看完整详情或被折叠的长输出
-collie list                                        # 查看所有电脑（含实时配额摘要）、绑定项目地图、Worker、线程与定时器
+collie list                                        # 查看需答、异常、运行、已结束计数和最近 3 条异常
+collie list --history --status failed --project ID # 按项目筛选历史失败记录
+collie list --details                              # 展开任务、会话、线程与定时器
+collie show NAME                                   # 单个 Worker 详情
 collie timer add [--thread T] [--to worker] "daily 09:00 | every 2h | in 30m | at 2026-11-24 09:00" "提醒或巡检内容"
 collie timer ls | rm <id>
 collie say "…"                                     # 以用户身份向 Collie 发消息

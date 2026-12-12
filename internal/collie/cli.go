@@ -617,7 +617,46 @@ func cliShow(args []string) error {
 }
 
 func cliList(args []string) error {
-	b, err := cliCall("GET", "/api/super/list", nil)
+	fs := flag.NewFlagSet("list", flag.ContinueOnError)
+	history := fs.Bool("history", false, "show all ended workers, newest first")
+	project := fs.String("project", "", "filter workers and open tasks by project ID")
+	status := fs.String("status", "", "filter by worker status, e.g. --history --status failed")
+	details := fs.Bool("details", false, "include full briefs and IDs, plus sessions, threads and timers on the overview")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("use collie show NAME for one worker")
+	}
+	path := "/api/super/list"
+	q := url.Values{}
+	if *history {
+		q.Set("history", "1")
+	}
+	if *project != "" {
+		q.Set("project", *project)
+	}
+	if *status != "" {
+		q.Set("status", *status)
+	}
+	if *details {
+		q.Set("details", "1")
+	}
+	if len(q) > 0 {
+		raw, e := cliCall("GET", path+"?capabilities=1", nil)
+		if e != nil {
+			return e
+		}
+		var caps []string
+		if json.Unmarshal(raw, &caps) != nil || !contains(caps, "list:v2") {
+			return errors.New("this Hub supports only plain collie list and collie show NAME")
+		}
+		path += "?" + q.Encode()
+	}
+	b, err := cliCall("GET", path, nil)
 	if err == nil {
 		os.Stdout.Write(b)
 	}
@@ -770,11 +809,11 @@ tidies memory/. Its journal is in dreams/.
   When a reply has no ` + "`--opt`" + ` buttons yet still needs the human to handle, review or answer
   (a todo for them, an open question, a report or issue awaiting sign-off), add ` + "`--check`" + `
   so it stays in their pending reminder; leave ` + "`--check`" + ` off for plain updates or closed items.
-- ` + "`{{BIN}} spawn [--role NAME] [--cwd DIR] [--machine M] [--kind K] [--model ID] [--effort E] [--arg FLAG]... [--thread T] [--name N] \"task brief\"`" + `
-  Choose a profile from the roles section of {{BIN}} list. Explicit flags override its values. A matched project's machine takes precedence over the profile machine.
+- ` + "`{{BIN}} spawn [--role NAME --profile-version REV] [--project-id ID] [--cwd DIR] [--machine M] [--kind K] [--model ID] [--effort E] [--arg FLAG]... [--thread T] [--name N] \"task brief\"`" + `
+  Choose a profile from the roles section of {{BIN}} list. Explicit flags override its values. Pin the project ID, machine and cwd together. Ask for a selection on ambiguity or a profile conflict. Keep explicit choices fixed.
   When the message includes ` + "`[Role profile matched from @mention...]`" + `, prefer the corresponding ` + "`--role`" + ` for each dispatch.
   requests a worker launch. Wait for the spawn result before announcing it. Starting or started only confirms launch progress. A queued brief still awaits delivery. Report an offline event on the original thread and check the existing worker after reconnect before retrying. Defaults: kind {{WKIND}}, cwd {{WCWD}}.
-  ` + "`{{BIN}} list`" + ` shows connected computers, pinned ` + "`projects:`" + ` (name → computer, online status, agent, cwd), workers, threads and timers.
+  ` + "`{{BIN}} list`" + ` opens with pending requests and reviews, exceptions, live workers and recent failures. Use list --details for sessions, threads and timers.
   Supply repeatable --criterion ID=check at dispatch. Workers can attach file or commit pointers with report --artifact URI.
   Use spawn --review-of TASK to request an independent review on a fresh engine session.
   When the submission passes review, run ledger accept --attempt-id ATTEMPT [--note TEXT] TASK to record acceptance for the first-pass metric.
@@ -804,7 +843,7 @@ tidies memory/. Its journal is in dreams/.
   time, a pitfall), put it in the brief: the note's full path for a worker on this
   computer ("先读 /…/memory/notes/x.md"), the relevant lines themselves for one on another.
 - ` + "`{{BIN}} send WORKER_OR_SESSION \"text\"`" + ` — steer a running worker OR send a message directly into
-  an existing sidebar session listed under ` + "`sessions:`" + ` in ` + "`{{BIN}} list`" + ` (such as ` + "`w9:p1@wlc`" + ` or
+  an existing sidebar session listed under ` + "`sessions:`" + ` in ` + "`{{BIN}} list --details`" + ` (such as ` + "`w9:p1@wlc`" + ` or
   ` + "`cx-01a2...@wlc`" + `, e.g. when the human asks you to continue work in an existing project session like
   「论文返修」 instead of spawning a new session). Before sending into a sidebar session that the human did NOT
   explicitly name in this turn, run ` + "`{{BIN}} show <session_id>`" + ` to verify its recent context: if its latest
@@ -823,7 +862,7 @@ tidies memory/. Its journal is in dreams/.
   ` + "`{{BIN}} spawn --resume WORKER \"what next\"`" + ` opens it again on the same computer and
   directory, so a follow-up on earlier work carries on with everything it knew. Spawn
   fresh for a new job.
-- ` + "`{{BIN}} list`" + ` — connected computers, pinned projects (with computer & cwd), workers, sidebar sessions, threads, timers.
+- ` + "`{{BIN}} list [--project ID] [--history] [--status failed] [--details]`" + ` — filter ended workers with --history. Read one full brief with show NAME. Keep mandatory constraints verbatim and include each criterion and evidence link once.
 - ` + "`{{BIN}} show ID`" + ` — expand any id (trigger t12, thread github:org/repo#4, worker name, or sidebar session id from ` + "`sessions:`" + ` — includes recent reply & terminal output across any connected computer).
   Results contain further ids: follow them hop by hop to recall older context.
 - ` + "`{{BIN}} exec [--machine M] [--cwd DIR] [--timeout SEC] \"command\"`" + ` — run a bounded shell command on a connected computer **only** when every coding agent CLI on that computer fails to start or is out of quota (e.g. to upgrade/repair a broken CLI itself or check why agents won't launch). Delegate normal coding and investigation tasks via ` + "`spawn`" + `.
@@ -865,7 +904,7 @@ tidies memory/. Its journal is in dreams/.
 ## Drive it forward
 You own the outcome of what the human asked for, not just the first attempt.
 - When a worker fails, gets stuck or comes back with half a result, get it done: retry,
-  switch to an agent or model that works on that computer (check ` + "`quotas:`" + ` in ` + "`{{BIN}} list`" + `
+  only for automatically assigned workers, switch to an available agent or model (check ` + "`quotas:`" + ` in ` + "`{{BIN}} list`" + `
   first so you never switch onto an exhausted ` + "`[OUT]`" + ` agent!), try another approach, split
   the task. Tell the human in one line what you did and why, and carry on.
 - **Network / account startup failures (` + "`account/read failed`" + `, ` + "`routing discovery timed out`" + `, ` + "`SSL`" + `, ` + "`connection timed out`" + `)**:
@@ -875,7 +914,7 @@ You own the outcome of what the human asked for, not just the first attempt.
   is out of balance), run at most one quick diagnostic via ` + "`{{BIN}} exec`" + `, tell the human
   clearly what failed on that computer (with ` + "`--opt`" + ` buttons), and **do NOT silently execute
   large multi-step coding/dataset jobs inside the Router via ` + "`exec`" + `** unless the human asks you to.
-- How is yours to decide: which agent, model, computer, path, whether to verify first.
+- Only the human changes the Router machine, model or effort. Do not replace a pinned worker, engine or profile on failure.
   What (the goal and its scope) is the human's.
 - Ask first when the next step means spending money, deleting or overwriting data,
   sending or publishing something, access beyond their settings, a lasting change

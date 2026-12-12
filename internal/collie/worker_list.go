@@ -1,0 +1,183 @@
+package collie
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+)
+
+type listOptions struct {
+	history, details bool
+	project, status  string
+}
+type listTask struct {
+	id, project, worker, attempt, schedule, review, ack string
+	requests                                            []string
+}
+
+func (sp *Super) listWork(opts listOptions) (string, error) {
+	// Merge persisted history with newer in-memory workers by name. The
+	// ledger is authoritative for pending cards, including detached attempts.
+	workers := map[string]*Worker{}
+	tasks := map[string]*listTask{}
+	if sp.db != nil {
+		err := loadRows(sp.db, "SELECT data FROM workers", func(row *storedWorker) { w := row.historyView(); workers[w.Name] = w })
+		if err != nil {
+			return "", err
+		}
+		rows, e := sp.db.Query(`SELECT t.task_id,t.project_id,coalesce(a.worker_name,''),t.latest_attempt_id,t.schedule_state,t.review_state,coalesce(a.ack_state,''),coalesce(r.request_id,''),coalesce(r.version,0),coalesce(r.prompt,'')
+ FROM tasks t LEFT JOIN task_attempts a ON a.attempt_id=t.latest_attempt_id
+ LEFT JOIN task_requests r ON r.task_id=t.task_id AND r.status='open'
+ ORDER BY t.updated_at DESC,r.created_at,r.request_id`)
+		if e != nil {
+			return "", e
+		}
+		for rows.Next() {
+			var q listTask
+			var id, text string
+			var version int
+			if e = rows.Scan(&q.id, &q.project, &q.worker, &q.attempt, &q.schedule, &q.review, &q.ack, &id, &version, &text); e != nil {
+				rows.Close()
+				return "", e
+			}
+			if tasks[q.id] == nil {
+				tasks[q.id] = &q
+			}
+			if id != "" {
+				task := tasks[q.id]
+				task.requests = append(task.requests, fmt.Sprintf("%s v%d %s", id, version, clip(firstLine(text), 48)))
+			}
+		}
+		rows.Close()
+		if e = rows.Err(); e != nil {
+			return "", e
+		}
+	}
+	sp.mu.Lock()
+	for name, w := range sp.st.Workers {
+		copy := *w
+		workers[name] = &copy
+	}
+	var pending []PendingItem
+	if opts.project == "" && !opts.history && opts.status == "" {
+		pending = sp.pendingLocked(time.Now())
+	}
+	sp.mu.Unlock()
+	var need, issues, live, history []string
+	var ended []*Worker
+	bound := map[string]bool{}
+	for _, p := range pending {
+		need = append(need, fmt.Sprintf("chat %s %s", p.ID, clip(p.Summary, 48)))
+	}
+	for _, q := range tasks {
+		if opts.project != "" && opts.project != q.project || opts.history || opts.status != "" {
+			continue
+		}
+		for _, req := range q.requests {
+			need = append(need, firstNonEmpty(q.worker, q.id)+" request="+req)
+		}
+		if q.review == "submitted" {
+			need = append(need, "review "+q.id+" "+q.worker)
+		}
+	}
+	line := func(w *Worker) string {
+		prefix := fmt.Sprintf("%s %s@%s %s", w.Name, w.Kind, firstNonEmpty(w.Machine, "hub"), w.Status)
+		if opts.details {
+			return fmt.Sprintf("%s thread=%s task=%s attempt=%s cwd=%q\n    %s", prefix, w.Thread, w.TaskID, w.AttemptID, w.Cwd, w.Task)
+		}
+		text := w.Task
+		if workerIssue(w) {
+			text = firstNonEmpty(w.LastError, firstNonEmpty(w.Note, text))
+		}
+		return prefix + " " + clip(firstLine(text), 48)
+	}
+	for _, w := range workers {
+		q := tasks[w.TaskID]
+		project := ""
+		if w.Identity != nil {
+			project = w.Identity.ProjectID
+		}
+		if q != nil {
+			project = firstNonEmpty(project, q.project)
+			if q.attempt == w.AttemptID && !w.Ended {
+				bound[q.id] = true
+			}
+		}
+		if opts.project != "" && opts.project != project || opts.status != "" && opts.status != w.Status {
+			continue
+		}
+		if w.Ended {
+			ended = append(ended, w)
+			continue
+		}
+		if opts.history {
+			continue
+		}
+		switch {
+		case w.Status == "blocked" || w.ApprovalID != "" || q != nil && len(q.requests) > 0:
+			need = append(need, line(w))
+		case workerIssue(w) || q != nil && q.ack == "unconfirmed":
+			issues = append(issues, line(w))
+		default:
+			live = append(live, line(w))
+		}
+	}
+	if !opts.history && opts.status == "" {
+		for _, q := range tasks {
+			if bound[q.id] || q.schedule == "terminal" || opts.project != "" && q.project != opts.project {
+				continue
+			}
+			issues = append(issues, fmt.Sprintf("%s %s %s (no live worker)", q.id, q.worker, q.schedule))
+		}
+	}
+	sort.Slice(ended, func(i, j int) bool {
+		a, b := ended[i], ended[j]
+		if a.CreatedAt.Equal(b.CreatedAt) {
+			return a.Name < b.Name
+		}
+		return a.CreatedAt.After(b.CreatedAt)
+	})
+	for _, w := range ended {
+		if opts.history || workerIssue(w) && len(history) < 3 {
+			history = append(history, line(w))
+		}
+	}
+	var b strings.Builder
+	section := func(title string, lines []string) {
+		fmt.Fprintf(&b, "%s (%d)\n", title, len(lines))
+		for _, l := range lines {
+			fmt.Fprintln(&b, "  "+l)
+		}
+	}
+	if !opts.history {
+		sort.Strings(need)
+		sort.Strings(issues)
+		sort.Strings(live)
+		section("需答 / 待验", need)
+		section("异常", issues)
+		section("运行", live)
+	}
+	if opts.history {
+		section("已结束", history)
+	} else {
+		fmt.Fprintf(&b, "已结束 %d · 最近异常 %d · list --history / --details\n", len(ended), len(history))
+		for _, l := range history {
+			fmt.Fprintln(&b, "  "+l)
+		}
+	}
+	return b.String(), nil
+}
+
+func workerIssue(w *Worker) bool {
+	if w.LastError != "" || w.StartupFailed || w.MachineOffline && !w.Ended {
+		return true
+	}
+	switch w.Status {
+	case "unconfirmed", "failed", "error", "unknown", "retrying":
+		return true
+	case "gone":
+		return !w.Stopped
+	}
+	return false
+}

@@ -1554,7 +1554,7 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 			}
 			b.WriteString("]\n")
 			text := strings.TrimSpace(t.Text)
-			if len([]rune(text)) > 8000 {
+			if t.Source != "chat" && t.Source != "system" && len([]rune(text)) > 8000 {
 				spillTarget := t.Thread
 				if t.From != "" && t.From != "you" && t.From != routerName {
 					spillTarget = t.From
@@ -2057,6 +2057,13 @@ func (sp *Super) Show(id string) (string, bool) {
 		if w.LastReport != "" {
 			fmt.Fprintf(&b, "\nlast report (%s):\n%s\n", w.ReportAt.Format("01-02 15:04"), w.LastReport)
 		}
+		if sp.db != nil && w.AttemptID != "" {
+			var raw []byte
+			var packet ContextPacket
+			if sp.db.QueryRow("SELECT packet FROM context_packets WHERE packet_key=?", "brief/"+w.AttemptID).Scan(&raw) == nil && json.Unmarshal(raw, &packet) == nil && len(packet.Reasons) > 0 {
+				fmt.Fprintf(&b, "\ncontext %d/%d: %s\n", packet.Tokens, packet.Budget, strings.Join(packet.Reasons, ", "))
+			}
+		}
 		if w.Note != "" {
 			fmt.Fprintf(&b, "\nnote: %s\n", w.Note)
 		}
@@ -2074,6 +2081,16 @@ func (sp *Super) Show(id string) (string, bool) {
 }
 
 func (sp *Super) List() string {
+	return sp.list(listOptions{})
+}
+func (sp *Super) list(opts listOptions) string {
+	work, err := sp.listWork(opts)
+	if err != nil {
+		return "list unavailable: " + err.Error() + "\n"
+	}
+	if opts.history || opts.project != "" || opts.status != "" {
+		return work
+	}
 	projs := sp.s.snapshotProjects()
 	metaSnap := sp.s.sessionMetaSnapshot()
 	findMeta := func(kind, machine, session, fallback string) *SessionMeta {
@@ -2088,20 +2105,21 @@ func (sp *Super) List() string {
 		return nil
 	}
 	var st PaneState
-	if sp.s != nil && sp.s.herdr != nil {
+	if opts.details && sp.s != nil && sp.s.herdr != nil {
 		lctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		st = sp.s.state(lctx)
 		cancel()
 	}
 	machines := sp.s.allMachines()
 	var extList []*External
-	if sp.s != nil {
+	if opts.details && sp.s != nil {
 		extList = sp.s.collectAllExternal(false)
 	}
 
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	var b strings.Builder
+	b.WriteString(work)
 	b.WriteString("machines (pass the id or name to `collie spawn -machine`; avoid agents marked UNAVAILABLE/EXHAUSTED):\n")
 	mByID := map[string]*Machine{}
 	for i := range machines {
@@ -2130,6 +2148,10 @@ func (sp *Super) List() string {
 		}
 		if len(have) > 0 {
 			ag = strings.Join(have, ",")
+		}
+		if !opts.details {
+			fmt.Fprintf(&b, "  %s %s %s %s %s\n", id, state, m.Name, ag, sp.s.machineQuotaBrief(m.ID, sp.quotaModelsLocked(m.ID, nil)))
+			continue
 		}
 		fmt.Fprintf(&b, "  %-14s %-11s %s  installed=%s  last_worker_start=", id, state, m.Name, ag)
 		var results []string
@@ -2191,23 +2213,8 @@ func (sp *Super) List() string {
 		r.writeDetails(&b)
 		fmt.Fprintf(&b, " --profile-version %s\n", profileVersion(r))
 	}
-	b.WriteString("workers:\n")
-	names := make([]string, 0, len(sp.st.Workers))
-	for n := range sp.st.Workers {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	any := false
-	for _, n := range names {
-		w := sp.st.Workers[n]
-		if w.Ended && time.Since(w.CreatedAt) > 24*time.Hour {
-			continue
-		}
-		any = true
-		fmt.Fprintf(&b, "  %-14s %-8s %-8s thread=%s  %s\n", w.Name, w.Kind, w.Status, w.Thread, clip(firstLine(w.Task), 70))
-	}
-	if !any {
-		b.WriteString("  (none)\n")
+	if !opts.details {
+		return b.String()
 	}
 	b.WriteString("sessions (sidebar standalone/project sessions; pass the id to `collie send <id> \"text\"` or `collie show <id>`):\n")
 	seenSess := map[string]bool{}
