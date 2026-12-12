@@ -1008,7 +1008,7 @@
     if (!allEntries.length) {
       pushChunk("hello", `<div class="hello"><img src="/icon.svg" alt="">
         <h3>一个总控台，调度所有电脑上的 Agent</h3>
-        <p>直接把目标告诉 Collie。它会结合长期记忆理解上下文、拆解子任务，在你的 Mac、Windows 或开发机上并行调度 Claude、Codex 与 Antigravity，只在需要你拍板或验收时汇报。</p>
+        <p>直接把目标告诉 Collie。它会结合长期记忆理解上下文、拆解子任务，在你的 Mac、Windows 或开发机上并行调度 Claude Code、Codex、Antigravity 与 Pi，只在需要你拍板或验收时汇报。</p>
         <div class="ideas">
           <button data-idea="看一下最近改动最多的三个项目，各派一个 agent 检查有没有失败的测试，最后给我一句话总结。">并行检查多个仓库的测试与构建状态</button>
           <button data-idea="每天早上 9 点帮我看一下各台电脑上任务的进展，有卡住的就告诉我。">设置工作日常态化巡检与进度汇报</button>

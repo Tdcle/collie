@@ -557,7 +557,7 @@ kbd {
 .d-meta .mono { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .d-meta > * { white-space: nowrap; flex: none; }
 .d-meta > .mono { flex: 0 1 auto; min-width: 0; }
-@media (max-width: 700px) { #d-model, .head-term-btn { display: none; } }
+@media (max-width: 700px) { #d-model { display: none; } }
 
 .seg { display: inline-flex; padding: 3px; border-radius: 10px; background: var(--bg-2); border: 1px solid var(--line); flex: none; }
 .seg button {
@@ -568,7 +568,6 @@ kbd {
 .seg button:hover { color: var(--fg); }
 .seg button.on { background: var(--surface); color: var(--fg); box-shadow: var(--shadow-xs); }
 
-.menu-wrap { position: relative; }
 .menu {
   position: absolute; right: 0; top: 40px; z-index: 30; min-width: 204px; padding: 6px;
   background: var(--surface); border: 1px solid var(--line); border-radius: 13px; box-shadow: var(--shadow-lg);

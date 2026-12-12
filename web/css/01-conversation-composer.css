@@ -1567,9 +1567,6 @@ a.event:hover, .event.expandable:hover { background: var(--bg-2); border-color: 
 .send.is-stop:hover:not(:disabled) { background: var(--err); color: #fff; }
 .send:active:not(:disabled) { transform: scale(.93); }
 .send:disabled { opacity: .28; box-shadow: none; cursor: default; }
-.kbd-toggle { display: none; align-self: center; }
-.detail.chat-mode .kbd-toggle { display: inline-grid; }
-.kbd-toggle.on { background: var(--bg-3); color: var(--fg); }
 
 
 #router-wait { flex: none; padding: 5px 12px; font-size: 13px; text-align: center; }

@@ -268,7 +268,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	}
 	if _, ok := kinds[kind]; !ok {
 		sp.mu.Unlock()
-		return nil, nil, fmt.Errorf("unknown kind %q (claude, codex, antigravity)", kind)
+		return nil, nil, fmt.Errorf("unknown kind %q (claude, codex, antigravity, pi)", kind)
 	}
 	have := m.Agents
 	if m.Local {

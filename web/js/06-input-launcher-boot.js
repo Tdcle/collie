@@ -1,16 +1,4 @@
   // ───────────────────────────── input
-  const SEQ = {
-    "\r": "enter", "\x7f": "backspace", "\b": "backspace", "\t": "tab", "\x1b": "esc",
-    "\x1b[A": "up", "\x1b[B": "down", "\x1b[C": "right", "\x1b[D": "left", "\x1b[Z": "shift+tab",
-    "\x1b[H": "home", "\x1b[F": "end", "\x1b[3~": "delete", "\x1b[5~": "pageup", "\x1b[6~": "pagedown",
-    "\x1bOA": "up", "\x1bOB": "down", "\x1bOC": "right", "\x1bOD": "left",
-  };
-  function typeIntoPane(data) {
-    if (!current) return;
-    if (SEQ[data]) return sendKeys([SEQ[data]]);
-    if (data.length === 1 && data.charCodeAt(0) < 27) return sendKeys(["ctrl+" + String.fromCharCode(data.charCodeAt(0) + 96)]);
-    sendText(data);
-  }
   // Keystrokes go out one request at a time, in order; text typed while one
   // is on its way rides along in the next.
   let sendChain = Promise.resolve(), sendTail = null;
