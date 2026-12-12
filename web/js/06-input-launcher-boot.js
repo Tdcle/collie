@@ -1708,13 +1708,19 @@
       history.replaceState(null, "", location.pathname + location.hash);
     }
     try { await api("/api/session"); } catch { return; }
-    try { await readSnapshot("super"); } catch {}
-    restoreSuperDraft?.();
-    try { await readSnapshot("state"); } catch {}
-    await loadHubs();
     $("#login").hidden = true;
-    $("#app").hidden = false;
     connect();
+    restoreSuperDraft();
+    const chat = refreshSnapshot("super");
+    const machines = refreshSnapshot("state");
+    const peers = loadHubs();
+    // Conversation rendering can start immediately. Restored pane IDs and
+    // remote links need their machine and hub routing tables first.
+    const hash = location.hash || (narrow() ? "" : store.get("last", "#/collie"));
+    if (/^#\/(p|x|h|file|devices)(\/|\?|$)/.test(hash)) await Promise.all([machines, peers]);
+    if (hash.includes("entry=")) await chat;
+    if (isLoginVisible()) return;
+    $("#app").hidden = false;
     view = undefined;
     route();
     loadExternal();

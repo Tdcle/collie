@@ -17,12 +17,14 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/lihuanyu0w0/collie/docs"
+	"github.com/lihuanyu0w0/collie/web"
 )
 
 type Server struct {
@@ -1250,39 +1252,67 @@ func (s *Server) tilde(p string) string { return tildeIn(s.home, p) }
 
 func isDir(p string) bool { fi, err := os.Stat(p); return err == nil && fi.IsDir() }
 
+// An explicit coding overrides '*'. Identity is acceptable by default,
+// but only an explicit identity preference competes with gzip's weight.
+func staticEncodings(header string) (preferGzip, identityOK bool) {
+	weights := make(map[string]float64)
+	for _, part := range strings.Split(strings.ToLower(header), ",") {
+		name, params, hasParams := strings.Cut(part, ";")
+		q := 1.0
+		if hasParams {
+			key, value, _ := strings.Cut(params, "=")
+			n, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+			if strings.TrimSpace(key) != "q" || err != nil || !(n >= 0 && n <= 1) {
+				n = 0
+			}
+			q = n
+		}
+		weights[strings.TrimSpace(name)] = q
+	}
+	wildcard, hasWildcard := weights["*"]
+	gz, explicit := weights["gzip"]
+	if !explicit {
+		gz = wildcard
+	}
+	raw, explicitRaw := weights["identity"]
+	identityOK = raw > 0 || (!explicitRaw && (!hasWildcard || wildcard > 0))
+	return gz > 0 && gz >= raw, identityOK
+}
+
 func (s *Server) static() http.Handler {
 	files := http.FileServerFS(s.web)
-	// Embedded files have no modification time, so browsers would guess how
-	// long to keep them and run an old app.js after an upgrade. Tag each file
-	// by its content and have the browser revalidate every time.
-	var etags sync.Map
-	etag := func(p string) string {
-		if v, ok := etags.Load(p); ok {
-			return v.(string)
-		}
-		b, err := fs.ReadFile(s.web, p)
-		if err != nil {
-			return ""
-		}
-		sum := sha256.Sum256(b)
-		tag := `"` + hex.EncodeToString(sum[:8]) + `"`
-		etags.Store(p, tag)
-		return tag
-	}
+	cache := web.NewAssetCache(s.web)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := strings.TrimPrefix(r.URL.Path, "/")
 		if p == "" {
 			p = "index.html"
 		}
-		if tag := etag(p); tag != "" {
-			w.Header().Set("ETag", tag)
-			w.Header().Set("Cache-Control", "no-cache")
-			if r.Header.Get("If-None-Match") == tag {
-				w.WriteHeader(http.StatusNotModified)
-				return
+		asset := cache.Lookup(p)
+		if asset == nil {
+			files.ServeHTTP(w, r)
+			return
+		}
+		h := w.Header()
+		h.Set("Cache-Control", "no-cache")
+		h.Add("Vary", "Accept-Encoding")
+		gz, identityOK := staticEncodings(strings.Join(r.Header.Values("Accept-Encoding"), ","))
+		// Keep byte ranges on the original representation where possible.
+		if identityOK && (r.Header.Get("Range") != "" || filepath.Ext(p) == ".png") {
+			gz = false
+		}
+		rep, encoded := asset.Select(gz)
+		if !encoded && !identityOK {
+			w.WriteHeader(http.StatusNotAcceptable)
+			return
+		}
+		h.Set("ETag", rep.ETag)
+		if encoded {
+			h.Set("Content-Encoding", "gzip")
+			if r.Header.Get("Range") == "" {
+				h.Set("Content-Length", strconv.Itoa(len(rep.Data)))
 			}
 		}
-		files.ServeHTTP(w, r)
+		http.ServeContent(w, r, p, time.Time{}, bytes.NewReader(rep.Data))
 	})
 }
 

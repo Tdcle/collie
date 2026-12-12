@@ -2,7 +2,10 @@ package web
 
 import (
 	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"errors"
 	"io"
 	"io/fs"
@@ -277,4 +280,65 @@ func (d *bundleRootDir) ReadDir(n int) ([]fs.DirEntry, error) {
 	copy(out, d.entries[d.offset:d.offset+n])
 	d.offset += n
 	return out, nil
+}
+
+// AssetCache is scoped to one immutable embedded build. Missing paths are
+// never cached. Each representation has its own strong content validator.
+type AssetCache struct {
+	fsys   fs.FS
+	assets sync.Map
+}
+
+type Asset struct {
+	raw        *Representation
+	compressed func() *Representation
+}
+
+type Representation struct {
+	Data []byte
+	ETag string
+}
+
+func NewAssetCache(fsys fs.FS) *AssetCache { return &AssetCache{fsys: fsys} }
+
+func representation(data []byte) *Representation {
+	sum := sha256.Sum256(data)
+	return &Representation{Data: data, ETag: `"` + hex.EncodeToString(sum[:8]) + `"`}
+}
+
+func (c *AssetCache) Lookup(name string) *Asset {
+	if cached, ok := c.assets.Load(name); ok {
+		return cached.(*Asset)
+	}
+	data, err := fs.ReadFile(c.fsys, name)
+	if err != nil {
+		return nil
+	}
+	asset := &Asset{raw: representation(data)}
+	asset.compressed = sync.OnceValue(func() *Representation {
+		var buf bytes.Buffer
+		w, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+		if err != nil {
+			return nil
+		}
+		if _, err = w.Write(data); err != nil {
+			return nil
+		}
+		if err = w.Close(); err != nil {
+			return nil
+		}
+		return representation(buf.Bytes())
+	})
+	actual, _ := c.assets.LoadOrStore(name, asset)
+	return actual.(*Asset)
+}
+
+// Select falls back to the original bytes if compression fails.
+func (a *Asset) Select(compress bool) (*Representation, bool) {
+	if compress {
+		if gz := a.compressed(); gz != nil {
+			return gz, true
+		}
+	}
+	return a.raw, false
 }

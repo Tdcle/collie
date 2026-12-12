@@ -675,6 +675,9 @@ async function runSSERecoveryTests() {
     }
   }
 
+  let releaseInitialState;
+  const initialState = new Promise((resolve) => { releaseInitialState = resolve; });
+  let hubsStarted = false;
   const ctx = {
     console,
     Date: FakeDate,
@@ -728,8 +731,10 @@ async function runSSERecoveryTests() {
         superFetchCount++;
         return { ok: true, status: 200, headers: { get: () => "" }, json: async () => JSON.parse(JSON.stringify(superSnapshot)) };
       }
+      if (s.includes("/api/hubs")) hubsStarted = true;
       if (s.includes("/api/state")) {
         stateFetchCount++;
+        if (stateFetchCount === 1) await initialState;
         return {
           ok: true, status: 200, headers: { get: () => "" },
           json: async () => ({ ok: true, machines: [{ id: "mac", name: "Mac", os: "darwin/arm64", online: true, agents: ["codex"] }], agents: [], shells: [], projects: [], session_meta: {} }),
@@ -753,6 +758,10 @@ async function runSSERecoveryTests() {
     + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
     + "})();\n";
   vm.runInContext(appJS, ctx, { filename: "web/app.js" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert(hubsStarted && superFetchCount && stateFetchCount, "Boot must start all independent reads");
+  assert(getEl("#super-thread").innerHTML.includes("Hub 已收件"), "Chat should render before state completes");
+  releaseInitialState();
   await new Promise((r) => setTimeout(r, 40));
 
   const fireDoc = (ev, payload = {}) => { for (const fn of (docListeners.get(ev) || [])) fn(payload); };
