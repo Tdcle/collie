@@ -69,7 +69,7 @@ func externalTarget(target string) bool {
 // Use the existing state file, with a FULL synchronous connection for the
 // claim that must survive a crash before the non-transactional agent call.
 func openSendReceipts(dir string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", sqliteURI(filepath.Join(dir, "herd.db"), "_pragma=busy_timeout(5000)&_pragma=synchronous(FULL)"))
+	db, err := openObservedSQLite(sqliteURI(filepath.Join(dir, "herd.db"), "_pragma=busy_timeout(5000)&_pragma=synchronous(FULL)"))
 	if err != nil {
 		return nil, err
 	}

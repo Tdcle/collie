@@ -122,6 +122,7 @@ func serve() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	go srv.reapReplay(ctx)
+	go sup.sampleStorage(ctx)
 	defer stop()
 	runDone := make(chan struct{})
 	go func() { defer close(runDone); sup.Run(ctx) }()

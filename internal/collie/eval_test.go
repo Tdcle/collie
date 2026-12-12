@@ -437,6 +437,6 @@ func Example_commandGroupHelp() {
 	// Output:
 	// usage: collie project-memory propose|proposals|approve|reject|commit|revert|show|search [flags]
 	// usage: collie project-memory propose|proposals|approve|reject|commit|revert|show|search [flags]
-	// usage: collie ledger events [--task TASK_ID] [--limit N] | accept --attempt-id ATTEMPT [--note TEXT] TASK | rework --attempt-id ATTEMPT [--passed ID] --failed ID=evidence TASK
-	// usage: collie ledger events [--task TASK_ID] [--limit N] | accept --attempt-id ATTEMPT [--note TEXT] TASK | rework --attempt-id ATTEMPT [--passed ID] --failed ID=evidence TASK
+	// usage: collie ledger storage [--apply PREVIEW_DIGEST] | events [--task TASK_ID] [--limit N] | accept --attempt-id ATTEMPT [--note TEXT] TASK | rework --attempt-id ATTEMPT [--passed ID] --failed ID=evidence TASK
+	// usage: collie ledger storage [--apply PREVIEW_DIGEST] | events [--task TASK_ID] [--limit N] | accept --attempt-id ATTEMPT [--note TEXT] TASK | rework --attempt-id ATTEMPT [--passed ID] --failed ID=evidence TASK
 }

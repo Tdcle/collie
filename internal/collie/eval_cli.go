@@ -55,7 +55,7 @@ func cliEval(args []string) error {
 }
 
 func cliLedger(args []string) error {
-	const usage = "usage: collie ledger events [--task TASK_ID] [--limit N] | accept --attempt-id ATTEMPT [--note TEXT] TASK | rework --attempt-id ATTEMPT [--passed ID] --failed ID=evidence TASK"
+	const usage = "usage: collie ledger storage [--apply PREVIEW_DIGEST] | events [--task TASK_ID] [--limit N] | accept --attempt-id ATTEMPT [--note TEXT] TASK | rework --attempt-id ATTEMPT [--passed ID] --failed ID=evidence TASK"
 	if len(args) == 0 {
 		return fmt.Errorf("%s", usage)
 	}
@@ -65,6 +65,19 @@ func cliLedger(args []string) error {
 		return nil
 	case "accept", "rework":
 		return cliReview("ledger "+args[0], args[1:])
+	case "storage":
+		const path = "/api/super/ledger/storage"
+		if len(args) == 1 {
+			return cliDiagnostics(path, nil)
+		}
+		if len(args) != 3 || args[1] != "--apply" || len(args[2]) != 64 {
+			return fmt.Errorf("%s", usage)
+		}
+		b, err := cliCall("POST", path, map[string]string{"digest": args[2]})
+		if err == nil {
+			printResult(b)
+		}
+		return err
 	case "events":
 	default:
 		return fmt.Errorf("%s", usage)

@@ -76,6 +76,16 @@ func migrateReviewLedger(db *sql.DB) error {
 		return err
 	}
 	defer tx.Rollback()
+	// Bootstrap pre-upgrade handles once. The trigger covers downgraded writers.
+	var empty bool
+	if err := tx.QueryRow("SELECT NOT EXISTS(SELECT 1 FROM engine_watermarks)").Scan(&empty); err != nil {
+		return err
+	}
+	if empty {
+		if _, err := tx.Exec("INSERT INTO engine_watermarks SELECT handle_id,machine,epoch,max(cursor),max(seq) FROM engine_events GROUP BY handle_id"); err != nil {
+			return err
+		}
+	}
 	for _, col := range []struct{ table, name, initial string }{
 		{"task_attempts", "actual_effort", "''"}, {"task_attempts", "driver", "'legacy'"}, {"task_attempts", "handle_id", "''"},
 		{"tasks", "review_of_task_id", "''"}, {"tasks", "review_progress", "'{}'"},

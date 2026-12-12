@@ -90,12 +90,12 @@ COMMIT;
 `
 
 func openDB(path string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", sqliteURI(path, "_pragma=busy_timeout(5000)"))
+	db, err := openObservedSQLite(sqliteURI(path, "_pragma=busy_timeout(5000)"))
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(schema + taskLedgerSchema + attemptReceiptSchema + projectMemorySchema); err != nil {
+	if _, err := db.Exec(schema + taskLedgerSchema + attemptReceiptSchema + projectMemorySchema + storageSchema); err != nil {
 		db.Close()
 		return nil, err
 	}

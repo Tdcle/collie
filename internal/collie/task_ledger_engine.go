@@ -14,6 +14,12 @@ CREATE TABLE IF NOT EXISTS engine_events(
  machine TEXT NOT NULL,attempt_id TEXT NOT NULL,handle_id TEXT NOT NULL,epoch INTEGER NOT NULL,seq INTEGER NOT NULL,
  cursor INTEGER NOT NULL,event BLOB NOT NULL,
  PRIMARY KEY(machine,attempt_id,epoch,seq),UNIQUE(handle_id,cursor));
+CREATE TABLE IF NOT EXISTS engine_watermarks(
+ handle_id TEXT PRIMARY KEY,machine TEXT NOT NULL,epoch INTEGER NOT NULL,cursor INTEGER NOT NULL,seq INTEGER NOT NULL);
+CREATE TRIGGER IF NOT EXISTS engine_advance AFTER INSERT ON engine_events BEGIN
+ INSERT INTO engine_watermarks VALUES(new.handle_id,new.machine,new.epoch,new.cursor,new.seq)
+ ON CONFLICT(handle_id) DO UPDATE SET cursor=max(cursor,excluded.cursor),seq=max(seq,excluded.seq);
+END;
 CREATE TABLE IF NOT EXISTS engine_inputs(
  button_id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL UNIQUE REFERENCES task_requests(request_id),handle_id TEXT NOT NULL,epoch INTEGER NOT NULL,
  turn_id TEXT NOT NULL,native_id TEXT NOT NULL,event BLOB NOT NULL);
@@ -38,7 +44,7 @@ func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap Sess
 	defer tx.Rollback()
 	if page.after != nil {
 		var cursor uint64
-		if err = tx.QueryRow("SELECT coalesce(max(cursor),0) FROM engine_events WHERE machine=? AND handle_id=? AND epoch=?", w.Machine, w.HandleID, w.Epoch).Scan(&cursor); err != nil {
+		if err = tx.QueryRow(engineCursorSQL, w.Machine, w.HandleID, w.Epoch).Scan(&cursor); err != nil {
 			return "", err
 		}
 		if cursor != *page.after {

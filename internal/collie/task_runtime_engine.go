@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+const engineCursorSQL = "SELECT coalesce((SELECT cursor FROM engine_watermarks WHERE machine=? AND handle_id=? AND epoch=?),0)"
+
 func epochText(n uint64) string {
 	if n == 0 {
 		return ""
@@ -94,7 +96,7 @@ func (sp *Super) pollEngine(ctx context.Context, w Worker) error {
 
 func (sp *Super) enginePage(ctx context.Context, w Worker) (page EngineEventPage, snap SessionSnapshot, err error) {
 	var cursor uint64
-	err = sp.db.QueryRow("SELECT coalesce(max(cursor),0) FROM engine_events WHERE machine=? AND handle_id=? AND epoch=?", w.Machine, w.HandleID, w.Epoch).Scan(&cursor)
+	err = sp.db.QueryRow(engineCursorSQL, w.Machine, w.HandleID, w.Epoch).Scan(&cursor)
 	if err != nil {
 		return
 	}
@@ -182,7 +184,7 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 	if err == nil {
 		var card string
 		var observed uint64
-		err = sp.db.QueryRow(`SELECT coalesce(min(request_id),''),(SELECT coalesce(max(seq),0) FROM engine_events WHERE handle_id=?)
+		err = sp.db.QueryRow(`SELECT coalesce(min(request_id),''),coalesce((SELECT seq FROM engine_watermarks WHERE handle_id=?),0)
  FROM task_requests WHERE attempt_id=? AND status='open' AND native_request_id!=''`, w.HandleID, w.AttemptID).Scan(&card, &observed)
 		if err != nil {
 			sp.mu.Unlock()
@@ -329,7 +331,7 @@ func (sp *Super) engineSend(ctx context.Context, w Worker, key, triggerID, text 
 	// Pin the baseline before the child can run a report command. Transport
 	// retries share the original baseline, including across a Hub restart.
 	res, err := sp.db.Exec(`INSERT INTO engine_deliveries(op_id,attempt_id,trigger_id,after_seq,report_seq)
- SELECT ?,?,?,(SELECT coalesce(max(seq),0) FROM engine_events WHERE handle_id=?),coalesce(max(seq),0)
+ SELECT ?,?,?,coalesce((SELECT seq FROM engine_watermarks WHERE handle_id=?),0),coalesce(max(seq),0)
  FROM task_events WHERE attempt_id=? ON CONFLICT(op_id) DO NOTHING`, key, w.AttemptID, triggerID, w.HandleID, w.AttemptID)
 	if err != nil {
 		return err
