@@ -938,44 +938,63 @@
       <circle class="mon-spark-dot" cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="2.2"/>
     </svg>`;
   }
-  function monTrendBarSVG(buckets) {
+  function monTrendLineSVG(buckets) {
     const list = Array.isArray(buckets) ? buckets : [];
     const maxV = Math.max(...list.map((b) => Number(b.total) || 0), 0);
     if (!list.length || maxV === 0) {
       return `<div class="mon-chart-empty">当前窗口暂无任务趋势样本</div>`;
     }
-    const W = 360, H = 108, padL = 24, padR = 8, padT = 10, padB = 22;
+    const W = 380, H = 122, padL = 26, padR = 14, padT = 12, padB = 22;
     const plotW = W - padL - padR, plotH = H - padT - padB;
-    const slotW = plotW / list.length;
-    const barW = Math.max(8, Math.min(24, slotW * 0.56));
-    const gridLines = [0, 0.5, 1].map((f) => {
-      const y = (padT + plotH * (1 - f)).toFixed(1);
-      const lbl = f === 0 ? "0" : String(Math.round(maxV * f));
+    const stepX = list.length > 1 ? plotW / (list.length - 1) : 0;
+    const yAt = (v) => padT + plotH * (1 - (Number(v) || 0) / maxV);
+    const xAt = (i) => list.length > 1 ? padL + i * stepX : padL + plotW / 2;
+
+    const midV = Math.round(maxV / 2);
+    const ticks = midV > 0 && midV < maxV ? [0, midV, maxV] : [0, maxV];
+    const gridLines = ticks.map((v) => {
+      const y = yAt(v).toFixed(1);
       return `<line class="mon-grid-line" x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}"/>
-        <text class="mon-axis-lbl" x="${padL - 4}" y="${Number(y) + 3}" text-anchor="end">${lbl}</text>`;
+        <text class="mon-axis-lbl" x="${padL - 6}" y="${(Number(y) + 3).toFixed(1)}" text-anchor="end">${v}</text>`;
     }).join("");
-    const bars = list.map((b, i) => {
-      const cx = padL + slotW * (i + 0.5);
-      const x = (cx - barW / 2).toFixed(1);
-      const comp = Number(b.completed) || 0, canc = Number(b.cancelled) || 0, fail = Number(b.failed) || 0;
-      const tot = Number(b.total) || 0;
-      const other = Math.max(0, tot - comp - canc - fail);
-      let curY = padT + plotH;
-      const segs = [
-        [comp + other, "is-ok"],
-        [canc, "is-muted"],
-        [fail, "is-err"],
-      ].map(([v, cls]) => {
-        if (!v) return "";
-        const h = Math.max(2, (v / maxV) * plotH);
-        curY -= h;
-        return `<rect class="mon-bar ${cls}" x="${x}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="2.5"/>`;
-      }).join("");
-      const showLbl = list.length <= 7 || i % 2 === 0 || i === list.length - 1;
-      const lbl = showLbl ? `<text class="mon-axis-lbl" x="${cx.toFixed(1)}" y="${H - 5}" text-anchor="middle">${esc(b.label || "")}</text>` : "";
-      return `<g><title>${esc(b.label || "")}：总 ${tot}（完成 ${comp} · 失败 ${fail} · 取消 ${canc}）</title>${segs}${lbl}</g>`;
+
+    const totPts = list.map((b, i) => [xAt(i), yAt(b.total)]);
+    const failPts = list.map((b, i) => [xAt(i), yAt(b.failed)]);
+    const toPolyline = (pts) => pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+    const baseY = (padT + plotH).toFixed(1);
+    const areaPath = `M${totPts[0][0].toFixed(1)},${baseY} ${totPts.map(([x, y]) => `L${x.toFixed(1)},${y.toFixed(1)}`).join(" ")} L${totPts[totPts.length - 1][0].toFixed(1)},${baseY} Z`;
+    const hasFail = list.some((b) => (Number(b.failed) || 0) > 0);
+
+    const xLabels = list.map((b, i) => {
+      const show = list.length <= 7 || i === 0 || i === list.length - 1 || (i % 3 === 0 && i < list.length - 2);
+      if (!show) return "";
+      const anchor = i === 0 ? "start" : (i === list.length - 1 ? "end" : "middle");
+      return `<text class="mon-axis-lbl" x="${xAt(i).toFixed(1)}" y="${H - 5}" text-anchor="${anchor}">${esc(b.label || "")}</text>`;
     }).join("");
-    return `<svg class="mon-bar-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="任务趋势柱状图">${gridLines}${bars}</svg>`;
+
+    const dots = list.map((b, i) => {
+      const tot = Number(b.total) || 0, comp = Number(b.completed) || 0, fail = Number(b.failed) || 0, canc = Number(b.cancelled) || 0;
+      const x = xAt(i).toFixed(1);
+      const tip = `${esc(b.label || "")}：总 ${tot}（完成 ${comp} · 故障 ${fail} · 取消 ${canc}）`;
+      return `<g>
+        <title>${tip}</title>
+        ${tot > 0 ? `<circle class="mon-pt is-sig" cx="${x}" cy="${yAt(tot).toFixed(1)}" r="2.8"/>` : ""}
+        ${fail > 0 ? `<circle class="mon-pt is-err" cx="${x}" cy="${yAt(fail).toFixed(1)}" r="2.6"/>` : ""}
+      </g>`;
+    }).join("");
+
+    return `<svg class="mon-line-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="任务吞吐与故障折线图">
+      ${gridLines}
+      <path class="mon-area is-sig" d="${areaPath}"/>
+      <polyline class="mon-line is-sig" points="${toPolyline(totPts)}"/>
+      ${hasFail ? `<polyline class="mon-line is-err" points="${toPolyline(failPts)}"/>` : ""}
+      ${dots}
+      ${xLabels}
+    </svg>
+    <div class="mon-legend mon-legend-line">
+      <span class="mon-leg-item"><i class="mon-leg-dot is-sig"></i>总任务</span>
+      <span class="mon-leg-item"><i class="mon-leg-dot is-err"></i>故障/中断</span>
+    </div>`;
   }
 
   function evalHTML(r) {
@@ -1007,9 +1026,10 @@
     const dispPct = mDisp && mDisp.status !== "nodata" ? mDisp.value : null;
     const fpPct = mFirstPass && mFirstPass.status !== "nodata" ? mFirstPass.value : null;
     const trendP95s = (ch?.trend || []).map((b) => (Number(b.p95_ms) || 0) / 1000);
+    const winShort = mWinOn && mWinOn.status !== "nodata" && mWinOn.value != null ? `${Math.round(mWinOn.value)}%` : "—";
     const dbTotal = ch?.storage?.total_bytes ? monFmtBytes(ch.storage.total_bytes) : (mWinOn?.display || "—");
     const dbSub = ch?.storage?.total_bytes
-      ? `WAL ${monFmtBytes(ch.storage.wal_bytes || 0)} · Win ${mWinOn && mWinOn.status !== "nodata" ? mWinOn.display : "—"}`
+      ? `WAL ${monFmtBytes(ch.storage.wal_bytes || 0)} · Win ${winShort}`
       : `样本 ${mWinOn?.sample_count ?? 0}`;
 
     const kpiHTML = activeSecs.length ? `<div class="mon-kpi-grid" aria-label="核心健康指标">
@@ -1025,7 +1045,7 @@
         <div class="mon-kpi-body">
           <span class="mon-kpi-lbl">结果投递 P95</span>
           <div class="mon-kpi-val">${esc(!mResP95 || mResP95.status === "nodata" ? "—" : mResP95.display)}</div>
-          <span class="mon-kpi-sub">${esc(mResP95 && mResP95.sample_count ? `样本 ${mResP95.sample_count} · 预期 <30s` : "暂无样本")}</span>
+          <span class="mon-kpi-sub">${esc(mResP95 && mResP95.sample_count ? `${mResP95.sample_count} 样本 · <30s` : "暂无样本")}</span>
         </div>
         ${monSparkSVG(trendP95s, resCls)}
       </article>
@@ -1139,7 +1159,7 @@
               <div class="mon-sub-lbl">任务结局分布（共 ${ocTotal} 项）</div>
               ${ocBar}
               <div class="mon-sub-lbl" style="margin-top:12px">任务吞吐与故障趋势</div>
-              ${monTrendBarSVG(ch.trend)}
+              ${monTrendLineSVG(ch.trend)}
             </div>
             <div class="mon-col">
               <div class="mon-sub-lbl">关键链路延迟</div>
