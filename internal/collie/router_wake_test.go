@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -117,6 +118,7 @@ func TestWakePolicyIgnoreIsNotDelivery(t *testing.T) {
 
 func TestHerdrFailureIdentityAndRecovery(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "private.sock")
+	t.Cleanup(func() { herdrOutages.Delete(socketID(path)) })
 	if herdrLaunchAllowed(t.Context(), path) || socketErrno(&net.OpError{Err: syscall.EACCES}) != int(syscall.EACCES) || strings.Contains(socketID(path), "private") {
 		t.Fatal("unsafe launch or diagnostic")
 	}
@@ -125,6 +127,9 @@ func TestHerdrFailureIdentityAndRecovery(t *testing.T) {
 	}
 	if _, ok := herdrOutages.Load(socketID(path)); !ok {
 		t.Fatal("no outage")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("herdr unix socket transport test is unix-only")
 	}
 	ln, err := net.Listen("unix", path)
 	if err != nil {
