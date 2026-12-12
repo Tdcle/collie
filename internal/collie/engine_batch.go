@@ -37,7 +37,11 @@ func (h *EngineHandle) batch(ctx context.Context, q url.Values) (engineBatch, er
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	n := uint64(len(h.ring))
-	oldest := h.latest - min(h.latest, n)
+	if h.journalErr != nil {
+		return b, h.journalErr
+	}
+	h.exposed = h.latest
+	oldest := max(h.floor, h.latest-min(h.latest, n))
 	if after > h.latest {
 		return b, errors.New("engine cursor ahead")
 	}
@@ -66,7 +70,13 @@ func (h *EngineHandle) batch(ctx context.Context, q url.Values) (engineBatch, er
 
 func (sp *Super) fetchBatch(ctx context.Context, w Worker, cursor uint64) (EngineEventPage, SessionSnapshot, error) {
 	var b engineBatch
-	err := sp.s.engineCall(ctx, w, "batch", "", nil, &b, url.Values{"after": {strconv.FormatUint(cursor, 10)}})
+	q := url.Values{"after": {strconv.FormatUint(cursor, 10)}}
+	replay := sp.s.nodeSupports(w.Machine, replayCap)
+	if replay {
+		q.Set("replay", "1")
+	}
+	err := sp.s.engineCall(ctx, w, "batch", "", nil, &b, q)
+	b.Page.replay = replay
 	if err != nil {
 		return EngineEventPage{}, SessionSnapshot{}, err
 	}

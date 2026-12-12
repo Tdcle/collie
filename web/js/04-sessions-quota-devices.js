@@ -770,8 +770,12 @@
       if (gen !== extStreamGen || view !== "ext" || extCur !== id) return;
       const es = extStream = openES(`/api/external/${encodeURIComponent(id)}/chat`);
       const mine = () => gen === extStreamGen && es === extStream && view === "ext" && extCur === id;
-      es.addEventListener("reset", () => {
+      es.addEventListener("reset", (ev) => {
         if (!mine()) return;
+        if (ev.data && JSON.parse(ev.data)?.truncated && !es._gapShown) {
+          es._gapShown = true;
+          toast("部分消息缺失，请重新加载会话。", "attn");
+        }
         el._pendingReset = true;
         el._streaming = null;
       });

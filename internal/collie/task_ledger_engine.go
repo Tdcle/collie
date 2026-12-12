@@ -120,11 +120,18 @@ func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap Sess
 		if fatal != nil {
 			p.Code, p.TurnID, p.Message = fatal.Code, fatal.TurnID, firstNonEmpty(engineDiagnostic(fatal.Message), fatal.Code)
 		}
-		if err := m.failEngineAttempt(w, p); err != nil {
+		// A simultaneous EOF cannot classify an unknown native stop.
+		var uncertain bool
+		if err := tx.QueryRow(`SELECT coalesce((SELECT json_extract(payload_json,'$.payload.status') NOT IN ('completed','failed','interrupted') FROM task_events WHERE attempt_id=? AND kind='engine_turn_completed' ORDER BY rowid DESC LIMIT 1),0)`, w.AttemptID).Scan(&uncertain); err != nil {
 			return "", err
 		}
+		if !uncertain {
+			if err := m.failEngineAttempt(w, p); err != nil {
+				return "", err
+			}
+		}
 	}
-	if (page.Truncated || page.Done) && m.currentAttempt(w.AttemptID) {
+	if !page.more && (page.Truncated || page.Done) && m.currentAttempt(w.AttemptID) {
 		if err = m.engineRun(w, snap.RunInfo); err != nil {
 			return "", err
 		}
@@ -187,7 +194,18 @@ func (m *ledgerMutation) completeEngineTurn(w Worker, v *TurnCompleted) (string,
 			return "", nil
 		}
 	default:
-		return "", nil
+		if w.Stopped {
+			return "", nil
+		}
+		key := "attention/native/" + w.AttemptID + "/" + v.TurnID
+		msg := fmt.Sprintf("%s 待核（任务 %s）%s", w.Name, w.TaskID, turnIncident(v).Message)
+		raw, _ := json.Marshal(map[string]string{"summary": msg, "turn_id": v.TurnID, "code": "unknown_stop"})
+		if err := m.engineAudit(w, raw, v.Sequence, "attempt_attention", ""); err != nil {
+			return "", err
+		}
+		_, err := m.tx.Exec(`INSERT INTO task_outbox(outbox_id,task_id,attempt_id,request_id,thread_id,event_kind,payload_json,status,created_at)
+ VALUES(?,?,?,'',?,'attempt_attention',?,'pending',?) ON CONFLICT DO NOTHING`, key, w.TaskID, w.AttemptID, w.Thread, string(raw), m.now)
+		return "", err
 	}
 	var seq int
 	var reported bool

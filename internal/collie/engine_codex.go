@@ -400,6 +400,9 @@ func (d *CodexAppServerDriver) onFrame(m rpcFrame) error {
 		if _, ok := d.pending[key]; ok {
 			return errors.New("duplicate pending server request ID")
 		}
+		if err := d.checkInputSize(m.Params); err != nil {
+			return err
+		}
 		req := InputRequest{d.header(id), InputDetails{m.ID, m.Method, m.Params}, "requested"}
 		d.pending[key] = &engineInput{event: req}
 		d.emit(cloneInput(req))

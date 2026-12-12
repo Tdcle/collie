@@ -121,6 +121,7 @@ func serve() {
 	printBanner(os.Stdout, srv, tcp)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	go srv.reapReplay(ctx)
 	defer stop()
 	runDone := make(chan struct{})
 	go func() { defer close(runDone); sup.Run(ctx) }()

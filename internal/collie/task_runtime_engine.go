@@ -99,7 +99,8 @@ func (sp *Super) enginePage(ctx context.Context, w Worker) (page EngineEventPage
 		return
 	}
 	defer func() {
-		if err != nil {
+		if err != nil && (page.Truncated || len(page.Records) == 0) {
+			page = EngineEventPage{}
 			return
 		}
 		next := cursor
@@ -114,6 +115,11 @@ func (sp *Super) enginePage(ctx context.Context, w Worker) (page EngineEventPage
 		if page.NextCursor != next || page.more && next == cursor {
 			err = errors.New("invalid engine cursor")
 			page = EngineEventPage{}
+			return
+		}
+		if page.Truncated && (snap.SessionRef != w.engineRef() || len(page.Records) == 0) {
+			page = EngineEventPage{}
+			err = errors.New("incomplete gap snapshot")
 			return
 		}
 		page.after = &cursor
@@ -155,6 +161,9 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 	owner := *cur
 	sp.mu.Unlock()
 	summary, err := sp.ledger.consumeEnginePage(owner, page, snap)
+	if err == nil {
+		sp.acknowledgePage(ctx, w, page)
+	}
 	sp.mu.Lock()
 	if err != nil || sp.st.Workers[w.Name] != cur || cur.AttemptID != w.AttemptID || cur.engineRef() != w.engineRef() || cur.Ended || cur.Stopped {
 		sp.mu.Unlock()
@@ -294,7 +303,7 @@ func (sp *Super) engineUnavailable(w Worker, page EngineEventPage, err error) er
 
 	// A handle can disappear between fetching events and the snapshot.
 	// Keep the actual outcome, but never reconcile cards from a missing snapshot.
-	if len(page.Records) > 0 {
+	if len(page.Records) > 0 && !page.Truncated {
 		if e := sp.consumeEnginePageLocked(cur, EngineEventPage{Records: page.Records}, SessionSnapshot{}, false); e != nil {
 			return e
 		}
@@ -406,6 +415,7 @@ func (sp *Super) stopEngine(ctx context.Context, w Worker) error {
 			return err
 		}
 	}
+	sp.acknowledgePage(ctx, w, before)
 	if snap.ActiveTurn != nil {
 		// Let the native turn acknowledge interruption before closing stdio.
 		if err := sp.s.engineCall(ctx, w, "interrupt", "interrupt/"+w.HandleID+"/"+snap.ActiveTurn.TurnID, *snap.ActiveTurn, nil, nil); err == nil {
@@ -434,12 +444,17 @@ func (sp *Super) stopEngine(ctx context.Context, w Worker) error {
 		return err
 	}
 	sp.mu.Lock()
-	defer sp.mu.Unlock()
 	cur := sp.st.Workers[w.Name]
 	if cur == nil || cur.AttemptID != w.AttemptID || cur.engineRef() != w.engineRef() {
+		sp.mu.Unlock()
 		return ErrTaskTransition
 	}
-	return sp.consumeEnginePageLocked(cur, page, final, true)
+	err = sp.consumeEnginePageLocked(cur, page, final, true)
+	sp.mu.Unlock()
+	if err == nil {
+		sp.acknowledgePage(ctx, w, page)
+	}
+	return err
 }
 
 func (sp *Super) engineAnswer(ctx context.Context, w Worker, body workerAnswer, by string) error {

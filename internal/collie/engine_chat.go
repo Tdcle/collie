@@ -146,13 +146,32 @@ func (c *engineChat) load(db *sql.DB, w Worker) error {
 			var tool struct{ Command, AggregatedOutput string }
 			json.Unmarshal(v.Item, &tool)
 			m.Input = firstNonEmpty(tool.Command, string(v.Item))
-			if v.Phase == "completed" {
+			if v.Phase == "completed" || v.Phase == "failed" {
+				m.Error = v.Phase == "failed"
 				m.Output = firstNonEmpty(tool.AggregatedOutput, v.Phase)
 			}
 		case *TurnCompleted:
 			c.run = v.RunInfo
 			c.usage = v.Usage
 			c.status = v.Status
+			if v.FinalText != "" && c.incomplete {
+				var last *Message
+				for i := len(c.tr.msgs) - 1; i >= 0; i-- {
+					msg := c.tr.msgs[i]
+					if msg.Kind == "assistant" {
+						last = msg
+						break
+					}
+					if msg.Kind == "user" || msg.Kind == "tool" {
+						break
+					}
+				}
+				if last == nil || !strings.HasSuffix(v.FinalText, last.Text) {
+					last = item("assistant", "recovered/"+h.TurnID)
+				}
+				last.Text = v.FinalText
+				last.Phase = "final_answer"
+			}
 			if v.Status == "failed" || v.Status == "interrupted" {
 				p := turnIncident(v)
 				m := item("tool", fmt.Sprint(h.Sequence))
@@ -216,6 +235,10 @@ func (s *Server) streamEngineChat(out http.ResponseWriter, r *http.Request, w Wo
 		return err == nil && stream.send(name, data) == nil
 	}
 	var c engineChat
+	// Start at the tail. An intentional seek isn't a missing event.
+	if err := s.sup.db.QueryRow("SELECT coalesce((SELECT cursor FROM engine_events WHERE handle_id=? ORDER BY cursor DESC LIMIT 1 OFFSET 512),0)", w.HandleID).Scan(&c.cursor); err != nil {
+		return
+	}
 	var ms msgSync
 	if !send("reset", map[string]any{}) {
 		return
@@ -277,6 +300,16 @@ func (s *Server) streamEngineChat(out http.ResponseWriter, r *http.Request, w Wo
 			}
 			last = string(raw)
 			beat = time.Now()
+		}
+		var end uint64
+		if err := s.sup.db.QueryRow("SELECT coalesce(max(cursor),0) FROM engine_events WHERE handle_id=?", w.HandleID).Scan(&end); err != nil {
+			return
+		}
+		if c.cursor < end {
+			if r.Context().Err() != nil {
+				return
+			}
+			continue
 		}
 		if ended {
 			return

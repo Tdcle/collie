@@ -35,7 +35,9 @@ func (s *Server) initEngines() {
 	}
 	m.factories[acpDriver] = func() EngineDriver { return NewAgyAcpDriver(findBin("agy", s.home)) }
 	m.factories[piDriver] = func() EngineDriver { return NewPiRpcDriver(findBin("pi", s.home)) }
+	m.journal = s.receipts
 	s.engines = m
+	_ = expireReplay(s.receipts, time.Now())
 }
 func (s *Server) closeEngines() {
 	if s.engines != nil {
@@ -66,7 +68,7 @@ func engineDriverName(kind string) string {
 func (s *Server) engineCapabilities() []string {
 	caps := []string{treeCap, identityCap}
 	if s.engines != nil {
-		caps = append(caps, receiptCap, batchCap)
+		caps = append(caps, receiptCap, batchCap, replayCap)
 		for _, kind := range []string{"codex", "agy", "pi"} {
 			if findBin(kind, s.home) != "" {
 				caps = append(caps, kind+":"+engineDriverName(kind)+":v1")
@@ -106,6 +108,16 @@ func engineStorageFailure(err error) (int, json.RawMessage) {
 func (s *Server) engineOp(ctx context.Context, op string, q url.Values, body json.RawMessage) (int, json.RawMessage) {
 	if s.engines == nil || s.receipts == nil {
 		return engineFailure(&engineHTTPError{503, "engine host unavailable"})
+	}
+	if op == "ack" {
+		var a replayAck
+		if err := json.Unmarshal(body, &a); err != nil {
+			return engineFailure(err)
+		}
+		if err := ackReplay(s.receipts, a.SessionRef, a.Cursor); err != nil {
+			return engineStorageFailure(err)
+		}
+		return 200, json.RawMessage("{}")
 	}
 	read := op == "batch" || op == "snapshot" || op == "events"
 	var claimed SessionRef
@@ -180,14 +192,18 @@ func (s *Server) engineOp(ctx context.Context, op string, q url.Values, body jso
 		var h *EngineHandle
 		if err == nil {
 			h = s.engines.findHandle(ref)
-			if h == nil {
+			if h == nil && !(op == "batch" && q.Get("replay") == "1") {
 				err = sql.ErrNoRows
 			}
 		}
 		if err == nil {
 			switch op {
 			case "batch":
-				value, err = h.batch(ctx, q)
+				if q.Get("replay") == "1" {
+					value, err = s.replayBatch(ctx, h, ref, q)
+				} else {
+					value, err = h.batch(ctx, q)
+				}
 			case "snapshot":
 				value, err = h.Snapshot(ctx)
 			case "events":
@@ -242,7 +258,7 @@ func (s *Server) engineOp(ctx context.Context, op string, q url.Values, body jso
 	return code, raw
 }
 func (s *Server) engineRoutes(mux *http.ServeMux) {
-	for _, op := range []string{"open", "send", "interrupt", "answer", "snapshot", "events", "batch", "close"} {
+	for _, op := range []string{"ack", "open", "send", "interrupt", "answer", "snapshot", "events", "batch", "close"} {
 		method := "POST"
 		if op == "batch" || op == "events" || op == "snapshot" {
 			method = "GET"

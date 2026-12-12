@@ -131,6 +131,7 @@ func runNode(args []string) {
 	api := srv.NodeRoutes()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	go srv.reapReplay(ctx)
 	defer stop()
 	nodeUI = startLocalUI(ctx, *ui, cfg.Hub)
 	backoff := time.Second

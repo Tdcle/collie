@@ -330,6 +330,9 @@ func (d *PiRpcDriver) onFrame(f rpcFrame) error {
 			status = "interrupted"
 		} else if d.reason == "error" {
 			status = "failed"
+		} else if d.reason != "stop" {
+			status = "unconfirmed"
+			d.cause = "Pi RPC v1 stopReason: " + clip(d.reason, 128)
 		}
 		d.complete(status, d.text.String(), d.turn.usage, d.cause)
 	}

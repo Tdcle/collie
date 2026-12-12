@@ -193,30 +193,33 @@ func (d *AgyAcpDriver) Open(ctx context.Context, s OpenSpec) (SessionRef, error)
 
 func (d *AgyAcpDriver) Send(ctx context.Context, s SendSpec) (TurnRef, error) {
 	params := map[string]any{"sessionId": s.ThreadID, "prompt": []map[string]string{{"type": "text", "text": s.Text}}}
-	return d.sendPrompt(ctx, s, "session/prompt", params, func() { d.text.Reset(); d.itemID = "" }, func(reply rpcReply) {
-		var result struct {
-			StopReason string
-			Usage      *TokenCounts
+	return d.sendPrompt(ctx, s, "session/prompt", params, func() { d.text.Reset(); d.itemID = "" }, d.finishPrompt)
+}
+func (d *AgyAcpDriver) finishPrompt(reply rpcReply) {
+	var result struct {
+		StopReason string
+		Usage      *TokenCounts
+	}
+	status, cause := "completed", ""
+	switch err := json.Unmarshal(reply.data, &result); {
+	case err != nil:
+		status, cause = "failed", err.Error()
+	case result.StopReason == "cancelled":
+		status = "interrupted"
+	case result.StopReason == "max_tokens" || result.StopReason == "max_turn_requests" || result.StopReason == "refusal":
+		status, cause = "failed", "ACP stopReason: "+result.StopReason
+	case result.StopReason != "end_turn":
+		status, cause = "unconfirmed", "ACP stopReason: "+clip(result.StopReason, 128)
+	}
+	usage := d.turn.usage
+	if result.Usage != nil {
+		if usage == nil {
+			usage = &Usage{}
 		}
-		status, cause := "completed", ""
-		switch err := json.Unmarshal(reply.data, &result); {
-		case err != nil:
-			status, cause = "failed", err.Error()
-		case result.StopReason == "cancelled":
-			status = "interrupted"
-		case result.StopReason != "end_turn":
-			status, cause = "failed", "ACP stopReason: "+result.StopReason
-		}
-		usage := d.turn.usage
-		if result.Usage != nil {
-			if usage == nil {
-				usage = &Usage{}
-			}
-			usage.Last = *result.Usage
-			usage.Total = *result.Usage
-		}
-		d.complete(status, d.text.String(), usage, cause)
-	})
+		usage.Last = *result.Usage
+		usage.Total = *result.Usage
+	}
+	d.complete(status, d.text.String(), usage, cause)
 
 }
 func (d *AgyAcpDriver) Interrupt(ctx context.Context, t TurnRef) error {
@@ -312,7 +315,7 @@ func (d *AgyAcpDriver) sessionUpdate(raw json.RawMessage) {
 		phase := "updated"
 		switch tool.Status {
 		case "completed", "failed":
-			phase = "completed"
+			phase = tool.Status
 		case "pending":
 			phase = "started"
 		default:

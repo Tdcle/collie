@@ -37,11 +37,13 @@ type stdioEngine struct {
 	stop                             func()
 	openDone                         chan struct{}
 	done                             chan struct{}
+	queuedSizes                      []int
+	queuedBytes                      int
 	events                           chan EngineEvent
 }
 
 func newStdioEngine() *stdioEngine {
-	return &stdioEngine{events: make(chan EngineEvent, 129), done: make(chan struct{}), pending: make(map[string]*engineInput)}
+	return &stdioEngine{events: make(chan EngineEvent, 130), done: make(chan struct{}), pending: make(map[string]*engineInput)}
 }
 func (d *stdioEngine) start(ctx context.Context, s OpenSpec, cmd *exec.Cmd, pi bool, handle func(rpcFrame) error) (*engineRPC, error) {
 	if err := ctx.Err(); err != nil {
@@ -90,12 +92,38 @@ func (d *stdioEngine) emit(e EngineEvent) {
 	if d.closed || d.overflow {
 		return
 	}
-	if len(d.events) >= cap(d.events)-1 {
+	// Account for dequeued events under the single producer lock.
+	pending := len(d.events)
+	for len(d.queuedSizes) > pending {
+		d.queuedBytes -= d.queuedSizes[0]
+		d.queuedSizes = d.queuedSizes[1:]
+	}
+	size := 256
+	switch v := e.(type) {
+	case Delta:
+		size += len(v.Text)
+	case TurnCompleted:
+		size += len(v.FinalText) + len(v.Error)
+	case ToolActivity:
+		size += len(v.Item)
+	case InputRequest:
+		size += len(v.Params)
+	case Fault:
+		size += len(v.Message)
+	}
+	if pending >= 128 || d.queuedBytes+size > ringBytes {
+		// Preserve a boundary arriving exactly at capacity before reporting EOF.
+		if protectedEvent(e) {
+			d.events <- e
+			e = Fault{EventHeader: d.header(e.Header().TurnID)}
+		}
 		d.overflow = true
 		d.events <- Fault{e.Header(), "event_overflow", "engine event consumer exceeded buffer"}
 		d.beginClose()
 		return
 	}
+	d.queuedSizes = append(d.queuedSizes, size)
+	d.queuedBytes += size
 	d.events <- e
 }
 
@@ -285,11 +313,25 @@ func (d *stdioEngine) complete(status, text string, usage *Usage, cause string) 
 	if cause != "" {
 		detail, _ = json.Marshal(map[string]string{"message": cause})
 	}
+	turn := d.turn
 	d.emit(TurnCompleted{EventHeader: d.header(id), Status: status, FinalText: text, Usage: usage, RunInfo: d.run, Error: detail})
-	d.turn.cancel()
+	turn.cancel()
 	d.turn = nil
 }
+func (d *stdioEngine) checkInputSize(params []byte) error {
+	size := len(params) + 1024
+	for _, p := range d.pending {
+		size += len(p.event.Params) + 1024
+	}
+	if size > batchBytes/3 {
+		return errors.New("pending engine inputs exceed snapshot budget")
+	}
+	return nil
+}
 func (d *stdioEngine) input(frame rpcFrame, method string) error {
+	if err := d.checkInputSize(frame.Params); err != nil {
+		return err
+	}
 	key := nativeIDKey(frame.ID)
 	if !validRPCID(frame.ID) || d.pending[key] != nil || len(d.pending) >= 256 {
 		return errors.New("invalid or duplicate engine input request")

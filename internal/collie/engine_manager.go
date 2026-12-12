@@ -3,6 +3,7 @@ package collie
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"sync"
@@ -16,6 +17,7 @@ var (
 
 // The factory constructs a fresh, unopened driver for each reservation.
 type EngineManager struct {
+	journal        *sql.DB
 	bootID         string
 	mu             sync.Mutex
 	retired        []*EngineHandle // bounded replay for final events after process exit
@@ -39,6 +41,7 @@ type EngineRecord struct {
 }
 
 type EngineEventPage struct {
+	replay     bool
 	more       bool
 	after      *uint64
 	Records    []EngineRecord `json:"records"`
@@ -48,12 +51,16 @@ type EngineEventPage struct {
 }
 
 type EngineHandle struct {
-	identity SessionRef // immutable reservation identity
-	driver   EngineDriver
-	mu       sync.Mutex
-	ring     []EngineRecord
-	latest   uint64
-	done     chan struct{}
+	identity       SessionRef // immutable reservation identity
+	driver         EngineDriver
+	mu             sync.Mutex
+	ring           []EngineRecord
+	latest         uint64
+	floor, exposed uint64
+	bytes          int
+	lastDelta      *Delta
+	journalErr     error
+	done           chan struct{}
 }
 
 // Open reserves capacity before starting the process. A handle remains
@@ -113,14 +120,7 @@ func (m *EngineManager) open(ctx context.Context, s OpenSpec, reserve func(Sessi
 
 func (m *EngineManager) collect(worker string, h *EngineHandle) {
 	for e := range h.driver.Events() {
-		data, err := MarshalEngineEvent(e)
-		if err != nil {
-			data, _ = MarshalEngineEvent(Fault{e.Header(), "event_encoding", err.Error()})
-		}
-		h.mu.Lock()
-		h.ring[h.latest%uint64(len(h.ring))] = EngineRecord{h.latest + 1, data}
-		h.latest++
-		h.mu.Unlock()
+		m.publish(h, e)
 	}
 	h.driver.Close(context.Background())
 	m.mu.Lock()
@@ -176,7 +176,8 @@ func (h *EngineHandle) After(cursor uint64, limit int) EngineEventPage {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	n := uint64(len(h.ring))
-	oldest := h.latest - min(h.latest, n)
+	h.exposed = h.latest
+	oldest := max(h.floor, h.latest-min(h.latest, n))
 	page := EngineEventPage{Truncated: cursor < oldest, NextCursor: min(max(cursor, oldest), h.latest)}
 	if limit <= 0 || limit > len(h.ring) {
 		limit = len(h.ring)
@@ -228,4 +229,51 @@ func (m *EngineManager) Close(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+const ringBytes = 8 << 20
+
+// Only the collector writes. Never extend a delta already observed by a
+// reader, even if a new chunk belongs to the same native item.
+func (m *EngineManager) publish(h *EngineHandle, e EngineEvent) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := uint64(len(h.ring))
+	d, isDelta := e.(Delta)
+	merge := isDelta && h.lastDelta != nil && h.exposed < h.latest && d.TurnRef == h.lastDelta.TurnRef && d.ItemID == h.lastDelta.ItemID && len(d.Text)+len(h.lastDelta.Text) <= 8192
+	if merge {
+		d.Text = h.lastDelta.Text + d.Text
+		e = d
+		h.latest--
+		h.bytes -= len(h.ring[h.latest%n].Event)
+	}
+	h.lastDelta = nil
+	if isDelta {
+		h.lastDelta = &d
+	}
+	data, err := MarshalEngineEvent(e)
+	if err != nil || len(data) > batchBytes/2 {
+		// Never turn a clipped final answer into an automatic submission.
+		if e.engineKind() == "turnCompleted" {
+			e = TurnCompleted{EventHeader: e.Header(), Status: "unconfirmed", Error: json.RawMessage(`{"message":"oversized or invalid native outcome"}`)}
+		} else {
+			e = Fault{e.Header(), "event_encoding", "oversized or invalid engine event"}
+		}
+		data, _ = MarshalEngineEvent(e)
+	}
+	if m.journal != nil && protectedEvent(e) {
+		_, err = m.journal.Exec("INSERT INTO engine_replay(handle,epoch,worker,cursor,event) VALUES(?,?,?,?,?)", h.identity.HandleID, h.identity.Epoch, h.identity.WorkerID, h.latest+1, data)
+		if err != nil {
+			h.journalErr = err
+		}
+	}
+	for h.latest > h.floor && (h.latest-h.floor >= n || h.bytes+len(data) > ringBytes) {
+		slot := h.floor % n
+		h.bytes -= len(h.ring[slot].Event)
+		h.ring[slot] = EngineRecord{}
+		h.floor++
+	}
+	h.ring[h.latest%n] = EngineRecord{h.latest + 1, data}
+	h.latest++
+	h.bytes += len(data)
 }
