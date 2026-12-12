@@ -2516,7 +2516,7 @@
     const wrap = $("#super-input-wrap");
     const hl = $("#super-input-hl");
     if (!input || !wrap || !hl) return;
-    const { active, html } = renderSuperRoleHighlightHTML(input.value || "");
+    const { active, html } = renderSuperRoleHighlightHTML(input._composing ? "" : input.value || "");
     wrap.classList?.toggle("has-role-hl", active);
     if (hl._lastHtml !== html) {
       hl._lastHtml = html;
@@ -2610,7 +2610,7 @@
 
   function refreshRoleMentionPop() {
     const input = $("#super-input");
-    if (!input || input.disabled) { closeRoleMention(); return; }
+    if (!input || input.disabled || input._composing) { closeRoleMention(); return; }
     const hit = findRoleMentionAtCursor(input);
     if (!hit) { closeRoleMention(); return; }
     const items = matchMentionRoles(hit.query);
@@ -2649,6 +2649,26 @@
   const roleMentionPopEl = $("#role-mention-pop");
   if (superInputEl) {
     superInputEl._syncMirror = syncSuperRoleHighlight;
+    superInputEl.addEventListener("compositionstart", () => {
+      superInputEl._composing = true;
+      closeRoleMention();
+      syncSuperRoleHighlight();
+    });
+    superInputEl.addEventListener("compositionend", () => {
+      superInputEl._composing = false;
+      grow(superInputEl);
+      saveSuperDraft();
+      refreshRoleMentionPop();
+    });
+    // ResizeObserver runs after layout and before paint. Keep fractional
+    // widths via inset; only subtract the native scrollbar in CSS pixels.
+    if (typeof ResizeObserver === "function") {
+      new ResizeObserver(() => syncSuperRoleHighlight()).observe(superInputEl);
+    }
+    const reflow = () => grow(superInputEl);
+    document.fonts?.ready?.then(reflow);
+    document.fonts?.addEventListener?.("loadingdone", reflow);
+    window.visualViewport?.addEventListener("resize", reflow);
     superInputEl.addEventListener("input", () => { refreshRoleMentionPop(); syncSuperRoleHighlight(); });
     superInputEl.addEventListener("scroll", () => syncSuperRoleHighlightScroll(), { passive: true });
     superInputEl.addEventListener("click", () => refreshRoleMentionPop());
@@ -2657,10 +2677,10 @@
       refreshRoleMentionPop();
     });
     superInputEl.addEventListener("blur", () => closeRoleMention());
-    window.addEventListener("resize", () => syncSuperRoleHighlight(), { passive: true });
+    window.addEventListener("resize", reflow, { passive: true });
     superInputEl.addEventListener("keydown", (e) => {
       if (!roleMentionState.open || !roleMentionState.items.length) return;
-      if (e.isComposing || e.keyCode === 229) return;
+      if (superInputEl._composing || e.isComposing || e.keyCode === 229) return;
       if (e.key === "ArrowDown") {
         e.preventDefault();
         e.stopImmediatePropagation?.();

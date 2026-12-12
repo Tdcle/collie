@@ -1379,18 +1379,34 @@ a.event:hover, .event.expandable:hover { background: var(--bg-2); border-color: 
   min-width: 0;
   width: 100%;
 }
-.super-input-wrap > textarea {
-  display: block;
-  position: relative;
-  z-index: 1;
-  width: 100%;
-  min-width: 0;
+/* The mirror and the native editor share one line box and wrapping model. */
+.super-input-wrap > :is(textarea, .super-input-hl) {
+  box-sizing: border-box;
+  min-height: 46px;
+  max-height: calc(var(--vh) * .4);
+  padding: 13px 16px 5px;
+  border: 0;
+  border-radius: 18px;
+  font: inherit;
+  line-height: 1.55;
   letter-spacing: 0;
   word-spacing: normal;
   tab-size: 4;
   white-space: pre-wrap;
   overflow-wrap: break-word;
   word-break: normal;
+  text-align: start;
+  text-indent: 0;
+}
+@media (pointer: coarse), (max-width: 760px) {
+  .super-input-wrap > :is(textarea, .super-input-hl) { font-size: 16px; }
+}
+.super-input-wrap > textarea {
+  display: block;
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  min-width: 0;
 }
 .super-input-hl {
   position: absolute;
@@ -1400,20 +1416,6 @@ a.event:hover, .event.expandable:hover { background: var(--bg-2); border-color: 
   user-select: none;
   -webkit-user-select: none;
   overflow: hidden;
-  box-sizing: border-box;
-  min-height: 46px;
-  max-height: calc(var(--vh) * .4);
-  font: inherit;
-  line-height: 1.55;
-  padding: 13px 16px 5px;
-  border: 0;
-  border-radius: 18px;
-  letter-spacing: 0;
-  word-spacing: normal;
-  tab-size: 4;
-  white-space: pre-wrap;
-  overflow-wrap: break-word;
-  word-break: normal;
   color: var(--fg);
   background: transparent;
   visibility: hidden;

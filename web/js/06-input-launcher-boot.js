@@ -585,7 +585,7 @@
     });
 
     const submitNow = async () => {
-      if (form._sending || input.disabled) return;
+      if (form._sending || input.disabled || input._composing) return;
       const hasFiles = Boolean(((form._files?.length || 0) + (form._links?.length || 0)) > 0);
       const rawShell = form.id === "composer" && Boolean(find(current) && !find(current).is_agent);
       const rawDraft = input.value;
@@ -634,7 +634,7 @@
     input.addEventListener("input", () => { grow(input); syncComposerBtn(form); });
     input.addEventListener("keydown", (e) => {
       if (e.defaultPrevented) return;
-      if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return;
+      if (e.key !== "Enter" || e.shiftKey || input._composing || e.isComposing || e.keyCode === 229) return;
       const mod = e.metaKey || e.ctrlKey;
       // "mod": Enter makes a new line and ⌘/Ctrl+Enter sends.
       if (prefs.sendKey() === "mod" ? mod : !mod) {

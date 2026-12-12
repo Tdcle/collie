@@ -3816,6 +3816,12 @@ async function runRoleMentionAutocompleteTests() {
   assert.equal(wrap.classList.contains("has-role-hl"), true, "Confirmed @前端 in #super-input should activate .has-role-hl");
   assert.equal(hl.innerHTML, '让<mark class="rm-hl">@前端</mark> 把UI改一下', "Mirror layer must wrap @前端 in <mark class=\"rm-hl\">");
 
+  for (const fn of listeners.get("#super-input:compositionstart")) fn();
+  fireInput("让@前端 输入中文");
+  assert.equal(wrap.classList.contains("has-role-hl"), false, "IME needs the real textarea text");
+  for (const fn of listeners.get("#super-input:compositionend")) fn();
+  assert.equal(wrap.classList.contains("has-role-hl"), true);
+
   // Composer: longest-name-first (@前端视觉 before @前端) and ASCII suffix guard (@frontend must not match @front)
   fireInput("让@前端视觉 和 @frontend 对比");
   assert.equal(wrap.classList.contains("has-role-hl"), true);

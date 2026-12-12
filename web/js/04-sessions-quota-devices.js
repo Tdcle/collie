@@ -865,6 +865,7 @@
     if (t === "system") delete root.dataset.theme; else root.dataset.theme = t;
     if (x === "normal") delete root.dataset.text; else root.dataset.text = x;
     if (s === "100") delete root.dataset.mobileScale; else root.dataset.mobileScale = s;
+    if (superInputEl) grow(superInputEl);
     const dark = t === "dark" || (t === "system" && darkMQ.matches);
     $$('meta[name="theme-color"]').forEach((m) => { m.removeAttribute("media"); m.content = dark ? "#0d1016" : "#fcfcfd"; });
     const tb = $("#theme-btn");
