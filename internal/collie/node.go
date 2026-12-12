@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -19,6 +20,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -145,14 +147,13 @@ func runNode(args []string) {
 		if time.Since(start) > time.Minute {
 			backoff = time.Second
 		}
-		log.Printf("hub 连接断开：%v；%s 后重连", err, backoff)
+		delay := nodeRetryDelay(backoff)
+		log.Printf("hub 连接断开：%v；%s 后重连", err, delay)
 		select {
 		case <-ctx.Done():
-		case <-time.After(backoff):
+		case <-time.After(delay):
 		}
-		if backoff < 30*time.Second {
-			backoff *= 2
-		}
+		backoff = min(30*time.Second, backoff*2)
 	}
 }
 
@@ -314,13 +315,17 @@ func nodeSession(ctx context.Context, cfg nodeConfig, name, hostname, home, bin,
 		sessCancel()
 	}()
 
+	var streams sync.WaitGroup
+	defer func() { sessCancel(); ln.Close(); sess.Close(); streams.Wait() }()
 	for {
 		st, err := sess.Accept()
 		if err != nil {
 			ln.Close()
 			return err
 		}
+		streams.Add(1)
 		go func(st net.Conn) {
+			defer streams.Done()
 			kind, err := readLineDeadline(st, nodeStreamHeaderTimeout)
 			if err != nil {
 				st.Close()
@@ -336,17 +341,7 @@ func nodeSession(ctx context.Context, cfg nodeConfig, name, hostname, home, bin,
 					st.Close()
 					return
 				}
-				go func() {
-					io.Copy(h, st)
-					if cw, ok := h.(interface{ CloseWrite() error }); ok {
-						cw.CloseWrite()
-					} else {
-						h.Close()
-					}
-				}()
-				io.Copy(st, h)
-				h.Close()
-				st.Close()
+				bridgeNodeStream(sessCtx, st, h)
 			case "http":
 				select {
 				case ln.ch <- st:
@@ -417,3 +412,26 @@ func (l *chanListener) Close() error {
 }
 
 func (l *chanListener) Addr() net.Addr { return l.addr }
+
+func nodeRetryDelay(backoff time.Duration) time.Duration {
+	ceiling := min(backoff, 30*time.Second)
+	return ceiling - rand.N(ceiling/4)
+}
+func bridgeNodeStream(ctx context.Context, st, h net.Conn) {
+	closeBoth := func() { st.Close(); h.Close() }
+	stop := context.AfterFunc(ctx, closeBoth)
+	defer stop()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		io.Copy(h, st)
+		if cw, ok := h.(interface{ CloseWrite() error }); ok {
+			cw.CloseWrite()
+		} else {
+			h.Close()
+		}
+	}()
+	io.Copy(st, h)
+	closeBoth()
+	<-done
+}

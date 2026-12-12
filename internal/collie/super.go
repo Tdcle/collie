@@ -25,7 +25,8 @@ import (
 // system is a Trigger in a durable inbox; Collie filters, routes, batches and
 // delivers triggers whenever the target session is free.
 type Super struct {
-	engineLaunchMu        sync.Mutex
+	slots                 engineSlots
+	engineWake            chan struct{}
 	s                     *Server
 	db                    *sql.DB
 	flushTimes            flushHistory
@@ -590,6 +591,7 @@ func (sp *Super) ingestLocked(source, thread, from, text, key, target, ref strin
 	} else if target != "" {
 		t.Targets = []string{target}
 	}
+	sp.wakeEngineLocked(target)
 	sp.st.Triggers = append(sp.st.Triggers, t)
 	th := sp.threadLocked(thread)
 	th.LastAt = t.At
@@ -621,6 +623,12 @@ func (sp *Super) Run(ctx context.Context) {
 	if err := sp.writeRouterFiles(); err != nil {
 		log.Printf("router files: %v", err)
 	}
+	wake := make(chan struct{}, 1)
+	sp.mu.Lock()
+	sp.engineWake = wake
+	sp.mu.Unlock()
+	drained := make(chan struct{})
+	go func() { defer close(drained); sp.runEnginePolls(ctx, wake) }()
 	tick := time.NewTicker(1500 * time.Millisecond)
 	defer tick.Stop()
 	save := time.NewTicker(2 * time.Second)
@@ -628,6 +636,7 @@ func (sp *Super) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			<-drained
 			sp.flush()
 			return
 		case <-save.C:

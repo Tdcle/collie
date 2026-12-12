@@ -36,6 +36,15 @@ func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap Sess
 		return "", err
 	}
 	defer tx.Rollback()
+	if page.after != nil {
+		var cursor uint64
+		if err = tx.QueryRow("SELECT coalesce(max(cursor),0) FROM engine_events WHERE machine=? AND handle_id=? AND epoch=?", w.Machine, w.HandleID, w.Epoch).Scan(&cursor); err != nil {
+			return "", err
+		}
+		if cursor != *page.after {
+			return "", ErrTaskTransition
+		}
+	}
 	m, err := engineMutation(tx, w)
 	if err != nil {
 		return "", err

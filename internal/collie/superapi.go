@@ -97,8 +97,8 @@ type routerView struct {
 	Dreaming bool `json:"dreaming,omitempty"`
 	// It has already replied this turn, and is only wrapping up (memory…).
 	ChatEntries []string `json:"chat_entries"` // human entries delivered in the active main-chat turn
-	Replied  bool   `json:"replied,omitempty"`
-	Activity string `json:"activity,omitempty"`
+	Replied     bool     `json:"replied,omitempty"`
+	Activity    string   `json:"activity,omitempty"`
 	// The model and effort it runs with ("" = the agent's own default), and
 	// whether the settings have changed since it started.
 	Model   string `json:"model,omitempty"`
@@ -107,18 +107,18 @@ type routerView struct {
 }
 
 type superView struct {
-	WakeWait *wakeWait `json:"wake_wait,omitempty"`
-	Roles []RoleProfile `json:"roles"`
+	WakeWait *wakeWait         `json:"wake_wait,omitempty"`
+	Roles    []RoleProfile     `json:"roles"`
 	Delivery map[string]string `json:"delivery,omitempty"` // human entry ID -> router trigger status
-	Router  routerView `json:"router"`
-	Entries []*Entry   `json:"entries"`
-	Earlier bool       `json:"earlier,omitempty"` // older chat than Entries: /api/super/earlier
+	Router   routerView        `json:"router"`
+	Entries  []*Entry          `json:"entries"`
+	Earlier  bool              `json:"earlier,omitempty"` // older chat than Entries: /api/super/earlier
 	// Pending: Collie's --opt / --check messages in chat:main still waiting on the human.
 	Pending []PendingItem `json:"pending"`
 	Workers []*Worker     `json:"workers"`
 	Queued  int           `json:"queued"`
 	// QueuedRouter: those waiting for Collie itself, not for a worker.
-	QueuedRouter int  `json:"queued_router"`
+	QueuedRouter int `json:"queued_router"`
 	// Follow: the next time Collie set itself to look at something again.
 	Follow *followView `json:"follow,omitempty"`
 }
@@ -1147,7 +1147,23 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 	wkCopy := *wk
 	if structuredDriver(wkCopy.Driver) && !wkCopy.Ended {
 		sp.mu.Unlock()
+		sp.requestMu.Unlock()
+		release := sp.slots.acquire(r.Context(), wkCopy, true)
+		if release == nil {
+			runtimeHTTPError(w, r.Context().Err())
+			return
+		}
+		defer release()
+		sp.mu.Lock()
+		if sp.st.Workers[body.Worker] != wk || wk.AttemptID != wkCopy.AttemptID {
+			sp.mu.Unlock()
+			runtimeHTTPError(w, ErrTaskTransition)
+			return
+		}
+		wkCopy = *wk
+		sp.mu.Unlock()
 		err := sp.stopEngine(r.Context(), wkCopy)
+		sp.requestMu.Lock()
 		sp.mu.Lock()
 		if err != nil || sp.st.Workers[body.Worker] != wk {
 			sp.mu.Unlock()
@@ -1738,8 +1754,8 @@ func (s *Server) superLark(w http.ResponseWriter, r *http.Request) {
 func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Settings settingsPayload `json:"settings"`
-		Policies []Policy  `json:"policies"`
-		Restart  bool      `json:"restart"`
+		Policies []Policy        `json:"policies"`
+		Restart  bool            `json:"restart"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -2118,7 +2134,18 @@ func (s *Server) answerWorker(w http.ResponseWriter, r *http.Request, body worke
 		if native {
 			copy := *wk
 			sp.mu.Unlock()
-			if err := sp.engineAnswer(r.Context(), copy, body, by); err != nil {
+			sp.requestMu.Unlock()
+			err := func() error {
+				release := sp.slots.acquire(r.Context(), copy, true)
+				if release == nil {
+					return r.Context().Err()
+				}
+				defer release()
+				defer func() { sp.mu.Lock(); sp.wakeEngineLocked(copy.Name); sp.mu.Unlock() }()
+				return sp.engineAnswer(r.Context(), copy, body, by)
+			}()
+			sp.requestMu.Lock()
+			if err != nil {
 				runtimeHTTPError(w, err)
 				return
 			}

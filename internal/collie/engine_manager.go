@@ -39,6 +39,8 @@ type EngineRecord struct {
 }
 
 type EngineEventPage struct {
+	more       bool
+	after      *uint64
 	Records    []EngineRecord `json:"records"`
 	NextCursor uint64         `json:"nextCursor"`
 	Truncated  bool           `json:"truncated"` // Events after the supplied cursor were evicted.

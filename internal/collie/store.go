@@ -43,6 +43,9 @@ type Thread struct {
 }
 
 type Worker struct {
+	pollDue     time.Time
+	pollDelay   time.Duration
+	pollVersion uint64
 	Driver     string    `json:"driver,omitempty"`
 	HandleID   string    `json:"handle_id,omitempty"`
 	Epoch      uint64    `json:"epoch,omitempty"`

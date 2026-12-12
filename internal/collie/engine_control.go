@@ -66,7 +66,7 @@ func engineDriverName(kind string) string {
 func (s *Server) engineCapabilities() []string {
 	caps := []string{treeCap}
 	if s.engines != nil {
-		caps = append(caps, receiptCap)
+		caps = append(caps, receiptCap, batchCap)
 		for _, kind := range []string{"codex", "agy", "pi"} {
 			if findBin(kind, s.home) != "" {
 				caps = append(caps, kind+":"+engineDriverName(kind)+":v1")
@@ -107,7 +107,7 @@ func (s *Server) engineOp(ctx context.Context, op string, q url.Values, body jso
 	if s.engines == nil || s.receipts == nil {
 		return engineFailure(&engineHTTPError{503, "engine host unavailable"})
 	}
-	read := op == "snapshot" || op == "events"
+	read := op == "batch" || op == "snapshot" || op == "events"
 	var claimed SessionRef
 	if !read {
 		id := q.Get("opID")
@@ -182,6 +182,8 @@ func (s *Server) engineOp(ctx context.Context, op string, q url.Values, body jso
 		}
 		if err == nil {
 			switch op {
+			case "batch":
+				value, err = h.batch(ctx, q)
 			case "snapshot":
 				value, err = h.Snapshot(ctx)
 			case "events":
@@ -236,9 +238,9 @@ func (s *Server) engineOp(ctx context.Context, op string, q url.Values, body jso
 	return code, raw
 }
 func (s *Server) engineRoutes(mux *http.ServeMux) {
-	for _, op := range []string{"open", "send", "interrupt", "answer", "snapshot", "events", "close"} {
+	for _, op := range []string{"open", "send", "interrupt", "answer", "snapshot", "events", "batch", "close"} {
 		method := "POST"
-		if op == "events" || op == "snapshot" {
+		if op == "batch" || op == "events" || op == "snapshot" {
 			method = "GET"
 		}
 		mux.HandleFunc(method+" "+enginePath+op, func(w http.ResponseWriter, r *http.Request) {
@@ -298,7 +300,14 @@ func (s *Server) engineCall(ctx context.Context, w Worker, op, id string, in, ou
 		}
 		defer resp.Body.Close()
 		status = resp.StatusCode
-		raw, e = io.ReadAll(resp.Body)
+		var reader io.Reader = resp.Body
+		if op == "batch" {
+			reader = io.LimitReader(reader, batchBytes+1)
+		}
+		raw, e = io.ReadAll(reader)
+		if op == "batch" && len(raw) > batchBytes {
+			return errors.New("oversized engine batch")
+		}
 		if e != nil {
 			return e
 		}
