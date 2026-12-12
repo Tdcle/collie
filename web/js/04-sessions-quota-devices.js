@@ -261,7 +261,7 @@
   const RECENT_N = 10;
   let extAll = store.get("extAll", false);
   const EXT_STATE = { working: "工作中", waiting: "在等后台任务", idle: "空闲", blocked: "等待确认" };
-  const isActivelyRunning = (st) => st === "working" || st === "starting" || st === "waiting";
+  const isActivelyRunning = st => sideRank(st) === 2;
   function renderExt() { renderSessions(); }
   $("#session-list")?.addEventListener("click", (ev) => {
     if (!ev.target.closest("[data-act=ext-more]")) return;
@@ -270,9 +270,10 @@
     renderSessions();
   });
   let projOpenMap = store.get("projOpen", {});
-  function isProjOpen(id) { return projOpenMap[id] !== false; }
+  const projectScope = id => sideScope((state.projects || []).find(p => p.id === id)?.machine || "", id);
+  function isProjOpen(id) { return (projOpenMap[projectScope(id)] ?? projOpenMap[id]) !== false; }
   function setProjOpen(id, open) {
-    projOpenMap[id] = !!open;
+    projOpenMap[projectScope(id)] = !!open;
     store.set("projOpen", projOpenMap);
   }
 
@@ -282,13 +283,13 @@
     const extRow = (e, inProj = false, pinned = false, byCollie = false) => {
       const open = e.live && e.status === "idle";
       const where = [KIND_LABEL[e.kind] || e.kind, !inProj && many && e.machine ? machineName(e.machine) : "", e.live && !open ? "" : ago(e.updated || e.started)].filter(Boolean).join(" · ");
-      const showDot = e.live && SHOW_SIDE_DOT.has(e.status);
+      const showDot = SHOW_SIDE_DOT.has(e.status);
       const dot = showDot ? sideDotHTML(e.status, EXT_STATE) : "";
       const attnCls = e.live && e.status === "blocked" ? "attn-row" : "";
       const smenuKey = "x:" + e.id;
-      const pMark = !inProj ? pinMarkHTML(smenuKey, pinned) : "";
+      const pMark = pinMarkHTML(smenuKey, pinned);
       const nameHTML = byCollie ? `<span class="nm">${esc(extName(e))}</span>${collieMarkHTML()}${pMark}` : `${esc(extName(e))}${pMark}`;
-      return `<li class="s-li ${attnCls}${!inProj && pinned ? " is-pinned" : ""}"><a class="item ${showDot ? "" : "ended"} ${view === "ext" && extCur === e.id ? "active" : ""}" href="#/x/${encodeURIComponent(e.id)}">
+      return `<li class="s-li ${attnCls}${pinned ? " is-pinned" : ""}"><a class="item ${showDot ? "" : "ended"} ${view === "ext" && extCur === e.id ? "active" : ""}" href="#/x/${encodeURIComponent(e.id)}">
         <span class="glyph">${GLYPHS[e.kind] || GLYPHS.agent}</span>
         <span class="body"><div class="name">${nameHTML}</div><div class="sub">${esc(where)}</div></span>${dot}</a>
         <button type="button" class="item-more" data-smenu="${esc(smenuKey)}" title="置顶 / 重命名 / 归属项目 / 归档 / 删除">${MORE_ICO}</button></li>`;
@@ -296,8 +297,8 @@
     const histRow = (h, inProj = false, pinned = false, byCollie = false) => {
       const sub = [KIND_LABEL[h.kind] || h.kind, !inProj && many ? machineName(h.machine) : "", ago(h.ended)].filter(Boolean).join(" · ");
       const smenuKey = "h:" + h.id;
-      const pMark = !inProj ? pinMarkHTML(smenuKey, pinned) : "";
-      return `<li class="s-li${!inProj && pinned ? " is-pinned" : ""}"><a class="item ended ${view === "ext" && extCur === "h:" + h.id ? "active" : ""}" href="#/h/${encodeURIComponent(h.id)}">
+      const pMark = pinMarkHTML(smenuKey, pinned);
+      return `<li class="s-li${pinned ? " is-pinned" : ""}"><a class="item ended ${view === "ext" && extCur === "h:" + h.id ? "active" : ""}" href="#/h/${encodeURIComponent(h.id)}">
         <span class="glyph">${GLYPHS[h.kind] || GLYPHS.agent}</span>
         <span class="body"><div class="name">${byCollie ? `<span class="nm">${esc(histName(h))}</span>${collieMarkHTML()}${pMark}` : `${esc(histName(h))}${pMark}`}</div><div class="sub">${esc(sub)}</div></span></a>
         <button type="button" class="item-more" data-smenu="${esc(smenuKey)}" title="置顶 / 重命名 / 归属项目 / 归档 / 删除">${MORE_ICO}</button></li>`;
@@ -315,7 +316,7 @@
       const attnCls = a.status === "blocked" ? "attn-row" : "";
       return `<li class="s-li ${attnCls}"><a class="item ${quiet ? "ended" : ""} ${view === "pane" && a.pane_id === current ? "active" : ""}" href="#/p/${encodeURIComponent(a.pane_id)}">
         <span class="glyph">${glyph(a)}</span>
-        <span class="body"><div class="name">${byCollie ? `<span class="nm">${esc(title(a))}</span>${collieMarkHTML()}` : esc(title(a))}</div><div class="sub">${esc(sub)}</div></span>
+        <span class="body"><div class="name">${byCollie ? `<span class="nm">${esc(title(a))}</span>${collieMarkHTML()}` : esc(title(a))}${pinMarkHTML("p:" + a.pane_id, pinned)}</div><div class="sub">${esc(sub)}</div></span>
         ${sideDotHTML(a.status)}</a>${more}</li>`;
     };
 
@@ -337,7 +338,8 @@
       else pool.push(next);
     };
 
-    for (const a of state.agents) {
+    for (const agent of state.agents) {
+      const a = { ...agent, status: sideState(agent, agent.status) };
       if (a.name === ROUTER && a.status !== "blocked") continue;
       if (!matchM(a.machine)) continue;
       const meta = getSessMeta(a.kind, a.machine, a.session, "p:" + a.pane_id);
@@ -345,15 +347,15 @@
       const ck = canonSessKey(a.kind, a.machine, a.session);
       const isBlocked = a.status === "blocked";
       const isRunning = isActivelyRunning(a.status);
-      const groupRank = isBlocked ? 0 : isRunning ? 1 : a.status === "failed" ? 2 : 3;
-      const wLive = sup.workers.find((w) => w.name === a.name && workerActive(w));
+      const groupRank = sideRank(a.status);
+      const wLive = sup.workers.find((w) => w.name === a.name && (w.machine || "") === (a.machine || "") && workerActive(w));
       const byCollie = isSessionByCollie(wl, { kind: a.kind, machine: a.machine, session: a.session, name: a.name, fallbackKey: "p:" + a.pane_id, meta });
       const t = (ck && extTimeMap.get(ck)) || +new Date(wLive?.created_at || 0) || +new Date(meta?.updated_at || 0) || 0;
       const proj = projectOfSession(a.kind, a.machine, a.session, a.cwd, "p:" + a.pane_id);
-      const pinned = !proj && !!meta?.pinned;
+      const pinned = !!meta?.pinned;
       const item = {
         key: "p:" + a.pane_id,
-        proj,
+        machine: a.machine || "", proj,
         pinned,
         pinnedAt: meta?.pinned_at || 0,
         byCollie,
@@ -367,7 +369,8 @@
       agentItems.push({ a, item });
     }
 
-    for (const e of ext) {
+    for (const session of ext) {
+      const e = { ...session, status: sideState(session, session.live || sideRank(session.status) === 1 ? session.status : "") };
       if (!matchM(e.machine) || isInternalRouterCwd(e.cwd)) continue;
       const meta = getSessMeta(e.kind, e.machine, e.session, "x:" + e.id);
       if (meta?.deleted) continue;
@@ -376,14 +379,14 @@
       const isRunning = !!(e.live && isActivelyRunning(e.status));
       const prev = ck ? seenKeyItem.get(ck) : null;
       if (prev && !((isRunning || isBlocked) && !prev.isRunning && !prev.isBlocked)) continue;
-      const groupRank = isBlocked ? 0 : isRunning ? 1 : 3;
+      const groupRank = sideRank(e.status);
       const proj = projectOfSession(e.kind, e.machine, e.session, e.cwd, "x:" + e.id);
-      const pinned = !proj && !!meta?.pinned;
+      const pinned = !!meta?.pinned;
       const matchedW = (sup.workers || []).find((w) => workerMatchesExt(w, e));
       const byCollie = isSessionByCollie(wl, { kind: e.kind, machine: e.machine, session: e.session, name: matchedW?.name || e.name || "", fallbackKey: "x:" + e.id, meta });
       const item = {
         key: e.id,
-        proj,
+        machine: e.machine || "", proj,
         pinned,
         pinnedAt: meta?.pinned_at || 0,
         byCollie,
@@ -403,9 +406,9 @@
       if (!workerActive(w)) continue;
       if (w.name === ROUTER || w.name === "collie-dream") continue;
       if (!matchM(w.machine)) continue;
-      const st = workerStatus(w) || "starting";
+      const st = sideState(w, workerStatus(w) || "starting");
       const isBlocked = st === "blocked";
-      const isRunning = workerBusy(w);
+      const isRunning = isActivelyRunning(st);
       const matchedExt = seenExtItems.find(({ e }) => workerMatchesExt(w, e));
       if (matchedExt && !((isRunning || isBlocked) && !matchedExt.item.isRunning && !matchedExt.item.isBlocked)) continue;
       const matchedAgent = agentItems.find(({ a }) => (w.pane_id && a.pane_id === w.pane_id) || (w.name && a.name === w.name && (a.machine || "") === (w.machine || "")));
@@ -416,10 +419,10 @@
       const wxid = matchedExt?.e?.id || (isStructuredWorker(w) ? workerExtId(w) : "");
       const meta = getSessMeta(w.kind, w.machine, w.session, wxid ? "x:" + wxid : "w:" + w.name);
       if (meta?.deleted) continue;
-      const t = +new Date(w.updated_at || w.created_at) || Date.now();
+      const t = +new Date(w.updated_at || w.created_at) || 0;
       const proj = projectOfSession(w.kind, w.machine, w.session || "", w.cwd || "", wxid ? "x:" + wxid : "w:" + w.name);
-      const groupRank = isBlocked ? 0 : isRunning ? 1 : st === "failed" ? 2 : 3;
-      const stLabel = STATUS_LABEL[st] || st;
+      const groupRank = sideRank(st);
+      const stLabel = SIDE_STATUS[st]?.[1] ? "" : STATUS_LABEL[st] || st;
       const where = [!proj && many && w.machine ? machineName(w.machine) : "", KIND_LABEL[w.kind] || w.kind, stLabel].filter(Boolean).join(" · ");
       const href = w.pane_id ? `#/p/${encodeURIComponent(w.pane_id)}`
         : wxid ? `#/x/${encodeURIComponent(wxid)}`
@@ -429,8 +432,8 @@
       const attnCls = isBlocked ? " attn-row" : "";
       const item = {
         key: wxid || ("w:" + w.name),
-        proj,
-        pinned: false,
+        machine: w.machine || "", proj,
+        pinned: !!meta?.pinned, pinnedAt: meta?.pinned_at || 0,
         byCollie: true,
         archived: false,
         isRunning, isBlocked, groupRank, t,
@@ -453,16 +456,16 @@
       const ck = canonSessKey(h.kind, h.machine, h.session);
       if (ck && seenKeyItem.has(ck)) continue;
       const proj = projectOfSession(h.kind, h.machine, h.session, h.cwd, "h:" + h.id);
-      const pinned = !proj && !!meta?.pinned;
+      const pinned = !!meta?.pinned;
       const byCollie = isSessionByCollie(wl, { kind: h.kind, machine: h.machine, session: h.session, name: h.name, fallbackKey: "h:" + h.id, meta, flag: h.collie_worker });
       const item = {
         key: "h:" + h.id,
-        proj,
+        machine: h.machine || "", proj,
         pinned,
         pinnedAt: meta?.pinned_at || 0,
         byCollie,
         archived: !!meta?.archived,
-        isRunning: false, isBlocked: false, groupRank: 3,
+        isRunning: false, isBlocked: false, groupRank: 4,
         t: +new Date(h.ended) || 0,
         active: view === "ext" && extCur === "h:" + h.id,
         html: histRow(h, !!proj, pinned, byCollie),
@@ -471,7 +474,9 @@
       if (ck) seenKeyItem.set(ck, item);
     }
 
-    pool.sort((x, y) => (x.groupRank - y.groupRank) || (y.t - x.t));
+    pool.sort((x, y) => x.groupRank - y.groupRank || Number(y.pinned) - Number(x.pinned)
+      || (x.pinned && y.pinned && y.pinnedAt - x.pinnedAt) || y.t - x.t
+      || x.machine.localeCompare(y.machine) || x.key.localeCompare(y.key));
     const allowCollie = (x) => !hideCollie || !x.byCollie || x.pinned || (sideStatus === "blocked" && x.isBlocked);
     const unarchived = pool.filter((x) => !x.archived && allowCollie(x));
     const archived = pool.filter((x) => x.archived && allowCollie(x));
@@ -498,23 +503,22 @@
     const allProjs = (state.projects || []).filter((p) => matchM(p.machine));
     const projGrp = $("#project-group"), projListEl = $("#project-list"), projCntEl = $("#project-count");
     if (projGrp && projListEl) {
-      const byProj = new Map(allProjs.map((p) => [p.id, []]));
+      const byProj = new Map(allProjs.map(p => [sideScope(p.machine || "", p.id), []]));
       for (const item of unarchived) {
-        if (item.proj && byProj.has(item.proj.id) && matchStatus(item)) {
-          byProj.get(item.proj.id).push(item);
+        if (item.proj && matchStatus(item)) {
+          byProj.get(sideScope(item.machine, item.proj.id))?.push(item);
         }
       }
-      const visibleProjs = sideStatus ? allProjs.filter((p) => (byProj.get(p.id) || []).length > 0) : allProjs;
+      const visibleProjs = sideStatus ? allProjs.filter((p) => (byProj.get(sideScope(p.machine || "", p.id)) || []).length > 0) : allProjs;
       projGrp.hidden = Boolean(sideStatus && !visibleProjs.length);
       if (projCntEl) projCntEl.textContent = visibleProjs.length || "";
 
       const projHTML = visibleProjs.length
         ? visibleProjs.map((p) => {
-          const items = byProj.get(p.id) || [];
-          const hasActive = items.some((x) => x.active);
+          const items = byProj.get(sideScope(p.machine || "", p.id)) || [];
           const hasBlocked = items.some((x) => x.isBlocked);
           const hasRunning = items.some((x) => x.isRunning);
-          const open = sideStatus ? true : (hasActive || isProjOpen(p.id));
+          const open = !!sideStatus || isProjOpen(p.id);
           const mOn = extOnline({ machine: p.machine });
           const where = many && sideMachine === null ? machineName(p.machine) : "";
           const badgeParts = [where, !mOn ? "离线" : "", items.length ? String(items.length) : ""].filter(Boolean).join(" · ");
@@ -552,11 +556,7 @@
       }
     }
 
-    // 2. Standalone Sessions Section (Below Projects — Pinned Sessions Fixed at Top)
-    const loose = unarchived.filter((x) => !x.proj && matchStatus(x)).sort((x, y) =>
-      ((y.pinned ? 1 : 0) - (x.pinned ? 1 : 0))
-      || (x.pinned && y.pinned ? ((x.groupRank - y.groupRank) || (y.pinnedAt - x.pinnedAt) || (y.t - x.t)) : ((x.groupRank - y.groupRank) || (y.t - x.t)))
-    );
+    const loose = unarchived.filter(x => !x.proj && matchStatus(x));
     const sessTitleEl = $("#session-group-title"), sessCntEl = $("#session-count");
     if (sessTitleEl) sessTitleEl.textContent = (state.projects || []).length ? "独立会话" : "会话";
     if (sessCntEl) sessCntEl.textContent = loose.length || "";
@@ -599,6 +599,7 @@
       }
       if (archived.some((x) => x.active)) archGrp.open = true;
     }
+    restoreSidePosition(pool.find(x => x.active));
   }
   let extSoonT = null, extSoonN = 0;
   function extSoon() {
@@ -1334,7 +1335,7 @@
         const delId = b.dataset.delDev;
         if (!confirm(`确定移除「${b.dataset.name}」？移除后该电脑关联的项目、会话记录和离线快照都会一并清理，需要重新配对才能再连入。`)) return;
         await api(`/api/devices/${encodeURIComponent(delId)}/delete`, { body: {} });
-        if (sideMachine === delId) { sideMachine = "all"; store.set("sideMachine", "all"); }
+        if (sideMachine === delId) { sideMachine = null; store.set("sideFilter", null); }
         try {
           await readSnapshot("state");
           await Promise.all([loadExternal(), loadHistory()]);

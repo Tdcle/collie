@@ -933,6 +933,7 @@
       const nextOpen = !node?.classList.contains("open");
       setProjOpen(pid, nextOpen);
       renderSessions();
+      if (nextOpen) resumeSideSelection(projectScope(pid));
       return;
     }
     const spBtn = e.target.closest("[data-spin]");

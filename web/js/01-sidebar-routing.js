@@ -1,7 +1,17 @@
   // ───────────────────────────── sidebar
-  const SHOW_SIDE_DOT = new Set(["working", "starting", "waiting", "blocked", "failed"]);
+  const SIDE_STATUS = {
+    blocked: [0, "待答"], error: [1, "异常"], failed: [1, "失败"], unconfirmed: [1, "未确认"],
+    working: [2], starting: [2], waiting: [2], offline: [3, "离线"],
+  };
+  const SHOW_SIDE_DOT = new Set(Object.keys(SIDE_STATUS));
+  const sideRank = st => SIDE_STATUS[st]?.[0] ?? 4;
+  const sideState = (item, st) => item.machine_offline || (item.machine &&
+    state.machines?.some(m => m.id === item.machine && m.online === false)) ? "offline" : st;
   function sideDotHTML(st, labelMap = STATUS_LABEL) {
-    return SHOW_SIDE_DOT.has(st) ? `<span class="dot ${esc(st)}" title="${esc(labelMap[st] || st)}"></span>` : "";
+    if (!SHOW_SIDE_DOT.has(st)) return "";
+    const label = SIDE_STATUS[st][1];
+    const dot = sideRank(st) === 1 ? "failed" : st;
+    return `<span class="side-state"><span class="dot ${dot}" title="${esc(labelMap[st] || st)}"></span>${label || ""}</span>`;
   }
   const PIN_ICO = `<svg viewBox="0 0 24 24"><path d="M15 4.5l4.5 4.5-3.2 3.2.7 4.3-4.8-4.8-5.2 5.2M12.2 11.7L7.5 7l4.3.7L15 4.5z"/></svg>`;
   const COLLIE_MARK_ICO = `<svg viewBox="6 7 52 51" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 31.5c6.5-1.4 12-3.2 17-6.2 2.6-3 5.2-5 8.4-5.9L38.4 10l6.4 10.4c4.6 3.2 7.2 8.4 7.4 14.6.2 3.6 1.4 6 2.8 8.2-1.6 1.4-2.4 3.4-2.4 5.8 0 2.2-.6 4-1.6 5.6"/><path d="M38.4 10l-3.6 3.2"/><path d="M9.5 31.5c1.2 2.6 4.6 4 10 4 3.4 0 6.4 1 8.8 3"/><path d="M28.3 38.5c-.4 2.8.6 4.6 2.6 5.8-.8 2.2-.2 4.2 1.8 5.6-.2 1.8.4 3.2 1.6 4.4"/><path d="M37 37c2 2.4 2.6 5.2 2 8.4M44 35c2.2 2.6 3 5.6 2.4 9"/></g><circle cx="30.6" cy="26.2" r="2.2" fill="currentColor" stroke="none"/><circle cx="10" cy="31.6" r="2.5" fill="currentColor" stroke="none"/></svg>`;
@@ -30,7 +40,7 @@
 
   const machineName = (id) => (state.machines || []).find((m) => m.id === (id || ""))?.name || id || "本机";
   const isCollieOwned = (v) => v.name === ROUTER || isWorker(v.name);
-  let sideMachine = null; // null = 全部; string = filter sidebar sessions to that machine id
+  let sideMachine = store.get("sideFilter", null); // null = 全部; string = filter sidebar sessions to that machine id
   let sideStatus = null;  // null | "running" | "blocked" (mutually exclusive toggle)
   let hideCollie = store.get("hideCollie", false); // persistent toggle to hide Collie-dispatched worker sessions
   const osKey = (os) => /^darwin/i.test(os || "") ? "mac" : /^windows/i.test(os || "") ? "win" : "linux";
@@ -98,9 +108,50 @@
   }
   const isInternalRouterCwd = (cwd) => /[\\/]\.collie[\\/](?:router|dream)(?:[\\/]|$)/i.test(cleanPath(cwd || ""));
 
+  const sideMemory = store.get("sideMemory", {});
+  const sideScope = (machine, project) => JSON.stringify([machine, project || "", sideStatus]);
+  let visibleScope = "";
+  const sideScroller = $(".side-scroll");
+  function saveSidePosition() {
+    if (!visibleScope || !sideScroller?.clientHeight) return;
+    sideMemory[visibleScope] = { ...sideMemory[visibleScope], top: sideScroller.scrollTop };
+    store.set("sideMemory", sideMemory);
+  }
+  let sideSaveTimer;
+  sideScroller?.addEventListener("scroll", () => {
+    clearTimeout(sideSaveTimer);
+    sideSaveTimer = setTimeout(saveSidePosition, 120);
+  }, { passive: true });
+  function restoreSidePosition(active) {
+    if (!sideScroller) return;
+    const filter = sideScope(sideMachine);
+    const project = active?.proj?.id || "";
+    const scope = active ? sideScope(active.machine, project) : filter;
+    if (scope !== visibleScope) {
+      saveSidePosition();
+      visibleScope = scope;
+      sideScroller.scrollTop = sideMemory[scope]?.top || 0;
+    }
+    if (active) {
+      const href = sideScroller.querySelector?.("a.item.active")?.getAttribute?.("href");
+      if (href && (sideMemory[scope]?.href !== href || sideMemory[filter]?.href !== href)) {
+        for (const k of [scope, filter]) sideMemory[k] = { ...sideMemory[k], href };
+        store.set("sideMemory", sideMemory);
+      }
+    }
+  }
+  function resumeSideSelection(key) {
+    const href = sideMemory[key]?.href;
+    if (href && ["pane", "ext"].includes(view) &&
+        $$("a.item", sideScroller).some(a => a.getAttribute("href") === href)) location.hash = href;
+  }
+
   $("#side-machine-sel")?.addEventListener("change", (e) => {
+    saveSidePosition();
     sideMachine = e.target.value === "__all" ? null : e.target.value;
+    store.set("sideFilter", sideMachine);
     renderSide();
+    resumeSideSelection(sideScope(sideMachine));
   });
   $("#session-filter")?.addEventListener("click", (e) => {
     if (e.target.closest("[data-hide-collie]")) {
@@ -134,7 +185,7 @@
     const allMachines = (state.machines || [{ id: "", name: "本机", local: true, online: state.ok }]);
     const workMachines = allMachines.filter((m) => !isAgentlessHub(m));
     const countMachines = workMachines.length ? workMachines : allMachines;
-    if (sideMachine !== null && !workMachines.some((m) => m.id === sideMachine)) sideMachine = null;
+    if (workMachines.length && sideMachine !== null && !workMachines.some((m) => m.id === sideMachine)) sideMachine = null;
     const matchSideMachine = (m) => sideMachine === null || (m || "") === sideMachine;
 
     const wrap = $("#sf-machine-wrap"), mSel = $("#side-machine-sel");

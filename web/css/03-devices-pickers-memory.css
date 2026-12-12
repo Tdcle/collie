@@ -681,3 +681,11 @@ svg.mem-flow-svg text {
   .role-editor { padding: 12px; }
 }
 
+
+.side-state { display: inline-flex; align-items: center; gap: 4px; color: var(--fg-2); font-size: 11px; white-space: nowrap; }
+.role-editor { grid-template-columns: minmax(0, 1fr); }
+.role-form-grid > label, .role-editor :is(input, select, .pick, .pt) { min-width: 0; max-width: 100%; }
+.role-editor :is(.pick, select) { width: 100%; text-overflow: ellipsis; }
+.role-editor [data-role-probe] { margin: 0; overflow-wrap: anywhere; }
+.role-editor-foot { flex-wrap: wrap; }
+.role-editor-foot .btn { flex: none; }

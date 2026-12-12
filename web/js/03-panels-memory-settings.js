@@ -2392,7 +2392,9 @@
     const known = (info.models || []).length > 0;
     const missing = known && want && !info.models.some(m => m.id === want);
     if (notice) {
-      notice.textContent = target?.online === false ? "指定机器离线，保留原选择，派发前请检查连接。"
+      notice.textContent = machineSel?.value && !target ? "指定机器不可用，保留原选择，请手动核对。"
+        : target?.online === false ? "指定机器离线，保留原选择，派发前请检查连接。"
+        : target?.agents && !target.agents.includes(kShort) ? "当前机器未提供该引擎，保留原选择，请手动核对。"
         : !known ? "暂未取得模型能力，保留原选择。"
         : missing || (savedEffort && !wantEff) ? "当前机器未确认支持所选模型或强度，请手动核对。"
         : machineSel?.value ? "按指定机器和引擎派发。" : "候选模型来自 " + (target?.name || "Hub") + "，派发时以项目所在机器为准。";

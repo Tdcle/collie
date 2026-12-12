@@ -59,7 +59,7 @@
   const KIND_LABEL = { claude: "claude", codex: "codex", agy: "antigravity", antigravity: "antigravity", pi: "pi", gemini: "gemini" };
   const STATUS_LABEL = {
     idle: "空闲", working: "工作中", waiting: "在等后台任务", blocked: "等你确认", done: "已完成", unknown: "运行中", shell: "终端",
-    offline: "电脑离线", asleep: "休眠中", starting: "启动中", gone: "已退出", failed: "启动失败",
+    offline: "电脑离线", asleep: "休眠中", starting: "启动中", gone: "已退出", failed: "失败", error: "异常", unconfirmed: "未确认",
   };
   const ROUTER = "collie";
   // Collie is one conversation to the human; the session behind it is an
@@ -827,7 +827,7 @@
     const meta = getSessMeta(kind, machine, session, fallbackKey);
     if (meta?.project_id === "-") return null;
     if (meta?.project_id) {
-      const explicit = projs.find((p) => p.id === meta.project_id);
+      const explicit = projs.find((p) => p.id === meta.project_id && (p.machine || "") === (machine || ""));
       if (explicit) return explicit;
     }
     const mId = machine || "";
