@@ -58,7 +58,11 @@ func newMockHerdrEnv(t *testing.T, panes []mockHerdrPane) (*Server, *Super, *moc
 			return c1, nil
 		},
 	}
-	srv := &Server{home: dir, herdr: h}
+	// A slow race run outlives the five-minute process cache. Never refresh
+	// the host's real CLI accounts for simulated machines.
+	srv := &Server{home: dir, herdr: h, dispatchQuota: func(string) (MachineQuota, bool) {
+		return MachineQuota{}, false
+	}}
 	sp, err := newSuper(srv, dir)
 	if err != nil {
 		t.Fatalf("newSuper: %v", err)
@@ -245,6 +249,9 @@ func (m *mockHerdrEnv) handle(method string, params map[string]any) (any, *Herdr
 		target, _ := params["target"].(string)
 		text, _ := params["text"].(string)
 		if err := m.promptErr[target]; err != nil {
+			if he, ok := err.(*HerdrError); ok {
+				return nil, he
+			}
 			return nil, &HerdrError{Code: "prompt_failed", Message: err.Error()}
 		}
 		m.prompts = append(m.prompts, struct{ target, text string }{target: target, text: text})

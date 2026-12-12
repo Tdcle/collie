@@ -104,7 +104,7 @@ func (l *TaskLedger) PendingOutbox(limit int) ([]TaskOutbox, error) {
 		return nil, nil
 	}
 	rows, err := l.db.Query(`SELECT outbox_id,task_id,attempt_id,request_id,thread_id,event_kind,CAST(payload_json AS BLOB),status,created_at,delivered_at
- FROM task_outbox WHERE status='pending' ORDER BY created_at,rowid LIMIT ?`, limit)
+ FROM task_outbox WHERE status='pending' AND NOT EXISTS (SELECT 1 FROM router_wake_receipts r WHERE r.outbox_id=task_outbox.outbox_id) ORDER BY created_at,rowid LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}

@@ -940,6 +940,11 @@
     st.innerHTML = `<span class="dot ${esc(collieDot(r.status))}"></span>${esc(r.replied ? "在收尾" : collieStatus(r.status))}`;
     st.hidden = showLive && Boolean(sup.entries.length || pendingSays.length);
     $("#router-queue").textContent = sup.paused ? "已暂停投递" : routerQueued() ? `${routerQueued()} 条事件排队中` : "";
+    const wait = $("#router-wait");
+    if (wait) {
+      wait.textContent = sup.wake_wait?.message || "";
+      wait.hidden = !wait.textContent;
+    }
     const fl = $("#router-follow");
     if (fl) {
       if (sup.follow?.next) {

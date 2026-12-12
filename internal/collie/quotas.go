@@ -538,10 +538,16 @@ func (s *Server) isAgentUnusableForDispatch(machineID, kind string) (bool, strin
 	if key == "" {
 		key = "hub"
 	}
-	s.ensureQuotaWarmAsync()
-	hubQuotaState.Lock()
-	mq, ok := hubQuotaState.lastMap[key]
-	hubQuotaState.Unlock()
+	var mq MachineQuota
+	var ok bool
+	if s.dispatchQuota != nil {
+		mq, ok = s.dispatchQuota(key)
+	} else {
+		s.ensureQuotaWarmAsync()
+		hubQuotaState.Lock()
+		mq, ok = hubQuotaState.lastMap[key]
+		hubQuotaState.Unlock()
+	}
 	if !ok {
 		return false, ""
 	}

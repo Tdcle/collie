@@ -328,12 +328,12 @@ func (sp *Super) projectOutboxLocked() error {
 		if t.OutboxID != "" {
 			known[t.OutboxID] = true
 			if t.Status == "queued" && !pending[t.OutboxID] {
-				var status string
-				if err := sp.db.QueryRow("SELECT status FROM task_outbox WHERE outbox_id=?", t.OutboxID).Scan(&status); err != nil {
+				status, err := sp.wakeStatus(t.OutboxID)
+				if err != nil {
 					return err
 				}
 				if status != "pending" {
-					t.Status = "ignored"
+					t.Status = status
 					t.Targets = nil
 					sp.markTriggerDirtyLocked(t.ID)
 				}
@@ -398,7 +398,7 @@ func (sp *Super) projectOutboxLocked() error {
 		t := sp.ingestLocked("worker", item.ThreadID, a.WorkerName, msg, "", routerName, a.WorkerName)
 		t.OutboxID, t.MemoryTask, t.SourceAttemptID = item.OutboxID, item.TaskID, a.AttemptID
 		if t.Status == "ignored" {
-			if _, err := sp.ledger.MarkOutboxDelivered(item.OutboxID); err != nil {
+			if err := sp.recordWake([]*Trigger{t}, "ignored"); err != nil {
 				return err
 			}
 		}
@@ -410,15 +410,20 @@ func (sp *Super) pendingWakes(list []*Trigger) []*Trigger {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	out := make([]*Trigger, 0, len(list))
+	seen := map[string]bool{}
 	for _, t := range list {
 		if t.OutboxID != "" {
-			var status string
-			if err := sp.db.QueryRow("SELECT status FROM task_outbox WHERE outbox_id=?", t.OutboxID).Scan(&status); err != nil {
+			if seen[t.OutboxID] {
+				continue
+			}
+			seen[t.OutboxID] = true
+			status, err := sp.wakeStatus(t.OutboxID)
+			if err != nil {
 				log.Printf("outbox: %v", err)
 				continue
 			}
 			if status != "pending" {
-				t.Status = "ignored"
+				t.Status = status
 				t.Targets = nil
 				sp.markTriggerDirtyLocked(t.ID)
 				continue

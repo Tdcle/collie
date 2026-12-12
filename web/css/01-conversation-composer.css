@@ -1569,3 +1569,5 @@ a.event:hover, .event.expandable:hover { background: var(--bg-2); border-color: 
 .detail.chat-mode .kbd-toggle { display: inline-grid; }
 .kbd-toggle.on { background: var(--bg-3); color: var(--fg); }
 
+
+#router-wait { flex: none; padding: 5px 12px; font-size: 13px; text-align: center; }

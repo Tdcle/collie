@@ -107,6 +107,7 @@ type routerView struct {
 }
 
 type superView struct {
+	WakeWait *wakeWait `json:"wake_wait,omitempty"`
 	Roles []RoleProfile `json:"roles"`
 	Delivery map[string]string `json:"delivery,omitempty"` // human entry ID -> router trigger status
 	Router  routerView `json:"router"`
@@ -138,6 +139,7 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	v := superView{Router: routerView{Kind: sp.st.Settings.RouterKind, Machine: sp.st.Settings.RouterMachine, Status: "asleep"}}
+	v.WakeWait = sp.wakeWait(time.Now())
 	v.Roles = sp.st.Settings.Roles
 	if a, ok := live[routerName]; ok && !sp.routerLaunching {
 		_, rm := split(a.Pane)

@@ -59,6 +59,10 @@ CREATE TABLE IF NOT EXISTS task_outbox (
  payload_json TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('pending','delivered','cancelled')),
  created_at INTEGER NOT NULL, delivered_at INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS router_wake_receipts (
+ outbox_id TEXT PRIMARY KEY REFERENCES task_outbox(outbox_id),
+ outcome TEXT NOT NULL CHECK(outcome IN ('unknown','delivered','ignored'))
+);
 CREATE INDEX IF NOT EXISTS task_outbox_pending ON task_outbox(status, created_at);
 CREATE INDEX IF NOT EXISTS task_outbox_request ON task_outbox(request_id, status);
 COMMIT;

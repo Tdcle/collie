@@ -3,14 +3,21 @@ package collie
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -33,34 +40,118 @@ func unixDialer(socket string) func(ctx context.Context) (net.Conn, error) {
 	}
 }
 
-// dialHerdr connects to this computer's herdr. Nothing there (a restart, a
-// logout: herdr stopped with the session, Collie's service came back on its
-// own): start herdr's server in the background and try again.
+// Record one outage per socket. A successful dial (including a later poll)
+// closes it. Never log the path, arguments or child output.
+var herdrOutages sync.Map           // socket digest -> first failure timestamp
+func socketID(socket string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(socket)))[:12] }
+func socketErrno(err error) int {
+	var n syscall.Errno
+	if errors.As(err, &n) {
+		return int(n)
+	}
+	return 0
+}
+
+func recoveredHerdr(id string) {
+	if start, ok := herdrOutages.LoadAndDelete(id); ok {
+		log.Printf("herdr socket=%s recovered_ms=%d", id, time.Since(start.(time.Time)).Milliseconds())
+	}
+}
+
 func dialHerdr(ctx context.Context, socket string) (net.Conn, error) {
 	if socket == "" {
 		return nil, fmt.Errorf("herdr socket not configured")
 	}
+	id := socketID(socket)
 	c, err := dialHerdrRaw(ctx, socket)
-	if err == nil || ctx.Err() != nil || !startHerdrServer() {
-		return c, err
+	if err == nil {
+		recoveredHerdr(id)
+		return c, nil
 	}
-	for i := 0; i < 40; i++ {
+	if ctx.Err() != nil {
+		return nil, err
+	}
+	if _, loaded := herdrOutages.LoadOrStore(id, time.Now()); loaded {
+		return nil, err
+	}
+	log.Printf("herdr socket=%s first_errno=%d", id, socketErrno(err))
+	if !errors.Is(err, os.ErrNotExist) || !herdrLaunchAllowed(ctx, socket) {
+		return nil, err
+	}
+	// Confirm absence twice. A transient restart or path error is not a launch signal.
+	select {
+	case <-ctx.Done():
+		return nil, err
+	case <-time.After(250 * time.Millisecond):
+	}
+	c, again := dialHerdrRaw(ctx, socket)
+	if again == nil {
+		recoveredHerdr(id)
+		return c, nil
+	}
+	if !errors.Is(again, os.ErrNotExist) || ctx.Err() != nil || !startHerdrServer(id) {
+		return nil, err
+	}
+	for range 40 {
 		select {
 		case <-ctx.Done():
 			return nil, err
 		case <-time.After(250 * time.Millisecond):
 		}
-		if c, err2 := dialHerdrRaw(ctx, socket); err2 == nil {
+		if c, e := dialHerdrRaw(ctx, socket); e == nil {
+			recoveredHerdr(id)
 			return c, nil
 		}
 	}
 	return nil, err
 }
 
-var herdrStarted atomic.Int64 // unix seconds of the last start we made
+func herdrLaunchAllowed(parent context.Context, socket string) bool {
+	home, _ := os.UserHomeDir()
+	if socket != defaultHerdrSocket(home) {
+		return false
+	}
+	if _, e := os.Lstat(socket); !os.IsNotExist(e) {
+		return false
+	}
+	if runtime.GOOS != "linux" {
+		return true
+	}
+	// A service manager owns recovery, even if its unit is stopped or activating.
+	if _, e := os.Stat("/run/systemd/system"); e == nil {
+		ctx, cancel := context.WithTimeout(parent, 2*time.Second)
+		defer cancel()
+		for _, scope := range []string{"--system", "--user"} {
+			if scope == "--user" && os.Getenv("XDG_RUNTIME_DIR") == "" {
+				continue
+			}
+			out, err := exec.CommandContext(ctx, "systemctl", scope, "show", "-p", "LoadState", "--value", "herdr.service").Output()
+			if err != nil || strings.TrimSpace(string(out)) != "not-found" {
+				return false
+			}
+		}
+	}
+	for _, base := range []string{home + "/.config/systemd/user", "/etc/systemd/user", "/usr/lib/systemd/user"} {
+		if _, err := os.Stat(filepath.Join(base, "herdr.service")); !os.IsNotExist(err) {
+			return false
+		}
+	}
+	// A running unmanaged server with a missing socket is ambiguous too.
+	files, err := filepath.Glob("/proc/[0-9]*/comm")
+	if err != nil || len(files) == 0 {
+		return false
+	}
+	for _, p := range files {
+		if data, err := os.ReadFile(p); err == nil && strings.TrimSpace(string(data)) == "herdr" {
+			return false
+		}
+	}
+	return true
+}
 
-// startHerdrServer runs `herdr server` detached, at most once in 30s.
-func startHerdrServer() bool {
+var herdrStarted atomic.Int64
+
+func startHerdrServer(id string) bool {
 	now := time.Now().Unix()
 	last := herdrStarted.Load()
 	if now-last < 30 || !herdrStarted.CompareAndSwap(last, now) {
@@ -74,15 +165,19 @@ func startHerdrServer() bool {
 	cmd := exec.Command(bin, "server")
 	cmd.Dir = home
 	applySystemProxyEnv(cmd)
-	detachCmd(cmd) // outlives us, like the one a terminal starts
+	detachCmd(cmd)
 	if err := cmd.Start(); err != nil {
-		log.Printf("start herdr server: %v", err)
+		log.Printf("herdr socket=%s start_errno=%d", id, socketErrno(err))
 		return false
 	}
-	log.Printf("herdr was not running: started `herdr server` (pid %d)", cmd.Process.Pid)
-	go cmd.Wait()
+	log.Printf("herdr socket=%s child_pid=%d", id, cmd.Process.Pid)
+	go func() { _ = cmd.Wait(); log.Printf("herdr socket=%s child_exit=%d", id, cmd.ProcessState.ExitCode()) }()
 	return true
 }
+
+type herdrUnsent struct{ error }
+
+func (e *herdrUnsent) Unwrap() error { return e.error }
 
 type HerdrError struct {
 	Code    string `json:"code"`
@@ -101,7 +196,7 @@ func (h *herdrConn) call(ctx context.Context, method string, params any) (json.R
 	}
 	conn, err := h.dial(ctx)
 	if err != nil {
-		return nil, err
+		return nil, &herdrUnsent{err}
 	}
 	defer conn.Close()
 	if dl, ok := ctx.Deadline(); ok {

@@ -176,27 +176,12 @@ func TestWorkerErrorRetryAndQuotaHealthSuppression(t *testing.T) {
 				screen: "API Error: 429 Too Many Requests\r\n❯ ",
 			},
 		})
-		// Seed hubQuotaState marking Claude on local hub as exhausted.
-		hubQuotaState.Lock()
-		prevMap := hubQuotaState.lastMap
-		prevAt := hubQuotaState.at
-		if hubQuotaState.lastMap == nil {
-			hubQuotaState.lastMap = map[string]MachineQuota{}
-		}
-		hubQuotaState.lastMap["hub"] = MachineQuota{
-			Agents: []AgentQuota{
+		// Bind this observation to the fixture, including during parallel tests.
+		srv.dispatchQuota = func(machine string) (MachineQuota, bool) {
+			return MachineQuota{Agents: []AgentQuota{
 				{Kind: "claude", Status: "exhausted", Note: "0% remaining"},
-			},
+			}}, machine == "hub"
 		}
-		hubQuotaState.at = time.Now()
-		hubQuotaState.Unlock()
-		t.Cleanup(func() {
-			hubQuotaState.Lock()
-			hubQuotaState.lastMap = prevMap
-			hubQuotaState.at = prevAt
-			hubQuotaState.Unlock()
-		})
-		_ = srv
 
 		sp.workerRetryWaits = []time.Duration{20 * time.Millisecond}
 		sp.st.Workers["wk-q"] = &Worker{

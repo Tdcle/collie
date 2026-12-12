@@ -53,6 +53,7 @@ type Super struct {
 	deletedTimers []string
 	subs          map[chan struct{}]bool
 
+	routerInvalidPane   string
 	routerLaunching     bool
 	routerActiveMachine string   // machine ID hosting the active Router ("", "hub", or node ID)
 	rereadTrig          *Trigger // the pending "re-read ROUTER.md", if any
@@ -836,7 +837,9 @@ func (sp *Super) reconcileWorkerConnections() {
 func (sp *Super) tick(parent context.Context) {
 	sp.deliveryGate.RLock()
 	defer sp.deliveryGate.RUnlock()
-	if parent.Err() != nil { return }
+	if parent.Err() != nil {
+		return
+	}
 	sp.resumeDeliveryRetries()
 	sp.reconcileWorkerConnections()
 	sp.pollEngines(parent)
@@ -1268,7 +1271,12 @@ func (sp *Super) tick(parent context.Context) {
 				if slices.ContainsFunc(list, func(t *Trigger) bool { return t.OutboxID != "" }) && len(sp.pendingWakes(list)) == 0 {
 					continue
 				}
-				sp.ensureRouter(ctx)
+				sp.mu.Lock()
+				answered := snap.answered[routerMachineID(sp.st.Settings)]
+				sp.mu.Unlock()
+				if answered {
+					sp.ensureRouter(ctx)
+				}
 			} else if !snap.present[target] {
 				sp.rerouteToRouter(target, list, snap.answered)
 			}
@@ -1296,6 +1304,9 @@ func (sp *Super) tick(parent context.Context) {
 			if list = fromHuman(list); len(list) == 0 {
 				continue
 			}
+		}
+		if target == routerName && !sp.routerReady(ctx, a) {
+			continue
 		}
 		sp.deliver(ctx, target, a.Pane, list, a.Session)
 	}
@@ -1439,6 +1450,11 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 	}
 	if target == routerName {
 		list = routerBatchForDelivery(list, time.Now(), maxDeliverBatchSize)
+		// A lost wake receipt must never replay a human instruction in the same batch.
+		if len(list) > 0 {
+			wake := list[0].OutboxID != ""
+			list = slices.DeleteFunc(list, func(t *Trigger) bool { return (t.OutboxID != "") != wake })
+		}
 	} else {
 		list = append([]*Trigger(nil), list...)
 		sort.SliceStable(list, func(i, j int) bool { return list[i].At.Before(list[j].At) })
@@ -1582,6 +1598,7 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 			sp.mu.Unlock()
 		}()
 	}
+	routerWake := target == routerName && slices.ContainsFunc(list, func(t *Trigger) bool { return t.OutboxID != "" })
 	var err error
 	firstAttempt := firstBrief && contextWorker.AttemptID != ""
 	if structuredDriver(contextWorker.Driver) {
@@ -1591,6 +1608,8 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 			return
 		}
 		err = sp.deliverBrief(ctx, contextWorker, b.String())
+	} else if target == routerName {
+		err = sp.promptRouter(ctx, pane, b.String(), list, routerWake)
 	} else {
 		err = sp.s.herdr.Prompt(ctx, pane, b.String())
 	}
@@ -1662,7 +1681,7 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 		}
 	}
 	for _, t := range list {
-		if t.OutboxID != "" {
+		if t.OutboxID != "" && !routerWake {
 			if e := sp.ledger.ackWake(t.OutboxID); e != nil {
 				log.Printf("outbox ack: %v", e)
 				continue

@@ -26,6 +26,9 @@ import (
 )
 
 type Server struct {
+	// Optional quota source for isolated runtimes. Defaults to the Hub cache.
+	dispatchQuota func(string) (MachineQuota, bool)
+
 	engines *EngineManager
 	seen    seenPanes // panes you have opened here since they finished
 	herdr   *Herdr

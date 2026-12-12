@@ -66,12 +66,17 @@ func (sp *Super) ensureRouter(ctx context.Context) {
 				return
 			}
 		}
-		_, err := sp.startBrain(lctx, machineID, kinds[kind], routerName, rdir, routerLabel, args)
+		pane, err := sp.startBrain(lctx, machineID, kinds[kind], routerName, rdir, routerLabel, args)
 		sp.mu.Lock()
 		defer sp.mu.Unlock()
 		if err != nil {
 			sp.recordRouterLaunchErrorLocked(err)
 			return
+		}
+		// startBrain has already verified this exact Codex pane via its session
+		// or /status, even on versions lacking pre-turn agent_session.
+		if pane != "" && kinds[kind] == "codex" {
+			sp.routerInvalidPane = ""
 		}
 		sp.routerFresh = true
 		sp.routerActiveMachine = machineID

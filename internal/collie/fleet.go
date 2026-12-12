@@ -514,7 +514,7 @@ func (h *Herdr) call(ctx context.Context, method string, params any) (json.RawMe
 	}
 	mc, err := h.machine(target)
 	if err != nil {
-		return nil, err
+		return nil, &herdrUnsent{err}
 	}
 	raw, err := mc.conn.call(ctx, method, p)
 	if err != nil {
