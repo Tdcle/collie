@@ -386,7 +386,7 @@ if (!threadHTML.includes("u-link-card") || !threadHTML.includes("u-url-pill")) {
 if (!threadHTML.includes('class="math-block"') || !threadHTML.includes('class="math-inline"') || !threadHTML.includes("<mfrac>") || !threadHTML.includes("<munderover>") || !threadHTML.includes('<mover accent="true">')) {
   throw new Error("Expected LaTeX display/inline MathML rendering (<mfrac>, <munderover>, <mover>)");
 }
-if (!threadHTML.includes("collie-proc") || !threadHTML.includes("1 条中间进展 · 2 条调度轨迹") || !threadHTML.includes("md-table")) {
+if (!threadHTML.includes("collie-proc") || !threadHTML.includes("1 条进展 · 2 项调度") || !threadHTML.includes("md-table")) {
   throw new Error("Expected settled Collie turn to fold interim replies & events into .collie-proc and render GFM md-table in final summary");
 }
 const procCloseIdx = threadHTML.indexOf("</details>");

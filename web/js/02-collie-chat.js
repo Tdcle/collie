@@ -987,7 +987,7 @@
     const row = (e, context, build) => {
       if (!e.id) return build();
       const old = superRows.get(e.id);
-      const version = JSON.stringify([day, e.role, e.at, e.machine, context]);
+      const version = JSON.stringify([day, e.role, e.at, e.machine, e.machine && machineName(e.machine), context]);
       const item = old && old.version === version && old.text === e.text
         ? old : { version, text: e.text, html: build() };
       nextRows.set(e.id, item);
@@ -1153,7 +1153,7 @@
         const options = e.options?.length || e.check ? replyOpts(e, ei) : "";
         const resHTML = row(e, [cont, inDrawer, q, options, e.interim], () => {
           const rendered = md(e.text, e.interim);
-          const media = imagesIn(e.text) + artifactsIn(e.text, rendered);
+          const media = imagesIn(e.text) + artifactsIn(e.text, rendered, e.machine === "hub" ? "" : e.machine ?? null);
           return `<div class="say${cont ? " cont" : ""}${inDrawer ? " in-proc" : ""}"><span class="avatar">${cont ? "" : `<img src="/icon.svg" alt="">`}</span><div class="msg assistant" data-id="${esc(e.id)}"${sourceAttr(e)}${at ? ` title="${esc(fullTime(at))}"` : ""}>${q}${rendered}${media}${options}${superMsgActs(e, at)}</div></div>`;
         });
         sinceUser++; lastEvent = ""; lastCollie = e.id; sinceCollie = 0;
@@ -1289,18 +1289,7 @@
         const interimN = procItems.filter((x) => x.e.role === "collie").length;
         const evList = procItems.filter((x) => x.e.role === "event").map((x) => x.e);
         const errN = evList.filter((e) => e.tone === "error").length;
-        const workerNames = [...new Set(evList.map((e) => {
-          const rName = e.ref || "";
-          if (!rName || rName === ROUTER || rName.startsWith("h:")) return "";
-          if (rName.startsWith("x:") || rName.startsWith("p:")) {
-            const tm = (e.text || "").match(/「([^」]{1,28})」/);
-            return tm ? tm[1] : "";
-          }
-          return rName;
-        }).filter(Boolean))].slice(0, 3);
-        const sumParts = [];
-        if (interimN) sumParts.push(`${interimN} 条中间进展`);
-        if (evList.length) sumParts.push(`${evList.length} 条调度轨迹${workerNames.length ? "（" + workerNames.join("、") + "）" : ""}`);
+        const summary = [interimN && `${interimN} 条进展`, evList.length && `${evList.length} 项调度`].filter(Boolean).join(" · ");
         let procInner = "", procPrev = "";
         for (const { e, ei } of procItems) {
           const cont = e.role === "collie" && procPrev === "collie";
@@ -1310,8 +1299,8 @@
         pushChunk(
           `proc:${procKey}`,
           `<details class="turn-proc collie-proc" data-proc-id="${esc(procKey)}" ${openSuperProcs.has(procKey) ? "open" : ""}>`
-          + `<summary><svg class="tp-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg><span class="tp-title">调度与执行过程</span>`
-          + `<span class="tp-sub">${esc(sumParts.join(" · "))}${errN ? ` · <b class="errs">${errN} 次异常</b>` : ""}</span>`
+          + `<summary><svg class="tp-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg><span class="tp-title">过程</span>`
+          + `<span class="tp-sub">${esc(summary)}${errN ? ` · <b class="errs">${errN} 次异常</b>` : ""}</span>`
           + `</summary><div class="turn-proc-body collie-proc-body">${procInner}</div></details>`
         );
         prev = "event";

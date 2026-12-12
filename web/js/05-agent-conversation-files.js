@@ -811,13 +811,12 @@
       const toolList = procItems.filter((x) => x.m.kind === "tool").map((x) => x.m);
       const noteCount = procItems.length - toolList.length;
       const errs = toolList.filter((t) => t.error).length;
-      const toolNames = [...new Set(toolList.map((t) => t.name))].slice(0, 4).join("、");
       const metaParts = [];
       if (noteCount) metaParts.push(`${noteCount} 段思路`);
-      if (toolList.length) metaParts.push(`${toolList.length} 个工具调用${toolNames ? "（" + toolNames + "）" : ""}`);
+      if (toolList.length) metaParts.push(`${toolList.length} 次调用`);
       const subSummary = metaParts.join(" · ");
       html += `<details class="turn-proc" data-i="${key}" data-anchor-key="${esc(ak)}" ${open.has(key) ? "open" : ""}>`
-        + `<summary><svg class="tp-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg><span class="tp-title">思考与执行过程</span>`
+        + `<summary><svg class="tp-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg><span class="tp-title">过程</span>`
         + (subSummary ? `<span class="tp-sub">${esc(subSummary)}${errs ? ` · <b class="errs">${errs} 个出错</b>` : ""}</span>` : "")
         + `</summary><div class="turn-proc-body">${renderProcessItemsHTML(procItems, open, endedHistory)}</div></details>`;
       cut();
@@ -1525,7 +1524,7 @@
         openFile, setFileHead, HL,
       })
     : { artifactsIn: () => "", renderRichFilePane: async () => false };
-  const artifactsIn = (t, renderedHTML = "") => artifactUI.artifactsIn(t, renderedHTML);
+  const artifactsIn = (t, renderedHTML = "", machine = fileContextMachine()) => artifactUI.artifactsIn(t, renderedHTML, machine);
   $("#fv-dl")?.addEventListener("click", (ev) => {
     if (!currentOpenFile || !artifactUI.downloadArtifact) return;
     artifactUI.downloadArtifact(currentOpenFile.path, currentOpenFile.machine, ev.currentTarget, currentOpenFile.meta);

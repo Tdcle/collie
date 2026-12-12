@@ -399,3 +399,32 @@ body.reader-mode .app { grid-template-columns: minmax(0, 1fr) !important; }
   :root[data-mobile-scale] .dock-btn { padding: calc(5px * var(--ms)) 2px calc(4px * var(--ms)); font-size: calc(11px * var(--ms)); }
   :root[data-mobile-scale] .auto-body { padding: calc(12px * var(--ms)); }
 }
+
+/* The bubble wraps prose. Only wide content owns horizontal scroll. */
+.thread :is(.mine, .say, .msg, .msg-note, .turn-proc-body, .codeblock, .large-table) { min-width: 0; }
+.msg, .msg-note, .reply-opt-txt, .ev-detail-body, .ask-card { overflow-wrap: anywhere; }
+:is(.md-table, .fv-csv-wrap, .math-inline, .math-block, .codeblock pre, .tool pre) {
+  max-width: 100%; min-width: 0; overflow-x: auto; overscroll-behavior-inline: contain;
+}
+.math-inline { max-width: calc(100% - .2em); overflow-y: hidden; }
+.math-inline math, .math-block math { min-width: max-content; }
+.codeblock pre, .codeblock pre code { white-space: pre; overflow-wrap: normal; word-break: normal; }
+:root .md-table tr > :first-child, :root .fv-csv tr > :nth-child(2) { min-width: max(84px, 7em); }
+.large-table > summary { width: fit-content; display: flex; align-items: center; cursor: pointer; color: var(--fg-2); font-size: 13px; }
+.art-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Text scale changes density, never the minimum touch target. */
+@media (max-width: 760px), (pointer: coarse) {
+  :root body :is(#notebook-btn, .nb-pop button, .nb-pop summary, .reply-opts button, .reply-inline button,
+    .reply-receipt > summary, .pending-bar, .pending-bar button, .turn-proc > summary, .tool > summary,
+    .toolrun > summary, .large-table > summary, .art-btn, .ev-toggle, .ev-open, .msg-acts button,
+    .math-copy, .code-copy, .cbar button, .d-head .icon-btn, .router-pill, .ask-card button,
+    .fv-toolbar button, .fv-head button, .ilb-btn, .role-editor button, .pick-pop button) {
+    min-height: 40px; min-width: 40px;
+  }
+  .turn-proc > summary { margin-inline: 0; }
+  .pending-bar { height: auto; }
+  .reply-inline, .cbar, .fv-toolbar { min-width: 0; flex-wrap: wrap; }
+  .reply-inline .ri-input { min-width: 0; }
+  .art-main { min-width: 0; }
+}

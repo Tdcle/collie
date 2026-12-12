@@ -128,19 +128,20 @@
   function initArtifacts(deps) {
     const { $, esc, tilde, fmtSize, toast, routeReq, machineName, getMachinesCount, mdRender, setFileHead, HL } = deps;
 
-    function artifactsIn(text, renderedHTML = "") {
+    function artifactsIn(text, renderedHTML = "", machine) {
       const list = extractArtifacts(text, renderedHTML);
       if (!list.length) return "";
       const dlIco = `<svg viewBox="0 0 24 24"><path d="M12 3v12m0 0l-4-4m4 4l4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>`;
       const eyeIco = `<svg viewBox="0 0 24 24"><path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.8"/></svg>`;
       return `<div class="artifact-cards">${list.map((it) => {
         const fname = it.path.split(/[\\/]/).pop() || it.path;
-        const shortDir = tilde(it.path);
+        const source = machine == null ? "选择电脑" : machineName(machine);
+        const shortDir = source + " · " + tilde(it.path);
         return `<div class="art-card" data-art-open="${esc(it.path)}" title="${esc(shortDir)}">
           <span class="art-badge ${esc(it.meta.tone)}">${esc(it.meta.badge)}</span>
           <span class="art-main">
             <span class="art-name">${esc(fname)}</span>
-            <span class="art-sub mono">${esc(shortDir)}</span>
+            <span class="art-sub mono" title="${esc(shortDir)}">${esc(shortDir)}</span>
           </span>
           <span class="art-acts">
             ${it.meta.canPreview ? `<button type="button" class="art-btn" data-art-preview="${esc(it.path)}" title="在线预览">${eyeIco}</button>` : ""}
