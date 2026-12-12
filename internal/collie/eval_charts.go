@@ -2,6 +2,10 @@ package collie
 
 import (
 	"context"
+	"crypto/tls"
+	"net"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -56,14 +60,79 @@ type evalStorageSummary struct {
 	MaxTxMS           float64 `json:"max_tx_ms"`
 }
 
+type evalDreamDay struct {
+	Label string `json:"label"`
+	Ran   bool   `json:"ran"`
+	At    string `json:"at,omitempty"`
+	Bytes int64  `json:"bytes,omitempty"`
+}
+
+type evalMemoryChart struct {
+	UpfrontBytes      int64          `json:"upfront_bytes"`
+	UpfrontBudget     int64          `json:"upfront_budget"`
+	TotalBytes        int64          `json:"total_bytes"`
+	NotesCount        int            `json:"notes_count"`
+	OpenTasks         int            `json:"open_tasks"`
+	DoneTasks         int            `json:"done_tasks"`
+	BudgetP95Pct      *float64       `json:"budget_p95_pct,omitempty"`
+	ProjectHitPct     *float64       `json:"project_hit_pct,omitempty"`
+	CrossProjectLeaks int            `json:"cross_project_leaks"`
+	PendingProposals  int            `json:"pending_proposals"`
+	OverdueProposals  int            `json:"overdue_proposals"`
+	ConflictReverts   int            `json:"conflict_reverts"`
+	DreamArchiveCount int            `json:"dream_archive_count"`
+	DreamDays         []evalDreamDay `json:"dream_days"`
+}
+
+type evalQuotaItem struct {
+	Machine string   `json:"machine"`
+	Engine  string   `json:"engine"`
+	Pct     *float64 `json:"pct,omitempty"`
+	Status  string   `json:"status"` // ok | warn | crit | unknown
+	Label   string   `json:"label"`
+	Detail  string   `json:"detail,omitempty"`
+}
+
+type evalBrainChart struct {
+	Kind           string          `json:"kind"`
+	Machine        string          `json:"machine"`
+	Model          string          `json:"model"`
+	Effort         string          `json:"effort"`
+	QueuedTriggers int             `json:"queued_triggers"`
+	PendingOutbox  int             `json:"pending_outbox"`
+	DreamAt        string          `json:"dream_at"`
+	Quotas         []evalQuotaItem `json:"quotas"`
+}
+
+type evalAutomationChart struct {
+	TimersEnabled int    `json:"timers_enabled"`
+	TimersTotal   int    `json:"timers_total"`
+	NextTimerAt   string `json:"next_timer_at,omitempty"`
+	NextTimerSpec string `json:"next_timer_spec,omitempty"`
+	PoliciesCount int    `json:"policies_count"`
+	SkillsCount   int    `json:"skills_count"`
+	SyncConflicts int    `json:"sync_conflicts"`
+}
+
+type evalInfraChart struct {
+	ProxyAddr    string   `json:"proxy_addr,omitempty"`
+	ProxyUp      bool     `json:"proxy_up"`
+	CertDaysLeft *float64 `json:"cert_days_left,omitempty"`
+	CertNotAfter string   `json:"cert_not_after,omitempty"`
+}
+
 type evalCharts struct {
-	Trend     []evalTrendBucket  `json:"trend"`
-	Outcomes  evalOutcomeCounts  `json:"outcomes"`
-	Latency   evalLatencySummary `json:"latency"`
-	Engines   []engineDelivery   `json:"engines"`
-	Nodes     []evalNodeHealth   `json:"nodes"`
-	Storage   evalStorageSummary `json:"storage"`
-	SSEActive int64              `json:"sse_active"`
+	Trend      []evalTrendBucket   `json:"trend"`
+	Outcomes   evalOutcomeCounts   `json:"outcomes"`
+	Latency    evalLatencySummary  `json:"latency"`
+	Engines    []engineDelivery    `json:"engines"`
+	Nodes      []evalNodeHealth    `json:"nodes"`
+	Storage    evalStorageSummary  `json:"storage"`
+	Memory     evalMemoryChart     `json:"memory"`
+	Brain      evalBrainChart      `json:"brain"`
+	Automation evalAutomationChart `json:"automation"`
+	Infra      evalInfraChart      `json:"infra"`
+	SSEActive  int64               `json:"sse_active"`
 }
 
 func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64) *evalCharts {
@@ -71,12 +140,13 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 		Trend:   []evalTrendBucket{},
 		Engines: []engineDelivery{},
 		Nodes:   []evalNodeHealth{},
+		Memory:  evalMemoryChart{UpfrontBudget: 6144, DreamDays: []evalDreamDay{}},
+		Brain:   evalBrainChart{Quotas: []evalQuotaItem{}},
 	}
 	if s.activeSSE.Load() > 0 {
 		c.SSEActive = s.activeSSE.Load()
 	}
 
-	// Pull already-computed metric values & engine breakdown from sections.
 	metricVal := func(id string) *float64 {
 		for _, sec := range r.Sections {
 			for _, m := range sec.Metrics {
@@ -93,6 +163,17 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 	c.Latency.ResultP95S = metricVal("result_delivery_p95_s")
 	c.Latency.SQLiteLastMS = metricVal("sqlite_flush_last_ms")
 	c.Latency.SQLiteP95MS = metricVal("sqlite_flush_p95_ms")
+	c.Memory.BudgetP95Pct = metricVal("memory_budget_p95_pct")
+	c.Memory.ProjectHitPct = metricVal("memory_project_hit_pct")
+	if v := metricVal("memory_cross_project_leaks"); v != nil {
+		c.Memory.CrossProjectLeaks = int(*v)
+	}
+	if v := metricVal("memory_conflict_reverts"); v != nil {
+		c.Memory.ConflictReverts = int(*v)
+	}
+	if v := metricVal("dream_archive_count"); v != nil {
+		c.Memory.DreamArchiveCount = int(*v)
+	}
 	for _, sec := range r.Sections {
 		for _, m := range sec.Metrics {
 			if m.ID == "delivery_engine_breakdown" && len(m.Engines) > 0 {
@@ -137,7 +218,6 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 	if s.sup != nil && s.sup.db != nil {
 		nowMS := r.GeneratedAt.UnixMilli()
 		trendSince := bucketStarts[0].UnixMilli()
-		// Outcomes & trend from tasks + latest attempt.
 		if rows, err := s.sup.db.QueryContext(ctx, `SELECT t.created_at, t.schedule_state, t.review_state, coalesce(a.status,'')
 			FROM tasks t LEFT JOIN task_attempts a ON a.attempt_id=t.latest_attempt_id
 			WHERE t.created_at <= ?`, nowMS); err == nil {
@@ -179,7 +259,6 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 			}
 		}
 
-		// Result delivery latency P50/Max + per-bucket P95.
 		if rows, err := s.sup.db.QueryContext(ctx, `SELECT delivered_at, delivered_at - created_at
 			FROM task_outbox
 			WHERE event_kind='report_result' AND status='delivered' AND delivered_at >= created_at AND delivered_at BETWEEN ? AND ?`, since, nowMS); err == nil {
@@ -212,7 +291,12 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 			}
 		}
 
-		// SQLite storage breakdown & pool stats (reusing B3 helpers).
+		// Pending & overdue (>7d) memory proposals + pending outbox count.
+		overdueCut := nowMS - (7 * 24 * time.Hour).Milliseconds()
+		_ = s.sup.db.QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (WHERE created_at <= ?)
+			FROM project_memory_proposals WHERE status='pending'`, overdueCut).Scan(&c.Memory.PendingProposals, &c.Memory.OverdueProposals)
+		_ = s.sup.db.QueryRowContext(ctx, `SELECT count(*) FROM task_outbox WHERE status='pending'`).Scan(&c.Brain.PendingOutbox)
+
 		if sizes, wal, err := storageSizes(ctx, s.sup.db); err == nil {
 			c.Storage.WALBytes = wal
 			for k, v := range sizes {
@@ -235,6 +319,198 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 		c.Storage.MaxTxMS = float64(ps.MaxTransactionNS) / float64(time.Millisecond)
 	}
 
+	// Memory files, Dreams 7-day streak, Skills & Sync conflicts on Hub router dir.
+	if s.sup != nil && s.sup.dir != "" {
+		memDir := filepath.Join(s.sup.dir, "memory")
+		fileSize := func(p string) int64 {
+			if st, err := os.Stat(p); err == nil && !st.IsDir() {
+				return st.Size()
+			}
+			return 0
+		}
+		c.Memory.UpfrontBytes += fileSize(filepath.Join(memDir, "instructions.md"))
+		c.Memory.UpfrontBytes += fileSize(filepath.Join(memDir, "notes", "index.md"))
+		if ents, err := os.ReadDir(filepath.Join(memDir, "tasks")); err == nil {
+			for _, e := range ents {
+				if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
+					continue
+				}
+				c.Memory.OpenTasks++
+				c.Memory.UpfrontBytes += fileSize(filepath.Join(memDir, "tasks", e.Name()))
+			}
+		}
+		if ents, err := os.ReadDir(filepath.Join(memDir, "tasks", "done")); err == nil {
+			for _, e := range ents {
+				if !e.IsDir() && strings.HasSuffix(e.Name(), ".md") {
+					c.Memory.DoneTasks++
+				}
+			}
+		}
+		if ents, err := os.ReadDir(filepath.Join(memDir, "notes")); err == nil {
+			for _, e := range ents {
+				if !e.IsDir() && strings.HasSuffix(e.Name(), ".md") && e.Name() != "index.md" {
+					c.Memory.NotesCount++
+				}
+			}
+		}
+		_ = filepath.WalkDir(memDir, func(p string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			if strings.Contains(d.Name(), ".conflict-") {
+				c.Automation.SyncConflicts++
+			}
+			if info, e := d.Info(); e == nil {
+				c.Memory.TotalBytes += info.Size()
+			}
+			return nil
+		})
+		if ents, err := os.ReadDir(filepath.Join(s.sup.dir, "skills")); err == nil {
+			for _, e := range ents {
+				if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+					c.Automation.SkillsCount++
+				}
+			}
+		}
+		// 7-day Dream streak from <routerDir>/dreams/YYYY-MM-DD-*.md
+		dreamByDay := map[string]evalDreamDay{}
+		if ents, err := os.ReadDir(filepath.Join(s.sup.dir, "dreams")); err == nil {
+			for _, e := range ents {
+				if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") || len(e.Name()) < 10 {
+					continue
+				}
+				day := e.Name()[:10]
+				var sz int64
+				var at string
+				if info, e2 := e.Info(); e2 == nil {
+					sz = info.Size()
+					at = info.ModTime().In(time.Local).Format("15:04")
+				}
+				dreamByDay[day] = evalDreamDay{Ran: true, At: at, Bytes: sz}
+			}
+		}
+		today := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, time.Local)
+		for i := 6; i >= 0; i-- {
+			d := today.AddDate(0, 0, -i)
+			key := d.Format("2006-01-02")
+			dd := dreamByDay[key]
+			dd.Label = d.Format("01-02")
+			c.Memory.DreamDays = append(c.Memory.DreamDays, dd)
+		}
+	}
+
+	// Brain settings, queued triggers, timers & policies (under lock).
+	if s.sup != nil {
+		s.sup.mu.Lock()
+		st := s.sup.st
+		if st != nil {
+			c.Brain.Kind = st.Settings.RouterKind
+			if c.Brain.Kind == "" {
+				c.Brain.Kind = "antigravity"
+			}
+			c.Brain.Machine = st.Settings.RouterMachine
+			if c.Brain.Machine == "" {
+				c.Brain.Machine = "Hub"
+			}
+			c.Brain.Model = st.Settings.RouterModel
+			c.Brain.Effort = st.Settings.RouterEffort
+			c.Brain.DreamAt = st.Settings.DreamAt
+			if c.Brain.DreamAt == "" {
+				c.Brain.DreamAt = "04:00"
+			}
+			for _, t := range st.Triggers {
+				if t != nil && t.Status == "queued" {
+					c.Brain.QueuedTriggers++
+				}
+			}
+			c.Automation.PoliciesCount = len(st.Policies)
+			var soonest time.Time
+			for _, tm := range st.Timers {
+				if tm == nil {
+					continue
+				}
+				c.Automation.TimersTotal++
+				if tm.Enabled {
+					c.Automation.TimersEnabled++
+					if !tm.NextRun.IsZero() && (soonest.IsZero() || tm.NextRun.Before(soonest)) {
+						soonest = tm.NextRun
+						c.Automation.NextTimerSpec = tm.Spec
+						c.Automation.NextTimerAt = tm.NextRun.In(time.Local).Format("01-02 15:04")
+					}
+				}
+			}
+		}
+		s.sup.mu.Unlock()
+	}
+
+	// Cached cluster quotas & auth status (non-blocking).
+	if s.herdr != nil {
+		mqs, _ := s.collectClusterQuotas(ctx, false)
+		for _, mq := range mqs {
+			mName := mq.Name
+			if mName == "" {
+				if mq.ID == "" {
+					mName = "Hub"
+				} else {
+					mName = mq.ID
+				}
+			}
+			for _, ag := range mq.Agents {
+				item := evalQuotaItem{Machine: mName, Engine: ag.Kind, Status: "unknown", Label: "未知", Detail: ag.Note}
+				switch ag.Status {
+				case "ok":
+					var minPct *float64
+					for _, b := range ag.Buckets {
+						p := b.RemainingPct
+						if minPct == nil || p < *minPct {
+							v := p
+							minPct = &v
+						}
+					}
+					if minPct != nil {
+						item.Pct = minPct
+						item.Label = fmtPct(*minPct)
+						if *minPct <= 10 {
+							item.Status = "crit"
+						} else if *minPct <= 25 {
+							item.Status = "warn"
+						} else {
+							item.Status = "ok"
+						}
+					} else {
+						item.Status = "ok"
+						item.Label = "可用"
+					}
+				case "balance":
+					item.Label = ag.Balance
+					if item.Label == "" {
+						item.Label = "余额"
+					}
+					if ag.BalanceOK != nil && !*ag.BalanceOK {
+						item.Status = "crit"
+					} else {
+						item.Status = "ok"
+					}
+				case "exhausted":
+					z := 0.0
+					item.Pct = &z
+					item.Status = "crit"
+					item.Label = "已耗尽"
+				case "unauthed":
+					item.Status = "crit"
+					item.Label = "需重登"
+				case "api_key":
+					item.Status = "ok"
+					item.Label = "API Key"
+				case "error", "offline_app":
+					item.Status = "warn"
+					item.Label = "离线/异常"
+				}
+				c.Brain.Quotas = append(c.Brain.Quotas, item)
+			}
+		}
+	}
+
 	// Nodes health list.
 	c.Nodes = append(c.Nodes, evalNodeHealth{Name: "Hub", OS: "Linux", Local: true, Online: true})
 	if s.herdr != nil {
@@ -253,5 +529,57 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 			c.Nodes = append(c.Nodes, nh)
 		}
 	}
+
+	// Fast local infra checks (proxy 127.0.0.1:18793 + local HTTPS cert if listening on :443).
+	c.Infra.ProxyAddr = "127.0.0.1:18793"
+	if conn, err := net.DialTimeout("tcp", c.Infra.ProxyAddr, 150*time.Millisecond); err == nil {
+		c.Infra.ProxyUp = true
+		_ = conn.Close()
+	}
+	if d := (&net.Dialer{Timeout: 250 * time.Millisecond}); d != nil {
+		if tc, err := tls.DialWithDialer(d, "tcp", "127.0.0.1:443", &tls.Config{InsecureSkipVerify: true}); err == nil {
+			if st := tc.ConnectionState(); len(st.PeerCertificates) > 0 {
+				notAfter := st.PeerCertificates[0].NotAfter
+				days := time.Until(notAfter).Hours() / 24.0
+				c.Infra.CertDaysLeft = &days
+				c.Infra.CertNotAfter = notAfter.In(time.Local).Format("01-02 15:04")
+			}
+			_ = tc.Close()
+		}
+	}
 	return c
+}
+
+func fmtPct(p float64) string {
+	if p == float64(int(p)) {
+		return strings.TrimSpace(strings.TrimSuffix(time.Duration(0).String(), "0s")) + string(rune('0'+0))[:0] + intToStr(int(p)) + "%"
+	}
+	return floatToStr1(p) + "%"
+}
+
+func intToStr(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var b [20]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		b[i] = '-'
+	}
+	return string(b[i:])
+}
+
+func floatToStr1(v float64) string {
+	x := int(v*10 + 0.5)
+	return intToStr(x/10) + "." + intToStr(x%10)
 }

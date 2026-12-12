@@ -1187,6 +1187,90 @@
         <div class="mon-mini-stat"><span>最长事务</span><b>${Number(st.max_tx_ms || 0).toFixed(1)} ms</b></div>
       </div>`;
 
+      // Zone 2A: Memory & Dream Health
+      const mem = ch.memory || {};
+      const upBytes = Number(mem.upfront_bytes) || 0;
+      const upBudget = Number(mem.upfront_budget) || 6144;
+      const upPct = Math.min(100, (upBytes / upBudget) * 100);
+      const upCls = upBytes > upBudget ? "is-err" : (upBytes > upBudget * 0.85 ? "is-warn" : "is-ok");
+      const budP95 = mem.budget_p95_pct != null ? Number(mem.budget_p95_pct) : null;
+      const budCls = budP95 == null ? "is-nodata" : (budP95 >= 98 ? "is-warn" : "is-ok");
+      const hitPct = mem.project_hit_pct != null ? Number(mem.project_hit_pct) : null;
+      const dreamDays = Array.isArray(mem.dream_days) ? mem.dream_days : [];
+      const dreamRan = dreamDays.filter((d) => d.ran).length;
+      const dreamCells = dreamDays.map((d) => {
+        const rows = d.ran
+          ? `状态|已执行|ok;执行时间|${d.at || "—"}|;日志大小|${monFmtBytes(d.bytes || 0)}|`
+          : `状态|未记录|muted`;
+        return `<div class="mon-dream-day ${d.ran ? "is-ran" : "is-miss"}" data-mon-tip-title="Dream · ${esc(d.label || "")}" data-mon-tip-rows="${esc(rows)}">
+          <span class="mon-dream-box"></span>
+          <span class="mon-dream-lbl">${esc((d.label || "").slice(-2))}</span>
+        </div>`;
+      }).join("");
+      const memPanelHTML = `<section class="mon-panel">
+        <header class="mon-panel-head"><h3>记忆系统与 Dream</h3><span class="mon-panel-sub">总计 ${monFmtBytes(mem.total_bytes || 0)} · ${mem.notes_count || 0} 篇笔记</span></header>
+        <div class="mon-meters">
+          <div class="mon-meter-row" data-mon-tip-title="上电上下文水位" data-mon-tip-rows="当前体积|${monFmtBytes(upBytes)}|${upCls.replace("is-", "")};建议上限|${monFmtBytes(upBudget)}|;活跃任务|${mem.open_tasks || 0} 项|;已归档|${mem.done_tasks || 0} 项|">
+            <div class="mon-meter-head"><span>上电必读水位（6 KB 线）</span><b class="${upCls}">${monFmtBytes(upBytes)}</b></div>
+            <div class="mon-meter-track"><span class="mon-meter-fill ${upCls}" style="width:${upPct.toFixed(1)}%"></span></div>
+          </div>
+          <div class="mon-meter-row" data-mon-tip-title="首包注入预算 P95" data-mon-tip-rows="预算占比|${budP95 == null ? "—" : budP95.toFixed(1) + "%"}|${budCls.replace("is-", "")};项目命中|${hitPct == null ? "—" : hitPct.toFixed(1) + "%"}|ok;跨项目误注|${mem.cross_project_leaks || 0} 次|${(mem.cross_project_leaks || 0) > 0 ? "err" : "ok"}">
+            <div class="mon-meter-head"><span>上下文注入预算 P95</span><b class="${budCls}">${budP95 == null ? "—" : `${budP95.toFixed(1)}%`}</b></div>
+            <div class="mon-meter-track"><span class="mon-meter-fill ${budCls}" style="width:${Math.min(100, budP95 || 0).toFixed(1)}%"></span></div>
+          </div>
+        </div>
+        <div class="mon-pill-grid">
+          <div class="mon-mini-stat"><span>项目命中</span><b class="is-ok">${hitPct == null ? "—" : `${hitPct.toFixed(0)}%`}</b></div>
+          <div class="mon-mini-stat"><span>跨项误注</span><b class="${(mem.cross_project_leaks || 0) > 0 ? "is-err" : "is-ok"}">${mem.cross_project_leaks ?? 0}</b></div>
+          <div class="mon-mini-stat"><span>待审提案</span><b class="${(mem.overdue_proposals || 0) > 0 ? "is-warn" : ""}">${mem.pending_proposals ?? 0}${mem.overdue_proposals ? ` (${mem.overdue_proposals}逾期)` : ""}</b></div>
+          <div class="mon-mini-stat"><span>活跃/归档</span><b>${mem.open_tasks ?? 0} / ${mem.done_tasks ?? 0}</b></div>
+        </div>
+        <div>
+          <div class="mon-sub-lbl">近 7 天夜间 Dream 打卡（${dreamRan}/${dreamDays.length || 7} 天 · 归档 ${mem.dream_archive_count ?? 0}）</div>
+          <div class="mon-dream-strip">${dreamCells || `<div class="mon-chart-empty">暂无 Dream 日志</div>`}</div>
+        </div>
+      </section>`;
+
+      // Zone 2B: Brain & Quota/Auth Radar
+      const br = ch.brain || {};
+      const quotas = Array.isArray(br.quotas) ? br.quotas : [];
+      const quotaRows = quotas.length ? quotas.map((q) => {
+        const cls = q.status === "crit" ? "is-err" : (q.status === "warn" ? "is-warn" : (q.status === "ok" ? "is-ok" : "is-nodata"));
+        const barW = q.pct != null ? Math.max(4, Math.min(100, Number(q.pct))) : (q.status === "ok" ? 100 : 0);
+        const rows = `节点|${q.machine}|;引擎|${q.engine}|;状态|${q.label}|${cls.replace("is-", "")}${q.detail ? `;说明|${q.detail.slice(0, 48)}|` : ""}`;
+        return `<div class="mon-meter-row" data-mon-tip-title="${esc(q.machine)} · ${esc(q.engine)}" data-mon-tip-rows="${esc(rows)}">
+          <div class="mon-meter-head"><span><b>${esc(q.machine)}</b> · ${esc(q.engine)}</span><b class="${cls}">${esc(q.label || "—")}</b></div>
+          <div class="mon-meter-track"><span class="mon-meter-fill ${cls}" style="width:${barW.toFixed(1)}%"></span></div>
+        </div>`;
+      }).join("") : `<div class="mon-chart-empty">暂无配额缓存数据</div>`;
+      const brainPanelHTML = `<section class="mon-panel">
+        <header class="mon-panel-head"><h3>主脑与配额雷达</h3><span class="mon-panel-sub">${esc(br.kind || "antigravity")} @ ${esc(br.machine || "Hub")} · Dream ${esc(br.dream_at || "04:00")}</span></header>
+        <div class="mon-pill-grid">
+          <div class="mon-mini-stat"><span>当前模型</span><b>${esc(br.model || "默认")}</b></div>
+          <div class="mon-mini-stat"><span>思考强度</span><b>${esc(br.effort || "默认")}</b></div>
+          <div class="mon-mini-stat"><span>待消费唤醒</span><b class="${(br.queued_triggers || 0) > 3 ? "is-warn" : "is-ok"}">${br.queued_triggers ?? 0}</b></div>
+          <div class="mon-mini-stat"><span>待投递 Outbox</span><b class="${(br.pending_outbox || 0) > 0 ? "is-warn" : "is-ok"}">${br.pending_outbox ?? 0}</b></div>
+        </div>
+        <div class="mon-sub-lbl">各机引擎配额与认证状态</div>
+        <div class="mon-meters">${quotaRows}</div>
+      </section>`;
+
+      // Automation & Infra strips for Panels 3 & 4
+      const auto = ch.automation || {};
+      const autoHTML = `<div class="mon-pill-grid" style="margin-top:4px">
+        <div class="mon-mini-stat" data-mon-tip-title="定时任务" data-mon-tip-rows="已启用|${auto.timers_enabled || 0} / ${auto.timers_total || 0}|ok${auto.next_timer_at ? `;下次触发|${auto.next_timer_at}|` : ""}${auto.next_timer_spec ? `;规则|${auto.next_timer_spec}|` : ""}"><span>定时任务</span><b>${auto.timers_enabled ?? 0} / ${auto.timers_total ?? 0}</b></div>
+        <div class="mon-mini-stat"><span>共享技能 / 冲突</span><b class="${(auto.sync_conflicts || 0) > 0 ? "is-warn" : ""}">${auto.skills_count ?? 0} / ${auto.sync_conflicts ?? 0}</b></div>
+      </div>`;
+
+      const inf = ch.infra || {};
+      const certDays = inf.cert_days_left != null ? Number(inf.cert_days_left) : null;
+      const certCls = certDays == null ? "is-nodata" : (certDays < 1.5 ? "is-err" : (certDays < 2.5 ? "is-warn" : "is-ok"));
+      const certTxt = certDays == null ? "—" : `${certDays.toFixed(1)} 天`;
+      const infraHTML = `<div class="mon-pill-grid" style="margin-top:4px">
+        <div class="mon-mini-stat" data-mon-tip-title="Hub 固定出口代理" data-mon-tip-rows="地址|${inf.proxy_addr || "127.0.0.1:18793"}|;连通性|${inf.proxy_up ? "正常" : "不可达"}|${inf.proxy_up ? "ok" : "err"}"><span>出口代理</span><b class="${inf.proxy_up ? "is-ok" : "is-err"}">${inf.proxy_up ? "正常" : "异常"}</b></div>
+        <div class="mon-mini-stat" data-mon-tip-title="HTTPS 短效证书" data-mon-tip-rows="剩余有效|${certTxt}|${certCls.replace("is-", "")}${inf.cert_not_after ? `;到期时间|${inf.cert_not_after}|` : ""}"><span>HTTPS 证书</span><b class="${certCls}">${certTxt}</b></div>
+      </div>`;
+
       panelsHTML = `<div class="mon-grid">
         <section class="mon-panel mon-panel-wide">
           <header class="mon-panel-head"><h3>交付与唤醒链路</h3><span class="mon-panel-sub">任务结局 · ${win === "24h" ? "每 2 小时" : "近 7 日"}趋势 · 延迟分布</span></header>
@@ -1203,19 +1287,23 @@
             </div>
           </div>
         </section>
+        ${memPanelHTML}
+        ${brainPanelHTML}
         <section class="mon-panel">
-          <header class="mon-panel-head"><h3>节点与引擎健康</h3><span class="mon-panel-sub">引擎成功率 · 连通水位</span></header>
+          <header class="mon-panel-head"><h3>节点、引擎与自动化</h3><span class="mon-panel-sub">引擎成功率 · 连通与定时任务</span></header>
           <div class="mon-sub-lbl">各引擎任务与成功率</div>
           <div class="mon-eng-list">${engHTML}</div>
-          <div class="mon-sub-lbl" style="margin-top:12px">节点状态</div>
+          <div class="mon-sub-lbl" style="margin-top:10px">节点与自动化</div>
           <div class="mon-node-list">${nodesHTML}</div>
+          ${autoHTML}
         </section>
         <section class="mon-panel">
-          <header class="mon-panel-head"><h3>存储与底座水位</h3><span class="mon-panel-sub">herd.db ${stTotal ? monFmtBytes(stTotal) : "—"} · SQLite 连接池</span></header>
+          <header class="mon-panel-head"><h3>存储、代理与底座水位</h3><span class="mon-panel-sub">herd.db ${stTotal ? monFmtBytes(stTotal) : "—"} · SQLite 与网络</span></header>
           <div class="mon-sub-lbl">表容量占比</div>
           ${stBar}
-          <div class="mon-sub-lbl" style="margin-top:12px">连接池与事务状态</div>
+          <div class="mon-sub-lbl" style="margin-top:10px">连接池、代理与证书</div>
           ${poolPills}
+          ${infraHTML}
         </section>
       </div>`;
     }

@@ -716,10 +716,30 @@ dialog.sheet.tm-modal > form {
   padding: 8px 10px; border-radius: 10px; background: var(--bg-2); border: 1px solid var(--line);
   font-size: 11.5px; color: var(--fg-2); font-variant-numeric: tabular-nums;
 }
-.mon-mini-stat b { font-family: var(--mono); font-size: 12.5px; color: var(--fg); }
-.mon-mini-stat b.is-ok { color: var(--ok); }
-.mon-mini-stat b.is-warn { color: var(--attn); }
-.mon-mini-stat b.is-err { color: var(--err); }
+.mon-mini-stat b { font-family: var(--mono); font-size: 12.5px; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 62%; }
+.mon-mini-stat b.is-ok { color: var(--mc-ok); }
+.mon-mini-stat b.is-warn { color: var(--mc-warn); }
+.mon-mini-stat b.is-err { color: var(--mc-err); }
+.mon-mini-stat[data-mon-tip-rows] { cursor: default; transition: border-color .12s; }
+.mon-mini-stat[data-mon-tip-rows]:hover { border-color: var(--line-2); }
+
+/* 7-day Dream Streak Strip */
+.mon-dream-strip { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; margin-top: 4px; }
+.mon-dream-day {
+  display: flex; flex-direction: column; align-items: center; gap: 4px;
+  cursor: default;
+}
+.mon-dream-box {
+  width: 100%; height: 14px; border-radius: 5px;
+  background: var(--bg-2); border: 1px solid var(--line);
+  transition: transform .12s, border-color .12s, background .12s;
+}
+.mon-dream-day.is-ran .mon-dream-box {
+  background: color-mix(in srgb, var(--mc-ok) 68%, var(--surface));
+  border-color: color-mix(in srgb, var(--mc-ok) 40%, transparent);
+}
+.mon-dream-day:hover .mon-dream-box { transform: translateY(-1px); border-color: var(--fg-3); }
+.mon-dream-lbl { font: 500 10px/1 var(--mono); color: var(--fg-3); }
 
 .mon-raw-details {
   border-radius: 14px; border: 1px solid var(--line); background: var(--surface);
