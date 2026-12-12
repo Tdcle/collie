@@ -321,7 +321,11 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 
 	// Memory files, Dreams 7-day streak, Skills & Sync conflicts on Hub router dir.
 	if s.sup != nil && s.sup.dir != "" {
-		memDir := filepath.Join(s.sup.dir, "memory")
+		routerDir := filepath.Join(s.sup.dir, "router")
+		if _, err := os.Stat(filepath.Join(routerDir, "memory")); err != nil {
+			routerDir = s.sup.dir
+		}
+		memDir := filepath.Join(routerDir, "memory")
 		fileSize := func(p string) int64 {
 			if st, err := os.Stat(p); err == nil && !st.IsDir() {
 				return st.Size()
@@ -365,7 +369,7 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 			}
 			return nil
 		})
-		if ents, err := os.ReadDir(filepath.Join(s.sup.dir, "skills")); err == nil {
+		if ents, err := os.ReadDir(filepath.Join(routerDir, "skills")); err == nil {
 			for _, e := range ents {
 				if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
 					c.Automation.SkillsCount++
@@ -374,7 +378,7 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 		}
 		// 7-day Dream streak from <routerDir>/dreams/YYYY-MM-DD-*.md
 		dreamByDay := map[string]evalDreamDay{}
-		if ents, err := os.ReadDir(filepath.Join(s.sup.dir, "dreams")); err == nil {
+		if ents, err := os.ReadDir(filepath.Join(routerDir, "dreams")); err == nil {
 			for _, e := range ents {
 				if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") || len(e.Name()) < 10 {
 					continue
