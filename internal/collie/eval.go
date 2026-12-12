@@ -50,6 +50,7 @@ type evalReport struct {
 	OverallStatus string        `json:"overall_status"`
 	Sections      []evalSection `json:"sections"`
 	Anomalies     []evalAnomaly `json:"anomalies"`
+	Charts        *evalCharts   `json:"charts,omitempty"`
 }
 
 func evalSince(window string, now time.Time) (int64, error) {
@@ -151,6 +152,7 @@ func (s *Server) superEval(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	s.addRuntime(&r, since)
+	r.Charts = s.buildEvalCharts(req.Context(), &r, since)
 	writeJSON(w, 200, r)
 }
 

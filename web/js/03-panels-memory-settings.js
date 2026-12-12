@@ -1,4 +1,4 @@
-  // ───────────────────────────── panel views (运行评测 / 长期记忆 / 定时任务 / 外部触发 / 设置)
+  // ───────────────────────────── panel views (运行监控 / 长期记忆 / 定时任务 / 外部触发 / 设置)
   let evalWindow = store.get("evalWindow", "24h"); // "24h" | "7d" | "all"
   if (!["24h", "7d", "all"].includes(evalWindow)) evalWindow = "24h";
   let panelSeq = 0, panelRead = null;
@@ -250,7 +250,7 @@
 
   const PANEL_META = {
     eval: {
-      name: "运行评测",
+      name: "运行监控",
       sub: "调度闭环健康与底层运行水位",
       tabs: null,
     },
@@ -896,6 +896,88 @@
   };
   const EVAL_WINDOWS = [["24h", "24h"], ["7d", "7d"], ["all", "全部"]];
 
+  function monFmtBytes(n) {
+    const v = Number(n) || 0;
+    if (v >= 1073741824) return (v / 1073741824).toFixed(2) + " GB";
+    if (v >= 1048576) return (v / 1048576).toFixed(1) + " MB";
+    if (v >= 1024) return (v / 1024).toFixed(1) + " KB";
+    return v + " B";
+  }
+  function monUptime(startedAt) {
+    if (!startedAt) return "";
+    const sec = Math.max(0, Math.floor((Date.now() - new Date(startedAt).getTime()) / 1000));
+    const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
+    if (d > 0) return `已运行 ${d}天 ${h}时`;
+    if (h > 0) return `已运行 ${h}时 ${m}分`;
+    return `已运行 ${Math.max(1, m)}分`;
+  }
+  function monRingSVG(pct, cls) {
+    const r = 15, c = 2 * Math.PI * r;
+    const clamped = pct == null ? 0 : Math.max(0, Math.min(100, Number(pct) || 0));
+    const dash = pct == null ? 0 : (c * clamped) / 100;
+    return `<svg class="mon-ring is-${cls || "nodata"}" viewBox="0 0 38 38" aria-hidden="true">
+      <circle class="mon-ring-bg" cx="19" cy="19" r="${r}"/>
+      <circle class="mon-ring-fg" cx="19" cy="19" r="${r}" stroke-dasharray="${dash.toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 19 19)"/>
+    </svg>`;
+  }
+  function monSparkSVG(vals, cls) {
+    const arr = (vals || []).map((v) => Math.max(0, Number(v) || 0));
+    const nonZero = arr.filter((v) => v > 0);
+    if (!arr.length || !nonZero.length) {
+      return `<svg class="mon-spark is-nodata" viewBox="0 0 80 26" aria-hidden="true"><line x1="2" y1="18" x2="78" y2="18" stroke="currentColor" stroke-width="1.4" stroke-dasharray="2 3" opacity=".35"/></svg>`;
+    }
+    const max = Math.max(...arr, 1);
+    const step = arr.length > 1 ? 74 / (arr.length - 1) : 0;
+    const pts = arr.map((v, i) => [3 + i * step, 23 - (v / max) * 19]);
+    const line = pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+    const area = `M3,24 ${pts.map(([x, y]) => `L${x.toFixed(1)},${y.toFixed(1)}`).join(" ")} L${pts[pts.length - 1][0].toFixed(1)},24 Z`;
+    const last = pts[pts.length - 1];
+    return `<svg class="mon-spark is-${cls || "ok"}" viewBox="0 0 80 26" aria-hidden="true">
+      <path class="mon-spark-area" d="${area}"/>
+      <polyline class="mon-spark-line" points="${line}" fill="none"/>
+      <circle class="mon-spark-dot" cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="2.2"/>
+    </svg>`;
+  }
+  function monTrendBarSVG(buckets) {
+    const list = Array.isArray(buckets) ? buckets : [];
+    const maxV = Math.max(...list.map((b) => Number(b.total) || 0), 0);
+    if (!list.length || maxV === 0) {
+      return `<div class="mon-chart-empty">当前窗口暂无任务趋势样本</div>`;
+    }
+    const W = 360, H = 108, padL = 24, padR = 8, padT = 10, padB = 22;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    const slotW = plotW / list.length;
+    const barW = Math.max(8, Math.min(24, slotW * 0.56));
+    const gridLines = [0, 0.5, 1].map((f) => {
+      const y = (padT + plotH * (1 - f)).toFixed(1);
+      const lbl = f === 0 ? "0" : String(Math.round(maxV * f));
+      return `<line class="mon-grid-line" x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}"/>
+        <text class="mon-axis-lbl" x="${padL - 4}" y="${Number(y) + 3}" text-anchor="end">${lbl}</text>`;
+    }).join("");
+    const bars = list.map((b, i) => {
+      const cx = padL + slotW * (i + 0.5);
+      const x = (cx - barW / 2).toFixed(1);
+      const comp = Number(b.completed) || 0, canc = Number(b.cancelled) || 0, fail = Number(b.failed) || 0;
+      const tot = Number(b.total) || 0;
+      const other = Math.max(0, tot - comp - canc - fail);
+      let curY = padT + plotH;
+      const segs = [
+        [comp + other, "is-ok"],
+        [canc, "is-muted"],
+        [fail, "is-err"],
+      ].map(([v, cls]) => {
+        if (!v) return "";
+        const h = Math.max(2, (v / maxV) * plotH);
+        curY -= h;
+        return `<rect class="mon-bar ${cls}" x="${x}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="2.5"/>`;
+      }).join("");
+      const showLbl = list.length <= 7 || i % 2 === 0 || i === list.length - 1;
+      const lbl = showLbl ? `<text class="mon-axis-lbl" x="${cx.toFixed(1)}" y="${H - 5}" text-anchor="middle">${esc(b.label || "")}</text>` : "";
+      return `<g><title>${esc(b.label || "")}：总 ${tot}（完成 ${comp} · 失败 ${fail} · 取消 ${canc}）</title>${segs}${lbl}</g>`;
+    }).join("");
+    return `<svg class="mon-bar-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="任务趋势柱状图">${gridLines}${bars}</svg>`;
+  }
+
   function evalHTML(r) {
     const ov = EVAL_OVERALL_META[r?.overall_status] || EVAL_OVERALL_META.idle;
     const win = ["24h", "7d", "all"].includes(r?.window) ? r.window : evalWindow;
@@ -903,6 +985,184 @@
     const activeSecs = sections.filter((s) => s && s.active);
     const inactiveSecs = sections.filter((s) => s && !s.active);
     const anomalies = Array.isArray(r?.anomalies) ? r.anomalies : [];
+    const metricMap = new Map();
+    let totalMetricCount = 0;
+    for (const sec of activeSecs) {
+      for (const m of (Array.isArray(sec.metrics) ? sec.metrics : [])) {
+        if (m?.id) metricMap.set(m.id, m);
+        totalMetricCount++;
+      }
+    }
+    const ch = r?.charts || null;
+
+    // 4 Executive KPI cards (with SVG Rings & Sparkline)
+    const mDisp = metricMap.get("dispatch_first_success");
+    const mResP95 = metricMap.get("result_delivery_p95_s");
+    const mFirstPass = metricMap.get("delivery_first_pass_pct");
+    const mWinOn = metricMap.get("win_online_pct");
+    const dispCls = !mDisp || mDisp.status === "nodata" ? "nodata" : mDisp.status;
+    const resCls = !mResP95 || mResP95.status === "nodata" ? "nodata" : mResP95.status;
+    const fpCls = !mFirstPass || mFirstPass.status === "nodata" ? "nodata" : mFirstPass.status;
+    const winCls = !mWinOn || mWinOn.status === "nodata" ? "nodata" : mWinOn.status;
+    const dispPct = mDisp && mDisp.status !== "nodata" ? mDisp.value : null;
+    const fpPct = mFirstPass && mFirstPass.status !== "nodata" ? mFirstPass.value : null;
+    const trendP95s = (ch?.trend || []).map((b) => (Number(b.p95_ms) || 0) / 1000);
+    const dbTotal = ch?.storage?.total_bytes ? monFmtBytes(ch.storage.total_bytes) : (mWinOn?.display || "—");
+    const dbSub = ch?.storage?.total_bytes
+      ? `WAL ${monFmtBytes(ch.storage.wal_bytes || 0)} · Win ${mWinOn && mWinOn.status !== "nodata" ? mWinOn.display : "—"}`
+      : `样本 ${mWinOn?.sample_count ?? 0}`;
+
+    const kpiHTML = activeSecs.length ? `<div class="mon-kpi-grid" aria-label="核心健康指标">
+      <article class="mon-kpi is-${dispCls}">
+        <div class="mon-kpi-body">
+          <span class="mon-kpi-lbl">派发一次成功率</span>
+          <div class="mon-kpi-val">${esc(dispPct == null ? "—" : `${dispPct.toFixed(1)}%`)}</div>
+          <span class="mon-kpi-sub">${esc(mDisp && mDisp.sample_count ? `样本 ${mDisp.sample_count} · 预期 ${mDisp.expected}` : "暂无样本")}</span>
+        </div>
+        ${monRingSVG(dispPct, dispCls)}
+      </article>
+      <article class="mon-kpi is-${resCls}">
+        <div class="mon-kpi-body">
+          <span class="mon-kpi-lbl">结果投递 P95</span>
+          <div class="mon-kpi-val">${esc(!mResP95 || mResP95.status === "nodata" ? "—" : mResP95.display)}</div>
+          <span class="mon-kpi-sub">${esc(mResP95 && mResP95.sample_count ? `样本 ${mResP95.sample_count} · 预期 <30s` : "暂无样本")}</span>
+        </div>
+        ${monSparkSVG(trendP95s, resCls)}
+      </article>
+      <article class="mon-kpi is-${fpCls}">
+        <div class="mon-kpi-body">
+          <span class="mon-kpi-lbl">首交验收通过率</span>
+          <div class="mon-kpi-val">${esc(fpPct == null ? "—" : `${fpPct.toFixed(1)}%`)}</div>
+          <span class="mon-kpi-sub">${esc(ch?.outcomes?.pending_review ? `待验 ${ch.outcomes.pending_review} 项 · 预期 ≥75%` : (mFirstPass && mFirstPass.sample_count ? `样本 ${mFirstPass.sample_count} · 预期 ≥75%` : "暂无样本"))}</span>
+        </div>
+        ${monRingSVG(fpPct, fpCls)}
+      </article>
+      <article class="mon-kpi is-${winCls}">
+        <div class="mon-kpi-body">
+          <span class="mon-kpi-lbl">${ch?.storage?.total_bytes ? "数据库与节点" : "Windows 在线率"}</span>
+          <div class="mon-kpi-val">${esc(dbTotal)}</div>
+          <span class="mon-kpi-sub">${esc(dbSub)}</span>
+        </div>
+        <div class="mon-kpi-badge is-${winCls}"><span class="eval-dot is-${winCls}"></span><span>${winCls === "ok" ? "在线" : (winCls === "nodata" ? "—" : "异常")}</span></div>
+      </article>
+    </div>` : "";
+
+    // Visual Panels (3 visual chart panels in a clean responsive grid)
+    let panelsHTML = "";
+    if (ch) {
+      // Zone 1: Outcomes stacked bar + Trend chart + Latency gauges
+      const oc = ch.outcomes || {};
+      const ocTotal = Math.max(0, Number(oc.total) || 0);
+      const ocSegs = [
+        ["已通过", oc.accepted || 0, "is-ok"],
+        ["待验收", oc.pending_review || 0, "is-sig"],
+        ["运行中", oc.running || 0, "is-run"],
+        ["已取消", oc.cancelled || 0, "is-muted"],
+        ["故障/中断", oc.failed || 0, "is-err"],
+      ];
+      const ocBar = ocTotal > 0
+        ? `<div class="mon-stack-bar" role="img" aria-label="任务结局分布">${ocSegs.filter(([, v]) => v > 0).map(([lbl, v, cls]) => `<span class="mon-stack-seg ${cls}" style="flex:${v}" title="${lbl} ${v} 项 (${((v * 100) / ocTotal).toFixed(1)}%)"></span>`).join("")}</div>
+           <div class="mon-legend">${ocSegs.filter(([, v]) => v > 0).map(([lbl, v, cls]) => `<span class="mon-leg-item"><i class="mon-leg-dot ${cls}"></i>${lbl} <b>${v}</b></span>`).join("")}</div>`
+        : `<div class="mon-chart-empty">当前窗口暂无任务样本</div>`;
+
+      const lat = ch.latency || {};
+      const latRows = [
+        ["首轮投递 P50", lat.dispatch_p50_s, 25, "s"],
+        ["首轮投递 P95", lat.dispatch_p95_s, 25, "s"],
+        ["结果唤醒 P50", lat.result_p50_s, 30, "s"],
+        ["结果唤醒 P95", lat.result_p95_s, 30, "s"],
+        ["SQLite 刷盘 P95", lat.sqlite_p95_ms, 20, "ms"],
+      ].map(([lbl, val, lim, unit]) => {
+        const has = val != null && !Number.isNaN(Number(val));
+        const pct = has ? Math.min(100, Math.max(4, (Number(val) / (lim * 1.25)) * 100)) : 0;
+        const cls = !has ? "is-nodata" : (Number(val) >= lim * 2 ? "is-err" : (Number(val) >= lim ? "is-warn" : "is-ok"));
+        const txt = has ? (unit === "ms" ? `${Number(val).toFixed(1)} ms` : `${Number(val).toFixed(2)} s`) : "—";
+        return `<div class="mon-meter-row">
+          <div class="mon-meter-head"><span>${lbl}</span><b class="${cls}">${txt}</b></div>
+          <div class="mon-meter-track"><span class="mon-meter-fill ${cls}" style="width:${pct.toFixed(1)}%"></span></div>
+        </div>`;
+      }).join("");
+
+      // Zone 2: Engines breakdown + Nodes health
+      const engines = Array.isArray(ch.engines) ? ch.engines : [];
+      const engHTML = engines.length ? engines.map((e) => {
+        const name = e.engine === "codex" ? "Codex" : (e.engine === "agy" ? "Antigravity" : "Pi");
+        const pct = e.success_pct != null ? Math.max(0, Math.min(100, Number(e.success_pct))) : null;
+        const cls = pct == null ? "is-nodata" : (pct >= 90 ? "is-ok" : (pct >= 75 ? "is-warn" : "is-err"));
+        const rateTxt = pct == null ? "—" : `${pct.toFixed(1)}%`;
+        const durTxt = e.timed_tasks ? `${Number(e.total_s || 0).toFixed(0)}s` : "—";
+        return `<div class="mon-eng-row">
+          <div class="mon-eng-head">
+            <span class="mon-eng-name">${name}</span>
+            <span class="mon-eng-meta">${e.tasks || 0} 任务 · 耗时 ${durTxt}</span>
+            <b class="mon-eng-rate ${cls}">${rateTxt}</b>
+          </div>
+          <div class="mon-meter-track"><span class="mon-meter-fill ${cls}" style="width:${(pct ?? 0).toFixed(1)}%"></span></div>
+        </div>`;
+      }).join("") : `<div class="mon-chart-empty">暂无引擎样本</div>`;
+
+      const nodes = Array.isArray(ch.nodes) ? ch.nodes : [];
+      const mTrunc = metricMap.get("engine_truncations");
+      const nodesHTML = nodes.map((n) => `<div class="mon-node-item">
+        <span class="eval-dot ${n.online ? "is-ok" : "is-crit"}"></span>
+        <b class="mon-node-name">${esc(n.name || "")}</b>
+        <span class="mon-node-os">${esc(n.os || "")}</span>
+        <span class="mon-node-stat">${n.local ? `SSE 活跃 ${ch.sse_active ?? 0}` : (n.online ? `在线 · 连接 ${n.connections} / 重连 ${n.reconnects}` : "当前离线")}</span>
+      </div>`).join("") + (mTrunc ? `<div class="mon-node-foot">事件截断：<b>${esc(mTrunc.display || "0")}</b> · 窗口 ${esc(win)}</div>` : "");
+
+      // Zone 3: Storage breakdown + SQLite pool health
+      const st = ch.storage || {};
+      const stTotal = Math.max(0, Number(st.total_bytes) || 0);
+      const stSegs = [
+        ["engine_events", st.engine_events_bytes || 0, "is-sig"],
+        ["entries", st.entries_bytes || 0, "is-ok"],
+        ["triggers", st.triggers_bytes || 0, "is-warn"],
+        ["其他表", st.other_bytes || 0, "is-muted"],
+      ];
+      const stBar = stTotal > 0
+        ? `<div class="mon-stack-bar" role="img" aria-label="数据库存储构成">${stSegs.filter(([, v]) => v > 0).map(([lbl, v, cls]) => `<span class="mon-stack-seg ${cls}" style="flex:${v}" title="${lbl}: ${monFmtBytes(v)} (${((v * 100) / stTotal).toFixed(1)}%)"></span>`).join("")}</div>
+           <div class="mon-legend">${stSegs.filter(([, v]) => v > 0).map(([lbl, v, cls]) => `<span class="mon-leg-item"><i class="mon-leg-dot ${cls}"></i>${lbl} <b>${monFmtBytes(v)}</b> (${((v * 100) / stTotal).toFixed(0)}%)</span>`).join("")}</div>`
+        : `<div class="mon-chart-empty">暂无存储统计</div>`;
+
+      const poolPills = `<div class="mon-pill-grid">
+        <div class="mon-mini-stat"><span>WAL 大小</span><b>${monFmtBytes(st.wal_bytes || 0)}</b></div>
+        <div class="mon-mini-stat"><span>锁等待</span><b class="${(st.wait_count || 0) > 0 ? "is-warn" : "is-ok"}">${st.wait_count ?? 0}</b></div>
+        <div class="mon-mini-stat"><span>忙错次数</span><b class="${(st.busy_count || 0) > 0 ? "is-err" : "is-ok"}">${st.busy_count ?? 0}</b></div>
+        <div class="mon-mini-stat"><span>最长事务</span><b>${Number(st.max_tx_ms || 0).toFixed(1)} ms</b></div>
+      </div>`;
+
+      panelsHTML = `<div class="mon-grid">
+        <section class="mon-panel mon-panel-wide">
+          <header class="mon-panel-head"><h3>交付与唤醒链路</h3><span class="mon-panel-sub">任务结局 · ${win === "24h" ? "每 2 小时" : "近 7 日"}趋势 · 延迟分布</span></header>
+          <div class="mon-split">
+            <div class="mon-col">
+              <div class="mon-sub-lbl">任务结局分布（共 ${ocTotal} 项）</div>
+              ${ocBar}
+              <div class="mon-sub-lbl" style="margin-top:12px">任务吞吐与故障趋势</div>
+              ${monTrendBarSVG(ch.trend)}
+            </div>
+            <div class="mon-col">
+              <div class="mon-sub-lbl">关键链路延迟</div>
+              <div class="mon-meters">${latRows}</div>
+            </div>
+          </div>
+        </section>
+        <section class="mon-panel">
+          <header class="mon-panel-head"><h3>节点与引擎健康</h3><span class="mon-panel-sub">引擎成功率 · 连通水位</span></header>
+          <div class="mon-sub-lbl">各引擎任务与成功率</div>
+          <div class="mon-eng-list">${engHTML}</div>
+          <div class="mon-sub-lbl" style="margin-top:12px">节点状态</div>
+          <div class="mon-node-list">${nodesHTML}</div>
+        </section>
+        <section class="mon-panel">
+          <header class="mon-panel-head"><h3>存储与底座水位</h3><span class="mon-panel-sub">herd.db ${stTotal ? monFmtBytes(stTotal) : "—"} · SQLite 连接池</span></header>
+          <div class="mon-sub-lbl">表容量占比</div>
+          ${stBar}
+          <div class="mon-sub-lbl" style="margin-top:12px">连接池与事务状态</div>
+          ${poolPills}
+        </section>
+      </div>`;
+    }
 
     const activeHTML = activeSecs.map((sec) => {
       const metrics = Array.isArray(sec.metrics) ? sec.metrics : [];
@@ -936,7 +1196,7 @@
 
     const anomHTML = anomalies.length ? `<section class="eval-anomalies" aria-label="异常摘要">
       <header class="eval-sec-head">
-        <h3>异常摘要</h3>
+        <h3>近期异常摘要</h3>
         <span class="eval-sec-cnt is-warn">${anomalies.length} 项</span>
       </header>
       <div class="eval-anom-list">
@@ -955,15 +1215,21 @@
       </div>
     </section>` : "";
 
+    const rawDetailsHTML = activeHTML
+      ? `<details class="mon-raw-details"><summary><span>查看全部细分指标与统计口径</span><span class="mon-raw-cnt">${totalMetricCount} 项</span></summary><div class="mon-raw-body">${activeHTML}</div></details>`
+      : readStateHTML("empty", "暂无监控数据");
+
     const futureHTML = inactiveSecs.length
       ? `<p class="eval-future">待后续阶段点亮：${inactiveSecs.map((s) => esc(s.label || "")).join(" · ")}</p>`
       : "";
+
+    const uptimeTxt = monUptime(r?.started_at);
 
     return `<div class="eval-page">
       <div class="eval-bar">
         <div class="eval-status-group">
           <span class="eval-overall is-${ov.cls}"><span class="eval-dot is-${ov.cls}"></span><span>${ov.label}</span></span>
-          ${r?.started_at ? `<span class="eval-time">Hub 启动 ${esc(fullTime(r.started_at))}</span>` : ""}
+          ${uptimeTxt ? `<span class="eval-time">${esc(uptimeTxt)}</span>` : ""}
           ${r?.generated_at ? `<span class="eval-time">更新于 ${esc(when(r.generated_at))}</span>` : ""}
         </div>
         <div class="eval-controls">
@@ -976,8 +1242,10 @@
           </button>
         </div>
       </div>
-      ${activeHTML || readStateHTML("empty", "暂无评估数据")}
+      ${kpiHTML}
+      ${panelsHTML}
       ${anomHTML}
+      ${rawDetailsHTML}
       ${futureHTML}
     </div>`;
   }

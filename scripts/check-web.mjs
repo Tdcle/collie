@@ -2119,12 +2119,12 @@ await runMobileFullscreenScaleTests();
 // 7. M1.3 Eval Health view (#/eval and #/trace redirect)
 {
   const html = fs.readFileSync("web/index.html", "utf8");
-  assert(html.includes('id="nav-eval" href="#/eval"') && html.includes("<span>运行评测</span>"), "Expected #nav-eval -> #/eval labeled 运行评测 in web/index.html");
+  assert(html.includes('id="nav-eval" href="#/eval"') && html.includes("<span>运行监控</span>"), "Expected #nav-eval -> #/eval labeled 运行监控 in web/index.html");
   assert(!html.includes("执行轨迹"), "Expected old 执行轨迹 label to be completely replaced in web/index.html");
 
   const evalView = runScenario(true, "#/trace");
   await new Promise((r) => setTimeout(r, 50));
-  assert.equal(evalView.getEl("#panel-name").textContent, "运行评测", "Expected #/trace to redirect to 运行评测");
+  assert.equal(evalView.getEl("#panel-name").textContent, "运行监控", "Expected #/trace to redirect to 运行监控");
   const evalHTML24 = evalView.getEl("#panel-body").innerHTML;
   assert(evalHTML24.includes("eval-overall is-warn") && evalHTML24.includes("<span>告警</span>"), "Expected overall health badge 告警 for warn status");
   assert(evalHTML24.includes("调度闭环健康") && evalHTML24.includes("底层运行水位"), "Expected active sections in #/eval");
