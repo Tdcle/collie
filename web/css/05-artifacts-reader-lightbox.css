@@ -228,15 +228,17 @@ body.reader-mode .app { grid-template-columns: minmax(0, 1fr) !important; }
 
 @media (max-width: 760px) {
   .mobile-only { display: inline-grid; }
-  .top-tools { gap: 2px; padding-left: 0; border-left: 0; }
-  .head-status { padding: 0 6px; }
-  .head-quota { padding: 0 6px; gap: 3px; }
+  .top-tools { gap: 2px; padding-left: 0; border-left: 0; flex-wrap: nowrap; align-items: center; }
+  .top-tools .icon-btn { width: 26px; height: 26px; border-radius: 7px; }
+  .top-tools .icon-btn svg { width: 15px; height: 15px; }
+  .head-status { height: 26px; padding: 0 6px; }
+  .head-quota { height: 26px; padding: 0 6px; gap: 3px; font-size: 11px; }
   .mobile-scale-btn {
-    width: 28px; height: 28px; padding: 0;
+    width: 26px; height: 26px; padding: 0; border-radius: 7px;
     font: 600 10.5px/1 var(--mono); font-variant-numeric: tabular-nums;
   }
   .mobile-scale-btn.is-scaled {
-    width: auto; min-width: 30px; padding: 0 5px;
+    width: auto; min-width: 28px; height: 26px; padding: 0 5px; border-radius: 7px;
     color: var(--signal); background: var(--signal-soft);
   }
   .mobile-scale-btn.open, .mobile-fs-btn.active {
@@ -306,16 +308,20 @@ body.reader-mode .app { grid-template-columns: minmax(0, 1fr) !important; }
   :root[data-mobile-scale][data-mobile-immersive="1"] #v-ext .d-head { padding: calc(4px * var(--ms)) calc(9px * var(--ms)); }
   :root[data-mobile-scale] #v-collie .d-name > span:first-child,
   :root[data-mobile-scale] .d-name { font-size: calc(15px * var(--ms)); }
-  :root[data-mobile-scale] #v-collie .router-pill { margin-top: calc(5px * var(--ms)); padding: calc(2.5px * var(--ms)) calc(7px * var(--ms)); font-size: calc(11px * var(--ms)); }
+  :root[data-mobile-scale] #v-collie .router-pill { height: calc(24px * var(--ms)); margin-top: calc(5px * var(--ms)); padding: 0 calc(7px * var(--ms)); font-size: calc(11px * var(--ms)); }
+  :root[data-mobile-scale] #v-collie .d-head > .back,
+  :root[data-mobile-scale] #detail .d-head > .back,
+  :root[data-mobile-scale] #v-ext .d-head > .back { width: calc(26px * var(--ms)); height: calc(26px * var(--ms)); }
   :root[data-mobile-scale] #v-collie .d-meta,
   :root[data-mobile-scale] #detail .d-meta,
   :root[data-mobile-scale] #v-ext .d-meta { margin-top: calc(5px * var(--ms)); font-size: calc(11.5px * var(--ms)); gap: calc(6px * var(--ms)); }
   :root[data-mobile-scale] .d-meta .status { font-size: calc(11.5px * var(--ms)); }
-  :root[data-mobile-scale] .top-tools .icon-btn { width: calc(28px * var(--ms)); height: calc(28px * var(--ms)); }
-  :root[data-mobile-scale] .top-tools .mobile-scale-btn.is-scaled { width: auto; min-width: calc(30px * var(--ms)); padding: 0 calc(5px * var(--ms)); font-size: calc(10.5px * var(--ms)); }
-  :root[data-mobile-scale] .top-tools .icon-btn svg { width: calc(16px * var(--ms)); height: calc(16px * var(--ms)); }
+  :root[data-mobile-scale] .top-tools .icon-btn { width: calc(26px * var(--ms)); height: calc(26px * var(--ms)); }
+  :root[data-mobile-scale] .top-tools .mobile-scale-btn.is-scaled { width: auto; min-width: calc(28px * var(--ms)); height: calc(26px * var(--ms)); padding: 0 calc(5px * var(--ms)); font-size: calc(10.5px * var(--ms)); }
+  :root[data-mobile-scale] .top-tools .icon-btn svg { width: calc(15px * var(--ms)); height: calc(15px * var(--ms)); }
   :root[data-mobile-scale] .head-status,
-  :root[data-mobile-scale] .head-quota { height: calc(27px * var(--ms)); padding: 0 calc(6px * var(--ms)); font-size: calc(11.5px * var(--ms)); }
+  :root[data-mobile-scale] .head-quota,
+  :root[data-mobile-scale] #v-collie .head-nb { height: calc(26px * var(--ms)); padding: 0 calc(6px * var(--ms)); font-size: calc(11px * var(--ms)); }
   :root[data-mobile-scale] .crew { padding: calc(5px * var(--ms)) calc(10px * var(--ms)); gap: calc(5px * var(--ms)); }
   :root[data-mobile-scale] .chip { padding: calc(4px * var(--ms)) calc(8px * var(--ms)); font-size: calc(11.5px * var(--ms)); }
 
@@ -413,18 +419,25 @@ body.reader-mode .app { grid-template-columns: minmax(0, 1fr) !important; }
 .large-table > summary { width: fit-content; display: flex; align-items: center; cursor: pointer; color: var(--fg-2); font-size: 13px; }
 .art-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* Text scale changes density, never the minimum touch target. */
+/* Keep touch comfort without inflating compact header/composer pills on mobile. */
 @media (max-width: 760px), (pointer: coarse) {
-  :root body :is(#notebook-btn, .nb-pop button, .nb-pop summary, .reply-opts button, .reply-inline button,
+  :root body :is(.nb-pop button, .nb-pop summary, .reply-opts button, .reply-inline button,
     .reply-receipt > summary, .pending-bar, .pending-bar button, .turn-proc > summary, .tool > summary,
-    .toolrun > summary, .large-table > summary, .art-btn, .ev-toggle, .ev-open, .msg-acts button,
-    .math-copy, .code-copy, .cbar button, .d-head .icon-btn, .router-pill, .ask-card button,
+    .toolrun > summary, .large-table > summary, .art-btn, .ask-card button,
     .fv-toolbar button, .fv-head button, .ilb-btn, .role-editor button, .pick-pop button) {
-    min-height: 40px; min-width: 40px;
+    min-height: 36px; min-width: 36px;
+  }
+  /* Expand invisible touch hit area on sleek mobile header/composer icon buttons without bloating visuals. */
+  .d-head .icon-btn, #v-collie .head-nb, #v-collie .router-pill, .cbar .icon-btn {
+    position: relative;
+  }
+  .d-head .icon-btn::after, .cbar .icon-btn::after {
+    content: ""; position: absolute; inset: -6px;
   }
   .turn-proc > summary { margin-inline: 0; }
   .pending-bar { height: auto; }
-  .reply-inline, .cbar, .fv-toolbar { min-width: 0; flex-wrap: wrap; }
+  .reply-inline, .fv-toolbar { min-width: 0; flex-wrap: wrap; }
+  .cbar { min-width: 0; flex-wrap: nowrap; }
   .reply-inline .ri-input { min-width: 0; }
   .art-main { min-width: 0; }
 }

@@ -513,27 +513,27 @@ dialog.sheet.launch-sheet { width: min(560px, 94vw); }
   /* Two-row mobile header: Row 1 = back + title + compact #top-tools; Row 2 = router-pill + .d-meta */
   #v-collie .d-head, #detail .d-head, #v-ext .d-head {
     display: flex; flex-wrap: wrap; align-items: center;
-    column-gap: 8px; row-gap: 0;
-    padding: 8px 12px 9px; min-height: 0;
+    column-gap: 6px; row-gap: 0;
+    padding: 6px 10px 7px; min-height: 0;
   }
-  #v-collie .d-head > .back, #detail .d-head > .back, #v-ext .d-head > .back { order: 1; flex: none; }
+  #v-collie .d-head > .back, #detail .d-head > .back, #v-ext .d-head > .back { order: 1; flex: none; width: 26px; height: 26px; }
   #v-collie .d-head > .d-title, #detail .d-head > .d-title, #v-ext .d-head > .d-title { display: contents; }
   #v-collie .d-name { display: contents; }
   #v-collie .d-name > span:first-child {
     order: 2; flex: 1 1 0; min-width: 0;
-    font-weight: 650; font-size: 15.5px; letter-spacing: -.015em;
+    font-weight: 650; font-size: 15px; letter-spacing: -.015em;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   #detail .d-name, #v-ext .d-name { order: 2; flex: 1 1 0; min-width: 0; overflow: hidden; }
   #v-collie .head-right, #detail .head-right, #v-ext .head-right { order: 3; flex: none; margin-left: auto; }
   #v-collie .d-head::after { content: ""; order: 3; flex: 0 0 100%; height: 0; }
   #v-collie .router-pill {
-    order: 4; flex: 0 1 auto; min-width: 0; max-width: 56%;
-    margin-top: 6px; padding: 3px 7px 3px 8px; font-size: 11px;
+    order: 4; flex: 0 1 auto; min-width: 0; max-width: 54%;
+    height: 24px; margin-top: 5px; padding: 0 7px 0 8px; font-size: 11px;
   }
   #v-collie .d-meta {
     order: 5; flex: 1 1 0; min-width: 0;
-    margin-top: 3px; gap: 8px; overflow: hidden;
+    margin-top: 5px; gap: 6px; overflow: hidden; align-items: center;
   }
   #v-collie #router-model { flex: 0 1 auto; min-width: 0; margin: 0; padding: 1px 4px; overflow: hidden; text-overflow: ellipsis; }
   #detail .d-meta, #v-ext .d-meta {
@@ -873,7 +873,7 @@ dialog.sheet.launch-sheet { width: min(560px, 94vw); }
 @media (max-width: 760px) {
   #v-collie .head-nb {
     order: 3; flex: none; margin-left: auto;
-    height: 28px; padding: 0 8px; gap: 4px; font-size: 11.5px;
+    height: 26px; padding: 0 7px; gap: 4px; font-size: 11px;
   }
   #v-collie .head-right { margin-left: 0; }
   .nb-backdrop {
