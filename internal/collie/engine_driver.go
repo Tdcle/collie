@@ -32,17 +32,18 @@ type Capabilities struct {
 }
 
 type OpenSpec struct {
-	Driver         string `json:"driver,omitempty"`
-	Mode           string `json:"mode,omitempty"`
-	ApprovalPolicy string `json:"approvalPolicy,omitempty"`
-	Sandbox        string `json:"sandbox,omitempty"`
-	WorkerID       string `json:"workerId"`
-	HandleID       string `json:"handleId"`
-	Epoch          uint64 `json:"epoch"`
-	ThreadID       string `json:"threadId,omitempty"` // Empty starts a new thread.
-	Cwd            string `json:"cwd,omitempty"`
-	Model          string `json:"model,omitempty"`
-	Effort         string `json:"effort,omitempty"`
+	Identity       *dispatchIdentity `json:"identity,omitempty"`
+	Driver         string            `json:"driver,omitempty"`
+	Mode           string            `json:"mode,omitempty"`
+	ApprovalPolicy string            `json:"approvalPolicy,omitempty"`
+	Sandbox        string            `json:"sandbox,omitempty"`
+	WorkerID       string            `json:"workerId"`
+	HandleID       string            `json:"handleId"`
+	Epoch          uint64            `json:"epoch"`
+	ThreadID       string            `json:"threadId,omitempty"` // Empty starts a new thread.
+	Cwd            string            `json:"cwd,omitempty"`
+	Model          string            `json:"model,omitempty"`
+	Effort         string            `json:"effort,omitempty"`
 }
 
 type SessionRef struct {

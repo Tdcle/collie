@@ -14,6 +14,9 @@ func (sp *Super) workerMemoryBinding(w *Worker) (ProjectBinding, error) {
 		return ProjectBinding{}, nil
 	}
 	q := ProjectBindingQuery{TaskID: w.TaskID, Session: w.Session, Kind: w.Kind, Machine: w.Machine, Cwd: w.Cwd, Alias: baseOfPath(w.Cwd)}
+	if w.Identity != nil {
+		q.ProjectID = w.Identity.ProjectID
+	}
 	b, err := sp.s.ResolveProjectBinding(q)
 	if err != nil || b.ProjectID == "" {
 		return b, err

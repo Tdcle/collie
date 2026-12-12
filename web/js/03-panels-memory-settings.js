@@ -2325,7 +2325,7 @@
       return "Hub";
     }
     const found = (state.machines || []).find((m) => m && !m.local && !m.hub && m.id === id);
-    if (found?.name) return found.name;
+    if (found?.name) return found.name + (found.online === false ? "（离线）" : "");
     if (id === "wlc") return "Win";
     return id;
   }
@@ -2386,7 +2386,17 @@
     const info = await modelsFor(kShort, apiMachine);
     if (seq !== modelSel._loadSeq) return;
     const { model: want, effort: wantEff } = modelChoice(info, savedModel, savedEffort);
-    effSel.dataset.value = wantEff || (savedEffort && !(info.models || []).length ? savedEffort : "");
+    effSel.dataset.value = wantEff || savedEffort || "";
+    const notice = $('[data-role-probe]', form);
+    const target = (state.machines || []).find(m => apiMachine ? m.id === apiMachine : m.local);
+    const known = (info.models || []).length > 0;
+    const missing = known && want && !info.models.some(m => m.id === want);
+    if (notice) {
+      notice.textContent = target?.online === false ? "指定机器离线，保留原选择，派发前请检查连接。"
+        : !known ? "暂未取得模型能力，保留原选择。"
+        : missing || (savedEffort && !wantEff) ? "当前机器未确认支持所选模型或强度，请手动核对。"
+        : machineSel?.value ? "按指定机器和引擎派发。" : "候选模型来自 " + (target?.name || "Hub") + "，派发时以项目所在机器为准。";
+    }
     const list = [...(info.models || [])];
     if (want && !list.some((m) => m.id === want)) list.unshift({ id: want });
     const sub = (m) => [m.label && m.label !== m.id ? m.id : "", m.note && m.note !== m.id && !(m.label && m.note.startsWith(m.label)) ? m.note : ""].filter(Boolean).join(" · ");
@@ -2397,7 +2407,7 @@
     const fillEffort = () => {
       const effs = [...effortsFor(info, modelSel.value)];
       const cur = effSel.dataset.value ?? effSel.value;
-      if (cur && !effs.includes(cur) && !(info.models || []).length) effs.unshift(cur);
+      if (cur && !effs.includes(cur) && effSel.dataset.value) effs.unshift(cur);
       const defE = effs.includes(info.default_effort) ? info.default_effort : "";
       effSel.innerHTML = `<option value="" data-sub="${esc(defE ? "默认 " + (EFFORT_LABEL[defE] || defE) : "继承引擎默认设置")}">继承默认${defE ? "（" + esc(EFFORT_LABEL[defE] || defE) + "）" : ""}</option>`
         + effs.map((e) => `<option value="${esc(e)}" data-sub="${esc(e)}" ${e === cur ? "selected" : ""}>${esc(EFFORT_LABEL[e] || e)}</option>`).join("");
@@ -2459,6 +2469,7 @@
         <label>模型<select name="role_model" data-title="模型" data-value="${esc(d.model || "")}"><option value="${esc(d.model || "")}" selected>${esc(d.model || "继承默认")}</option></select></label>
         <label>思考强度<select name="role_effort" data-title="思考强度" data-value="${esc(d.effort || "")}"><option value="${esc(d.effort || "")}" selected>${esc(EFFORT_LABEL[d.effort] || d.effort || "继承默认")}</option></select></label>
       </div>
+      <p class="muted" data-role-probe aria-live="polite"></p>
       <p class="role-form-err" id="role-form-err" role="alert" ${ed.error ? "" : "hidden"}>${esc(ed.error || "")}</p>
       <div class="role-editor-foot">
         <button type="button" class="btn small ghost" data-role-cancel ${ed.saving ? "disabled" : ""}>取消</button>
@@ -2524,10 +2535,7 @@
       machine = form.worker_machine.value;
     } else if (who === "router") {
       machine = form.router_machine ? form.router_machine.value : "";
-      if (!machine) {
-        const ms = runnableMachines();
-        machine = ms.find((m) => !m.agents || m.agents.includes(kShort))?.id || ms[0]?.id || "";
-      }
+      if (machine === "hub") machine = "";
     }
     const savedModel = modelSel.dataset.value ?? modelSel.value, savedEffort = effSel.dataset.value ?? effSel.value;
     const seq = modelSel._loadSeq = (modelSel._loadSeq || 0) + 1;
@@ -2612,7 +2620,7 @@
           <div class="set-head-txt"><h4>Collie 协调大脑</h4><p>负责与你对话、理解意图、跨机拆解任务与汇总回报。手册与记忆保存在 <code>${esc(tilde(r.router_dir))}</code>，运行在其他电脑上时自动双向同步。</p></div>
         </header>
         <div class="set-grid ${showRM ? "" : "three"}">
-          ${showRM ? `<label>运行电脑<select name="router_machine" data-title="Collie 自己运行在哪台电脑"><option value="" data-sub="优先选装了对应 agent 的在线电脑" ${!(s.router_machine || "") ? "selected" : ""}>自动选择</option>${rMachines.map((m) => `<option value="${esc(m.id)}" data-os="${osKey(m.os)}" ${m.id === (s.router_machine || "") ? "selected" : ""}>${esc(m.name)}${m.local ? "（hub）" : m.online ? "" : "（离线）"}</option>`).join("")}</select></label>` : ""}
+          ${showRM ? `<label>运行电脑<select name="router_machine" data-title="Collie 自己运行在哪台电脑"><option value="" data-sub="主脑机器和模型仅由你手动切换" ${!(s.router_machine || "") ? "selected" : ""}>Hub（本机）</option>${rMachines.map((m) => `<option value="${esc(m.id)}" data-os="${osKey(m.os)}" ${m.id === (s.router_machine || "") ? "selected" : ""}>${esc(m.name)}${m.local ? "（hub）" : m.online ? "" : "（离线）"}</option>`).join("")}</select></label>` : ""}
           <label>Agent<select name="router_kind" data-title="Collie 自己用的 agent">${kindOpts(s.router_kind)}</select></label>
           ${modelPick("router", s.router_model, s.router_effort)}
         </div>

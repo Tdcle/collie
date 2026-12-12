@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS node_attempt_ops (
 );`
 
 type attemptCommand struct {
+	Identity                               *dispatchIdentity `json:"identity,omitempty"`
 	TaskID, AttemptID, Engine, Name, Cwd   string
 	Args                                   []string
 	Pane, Workspace, Session, Resume, Text string
@@ -140,6 +141,22 @@ func (s *Server) executeAttempt(ctx context.Context, db *sql.DB, machine, id, op
 	var err error
 	switch op {
 	case "start":
+		if cmd.Identity != nil {
+			var model, effort string
+			for i, arg := range cmd.Args {
+				if i+1 < len(cmd.Args) {
+					switch arg {
+					case "--model":
+						model = cmd.Args[i+1]
+					case "--effort":
+						effort = cmd.Args[i+1]
+					}
+				}
+			}
+			if err = s.verifyDispatch(ctx, cmd.Identity, cmd.Cwd, cmd.Engine, model, effort); err != nil {
+				break
+			}
+		}
 		anchor := startAgentAnchor{paneID: cmd.Pane, wsID: cmd.Workspace, sessionID: cmd.Session}
 		anchor.onCreated = func(pane, ws string) error {
 			provisional := v

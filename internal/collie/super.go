@@ -2049,6 +2049,10 @@ func (sp *Super) Show(id string) (string, bool) {
 	}
 	if w, err := sp.lookupWorkerLocked(id); err == nil && w != nil {
 		fmt.Fprintf(&b, "worker %s (%s)\nstatus: %s  thread: %s  pane: %s  cwd: %s\ncreated: %s by %s\n", w.Name, w.Kind, w.Status, w.Thread, w.PaneID, w.Cwd, w.CreatedAt.Format("01-02 15:04"), w.CreatedBy)
+		if w.Identity != nil {
+			raw, _ := json.Marshal(w.Identity)
+			fmt.Fprintf(&b, "identity: %s\n", raw)
+		}
 		fmt.Fprintf(&b, "\ntask:\n%s\n", w.Task)
 		if w.LastReport != "" {
 			fmt.Fprintf(&b, "\nlast report (%s):\n%s\n", w.ReportAt.Format("01-02 15:04"), w.LastReport)
@@ -2175,7 +2179,7 @@ func (sp *Super) List() string {
 			if pk == "" {
 				pk = "default"
 			}
-			fmt.Fprintf(&b, "  %-22q machine=%s (%s, %s)  kind=%s  cwd=%s\n", p.Name, mid, mName, mState, pk, p.Cwd)
+			fmt.Fprintf(&b, "  %-22q machine=%s (%s, %s)  kind=%s  cwd=%s  project_id=%s\n", p.Name, mid, mName, mState, pk, p.Cwd, p.ID)
 		}
 	}
 	b.WriteString("roles:\n")
@@ -2185,7 +2189,7 @@ func (sp *Super) List() string {
 	for _, r := range sp.st.Settings.Roles {
 		fmt.Fprintf(&b, "  %q ", r.Name)
 		r.writeDetails(&b)
-		b.WriteByte('\n')
+		fmt.Fprintf(&b, " --profile-version %s\n", profileVersion(r))
 	}
 	b.WriteString("workers:\n")
 	names := make([]string, 0, len(sp.st.Workers))

@@ -301,6 +301,8 @@ func cliSpawn(args []string) error {
 	reviewOf := fs.String("review-of", "", "original task to review independently")
 	var criteria multiFlag
 	fs.Var(&criteria, "criterion", "acceptance criterion as ID=check (repeatable)")
+	fs.String("project-id", "", "pin project, machine and working directory")
+	fs.String("profile-version", "", "require this role profile revision")
 	fs.String("role", "", "worker role profile (see collie list)")
 	fs.String("kind", "", "claude | codex | antigravity | pi (default from settings)")
 	cwd := fs.String("cwd", "", "working directory (default from settings)")
@@ -338,6 +340,8 @@ func cliSpawn(args []string) error {
 	}
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case "project-id", "profile-version":
+			body[strings.ReplaceAll(f.Name, "-", "_")] = f.Value.String()
 		case "role", "kind", "model", "effort":
 			body[f.Name] = f.Value.String()
 		}
@@ -351,6 +355,16 @@ func cliSpawn(args []string) error {
 			body["thread"] = *thread
 		}
 	})
+	if body["project_id"] != nil || body["profile_version"] != nil {
+		raw, e := cliCall("GET", "/api/super/list?capabilities=1", nil)
+		if e != nil {
+			return e
+		}
+		var caps []string
+		if json.Unmarshal(raw, &caps) != nil || !contains(caps, identityCap) {
+			return errors.New("Hub does not support project/profile pinning; specify machine, cwd and model explicitly")
+		}
+	}
 	b, err := cliCall("POST", "/api/super/spawn", body)
 	if err == nil {
 		printResult(b)

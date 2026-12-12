@@ -64,7 +64,7 @@ func engineDriverName(kind string) string {
 	return ""
 }
 func (s *Server) engineCapabilities() []string {
-	caps := []string{treeCap}
+	caps := []string{treeCap, identityCap}
 	if s.engines != nil {
 		caps = append(caps, receiptCap, batchCap)
 		for _, kind := range []string{"codex", "agy", "pi"} {
@@ -152,7 +152,11 @@ func (s *Server) engineOp(ctx context.Context, op string, q url.Values, body jso
 	var err error
 	if op == "open" {
 		var spec OpenSpec
-		if err = json.Unmarshal(body, &spec); err == nil {
+		if err = json.Unmarshal(body, &spec); err == nil && spec.Identity != nil {
+			kind := map[string]string{appDriver: "codex", acpDriver: "agy", piDriver: "pi"}[spec.Driver]
+			err = s.verifyDispatch(ctx, spec.Identity, spec.Cwd, kind, spec.Model, spec.Effort)
+		}
+		if err == nil {
 			_, value, err = s.engines.open(ctx, spec, func(ref SessionRef) error {
 				claimed = ref
 				if e := s.updateEngineReceipt(q.Get("opID"), ref, 0, []byte("{}"), "claimed"); e != nil {

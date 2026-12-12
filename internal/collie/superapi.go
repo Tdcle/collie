@@ -423,7 +423,7 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 			if mid == "" {
 				mid = "hub"
 			}
-			line := fmt.Sprintf("- %q: machine=%s (%s, %s), cwd=%q", p.Name, mid, mName, mState, p.Cwd)
+			line := fmt.Sprintf("- %q: machine=%s (%s, %s), cwd=%q --project-id %s", p.Name, mid, mName, mState, p.Cwd, p.ID)
 			if p.Kind != "" {
 				line += ", default_agent=" + p.Kind
 			}
@@ -536,6 +536,8 @@ func (st Settings) lookupRole(name string) (RoleProfile, error) {
 
 func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 	var body struct {
+		ProjectID      string                `json:"project_id,omitempty"`
+		ProfileVersion string                `json:"profile_version,omitempty"`
 		Role           *string               `json:"role,omitempty"`
 		Kind           *string               `json:"kind"`
 		Cwd            string                `json:"cwd"`
@@ -564,7 +566,20 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 			s.sup.spawnMu.Unlock()
 		}
 	}()
-	id := spawnIdentity{RequestID: body.RequestID, TaskID: body.TaskID, ReviewOfTaskID: body.ReviewOfTaskID, Acceptance: body.Acceptance}
+	sources := map[string]string{"kind": "settings", "machine": "auto", "cwd": "settings", "model": "engine", "effort": "engine"}
+	for k, v := range map[string]*string{"machine": body.Machine, "model": body.Model, "effort": body.Effort, "kind": body.Kind} {
+		if v != nil {
+			sources[k] = "explicit"
+		}
+	}
+	if body.Cwd != "" {
+		sources["cwd"] = "explicit"
+	}
+	if body.ProjectID != "" {
+		sources["project"] = "explicit"
+	}
+	frozen := &dispatchIdentity{Sources: sources}
+	id := spawnIdentity{Identity: frozen, RequestID: body.RequestID, TaskID: body.TaskID, ReviewOfTaskID: body.ReviewOfTaskID, Acceptance: body.Acceptance}
 	if id.RequestID == "" {
 		id.RequestID = uuid4()
 	}
@@ -575,13 +590,14 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 	id.RequestID = caller + "/" + id.RequestID
 	if body.RequestID != "" {
 		// Preserve receipt hashes issued before roles distinguished omitted flags.
+		hashBody := body
 		if body.Role == nil {
 			empty := ""
-			body.Kind = cmp.Or(body.Kind, &empty)
-			body.Model = cmp.Or(body.Model, &empty)
-			body.Effort = cmp.Or(body.Effort, &empty)
+			hashBody.Kind = cmp.Or(body.Kind, &empty)
+			hashBody.Model = cmp.Or(body.Model, &empty)
+			hashBody.Effort = cmp.Or(body.Effort, &empty)
 		}
-		raw, _ := json.Marshal(body)
+		raw, _ := json.Marshal(hashBody)
 		id.Hash = hashToken(string(raw))
 		if handled := s.spawnReplay(w, id); handled {
 			return
@@ -589,6 +605,10 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 	}
 	settings := s.sup.settings()
 	var role RoleProfile
+	if body.Role == nil && body.ProfileVersion != "" {
+		runtimeHTTPError(w, errors.New("profile version requires --role"))
+		return
+	}
 	if body.Role != nil {
 		var err error
 		role, err = settings.lookupRole(*body.Role)
@@ -597,12 +617,46 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		id.Role = role.Name
-		role.Model = firstNonEmpty(role.Model, settings.WorkerModel)
-		role.Effort = firstNonEmpty(role.Effort, settings.WorkerEffort)
+		frozen.Profile, frozen.ProfileVersion = role.Name, profileVersion(role)
+		if body.ProfileVersion != "" && body.ProfileVersion != frozen.ProfileVersion {
+			runtimeHTTPError(w, errors.New("role profile changed, refresh collie list"))
+			return
+		}
+		if body.Kind == nil {
+			sources["kind"] = "profile"
+		}
 	}
 	kind := spawnValue(body.Kind, role.Kind)
+	if role.Kind != "" && kinds[kind] != kinds[role.Kind] {
+		role.Model, role.Effort = "", ""
+	}
+	for k, v := range map[string]string{"model": role.Model, "effort": role.Effort} {
+		if sources[k] == "explicit" {
+			continue
+		}
+		if v != "" {
+			sources[k] = "profile"
+		} else if kinds[kind] == kinds[settings.WorkerKind] || kind == "" {
+			if k == "model" && settings.WorkerModel != "" {
+				role.Model = settings.WorkerModel
+				sources[k] = "settings"
+			}
+			if k == "effort" && settings.WorkerEffort != "" {
+				role.Effort = settings.WorkerEffort
+				sources[k] = "settings"
+			}
+		}
+	}
 	model := spawnValue(body.Model, role.Model)
 	effort := spawnValue(body.Effort, role.Effort)
+	if id.Role == "" {
+		if body.Model == nil {
+			model = ""
+		}
+		if body.Effort == nil {
+			effort = ""
+		}
+	}
 	session := ""
 	if nativeKind, sessionID, m := nativeResumeTarget(body.Resume); nativeKind != "" {
 		session = sessionID
@@ -627,8 +681,10 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// Its own computer, directory and agent: that is where the conversation is.
-		if id.Role != "" && ((kind != "" && kinds[kind] != kinds[old.Kind]) || (body.Machine != nil && s.machineByName(*body.Machine) != old.Machine)) {
-			runtimeHTTPError(w, fmt.Errorf("resuming %s requires kind %s on machine %s", old.Name, old.Kind, firstNonEmpty(old.Machine, "hub")))
+		if kind != "" && kinds[kind] != kinds[old.Kind] ||
+			body.Machine != nil && *body.Machine != "auto" && s.machineByName(*body.Machine) != old.Machine ||
+			body.Cwd != "" && body.Cwd != old.Cwd {
+			runtimeHTTPError(w, fmt.Errorf("resuming %s requires kind %s on machine %s in %s", old.Name, old.Kind, firstNonEmpty(old.Machine, "hub"), old.Cwd))
 			return
 		}
 		kind, body.Cwd, session = old.Kind, old.Cwd, old.Session
@@ -637,7 +693,8 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		if body.Name == "" && !old.historicalPTY {
 			body.Name = old.Name
 		}
-		if id.Role == "" && model == "" && effort == "" {
+		if id.Role == "" && body.Model == nil && body.Effort == nil {
+			sources["model"], sources["effort"] = "resume", "resume"
 			model, effort = old.Model, old.Effort
 		}
 		if body.Thread == "" {
@@ -673,15 +730,43 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 	}
 	machine := settings.WorkerMachine
 	explicitMachine := false
-	if body.Machine == nil {
-		project, err := s.spawnProjectMachine(firstNonEmpty(body.ReviewOfTaskID, body.TaskID), body.Cwd, body.Task)
-		if err != nil {
-			runtimeHTTPError(w, err)
+	if session != "" {
+		if role.Machine != "" && sources["machine"] != "explicit" && s.machineByName(role.Machine) != *body.Machine {
+			runtimeHTTPError(w, errors.New("profile machine conflicts with resume target"))
 			return
 		}
-		if target := firstNonEmpty(project, role.Machine); target != "" {
+		for _, k := range []string{"machine", "cwd", "kind"} {
+			if sources[k] != "explicit" {
+				sources[k] = "resume"
+			}
+		}
+	}
+	project, err := s.dispatchProject(firstNonEmpty(body.ReviewOfTaskID, body.TaskID), body.ProjectID, body.Cwd, body.Task, body.Machine)
+	if err != nil {
+		runtimeHTTPError(w, err)
+		return
+	}
+	if project != nil {
+		frozen.ProjectID = project.ID
+		if sources["project"] == "" {
+			sources["project"] = "binding"
+		}
+		target := firstNonEmpty(project.Machine, "hub")
+		if body.Machine == nil || *body.Machine == "auto" {
+			if role.Machine != "" && role.Machine != target && body.Machine == nil {
+				runtimeHTTPError(w, fmt.Errorf("project %s requires %s, profile pins %s; select --machine explicitly", project.ID, target, role.Machine))
+				return
+			}
+			sources["machine"] = "project"
 			body.Machine = &target
 		}
+		if body.Cwd == "" {
+			body.Cwd = project.Cwd
+			sources["cwd"] = "project"
+		}
+	} else if body.Machine == nil && role.Machine != "" {
+		body.Machine = &role.Machine
+		sources["machine"] = "profile"
 	}
 	if session != "" {
 		machine = *body.Machine // an id already
@@ -739,7 +824,7 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 			}
 		}(wk.Name, wk.Thread, structuredDriver(wk.Driver))
 	}
-	res := map[string]any{"task_id": wk.TaskID, "attempt_id": wk.AttemptID, "worker": wk.Name, "kind": wk.Kind, "status": status, "thread": wk.Thread,
+	res := map[string]any{"identity": wk.Identity, "task_id": wk.TaskID, "attempt_id": wk.AttemptID, "worker": wk.Name, "kind": wk.Kind, "status": status, "thread": wk.Thread,
 		"note": "worker launch requested; task delivery is pending. Report progress after the worker responds. A disconnect or launch failure will be reported to this thread"}
 	writeJSON(w, 202, res)
 }
@@ -1318,6 +1403,10 @@ func (s *Server) superShow(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) superList(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("capabilities") == "1" {
+		writeJSON(w, 200, []string{identityCap})
+		return
+	}
 	s.sup.noteRouterStep("正在查看在线电脑与会话状态…")
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	io.WriteString(w, s.sup.List())
@@ -1763,6 +1852,15 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	if err := normalizeRoles(body.Settings.Roles); err != nil {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
+	}
+	for _, profile := range body.Settings.Roles {
+		if profile.Machine == "" || profile.Machine == "hub" || profile.Machine == "wlc" {
+			continue
+		}
+		if !slices.ContainsFunc(s.allMachines(), func(m Machine) bool { return m.ID == profile.Machine }) {
+			runtimeHTTPError(w, fmt.Errorf("unknown role machine %q", profile.Machine))
+			return
+		}
 	}
 	base := body.Settings.Settings
 	if base != nil {

@@ -43,6 +43,7 @@ type Thread struct {
 }
 
 type Worker struct {
+	Identity *dispatchIdentity `json:"identity,omitempty"`
 	pollDue     time.Time
 	pollDelay   time.Duration
 	pollVersion uint64
@@ -204,8 +205,8 @@ func normalizeRoles(roles []RoleProfile) error {
 			return fmt.Errorf("role %q: kind must be codex, agy or pi", r.Name)
 		}
 		r.Machine = strings.TrimSpace(r.Machine)
-		if r.Machine != "" && r.Machine != "wlc" && r.Machine != "hub" {
-			return fmt.Errorf("role %q: machine must be empty, wlc or hub", r.Name)
+		if r.Machine!="" && !receiptID.MatchString(r.Machine) {
+			return fmt.Errorf("role %q: invalid machine ID", r.Name)
 		}
 		r.Note = strings.TrimSpace(r.Note)
 		r.Model, r.Effort = strings.TrimSpace(r.Model), strings.TrimSpace(r.Effort)

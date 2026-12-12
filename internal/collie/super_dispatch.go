@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"math"
+
 	"regexp"
 	"slices"
 	"strings"
@@ -13,53 +13,6 @@ import (
 )
 
 var workerNameRe = regexp.MustCompile(`[^a-z0-9_-]+`)
-
-func (s *Server) spawnProjectMachine(taskID, cwd, brief string) (string, error) {
-	projects := s.snapshotProjects()
-	if taskID != "" && len(projects) > 0 {
-		task, err := s.sup.ledger.GetTask(taskID)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return "", err
-		}
-		if err == nil {
-			for _, p := range projects {
-				if p.ID == task.ProjectID {
-					return firstNonEmpty(p.Machine, "hub"), nil
-				}
-			}
-		}
-	}
-	var matches []*Project
-	if cwd != "" && len(projects) > 0 {
-		machines := map[string]Machine{}
-		for _, m := range s.allMachines() {
-			machines[m.ID] = m
-		}
-		nearest := math.MaxInt
-		for _, p := range projects {
-			n := p.rootDistance(cwd, machines[p.Machine])
-			if n == math.MaxInt || n > nearest {
-				continue
-			}
-			if n < nearest {
-				nearest, matches = n, nil
-			}
-			matches = append(matches, p)
-		}
-	}
-	if len(matches) == 0 {
-		matches = matchProjectsInText(projects, brief)
-	}
-	var machine string
-	for _, p := range matches {
-		m := firstNonEmpty(p.Machine, "hub")
-		if machine != "" && machine != m {
-			return "", nil
-		}
-		machine = m
-	}
-	return machine, nil
-}
 
 func (sp *Super) resumeFrom(name string) (*Worker, error) {
 	sp.mu.Lock()
@@ -248,6 +201,7 @@ func (sp *Super) Spawn(kind, cwd, task, thread, name, by, machine, model, effort
 }
 
 type spawnIdentity struct {
+	Identity                          *dispatchIdentity
 	Role                              string
 	RequestID, TaskID, Hash           string
 	ReviewOfTaskID, PreviousAttemptID string
@@ -281,6 +235,10 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		}
 	}
 	origKind := kind
+	autoKind := !isExplicit && origKind == "" && model == "" && effort == "" && id.Role == "" && id.PreviousAttemptID == "" && resume == ""
+	if !autoKind && kind == "" {
+		kind = sp.settings().WorkerKind
+	}
 	if !isExplicit && resume == "" {
 		autoM, autoK := sp.resolveAutoWorkerTarget(kind)
 		machine = autoM
@@ -318,7 +276,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	}
 	if have != nil && !slices.Contains(have, kinds[kind]) {
 		// If kind wasn't explicitly specified, fall back to an installed healthy agent on m.
-		if origKind == "" {
+		if autoKind {
 			if alt := sp.healthyFallbackKindOn(m, kind); alt != "" {
 				kind, model, effort = alt, "", ""
 			}
@@ -335,11 +293,11 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	var quotaRerouteNote string
 	if resume == "" && sp.s != nil {
 		if bad, why := sp.s.isAgentUnusableForDispatch(m.ID, kinds[kind]); bad {
-			if alt := sp.healthyFallbackKindOn(m, kind); alt != "" && id.PreviousAttemptID == "" && id.Role == "" {
+			if alt := sp.healthyFallbackKindOn(m, kind); alt != "" && autoKind {
 				oldKind := kind
 				kind, model, effort = alt, "", ""
 				quotaRerouteNote = fmt.Sprintf("%s 上的 %s 当前不可用（%s），已自动改派给额度正常的 %s", firstNonEmpty(m.Name, "本机"), oldKind, why, alt)
-			} else if origKind != "" {
+			} else {
 				sp.mu.Unlock()
 				return nil, nil, fmt.Errorf("%s on %s is currently unavailable (%s); recharge/sign in or pick another computer", kind, firstNonEmpty(m.Name, "hub"), why)
 			}
@@ -401,6 +359,28 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	spawnedFresh := resume == "" || (sp.s != nil && sp.s.isCollieWorkerSession(kind, m.ID, resume, ""))
 	w := &Worker{Name: name, Kind: kind, Model: model, Effort: effort, Machine: m.ID, Cwd: dir, Task: task, Thread: thread, CreatedBy: by, CreatedAt: time.Now(), Status: "waiting", FirstTurn: "queued", SpawnedFresh: spawnedFresh, Session: resume}
 	w.Role = id.Role
+	if id.Identity == nil {
+		id.Identity = &dispatchIdentity{Sources: map[string]string{"target": "internal"}}
+	}
+	identity := id.Identity
+	identity.Machine, identity.Cwd = firstNonEmpty(m.ID, "hub"), dir
+	if kinds[kind] != kinds[sp.st.Settings.WorkerKind] {
+		for _, key := range []string{"model", "effort"} {
+			if identity.Sources[key] == "settings" {
+				identity.Sources[key] = "engine"
+			}
+		}
+	}
+	if id.Identity.ProjectID == "" && id.TaskID != "" {
+		if task, e := sp.ledger.GetTask(id.TaskID); e == nil {
+			identity.ProjectID = task.ProjectID
+		}
+	}
+	w.Identity = identity
+	var wire *dispatchIdentity
+	if m.Local || slices.Contains(m.EngineCaps, identityCap) {
+		wire = identity
+	}
 	// Only a single human source can establish an unambiguous dispatch origin.
 	if by == routerName {
 		batch := append(append([]*Trigger(nil), sp.lastRouter...), sp.routerDelivering...)
@@ -409,10 +389,10 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		}
 	}
 	if id.Role == "" && kinds[kind] == kinds[sp.st.Settings.WorkerKind] {
-		if model == "" {
+		if model == "" && identity.Sources["model"] != "explicit" {
 			model = sp.st.Settings.WorkerModel
 		}
-		if effort == "" {
+		if effort == "" && identity.Sources["effort"] != "explicit" {
 			effort = sp.st.Settings.WorkerEffort
 		}
 	}
@@ -448,7 +428,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 			return nil, nil, fmt.Errorf("%s cannot map extraArgs %q", driver, extraArgs)
 		}
 		w.Driver = driver
-		w.EngineOpen = &OpenSpec{
+		w.EngineOpen = &OpenSpec{Identity: wire,
 			Driver: driver, Mode: mode, WorkerID: name, ThreadID: resume, Cwd: dir, Model: model, Effort: effort,
 			ApprovalPolicy: "never", Sandbox: "danger-full-access",
 		}
@@ -518,7 +498,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		args = append(args, withBypass(modelArgs("claude", model, effort), "claude")...)
 		args = append(args, extraArgs...)
 		args = append(args, "--allowedTools", strings.Join(collieAllow(sp.routerBinOn(m)), ","))
-		cmd := attemptCommand{TaskID: launchWorker.TaskID, AttemptID: launchWorker.AttemptID, Engine: "claude", Name: name, Cwd: dir, Args: args, Pane: anchor.paneID, Workspace: anchor.wsID, Session: anchor.sessionID, Resume: resume}
+		cmd := attemptCommand{Identity: wire, TaskID: launchWorker.TaskID, AttemptID: launchWorker.AttemptID, Engine: "claude", Name: name, Cwd: dir, Args: args, Pane: anchor.paneID, Workspace: anchor.wsID, Session: anchor.sessionID, Resume: resume}
 		result, opErr := sp.workerOperation(ctx, launchWorker, "start", &cmd)
 		sp.mu.Lock()
 		err := sp.finishWorkerLaunchLocked(w, result, opErr, previousSession)

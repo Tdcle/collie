@@ -48,20 +48,21 @@ type ReviewProgress struct {
 }
 
 type AttemptSpec struct {
-	Driver            string `json:"driver,omitempty"`
-	HandleID          string `json:"handle_id,omitempty"`
-	Epoch             uint64 `json:"epoch,omitempty"`
-	ReworkMode        string `json:"rework_mode,omitempty"`
-	PreviousAttemptID string `json:"previous_attempt_id,omitempty"`
-	Cwd               string `json:"cwd,omitempty"`
-	DispatchHash      string `json:"dispatch_hash,omitempty"`
-	AttemptID         string `json:"attempt_id"`
-	TaskID            string `json:"task_id"`
-	Machine           string `json:"machine"`
-	Engine            string `json:"engine"`
-	RequestedModel    string `json:"requested_model"`
-	Effort            string `json:"effort"`
-	WorkerName        string `json:"worker_name"`
+	Identity          *dispatchIdentity `json:"identity,omitempty"`
+	Driver            string            `json:"driver,omitempty"`
+	HandleID          string            `json:"handle_id,omitempty"`
+	Epoch             uint64            `json:"epoch,omitempty"`
+	ReworkMode        string            `json:"rework_mode,omitempty"`
+	PreviousAttemptID string            `json:"previous_attempt_id,omitempty"`
+	Cwd               string            `json:"cwd,omitempty"`
+	DispatchHash      string            `json:"dispatch_hash,omitempty"`
+	AttemptID         string            `json:"attempt_id"`
+	TaskID            string            `json:"task_id"`
+	Machine           string            `json:"machine"`
+	Engine            string            `json:"engine"`
+	RequestedModel    string            `json:"requested_model"`
+	Effort            string            `json:"effort"`
+	WorkerName        string            `json:"worker_name"`
 }
 
 type TaskAttempt struct {

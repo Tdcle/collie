@@ -37,6 +37,7 @@ type QuotaBucket struct {
 
 // AgentQuota represents remaining usage/quota for one agent CLI/App on one computer.
 type AgentQuota struct {
+	Scope        *driverScope  `json:"scope,omitempty"`
 	Kind         string        `json:"kind"`
 	Status       string        `json:"status"` // "ok" | "balance" | "exhausted" | "api_key" | "unauthed" | "offline_app" | "unsupported" | "error"
 	Plan         string        `json:"plan,omitempty"`
@@ -122,6 +123,12 @@ var agentDisplayOrder = map[string]int{
 func (s *Server) nodeQuota(w http.ResponseWriter, r *http.Request) {
 	fresh := r.URL.Query().Get("fresh") != ""
 	mq := s.localMachineQuota(r.Context(), fresh)
+	if r.URL.Query().Get("identity") != "1" {
+		mq.Agents = slices.Clone(mq.Agents)
+		for i := range mq.Agents {
+			mq.Agents[i].Scope = nil
+		}
+	}
 	writeJSON(w, 200, mq)
 }
 
@@ -158,6 +165,9 @@ func isQuotaTransientFailure(q AgentQuota) bool {
 // out the quota panel. Explicit auth/config transitions (e.g. unauthed) are
 // never masked.
 func mergeStaleAgentQuota(prev, cur AgentQuota, now time.Time) AgentQuota {
+	if (cur.Scope == nil) != (prev.Scope == nil) || cur.Scope != nil && (cur.Scope.Account == "" || cur.Scope.key("") != prev.Scope.key("")) {
+		return cur
+	}
 	if !isQuotaTransientFailure(cur) || !isQuotaUsableSnapshot(prev) {
 		return cur
 	}
@@ -199,7 +209,17 @@ func (s *Server) localMachineQuota(parent context.Context, fresh bool) MachineQu
 	if !fresh && !localQuotaCache.at.IsZero() && time.Since(localQuotaCache.at) < 45*time.Second {
 		cp := localQuotaCache.data
 		localQuotaCache.Unlock()
-		return cp
+		valid := true
+		for _, a := range cp.Agents {
+			if a.Scope == nil || a.Scope.Account == "" || a.Scope.key("") != s.scopeFor(a.Kind).key("") {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			return cp
+		}
+		localQuotaCache.Lock()
 	}
 	prevData := localQuotaCache.data
 	localQuotaCache.Unlock()
@@ -230,6 +250,8 @@ func (s *Server) localMachineQuota(parent context.Context, fresh bool) MachineQu
 				q = AgentQuota{Kind: k, Status: "unsupported", UpdatedAt: time.Now()}
 			}
 			q.Kind = k
+			scope := s.scopeFor(k)
+			q.Scope = &scope
 			now := time.Now()
 			if q.UpdatedAt.IsZero() {
 				q.UpdatedAt = now
@@ -552,7 +574,7 @@ func (s *Server) isAgentUnusableForDispatch(machineID, kind string) (bool, strin
 		return false, ""
 	}
 	for _, a := range mq.Agents {
-		if a.Kind != canon {
+		if a.Kind != canon || quotaUnknown(mq, a) {
 			continue
 		}
 		if a.Status == "exhausted" || (a.BalanceOK != nil && !*a.BalanceOK) {
@@ -722,6 +744,10 @@ func (s *Server) machineQuotaBrief(machineID string, models map[string]string) s
 	}
 	var parts []string
 	for _, a := range mq.Agents {
+		if quotaUnknown(mq, a) {
+			parts = append(parts, a.Kind+"=UNKNOWN")
+			continue
+		}
 		bucket := quotaSummaryBucket(a, models[a.Kind])
 		switch {
 		case (a.Status == "exhausted" && bucket == nil) || (a.BalanceOK != nil && !*a.BalanceOK):
@@ -866,6 +892,13 @@ func (s *Server) fetchRemoteQuota(parent context.Context, machine string, fresh 
 	u := "http://node/api/quota"
 	if fresh {
 		u += "?fresh=1"
+	}
+	if s.nodeSupports(machine, identityCap) {
+		if fresh {
+			u += "&identity=1"
+		} else {
+			u += "?identity=1"
+		}
 	}
 	ctx, cancel := context.WithTimeout(parent, 45*time.Second)
 	defer cancel()

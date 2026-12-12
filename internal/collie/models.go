@@ -28,12 +28,14 @@ type ModelOpt struct {
 }
 
 type ModelInfo struct {
-	Kind           string     `json:"kind"`
-	Models         []ModelOpt `json:"models"`
-	Efforts        []string   `json:"efforts"`
-	Default        string     `json:"default,omitempty"` // what the agent uses when nothing is chosen
-	DefaultEffort  string     `json:"default_effort,omitempty"`
-	DefaultEfforts []string   `json:"default_efforts,omitempty"` // verified levels for the implicit model only
+	Scope          *driverScope `json:"scope,omitempty"`
+	ProbedAt       int64        `json:"probed_at,omitempty"`
+	Kind           string       `json:"kind"`
+	Models         []ModelOpt   `json:"models"`
+	Efforts        []string     `json:"efforts"`
+	Default        string       `json:"default,omitempty"` // what the agent uses when nothing is chosen
+	DefaultEffort  string       `json:"default_effort,omitempty"`
+	DefaultEfforts []string     `json:"default_efforts,omitempty"` // verified levels for the implicit model only
 }
 
 // modelArgs are the launch flags for a model and effort ("" = the agent's own default).
@@ -109,11 +111,21 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "unknown agent kind"})
 		return
 	}
+	info := *s.probeModels(r.Context(), kind, r.URL.Query().Get("refresh") != "")
+	if r.URL.Query().Get("identity") != "1" {
+		info.Scope = nil
+		info.ProbedAt = 0
+	}
+	writeJSON(w, 200, info)
+}
+func (s *Server) probeModels(parent context.Context, kind string, refresh bool) *ModelInfo {
+	scope := s.scopeFor(kind)
+	key := scope.key(s.home)
 	modelCache.Lock()
-	mk := modelCache.m[kind]
+	mk := modelCache.m[key]
 	modelCache.Unlock()
-	if mk.info == nil || time.Since(mk.at) > 10*time.Minute || r.URL.Query().Get("refresh") != "" {
-		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	if scope.Account == "" || mk.info == nil || time.Since(mk.at) > 10*time.Minute || refresh {
+		ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 		defer cancel()
 		info := &ModelInfo{Kind: kind, Efforts: []string{}}
 		switch kind {
@@ -129,12 +141,21 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 		if info.Models == nil {
 			info.Models = []ModelOpt{}
 		}
+		info.Scope = &scope
+		info.ProbedAt = time.Now().UnixMilli()
 		mk = modelMark{at: time.Now(), info: info}
 		modelCache.Lock()
-		modelCache.m[kind] = mk
+		for k, v := range modelCache.m {
+			if time.Since(v.at) > 10*time.Minute {
+				delete(modelCache.m, k)
+			}
+		}
+		if scope.Account != "" {
+			modelCache.m[key] = mk
+		}
 		modelCache.Unlock()
 	}
-	writeJSON(w, 200, mk.info)
+	return mk.info
 }
 
 // claudeSettings is the part of Claude Code's settings.json that matters here.

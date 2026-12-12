@@ -201,7 +201,7 @@ func TestRoleSettingsAPI(t *testing.T) {
 	}()
 	out.Close()
 	list, readErr := os.ReadFile(out.Name())
-	if err != nil || readErr != nil || !strings.Contains(string(list), "roles:\n  \"前端\" kind=agy model=example-model effort=high machine=wlc note=\"页面开发\"\n  \"独立验收\" kind=pi machine=auto") {
+	if err != nil || readErr != nil || !strings.Contains(string(list), "roles:\n  \"前端\" kind=agy model=example-model effort=high machine=wlc note=\"页面开发\" --profile-version "+profileVersion(want[0])+"\n  \"独立验收\" kind=pi machine=auto") {
 		t.Fatalf("collie list: %v %v\n%s", err, readErr, list)
 	}
 	if _, err := f.sp.db.Exec("CREATE TRIGGER fail_roles BEFORE UPDATE ON kv WHEN NEW.k='settings' BEGIN SELECT RAISE(ABORT,'disk error'); END"); err != nil {
@@ -253,9 +253,10 @@ func TestSpawnRolePriority(t *testing.T) {
 		{"project on hub", "前端", "检查另一项目", nil, "", "codex", "card", "high"},
 		{"project root", "前端", "检查目录", []string{"--cwd", "d:/EXTRA/sub", "--model", "explicit"}, "pinned", "codex", "explicit", "high"},
 		{"profile", " 前端 ", "检查", nil, "wlc", "codex", "card", "high"},
-		{"explicit auto", "前端", "验收项目", []string{"--machine", "auto", "--effort", "low"}, "win", "codex", "card", "low"},
+		{"explicit auto", "前端", "验收项目", []string{"--machine", "auto", "--effort", "low"}, "pinned", "codex", "card", "low"},
 		{"explicit empty", "前端", "检查", []string{"--model=", "--effort="}, "wlc", "codex", "", ""},
-		{"global defaults", "独立验收", "检查", nil, "win", "codex", "global", "medium"},
+		{"global defaults", "独立验收", "检查", nil, "win", "codex", "", ""},
+		{"profile conflict", "前端", "验收项目", nil, "wlc", "codex", "card", "high"},
 		{"ambiguous project", "前端", "比较验收项目和另一项目", nil, "wlc", "codex", "card", "high"},
 		{"without role", "", "检查", nil, "win", "claude", "global", "medium"},
 	} {
@@ -286,12 +287,27 @@ func TestSpawnRolePriority(t *testing.T) {
 			st := &f.sp.st.Settings
 			st.WorkerMachine, st.WorkerKind, st.WorkerModel, st.WorkerEffort = "win", "claude", "global", "medium"
 			st.Roles = []RoleProfile{{Name: "前端", Kind: "codex", Machine: "wlc", Model: "card", Effort: "high"}, {Name: "独立验收", Kind: "codex"}}
+			if strings.HasPrefix(tc.name, "project ") || tc.name == "bound task" {
+				st.Roles[0].Machine = ""
+			}
+			if tc.name == "project on hub" {
+				projectStore.Lock()
+				projectStore.list[1].Cwd = f.hub.home
+				projectStore.Unlock()
+			}
 			args := []string{"--name", "worker"}
 			if tc.role != "" {
 				args = append(args, "--role", tc.role)
 			}
 			args = append(args, tc.flags...)
-			if err := cliSpawn(append(args, tc.brief)); err != nil {
+			err := cliSpawn(append(args, tc.brief))
+			if tc.name == "ambiguous project" || tc.name == "profile conflict" {
+				if err == nil || !strings.Contains(err.Error(), "--machine") || len(f.sp.st.Workers) != 0 {
+					t.Fatal("expected explicit selection", err)
+				}
+				return
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
 			w := f.sp.st.Workers["worker"]
@@ -299,7 +315,7 @@ func TestSpawnRolePriority(t *testing.T) {
 				t.Fatalf("resolved worker = %+v, want %s/%s/%s/%s", w, tc.machine, tc.kind, tc.model, tc.effort)
 			}
 			saved, err := readStoredWorker(t.Context(), f.sp.db, w.Name)
-			if err != nil || saved.Role != w.Role {
+			if err != nil || saved.Role != w.Role || saved.Identity == nil || saved.Identity.Cwd != w.Cwd || saved.Role != "" && saved.Identity.ProfileVersion == "" {
 				t.Fatalf("persisted worker = %+v, %v", saved, err)
 			}
 			a, err := f.sp.ledger.GetAttempt(w.AttemptID)
