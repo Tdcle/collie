@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -64,7 +65,7 @@ func (sp *Super) ensureRouter(ctx context.Context) {
 		sp.setRouterRun([2]string{model, effort})
 		sp.mu.Unlock()
 
-		if !useEngine {
+		if sp.s.herdr != nil {
 			sp.closeStaleRouterWorkspaces(context.Background())
 		}
 		if err := sp.writeRouterFilesFor(targetMachine); err != nil {
@@ -895,6 +896,9 @@ func (sp *Super) runRouterRetry(gen uint64, wasChat bool, pane string) {
 	live, ok := sp.liveAgents(ctx)
 	sp.mu.Lock()
 	selected := ok && live[routerName].Pane == pane && sp.routerRetryGen == gen
+	if selected && isRouterEnginePane(pane) && live[routerName].Status == "working" {
+		selected = false
+	}
 	if !selected && sp.routerRetryGen == gen {
 		sp.cancelRouterRetryLocked()
 	}
@@ -909,7 +913,9 @@ func (sp *Super) runRouterRetry(gen uint64, wasChat bool, pane string) {
 		retryErr = srv.herdr.Prompt(ctx, pane, routerRetryPrompt)
 	}
 	if retryErr != nil {
-		log.Printf("router retry: %v", retryErr)
+		if !errors.Is(retryErr, errRouterEngineBusy) {
+			log.Printf("router retry: %v", retryErr)
+		}
 		sp.mu.Lock()
 		if sp.routerRetryGen == gen {
 			sp.routerRetrying = false

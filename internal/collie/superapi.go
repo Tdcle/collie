@@ -65,6 +65,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("POST /api/super/timers/{id}/delete", s.superDeleteTimer)
 	api("GET /api/super/settings", s.superSettings)
 	api("POST /api/super/settings", s.superSaveSettings)
+	api("PUT /api/super/settings", s.superSaveSettings)
 	api("POST /api/super/seen", s.superSeen)
 	api("GET /api/super/lark", s.superLark)
 	api("POST /api/super/notify/test", s.superTestNotify)
@@ -1654,15 +1655,18 @@ func (s *Server) hookKey() string {
 	return hex.EncodeToString(h[:12])
 }
 
-// A roles-only POST leaves the embedded settings absent. Older settings forms
-// can likewise omit roles. Responses always include the array, even when empty.
+// A roles-only or router_engine-only POST leaves the embedded settings absent.
+// Older settings forms can likewise omit roles or router_engine. Responses
+// always include both fields explicitly (including router_engine: false).
 type settingsPayload struct {
 	*Settings
-	Roles []RoleProfile `json:"roles"`
+	RouterEngine *bool         `json:"router_engine,omitempty"`
+	Roles        []RoleProfile `json:"roles"`
 }
 
 func (st Settings) payload() settingsPayload {
-	return settingsPayload{Settings: &st, Roles: st.Roles}
+	re := st.RouterEngine
+	return settingsPayload{Settings: &st, RouterEngine: &re, Roles: st.Roles}
 }
 
 func (s *Server) superSettings(w http.ResponseWriter, r *http.Request) {
@@ -1889,6 +1893,11 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	if base != nil {
 		ns := *base
 		ns.Roles = old.Roles
+		if body.Settings.RouterEngine != nil {
+			ns.RouterEngine = *body.Settings.RouterEngine
+		} else {
+			ns.RouterEngine = old.RouterEngine
+		}
 		if _, ok := kinds[ns.RouterKind]; !ok {
 			ns.RouterKind = sp.st.Settings.RouterKind
 		}
@@ -1931,7 +1940,11 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 			ns.RouterEffort != old.RouterEffort ||
 			strings.Join(ns.RouterArgs, " ") != strings.Join(old.RouterArgs, " ")
 		sp.st.Settings = ns
+	} else if body.Settings.RouterEngine != nil {
+		sp.st.Settings.RouterEngine = *body.Settings.RouterEngine
+		routerChanged = sp.st.Settings.RouterEngine != old.RouterEngine
 	}
+	driverChanged := sp.st.Settings.RouterEngine != old.RouterEngine
 	if body.Settings.Roles != nil {
 		sp.st.Settings.Roles = body.Settings.Roles
 	}
@@ -1958,17 +1971,18 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	settingsOut := sp.st.Settings.payload()
 	policiesOut := sp.st.Policies
 	sp.mu.Unlock()
-	if base != nil {
-		go func(doRestart bool) { // ROUTER.md quotes some settings (where workers go)
+	doRestart := (body.Restart && routerChanged) || driverChanged
+	if base != nil || driverChanged {
+		go func(restart bool) { // ROUTER.md quotes some settings (where workers go)
 			if err := sp.writeRouterFiles(); err != nil {
 				log.Printf("router files: %v", err)
 			}
-			if doRestart {
+			if restart {
 				_ = sp.RestartRouter(context.Background())
 			}
-		}(body.Restart && routerChanged)
+		}(doRestart)
 	}
-	writeJSON(w, 200, map[string]any{"settings": settingsOut, "policies": policiesOut, "restarted": body.Restart && routerChanged})
+	writeJSON(w, 200, map[string]any{"settings": settingsOut, "policies": policiesOut, "restarted": doRestart})
 }
 
 func (s *Server) superRestartRouter(w http.ResponseWriter, r *http.Request) {

@@ -1353,6 +1353,9 @@ func (sp *Super) tick(parent context.Context) {
 			continue
 		}
 		if a.Status == "working" && target == routerName {
+			if isRouterEnginePane(a.Pane) {
+				continue
+			}
 			if list = fromHuman(list); len(list) == 0 {
 				continue
 			}
@@ -1670,7 +1673,7 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 		err = sp.s.herdr.Prompt(ctx, pane, b.String())
 	}
 	var he *HerdrError
-	if err != nil && errors.As(err, &he) && (he.Code == "agent_blocked" || he.Code == "agent_not_ready") {
+	if err != nil && (errors.Is(err, errRouterEngineBusy) || (errors.As(err, &he) && (he.Code == "agent_blocked" || he.Code == "agent_not_ready"))) {
 		return
 	}
 	sp.mu.Lock()

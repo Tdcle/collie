@@ -1,25 +1,31 @@
 package collie
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
 type stubRouterDriver struct {
-	mu           sync.Mutex
-	openSpecs    []OpenSpec
-	sentTexts    []string
-	interrupted  []TurnRef
-	answered     []AnswerSpec
-	closed       bool
-	nextThreadID string
-	activeTurn   *TurnRef
-	seq          uint64
-	evCh         chan EngineEvent
-	ref          SessionRef
+	mu               sync.Mutex
+	openSpecs        []OpenSpec
+	sentTexts        []string
+	interrupted      []TurnRef
+	answered         []AnswerSpec
+	closed           bool
+	nextThreadID     string
+	activeTurn       *TurnRef
+	rejectConcurrent bool
+	busyRejects      int
+	seq              uint64
+	evCh             chan EngineEvent
+	ref              SessionRef
 }
 
 func newStubRouterDriver(threadID string) *stubRouterDriver {
@@ -55,6 +61,10 @@ func (d *stubRouterDriver) Open(_ context.Context, spec OpenSpec) (SessionRef, e
 func (d *stubRouterDriver) Send(_ context.Context, spec SendSpec) (TurnRef, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.rejectConcurrent && (d.activeTurn != nil || d.closed) {
+		d.busyRejects++
+		return TurnRef{}, errors.New("engine session stale, busy or closed")
+	}
 	d.sentTexts = append(d.sentTexts, spec.Text)
 	turn := TurnRef{SessionRef: d.ref, TurnID: "turn-1"}
 	d.activeTurn = &turn
@@ -244,6 +254,7 @@ func TestRouterEngineLifecycleAndAutoResume(t *testing.T) {
 	if err := sp.interruptRouterEngine(ctx); err != nil {
 		t.Fatalf("interruptRouterEngine: %v", err)
 	}
+	sp.pollRouterEngine(ctx)
 	d1.mu.Lock()
 	intCount := len(d1.interrupted)
 	d1.mu.Unlock()
@@ -311,5 +322,282 @@ func TestRouterEngineLifecycleAndAutoResume(t *testing.T) {
 	d3.mu.Unlock()
 	if openSpec3.ThreadID != "" {
 		t.Fatalf("expected empty ThreadID for fresh session, got %q", openSpec3.ThreadID)
+	}
+}
+
+func TestRouterEngineBusyDeliveryQueuesAndFlushes(t *testing.T) {
+	dir := t.TempDir()
+	var driversMu sync.Mutex
+	var drivers []*stubRouterDriver
+	factory := func() EngineDriver {
+		driversMu.Lock()
+		defer driversMu.Unlock()
+		d := newStubRouterDriver("native-router-busy-1")
+		d.rejectConcurrent = true
+		drivers = append(drivers, d)
+		return d
+	}
+
+	_, sp := newRouterEngineTestSuper(t, dir, factory)
+	ctx := context.Background()
+
+	sp.mu.Lock()
+	sp.st.Settings.RouterKind = "codex"
+	sp.st.Settings.RouterEngine = true
+	sp.mu.Unlock()
+
+	target := &Machine{ID: "", Name: "hub", Local: true, Online: true}
+	if _, err := sp.openRouterEngine(ctx, target, "codex", sp.routerDir(), "gpt-6.3-astra", "high"); err != nil {
+		t.Fatalf("openRouterEngine: %v", err)
+	}
+	driversMu.Lock()
+	d := drivers[0]
+	driversMu.Unlock()
+
+	// 1. First human message is delivered immediately while router is idle.
+	sp.mu.Lock()
+	t1 := sp.ingestLocked("chat", mainThread, "you", "turn 1 question", "", routerName, "")
+	sp.mu.Unlock()
+	sp.tick(ctx)
+
+	d.mu.Lock()
+	if len(d.sentTexts) != 1 || !strings.Contains(d.sentTexts[0], "turn 1 question") {
+		d.mu.Unlock()
+		t.Fatalf("expected first turn delivered, got %v", d.sentTexts)
+	}
+	d.mu.Unlock()
+	sp.mu.Lock()
+	if t1.Status != "delivered" {
+		sp.mu.Unlock()
+		t.Fatalf("expected t1 delivered, got %s", t1.Status)
+	}
+	origHandle := sp.routerEngine.HandleID
+	// 2. While turn 1 is still active, a new human trigger arrives.
+	t2 := sp.ingestLocked("chat", mainThread, "you", "turn 2 follow-up", "", routerName, "")
+	sp.mu.Unlock()
+
+	// Fire concurrent ticks, polls, and direct sendRouterEngine probes under -race.
+	var wg sync.WaitGroup
+	busyCount := 0
+	var busyMu sync.Mutex
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := sp.sendRouterEngine(ctx, "concurrent probe", nil, false); errors.Is(err, errRouterEngineBusy) {
+				busyMu.Lock()
+				busyCount++
+				busyMu.Unlock()
+			}
+			sp.pollRouterEngine(ctx)
+		}()
+	}
+	sp.tick(ctx)
+	wg.Wait()
+
+	if busyCount != 4 {
+		t.Fatalf("expected all 4 concurrent probes to get errRouterEngineBusy, got %d", busyCount)
+	}
+	d.mu.Lock()
+	if len(d.sentTexts) != 1 || d.busyRejects != 0 {
+		d.mu.Unlock()
+		t.Fatalf("expected no busy send to hit driver while working; sent=%d busyRejects=%d", len(d.sentTexts), d.busyRejects)
+	}
+	d.mu.Unlock()
+	sp.mu.Lock()
+	if t2.Status != "queued" {
+		sp.mu.Unlock()
+		t.Fatalf("expected t2 to remain queued while busy, got %s", t2.Status)
+	}
+	if sp.routerEngine == nil || sp.routerEngine.HandleID != origHandle {
+		sp.mu.Unlock()
+		t.Fatalf("router engine session should not be restarted while busy")
+	}
+	sp.mu.Unlock()
+
+	// 3. Finish turn 1 -> next tick automatically flushes t2 on the same session.
+	d.clearActiveTurn()
+	d.emit(&TurnCompleted{
+		EventHeader: EventHeader{TurnRef: TurnRef{SessionRef: d.ref, TurnID: "turn-1"}, Sequence: 1},
+		Status:      "completed",
+	})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		sp.tick(ctx)
+		d.mu.Lock()
+		n := len(d.sentTexts)
+		d.mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	d.mu.Lock()
+	if len(d.sentTexts) != 2 || !strings.Contains(d.sentTexts[1], "turn 2 follow-up") {
+		d.mu.Unlock()
+		t.Fatalf("expected queued trigger flushed after turn 1 completion, got %v", d.sentTexts)
+	}
+	if d.busyRejects != 0 {
+		d.mu.Unlock()
+		t.Fatalf("expected zero driver busy rejections, got %d", d.busyRejects)
+	}
+	d.mu.Unlock()
+
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if t2.Status != "delivered" {
+		t.Fatalf("expected t2 delivered after turn 1 completion, got %s", t2.Status)
+	}
+	if sp.routerEngine == nil || sp.routerEngine.HandleID != origHandle {
+		t.Fatalf("expected same router engine handle after queued delivery")
+	}
+}
+
+func TestRouterEngineSettingsToggleRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	var driversMu sync.Mutex
+	var drivers []*stubRouterDriver
+	factory := func() EngineDriver {
+		driversMu.Lock()
+		defer driversMu.Unlock()
+		d := newStubRouterDriver("native-router-toggle-1")
+		drivers = append(drivers, d)
+		return d
+	}
+
+	srv, sp := newRouterEngineTestSuper(t, dir, factory)
+	ctx := context.Background()
+
+	sp.mu.Lock()
+	sp.st.Settings.RouterKind = "codex"
+	sp.st.Settings.WorkerKind = "codex"
+	sp.st.Settings.WorkerCwd = dir
+	sp.mu.Unlock()
+
+	callSettings := func(method string, body any) map[string]any {
+		t.Helper()
+		var reqBody *bytes.Reader
+		if body != nil {
+			b, err := json.Marshal(body)
+			if err != nil {
+				t.Fatalf("marshal body: %v", err)
+			}
+			reqBody = bytes.NewReader(b)
+		} else {
+			reqBody = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, "/api/super/settings", reqBody)
+		rec := httptest.NewRecorder()
+		if method == "GET" {
+			srv.superSettings(rec, req)
+		} else {
+			srv.superSaveSettings(rec, req)
+		}
+		if rec.Code != 200 {
+			t.Fatalf("%s /api/super/settings: status %d body=%s", method, rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		return out
+	}
+
+	// 1. GET must explicitly serialize router_engine: false (not omitted).
+	got := callSettings("GET", nil)
+	settingsMap := got["settings"].(map[string]any)
+	reVal, hasKey := settingsMap["router_engine"]
+	if !hasKey || reVal != false {
+		t.Fatalf("expected explicit router_engine=false in GET response, got hasKey=%v val=%v", hasKey, reVal)
+	}
+
+	// 2. Toggle false -> true via POST (even with restart:false, driver change triggers restart).
+	settingsMap["router_engine"] = true
+	res := callSettings("POST", map[string]any{"settings": settingsMap, "restart": false})
+	if res["restarted"] != true {
+		t.Fatalf("expected restarted=true when router_engine toggles false->true, got %v", res["restarted"])
+	}
+	if res["settings"].(map[string]any)["router_engine"] != true {
+		t.Fatalf("expected router_engine=true in POST response, got %v", res["settings"])
+	}
+
+	// Verify persisted to SQLite.
+	reloaded, err := loadState(sp.db, dir)
+	if err != nil || !reloaded.Settings.RouterEngine {
+		t.Fatalf("expected RouterEngine=true persisted in SQLite, got err=%v val=%v", err, reloaded.Settings.RouterEngine)
+	}
+
+	// 3. Roles-only POST must NOT reset router_engine back to false.
+	rolesRes := callSettings("POST", map[string]any{
+		"settings": map[string]any{
+			"roles": []RoleProfile{{Name: "后端", Kind: "codex"}},
+		},
+	})
+	if rolesRes["settings"].(map[string]any)["router_engine"] != true {
+		t.Fatalf("roles-only save clobbered router_engine: %v", rolesRes["settings"])
+	}
+
+	// 4. Wait for or open a native RouterEngine handle, then toggle true -> false via PUT.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !sp.hasRouterEngine() {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !sp.hasRouterEngine() {
+		target := &Machine{ID: "", Name: "hub", Local: true, Online: true}
+		if _, err := sp.openRouterEngine(ctx, target, "codex", sp.routerDir(), "", ""); err != nil {
+			t.Fatalf("openRouterEngine: %v", err)
+		}
+	}
+	driversMu.Lock()
+	activeDriver := drivers[len(drivers)-1]
+	driversMu.Unlock()
+
+	curMap := callSettings("GET", nil)["settings"].(map[string]any)
+	curMap["router_engine"] = false
+	offRes := callSettings("PUT", map[string]any{"settings": curMap, "restart": false})
+	if offRes["restarted"] != true {
+		t.Fatalf("expected restarted=true when router_engine toggles true->false, got %v", offRes["restarted"])
+	}
+	offSettings := offRes["settings"].(map[string]any)
+	if v, ok := offSettings["router_engine"]; !ok || v != false {
+		t.Fatalf("expected explicit router_engine=false in PUT response, got ok=%v v=%v", ok, v)
+	}
+
+	// Verify GET and SQLite both reflect false.
+	afterOff := callSettings("GET", nil)["settings"].(map[string]any)
+	if v, ok := afterOff["router_engine"]; !ok || v != false {
+		t.Fatalf("expected GET router_engine=false after toggle off, got ok=%v v=%v", ok, v)
+	}
+	reloaded, err = loadState(sp.db, dir)
+	if err != nil || reloaded.Settings.RouterEngine {
+		t.Fatalf("expected RouterEngine=false persisted in SQLite, got err=%v val=%v", err, reloaded.Settings.RouterEngine)
+	}
+
+	// Verify the active native EngineDriver handle was closed with no lingering process.
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		activeDriver.mu.Lock()
+		closed := activeDriver.closed
+		activeDriver.mu.Unlock()
+		if closed && !sp.hasRouterEngine() {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	activeDriver.mu.Lock()
+	closed := activeDriver.closed
+	activeDriver.mu.Unlock()
+	if !closed || sp.hasRouterEngine() {
+		t.Fatalf("expected native router engine closed after toggle off; closed=%v hasRouterEngine=%v", closed, sp.hasRouterEngine())
+	}
+
+	// 5. Partial router_engine-only payload toggles true -> false without wiping other settings.
+	callSettings("POST", map[string]any{"settings": map[string]any{"router_engine": true}})
+	callSettings("POST", map[string]any{"settings": map[string]any{"router_engine": false}})
+	final := callSettings("GET", nil)["settings"].(map[string]any)
+	if final["router_engine"] != false || final["worker_cwd"] != dir || final["router_kind"] != "codex" {
+		t.Fatalf("partial toggle corrupted settings: %+v", final)
 	}
 }

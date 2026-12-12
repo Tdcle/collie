@@ -17,6 +17,15 @@ const (
 	routerEngineSessionKV  = "router_engine_session"
 )
 
+var errRouterEngineBusy = errors.New("router engine busy")
+
+func isEngineSessionBusyErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, errRouterEngineBusy) || strings.Contains(strings.ToLower(err.Error()), "stale, busy or closed")
+}
+
 // routerEngineSession is persisted in SQLite kv["router_engine_session"] so a
 // Hub restart automatically resumes the same native Router session instead of
 // losing conversation context. Explicit RestartRouter or context handover
@@ -49,6 +58,8 @@ type routerEngineState struct {
 	LastUsage       ctxUsage
 	UserInterrupted bool
 	MissedPolls     int
+	Sending         bool
+	TurnSeq         uint64
 }
 
 func routerEnginePane(machine, handleID string) string {
@@ -86,6 +97,9 @@ func (re *routerEngineState) ref() SessionRef {
 
 func (re *routerEngineState) liveView() liveAgent {
 	status := re.Status
+	if re.Sending || re.ActiveTurnID != "" {
+		status = "working"
+	}
 	if status == "" {
 		status = "idle"
 	}
@@ -265,6 +279,13 @@ func (sp *Super) openRouterEngine(ctx context.Context, target *Machine, kind, cw
 	}
 
 	sp.mu.Lock()
+	if !sp.routerEngineEnabledLocked() || kinds[sp.st.Settings.RouterKind] != canonical || routerMachineID(sp.st.Settings) != machineID {
+		sp.mu.Unlock()
+		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = sp.s.engineCall(cctx, re.worker(), "close", fmt.Sprintf("router-abort/%s/%d", re.HandleID, re.Epoch), re.ref(), nil, nil)
+		return false, errors.New("router settings changed while opening")
+	}
 	sp.routerEngine = re
 	sp.routerInvalidPane = ""
 	sp.mu.Unlock()
@@ -291,11 +312,25 @@ func (sp *Super) sendRouterEngine(ctx context.Context, text string, list []*Trig
 		sp.mu.Unlock()
 		return errors.New("router engine not running")
 	}
+	if re.Sending || re.Status == "working" || re.ActiveTurnID != "" {
+		sp.mu.Unlock()
+		return errRouterEngineBusy
+	}
+	re.Sending = true
+	re.TurnSeq++
 	w := re.worker()
 	ref := re.ref()
 	sp.routerEngineSeq++
 	opID := fmt.Sprintf("router-send/%s/%d/%d", re.HandleID, re.Epoch, sp.routerEngineSeq)
 	sp.mu.Unlock()
+
+	defer func() {
+		sp.mu.Lock()
+		if sp.routerEngine == re {
+			re.Sending = false
+		}
+		sp.mu.Unlock()
+	}()
 
 	if hasWake {
 		if err := sp.recordWake(list, "unknown"); err != nil {
@@ -307,6 +342,9 @@ func (sp *Super) sendRouterEngine(ctx context.Context, text string, list []*Trig
 	err := sp.s.engineCall(ctx, w, "send", opID, SendSpec{SessionRef: ref, Text: text}, &turn, nil)
 	var httpErr *engineHTTPError
 	rejected := errors.As(err, &httpErr) && httpErr.status >= 400 && httpErr.status < 500
+	if err != nil && isEngineSessionBusyErr(err) {
+		err = fmt.Errorf("%w: %v", errRouterEngineBusy, err)
+	}
 	if err == nil {
 		sp.mu.Lock()
 		if sp.routerEngine != nil && sp.routerEngine.HandleID == re.HandleID && sp.routerEngine.Epoch == re.Epoch {
@@ -415,9 +453,14 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 		sp.mu.Unlock()
 		return
 	}
+	if !sp.routerEngineEnabledLocked() {
+		sp.mu.Unlock()
+		sp.closeRouterEngine(parent, false)
+		return
+	}
 	w := re.worker()
 	cursor := re.Cursor
-	handleID, epoch := re.HandleID, re.Epoch
+	handleID, epoch, turnSeq := re.HandleID, re.Epoch, re.TurnSeq
 	sp.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
@@ -525,7 +568,7 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 			if snap.ActiveTurn != nil {
 				cur.Status = "working"
 				cur.ActiveTurnID = snap.ActiveTurn.TurnID
-			} else if !sawTurnCompleted {
+			} else if !sawTurnCompleted && !cur.Sending && cur.TurnSeq == turnSeq {
 				cur.Status = "idle"
 				cur.ActiveTurnID = ""
 			}

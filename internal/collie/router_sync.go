@@ -277,6 +277,12 @@ func (sp *Super) pullRouterFromNode(ctx context.Context, machine, kind, session,
 func (sp *Super) resolveRouterTarget(st Settings) (*Machine, string, error) {
 	kind := st.RouterKind
 	id := routerMachineID(st)
+	if sp.s == nil || sp.s.herdr == nil {
+		if id == "" && st.RouterEngine && engineDriverName(kinds[kind]) != "" {
+			return &Machine{ID: "", Name: "hub", Local: true, Online: true}, kind, nil
+		}
+		return nil, kind, fmt.Errorf("herdr unavailable")
+	}
 	m, err := sp.s.herdr.machine(id)
 	if err != nil {
 		return nil, kind, err

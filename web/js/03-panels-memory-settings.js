@@ -3249,10 +3249,11 @@
         return;
       } else if (f.id === "settings-form") {
         const cur = (await api("/api/super/settings")).settings;
+        const routerEngineEl = f.router_engine || f.elements?.router_engine || (typeof f.querySelector === "function" ? f.querySelector('[name="router_engine"]') : null);
         const s = {
           ...cur,
           router_machine: f.router_machine ? f.router_machine.value : (cur.router_machine || ""),
-          router_kind: f.router_kind.value, router_engine: !!f.router_engine?.checked, router_args: f.router_args.value.split(/\s+/).filter(Boolean),
+          router_kind: f.router_kind.value, router_engine: !!routerEngineEl?.checked, router_args: f.router_args.value.split(/\s+/).filter(Boolean),
           router_model: f.router_model.value === "__custom" ? "" : f.router_model.value, router_effort: f.router_effort.value,
           worker_kind: f.worker_kind.value, worker_cwd: f.worker_cwd.value,
           worker_model: f.worker_model.value === "__custom" ? "" : f.worker_model.value, worker_effort: f.worker_effort.value,
@@ -3266,9 +3267,13 @@
         delete s.paused;
         saveLastModel(s.router_kind, s.router_machine, s.router_model, s.router_effort);
         saveLastModel(s.worker_kind, s.worker_machine, s.worker_model, s.worker_effort);
-        const relaunch = s.router_machine !== (cur.router_machine || "") || s.router_kind !== cur.router_kind || s.router_engine !== !!cur.router_engine || s.router_model !== (cur.router_model || "") || s.router_effort !== (cur.router_effort || "") || s.router_args.join(" ") !== (cur.router_args || []).join(" ");
-        const shouldRestart = relaunch && !!(sup.router?.alive || sup.router?.status === "failed");
+        const engineChanged = s.router_engine !== !!cur.router_engine;
+        const relaunch = s.router_machine !== (cur.router_machine || "") || s.router_kind !== cur.router_kind || engineChanged || s.router_model !== (cur.router_model || "") || s.router_effort !== (cur.router_effort || "") || s.router_args.join(" ") !== (cur.router_args || []).join(" ");
+        const shouldRestart = engineChanged || (relaunch && !!(sup.router?.alive || sup.router?.status === "failed"));
         const res = await api("/api/super/settings", { body: { settings: s, restart: shouldRestart } });
+        if (routerEngineEl && res?.settings && typeof res.settings.router_engine === "boolean") {
+          routerEngineEl.checked = res.settings.router_engine;
+        }
         renderTarget(true);
         toast(res.restarted ? "已保存，Collie 正在用新配置重启" : "已保存");
       }
