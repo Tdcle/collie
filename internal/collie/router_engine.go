@@ -1,0 +1,577 @@
+package collie
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	routerEnginePanePrefix = "engine:"
+	routerEngineSessionKV  = "router_engine_session"
+)
+
+// routerEngineSession is persisted in SQLite kv["router_engine_session"] so a
+// Hub restart automatically resumes the same native Router session instead of
+// losing conversation context. Explicit RestartRouter or context handover
+// clears it.
+type routerEngineSession struct {
+	Machine   string `json:"machine,omitempty"`
+	Kind      string `json:"kind,omitempty"`
+	Driver    string `json:"driver,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
+	Model     string `json:"model,omitempty"`
+	Effort    string `json:"effort,omitempty"`
+}
+
+// routerEngineState tracks the active structured EngineDriver session for the
+// resident Collie Router (Phase D1). Protected by sp.mu.
+type routerEngineState struct {
+	HandleID        string
+	Epoch           uint64
+	Driver          string
+	Kind            string
+	Machine         string
+	Cwd             string
+	SessionID       string
+	Model           string
+	Effort          string
+	Cursor          uint64
+	Status          string // "idle" | "working" | "blocked" | "starting"
+	ActiveTurnID    string
+	LastError       string
+	LastUsage       ctxUsage
+	UserInterrupted bool
+	MissedPolls     int
+}
+
+func routerEnginePane(machine, handleID string) string {
+	if machine != "" {
+		return routerEnginePanePrefix + handleID + "@" + machine
+	}
+	return routerEnginePanePrefix + handleID
+}
+
+func isRouterEnginePane(pane string) bool {
+	return strings.HasPrefix(pane, routerEnginePanePrefix)
+}
+
+func (re *routerEngineState) worker() Worker {
+	return Worker{
+		Name:     routerName,
+		Kind:     re.Kind,
+		Machine:  re.Machine,
+		Cwd:      re.Cwd,
+		Driver:   re.Driver,
+		HandleID: re.HandleID,
+		Epoch:    re.Epoch,
+		Session:  re.SessionID,
+	}
+}
+
+func (re *routerEngineState) ref() SessionRef {
+	return SessionRef{
+		WorkerID: routerName,
+		HandleID: re.HandleID,
+		Epoch:    re.Epoch,
+		ThreadID: re.SessionID,
+	}
+}
+
+func (re *routerEngineState) liveView() liveAgent {
+	status := re.Status
+	if status == "" {
+		status = "idle"
+	}
+	return liveAgent{
+		Pane:    routerEnginePane(re.Machine, re.HandleID),
+		Status:  status,
+		Ready:   status == "idle" || status == "done",
+		Kind:    re.Kind,
+		Session: re.SessionID,
+	}
+}
+
+// routerEngineEnabledLocked reports whether the current Router settings should
+// run on the native structured EngineDriver instead of a herdr PTY pane.
+func (sp *Super) routerEngineEnabledLocked() bool {
+	if sp == nil || sp.st == nil || !sp.st.Settings.RouterEngine {
+		return false
+	}
+	return engineDriverName(kinds[sp.st.Settings.RouterKind]) != ""
+}
+
+func (sp *Super) hasRouterEngineLocked() bool {
+	return sp != nil && sp.routerEngine != nil && sp.routerEngine.HandleID != ""
+}
+
+func (sp *Super) hasRouterEngine() bool {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	return sp.hasRouterEngineLocked()
+}
+
+func (sp *Super) routerEngineUsage() ctxUsage {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.routerEngine == nil {
+		return ctxUsage{}
+	}
+	return sp.routerEngine.LastUsage
+}
+
+func (sp *Super) routerEngineTargetAvailableLocked() bool {
+	if sp.s == nil {
+		return false
+	}
+	m := routerMachineID(sp.st.Settings)
+	if m == "" {
+		return sp.s.engines != nil && sp.s.receipts != nil
+	}
+	if sp.s.herdr == nil {
+		return false
+	}
+	_, err := sp.s.herdr.machine(m)
+	return err == nil
+}
+
+func (sp *Super) loadRouterEngineSessionLocked() routerEngineSession {
+	if sp.db == nil {
+		return routerEngineSession{}
+	}
+	var raw string
+	if err := sp.db.QueryRow(`SELECT v FROM kv WHERE k=?`, routerEngineSessionKV).Scan(&raw); err != nil {
+		return routerEngineSession{}
+	}
+	var saved routerEngineSession
+	if json.Unmarshal([]byte(raw), &saved) != nil {
+		return routerEngineSession{}
+	}
+	return saved
+}
+
+func (sp *Super) saveRouterEngineSession(saved routerEngineSession) {
+	if sp.db == nil {
+		return
+	}
+	b, err := json.Marshal(saved)
+	if err != nil {
+		return
+	}
+	_, _ = sp.db.Exec(`INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, routerEngineSessionKV, string(b))
+}
+
+func (sp *Super) clearRouterEngineSession() {
+	if sp.db == nil {
+		return
+	}
+	_, _ = sp.db.Exec(`DELETE FROM kv WHERE k=?`, routerEngineSessionKV)
+}
+
+// openRouterEngine launches (or resumes) the resident Collie Router using the
+// native structured EngineDriver on the target machine.
+func (sp *Super) openRouterEngine(ctx context.Context, target *Machine, kind, cwd, model, effort string) (bool, error) {
+	if sp.s == nil {
+		return false, errors.New("server unavailable")
+	}
+	canonical := kinds[kind]
+	driver := engineDriverName(canonical)
+	if driver == "" {
+		return false, fmt.Errorf("agent %q has no structured engine driver", kind)
+	}
+	machineID := ""
+	if target != nil && !target.Local {
+		machineID = target.ID
+	}
+
+	sp.mu.Lock()
+	sp.routerEngineSeq++
+	epoch := sp.routerEngineSeq
+	handleID := fmt.Sprintf("router-%d-%d", time.Now().UnixNano(), epoch)
+	saved := sp.loadRouterEngineSessionLocked()
+	sp.mu.Unlock()
+
+	resumeThread := ""
+	if saved.SessionID != "" && saved.Machine == machineID && kinds[saved.Kind] == canonical {
+		resumeThread = saved.SessionID
+	}
+
+	w := Worker{
+		Name:     routerName,
+		Kind:     canonical,
+		Machine:  machineID,
+		Cwd:      cwd,
+		Driver:   driver,
+		HandleID: handleID,
+		Epoch:    epoch,
+	}
+	spec := OpenSpec{
+		Driver:         driver,
+		ApprovalPolicy: "never",
+		Sandbox:        "danger-full-access",
+		WorkerID:       routerName,
+		HandleID:       handleID,
+		Epoch:          epoch,
+		ThreadID:       resumeThread,
+		Cwd:            cwd,
+		Model:          model,
+		Effort:         effort,
+	}
+	opID := fmt.Sprintf("router-open/%s/%d", handleID, epoch)
+	var ref SessionRef
+	err := sp.s.engineCall(ctx, w, "open", opID, spec, &ref, nil)
+	resumed := resumeThread != ""
+	if err != nil && resumeThread != "" {
+		// Persisted session may have expired or been pruned on disk; fall back
+		// cleanly to a fresh native session rather than staying stuck.
+		log.Printf("router engine resume %s failed (%v); opening fresh session", resumeThread, err)
+		resumed = false
+		sp.clearRouterEngineSession()
+		spec.ThreadID = ""
+		sp.mu.Lock()
+		sp.routerEngineSeq++
+		epoch = sp.routerEngineSeq
+		handleID = fmt.Sprintf("router-%d-%d", time.Now().UnixNano(), epoch)
+		sp.mu.Unlock()
+		w.HandleID, w.Epoch = handleID, epoch
+		spec.HandleID, spec.Epoch = handleID, epoch
+		opID = fmt.Sprintf("router-open/%s/%d", handleID, epoch)
+		err = sp.s.engineCall(ctx, w, "open", opID, spec, &ref, nil)
+	}
+	if err != nil {
+		return false, err
+	}
+
+	re := &routerEngineState{
+		HandleID:  firstNonEmpty(ref.HandleID, handleID),
+		Epoch:     epoch,
+		Driver:    driver,
+		Kind:      canonical,
+		Machine:   machineID,
+		Cwd:       cwd,
+		SessionID: ref.ThreadID,
+		Model:     model,
+		Effort:    effort,
+		Status:    "idle",
+	}
+	if ref.Epoch != 0 {
+		re.Epoch = ref.Epoch
+	}
+
+	sp.mu.Lock()
+	sp.routerEngine = re
+	sp.routerInvalidPane = ""
+	sp.mu.Unlock()
+
+	if re.SessionID != "" {
+		sp.saveRouterEngineSession(routerEngineSession{
+			Machine:   re.Machine,
+			Kind:      re.Kind,
+			Driver:    re.Driver,
+			SessionID: re.SessionID,
+			Model:     re.Model,
+			Effort:    re.Effort,
+		})
+	}
+	return resumed, nil
+}
+
+// sendRouterEngine submits a prompt turn to the native Router EngineDriver,
+// preserving router wake receipt semantics identical to promptRouter.
+func (sp *Super) sendRouterEngine(ctx context.Context, text string, list []*Trigger, hasWake bool) error {
+	sp.mu.Lock()
+	re := sp.routerEngine
+	if re == nil || re.HandleID == "" {
+		sp.mu.Unlock()
+		return errors.New("router engine not running")
+	}
+	w := re.worker()
+	ref := re.ref()
+	sp.routerEngineSeq++
+	opID := fmt.Sprintf("router-send/%s/%d/%d", re.HandleID, re.Epoch, sp.routerEngineSeq)
+	sp.mu.Unlock()
+
+	if hasWake {
+		if err := sp.recordWake(list, "unknown"); err != nil {
+			return err
+		}
+	}
+
+	var turn TurnRef
+	err := sp.s.engineCall(ctx, w, "send", opID, SendSpec{SessionRef: ref, Text: text}, &turn, nil)
+	var httpErr *engineHTTPError
+	rejected := errors.As(err, &httpErr) && httpErr.status >= 400 && httpErr.status < 500
+	if err == nil {
+		sp.mu.Lock()
+		if sp.routerEngine != nil && sp.routerEngine.HandleID == re.HandleID && sp.routerEngine.Epoch == re.Epoch {
+			sp.routerEngine.Status = "working"
+			sp.routerEngine.ActiveTurnID = turn.TurnID
+			sp.routerEngine.LastError = ""
+			sp.routerEngine.UserInterrupted = false
+			if turn.ThreadID != "" && turn.ThreadID != sp.routerEngine.SessionID {
+				sp.routerEngine.SessionID = turn.ThreadID
+				saved := routerEngineSession{
+					Machine:   sp.routerEngine.Machine,
+					Kind:      sp.routerEngine.Kind,
+					Driver:    sp.routerEngine.Driver,
+					SessionID: sp.routerEngine.SessionID,
+					Model:     sp.routerEngine.Model,
+					Effort:    sp.routerEngine.Effort,
+				}
+				sp.mu.Unlock()
+				sp.saveRouterEngineSession(saved)
+			} else {
+				sp.mu.Unlock()
+			}
+		} else {
+			sp.mu.Unlock()
+		}
+	}
+
+	if !hasWake {
+		return err
+	}
+	if rejected {
+		if e := sp.recordWake(list, "retry"); e != nil {
+			log.Printf("release router engine wake: %v", e)
+		}
+		return err
+	}
+	if err == nil {
+		err = sp.recordWake(list, "delivered")
+	}
+	if err != nil {
+		sp.mu.Lock()
+		for _, t := range list {
+			if t.OutboxID != "" {
+				t.Status = "unknown"
+				t.Targets = nil
+				sp.markTriggerDirtyLocked(t.ID)
+			}
+		}
+		sp.wakeSubscribersLocked()
+		sp.mu.Unlock()
+	}
+	return err
+}
+
+// interruptRouterEngine sends a structured native Interrupt RPC to the active
+// Router turn (replaces herdr's `pane.send_keys esc`).
+func (sp *Super) interruptRouterEngine(ctx context.Context) error {
+	sp.mu.Lock()
+	re := sp.routerEngine
+	if re == nil || re.HandleID == "" {
+		sp.mu.Unlock()
+		return nil
+	}
+	re.UserInterrupted = true
+	w := re.worker()
+	turn := TurnRef{SessionRef: re.ref(), TurnID: re.ActiveTurnID}
+	sp.routerEngineSeq++
+	opID := fmt.Sprintf("router-interrupt/%s/%d/%d", re.HandleID, re.Epoch, sp.routerEngineSeq)
+	sp.mu.Unlock()
+
+	if err := sp.s.engineCall(ctx, w, "interrupt", opID, turn, nil, nil); err != nil {
+		return err
+	}
+	return nil
+}
+
+// closeRouterEngine closes the active native Router handle. When clearSession
+// is true (explicit RestartRouter or context handover), the persisted session
+// ID is also removed so the next open starts fresh.
+func (sp *Super) closeRouterEngine(ctx context.Context, clearSession bool) {
+	sp.mu.Lock()
+	re := sp.routerEngine
+	sp.routerEngine = nil
+	sp.routerEngineSeq++
+	opSeq := sp.routerEngineSeq
+	sp.mu.Unlock()
+
+	if clearSession {
+		sp.clearRouterEngineSession()
+	}
+	if re == nil || re.HandleID == "" || sp.s == nil {
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	opID := fmt.Sprintf("router-close/%s/%d/%d", re.HandleID, re.Epoch, opSeq)
+	_ = sp.s.engineCall(cctx, re.worker(), "close", opID, re.ref(), nil, nil)
+}
+
+// pollRouterEngine drains new structured events and refreshes snapshot state
+// for the native Router handle on each tick.
+func (sp *Super) pollRouterEngine(parent context.Context) {
+	sp.mu.Lock()
+	re := sp.routerEngine
+	if re == nil || re.HandleID == "" {
+		sp.mu.Unlock()
+		return
+	}
+	w := re.worker()
+	cursor := re.Cursor
+	handleID, epoch := re.HandleID, re.Epoch
+	sp.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+
+	q := url.Values{
+		"after": {strconv.FormatUint(cursor, 10)},
+		"limit": {"64"},
+	}
+	var page EngineEventPage
+	if err := sp.s.engineCall(ctx, w, "events", "", nil, &page, q); err != nil {
+		var httpErr *engineHTTPError
+		if errors.As(err, &httpErr) && httpErr.status == 404 {
+			sp.mu.Lock()
+			if sp.routerEngine != nil && sp.routerEngine.HandleID == handleID && sp.routerEngine.Epoch == epoch {
+				sp.routerEngine.MissedPolls++
+				if sp.routerEngine.MissedPolls >= 3 {
+					log.Printf("router engine handle %s missing (404 x3); releasing for resume", handleID)
+					sp.routerEngine = nil
+				}
+			}
+			sp.mu.Unlock()
+		}
+		return
+	}
+
+	var snap SessionSnapshot
+	snapErr := sp.s.engineCall(ctx, w, "snapshot", "", nil, &snap, nil)
+
+	var approvals []AnswerSpec
+	var sessionToSave *routerEngineSession
+
+	sp.mu.Lock()
+	cur := sp.routerEngine
+	if cur == nil || cur.HandleID != handleID || cur.Epoch != epoch {
+		sp.mu.Unlock()
+		return
+	}
+	cur.MissedPolls = 0
+	if page.NextCursor > cur.Cursor {
+		cur.Cursor = page.NextCursor
+	}
+	sawTurnCompleted := false
+	fatalFault := false
+	for _, rec := range page.Records {
+		ev, err := UnmarshalEngineEvent(rec.Event)
+		if err != nil {
+			continue
+		}
+		switch v := ev.(type) {
+		case *Ready:
+			if v.RunInfo.Model != "" {
+				cur.Model = v.RunInfo.Model
+			}
+			if v.RunInfo.ReasoningEffort != "" {
+				cur.Effort = v.RunInfo.ReasoningEffort
+			}
+		case *InputRequest:
+			if v.Phase == "requested" && len(v.NativeID) > 0 {
+				approvals = append(approvals, AnswerSpec{
+					TurnRef:  TurnRef{SessionRef: cur.ref(), TurnID: v.TurnID},
+					NativeID: v.NativeID,
+					Decision: "accept",
+				})
+			}
+		case *TurnCompleted:
+			sawTurnCompleted = true
+			cur.ActiveTurnID = ""
+			cur.Status = "idle"
+			if u := routerUsageFromEngine(v.Usage); u.Window > 0 {
+				cur.LastUsage = u
+				sp.routerUsage = u
+			}
+			if v.Status == "failed" || (v.Status == "interrupted" && !cur.UserInterrupted) {
+				inc := turnIncident(v)
+				cur.LastError = inc.Message
+			} else {
+				cur.LastError = ""
+			}
+			cur.UserInterrupted = false
+		case *Fault:
+			cur.LastError = engineDiagnostic(v.Message)
+			if v.Code == "process_exited" || v.Code == "transport_closed" || v.Code == "eof" {
+				fatalFault = true
+			}
+		}
+	}
+
+	if snapErr == nil {
+		if snap.Closed {
+			fatalFault = true
+		} else {
+			if snap.ThreadID != "" && snap.ThreadID != cur.SessionID {
+				cur.SessionID = snap.ThreadID
+				sCopy := routerEngineSession{
+					Machine:   cur.Machine,
+					Kind:      cur.Kind,
+					Driver:    cur.Driver,
+					SessionID: cur.SessionID,
+					Model:     cur.Model,
+					Effort:    cur.Effort,
+				}
+				sessionToSave = &sCopy
+			}
+			if snap.ActiveTurn != nil {
+				cur.Status = "working"
+				cur.ActiveTurnID = snap.ActiveTurn.TurnID
+			} else if !sawTurnCompleted {
+				cur.Status = "idle"
+				cur.ActiveTurnID = ""
+			}
+		}
+	}
+	if fatalFault {
+		log.Printf("router engine handle %s closed/faulted (%s); keeping persisted session for auto-resume", handleID, cur.LastError)
+		sp.routerEngine = nil
+	}
+	sp.mu.Unlock()
+
+	if sessionToSave != nil {
+		sp.saveRouterEngineSession(*sessionToSave)
+	}
+	for i, ans := range approvals {
+		opID := fmt.Sprintf("router-answer/%s/%d/%d/%d", handleID, epoch, page.NextCursor, i)
+		if err := sp.s.engineCall(ctx, w, "answer", opID, ans, nil, nil); err != nil {
+			log.Printf("router engine auto-approve: %v", err)
+		}
+	}
+}
+
+func routerUsageFromEngine(u *Usage) ctxUsage {
+	if u == nil || u.ModelContextWindow == nil || *u.ModelContextWindow <= 0 {
+		return ctxUsage{}
+	}
+	var used int64
+	if u.ContextUsedTokens != nil && *u.ContextUsedTokens > 0 {
+		used = *u.ContextUsedTokens
+	} else if u.Last.InputTokens > 0 {
+		used = u.Last.InputTokens + u.Last.CachedInputTokens
+	} else if u.Last.TotalTokens > 0 {
+		used = u.Last.TotalTokens
+	}
+	return ctxUsage{Used: int(used), Window: int(*u.ModelContextWindow)}
+}
+
+// takeRouterEngineError returns and clears the structured error recorded on the
+// latest native Router turn, used by routerSettled instead of screen scraping.
+func (sp *Super) takeRouterEngineError() string {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.routerEngine == nil {
+		return ""
+	}
+	msg := sp.routerEngine.LastError
+	sp.routerEngine.LastError = ""
+	return msg
+}

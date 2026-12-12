@@ -91,6 +91,7 @@ type routerView struct {
 	Alive   bool   `json:"alive"`
 	Status  string `json:"status"`
 	PaneID  string `json:"pane_id,omitempty"`
+	Driver  string `json:"driver,omitempty"`
 	Kind    string `json:"kind"`
 	Machine string `json:"machine,omitempty"`
 	// How full its context is (percent), and when it rotates to a fresh session.
@@ -146,7 +147,11 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 	v.Roles = sp.st.Settings.Roles
 	if a, ok := live[routerName]; ok && !sp.routerLaunching {
 		_, rm := split(a.Pane)
-		v.Router = routerView{Alive: true, Status: a.Status, PaneID: a.Pane, Kind: a.Kind, Machine: rm}
+		driver := ""
+		if isRouterEnginePane(a.Pane) && sp.routerEngine != nil {
+			driver = sp.routerEngine.Driver
+		}
+		v.Router = routerView{Alive: true, Status: a.Status, PaneID: a.Pane, Driver: driver, Kind: a.Kind, Machine: rm}
 		if asked := sp.routerAskedAt; a.Status == "working" && !asked.IsZero() {
 			for i := len(sp.st.Entries) - 1; i >= 0 && !sp.st.Entries[i].At.Before(asked); i-- {
 				e := sp.st.Entries[i]
@@ -1921,6 +1926,7 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		routerChanged = kinds[ns.RouterKind] != kinds[old.RouterKind] ||
 			ns.RouterMachine != old.RouterMachine ||
+			ns.RouterEngine != old.RouterEngine ||
 			ns.RouterModel != old.RouterModel ||
 			ns.RouterEffort != old.RouterEffort ||
 			strings.Join(ns.RouterArgs, " ") != strings.Join(old.RouterArgs, " ")
@@ -2003,6 +2009,11 @@ func (s *Server) superInterruptRouter(w http.ResponseWriter, r *http.Request) {
 	sp.mu.Unlock()
 
 	if !ok || a.Pane == "" {
+		writeJSON(w, 200, map[string]any{"ok": true, "drained": drained})
+		return
+	}
+	if isRouterEnginePane(a.Pane) {
+		_ = sp.interruptRouterEngine(ctx)
 		writeJSON(w, 200, map[string]any{"ok": true, "drained": drained})
 		return
 	}

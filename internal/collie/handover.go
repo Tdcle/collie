@@ -99,7 +99,10 @@ func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, q
 	}
 	localPane, machine := split(a.Pane)
 	var u ctxUsage
-	if a.Session != "" || kind == "agy" {
+	if isRouterEnginePane(a.Pane) {
+		u = sp.routerEngineUsage()
+	}
+	if u.Window == 0 && (a.Session != "" || kind == "agy") {
 		if machine != "" {
 			u, _ = sp.pullRouterFromNode(ctx, machine, kind, a.Session, localPane, window)
 		} else if path, format := sp.s.findTranscript(kind, "id", a.Session, a.Pane, sp.routerDir()); path != "" {
@@ -146,8 +149,14 @@ This turn is for the files alone: edit them, then stop. Your next session handle
 	if machine != "" {
 		_, _ = sp.pushRouterToNode(ctx, machine)
 	}
-	if err := sp.s.herdr.Prompt(ctx, a.Pane, prompt); err != nil {
-		log.Printf("handover prompt: %v", err)
+	var promptErr error
+	if isRouterEnginePane(a.Pane) {
+		promptErr = sp.sendRouterEngine(ctx, prompt, nil, false)
+	} else {
+		promptErr = sp.s.herdr.Prompt(ctx, a.Pane, prompt)
+	}
+	if promptErr != nil {
+		log.Printf("handover prompt: %v", promptErr)
 		return
 	}
 	sp.mu.Lock()

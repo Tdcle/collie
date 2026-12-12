@@ -221,6 +221,7 @@ type Settings struct {
 	Roles         []RoleProfile `json:"roles,omitempty"`
 	RouterKind    string   `json:"router_kind"`
 	RouterMachine string   `json:"router_machine,omitempty"`
+	RouterEngine  bool     `json:"router_engine,omitempty"`
 	RouterArgs    []string `json:"router_args,omitempty"`
 	// Model and thinking effort, "" for the agent's own default.
 	RouterModel   string `json:"router_model,omitempty"`

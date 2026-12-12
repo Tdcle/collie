@@ -17,10 +17,14 @@ import (
 func (sp *Super) routerDir() string { return filepath.Join(sp.dir, "router") }
 
 func (sp *Super) ensureRouter(ctx context.Context) {
-	if sp.s == nil || sp.s.herdr == nil {
+	if sp.s == nil {
 		return
 	}
 	sp.mu.Lock()
+	if !sp.routerEngineEnabledLocked() && sp.s.herdr == nil {
+		sp.mu.Unlock()
+		return
+	}
 	if sp.routerLaunching || time.Since(sp.routerLaunchAt) < 45*time.Second {
 		sp.mu.Unlock()
 		return
@@ -31,7 +35,17 @@ func (sp *Super) ensureRouter(ctx context.Context) {
 
 	go func() {
 		defer func() { sp.mu.Lock(); sp.routerLaunching = false; sp.mu.Unlock() }()
-		targetMachine, kind, resolveErr := sp.resolveRouterTarget(st)
+		var (
+			targetMachine *Machine
+			kind          string
+			resolveErr    error
+		)
+		if st.RouterEngine && engineDriverName(kinds[st.RouterKind]) != "" && (sp.s.herdr == nil || st.RouterMachine == "") {
+			targetMachine = &Machine{ID: "", Name: "hub", Local: true, Online: true}
+			kind = kinds[st.RouterKind]
+		} else {
+			targetMachine, kind, resolveErr = sp.resolveRouterTarget(st)
+		}
 		if resolveErr != nil {
 			sp.mu.Lock()
 			sp.recordRouterLaunchErrorLocked(resolveErr)
@@ -44,12 +58,15 @@ func (sp *Super) ensureRouter(ctx context.Context) {
 		if kinds[kind] != kinds[sp.st.Settings.RouterKind] {
 			model, effort = "", ""
 		}
+		useEngine := sp.st.Settings.RouterEngine && engineDriverName(kinds[kind]) != ""
 		args := append(append([]string{}, sp.st.Settings.RouterArgs...), modelArgs(kind, model, effort)...)
 		args = withBypass(args, kind)
 		sp.setRouterRun([2]string{model, effort})
 		sp.mu.Unlock()
 
-		sp.closeStaleRouterWorkspaces(context.Background())
+		if !useEngine {
+			sp.closeStaleRouterWorkspaces(context.Background())
+		}
 		if err := sp.writeRouterFilesFor(targetMachine); err != nil {
 			log.Printf("router files: %v", err)
 		}
@@ -65,6 +82,27 @@ func (sp *Super) ensureRouter(ctx context.Context) {
 				sp.mu.Unlock()
 				return
 			}
+		}
+		if useEngine {
+			resumed, err := sp.openRouterEngine(lctx, targetMachine, kind, rdir, model, effort)
+			sp.mu.Lock()
+			defer sp.mu.Unlock()
+			if err != nil {
+				sp.recordRouterLaunchErrorLocked(err)
+				return
+			}
+			sp.routerFresh = !resumed
+			sp.routerActiveMachine = machineID
+			where := kind + " · 原生驱动"
+			if !targetMachine.Local && targetMachine.Name != "" {
+				where = kind + " @ " + targetMachine.Name + " · 原生驱动"
+			}
+			if resumed {
+				sp.addEntryLocked("event", mainThread, "Collie 已续接会话（"+where+"）", routerName, "info")
+			} else {
+				sp.addEntryLocked("event", mainThread, "Collie 已唤醒（"+where+"）", routerName, "info")
+			}
+			return
 		}
 		pane, err := sp.startBrain(lctx, machineID, kinds[kind], routerName, rdir, routerLabel, args)
 		sp.mu.Lock()
@@ -106,17 +144,20 @@ func (sp *Super) recordRouterLaunchErrorLocked(err error) {
 }
 
 func (sp *Super) RestartRouter(ctx context.Context) error {
-	if live, ok := sp.liveAgents(ctx); ok {
-		if a, ok := live[routerName]; ok {
-			var p Pane
-			if err := sp.s.herdr.Call(ctx, "pane.get", map[string]any{"pane_id": a.Pane}, &struct {
-				Pane *Pane `json:"pane"`
-			}{&p}); err == nil && p.WorkspaceID != "" {
-				sp.s.herdr.Call(ctx, "workspace.close", map[string]any{"workspace_id": p.WorkspaceID}, nil)
+	sp.closeRouterEngine(ctx, true)
+	if sp.s != nil && sp.s.herdr != nil {
+		if live, ok := sp.liveAgents(ctx); ok {
+			if a, ok := live[routerName]; ok && !isRouterEnginePane(a.Pane) {
+				var p Pane
+				if err := sp.s.herdr.Call(ctx, "pane.get", map[string]any{"pane_id": a.Pane}, &struct {
+					Pane *Pane `json:"pane"`
+				}{&p}); err == nil && p.WorkspaceID != "" {
+					sp.s.herdr.Call(ctx, "workspace.close", map[string]any{"workspace_id": p.WorkspaceID}, nil)
+				}
 			}
 		}
+		sp.closeStaleRouterWorkspaces(ctx)
 	}
-	sp.closeStaleRouterWorkspaces(ctx)
 	sp.mu.Lock()
 	sp.routerLaunchAt = time.Time{}
 	sp.routerActiveMachine = ""
@@ -690,14 +731,21 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 		return
 	}
 
-	rr, err := sp.s.herdr.Read(ctx, pane, "recent", "text", 60)
-	if err != nil {
-		return
-	}
-	msg := routerScreenError(rr.Text)
-	class := classifyRouterTurnError(msg)
-	if stop := nativeScreenStop(kind, rr.Text); stop != "" {
-		msg, class = stop, routerErrPermanent
+	var msg string
+	var class routerErrorClass
+	if isRouterEnginePane(pane) {
+		msg = sp.takeRouterEngineError()
+		class = classifyRouterTurnError(msg)
+	} else {
+		rr, err := sp.s.herdr.Read(ctx, pane, "recent", "text", 60)
+		if err != nil {
+			return
+		}
+		msg = routerScreenError(rr.Text)
+		class = classifyRouterTurnError(msg)
+		if stop := nativeScreenStop(kind, rr.Text); stop != "" {
+			msg, class = stop, routerErrPermanent
+		}
 	}
 	if msg != "" {
 		sp.mu.Lock()
@@ -832,7 +880,7 @@ func (sp *Super) runRouterRetry(gen uint64, wasChat bool, pane string) {
 	srv := sp.s
 	sp.mu.Unlock()
 
-	if srv == nil || srv.herdr == nil {
+	if srv == nil || (!isRouterEnginePane(pane) && srv.herdr == nil) {
 		sp.mu.Lock()
 		if sp.routerRetryGen == gen {
 			sp.routerRetrying = false
@@ -854,8 +902,14 @@ func (sp *Super) runRouterRetry(gen uint64, wasChat bool, pane string) {
 	if !selected {
 		return
 	}
-	if err := srv.herdr.Prompt(ctx, pane, routerRetryPrompt); err != nil {
-		log.Printf("router retry: %v", err)
+	var retryErr error
+	if isRouterEnginePane(pane) {
+		retryErr = sp.sendRouterEngine(ctx, routerRetryPrompt, nil, false)
+	} else {
+		retryErr = srv.herdr.Prompt(ctx, pane, routerRetryPrompt)
+	}
+	if retryErr != nil {
+		log.Printf("router retry: %v", retryErr)
 		sp.mu.Lock()
 		if sp.routerRetryGen == gen {
 			sp.routerRetrying = false

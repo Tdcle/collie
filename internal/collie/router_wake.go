@@ -148,6 +148,9 @@ func (sp *Super) promptRouter(ctx context.Context, pane, text string, list []*Tr
 }
 
 func (sp *Super) routerReady(ctx context.Context, a liveAgent) bool {
+	if isRouterEnginePane(a.Pane) {
+		return true
+	}
 	sp.mu.Lock()
 	invalid := sp.routerInvalidPane
 	sp.mu.Unlock()

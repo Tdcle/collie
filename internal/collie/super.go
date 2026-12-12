@@ -57,7 +57,9 @@ type Super struct {
 
 	routerInvalidPane   string
 	routerLaunching     bool
-	routerActiveMachine string   // machine ID hosting the active Router ("", "hub", or node ID)
+	routerActiveMachine string             // machine ID hosting the active Router ("", "hub", or node ID)
+	routerEngine        *routerEngineState // active structured EngineDriver session when Settings.RouterEngine is on
+	routerEngineSeq     uint64             // monotonic op/epoch sequence for routerEngine
 	rereadTrig          *Trigger // the pending "re-read ROUTER.md", if any
 	routerLaunchAt      time.Time
 	routerFresh         bool
@@ -692,14 +694,49 @@ type agentSnapshot struct {
 }
 
 func (sp *Super) liveSnapshot(ctx context.Context) (agentSnapshot, bool) {
-	if sp.s == nil || sp.s.herdr == nil {
+	if sp.s == nil {
 		return agentSnapshot{}, false
 	}
-	agents, evidence, err := sp.s.herdr.AgentsWithEvidence(ctx)
-	if err != nil {
+	var snap agentSnapshot
+	haveHerdr := false
+	if sp.s.herdr != nil {
+		if agents, evidence, err := sp.s.herdr.AgentsWithEvidence(ctx); err == nil {
+			snap = sp.liveSnapshotFromList(agents, evidence)
+			haveHerdr = true
+		}
+	}
+	sp.mu.Lock()
+	engineOn := sp.routerEngineEnabledLocked()
+	hasEngine := sp.hasRouterEngineLocked()
+	if !haveHerdr && !engineOn && !hasEngine {
+		sp.mu.Unlock()
 		return agentSnapshot{}, false
 	}
-	return sp.liveSnapshotFromList(agents, evidence), true
+	if snap.live == nil {
+		snap.live = map[string]liveAgent{}
+	}
+	if snap.present == nil {
+		snap.present = map[string]bool{}
+	}
+	if snap.answered == nil {
+		snap.answered = map[string]bool{}
+	}
+	if hasEngine {
+		re := sp.routerEngine
+		if engineOn && re.Machine == routerMachineID(sp.st.Settings) && re.Kind == kinds[sp.st.Settings.RouterKind] {
+			snap.live[routerName] = re.liveView()
+			snap.answered[re.Machine] = true
+		} else {
+			delete(snap.live, routerName)
+		}
+	} else if engineOn {
+		delete(snap.live, routerName)
+		if sp.routerEngineTargetAvailableLocked() {
+			snap.answered[routerMachineID(sp.st.Settings)] = true
+		}
+	}
+	sp.mu.Unlock()
+	return snap, true
 }
 
 func (sp *Super) liveSnapshotFromList(agents []Agent, evidence agentListEvidence) agentSnapshot {
@@ -857,6 +894,7 @@ func (sp *Super) tick(parent context.Context) {
 	sp.resumeDeliveryRetries()
 	sp.reconcileWorkerConnections()
 	sp.pollEngines(parent)
+	sp.pollRouterEngine(parent)
 	sp.reconcileLaunches(parent)
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
@@ -1623,7 +1661,11 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 		}
 		err = sp.deliverBrief(ctx, contextWorker, b.String())
 	} else if target == routerName {
-		err = sp.promptRouter(ctx, pane, b.String(), list, routerWake)
+		if isRouterEnginePane(pane) {
+			err = sp.sendRouterEngine(ctx, b.String(), list, routerWake)
+		} else {
+			err = sp.promptRouter(ctx, pane, b.String(), list, routerWake)
+		}
 	} else {
 		err = sp.s.herdr.Prompt(ctx, pane, b.String())
 	}
