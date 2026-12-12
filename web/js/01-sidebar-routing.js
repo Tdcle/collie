@@ -415,7 +415,7 @@
     if (hPath.startsWith("#/p/")) { next = "pane"; id = decodeURIComponent(hPath.slice(4)); }
     else if (hPath.startsWith("#/x/")) { next = "ext"; id = decodeURIComponent(hPath.slice(4)); }
     else if (hPath.startsWith("#/h/")) { next = "ext"; id = "h:" + decodeURIComponent(hPath.slice(4)); }
-    else if (hPath === "#/file") { next = "file"; id = (hQuery?.get("path") || "") + "@" + (hQuery?.get("machine") || ""); }
+    else if (hPath === "#/file") { next = "file"; id = JSON.stringify([hQuery?.get("path"), hQuery?.get("machine")]); }
     else if (hPath === "#/collie") next = "collie";
     else if (hPath === "#/eval" || hPath.startsWith("#/eval/")) { next = "eval"; }
     else if (hPath === "#/trace" || hPath.startsWith("#/trace/")) { replaceHash("#/eval"); h = "#/eval"; next = "eval"; }
@@ -454,6 +454,7 @@
       return;
     }
     saveCurrentScroll();
+    if (view === "file") cancelWideFile();
     if ($("#app")?.classList.contains("has-file") && (next === "file" || matchMedia("(max-width: 1000px)").matches)) closeFilePane();
     if (view === "ext" && (next !== "ext" || id !== extCur)) { closeExt(); }
     if (view === "pane" && (next !== "pane" || id !== current)) closeStream();
@@ -481,7 +482,7 @@
     if (PANEL_VIEWS.has(next)) openPanel(next);
     if (next === "devices") openDevices();
     if (next === "ext") openExt(id);
-    if (next === "file") openWideFile(hQuery?.get("path") || "", hQuery?.get("machine") || "");
+    if (next === "file") openWideFile(hQuery?.get("path") || "", hQuery?.get("machine") ?? undefined);
     if (next === "pane") {
       $("#gone").hidden = true;
       const th = $("#thread");

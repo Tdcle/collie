@@ -3,12 +3,15 @@ package collie
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -92,6 +95,11 @@ func (s *Server) browserDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := url.Values{"download": {"1"}, "path": {r.PostForm.Get("path")}, "machine": {r.PostForm.Get("machine")}}
+	for _, key := range []string{"direct", "version"} {
+		if value := r.PostForm.Get(key); value != "" {
+			q.Set(key, value)
+		}
+	}
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, "/api/file?"+q.Encode(), nil)
 	if err != nil {
 		writeJSON(w, 400, map[string]any{"error": "无效下载请求"})
@@ -114,36 +122,38 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "仅支持直接打开 .html 或 .htm 文件"})
 		return
 	}
-	fi, err := os.Stat(p)
-	switch {
-	case os.IsNotExist(err):
-		if !s.node && s.herdr != nil && q.Get("machine") == "" {
-			if isDownload && s.tryRemoteDownloadFile(w, r, raw) {
-				return
-			}
-			if !isDownload && as == "html" && s.tryRemoteHTMLFile(w, r, raw) {
-				return
-			}
-		}
-		writeJSON(w, 404, map[string]any{"error": "找不到这个文件"})
-		return
-	case err != nil:
-		writeJSON(w, 400, map[string]any{"error": err.Error()})
-		return
-	case !fi.Mode().IsRegular():
-		writeJSON(w, 400, map[string]any{"error": "仅支持普通文件"})
+	// Browser and master credentials are owners. The node only accepts
+	// requests on its authenticated Hub tunnel. Never infer direct access
+	// from a path, a Markdown link or a report supplied by an agent.
+	if !validFileName(raw, p) {
+		writeJSON(w, 400, map[string]any{"error": "文件路径或盘符无效"})
 		return
 	}
-	f, err := os.Open(p)
+	roots := []string{s.home}
+	if s.node {
+		roots = append(roots, q["project_root"]...)
+	} else {
+		roots = append(roots, s.fileProjectRoots("")...)
+	}
+	f, err := openBoundFile(p, roots, q.Get("direct") == "1")
 	if err != nil {
-		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		status, msg := 403, "文件不在允许目录内，或目标包含不安全的链接"
+		if errors.Is(err, os.ErrNotExist) {
+			status, msg = 404, "找不到这个文件"
+		}
+		writeJSON(w, status, map[string]any{"error": msg})
 		return
 	}
 	defer f.Close()
-
-	fi, err = f.Stat()
+	fi, err := f.Stat()
 	if err != nil || !fi.Mode().IsRegular() {
-		writeJSON(w, 400, map[string]any{"error": "无法读取普通文件"})
+		writeJSON(w, 400, map[string]any{"error": "仅支持普通文件"})
+		return
+	}
+	version := fmt.Sprintf("%x-%x", fi.ModTime().UnixNano(), fi.Size())
+	w.Header().Set("Cache-Control", "no-store")
+	if want := q.Get("version"); want != "" && want != version {
+		writeJSON(w, 409, map[string]any{"error": "文件已更新，请重新打开"})
 		return
 	}
 	extKind := classifyArtifactExt(p)
@@ -165,7 +175,7 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		writeJSON(w, 200, map[string]any{
-			"ok":   true,
+			"ok": true, "version": version, "slices": true,
 			"kind": kind,
 			"size": fi.Size(),
 			"name": baseOfPath(p),
@@ -225,7 +235,28 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 	if as == "image" || as == "pdf" {
 		limit = fileArtifactMax
 	}
-	b, _ := io.ReadAll(io.LimitReader(f, limit))
+	if as != "image" && as != "pdf" && q.Has("limit") {
+		n, err := strconv.ParseInt(q.Get("limit"), 10, 64)
+		offset, offsetErr := strconv.ParseInt(q.Get("offset"), 10, 64)
+		if q.Has("offset") && offsetErr != nil {
+			writeJSON(w, 400, map[string]string{"error": "无效的文件偏移"})
+			return
+		}
+		if err != nil || n < 1 || n > fileTextMax || offset < 0 || offset > fi.Size() {
+			writeJSON(w, 400, map[string]any{"error": "无效的文件片段"})
+			return
+		}
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "无法定位文件"})
+			return
+		}
+		limit = n
+	}
+	b, err := io.ReadAll(io.LimitReader(f, limit))
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": "文件读取失败"})
+		return
+	}
 
 	kind := "text"
 	switch {
@@ -268,93 +299,85 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 	w.Write(b)
 }
 
-// tryRemoteDownloadFile looks across connected online nodes when a direct
-// ?download=1 link hits the hub without a machine parameter and is not on hub.
-func (s *Server) tryRemoteDownloadFile(w http.ResponseWriter, r *http.Request, rawPath string) bool {
-	for _, m := range s.herdr.Machines() {
-		if m.Local || !m.Online {
-			continue
-		}
-		client, err := s.herdr.Client(m.ID)
-		if err != nil {
-			continue
-		}
-		u := "http://node/api/file?download=1&path=" + url.QueryEscape(rawPath)
-		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, u, nil)
-		if err != nil {
-			continue
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			continue
-		}
-		if resp.StatusCode == http.StatusNotFound {
-			resp.Body.Close()
-			continue
-		}
-		defer resp.Body.Close()
-		h := w.Header()
-		for _, k := range []string{"Content-Type", "Content-Disposition", "Content-Length", "X-File-Kind", "X-File-Size", "X-File-Path"} {
-			if v := resp.Header.Get(k); v != "" {
-				h.Set(k, v)
-			}
-		}
-		if resp.StatusCode == http.StatusOK {
-			h.Set("Content-Type", "application/octet-stream")
-			if h.Get("Content-Disposition") == "" {
-				h.Set("Content-Disposition", attachmentDisposition(rawPath))
-			}
-			h.Set("Content-Security-Policy", "sandbox")
-			h.Set("Cache-Control", "no-store")
-		}
-		w.WriteHeader(resp.StatusCode)
-		if resp.StatusCode == http.StatusOK && classifyArtifactExt(rawPath) == "video" {
-			io.Copy(w, resp.Body)
-		} else {
-			io.Copy(w, io.LimitReader(resp.Body, fileArtifactMax+4096))
-		}
-		return true
+func (s *Server) fileProjectRoots(machine string) []string {
+	if s.sup == nil || s.sup.db == nil {
+		return nil
 	}
-	return false
+	var roots []string
+	for _, p := range s.snapshotProjects() {
+		if p.Machine == machine && p.HostApp == "" {
+			roots = append(roots, p.Cwd)
+			roots = append(roots, p.Roots...)
+		}
+	}
+	return roots
 }
 
-// tryRemoteHTMLFile looks across connected online nodes when a direct ?as=html
-// link hits the hub without a machine parameter and the file is not on the hub.
-func (s *Server) tryRemoteHTMLFile(w http.ResponseWriter, r *http.Request, rawPath string) bool {
-	for _, m := range s.herdr.Machines() {
-		if m.Local || !m.Online {
-			continue
+func validFileName(raw, p string) bool {
+	if raw == "" || !filepath.IsAbs(p) {
+		return false
+	}
+	if runtime.GOOS != "windows" {
+		return !isWindowsPath(raw)
+	}
+	// No UNC, device namespaces, drive-relative names or NTFS alternate streams.
+	name := strings.ReplaceAll(raw, "/", `\`)
+	if strings.HasPrefix(name, `\\`) {
+		return false
+	}
+	if len(name) > 1 && name[1] == ':' {
+		if len(name) < 3 || !isAlpha(name[0]) || name[2] != '\\' {
+			return false
 		}
-		client, err := s.herdr.Client(m.ID)
+		name = name[2:]
+	}
+	return !strings.Contains(name, ":") && len(filepath.VolumeName(p)) == 2
+}
+
+// os.Root keeps resolution relative to an open directory even if a
+// component is swapped between validation and open. Check the handle too.
+func openBoundFile(p string, roots []string, direct bool) (*os.File, error) {
+	if direct {
+		fi, err := os.Stat(p)
 		if err != nil {
+			return nil, err
+		}
+		if !fi.Mode().IsRegular() {
+			return nil, os.ErrPermission
+		}
+		return os.Open(p)
+	}
+	for _, rawRoot := range roots {
+		if rawRoot == "" {
 			continue
 		}
-		u := "http://node/api/file?as=html&path=" + url.QueryEscape(rawPath)
-		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, u, nil)
-		if err != nil {
+		root := expandIn(roots[0], rawRoot)
+		rel, err := filepath.Rel(root, p)
+		if err != nil || !filepath.IsLocal(rel) {
 			continue
 		}
-		resp, err := client.Do(req)
-		if err != nil {
-			continue
+		if !safeFileComponents(p) {
+			return nil, os.ErrPermission
 		}
-		if resp.StatusCode == http.StatusNotFound {
-			resp.Body.Close()
-			continue
-		}
-		defer resp.Body.Close()
-		h := w.Header()
-		for _, k := range []string{"Content-Type", "Content-Security-Policy", "Cache-Control", "X-File-Kind", "X-File-Size", "X-File-Path"} {
-			if v := resp.Header.Get(k); v != "" {
-				h.Set(k, v)
+		if root != roots[0] {
+			real, err := filepath.EvalSymlinks(root)
+			if err != nil || real != root {
+				return nil, os.ErrPermission
 			}
 		}
-		if resp.StatusCode == http.StatusOK {
-			setHTMLSandboxHeaders(h)
+		dir, err := os.OpenRoot(root)
+		if err != nil {
+			return nil, err
 		}
-		w.WriteHeader(resp.StatusCode)
-		io.Copy(w, io.LimitReader(resp.Body, fileHTMLMax+4096))
-		return true
+		defer dir.Close()
+		fi, err := dir.Stat(rel)
+		if err != nil {
+			return nil, err
+		}
+		if !fi.Mode().IsRegular() {
+			return nil, os.ErrPermission
+		}
+		return dir.Open(rel)
 	}
-	return false
+	return nil, os.ErrPermission
 }

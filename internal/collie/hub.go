@@ -144,6 +144,12 @@ func (s *Server) forwardWithProject(w http.ResponseWriter, r *http.Request, mach
 			pr.Out.URL.Path, pr.Out.URL.RawPath = path, ""
 			q := pr.In.URL.Query()
 			q.Del("machine")
+			if path == "/api/file" {
+				q.Del("project_root")
+				for _, root := range s.fileProjectRoots(machine) {
+					q.Add("project_root", root)
+				}
+			}
 			pr.Out.URL.RawQuery = q.Encode()
 			pr.Out.Header.Del("Authorization")
 			pr.Out.Header.Del("Cookie")

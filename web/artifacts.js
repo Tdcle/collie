@@ -126,7 +126,7 @@
   const NUM_CELL_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?%?$/;
 
   function initArtifacts(deps) {
-    const { $, esc, tilde, fmtSize, toast, routeReq, fileTries, machineName, getMachinesCount, mdRender, setFileHead, HL } = deps;
+    const { $, esc, tilde, fmtSize, toast, routeReq, machineName, getMachinesCount, mdRender, setFileHead, HL } = deps;
 
     function artifactsIn(text, renderedHTML = "") {
       const list = extractArtifacts(text, renderedHTML);
@@ -150,70 +150,39 @@
       }).join("")}</div>`;
     }
 
-    async function downloadArtifact(path, knownMachine, triggerBtn) {
+    async function downloadArtifact(path, knownMachine, triggerBtn, meta) {
       if (triggerBtn) { triggerBtn.disabled = true; triggerBtn.classList.add("busy"); }
       try {
-        if (isVideoPath(path)) {
-          let machine = knownMachine;
-          if (machine === undefined) {
-            const file = await deps.findFile(path);
-            if (!file) throw new Error("在连接的电脑上未找到该文件");
-            machine = file.machine;
+        const file = meta || await deps.findFile(path, knownMachine, triggerBtn);
+        if (!file || file.signal?.aborted) return;
+        if (file.kind !== "video" && file.size > FILE_DL_MAX) throw new Error("文件超过 100 MB 下载上限");
+        const query = new URLSearchParams({ path, machine: file.machine, download: "1" });
+        if (file.direct) query.set("direct", "1");
+        if (file.version) query.set("version", file.version);
+        const r = routeReq("/api/file?" + query);
+        if (r.hub) {
+          const dest = new URL(r.url);
+          const form = document.createElement("form");
+          form.method = "post";
+          form.action = dest.origin + dest.pathname + "/download";
+          for (const [name, value] of Object.entries({ path: dest.searchParams.get("path"), machine: dest.searchParams.get("machine"), token: r.hub.token, ...(file.direct ? {direct:"1"} : {}), ...(file.version ? {version:file.version} : {}) })) {
+            const input = document.createElement("input");
+            input.type = "hidden";
+            input.name = name;
+            input.value = value;
+            form.append(input);
           }
-          const query = new URLSearchParams({ path, machine: machine || "", download: "1" });
-          const r = routeReq("/api/file?" + query);
-          if (r.hub) {
-            const dest = new URL(r.url);
-            const form = document.createElement("form");
-            form.method = "post";
-            form.action = dest.origin + dest.pathname + "/download";
-            for (const [name, value] of Object.entries({ path: dest.searchParams.get("path"), machine: dest.searchParams.get("machine"), token: r.hub.token })) {
-              const input = document.createElement("input");
-              input.type = "hidden";
-              input.name = name;
-              input.value = value;
-              form.append(input);
-            }
-            document.body.append(form);
-            form.submit();
-            form.remove();
-          } else {
-            const a = document.createElement("a");
-            a.href = r.url;
-            a.download = path.split(/[\\/]/).pop();
-            document.body.append(a);
-            a.click();
-            a.remove();
-          }
-          return;
+          document.body.append(form);
+          form.submit();
+          form.remove();
+        } else {
+          const a = document.createElement("a");
+          a.href = r.url;
+          a.download = path.split(/[\\/]/).pop();
+          document.body.append(a);
+          a.click();
+          a.remove();
         }
-        const tries = knownMachine !== undefined ? [knownMachine] : fileTries();
-        let blob = null, finalName = path.split(/[\\/]/).pop() || "download";
-        for (const m of tries) {
-          const q = `/api/file?path=${encodeURIComponent(path)}${m ? "&machine=" + encodeURIComponent(m) : ""}&download=1`;
-          const r = routeReq(q);
-          const res = await fetch(r.url, { headers: r.hub ? { Authorization: "Bearer " + r.hub.token } : {}, credentials: r.hub ? "omit" : "same-origin" });
-          if (res.status === 404) continue;
-          if (!res.ok) {
-            let e = {}; try { e = await res.json(); } catch {}
-            throw new Error(e.error || "下载失败");
-          }
-          if (res.headers.get("X-File-Kind") === "binary" && (+res.headers.get("X-File-Size") || 0) > FILE_DL_MAX) {
-            throw new Error("文件超过 100 MB 在线传输上限");
-          }
-          blob = await res.blob();
-          break;
-        }
-        if (!blob) throw new Error("在连接的电脑上未找到该文件");
-        const u = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = u;
-        a.download = finalName;
-        document.body.append(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(u), 8000);
-        toast(`已下载 ${finalName}`);
       } catch (err) {
         toast(err.message || "下载失败", "attn");
       } finally {
@@ -238,23 +207,12 @@
         ${rightHTML ? `<span class="spacer"></span>${rightHTML}` : ""}
       </div>`;
       const bindDl = () => {
-        body.querySelector("[data-fv-dl-btn]")?.addEventListener("click", (ev) => downloadArtifact(path, f.machine, ev.currentTarget));
+        body.querySelector("[data-fv-dl-btn]")?.addEventListener("click", (ev) => downloadArtifact(path, f.machine, ev.currentTarget, f));
       };
 
       // 1. Sandboxed HTML Preview + Preview/Source Toggle
       if (ext === "html" || ext === "htm" || f.kind === "html") {
-        let htmlText = "";
-        if (f.size <= (5 << 20)) {
-          const q = `/api/file?path=${encodeURIComponent(path)}${f.machine ? "&machine=" + encodeURIComponent(f.machine) : ""}&as=html`;
-          const r = routeReq(q);
-          try {
-            const res = await fetch(r.url, { headers: r.hub ? { Authorization: "Bearer " + r.hub.token } : {}, credentials: r.hub ? "omit" : "same-origin" });
-            if (res.ok) htmlText = await res.text();
-          } catch {}
-        }
-        if (!htmlText && f.blob) {
-          htmlText = await f.blob.text();
-        }
+        const htmlText = f.text;
         if (htmlText) {
           if (headSetter) headSetter("HTML", htmlText, true);
           body.classList.add("is-flush");
@@ -293,13 +251,7 @@
       }
 
       if (f.kind === "pdf") {
-        let pdfBlob = f.blob;
-        if (!pdfBlob || pdfBlob.size === 0) {
-          const q = `/api/file?path=${encodeURIComponent(path)}${f.machine ? "&machine=" + encodeURIComponent(f.machine) : ""}&as=pdf`;
-          const r = routeReq(q);
-          const res = await fetch(r.url, { headers: r.hub ? { Authorization: "Bearer " + r.hub.token } : {}, credentials: r.hub ? "omit" : "same-origin" });
-          if (res.ok) pdfBlob = await res.blob();
-        }
+        const pdfBlob = f.blob;
         if (pdfBlob && pdfBlob.size > 0) {
           if (headSetter) headSetter("PDF", "", false);
           body.classList.add("is-flush");
@@ -311,7 +263,7 @@
       }
 
       if (f.kind === "csv" || ext === "csv" || ext === "tsv") {
-        const text = await f.blob.text();
+        const text = f.text;
         const rows = parseDelimitedTable(text, ext === "tsv" ? "\t" : ",", rowCap + 20);
         if (rows.length >= 1) {
           if (headSetter) headSetter(ext === "tsv" ? "TSV" : "CSV", text, true);
@@ -358,11 +310,10 @@
       }
 
       if (f.kind === "markdown" || /\.(md|markdown|mdx)$/i.test(path)) {
-        const text = await f.blob.text();
+        const text = f.text;
         if (headSetter) headSetter("Markdown", text, true);
         body.classList.add("is-flush");
-        const cut = f.size > f.blob.size ? `<p class="fv-note muted" style="padding:0 20px 16px">文件共 ${fmtSize(f.size)}，当前预览前 1 MB。</p>` : "";
-        body.innerHTML = `${makeToolbar()}<div class="msg assistant fv-md ${opts.wide ? "rv-md" : ""}" id="${codeId}" style="padding:18px 24px 28px">${mdRender(text)}</div>${cut}`;
+        body.innerHTML = `${makeToolbar()}<div class="msg assistant fv-md ${opts.wide ? "rv-md" : ""}" id="${codeId}" style="padding:18px 24px 28px">${mdRender(text)}</div>`;
         bindDl();
         return true;
       }
@@ -383,7 +334,7 @@
       if (prevBtn) {
         e.preventDefault();
         e.stopPropagation();
-        deps.openFile(prevBtn.dataset.artPreview);
+        deps.openFile(prevBtn.dataset.artPreview, prevBtn);
         return;
       }
       const card = e.target.closest("[data-art-open]");
@@ -395,7 +346,7 @@
         if (isVideoPath(p) || (meta && !meta.canPreview)) {
           downloadArtifact(p, undefined, card.querySelector("[data-art-dl]"));
         } else {
-          deps.openFile(p);
+          deps.openFile(p, card);
         }
       }
     });

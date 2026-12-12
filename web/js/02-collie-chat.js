@@ -62,7 +62,7 @@
       location.hash = wideFileHash(path, knownMachine);
       return;
     }
-    openFile(path, triggerEl);
+    openFile(path, triggerEl, knownMachine);
   }
   function superMsgActs(e, at) {
     if (!e?.id) return "";
@@ -983,10 +983,11 @@
     const chunks = [];
     const nextRows = new Map();
     const day = new Date().toDateString(), roleVersion = roleNamesSig();
+    const sourceAttr = e => e.machine ? ` data-file-machine="${esc(e.machine === "hub" ? "" : e.machine)}"` : "";
     const row = (e, context, build) => {
       if (!e.id) return build();
       const old = superRows.get(e.id);
-      const version = JSON.stringify([day, e.role, e.at, context]);
+      const version = JSON.stringify([day, e.role, e.at, e.machine, context]);
       const item = old && old.version === version && old.text === e.text
         ? old : { version, text: e.text, html: build() };
       nextRows.set(e.id, item);
@@ -1153,7 +1154,7 @@
         const resHTML = row(e, [cont, inDrawer, q, options, e.interim], () => {
           const rendered = md(e.text, e.interim);
           const media = imagesIn(e.text) + artifactsIn(e.text, rendered);
-          return `<div class="say${cont ? " cont" : ""}${inDrawer ? " in-proc" : ""}"><span class="avatar">${cont ? "" : `<img src="/icon.svg" alt="">`}</span><div class="msg assistant" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${q}${rendered}${media}${options}${superMsgActs(e, at)}</div></div>`;
+          return `<div class="say${cont ? " cont" : ""}${inDrawer ? " in-proc" : ""}"><span class="avatar">${cont ? "" : `<img src="/icon.svg" alt="">`}</span><div class="msg assistant" data-id="${esc(e.id)}"${sourceAttr(e)}${at ? ` title="${esc(fullTime(at))}"` : ""}>${q}${rendered}${media}${options}${superMsgActs(e, at)}</div></div>`;
         });
         sinceUser++; lastEvent = ""; lastCollie = e.id; sinceCollie = 0;
         return resHTML;
@@ -1373,7 +1374,7 @@
           const q = quote(e), foldKey = "s:" + (e.id || vi);
           pushChunk(
             `user:${e.id || e.body?.client_id || vi}`,
-            row(e, [q, receipt, roleVersion, expandedUserMsgs.has(foldKey)], () => `<div class="mine"><div class="msg user" data-id="${esc(e.id)}"${at ? ` title="${esc(fullTime(at))}"` : ""}>${q}${userText(e.text, foldKey, { highlightRoles: true })}</div>${receipt ? `<small class="send-state">${receipt}</small>` : ""}${superMineActs(e, at)}</div>`)
+            row(e, [q, receipt, roleVersion, expandedUserMsgs.has(foldKey)], () => `<div class="mine"><div class="msg user" data-id="${esc(e.id)}"${sourceAttr(e)}${at ? ` title="${esc(fullTime(at))}"` : ""}>${q}${userText(e.text, foldKey, { highlightRoles: true })}</div>${receipt ? `<small class="send-state">${receipt}</small>` : ""}${superMineActs(e, at)}</div>`)
           );
           lastUser = e.id; sinceUser = 0; lastEvent = ""; sinceCollie++; lastQuoted = "";
           vi++;

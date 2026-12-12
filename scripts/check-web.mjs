@@ -2866,6 +2866,7 @@ async function runNotebookTests() {
         return {
           ok: true, status: 200,
           headers: { get: (k) => k === "X-File-Kind" ? "markdown" : k === "X-File-Size" ? "16" : "" },
+          json: async () => ({ kind: "markdown", size: 6, path: "plan.md" }),
           blob: async () => new Blob(["# plan"]),
         };
       }

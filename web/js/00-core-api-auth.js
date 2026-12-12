@@ -92,15 +92,34 @@
   let hubs = [];              // [{ key, name, url, token }], kept on this hub
   const remote = new Map();   // key -> { state, ext, hist, online, es }
   const tagged = (v, k) => (v || "") + "!" + k;
-  const hubMarks = (h) => ["!" + h.key, "%21" + h.key];
-  const hubOf = (text) => hubs.find((h) => hubMarks(h).some((m) => text.includes(m))) || null;
-  const untag = (text, h) => hubMarks(h).reduce((t, m) => t.split(m).join(""), text);
+  const hubOf = id => hubs.find(h => typeof id === "string" && id.endsWith("!" + h.key)) || null;
   const hubName = (k) => hubs.find((h) => h.key === k)?.name || "";
   function routeReq(path, body, hub) {
-    const b = body === undefined ? undefined : JSON.stringify(body);
-    const h = hub || hubOf(path + (b || ""));
-    if (!h) return { url: path, body: b, hub: null };
-    return { url: h.url + untag(path, h), body: b && untag(b, h), hub: h };
+    // Only structured routing IDs may select credentials. Never search or
+    // replace inside prompt text, filenames, tokens or arbitrary URL values.
+    let dest = hub || null;
+    const localID = id => {
+      const h = hubOf(id);
+      if (!h) return id;
+      if (dest && dest.key !== h.key) throw new Error("请求包含不同的 Hub");
+      dest = h;
+      return id.slice(0, -h.key.length - 1);
+    };
+    const url = path.replace(/^(\/api\/(?:external|history|panes|agents|projects|workspaces|devices)\/)([^/?]+)/, (all, prefix, value) => {
+      const id = decodeURIComponent(value), local = localID(id);
+      return local === id ? all : prefix + encodeURIComponent(local);
+    }).replace(/([?&](?:machine|pane_id|workspace_id)=)([^&]*)/g, (all, prefix, value) => {
+      const id = decodeURIComponent(value), local = localID(id);
+      return local === id ? all : prefix + encodeURIComponent(local);
+    });
+    let payload = body;
+    if (body && !Array.isArray(body) && typeof body === "object") {
+      payload = { ...body };
+      for (const key of ["machine", "workspace_id", "pane_id", "project_id"]) {
+        if (typeof body[key] === "string") payload[key] = localID(body[key]);
+      }
+    }
+    return { url: (dest?.url || "") + url, body: JSON.stringify(payload), hub: dest };
   }
   // Ids in a remote hub's answers get its tag, so follow-up requests route back.
   function tagIds(v, k, depth = 0) {

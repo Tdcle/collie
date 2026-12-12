@@ -1132,44 +1132,113 @@
   const IMG_TYPE = { svg: "image/svg+xml", jpg: "image/jpeg", jpeg: "image/jpeg", ico: "image/x-icon" };
   const wideFileHash = (path, machine = "") => {
     const q = new URLSearchParams({ path });
-    if (machine) q.set("machine", machine);
+    q.set("machine", machine);
     return "#/file?" + q.toString();
   };
-  function fileContextMachine() {
+  function fileContextMachine(el) {
+    const bound = el?.closest?.("[data-file-machine]")?.dataset.fileMachine;
+    if (bound !== undefined) return bound;
+    if (el?.closest?.("#super-thread")) return undefined;
     if (view === "file") return wideOpenFile?.machine;
-    if (view === "pane") return find(current)?.machine;
+    if (view === "pane") return find(current)?.machine ?? "";
     if (view === "ext") {
       const id = extCur || "";
       return (id.startsWith("h:") ? hist.find((h) => h.id === id.slice(2)) : ext.find((x) => x.id === id))?.machine;
     }
   }
-  async function fetchFile(path, machine) {
-    const clean = String(path || "").split(/[?#]/)[0];
-    const video = window.CollieArtifacts.isVideoPath(path);
-    const asParam = video ? "&meta=1" : IMG_EXT.test(clean) ? "&as=image" : /\.pdf$/i.test(clean) ? "&as=pdf" : "";
-    const q = `/api/file?path=${encodeURIComponent(path)}${machine ? "&machine=" + encodeURIComponent(machine) : ""}${asParam}`;
-    const r = routeReq(q);
-    const res = await fetch(r.url, { headers: r.hub ? { Authorization: "Bearer " + r.hub.token } : {}, credentials: r.hub ? "omit" : "same-origin" });
-    if (res.status === 404) return null;
-    if (!res.ok) { let e = {}; try { e = await res.json(); } catch {} throw new Error(e.error || "打不开这个文件"); }
-    if (video) return { ...await res.json(), machine };
-    return { kind: res.headers.get("X-File-Kind"), size: +res.headers.get("X-File-Size") || 0,
-      path: decodeURIComponent(res.headers.get("X-File-Path") || path), blob: await res.blob(), machine };
+  let cancelChooser;
+  function chooseFileMachine(path, signal) {
+    cancelChooser?.();
+    const ms = state.machines?.length ? state.machines : [{ id: "", name: "本机", local: true }];
+    if (ms.length === 1) return ms[0].id || "";
+    return new Promise(resolve => {
+      const dlg = document.createElement("dialog");
+      dlg.className = "sheet mini-sheet";
+      dlg.innerHTML = `<div class="sheet-body"><strong>选择文件所在电脑</strong><p class="muted" style="overflow-wrap:anywhere">${esc(path)}</p>
+        ${ms.map(m => `<button class="btn" data-source="${esc(m.id || "")}" ${!m.local && !m.online ? "disabled" : ""}>${esc(m.name)}${!m.local && !m.online ? " · 离线" : ""}</button>`).join("")}
+        <button class="btn ghost" data-cancel>取消</button></div>`;
+      document.body.append(dlg);
+      const finish = value => {
+        signal?.removeEventListener("abort", cancel);
+        if (cancelChooser === cancel) cancelChooser = null;
+        dlg.oncancel = null;
+        dlg.close();
+        dlg.remove();
+        resolve(value);
+      };
+      const cancel = cancelChooser = () => finish(null);
+      dlg.oncancel = cancel;
+      dlg.onclick = e => {
+        const btn = e.target.closest("button");
+        if (btn) finish(btn.dataset.source ?? null);
+      };
+      signal?.addEventListener("abort", cancel, { once: true });
+      dlg.showModal();
+    });
   }
-  // Where the message came from first, then the hub, then every other computer.
-  const fileTries = () => {
-    const ms = (state.machines || []).filter((m) => !m.hub && (m.local || m.online)).map((m) => m.local ? "" : m.id);
-    return [...new Set([fileContextMachine() ?? "", "", ...ms])];
-  };
-  async function findFile(path, tries = fileTries()) {
-    for (const m of tries) { const f = await fetchFile(path, m); if (f) return f; }
-    return null;
+
+  async function fileResponse(path, machine, params, signal) {
+    if (machine.includes("!") && !hubOf(machine)) throw new Error("文件来源 Hub 已不可用");
+    const r = routeReq("/api/file?" + new URLSearchParams({ path, machine, ...params }));
+    const res = await fetch(r.url, { signal, headers: r.hub ? { Authorization: "Bearer " + r.hub.token } : {}, credentials: r.hub ? "omit" : "same-origin" });
+    if (!res.ok) {
+      let e;
+      try { e = await res.json(); } catch {}
+      throw Object.assign(new Error(e?.error || "打不开这个文件"), { status: res.status });
+    }
+    return res;
+  }
+
+  async function fileMeta(path, machine, signal, automatic = false) {
+    machine ??= await chooseFileMachine(path, signal);
+    if (machine === null || signal?.aborted) return null;
+    let direct = false;
+    let res;
+    try { res = await fileResponse(path, machine, { meta: 1 }, signal); }
+    catch (err) {
+      if (automatic || signal?.aborted || err.status !== 403 ||
+          !confirm(`文件在允许目录外或经过链接。以所有者身份直接读取此文件？\n${machineName(machine)} · ${path}`)) throw err;
+      direct = true;
+      res = await fileResponse(path, machine, { meta: 1, direct: 1 }, signal);
+    }
+    const meta = await res.json();
+    if (signal?.aborted) return null;
+    if (!meta.kind || !Number.isSafeInteger(meta.size) || meta.size < 0) throw new Error("文件元数据无效");
+    return { ...meta, path: meta.path || path, machine, direct, signal };
+  }
+  const fileParams = f => ({ ...(f.version ? { version: f.version } : {}), ...(f.direct ? { direct: 1 } : {}) });
+  const previewSlice = 64 << 10;
+  async function readPreview(path, f, offset = 0) {
+    const media = ["image", "pdf"].includes(f.kind);
+    if (media && f.size > FILE_DL_MAX) throw new Error("文件超过 100 MB 预览上限");
+    if (!media && ["office", "archive", "binary", "video"].includes(f.kind)) return f;
+    const params = fileParams(f);
+    if (media) params.as = f.kind;
+    else if (f.slices) Object.assign(params, { offset, limit: previewSlice });
+    const res = await fileResponse(path, f.machine, params, f.signal);
+    const blob = await res.blob();
+    if (f.signal?.aborted) return null;
+    if (media && blob.size !== f.size) throw new Error("原件已变化或传输不完整");
+    return { ...f, blob, offset, kind: res.headers.get("X-File-Kind") || f.kind };
+  }
+  const transfers = {};
+  function beginFile(slot) {
+    transfers[slot]?.abort();
+    transfers[slot] = new AbortController();
+    return transfers[slot].signal;
+  }
+  function cancelWideFile() {
+    wideSeq++;
+    transfers.wide?.abort();
+    if (wideFileUrl) URL.revokeObjectURL(wideFileUrl);
+    wideFileUrl = "";
   }
   let fileUrl = "", wideFileUrl = "", fileSeq = 0, wideSeq = 0;
+  let lbMachine;
   let lbUrl = "", lbSeq = 0, lbItems = [], lbIdx = 0;
 
   function collectImageGallery(triggerEl, fallbackPath) {
-    const scope = triggerEl?.closest(".rv-md") || triggerEl?.closest(".fv-md") || triggerEl?.closest(".mem-body") || triggerEl?.closest(".thread") || triggerEl?.closest(".msg") || triggerEl?.closest(".thumbs");
+    const scope = triggerEl?.closest("[data-file-machine]") || triggerEl?.closest("#super-thread .msg") || triggerEl?.closest(".rv-md") || triggerEl?.closest(".fv-md") || triggerEl?.closest(".mem-body") || triggerEl?.closest(".thread") || triggerEl?.closest(".msg") || triggerEl?.closest(".thumbs");
     if (!scope) return { items: [fallbackPath], index: 0 };
     const seen = new Set(), items = [];
     const push = (p) => { if (p && !seen.has(p)) { seen.add(p); items.push(p); } };
@@ -1198,6 +1267,7 @@
   function closeImageModal() {
     const dlg = $("#img-lightbox");
     if (!dlg) return;
+    transfers.light?.abort();
     lbSeq++;
     if (dlg.open) dlg.close();
     const img = $("#ilb-img");
@@ -1211,7 +1281,7 @@
     const path = lbItems[lbIdx];
     const dlg = $("#img-lightbox"), img = $("#ilb-img"), note = $("#ilb-note"), dl = $("#ilb-dl"), openBtn = $("#ilb-open");
     if (!dlg || !img) return;
-    const seq = ++lbSeq;
+    const seq = ++lbSeq, signal = beginFile("light");
     const isHttp = /^https?:\/\//i.test(path);
     const fname = (path.split(/[?#]/)[0].split(/[\\/]/).pop() || "image.png");
     $("#ilb-name").textContent = fname;
@@ -1239,40 +1309,32 @@
       return;
     }
 
-    const cached = thumbs.get(path);
-    if (cached) {
-      bindReady(cached);
-    } else {
-      img.removeAttribute("src");
-      img.hidden = true;
-      note.textContent = "正在加载原图…";
-      note.hidden = false;
-    }
+    img.removeAttribute("src");
+    img.hidden = true;
+    note.textContent = "正在加载原图…";
+    note.hidden = false;
     if (!dlg.open) dlg.showModal();
-
-    const tries = fileTries();
     try {
-      const f = await findFile(path, tries);
+      const meta = await fileMeta(path, lbMachine, signal);
       if (seq !== lbSeq) return;
-      if (!f || f.kind !== "image") {
-        if (!cached) {
-          note.textContent = f ? "这个文件无法作为图片预览。" : `在${tries.length > 1 ? "各台电脑" : "这台电脑"}上都没找到这张图片。`;
-          note.hidden = false;
-        }
-        return;
-      }
+      if (!meta) { closeImageModal(); return; }
+      lbMachine = meta.machine;
+      if (meta.kind !== "image") throw new Error("这个文件无法作为图片预览");
+      const f = await readPreview(path, meta);
+      if (seq !== lbSeq || !f) return;
       const where = (state.machines || []).length > 1 ? machineName(f.machine) + " · " : "";
       $("#ilb-info").textContent = where + f.path + (f.size ? " · " + fmtSize(f.size) : "");
       const ext = fname.split(".").pop().toLowerCase();
       lbUrl = URL.createObjectURL(new Blob([f.blob], { type: IMG_TYPE[ext] || "image/" + ext }));
       bindReady(lbUrl);
     } catch (err) {
-      if (seq !== lbSeq || cached) return;
+      if (seq !== lbSeq || signal.aborted) return;
       note.textContent = err.message || "原图读取失败";
       note.hidden = false;
     }
   }
-  async function openImageModal(path, triggerEl = null) {
+  async function openImageModal(path, triggerEl = null, machine = fileContextMachine(triggerEl)) {
+    lbMachine = machine;
     const g = collectImageGallery(triggerEl, path);
     lbItems = g.items;
     return showLbAt(g.index);
@@ -1298,6 +1360,7 @@
     else if (ev.key === "ArrowRight" && lbItems.length > 1) { ev.preventDefault(); showLbAt(lbIdx + 1); }
   });
   $("#img-lightbox")?.addEventListener("close", () => {
+    transfers.light?.abort();
     lbSeq++;
     if (lbUrl) { URL.revokeObjectURL(lbUrl); lbUrl = ""; }
   });
@@ -1336,8 +1399,8 @@
   }
 
   async function renderCodeOrTextInto(body, path, f, headSetter, codeId) {
-    const text = await f.blob.text();
-    const cut = f.size > f.blob.size ? `<p class="fv-note muted">文件有 ${fmtSize(f.size)}，这里只显示前 1 MB。</p>` : "";
+    const text = f.text;
+    const cut = "";
     if (MD_EXT.test(path)) {
       headSetter("Markdown", text, true);
       body.innerHTML = `<div class="msg assistant fv-md" id="${codeId}">${mdRender(text)}</div>${cut}`;
@@ -1360,144 +1423,167 @@
     }
   }
 
-  async function openFile(path, triggerEl = null) {
-    if (IMG_EXT.test((path || "").split(/[?#]/)[0])) {
-      return openImageModal(path, triggerEl);
-    }
-    const body = $("#fv-body"), seq = ++fileSeq;
-    body.classList.remove("is-code", "is-flush");
-    currentOpenFile = null;
-    setFileHead("", "", false);
-    $("#fv-name").textContent = path.split(/[\\/]/).pop();
-    $("#fv-path").textContent = path;
-    body.innerHTML = `<p class="fv-note muted">读取中…</p>`;
-    showFilePane();
-    const tries = fileTries();
-    let f = null;
-    try {
-      f = await findFile(path, tries);
-    } catch (e) { body.innerHTML = `<p class="fv-note">${esc(e.message)}</p>`; return; }
-    if (seq !== fileSeq) return;
-    if (!f) { body.innerHTML = `<p class="fv-note">在${tries.length > 1 ? "各台电脑" : "这台电脑"}上都没找到这个文件。</p>`; return; }
-    currentOpenFile = { path: path, displayPath: f.path || path, machine: f.machine };
-    const dlBtn = $("#fv-dl"), wideBtn = $("#fv-wide");
-    if (dlBtn) dlBtn.hidden = f.kind !== "video" && !(f.size >= 0 && f.size <= FILE_DL_MAX);
-    if (wideBtn) { wideBtn.hidden = false; wideBtn.href = wideFileHash(path, f.machine || ""); }
-    if (fileUrl) { URL.revokeObjectURL(fileUrl); fileUrl = ""; }
-    if (f.kind === "image") {
-      const ext = path.split(".").pop().toLowerCase();
-      fileUrl = URL.createObjectURL(new Blob([f.blob], { type: IMG_TYPE[ext] || "image/" + ext }));
-      const where = (state.machines || []).length > 1 ? machineName(f.machine) + " · " : "";
-      $("#fv-path").textContent = where + f.path + " · " + fmtSize(f.size);
-      body.innerHTML = `<div class="fv-img"><img src="${fileUrl}" alt=""></div>`;
-      return;
-    }
-    const setObjectURL = (blob) => {
-      if (fileUrl) URL.revokeObjectURL(fileUrl);
-      fileUrl = URL.createObjectURL(blob);
-      return fileUrl;
-    };
-    if (await artifactUI.renderRichFilePane(path, f, setObjectURL)) {
-      body.scrollTop = body.scrollLeft = 0;
-      return;
-    }
-    if (seq !== fileSeq) return;
-    const where = (state.machines || []).length > 1 ? machineName(f.machine) + " · " : "";
-    $("#fv-path").textContent = where + f.path + " · " + fmtSize(f.size);
-    await renderCodeOrTextInto(body, path, f, setFileHead, "fv-code-src");
-    body.scrollTop = body.scrollLeft = 0;
+  function openFile(path, triggerEl = null, machine = fileContextMachine(triggerEl)) {
+    if (IMG_EXT.test(path)) return openImageModal(path, triggerEl, machine);
+    return previewFile(path, machine, false);
   }
-
-  async function openWideFile(path, machineHint = "") {
-    const body = $("#rv-body"), sc = $("#rv-scroller"), seq = ++wideSeq;
-    if (!body) return;
+  function openWideFile(path, machine) {
+    return previewFile(path, machine, true);
+  }
+  async function previewFile(path, machine, wide, previous = null, offset = 0) {
+    const prefix = wide ? "rv" : "fv";
+    const body = $("#" + prefix + "-body"), pathEl = $("#" + prefix + "-path");
+    const seq = wide ? ++wideSeq : ++fileSeq;
+    const signal = beginFile(wide ? "wide" : "pane");
+    const current = () => !signal.aborted && seq === (wide ? wideSeq : fileSeq);
+    const setHead = wide ? setWideHead : setFileHead;
+    const codeId = prefix + "-code-src";
+    const fname = path.split(/[\\/]/).pop() || "未指定文件";
+    const old = wide ? wideFileUrl : fileUrl;
+    if (old) URL.revokeObjectURL(old);
+    if (wide) {
+      wideOpenFile = null;
+      wideFileUrl = "";
+      document.title = fname + " · Collie";
+    } else {
+      currentOpenFile = null;
+      fileUrl = "";
+      showFilePane();
+    }
+    setHead("", "", false);
     body.classList.remove("is-code", "is-flush");
-    wideOpenFile = null;
-    setWideHead("", "", false);
-    if (!path) {
-      $("#rv-name").textContent = "未指定文件";
-      $("#rv-path").textContent = "";
-      body.innerHTML = `<p class="fv-note muted">缺少文件路径参数。</p>`;
-      return;
-    }
-    const fname = path.split(/[\\/]/).pop() || path;
-    $("#rv-name").textContent = fname;
-    $("#rv-path").textContent = path;
-    document.title = `${fname} · Collie`;
-    body.innerHTML = `<p class="fv-note muted">读取中…</p>`;
-    const tries = machineHint ? [machineHint, ...fileTries().filter((m) => m !== machineHint)] : fileTries();
-    let f = null;
+    $("#" + prefix + "-name").textContent = fname;
+    pathEl.textContent = path;
+    body.innerHTML = `<p class="fv-note muted">${path ? "读取中…" : "未指定文件"}</p>`;
+    if (!path) return;
     try {
-      f = await findFile(path, tries);
-    } catch (e) { body.innerHTML = `<p class="fv-note">${esc(e.message)}</p>`; return; }
-    if (seq !== wideSeq) return;
-    if (!f) { body.innerHTML = `<p class="fv-note">在${tries.length > 1 ? "各台电脑" : "这台电脑"}上都没找到这个文件。</p>`; return; }
-    wideOpenFile = { path, machine: f.machine };
-    const dlBtn = $("#rv-dl");
-    if (dlBtn) dlBtn.hidden = f.kind !== "video" && !(f.size >= 0 && f.size <= FILE_DL_MAX);
-    if (wideFileUrl) { URL.revokeObjectURL(wideFileUrl); wideFileUrl = ""; }
-    if (f.kind === "image") {
-      const ext = path.split(".").pop().toLowerCase();
-      wideFileUrl = URL.createObjectURL(new Blob([f.blob], { type: IMG_TYPE[ext] || "image/" + ext }));
-      const where = (state.machines || []).length > 1 ? machineName(f.machine) + " · " : "";
-      $("#rv-path").textContent = where + f.path + " · " + fmtSize(f.size);
-      body.innerHTML = `<div class="fv-img rv-img"><img src="${wideFileUrl}" data-wide-img="${esc(path)}" alt="${esc(fname)}"></div>`;
-      return;
+      machine ??= await chooseFileMachine(path, signal);
+      if (!current()) return;
+      if (machine === null) { body.textContent = "未选择电脑"; return; }
+      const meta = previous ? { ...previous, signal } : await fileMeta(path, machine, signal);
+      if (!current()) return;
+      if (!meta) { body.textContent = "未选择电脑"; return; }
+      machine = meta.machine;
+      const f = await readPreview(path, meta, offset);
+      if (!current() || !f) return;
+      if (f.blob && !["image","pdf"].includes(f.kind)) f.text = await f.blob.text();
+      if (!current()) return;
+      const info = { path, displayPath: f.path, machine, meta };
+      if (wide) wideOpenFile = info;
+      else currentOpenFile = info;
+      if (body.dataset) body.dataset.fileMachine = machine;
+      const setObjectURL = blob => {
+        const url = URL.createObjectURL(blob);
+        if (wide) wideFileUrl = url;
+        else fileUrl = url;
+        return url;
+      };
+      setHead("", "", false);
+      if (f.kind === "image") {
+        const ext = path.split(".").pop().toLowerCase();
+        const src = setObjectURL(new Blob([f.blob], { type: IMG_TYPE[ext] || "image/" + ext }));
+        body.innerHTML = `<div class="fv-img rv-img"><img src="${src}" data-wide-img="${esc(path)}" alt="${esc(fname)}"></div>`;
+      } else {
+        const done = await artifactUI.renderRichFilePane(path, f, setObjectURL, { body, pathEl, setHead, codeId, wide });
+        if (!current()) return;
+        if (!done) await renderCodeOrTextInto(body, path, f, setHead, codeId);
+      }
+      if (!current()) return;
+      const dl = $("#" + prefix + "-dl");
+      if (dl) dl.hidden = f.kind !== "video" && f.size > FILE_DL_MAX;
+      pathEl.textContent = machineName(machine) + " · " + f.path + " · " + fmtSize(f.size);
+      if (f.text !== undefined && f.size > f.blob.size) {
+        const end = offset + f.blob.size;
+        const nav = document.createElement("div");
+        nav.className = "fv-toolbar";
+        nav.innerHTML = `<span>已截断 · ${offset + 1}–${end} / ${f.size} B</span>`;
+        if (f.slices) for (const [label, pos] of [["上一片", offset - previewSlice], ["下一片", end]]) {
+          if (pos < 0 || pos >= f.size || pos === offset) continue;
+          const btn = document.createElement("button");
+          btn.className = "btn small";
+          btn.textContent = label;
+          btn.onclick = () => { if (current()) previewFile(path, machine, wide, meta, pos); };
+          nav.append(btn);
+        }
+        body.prepend(nav);
+      }
+      const sc = wide ? $("#rv-scroller") : body;
+      if (sc) sc.scrollTop = sc.scrollLeft = 0;
+    } catch (e) {
+      if (!current()) return;
+      body.innerHTML = `<p class="fv-note">${esc(e.message)} <button class="btn small">重试</button></p>`;
+      const retry = body.querySelector("button");
+      if (retry) retry.onclick = () => { if (current()) previewFile(path, machine, wide); };
     }
-    const setObjectURL = (blob) => {
-      if (wideFileUrl) URL.revokeObjectURL(wideFileUrl);
-      wideFileUrl = URL.createObjectURL(blob);
-      return wideFileUrl;
-    };
-    const wideDone = await artifactUI.renderRichFilePane(path, f, setObjectURL, {
-      body, pathEl: $("#rv-path"), setHead: setWideHead, codeId: "rv-code-src", wide: true,
-    });
-    if (seq !== wideSeq) return;
-    if (!wideDone) {
-      const where = (state.machines || []).length > 1 ? machineName(f.machine) + " · " : "";
-      $("#rv-path").textContent = where + f.path + " · " + fmtSize(f.size);
-      await renderCodeOrTextInto(body, path, f, setWideHead, "rv-code-src");
-    }
-    if (sc) sc.scrollTop = sc.scrollLeft = 0;
   }
 
   const artifactUI = window.CollieArtifacts
     ? window.CollieArtifacts.initArtifacts({
-        $, esc, tilde, fmtSize, toast, routeReq, fileTries, findFile,
+        $, esc, tilde, fmtSize, toast, routeReq, findFile: (p, m, el) => fileMeta(p, m ?? fileContextMachine(el)),
         machineName, getMachinesCount: () => (state.machines || []).length,
         mdRender: (s) => mdRender(s), showFilePane: () => showFilePane(),
-        openFile: (p) => openFile(p), setFileHead, HL,
+        openFile, setFileHead, HL,
       })
     : { artifactsIn: () => "", renderRichFilePane: async () => false };
   const artifactsIn = (t, renderedHTML = "") => artifactUI.artifactsIn(t, renderedHTML);
   $("#fv-dl")?.addEventListener("click", (ev) => {
     if (!currentOpenFile || !artifactUI.downloadArtifact) return;
-    artifactUI.downloadArtifact(currentOpenFile.path, currentOpenFile.machine, ev.currentTarget);
+    artifactUI.downloadArtifact(currentOpenFile.path, currentOpenFile.machine, ev.currentTarget, currentOpenFile.meta);
   });
   $("#rv-dl")?.addEventListener("click", (ev) => {
     if (!wideOpenFile || !artifactUI.downloadArtifact) return;
-    artifactUI.downloadArtifact(wideOpenFile.path, wideOpenFile.machine, ev.currentTarget);
+    artifactUI.downloadArtifact(wideOpenFile.path, wideOpenFile.machine, ev.currentTarget, wideOpenFile.meta);
   });
   // Images a message carries ("[image:~/.collie/images/….png]" or any local
   // Windows/Unix image path) show inline; tap to open the full viewer panel.
   const IMG_TOKEN = /\[image:((?:~[\\/]|\/|[A-Za-z]:[\\/])[^\]\r\n]+\.(?:png|jpe?g|gif|webp|svg|bmp))\]\n?/gi;
-  const thumbs = new Map(); // path -> object URL, kept so redraws don't refetch
+  const thumbs = new Map(), thumbJobs = new Map();
+  let thumbBytes = 0;
+  const thumbBudget = 12 << 20;
   const IMG_RUN = /(?:\[image:(?:~[\\/]|\/|[A-Za-z]:[\\/])[^\]\r\n]+\.(?:png|jpe?g|gif|webp|svg|bmp)\]\n?)+/gi;
-  const thumbBtn = (p, cls = "") => `<button type="button" class="thumb${cls ? " " + cls : ""}" data-img="${esc(p)}" aria-label="点击查看大图"><img alt=""${thumbs.get(p) ? ` src="${thumbs.get(p)}"` : ""}></button>`;
+  const thumbBtn = (p, cls = "") => `<button type="button" class="thumb${cls ? " " + cls : ""}" data-img="${esc(p)}" aria-label="点击查看大图"><img alt=""></button>`;
   const withImages = (html, cls = "") => html.includes("[image:") ? html.replace(IMG_RUN, (run) => `<span class="thumbs${cls ? " " + cls : ""}">${run.replace(IMG_TOKEN, (_, p) => thumbBtn(p, cls))}</span>`) : html;
   async function loadThumb(img) {
-    const p = img.parentElement.dataset.img;
-    if (thumbs.get(p)) { img.src = thumbs.get(p); return; }
-    if (thumbs.has(p)) return; // on its way; it fills every copy when it lands
-    thumbs.set(p, "");
+    const path = img.parentElement.dataset.img;
+    const machine = fileContextMachine(img);
+    // Do not issue speculative cross-machine probes for ambiguous chat paths.
+    if (machine == null && state.machines?.length > 1) {
+      img.alt = "选择电脑查看";
+      return;
+    }
+    thumbJobs.get(img)?.abort();
+    const job = new AbortController();
+    thumbJobs.set(img, job);
+    const live = () => img.isConnected && thumbJobs.get(img) === job && !job.signal.aborted;
     try {
-      const f = await findFile(p);
-      if (!f || f.kind !== "image") throw 0;
-      const u = URL.createObjectURL(new Blob([f.blob], { type: IMG_TYPE[p.split(".").pop()] || "image/" + p.split(".").pop() }));
-      thumbs.set(p, u);
-      for (const el of document.querySelectorAll(".thumb[data-img] img")) if (el.parentElement.dataset.img === p) el.src = u;
-    } catch { thumbs.delete(p); img.parentElement.classList.add("broken"); }
+      const meta = await fileMeta(path, machine ?? "", job.signal, true);
+      if (!live()) return;
+      if (meta.kind !== "image" || meta.size > thumbBudget || !meta.size) throw new Error();
+      const key = JSON.stringify([machine ?? "", path, meta.version || ++thumbSerial]);
+      if (!thumbs.has(key)) {
+        const f = await readPreview(path, meta);
+        if (!live()) return;
+        if (!thumbs.has(key)) {
+          while (thumbBytes + f.blob.size > thumbBudget || thumbs.size >= 128) {
+            const [k, old] = thumbs.entries().next().value;
+            thumbs.delete(k);
+            thumbBytes -= old.size;
+            URL.revokeObjectURL(old.url);
+          }
+          const ext = path.split(".").pop().toLowerCase();
+          const url = URL.createObjectURL(new Blob([f.blob], { type: IMG_TYPE[ext] || "image/" + ext }));
+          thumbs.set(key, { url, size: f.blob.size });
+          thumbBytes += f.blob.size;
+        }
+      }
+      img.src = thumbs.get(key).url;
+    } catch {
+      if (live()) img.parentElement.classList.add("broken");
+    } finally {
+      if (thumbJobs.get(img) === job) thumbJobs.delete(img);
+    }
   }
+  let thumbSerial = 0;
   // Under each Collie message, on hover: copy, quote, and when it was said.
   const ICON_COPY = `<svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>`;
   const ICON_QUOTE = `<svg viewBox="0 0 24 24"><path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/><path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/></svg>`;
@@ -2034,6 +2120,7 @@
     m?.classList.toggle("show-time");
   });
   new MutationObserver(() => {
+    for (const [img, job] of thumbJobs) if (!img.isConnected) job.abort();
     for (const img of document.querySelectorAll(".thumb img:not([src])")) if (!img.dataset.asked) { img.dataset.asked = 1; loadThumb(img); }
   }).observe(document.body, { childList: true, subtree: true });
 
@@ -2069,6 +2156,7 @@
   function closeFilePane() {
     $("#app").classList.remove("has-file");
     fileSeq++;
+    transfers.pane?.abort();
     clearTimeout(paneTimer);
     paneTimer = setTimeout(() => {
       pane.hidden = true;

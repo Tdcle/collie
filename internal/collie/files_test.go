@@ -106,6 +106,12 @@ func TestVideoOriginalAcrossHub(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer resp.Body.Close()
+			if strings.HasSuffix(mode, "fallback") {
+				if resp.StatusCode != 404 {
+					t.Fatalf("unbound file leaked from node: %d", resp.StatusCode)
+				}
+				return
+			}
 			_, params, err := mime.ParseMediaType(resp.Header.Get("Content-Disposition"))
 			if resp.StatusCode != 200 || resp.ContentLength != size || err != nil || params["filename"] != name {
 				t.Fatalf("download: %d length=%d disposition=%v", resp.StatusCode, resp.ContentLength, params)
@@ -193,5 +199,44 @@ func TestReadFileHTMLSandboxAndAttachmentDisposition(t *testing.T) {
 	winDisp := attachmentDisposition(`C:\Users\26422\SFD-Net 2\对比结果.csv`)
 	if !strings.Contains(winDisp, `filename*=UTF-8''%E5%AF%B9%E6%AF%94%E7%BB%93%E6%9E%9C.csv`) || strings.Contains(winDisp, "SFD-Net") {
 		t.Fatalf("expected Windows path basename extraction in attachmentDisposition, got %q", winDisp)
+	}
+}
+
+func TestFileTargetAndSlice(t *testing.T) {
+	s := &Server{home: t.TempDir()}
+	read := func(p, q string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		s.readFile(rec, httptest.NewRequest("GET", "/api/file?path="+url.QueryEscape(p)+q, nil))
+		return rec
+	}
+	name := filepath.Join(s.home, "long.md")
+	if err := os.WriteFile(name, []byte(strings.Repeat("a", 1000000)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	meta := read(name, "&meta=1")
+	if meta.Code != 200 || !strings.Contains(meta.Body.String(), `"size":1000000`) {
+		t.Fatal(meta.Body)
+	}
+	if got := read(name, "&limit=64&offset=99"); got.Code != 200 || got.Body.Len() != 64 {
+		t.Fatal(got.Code, got.Body.Len())
+	}
+	if got := read(name, "&version=old"); got.Code != 409 {
+		t.Fatal(got.Code)
+	}
+	outside := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(outside, []byte("outside"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if read(outside, "&project_root="+url.QueryEscape(filepath.Dir(outside))).Code != 403 || read(outside, "&direct=1").Code != 200 {
+		t.Fatal("owner scope")
+	}
+	link := filepath.Join(s.home, "link.md")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skip(err)
+	}
+	for _, mode := range []string{"&meta=1", "&download=1", "&as=image", ""} {
+		if got := read(link, mode); got.Code != 403 {
+			t.Fatalf("link escape %s: %d", mode, got.Code)
+		}
 	}
 }
