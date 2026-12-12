@@ -628,43 +628,66 @@ func (s *Server) addresses(r *http.Request) []string {
 	return list
 }
 
+type pairKind string
+
+func (k *pairKind) UnmarshalJSON(raw []byte) error {
+	var v *string
+	if json.Unmarshal(raw, &v) != nil || v == nil || (*v != "" && *v != "browser" && *v != "machine") {
+		return fmt.Errorf("invalid pairing kind")
+	}
+	*k = pairKind(*v)
+	return nil
+}
+
+func decodePair(w http.ResponseWriter, r *http.Request, body any) bool {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	var raw json.RawMessage
+	if dec.Decode(&raw) != nil || len(raw) == 0 || raw[0] != '{' || json.Unmarshal(raw, body) != nil || dec.Decode(&raw) != io.EOF {
+		writeJSON(w, 400, map[string]string{"error": "invalid pairing request"})
+		return false
+	}
+	return true
+}
+
 func (s *Server) pairNew(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Kind string `json:"kind"`
+		Kind pairKind `json:"kind"`
 	}
-	decode(w, r, &body)
-	if body.Kind != "machine" {
+	if !decodePair(w, r, &body) {
+		return
+	}
+	if body.Kind == "" {
 		body.Kind = "browser"
 	}
-	code, exp := s.auths.newCode(body.Kind)
+	code, exp := s.auths.newCode(string(body.Kind))
 	writeJSON(w, 200, map[string]any{"code": code, "expires": exp, "kind": body.Kind, "addresses": s.addresses(r)})
 }
 
 func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Code     string `json:"code"`
-		Kind     string `json:"kind"`
-		Name     string `json:"name"`
-		OS       string `json:"os"`
-		Hostname string `json:"hostname"`
-		Home     string `json:"home"`
+		Code     string   `json:"code"`
+		Kind     pairKind `json:"kind"`
+		Name     string   `json:"name"`
+		OS       string   `json:"os"`
+		Hostname string   `json:"hostname"`
+		Home     string   `json:"home"`
 		// Another hub's page keeps the token itself: it can't use our cookie.
 		WantToken bool `json:"want_token"`
 	}
-	if !decode(w, r, &body) {
+	if !decodePair(w, r, &body) {
 		return
 	}
-	if body.Kind != "machine" {
+	if body.Kind == "" {
 		body.Kind = "browser"
 	}
 	name := strings.TrimSpace(body.Name)
 	if name == "" {
-		name = map[string]string{"browser": "浏览器", "machine": "电脑"}[body.Kind]
+		name = map[string]string{"browser": "浏览器", "machine": "电脑"}[string(body.Kind)]
 	}
 	if len([]rune(name)) > 40 {
 		name = string([]rune(name)[:40])
 	}
-	d, token, rebound, err := s.auths.redeem(body.Code, body.Kind, name, strings.TrimSpace(body.OS), strings.TrimSpace(body.Hostname), strings.TrimSpace(body.Home))
+	d, token, rebound, err := s.auths.redeem(body.Code, string(body.Kind), name, strings.TrimSpace(body.OS), strings.TrimSpace(body.Hostname), strings.TrimSpace(body.Home))
 	if err != nil {
 		time.Sleep(500 * time.Millisecond)
 		writeJSON(w, 401, map[string]any{"error": err.Error()})
@@ -873,11 +896,6 @@ func (s *Server) identity(r *http.Request) (master bool, d *Device) {
 		got = c.Value
 	} else if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		got = strings.TrimPrefix(h, "Bearer ")
-	} else if t := r.URL.Query().Get("access_token"); t != "" && r.Method == http.MethodGet &&
-		strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
-		// An EventSource can't set headers; another hub's page passes the
-		// token in the URL, for event streams only.
-		got = t
 	}
 	if s.auths == nil {
 		x, y := sha256.Sum256([]byte(got)), sha256.Sum256([]byte(s.token))

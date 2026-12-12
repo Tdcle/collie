@@ -74,7 +74,7 @@ curl -fsSL https://raw.githubusercontent.com/Tdcle/collie/main/docs/install.sh |
 powershell -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Tdcle/collie/main/docs/install.ps1))) hub"
 ```
 
-启动后终端会打印访问地址与手机扫码登录二维码。
+启动后终端只打印访问地址。需要配对时运行 `collie pair` 获取临时二维码。
 
 如果云服务器无法访问模型服务，可在现有 `collie serve` 启动命令末尾加上 `-socket=`（保留等号，值留空），并重启 Hub。这会关闭 Hub 的本机 herdr 通道。把「运行 Collie 的电脑」设为已配对的节点，例如 Windows 电脑。可用节点都离线时，发给 Collie 的消息会排队，节点重新上线后继续处理。
 

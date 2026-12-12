@@ -7,12 +7,15 @@ import (
 	"encoding/hex"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -26,6 +29,7 @@ var version = "dev"
 // Main runs the collie command with os.Args.
 func Main(v string) {
 	version = v
+	log.SetOutput(safeLog{log.Writer()})
 	cleanupOldBinary()
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
@@ -57,13 +61,16 @@ func serve() {
 	dir := collieDir()
 	addr := flag.String("addr", envOr("COLLIE_ADDR", "0.0.0.0:7788"), "listen address")
 	sock := flag.String("socket", defaultHerdrSocket(home), "herdr API socket")
-	token := flag.String("token", os.Getenv("COLLIE_TOKEN"), "access token (default: generated and stored in ~/.collie/token)")
+	token := flag.String("token", "", "access token (default: generated and stored in ~/.collie/token)")
 	publicURL := flag.String("url", os.Getenv("COLLIE_URL"), "address phones and computers should use, e.g. http://10.0.0.5:7788 (default: detected LAN addresses)")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: collie [serve] [flags]          run the hub\n       collie node --hub <addr> --code <c>   join this computer to a hub\n       collie pair [--computer]              new pairing code\n       collie reply|say|spawn|send|receipt|report|subscribe|stop|show|list|timer|hook …\n\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	if *token == "" {
+		*token = os.Getenv("COLLIE_TOKEN")
+	}
 
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		log.Fatal(err)
@@ -111,7 +118,7 @@ func serve() {
 	srv.port = tcp.Port
 	// The CLI (used by router and worker sessions) finds the server here.
 	os.WriteFile(filepath.Join(dir, "addr"), []byte(fmt.Sprintf("127.0.0.1:%d\n", tcp.Port)), 0o600)
-	printBanner(srv, tcp, *token)
+	printBanner(os.Stdout, srv, tcp)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -169,10 +176,22 @@ func loadOrCreateToken(path, legacy string) string {
 	return t
 }
 
-func printBanner(s *Server, a *net.TCPAddr, token string) {
-	fmt.Println()
-	fmt.Println("  collie · herding your agents")
-	fmt.Println()
+// Strip query strings even from URLs embedded in transport errors.
+var logQuery = regexp.MustCompile(`[?][^[:space:]"<>]*`)
+
+type safeLog struct{ io.Writer }
+
+func (l safeLog) Write(b []byte) (int, error) {
+	if _, err := l.Writer.Write(logQuery.ReplaceAll(b, nil)); err != nil {
+		return 0, err
+	}
+	return len(b), nil
+}
+
+func printBanner(w io.Writer, s *Server, a *net.TCPAddr) {
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "  collie · herding your agents")
+	fmt.Fprintln(w)
 	addrs := []string{fmt.Sprintf("http://127.0.0.1:%d", a.Port)}
 	if a.IP.IsUnspecified() {
 		addrs = s.addresses(nil)
@@ -180,17 +199,14 @@ func printBanner(s *Server, a *net.TCPAddr, token string) {
 		addrs = []string{fmt.Sprintf("http://%s:%d", a.IP, a.Port)}
 	}
 	for _, h := range addrs {
-		fmt.Printf("  %s/?t=%s\n", h, token)
+		if u, err := url.Parse(h); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
+			fmt.Fprintf(w, "  %s://%s/\n", u.Scheme, u.Host)
+		}
 	}
+	fmt.Fprintln(w, "  需要配对时运行 collie pair")
 	if a.IP.IsLoopback() {
-		fmt.Println("\n  只监听本机。要让手机和其他电脑连进来，用 -addr 0.0.0.0:7788")
-		fmt.Println()
+		fmt.Fprintln(w, "\n  只监听本机。要让手机和其他电脑连进来，用 -addr 0.0.0.0:7788")
+		fmt.Fprintln(w)
 		return
 	}
-	code, _ := s.auths.newCode("browser")
-	u := pairURL(addrs[0], code)
-	fmt.Println("\n  手机扫码连接（10 分钟内有效；之后用 `collie pair` 再生成）：")
-	fmt.Println()
-	printQR(os.Stdout, u)
-	fmt.Printf("\n  %s\n\n", u)
 }

@@ -131,11 +131,61 @@
     if (!res.ok) throw Object.assign(new Error(data?.error || res.statusText), { status: res.status, code: data?.code || "" });
     return r.hub ? tagIds(data, r.hub.key) : data;
   }
-  // EventSource can't set headers: a remote hub takes its token in the URL.
+  // Remote streams use the same Authorization header as REST. Keep the
+  // EventSource interface used by pane, external and hub subscriptions.
   function openES(path, hub) {
     const r = routeReq(path, undefined, hub);
     if (!r.hub) return new EventSource(path);
-    return new EventSource(r.url + (r.url.includes("?") ? "&" : "?") + "access_token=" + encodeURIComponent(r.hub.token));
+    const es = new EventTarget();
+    const controller = new AbortController();
+    const { signal } = controller;
+    let retry;
+    es.close = () => {
+      es.readyState = EventSource.CLOSED;
+      clearTimeout(retry);
+      controller.abort();
+    };
+    async function connect() {
+      es.readyState = EventSource.CONNECTING;
+      try {
+        const res = await fetch(r.url, {
+          signal, credentials: "omit", redirect: "error",
+          headers: { Accept: "text/event-stream", Authorization: "Bearer " + r.hub.token },
+        });
+        if (signal.aborted) return;
+        if (!res.ok || !res.headers.get("Content-Type")?.startsWith("text/event-stream")) {
+          es.close();
+          es.onerror?.();
+          return;
+        }
+        es.readyState = EventSource.OPEN;
+        const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+        let buf = "", type = "", data = [];
+        while (!signal.aborted) {
+          const part = await reader.read();
+          if (part.done) break;
+          buf += part.value;
+          let i;
+          while (!signal.aborted && (i = buf.indexOf("\n")) >= 0) {
+            const line = buf.slice(0, i).replace(/\r$/, "");
+            buf = buf.slice(i + 1);
+            if (!line) {
+              if (data.length) es.dispatchEvent(new MessageEvent(type || "message", { data: data.join("\n") }));
+              type = "";
+              data = [];
+            } else if (line.startsWith("event:")) type = line.slice(6).trimStart();
+            else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+          }
+        }
+      } catch { /* transient disconnect */ }
+      if (!signal.aborted) {
+        es.readyState = EventSource.CONNECTING;
+        retry = setTimeout(connect, 3000);
+        es.onerror?.();
+      }
+    }
+    connect();
+    return es;
   }
   const paneURL = (id, rest) => `/api/panes/${encodeURIComponent(id)}/${rest}`;
   // ───────────────────────────── pickers
