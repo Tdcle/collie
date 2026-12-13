@@ -28,7 +28,7 @@ type SearchHit struct {
 	Updated time.Time `json:"updated"`
 }
 
-// nodeSearch searches local sessions (active herdr panes + external/desktop
+// nodeSearch searches local sessions (external/desktop and history) on this machine.
 // sessions) on this machine for `q`.
 func (s *Server) nodeSearch(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
@@ -83,15 +83,15 @@ func (s *Server) searchAll(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// 3. Connected remote computers in parallel.
-	if s.herdr != nil {
-		for _, m := range s.herdr.Machines() {
+	if s.fleet != nil {
+		for _, m := range s.fleet.Machines() {
 			if m.Local || !m.Online || m.ID == "" {
 				continue
 			}
 			wg.Add(1)
 			go func(machineID string) {
 				defer wg.Done()
-				client, err := s.herdr.Client(machineID)
+				client, err := s.fleet.Client(machineID)
 				if err != nil {
 					return
 				}
@@ -209,62 +209,7 @@ func (s *Server) searchLocalMachine(ctx context.Context, q, machineTag string) [
 	var cands []cand
 	seenSess := map[string]bool{}
 
-	// 1. Active herdr panes on this machine.
-	if s.herdr != nil && s.herdr.local != nil && s.herdr.local.conn != nil {
-		if raw, err := s.herdr.local.conn.call(ctx, "agent.list", nil); err == nil {
-			var list struct {
-				Agents []Agent `json:"agents"`
-			}
-			_ = json.Unmarshal(raw, &list)
-			for _, a := range list.Agents {
-				if a.Name != nil && *a.Name == routerName {
-					continue
-				}
-				k := ""
-				if a.Agent != nil {
-					k = kinds[*a.Agent]
-				}
-				if k == "" {
-					continue
-				}
-				sessKind, val := "", ""
-				if a.Session != nil {
-					sessKind, val = a.Session.Kind, a.Session.Value
-				}
-				if val == "" {
-					if rem := s.herdr.SessionOf(a.PaneID); rem != "" {
-						sessKind, val = "id", rem
-					}
-				}
-				cwd := deref(a.Cwd)
-				path, format := s.findTranscript(k, sessKind, val, a.PaneID, cwd)
-				if path == "" {
-					continue
-				}
-				sid := sessionID(sessKind, val)
-				if sid != "" {
-					seenSess[sid] = true
-				}
-				lbl := strings.TrimSpace(a.TerminalTitle)
-				if lbl == "" && a.Name != nil {
-					lbl = *a.Name
-				}
-				if lbl == "" && cwd != "" {
-					lbl = baseOfPath(cwd)
-				}
-				var mod time.Time
-				if fi, err := os.Stat(path); err == nil {
-					mod = fi.ModTime()
-				}
-				cands = append(cands, cand{
-					sessID: sid, title: lbl, kind: k, cwd: cwd,
-					hash: "#/p/" + url.PathEscape(a.PaneID), path: path, format: format, updated: mod,
-				})
-			}
-		}
-	}
-
-	// 2. External & desktop sessions on this machine.
+	// 1. External & desktop sessions on this machine.
 	for _, e := range s.externalSessions() {
 		if e.path == "" || (e.Session != "" && seenSess[e.Session]) {
 			continue

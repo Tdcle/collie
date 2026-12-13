@@ -2,7 +2,6 @@ package collie
 
 import (
 	"bytes"
-	"context"
 	"database/sql"
 	"encoding/json"
 	"io"
@@ -14,7 +13,7 @@ import (
 	"time"
 )
 
-// Antigravity does not tell herdr which conversation a pane is running, so we
+// Antigravity stores CLI conversations under ~/.gemini/antigravity-cli.
 // pair them ourselves. Showing the wrong conversation would leak an unrelated
 // session into this pane, so a candidate must be provably this pane's:
 //
@@ -253,8 +252,8 @@ func (s *Server) guessAgy(brain, pane, cwd string) string {
 }
 
 // agyCLIHome is where the agy CLI keeps its conversations. The desktop app
-// keeps its own in ~/.gemini/antigravity (desktop.go); the CLI, in a
-// terminal or a herdr pane, uses antigravity-cli (older ones used the app's).
+// keeps its own in ~/.gemini/antigravity (desktop.go); the CLI uses
+// antigravity-cli (older ones used the app's).
 func (s *Server) agyCLIHome() string {
 	if d := filepath.Join(s.home, ".gemini", "antigravity-cli"); isDir(d) {
 		return d
@@ -262,38 +261,7 @@ func (s *Server) agyCLIHome() string {
 	return filepath.Join(s.home, ".gemini", "antigravity")
 }
 
-// A pane may own an agy conversation even when its process command line
-// doesn't expose the ID. Only ask this node; pane IDs repeat across nodes.
-func (s *Server) listActiveAgyPanes(listed map[string]bool) {
-	if s.herdr == nil || s.herdr.local == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	raw, err := s.herdr.local.conn.call(ctx, "agent.list", nil)
-	var list struct{ Agents []Agent }
-	if err != nil || json.Unmarshal(raw, &list) != nil {
-		return
-	}
-	for _, a := range list.Agents {
-		if canonicalSessionKind(deref(a.Agent)) != "agy" {
-			continue
-		}
-		id := s.herdr.SessionOf(a.PaneID)
-		if a.Session != nil && a.Session.Value != "" {
-			if a.Session.Kind == "path" {
-				if sid := agySessionIDFromPath(a.Session.Value); sid != "" {
-					id = sid
-				}
-			} else {
-				id = a.Session.Value
-			}
-		}
-		if id != "" {
-			listed[sessionExcludeKey("agy", id)] = true
-		}
-	}
-}
+func (s *Server) listActiveAgyPanes(_ map[string]bool) {}
 
 // recentAgyCLI uses transcript mtimes because the summary may have a zero
 // timestamp even after the first message. Only the standalone CLI store counts.

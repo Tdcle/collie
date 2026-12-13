@@ -98,10 +98,7 @@ func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, q
 		kind = "agy"
 	}
 	localPane, machine := split(a.Pane)
-	var u ctxUsage
-	if isRouterEnginePane(a.Pane) {
-		u = sp.routerEngineUsage()
-	}
+	u := sp.routerEngineUsage()
 	if u.Window == 0 && (a.Session != "" || kind == "agy") {
 		if machine != "" {
 			u, _ = sp.pullRouterFromNode(ctx, machine, kind, a.Session, localPane, window)
@@ -149,12 +146,7 @@ This turn is for the files alone: edit them, then stop. Your next session handle
 	if machine != "" {
 		_, _ = sp.pushRouterToNode(ctx, machine)
 	}
-	var promptErr error
-	if isRouterEnginePane(a.Pane) {
-		promptErr = sp.sendRouterEngine(ctx, prompt, nil, false)
-	} else {
-		promptErr = sp.s.herdr.Prompt(ctx, a.Pane, prompt)
-	}
+	promptErr := sp.sendRouterEngine(ctx, prompt, nil, false)
 	if promptErr != nil {
 		log.Printf("handover prompt: %v", promptErr)
 		return
@@ -167,9 +159,9 @@ This turn is for the files alone: edit them, then stop. Your next session handle
 
 func (sp *Super) finishHandover(ctx context.Context, h *handover) {
 	cwd := sp.routerDir()
-	if h.machine != "" {
+	if h.machine != "" && sp.s != nil && sp.s.fleet != nil {
 		_, _ = sp.pullRouterFromNode(ctx, h.machine, "", "", "", 0)
-		if mc, err := sp.s.herdr.machine(h.machine); err == nil {
+		if mc, err := sp.s.fleet.machine(h.machine); err == nil {
 			cwd = sp.routerDirOn(mc)
 		}
 	}

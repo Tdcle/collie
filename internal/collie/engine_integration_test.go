@@ -52,16 +52,16 @@ func TestEngineIntegrationResumeReplayAndAnswer(t *testing.T) {
 	res := f.post(t, "spawn", map[string]string{"resume": "cx-" + fixtureNativeThread + "@win", "task": "resume and inspect", "name": "runner", "model": "mock-model", "effort": "high"}, 202)
 	id := res["attempt_id"].(string)
 	w := waitEngine(t, f, "runner", func(w Worker) bool { return w.FirstTurn == "delivered" })
-	if w.PaneID != "" || w.Session != fixtureNativeThread || w.HandleID == "" || w.Epoch == 0 || f.worker.starts != 0 {
+	if w.PaneID != "" || w.Session != fixtureNativeThread || w.HandleID == "" || w.Epoch == 0 {
 		t.Fatal(w)
 	}
 	// The child emits the rest of the first turn with no Hub connection.
-	f.hub.herdr.detach("win", nil)
+	f.hub.fleet.detach("win", nil)
 	if err := f.sp.pollEngine(context.Background(), w); err == nil {
 		t.Fatal("offline poll succeeded")
 	}
 	f.machine.Online = true
-	f.hub.herdr.attach(f.machine)
+	f.hub.fleet.attach(f.machine)
 	w = waitEngine(t, f, "runner", func(w Worker) bool { return w.Status == "blocked" })
 	cards, err := engineCards(f.sp.db, w)
 	if err != nil || len(cards) != 2 {
@@ -170,8 +170,8 @@ func TestEngineIntegrationResumeReplayAndAnswer(t *testing.T) {
 // exactly one NodeRoutes handler and its stdio process.
 func TestEngineYamuxReconnectReconcilesTruncatedInputs(t *testing.T) {
 	f := engineFixture(t, 1)
-	f.hub.herdr.detach("win", nil)
-	relay := &Server{herdr: f.hub.herdr, auths: f.hub.auths}
+	f.hub.fleet.detach("win", nil)
+	relay := &Server{fleet: f.hub.fleet, auths: f.hub.auths}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/node/connect", relay.nodeConnect)
 	httpHub := httptest.NewServer(mux)
@@ -183,10 +183,10 @@ func TestEngineYamuxReconnectReconcilesTruncatedInputs(t *testing.T) {
 		life, stop := context.WithCancel(ctx)
 		done := make(chan error, 1)
 		go func() {
-			done <- nodeSession(life, nodeConfig{Hub: httpHub.URL, Token: "win-fixture"}, "fixture", "test", f.node.home, "collie", "", handler, engineCapability+" agy:acp:v1 pi:rpc:v1")
+			done <- nodeSession(life, nodeConfig{Hub: httpHub.URL, Token: "win-fixture"}, "fixture", "test", f.node.home, "collie", handler, engineCapability+" agy:acp:v1 pi:rpc:v1")
 		}()
 		for {
-			if m, e := relay.herdr.machine("win"); e == nil && contains(m.EngineCaps, engineCapability) && contains(m.EngineCaps, "agy:acp:v1") && contains(m.EngineCaps, "pi:rpc:v1") {
+			if m, e := relay.fleet.machine("win"); e == nil && contains(m.EngineCaps, engineCapability) && contains(m.EngineCaps, "agy:acp:v1") && contains(m.EngineCaps, "pi:rpc:v1") {
 				break
 			}
 			select {
@@ -205,7 +205,7 @@ func TestEngineYamuxReconnectReconcilesTruncatedInputs(t *testing.T) {
 				t.Fatal(ctx.Err())
 			}
 			for {
-				if _, e := relay.herdr.machine("win"); e != nil {
+				if _, e := relay.fleet.machine("win"); e != nil {
 					break
 				}
 				if ctx.Err() != nil {
@@ -270,7 +270,7 @@ func TestEngineHubLocalDispatch(t *testing.T) {
 	dir := t.TempDir()
 	f.hub.engines.factories[appDriver] = func() EngineDriver { return mockDriver("integration", dir) }
 	defer f.hub.closeEngines()
-	f.hub.herdr.local.EngineCaps = []string{engineCapability}
+	f.hub.fleet.local.EngineCaps = []string{engineCapability}
 	localAgents(f.hub.home, true)
 	f.post(t, "spawn", map[string]string{"kind": "codex", "machine": "hub", "cwd": f.hub.home, "task": "test local", "name": "localworker"}, 202)
 	w := waitEngine(t, f, "localworker", func(w Worker) bool { return w.Status == "blocked" })
@@ -288,7 +288,7 @@ func TestEngineGateAndPersistentConflict(t *testing.T) {
 	f := engineFixture(t, 16)
 	f.machine.EngineCaps = nil
 	f.post(t, "spawn", map[string]string{"machine": "win", "kind": "codex", "name": "oldnode", "task": "test"}, 400)
-	if f.worker.starts != 0 || f.sp.st.Workers["oldnode"] != nil {
+	if f.sp.st.Workers["oldnode"] != nil {
 		t.Fatal("missing capability created a worker")
 	}
 	f.machine.EngineCaps = []string{engineCapability}
@@ -461,7 +461,7 @@ func TestDefaultAgyAndPiWorkerDispatch(t *testing.T) {
 			if err != nil || len(cards) != 1 {
 				t.Fatal(cards, err)
 			}
-			if w.Driver != driver || f.worker.starts != 0 {
+			if w.Driver != driver {
 				t.Fatal(w)
 			}
 			choice := "once"
@@ -486,7 +486,7 @@ func TestDefaultAgyAndPiWorkerDispatch(t *testing.T) {
 			f.post(t, "stop", map[string]any{"worker": w.Name, "force": true}, 200)
 			f.machine.EngineCaps = nil
 			f.post(t, "spawn", map[string]string{"machine": "win", "kind": kind, "name": "oldnode", "task": "reject"}, 400)
-			if f.worker.starts != 0 || f.sp.st.Workers["oldnode"] != nil {
+			if f.sp.st.Workers["oldnode"] != nil {
 				t.Fatal("missing capability created a worker")
 			}
 		})
@@ -525,7 +525,7 @@ func TestRetiredWorkerHistorySurvivesResume(t *testing.T) {
 	}
 	f.post(t, "spawn", map[string]string{"resume": name, "task": "continue"}, 202)
 	w := f.sp.st.Workers["codex-2"]
-	if w == nil || w.Session != fixtureNativeThread || w.Driver != appDriver || w.PaneID != "" || f.worker.starts != 0 {
+	if w == nil || w.Session != fixtureNativeThread || w.Driver != appDriver || w.PaneID != "" {
 		t.Fatal(w)
 	}
 	var saved string

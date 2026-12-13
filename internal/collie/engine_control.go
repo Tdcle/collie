@@ -305,7 +305,7 @@ func (s *Server) engineCall(ctx context.Context, w Worker, op, id string, in, ou
 	if w.Machine == "" {
 		status, raw = s.engineOp(ctx, op, q, data)
 	} else {
-		client, e := s.herdr.Client(w.Machine)
+		client, e := s.fleet.Client(w.Machine)
 		if e != nil {
 			return e
 		}
@@ -347,6 +347,6 @@ func (s *Server) nodeSupports(machine, cap string) bool {
 	if machine == "" {
 		return true
 	}
-	m, err := s.herdr.machine(machine)
+	m, err := s.fleet.machine(machine)
 	return err == nil && slices.Contains(m.EngineCaps, cap)
 }

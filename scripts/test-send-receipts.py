@@ -251,7 +251,7 @@ def run(root, stack, binary, old):
             row = db.execute("SELECT status FROM send_receipts WHERE id=?", (rid,)).fetchone()
             return row and row[0]
 
-    # Hold herdr's ack after the observable effect, inspect and race the first request.
+    # Hold the ack after the observable effect, inspect and race the first request.
     pending = start("hub", "send", pane, "lost-pane")
     line = pending.stderr.readline()
     assert line.startswith("receipt: "), line

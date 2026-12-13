@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// Which agents a computer has installed, by herdr kind. Each node detects its
+// Which agents a computer has installed, by canonical kind. Each node detects its
 // own and says so when it connects (X-Collie-Agents); the hub detects its own.
 // Starting an agent checks again where it runs, so a stale list only greys
 // out the wrong choices in the UI, it never starts a pane for nothing.
@@ -85,7 +85,7 @@ func localAgents(home string, wait bool) []string {
 	return c.list
 }
 
-// agentMissing says why kind (herdr's: claude, codex, agy) can't start on
+// agentMissing says why kind (claude, codex, agy, pi) can't start on
 // machine, or nil. A list that isn't known yet lets it try.
 func (s *Server) agentMissing(machine, kind string) error {
 	name := agentNames[kind]
@@ -98,7 +98,7 @@ func (s *Server) agentMissing(machine, kind string) error {
 		}
 		return fmt.Errorf("这台电脑上没装 %s（找不到 %s 命令）", name, kind)
 	}
-	m, err := s.herdr.machine(machine)
+	m, err := s.fleet.machine(machine)
 	if err != nil || m.Agents == nil || slices.Contains(m.Agents, kind) {
 		return nil
 	}

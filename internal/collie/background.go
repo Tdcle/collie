@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"context"
 	"regexp"
 	"strings"
 	"sync"
@@ -10,7 +9,7 @@ import (
 
 // An agent that has stopped may still have work going: Antigravity sets a
 // timer or subagent and ends its turn, Claude leaves a shell or agent running
-// in the background, Codex keeps a background terminal running. herdr calls
+// in the background, Codex keeps a background terminal running.
 // that done or idle; the agent's footer says "1 task(s)", "1 background task",
 // "1 timer running", etc. Such an agent shows as waiting.
 
@@ -75,34 +74,4 @@ type bgEntry struct {
 // waiting says whether a stopped agent has background work, from a look at
 // its screen at most every few seconds; the look itself happens off the
 // caller's path, so the state stream never waits on a screen read.
-func (s *Server) waiting(pane, status string) bool {
-	if status != "done" && status != "idle" {
-		return false
-	}
-	bgSeen.Lock()
-	defer bgSeen.Unlock()
-	e := bgSeen.m[pane]
-	if !e.busy && time.Since(e.at) > 4*time.Second {
-		e.busy = true
-		bgSeen.m[pane] = e
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			on := false
-			if r, err := s.herdr.Read(ctx, pane, "detection", "text", 0); err == nil {
-				on = hasBackground(r.Text)
-			}
-			bgSeen.Lock()
-			bgSeen.m[pane] = bgEntry{on: on, at: time.Now()}
-			if len(bgSeen.m) > 500 {
-				for k, v := range bgSeen.m {
-					if time.Since(v.at) > 10*time.Minute {
-						delete(bgSeen.m, k)
-					}
-				}
-			}
-			bgSeen.Unlock()
-		}()
-	}
-	return e.on
-}
+func (s *Server) waiting(pane, status string) bool { return false }

@@ -12,7 +12,7 @@ cp scripts/demo/demo.js scripts/demo/demo-qr.png "$out/"
 cat web/css/*.css > "$out/app.css"
 # Absolute paths assume the hub serves the app at /; Pages serves it at /collie/demo/.
 {
-  printf '/* Collie — web console + super-agent for herdr. No build step, no framework. */\n(() => {\n  "use strict";\n'
+  printf '/* Collie — web console + super-agent. No build step, no framework. */\n(() => {\n  "use strict";\n'
   cat web/js/*.js
   printf '})();\n'
 } | sed -e 's#src="/icon.svg"#src="icon.svg"#g' -e 's#"/api/qr?text=#"demo-qr.png?text=#g' > "$out/app.js"

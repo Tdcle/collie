@@ -1,13 +1,9 @@
 package collie
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"net"
-	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -194,130 +190,4 @@ func TestAgyCLIHistoryCapabilities(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-}
-
-func TestAgyCLIHistoryTakeoverOnOwningNode(t *testing.T) {
-	// Both machines have the same native ID. Only the node has recovery data.
-	id := "abcdefab-1234-1234-1234-abcdefabcdef"
-	extID := "ag-cli-" + id
-	hub := &Server{home: t.TempDir()}
-	node := &Server{home: t.TempDir(), node: true}
-	t.Setenv("CODEX_HOME", filepath.Join(node.home, ".codex"))
-	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(node.home, ".claude"))
-	for _, s := range []*Server{hub, node} {
-		s.herdr = newHerdr("", "test", s.home)
-		cwd := filepath.Join(s.home, "project")
-		if err := os.Mkdir(cwd, 0700); err != nil {
-			t.Fatal(err)
-		}
-		root := filepath.Join(s.home, ".gemini", "antigravity-cli")
-		db := agyFixtureDB(t, root)
-		raw, _ := json.Marshal([]string{cwd})
-		if _, err := db.Exec(`INSERT INTO conversation_summaries(conversation_id,workspace_uris) VALUES(?,?)`, id, string(raw)); err != nil {
-			t.Fatal(err)
-		}
-		agyFixtureTranscript(t, root, id, "transcript_full.jsonl", time.Now())
-	}
-	t.Cleanup(node.invalidateExternalCaches)
-	// The herdr stub records the native launch and then lists a pane whose
-	// ConPTY session ID is missing. Collie's binding must still suppress it.
-	project := make(chan string, 2)
-	started := make(chan []string, 2)
-	node.herdr.local.conn = &herdrConn{dial: func(context.Context) (net.Conn, error) {
-		client, server := net.Pipe()
-		go func() {
-			defer server.Close()
-			var req struct {
-				ID, Method string
-				Params     struct {
-					Cwd  string
-					Args []string
-				}
-			}
-			if json.NewDecoder(server).Decode(&req) != nil {
-				return
-			}
-			var result any = map[string]any{}
-			switch req.Method {
-			case "agent.list":
-				var agents []map[string]string
-				if node.herdr.SessionOf("w1:p1") != "" {
-					agents = append(agents, map[string]string{"agent": "agy", "pane_id": "w1:p1"})
-				}
-				result = map[string]any{"agents": agents}
-			case "workspace.create":
-				project <- req.Params.Cwd
-				result = map[string]any{"workspace": map[string]string{"workspace_id": "w1"}, "root_pane": map[string]string{"pane_id": "w1:p1"}}
-			case "agent.start":
-				started <- req.Params.Args
-			}
-			_ = json.NewEncoder(server).Encode(map[string]any{"id": req.ID, "result": result})
-		}()
-		return client, nil
-	}}
-	bin, had := binCache.Swap("agy", "agy")
-	t.Cleanup(func() {
-		if had {
-			binCache.Store("agy", bin)
-		} else {
-			binCache.Delete("agy")
-		}
-	})
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/external", node.listExternal)
-	mux.HandleFunc("POST /api/external/{id}/takeover", node.takeOverExternal)
-	ns := httptest.NewServer(mux)
-	defer ns.Close()
-	transport := &http.Transport{DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, network, ns.Listener.Addr().String())
-	}}
-	defer transport.CloseIdleConnections()
-	win := &Machine{ID: "win", Online: true, client: &http.Client{Transport: transport}}
-	hub.herdr.attach(win)
-	state := filepath.Join(node.home, ".gemini", "antigravity-cli", "conversations", id+".pb")
-	writeAgyFixture(t, state, "native conversation")
-	node.invalidateExternalCaches()
-	var remote *External
-	for _, e := range hub.fetchRemoteExternal(*win) {
-		if e.Session == id {
-			remote = e
-		}
-	}
-	cwd := filepath.Join(node.home, "project")
-	if remote == nil || remote.ID != extID+"@win" || remote.Machine != "win" || remote.Cwd != cwd || !remote.CanTakeOver {
-		t.Fatalf("wrong remote history entry: %+v", remote)
-	}
-	handler := http.NewServeMux()
-	handler.HandleFunc("POST /api/external/{id}/takeover", hub.routed(hub.takeOverExternal))
-	post := func(id string, status int) string {
-		t.Helper()
-		r := httptest.NewRecorder()
-		handler.ServeHTTP(r, httptest.NewRequest("POST", "/api/external/"+id+"/takeover", nil))
-		if r.Code != status {
-			t.Fatalf("POST %s: got %d: %s", id, r.Code, r.Body.String())
-		}
-		return r.Body.String()
-	}
-	post(extID, 409)
-	writeAgyFixture(t, state, "") // data disappeared since the list was fetched
-	post(remote.ID, 409)
-	writeAgyFixture(t, state, "native conversation")
-	if err := os.Remove(cwd); err != nil {
-		t.Fatal(err)
-	}
-	post(remote.ID, 409)
-	if err := os.Mkdir(cwd, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if body := post(remote.ID, 200); !strings.Contains(body, `"pane_id":"w1:p1@win"`) {
-		t.Fatal(body)
-	}
-	if len(project) != 1 || <-project != cwd || len(started) != 1 || agyConversationArg(<-started) != id {
-		t.Fatal("resume did not launch the native conversation in its original directory")
-	}
-	got, _ := node.findTranscript("agy", "", "", "w1:p1", node.home)
-	if agySessionIDFromPath(got) != id || node.herdr.SessionOf("w1:p1") != id {
-		t.Fatalf("lost session binding: %s", got)
-	}
-	post(remote.ID, 404) // an active pane already owns it
 }

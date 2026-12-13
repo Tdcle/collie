@@ -479,7 +479,7 @@ func (sp *Super) syncSharedSkillsToNode(ctx context.Context, id string, m treeMa
 	if !sp.s.nodeSupports(id, treeCap) {
 		return nil
 	}
-	client, e := sp.s.herdr.Client(id)
+	client, e := sp.s.fleet.Client(id)
 	if e != nil {
 		return e
 	}
@@ -520,12 +520,12 @@ func (sp *Super) syncSharedSkillsAllNodes() {
 	if e = installSkills(sp.s.home, m, false); e != nil {
 		log.Print(e)
 	}
-	if sp.s.herdr == nil {
+	if sp.s.fleet == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	for _, node := range sp.s.herdr.Machines() {
+	for _, node := range sp.s.fleet.Machines() {
 		if !node.Local && node.Online && node.ID != "" {
 			if e = sp.syncSharedSkillsToNode(ctx, node.ID, m); e != nil {
 				log.Print(e)
@@ -539,7 +539,7 @@ func (sp *Super) syncSharedSkillsAllNodes() {
 // as Mac's `.agents/skills/collie-resume-sidebar`) is imported onto the Hub
 // instead of being wiped by the Hub's initial push.
 func (sp *Super) seedMissingSkillsFromNode(ctx context.Context, machineID string) {
-	if sp == nil || machineID == "" || sp.s == nil || sp.s.herdr == nil {
+	if sp == nil || machineID == "" || sp.s == nil || sp.s.fleet == nil {
 		return
 	}
 	sp.mu.Lock()
@@ -552,7 +552,7 @@ func (sp *Super) seedMissingSkillsFromNode(ctx context.Context, machineID string
 	}
 	sp.mu.Unlock()
 
-	client, err := sp.s.herdr.Client(machineID)
+	client, err := sp.s.fleet.Client(machineID)
 	if err != nil {
 		return
 	}
@@ -621,7 +621,7 @@ func (sp *Super) onNodeConnected(machineID string) {
 }
 
 func (sp *Super) syncActiveRouterNodeAsync() {
-	if sp == nil || sp.s == nil || sp.s.herdr == nil {
+	if sp == nil || sp.s == nil || sp.s.fleet == nil {
 		return
 	}
 	go func() {

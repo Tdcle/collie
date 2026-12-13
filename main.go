@@ -1,4 +1,4 @@
-// Collie — a quiet web console and super-agent for coding agents in herdr.
+// Collie — a quiet web console and super-agent for coding agents.
 package main
 
 import "github.com/lihuanyu0w0/collie/internal/collie"

@@ -213,12 +213,12 @@ func (s *Server) linkMeta(w http.ResponseWriter, r *http.Request) {
 	// When running on Hub (e.g. domestic cloud server) and direct fetch could not
 	// reach an overseas site like github.com/arxiv.org, transparently try one online
 	// connected desktop node (`?via=hub` prevents recursion).
-	if info.Title == "" && r.URL.Query().Get("via") == "" && s.herdr != nil {
-		for _, m := range s.herdr.Machines() {
+	if info.Title == "" && r.URL.Query().Get("via") == "" && s.fleet != nil {
+		for _, m := range s.fleet.Machines() {
 			if m.Local || m.ID == "" || !m.Online {
 				continue
 			}
-			client, err := s.herdr.Client(m.ID)
+			client, err := s.fleet.Client(m.ID)
 			if err != nil {
 				continue
 			}

@@ -2,7 +2,6 @@ package collie
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"regexp"
@@ -359,15 +358,8 @@ func lastNonEmptyLine(s string) string {
 	return ""
 }
 
-func (sp *Super) workerAgentError(ctx context.Context, w *Worker, summary string) string {
-	if w.PaneID == "" || sp.s == nil || sp.s.herdr == nil {
-		return ""
-	}
-	rr, err := sp.s.herdr.Read(ctx, w.PaneID, "recent", "text", 40)
-	if err != nil {
-		return ""
-	}
-	return agentStopLine(rr.Text, summary)
+func (sp *Super) workerAgentError(_ context.Context, _ *Worker, _ string) string {
+	return ""
 }
 
 // detectWorkerAPIError inspects both the worker's last assistant transcript
@@ -487,39 +479,8 @@ func (sp *Super) runWorkerRetry(name string, gen uint64, errMsg string) {
 		return
 	}
 	retryAttempt := w.RetryCount
+	sp.failWorkerAPIErrorLocked(w, errMsg, "", retryAttempt)
 	sp.mu.Unlock()
-
-	if sp.s == nil || sp.s.herdr == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	err := sp.s.herdr.Prompt(ctx, name, workerRetryPrompt)
-
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	if sp.workerRetryGen[name] != gen {
-		return
-	}
-	w = sp.st.Workers[name]
-	if w == nil || w.Ended || w.Hibernating || w.Status != "retrying" {
-		return
-	}
-	if err != nil {
-		var he *HerdrError
-		if errors.As(err, &he) && (he.Code == "agent_blocked" || he.Code == "agent_not_ready") {
-			return
-		}
-		log.Printf("worker %s: auto-retry #%d prompt failed: %v", name, retryAttempt, err)
-		sp.failWorkerAPIErrorLocked(w, errMsg, "", retryAttempt)
-		return
-	}
-	now := time.Now()
-	sp.initWorkerRetryMapsLocked()
-	sp.workerRetrySentAt[name] = now
-	sp.workerAskedAt[name] = now
-	sp.touchWorkerActivityLocked(name, now, true)
-	sp.changed()
 }
 
 // failWorkerAPIErrorLocked transitions a worker into the explicit "error"

@@ -104,8 +104,8 @@ func projectPathKey(cwd, home string, windows bool) string {
 }
 
 func (s *Server) projectMachine(id string) Machine {
-	if s.herdr != nil {
-		for _, m := range s.herdr.Machines() {
+	if s.fleet != nil {
+		for _, m := range s.fleet.Machines() {
 			if m.ID == id {
 				return m
 			}
@@ -636,8 +636,8 @@ func (s *Server) purgeMachineData(machine string) {
 	if machine == "" {
 		return
 	}
-	if s.herdr != nil {
-		s.herdr.purgeMachine(machine)
+	if s.fleet != nil {
+		s.fleet.purgeMachine(machine)
 	}
 
 	// 1. Remove projects and dismissed project tombstones for this machine.

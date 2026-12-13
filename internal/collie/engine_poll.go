@@ -159,7 +159,7 @@ func (sp *Super) pollEngines(ctx context.Context) {
 }
 func (sp *Super) pollOne(ctx context.Context, w Worker) {
 	if w.Machine != "" {
-		if _, err := sp.s.herdr.machine(w.Machine); err != nil {
+		if _, err := sp.s.fleet.machine(w.Machine); err != nil {
 			sp.watchUnavailable(w, nil)
 			return
 		}

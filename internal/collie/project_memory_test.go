@@ -28,7 +28,7 @@ func testProjectMemory(t *testing.T) *Super {
 func TestProjectMemoryMigration(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "herd.db")
 	legacy := ledgerOK[*sql.DB](t)(sql.Open("sqlite", sqliteURI(p, "")))
-	ledgerOK[sql.Result](t)(legacy.Exec(schema + taskLedgerSchema + attemptReceiptSchema))
+	ledgerOK[sql.Result](t)(legacy.Exec(schema + taskLedgerSchema))
 	ledgerOK[sql.Result](t)(legacy.Exec("INSERT INTO kv VALUES('projects','[]')"))
 	if err := legacy.Close(); err != nil {
 		t.Fatal(err)
@@ -53,10 +53,10 @@ func TestProjectMemoryMigration(t *testing.T) {
 
 func TestResolveProjectBinding(t *testing.T) {
 	sp := testProjectMemory(t)
-	h := newHerdr("", "hub", "/home/hub")
+	h := newFleet("hub", "/home/hub")
 	h.remote["win"] = &Machine{ID: "win", OS: "windows/amd64", Home: `C:\Users\W`}
 	h.remote["lin"] = &Machine{ID: "lin", OS: "linux/amd64", Home: "/home/l"}
-	s := &Server{sup: sp, herdr: h}
+	s := &Server{sup: sp, fleet: h}
 	projectStore.Lock()
 	oldList, oldLoaded := projectStore.list, projectStore.loaded
 	projectStore.loaded = true

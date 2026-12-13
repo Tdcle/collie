@@ -165,8 +165,8 @@ func (s *Server) superExec(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-	} else if lm := s.herdr.Machines()[0]; !lm.Online && len(lm.Agents) == 0 {
-		for _, rm := range s.herdr.Machines()[1:] {
+	} else if lm := s.fleet.Machines()[0]; !lm.Online && len(lm.Agents) == 0 {
+		for _, rm := range s.fleet.Machines()[1:] {
 			if rm.Online {
 				machine = rm.ID
 				break
@@ -184,7 +184,7 @@ func (s *Server) superExec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client, err := s.herdr.Client(machine)
+	client, err := s.fleet.Client(machine)
 	if err != nil {
 		writeJSON(w, 502, map[string]any{"error": err.Error()})
 		return

@@ -109,7 +109,7 @@ func TestExternalListHashShortCircuit(t *testing.T) {
 	desktopCache.at = time.Time{}
 	desktopCache.Unlock()
 
-	s := &Server{home: home, herdr: newHerdr("", "hub", home)}
+	s := &Server{home: home, fleet: newFleet("hub", home)}
 
 	// Discover this fixture even if a previous test cached sessions from a different home.
 	externalCache.Lock()
@@ -172,8 +172,8 @@ func TestExternalListHashShortCircuit(t *testing.T) {
 func TestQuotaAwareDispatchAndRouterFailover(t *testing.T) {
 	dir := t.TempDir()
 	home := t.TempDir()
-	hr := newHerdr("", "hub", home)
-	s := &Server{home: home, herdr: hr}
+	hr := newFleet("hub", home)
+	s := &Server{home: home, fleet: hr}
 	sp, err := newSuper(s, dir)
 	if err != nil {
 		t.Fatal(err)

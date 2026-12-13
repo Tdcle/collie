@@ -162,20 +162,14 @@ func TestRouterEngineLifecycleAndAutoResume(t *testing.T) {
 	srv, sp := newRouterEngineTestSuper(t, dir, factory)
 	ctx := context.Background()
 
-	// 1. Default RouterEngine=false preserves existing herdr-only requirement.
-	if _, ok := sp.liveSnapshot(ctx); ok {
-		t.Fatalf("expected liveSnapshot=false when RouterEngine=false and herdr=nil")
-	}
-
-	// 2. Enable Phase D1 native RouterEngine (without herdr).
+	// 1. Native RouterEngine is unconditional for supported structured kinds (codex/agy/pi).
 	sp.mu.Lock()
 	sp.st.Settings.RouterKind = "codex"
-	sp.st.Settings.RouterEngine = true
 	sp.mu.Unlock()
 
 	snap, ok := sp.liveSnapshot(ctx)
 	if !ok || !snap.answered[""] {
-		t.Fatalf("expected liveSnapshot=true with local answered when RouterEngine=true, got ok=%v answered=%v", ok, snap.answered)
+		t.Fatalf("expected liveSnapshot=true with local answered for codex RouterEngine, got ok=%v answered=%v", ok, snap.answered)
 	}
 
 	target := &Machine{ID: "", Name: "hub", Local: true, Online: true}
@@ -343,7 +337,6 @@ func TestRouterEngineBusyDeliveryQueuesAndFlushes(t *testing.T) {
 
 	sp.mu.Lock()
 	sp.st.Settings.RouterKind = "codex"
-	sp.st.Settings.RouterEngine = true
 	sp.mu.Unlock()
 
 	target := &Machine{ID: "", Name: "hub", Local: true, Online: true}
@@ -455,20 +448,30 @@ func TestRouterEngineBusyDeliveryQueuesAndFlushes(t *testing.T) {
 	}
 }
 
-func TestRouterEngineSettingsToggleRoundTrip(t *testing.T) {
+func TestRouterEngineLegacySettingsJSONCompat(t *testing.T) {
 	dir := t.TempDir()
-	var driversMu sync.Mutex
-	var drivers []*stubRouterDriver
 	factory := func() EngineDriver {
-		driversMu.Lock()
-		defer driversMu.Unlock()
-		d := newStubRouterDriver("native-router-toggle-1")
-		drivers = append(drivers, d)
-		return d
+		return newStubRouterDriver("native-router-compat-1")
 	}
 
 	srv, sp := newRouterEngineTestSuper(t, dir, factory)
-	ctx := context.Background()
+
+	// 1. Legacy herd.db rows containing "router_engine": false/true load cleanly without error.
+	for _, legacyJSON := range []string{
+		`{"router_kind":"codex","router_engine":false,"worker_kind":"codex","worker_cwd":"/tmp/work","notify_level":"normal"}`,
+		`{"router_kind":"agy","router_engine":true,"worker_kind":"codex","worker_cwd":"/tmp/work","notify_level":"normal"}`,
+	} {
+		if _, err := sp.db.Exec(`INSERT INTO kv(k,v) VALUES('settings',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, legacyJSON); err != nil {
+			t.Fatalf("seed legacy settings: %v", err)
+		}
+		reloaded, err := loadState(sp.db, dir)
+		if err != nil {
+			t.Fatalf("loadState(%s): %v", legacyJSON, err)
+		}
+		if reloaded.Settings.WorkerCwd != "/tmp/work" {
+			t.Fatalf("unexpected worker_cwd after loading legacy settings: %+v", reloaded.Settings)
+		}
+	}
 
 	sp.mu.Lock()
 	sp.st.Settings.RouterKind = "codex"
@@ -505,99 +508,21 @@ func TestRouterEngineSettingsToggleRoundTrip(t *testing.T) {
 		return out
 	}
 
-	// 1. GET must explicitly serialize router_engine: false (not omitted).
+	// 2. GET /api/super/settings no longer emits router_engine.
 	got := callSettings("GET", nil)
 	settingsMap := got["settings"].(map[string]any)
-	reVal, hasKey := settingsMap["router_engine"]
-	if !hasKey || reVal != false {
-		t.Fatalf("expected explicit router_engine=false in GET response, got hasKey=%v val=%v", hasKey, reVal)
+	if _, hasKey := settingsMap["router_engine"]; hasKey {
+		t.Fatalf("expected router_engine omitted from GET response, got %+v", settingsMap)
 	}
 
-	// 2. Toggle false -> true via POST (even with restart:false, driver change triggers restart).
-	settingsMap["router_engine"] = true
+	// 3. Legacy POST containing router_engine is silently ignored without failing or corrupting settings.
+	settingsMap["router_engine"] = false
 	res := callSettings("POST", map[string]any{"settings": settingsMap, "restart": false})
-	if res["restarted"] != true {
-		t.Fatalf("expected restarted=true when router_engine toggles false->true, got %v", res["restarted"])
+	outSettings := res["settings"].(map[string]any)
+	if _, hasKey := outSettings["router_engine"]; hasKey {
+		t.Fatalf("expected router_engine omitted from POST response, got %+v", outSettings)
 	}
-	if res["settings"].(map[string]any)["router_engine"] != true {
-		t.Fatalf("expected router_engine=true in POST response, got %v", res["settings"])
-	}
-
-	// Verify persisted to SQLite.
-	reloaded, err := loadState(sp.db, dir)
-	if err != nil || !reloaded.Settings.RouterEngine {
-		t.Fatalf("expected RouterEngine=true persisted in SQLite, got err=%v val=%v", err, reloaded.Settings.RouterEngine)
-	}
-
-	// 3. Roles-only POST must NOT reset router_engine back to false.
-	rolesRes := callSettings("POST", map[string]any{
-		"settings": map[string]any{
-			"roles": []RoleProfile{{Name: "后端", Kind: "codex"}},
-		},
-	})
-	if rolesRes["settings"].(map[string]any)["router_engine"] != true {
-		t.Fatalf("roles-only save clobbered router_engine: %v", rolesRes["settings"])
-	}
-
-	// 4. Wait for or open a native RouterEngine handle, then toggle true -> false via PUT.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && !sp.hasRouterEngine() {
-		time.Sleep(15 * time.Millisecond)
-	}
-	if !sp.hasRouterEngine() {
-		target := &Machine{ID: "", Name: "hub", Local: true, Online: true}
-		if _, err := sp.openRouterEngine(ctx, target, "codex", sp.routerDir(), "", ""); err != nil {
-			t.Fatalf("openRouterEngine: %v", err)
-		}
-	}
-	driversMu.Lock()
-	activeDriver := drivers[len(drivers)-1]
-	driversMu.Unlock()
-
-	curMap := callSettings("GET", nil)["settings"].(map[string]any)
-	curMap["router_engine"] = false
-	offRes := callSettings("PUT", map[string]any{"settings": curMap, "restart": false})
-	if offRes["restarted"] != true {
-		t.Fatalf("expected restarted=true when router_engine toggles true->false, got %v", offRes["restarted"])
-	}
-	offSettings := offRes["settings"].(map[string]any)
-	if v, ok := offSettings["router_engine"]; !ok || v != false {
-		t.Fatalf("expected explicit router_engine=false in PUT response, got ok=%v v=%v", ok, v)
-	}
-
-	// Verify GET and SQLite both reflect false.
-	afterOff := callSettings("GET", nil)["settings"].(map[string]any)
-	if v, ok := afterOff["router_engine"]; !ok || v != false {
-		t.Fatalf("expected GET router_engine=false after toggle off, got ok=%v v=%v", ok, v)
-	}
-	reloaded, err = loadState(sp.db, dir)
-	if err != nil || reloaded.Settings.RouterEngine {
-		t.Fatalf("expected RouterEngine=false persisted in SQLite, got err=%v val=%v", err, reloaded.Settings.RouterEngine)
-	}
-
-	// Verify the active native EngineDriver handle was closed with no lingering process.
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		activeDriver.mu.Lock()
-		closed := activeDriver.closed
-		activeDriver.mu.Unlock()
-		if closed && !sp.hasRouterEngine() {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	activeDriver.mu.Lock()
-	closed := activeDriver.closed
-	activeDriver.mu.Unlock()
-	if !closed || sp.hasRouterEngine() {
-		t.Fatalf("expected native router engine closed after toggle off; closed=%v hasRouterEngine=%v", closed, sp.hasRouterEngine())
-	}
-
-	// 5. Partial router_engine-only payload toggles true -> false without wiping other settings.
-	callSettings("POST", map[string]any{"settings": map[string]any{"router_engine": true}})
-	callSettings("POST", map[string]any{"settings": map[string]any{"router_engine": false}})
-	final := callSettings("GET", nil)["settings"].(map[string]any)
-	if final["router_engine"] != false || final["worker_cwd"] != dir || final["router_kind"] != "codex" {
-		t.Fatalf("partial toggle corrupted settings: %+v", final)
+	if outSettings["worker_cwd"] != dir || outSettings["router_kind"] != "codex" {
+		t.Fatalf("settings corrupted after legacy POST: %+v", outSettings)
 	}
 }

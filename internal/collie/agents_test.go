@@ -21,11 +21,11 @@ func TestAgentsHeader(t *testing.T) {
 }
 
 func TestAgentMissingRemote(t *testing.T) {
-	h := &Herdr{local: &Machine{Local: true}, remote: map[string]*Machine{
+	h := &Fleet{local: &Machine{Local: true}, remote: map[string]*Machine{
 		"old": {ID: "old", Name: "old", Online: true},
 		"mac": {ID: "mac", Name: "mac", Online: true, Agents: []string{"claude"}},
 	}}
-	s := &Server{herdr: h}
+	s := &Server{fleet: h}
 	if err := s.agentMissing("old", "codex"); err != nil {
 		t.Fatalf("unknown list should let it try: %v", err)
 	}

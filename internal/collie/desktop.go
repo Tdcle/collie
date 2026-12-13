@@ -154,7 +154,7 @@ func (s *Server) desktopSessions(regs map[int]*claudeReg, listed map[string]bool
 			case isCodexApp(d.app) && !d.running && s.codexDaemonSock() != "":
 				// The new Codex App (and a closed one) has no ipc.sock; continue
 				// the thread in Codex's shared background daemon when idle, while
-				// still allowing seamless herdr takeover as fallback.
+				// keeping native app-server IPC as the primary path.
 				e.CanSend, e.via = true, "bg"
 				e.CanTakeOver = canResume
 			case isCodexApp(d.app) && d.running:

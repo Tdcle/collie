@@ -80,7 +80,7 @@ func (s *Server) localApp(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{})
 		return
 	}
-	ms := s.herdr.Machines()
+	ms := s.fleet.Machines()
 	for _, m := range ms {
 		if !m.Local && m.Online && m.ui != "" && m.ip == ip {
 			writeJSON(w, 200, map[string]any{"url": m.ui, "machine": m.Name})

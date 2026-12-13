@@ -686,6 +686,12 @@
     const clean = String(tex || "").trim();
     if (!clean) return "";
     try {
+      if (clean.length > 8192) return `<code>${escXML(clean)}</code>`;
+      let depth = 0;
+      for (const c of clean) {
+        if (c === "{" && ++depth > 64) return `<code>${escXML(clean)}</code>`;
+        if (c === "}") depth = Math.max(0, depth - 1);
+      }
       const p = new Parser(clean, display);
       const body = p.parseRow();
       const dispAttr = display ? ` display="block"` : "";

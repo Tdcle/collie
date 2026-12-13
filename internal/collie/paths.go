@@ -2,49 +2,12 @@ package collie
 
 import (
 	"net/url"
-	"os"
 	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"unicode"
 )
-
-// defaultHerdrSocket returns the default herdr API socket/pipe path on this OS,
-// matching herdr's own resolution rules (HERDR_SOCKET_PATH, XDG_CONFIG_HOME,
-// %APPDATA%\herdr on Windows, ~/.config/herdr on Unix, plus HERDR_SESSION).
-func defaultHerdrSocket(home string) string {
-	return defaultHerdrSocketFor(runtime.GOOS, home, os.Getenv)
-}
-
-func defaultHerdrSocketFor(goos, home string, getenv func(string) string) string {
-	if s := getenv("HERDR_SOCKET_PATH"); s != "" {
-		return s
-	}
-	join := filepath.Join
-	if goos == "windows" {
-		join = winJoin
-	} else {
-		join = path.Join
-	}
-	var cfgDir string
-	switch {
-	case getenv("XDG_CONFIG_HOME") != "":
-		cfgDir = join(getenv("XDG_CONFIG_HOME"), "herdr")
-	case goos == "windows" && getenv("APPDATA") != "":
-		cfgDir = join(getenv("APPDATA"), "herdr")
-	case goos == "windows" && getenv("USERPROFILE") != "":
-		cfgDir = join(getenv("USERPROFILE"), "AppData", "Roaming", "herdr")
-	case goos == "windows":
-		cfgDir = join(home, "AppData", "Roaming", "herdr")
-	default:
-		cfgDir = join(home, ".config", "herdr")
-	}
-	if sess := strings.TrimSpace(getenv("HERDR_SESSION")); sess != "" && sess != "default" && !strings.ContainsAny(sess, `/\:`) {
-		return join(cfgDir, "sessions", sess, "herdr.sock")
-	}
-	return join(cfgDir, "herdr.sock")
-}
 
 func isAlpha(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')

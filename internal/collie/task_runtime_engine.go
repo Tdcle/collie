@@ -370,7 +370,7 @@ func (sp *Super) engineSend(ctx context.Context, w Worker, key, triggerID, text 
 		}
 		return nil
 	}
-	return sp.confirmBriefLocked(cur, attemptReply{AttemptID: w.AttemptID, Session: w.Session, State: "confirmed"})
+	return sp.confirmBriefLocked(cur, "", w.Session)
 }
 
 func (sp *Super) stopEngine(ctx context.Context, w Worker) error {

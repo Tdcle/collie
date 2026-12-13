@@ -413,7 +413,7 @@ func cliExec(args []string) error {
 }
 
 func by() string {
-	if os.Getenv("HERDR_PANE_ID") != "" {
+	if os.Getenv("COLLIE_ROUTER") != "" {
 		return routerName
 	}
 	return "cli"
@@ -513,7 +513,7 @@ func cliReport(args []string) error {
 	eventID := fs.String("event-id", "", "stable report ID for retries")
 	taskID := fs.String("task-id", "", "task ledger ID")
 	attemptID := fs.String("attempt-id", "", "originating attempt ID")
-	worker := fs.String("worker", "", "worker name (default: detected from the herdr pane)")
+	worker := fs.String("worker", os.Getenv("COLLIE_WORKER"), "worker name")
 	fs.Parse(args)
 	t, err := textArg(fs)
 	if err != nil {
@@ -523,7 +523,7 @@ func cliReport(args []string) error {
 	for _, uri := range refs {
 		artifacts = append(artifacts, ReportArtifact{URI: uri})
 	}
-	b, err := cliCall("POST", "/api/super/report", map[string]any{"artifacts": artifacts, "worker": *worker, "pane": os.Getenv("HERDR_PANE_ID"), "text": t, "event_id": *eventID, "task_id": *taskID, "attempt_id": *attemptID})
+	b, err := cliCall("POST", "/api/super/report", map[string]any{"artifacts": artifacts, "worker": *worker, "text": t, "event_id": *eventID, "task_id": *taskID, "attempt_id": *attemptID})
 	if err == nil {
 		printResult(b)
 	}
@@ -752,7 +752,7 @@ func orStr(a, b string) string {
 const routerDoc = `# You are Collie — the router of a super-agent
 
 You are the single, always-on point of contact between one human and a team of
-coding agents ("workers") running in herdr terminals across connected computers.
+coding agents ("workers") running across connected computers.
 The human talks only to you; you keep the big picture and hand the work to workers.
 
 ## Each turn

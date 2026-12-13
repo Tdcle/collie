@@ -18,7 +18,6 @@ import (
 	"regexp"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -797,23 +796,14 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		runtimeHTTPError(w, err)
 		return
 	}
-	// Most failures (the computer's herdr down, a bad directory) show in the
+	// Most failures (the computer offline, a bad directory) show in the
 	// first seconds: say them now, so nobody hears "started" first.
 	status := "starting"
 	select {
 	case err := <-started:
 		if err != nil {
 			res := map[string]any{"error": "worker " + wk.Name + " failed to start: " + err.Error()}
-			code := http.StatusBadGateway
-			var he *HerdrError
-			if errors.As(err, &he) {
-				res["code"] = he.Code
-				if he.Code == "agent_name_taken" {
-					code = http.StatusConflict
-					res["candidates"] = parseNameTakenCandidates(he.Message, wk.Machine)
-				}
-			}
-			writeJSON(w, code, res)
+			writeJSON(w, http.StatusBadGateway, res)
 			return
 		}
 		s.sup.mu.Lock()
@@ -862,7 +852,7 @@ func (sp *Super) queueWorkerAt(to, text, thread, pane string) (string, error) {
 		return "", nil
 	}
 	if machine := workerMachineID(wk); machine != "" {
-		if _, err := sp.s.herdr.machine(machine); err != nil {
+		if _, err := sp.s.fleet.machine(machine); err != nil {
 			return "", err
 		}
 	}
@@ -922,29 +912,19 @@ func (s *Server) superSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Allow Collie to also steer or dispatch into an existing sidebar session
-	// (either a live herdr pane like `w9:p1@wlc` or an external/Desktop session
-	// like `cx-01a20149...@wlc` from `collie list`), using the exact same path
-	// as the sidebar chat composer!
+	// Allow Collie to also steer or dispatch into an existing external/Desktop
+	// session (like `cx-01a20149...@wlc` from `collie list`), using the exact
+	// same path as the sidebar chat composer.
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	text = stripLeadingTriggerRef(text)
 	targetFriendly := s.sup.friendlyTargetName(to)
 	s.sup.noteRouterStep("正在向会话 " + targetFriendly + " 发送指令…")
-	if strings.Contains(to, ":") {
-		if err := s.herdr.Prompt(ctx, to, text); err != nil {
-			writeJSON(w, 409, map[string]any{"error": err.Error()})
-			return
-		}
-		s.sup.recordSidebarDispatch(to, text, body.Thread)
-		writeJSON(w, 200, map[string]any{"ok": true, "pane_id": to, "note": "delivered directly to existing pane session; run `collie show " + to + "` later to inspect its reply"})
-		return
-	}
 	if externalTarget(to) {
 		local, machine := split(to)
 		rawBody, _ := json.Marshal(map[string]string{"text": text})
 		if machine != "" {
-			c, err := s.herdr.Client(machine)
+			c, err := s.fleet.Client(machine)
 			if err != nil {
 				writeJSON(w, 502, map[string]any{"error": err.Error()})
 				return
@@ -1096,123 +1076,6 @@ func hasTriggerForWorkerAfterLocked(triggers []*Trigger, workerName string, afte
 	return false
 }
 
-func (s *Server) probePaneStopState(ctx context.Context, paneID string) (alive, working, blocked, known bool) {
-	if s == nil || s.herdr == nil || paneID == "" {
-		return false, false, false, false
-	}
-	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	panes, err := s.herdr.PanesOnMachine(probeCtx, machineOf(paneID))
-	if err == nil {
-		for _, p := range panes {
-			if p.ID != paneID {
-				continue
-			}
-			st := strings.ToLower(strings.TrimSpace(p.AgentStatus))
-			if deref(p.Agent) == "" && !isActiveAgentStatus(st) {
-				return false, false, false, true
-			}
-			if st == "working" {
-				return true, true, false, true
-			}
-			if st == "blocked" {
-				return true, false, true, true
-			}
-			if rr, rerr := s.herdr.Read(probeCtx, paneID, "detection", "text", 0); rerr == nil {
-				if screenAsks(rr.Text) {
-					return true, false, true, true
-				}
-				if screenLooksActivelyWorking(rr.Text) {
-					return true, true, false, true
-				}
-			} else if isHerdrNotFoundErr(rerr) {
-				return false, false, false, true
-			}
-			return true, false, false, true
-		}
-		return false, false, false, true
-	}
-	if rr, rerr := s.herdr.Read(probeCtx, paneID, "detection", "text", 0); rerr == nil {
-		if screenAsks(rr.Text) {
-			return true, false, true, true
-		}
-		if screenLooksActivelyWorking(rr.Text) {
-			return true, true, false, true
-		}
-		return true, false, false, true
-	} else if isHerdrNotFoundErr(rerr) {
-		return false, false, false, true
-	}
-	return false, false, false, false
-}
-
-// waitForPostReportDrain gives a worker that just invoked `collie report` a
-// bounded grace window to finish streaming and flushing its final assistant
-// turn before superStop interrupts or closes its workspace. Returns true when
-// an Esc interrupt is still needed, and false once the turn settled cleanly.
-func (s *Server) waitForPostReportDrain(ctx context.Context, sp *Super, wk *Worker, cfg stopDrainTimings) bool {
-	if s == nil || s.herdr == nil || wk == nil || wk.PaneID == "" || cfg.maxWait <= 0 {
-		return true
-	}
-	deadline := time.Now().Add(cfg.maxWait)
-	var idleSince time.Time
-	var sawWorking bool
-
-	for {
-		if ctx.Err() != nil {
-			return true
-		}
-		alive, working, blocked, known := s.probePaneStopState(ctx, wk.PaneID)
-		if known && !alive {
-			return false
-		}
-		if blocked {
-			return true
-		}
-		if known && !working {
-			if sawWorking || time.Since(wk.ReportAt) >= cfg.idleSettle {
-				return false
-			}
-			if idleSince.IsZero() {
-				idleSince = time.Now()
-			} else if time.Since(idleSince) >= cfg.idleSettle {
-				return false
-			}
-		} else {
-			if working {
-				sawWorking = true
-			}
-			idleSince = time.Time{}
-			if !known {
-				return true
-			}
-		}
-		if sp != nil {
-			sp.mu.Lock()
-			sp.recordRecentlyClosedPaneLocked(wk.PaneID, time.Now())
-			sp.mu.Unlock()
-		}
-		rem := time.Until(deadline)
-		if rem <= 0 {
-			return true
-		}
-		wait := cfg.poll
-		if wait <= 0 {
-			wait = 10 * time.Millisecond
-		}
-		if rem < wait {
-			wait = rem
-		}
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return true
-		case <-timer.C:
-		}
-	}
-}
-
 func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Worker string `json:"worker"`
@@ -1222,7 +1085,6 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sp := s.sup
-	cfg := defaultStopDrainTimings
 	now := time.Now()
 	sp.requestMu.Lock()
 	sp.mu.Lock()
@@ -1270,16 +1132,6 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	shouldDrain := wkCopy.usesWorkerPane() && !body.Force &&
-		wkCopy.PaneID != "" &&
-		!wkCopy.Stopped &&
-		!wkCopy.Ended &&
-		wkCopy.Status != "failed" &&
-		wkCopy.Status != "gone" &&
-		!wkCopy.ReportAt.IsZero() &&
-		now.Sub(wkCopy.ReportAt) <= cfg.freshWindow &&
-		now.Sub(wkCopy.ReportAt) >= -5*time.Second &&
-		!hasTriggerForWorkerAfterLocked(sp.st.Triggers, wk.Name, wkCopy.ReportAt)
 	if err := sp.terminateWorkerLocked(wk); err != nil {
 		sp.mu.Unlock()
 		sp.requestMu.Unlock()
@@ -1292,29 +1144,6 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 	sp.mu.Unlock()
 	sp.requestMu.Unlock()
 
-	if wkCopy.usesWorkerPane() && wkCopy.Session == "" && wkCopy.PaneID != "" {
-		// The pane owner can have a newer session binding.
-		local, m := split(wkCopy.PaneID)
-		if ps := s.titlesFor(m, r.Context())[local]; ps.Session != "" {
-			wkCopy.Session = ps.Session
-			sp.mu.Lock()
-			wk.Session = ps.Session
-			sp.mu.Unlock()
-		}
-	}
-	needEsc := true
-	if shouldDrain {
-		needEsc = s.waitForPostReportDrain(r.Context(), sp, &wkCopy, cfg)
-	}
-	if wkCopy.usesWorkerPane() && wkCopy.PaneID != "" && needEsc {
-		s.herdr.Call(r.Context(), "pane.send_keys", map[string]any{"pane_id": wkCopy.PaneID, "keys": []string{"esc"}}, nil)
-		if cfg.escSettle > 0 {
-			time.Sleep(cfg.escSettle)
-		}
-	}
-	if wkCopy.usesWorkerPane() && wkCopy.WorkspaceID != "" {
-		s.herdr.Call(r.Context(), "workspace.close", map[string]any{"workspace_id": wkCopy.WorkspaceID}, nil)
-	}
 	sp.mu.Lock()
 	delete(sp.workerAskedAt, wk.Name)
 	wk.Ended, wk.Status = true, "gone"
@@ -1350,46 +1179,10 @@ func (s *Server) superShow(w http.ResponseWriter, r *http.Request) {
 			if older := threadHistory(s.sup.db, id, 1<<62, 40); len(older) > 15 {
 				out += fmt.Sprintf("  … %d older triggers in history (SQLite)\n", len(older)-15)
 			}
-		} else if strings.HasPrefix(out, "worker ") {
-			s.sup.mu.Lock()
-			wk := s.sup.st.Workers[id]
-			pane := ""
-			if wk != nil && wk.usesWorkerPane() {
-				pane = wk.PaneID
-			}
-			s.sup.mu.Unlock()
-			if pane != "" {
-				cctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-				if rr, err := s.herdr.Read(cctx, pane, "recent_unwrapped", "text", 50); err == nil && strings.TrimSpace(rr.Text) != "" {
-					out += "\nrecent screen:\n" + tailLines(rr.Text, 35) + "\n"
-				}
-				cancel()
-			}
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		io.WriteString(w, out)
 		return
-	}
-	if strings.Contains(id, ":") && id != mainThread && !strings.HasPrefix(id, "chat:") && !strings.HasPrefix(id, "github:") && !strings.HasPrefix(id, "feishu:") {
-		cctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		defer cancel()
-		reply, userQ := s.sup.paneLastReply(cctx, id)
-		var b strings.Builder
-		fmt.Fprintf(&b, "session pane %s\n", id)
-		if userQ != "" {
-			fmt.Fprintf(&b, "last user message:\n%s\n", clip(userQ, 600))
-		}
-		if reply != "" {
-			fmt.Fprintf(&b, "\nlast assistant reply:\n%s\n", clip(reply, 1600))
-		}
-		if rr, err := s.herdr.Read(cctx, id, "recent_unwrapped", "text", 40); err == nil && strings.TrimSpace(rr.Text) != "" {
-			fmt.Fprintf(&b, "\nrecent screen:\n%s\n", tailLines(rr.Text, 30))
-		}
-		if b.Len() > 0 {
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			io.WriteString(w, b.String())
-			return
-		}
 	}
 	if externalTarget(id) {
 		cctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
@@ -1655,18 +1448,15 @@ func (s *Server) hookKey() string {
 	return hex.EncodeToString(h[:12])
 }
 
-// A roles-only or router_engine-only POST leaves the embedded settings absent.
-// Older settings forms can likewise omit roles or router_engine. Responses
-// always include both fields explicitly (including router_engine: false).
+// A roles-only POST leaves the embedded settings absent. Older settings forms
+// can likewise omit roles. Responses always include roles explicitly.
 type settingsPayload struct {
 	*Settings
-	RouterEngine *bool         `json:"router_engine,omitempty"`
-	Roles        []RoleProfile `json:"roles"`
+	Roles []RoleProfile `json:"roles"`
 }
 
 func (st Settings) payload() settingsPayload {
-	re := st.RouterEngine
-	return settingsPayload{Settings: &st, RouterEngine: &re, Roles: st.Roles}
+	return settingsPayload{Settings: &st, Roles: st.Roles}
 }
 
 func (s *Server) superSettings(w http.ResponseWriter, r *http.Request) {
@@ -1893,11 +1683,6 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	if base != nil {
 		ns := *base
 		ns.Roles = old.Roles
-		if body.Settings.RouterEngine != nil {
-			ns.RouterEngine = *body.Settings.RouterEngine
-		} else {
-			ns.RouterEngine = old.RouterEngine
-		}
 		if _, ok := kinds[ns.RouterKind]; !ok {
 			ns.RouterKind = sp.st.Settings.RouterKind
 		}
@@ -1935,16 +1720,11 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		routerChanged = kinds[ns.RouterKind] != kinds[old.RouterKind] ||
 			ns.RouterMachine != old.RouterMachine ||
-			ns.RouterEngine != old.RouterEngine ||
 			ns.RouterModel != old.RouterModel ||
 			ns.RouterEffort != old.RouterEffort ||
 			strings.Join(ns.RouterArgs, " ") != strings.Join(old.RouterArgs, " ")
 		sp.st.Settings = ns
-	} else if body.Settings.RouterEngine != nil {
-		sp.st.Settings.RouterEngine = *body.Settings.RouterEngine
-		routerChanged = sp.st.Settings.RouterEngine != old.RouterEngine
 	}
-	driverChanged := sp.st.Settings.RouterEngine != old.RouterEngine
 	if body.Settings.Roles != nil {
 		sp.st.Settings.Roles = body.Settings.Roles
 	}
@@ -1971,8 +1751,8 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	settingsOut := sp.st.Settings.payload()
 	policiesOut := sp.st.Policies
 	sp.mu.Unlock()
-	doRestart := (body.Restart && routerChanged) || driverChanged
-	if base != nil || driverChanged {
+	doRestart := body.Restart && routerChanged
+	if base != nil {
 		go func(restart bool) { // ROUTER.md quotes some settings (where workers go)
 			if err := sp.writeRouterFiles(); err != nil {
 				log.Printf("router files: %v", err)
@@ -2026,22 +1806,7 @@ func (s *Server) superInterruptRouter(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true, "drained": drained})
 		return
 	}
-	if isRouterEnginePane(a.Pane) {
-		_ = sp.interruptRouterEngine(ctx)
-		writeJSON(w, 200, map[string]any{"ok": true, "drained": drained})
-		return
-	}
-	_ = s.herdr.Call(ctx, "pane.send_keys", map[string]any{"pane_id": a.Pane, "keys": []string{"esc"}}, nil)
-	local, m := split(a.Pane)
-	sess := s.herdr.SessionOf(local)
-	if sess == "" {
-		if ps := s.titlesFor(m, ctx)[local]; ps.Session != "" {
-			sess = ps.Session
-		}
-	}
-	if kinds[a.Kind] == "codex" && sess != "" {
-		_ = s.stopCodexTurn(ctx, m, sess)
-	}
+	_ = sp.interruptRouterEngine(ctx)
 	writeJSON(w, 200, map[string]any{"ok": true, "drained": drained})
 }
 
@@ -2303,60 +2068,5 @@ func (s *Server) answerWorker(w http.ResponseWriter, r *http.Request, body worke
 		}
 	}
 	sp.mu.Unlock()
-	if wk == nil || wk.Ended || wk.PaneID == "" {
-		writeJSON(w, 404, map[string]any{"error": "no running worker " + body.Worker})
-		return
-	}
-	rr, err := s.herdr.Read(r.Context(), wk.PaneID, "detection", "text", 0)
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	if !screenAsks(rr.Text) {
-		writeJSON(w, 409, map[string]any{"error": body.Worker + " isn't showing a dialog now"})
-		return
-	}
-	a := parseApproval(rr.Text)
-	var req TaskRequest
-	if wk.AttemptID != "" {
-		req, err = sp.bindAnswer(wk, a, body.RequestID, body.Version)
-		if err != nil {
-			runtimeHTTPError(w, err)
-			return
-		}
-	} else if body.RequestID != "" || body.Version != 0 {
-		runtimeHTTPError(w, ErrRequestVersion)
-		return
-	}
-	label := "Esc"
-	if strings.EqualFold(strings.TrimSpace(body.Choice), "esc") {
-		err = s.herdr.Call(r.Context(), "pane.send_keys", map[string]any{"pane_id": wk.PaneID, "keys": []string{"esc"}}, nil)
-	} else {
-		c, ok := pickChoice(a, body.Choice)
-		if !ok {
-			var list []string
-			for i, c := range a.Choices {
-				list = append(list, fmt.Sprintf("%d. %s", i+1, c.Label))
-			}
-			writeJSON(w, 400, map[string]any{"error": "no single choice matches " + strconv.Quote(body.Choice), "choices": list})
-			return
-		}
-		label, err = strings.Join(strings.Fields(c.Label), " "), sp.choose(r.Context(), wk.PaneID, c)
-	}
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	sp.mu.Lock()
-	if req.RequestID != "" {
-		if err := sp.answerApproval(req, by, label); err != nil {
-			sp.mu.Unlock()
-			runtimeHTTPError(w, err)
-			return
-		}
-	}
-	sp.noteAnsweredLocked(wk.PaneID)
-	sp.addEntryLocked("event", wk.Thread, "替 "+wk.Name+" 选了："+clip(label, 80), wk.Name, "info")
-	sp.mu.Unlock()
-	writeJSON(w, 200, map[string]any{"ok": true, "picked": label})
+	writeJSON(w, 404, map[string]any{"error": "no running worker " + body.Worker})
 }

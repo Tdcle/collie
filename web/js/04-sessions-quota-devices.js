@@ -1,4 +1,4 @@
-  // ───────────────────────────── agents in other terminals (outside herdr)
+  // ───────────────────────────── agents in other terminals
   let ext = [], extHash = "", extTimer, extStream = null, extCur = null;
   let hist = [], histHash = "";
   const listReads = new Map();
@@ -1170,10 +1170,11 @@
     const keepOpen = document.activeElement?.id === "dev-addr" || document.activeElement?.closest?.("#add-hub");
     if (keepOpen) return;
     const typed = [...document.querySelectorAll("#add-hub input")].map((i) => i.value);
-    const hubRelay = !r.hub.herdr && (!Array.isArray(r.hub.agents) || r.hub.agents.length === 0);
+    const hasLocalAgents = Array.isArray(r.hub.agents) && r.hub.agents.length > 0;
+    const hubRelay = !hasLocalAgents;
     const brainId = sup.router ? (sup.router.machine || "") : null;
     const activeCmd = pairOS === "win" ? installWinCmd : pairOS === "cli" ? nodeCmd : installCmd;
-    const onlineNodes = machines.filter((d) => d.online).length + (r.hub.herdr || hubRelay ? 1 : 0);
+    const onlineNodes = machines.filter((d) => d.online).length + 1;
     const totalNodes = machines.length + 1;
 
     $("#devices-body").innerHTML = `
@@ -1217,13 +1218,13 @@
 
       <div class="card"><div class="card-h"><span class="card-h-main">已接入的电脑与中枢</span><span class="card-h-sub">共 ${totalNodes} 台设备</span></div><ul class="rows">
         <li class="row dev-row">
-          <span class="dev-ico">${osGlyph(r.hub.os, hubRelay)}<span class="dot ${r.hub.herdr || hubRelay ? "online" : "offline"}"></span></span>
+          <span class="dev-ico">${osGlyph(r.hub.os, hubRelay)}<span class="dot online"></span></span>
           <div>
             <div class="meta"><b>${esc(r.hub.name)}</b><span class="tag">${hubRelay ? "Hub 中枢" : "Hub 服务"}</span>${hubRelay ? `<span class="tag relay">云端中继</span>` : ""}${brainId === "" ? `<span class="tag brain">Collie 大脑</span>` : ""}<span class="tag online-pill">在线</span>${r.hub.os ? `<span>${esc(r.hub.os)}</span>` : ""}${verTag(r.hub.version, r.latest, hubCmd)}</div>
-            <div class="dev-sub"><span class="dev-path">${esc(tilde(r.hub.home))}</span>${hubRelay ? `<span class="muted" style="font-size:12px">负责消息路由与跨端同步</span>` : r.hub.herdr ? agentsTag(r.hub.agents) : `<span class="muted" style="font-size:12px">中枢转发服务（未启用本地会话守护）</span>`}</div>
+            <div class="dev-sub"><span class="dev-path">${esc(tilde(r.hub.home))}</span>${hubRelay ? `<span class="muted" style="font-size:12px">负责消息路由与跨端同步</span>` : agentsTag(r.hub.agents)}</div>
             ${updateRow(r.hub.version, r.latest, hubCmd, "装 hub 时加过 --url 等参数的话照样带上", "", r.hub.name)}
           </div>
-          <div class="dev-acts"><button class="btn ghost small" data-rename-dev="hub" data-name="${esc(r.hub.name)}">改名</button>${r.hub.herdr ? `<button class="btn small" data-launch-on="">+ 新建会话</button>` : `<span class="right">运行中</span>`}</div></li>
+          <div class="dev-acts"><button class="btn ghost small" data-rename-dev="hub" data-name="${esc(r.hub.name)}">改名</button><span class="right">运行中</span></div></li>
         ${machines.map((d) => {
           const dCmd = installCmdFor(d.os, "node", devAddr);
           const reconnectCmd = pm ? installCmdFor(d.os, `node --hub ${devAddr} --code ${pm.code}`, devAddr) : "";

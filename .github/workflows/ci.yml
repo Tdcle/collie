@@ -36,7 +36,6 @@ jobs:
         if: matrix.os == 'windows-latest'
         shell: pwsh
         env:
-          COLLIE_NO_HERDR: "1"
           COLLIE_DRY_SERVICE: "1"
         run: |
           $binDir = Join-Path $env:RUNNER_TEMP "collie-bin"

@@ -293,7 +293,7 @@ func (s *Server) pollSidebar(ctx context.Context, j sidebarJob) (sidebarSample, 
 	if machine == "" {
 		return s.sampleSidebar(ctx, local, &j.Anchor, c), nil
 	}
-	client, err := s.herdr.Client(machine)
+	client, err := s.fleet.Client(machine)
 	if err != nil {
 		return sidebarSample{}, err
 	}

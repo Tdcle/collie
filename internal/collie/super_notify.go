@@ -469,10 +469,10 @@ func (sp *Super) sendNotifications() {
 }
 
 func (sp *Super) machineLabel(id string) string {
-	if id == "" || sp.s == nil {
+	if id == "" || sp.s == nil || sp.s.fleet == nil {
 		return ""
 	}
-	for _, m := range sp.s.herdr.Machines() {
+	for _, m := range sp.s.fleet.Machines() {
 		if m.ID == id && m.Name != "" {
 			return m.Name
 		}
@@ -481,10 +481,10 @@ func (sp *Super) machineLabel(id string) string {
 }
 
 func (sp *Super) manyMachines() bool {
-	if sp.s == nil {
+	if sp.s == nil || sp.s.fleet == nil {
 		return false
 	}
-	return len(sp.s.herdr.Machines()) > 1
+	return len(sp.s.fleet.Machines()) > 1
 }
 
 func userQuoteOrNil(userText string) *Quote {
@@ -495,54 +495,6 @@ func userQuoteOrNil(userText string) *Quote {
 	return &Quote{Who: "你", Text: clean}
 }
 
-func (sp *Super) paneLastReply(ctx context.Context, paneID string) (reply, userQ string) {
-	if sp.s == nil || paneID == "" {
-		return "", ""
-	}
-	qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if pane, machine := split(paneID); machine != "" {
-		if c, err := sp.s.herdr.Client(machine); err == nil {
-			req, _ := http.NewRequestWithContext(qctx, "GET", "http://node/api/panes/"+url.PathEscape(pane)+"/last", nil)
-			if resp, err := c.Do(req); err == nil {
-				var out struct {
-					Text string `json:"text"`
-					User string `json:"user"`
-				}
-				json.NewDecoder(resp.Body).Decode(&out)
-				resp.Body.Close()
-				return out.Text, out.User
-			}
-		}
-		return "", ""
-	}
-	var info struct {
-		Agent agentDetail `json:"agent"`
-	}
-	if sp.s.herdr.Call(qctx, "agent.get", map[string]any{"target": paneID}, &info) == nil {
-		if tr := sp.s.transcriptFor("notify:"+paneID, paneID, info.Agent, map[string]*transcript{}); tr != nil {
-			tr.openTail()
-			tr.update()
-			msgs := tr.view()
-			for i := len(msgs) - 1; i >= 0; i-- {
-				if reply == "" && msgs[i].Kind == "assistant" {
-					reply = msgs[i].Text
-				} else if reply != "" && msgs[i].Kind == "user" {
-					userQ = msgs[i].Text
-					break
-				}
-			}
-			if reply != "" {
-				return reply, userQ
-			}
-		}
-	}
-	if res, err := sp.s.herdr.Read(qctx, paneID, "detection", "text", 0); err == nil {
-		return tailLines(res.Text, 10), ""
-	}
-	return "", ""
-}
-
 func (sp *Super) externalLastReply(ctx context.Context, extID string) (reply, userQ string) {
 	if sp.s == nil || extID == "" {
 		return "", ""
@@ -551,7 +503,7 @@ func (sp *Super) externalLastReply(ctx context.Context, extID string) (reply, us
 	defer cancel()
 	local, machine := split(extID)
 	if machine != "" {
-		if c, err := sp.s.herdr.Client(machine); err == nil {
+		if c, err := sp.s.fleet.Client(machine); err == nil {
 			req, _ := http.NewRequestWithContext(qctx, "GET", "http://node/api/external/"+url.PathEscape(local)+"/last", nil)
 			if resp, err := c.Do(req); err == nil {
 				var out struct {
@@ -612,75 +564,11 @@ func (sp *Super) watchStandaloneSessions(ctx context.Context) {
 		return nil
 	}
 
-	st := sp.s.state(ctx)
 	var newNotices []notice
-	if st.OK {
-		sp.mu.Lock()
-		seenMachines := map[string]bool{}
-		for _, a := range st.Agents {
-			seenMachines[a.Machine] = true
-			if a.Name == routerName {
-				continue
-			}
-			if w := sp.st.Workers[a.Name]; w != nil && !w.Ended {
-				continue
-			}
-			meta := findMeta(a.Kind, a.Machine, a.Session, "p:"+a.PaneID)
-			if meta != nil && meta.Deleted {
-				continue
-			}
-			if !sp.panePrimed[a.Machine] {
-				sp.paneWatch[a.PaneID] = a.Status
-				continue
-			}
-			prev, ok := sp.paneWatch[a.PaneID]
-			sp.paneWatch[a.PaneID] = a.Status
-
-			name := strings.TrimSpace(a.Topic)
-			if meta != nil && strings.TrimSpace(meta.Title) != "" {
-				name = strings.TrimSpace(meta.Title)
-			}
-			if name == "" {
-				name = firstNonEmpty(strings.TrimSpace(a.WorkspaceLabel), firstNonEmpty(a.Name, a.Kind))
-			}
-			prefix := name
-			if many && a.Machine != "" {
-				prefix = sp.machineLabel(a.Machine) + " · " + name
-			}
-			hash := "/#/p/" + url.PathEscape(a.PaneID)
-
-			if a.Status == "blocked" && (!ok || prev != "blocked") {
-				sp.mu.Unlock()
-				reply, userQ := sp.paneLastReply(ctx, a.PaneID)
-				sp.mu.Lock()
-				body := formatSessionNoticeText(reply)
-				if strings.TrimSpace(reply) == "" {
-					body = "该会话正在等待你的确认或输入，点击下方按钮直达该会话处理。"
-				}
-				newNotices = append(newNotices, notice{
-					tone: "blocked", title: prefix + " · 需要你确认",
-					text: body, re: userQuoteOrNil(userQ), hash: hash, btnLabel: "前往处理提问",
-				})
-			} else if ok && (prev == "working" || prev == "starting") && (a.Status == "done" || a.Status == "idle") && level == "normal" {
-				sp.mu.Unlock()
-				reply, userQ := sp.paneLastReply(ctx, a.PaneID)
-				sp.mu.Lock()
-				newNotices = append(newNotices, notice{
-					tone: "done", title: prefix + " · 已完成",
-					text: formatSessionNoticeText(reply), re: userQuoteOrNil(userQ), hash: hash, btnLabel: "直达该会话",
-				})
-			}
-		}
-		for m := range seenMachines {
-			sp.panePrimed[m] = true
-		}
-		sp.mu.Unlock()
-	}
-
 	extList := sp.s.collectAllExternal(true)
 	sp.mu.Lock()
 	seenExtMachines := map[string]bool{"": true}
-	for _, m := range sp.s.herdr.Machines() {
+	for _, m := range sp.s.fleet.Machines() {
 		if !m.Local && m.Online {
 			seenExtMachines[m.ID] = true
 		}

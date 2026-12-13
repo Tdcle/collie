@@ -16,8 +16,8 @@ func TestDispatchProjectCandidatesAndPin(t *testing.T) {
 	}
 	f.post(t, "spawn", map[string]string{"project_id": "project", "task": "work", "machine": "other-machine"}, 400)
 	f.post(t, "spawn", map[string]string{"project_id": "project", "task": "work", "cwd": "C:/unrelated"}, 400)
-	f.machine.EngineCaps = []string{identityCap}
-	res = f.post(t, "spawn", map[string]string{"project_id": "project", "task": "work", "kind": "claude", "name": "pinned"}, 202)
+	f.machine.EngineCaps = []string{identityCap, engineCapability}
+	res = f.post(t, "spawn", map[string]string{"project_id": "project", "task": "work", "kind": "codex", "name": "pinned"}, 202)
 	id := f.sp.st.Workers["pinned"].Identity
 	if id == nil || id.Machine != "win" || id.ProjectID != "project" || id.Sources["kind"] != "explicit" || id.Sources["cwd"] != "project" {
 		t.Fatal(res)
@@ -26,7 +26,7 @@ func TestDispatchProjectCandidatesAndPin(t *testing.T) {
 	if err != nil || a.Identity == nil || a.Identity.Cwd != id.Cwd {
 		t.Fatal(a, err)
 	}
-	f.hub.herdr.detach("win", nil)
+	f.hub.fleet.detach("win", nil)
 	f.post(t, "spawn", map[string]string{"machine": "win", "task": "work"}, 400)
 }
 

@@ -247,7 +247,7 @@ func TestSpawnRolePriority(t *testing.T) {
 		flags                        []string
 		machine, kind, model, effort string
 	}{
-		{"all explicit", "前端", "检查验收项目", []string{"--machine", "win", "--kind", "claude", "--model", "explicit", "--effort", "low"}, "win", "claude", "explicit", "low"},
+		{"all explicit", "前端", "检查验收项目", []string{"--machine", "win", "--kind", "agy", "--model", "explicit", "--effort", "low"}, "win", "agy", "explicit", "low"},
 		{"project name", "前端", "检查验收项目", nil, "pinned", "codex", "card", "high"},
 		{"bound task", "前端", "检查", []string{"--task-id", "bound-task"}, "pinned", "codex", "card", "high"},
 		{"project on hub", "前端", "检查另一项目", nil, "", "codex", "card", "high"},
@@ -258,7 +258,7 @@ func TestSpawnRolePriority(t *testing.T) {
 		{"global defaults", "独立验收", "检查", nil, "win", "codex", "", ""},
 		{"profile conflict", "前端", "验收项目", nil, "wlc", "codex", "card", "high"},
 		{"ambiguous project", "前端", "比较验收项目和另一项目", nil, "wlc", "codex", "card", "high"},
-		{"without role", "", "检查", nil, "win", "claude", "global", "medium"},
+		{"without role", "", "检查", nil, "win", "agy", "global", "medium"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := engineFixture(t, 16)
@@ -270,7 +270,7 @@ func TestSpawnRolePriority(t *testing.T) {
 				dir := t.TempDir()
 				f.hub.engines.factories[appDriver] = func() EngineDriver { return mockDriver("integration", dir) }
 				t.Cleanup(f.hub.closeEngines)
-				f.hub.herdr.local.EngineCaps = []string{engineCapability}
+				f.hub.fleet.local.EngineCaps = []string{engineCapability}
 				localAgents(f.hub.home, true)
 			}
 			if slices.Contains(tc.flags, "--task-id") {
@@ -278,14 +278,18 @@ func TestSpawnRolePriority(t *testing.T) {
 				contract.TaskID, contract.ProjectID, contract.ThreadID, contract.Goal = "bound-task", "p1", mainThread, tc.brief
 				ledgerOK[TaskReceipt](t)(f.sp.ledger.Dispatch("issue-bound", contract))
 			}
-			f.machine.Agents = []string{"codex", "claude"}
+			f.node.engines.factories[acpDriver] = func() EngineDriver { return newStubRouterDriver("role-agy-worker") }
+			f.machine.Agents = []string{"codex", "agy"}
+			if !slices.Contains(f.machine.EngineCaps, "agy:acp:v1") {
+				f.machine.EngineCaps = append(f.machine.EngineCaps, "agy:acp:v1")
+			}
 			for _, id := range []string{"wlc", "pinned"} {
 				m := *f.machine
 				m.ID, m.Name = id, id
-				f.hub.herdr.attach(&m)
+				f.hub.fleet.attach(&m)
 			}
 			st := &f.sp.st.Settings
-			st.WorkerMachine, st.WorkerKind, st.WorkerModel, st.WorkerEffort = "win", "claude", "global", "medium"
+			st.WorkerMachine, st.WorkerKind, st.WorkerModel, st.WorkerEffort = "win", "agy", "global", "medium"
 			st.Roles = []RoleProfile{{Name: "前端", Kind: "codex", Machine: "wlc", Model: "card", Effort: "high"}, {Name: "独立验收", Kind: "codex"}}
 			if strings.HasPrefix(tc.name, "project ") || tc.name == "bound task" {
 				st.Roles[0].Machine = ""

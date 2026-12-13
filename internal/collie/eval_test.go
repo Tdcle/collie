@@ -70,7 +70,7 @@ func evalTask(t *testing.T, l *TaskLedger, id string, at time.Time, latency time
 }
 
 func TestEvalIdleAndHealthy(t *testing.T) {
-	s, sp, _ := newMockHerdrEnv(t, nil)
+	s, sp := newTestServerEnv(t)
 	r := getEval(t, s, "")
 	if r.Window != "24h" || r.OverallStatus != "idle" || len(r.Anomalies) != 0 {
 		t.Fatal(r)
@@ -86,7 +86,7 @@ func TestEvalIdleAndHealthy(t *testing.T) {
 		}
 	}
 	assertMetric(t, r, "sse_active", "ok", 0)
-	s.herdr.attach(&Machine{ID: "win", OS: "windows", Online: true})
+	s.fleet.attach(&Machine{ID: "win", OS: "windows", Online: true})
 	now := time.Now()
 	sp.flushTimes.record(now, 3*time.Millisecond)
 	evalTask(t, sp.ledger, "t", now.Add(-time.Minute), 500*time.Millisecond, "confirmed")
@@ -119,7 +119,7 @@ func TestEvalIdleAndHealthy(t *testing.T) {
 }
 
 func TestEvalWindowsAndAlerts(t *testing.T) {
-	s, sp, _ := newMockHerdrEnv(t, nil)
+	s, sp := newTestServerEnv(t)
 	now := time.Now()
 	at := now.Add(-time.Hour)
 	for i := range 10 {
@@ -155,10 +155,10 @@ func TestEvalWindowsAndAlerts(t *testing.T) {
 	sp.flushTimes.record(now.Add(-25*time.Hour), 100*time.Millisecond)
 	sp.flushTimes.record(now, 20*time.Millisecond)
 	win := &Machine{ID: "win", OS: "windows", Online: true}
-	s.herdr.attach(win)
-	s.herdr.detach(win.ID, win)
+	s.fleet.attach(win)
+	s.fleet.detach(win.ID, win)
 	win = &Machine{ID: "win", OS: "windows", Online: true}
-	s.herdr.attach(win)
+	s.fleet.attach(win)
 	r := getEval(t, s, "")
 	if r.OverallStatus != "warn" {
 		t.Fatal(r)
@@ -210,7 +210,7 @@ func TestEvalWindowsAndAlerts(t *testing.T) {
 			}
 		}
 	}
-	s.herdr.detach("win", win)
+	s.fleet.detach("win", win)
 	assertMetric(t, getEval(t, s, ""), "win_online_pct", "crit", 0)
 }
 
@@ -223,18 +223,18 @@ func TestEvalWindowsTunnelIdentity(t *testing.T) {
 		{"UNC home", "", `\\server\homes\wlc`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, _, _ := newMockHerdrEnv(t, nil)
-			s.herdr.attach(&Machine{ID: "mac", OS: "darwin/arm64", Home: "/Users/win", Online: true})
+			s, _ := newTestServerEnv(t)
+			s.fleet.attach(&Machine{ID: "mac", OS: "darwin/arm64", Home: "/Users/win", Online: true})
 			win := &Machine{ID: "wlc", OS: tc.os, Home: tc.home, Online: true}
-			s.herdr.attach(win)
+			s.fleet.attach(win)
 			r := getEval(t, s, "?window=24h")
 			assertMetric(t, r, "win_online_pct", "ok", 100)
 			assertMetric(t, r, "win_connections", "ok", 1)
 			assertMetric(t, r, "win_reconnects", "ok", 0)
 
-			s.herdr.detach(win.ID, win)
+			s.fleet.detach(win.ID, win)
 			assertMetric(t, getEval(t, s, "?window=24h"), "win_online_pct", "crit", 0)
-			s.herdr.attach(&Machine{ID: win.ID, OS: tc.os, Home: tc.home, Online: true})
+			s.fleet.attach(&Machine{ID: win.ID, OS: tc.os, Home: tc.home, Online: true})
 			r = getEval(t, s, "?window=24h")
 			assertMetric(t, r, "win_online_pct", "ok", 100)
 			assertMetric(t, r, "win_connections", "ok", 2)
@@ -272,7 +272,7 @@ func TestEvalRuntimeRetention(t *testing.T) {
 }
 
 func TestEvalReconciledAttemptAndClosedRequest(t *testing.T) {
-	s, sp, _ := newMockHerdrEnv(t, nil)
+	s, sp := newTestServerEnv(t)
 	l := sp.ledger
 	evalTask(t, l, "t", time.Now().Add(-time.Hour), -1, "unconfirmed")
 	ok := ledgerOK[TaskReceipt](t)
@@ -304,7 +304,7 @@ func TestEvalReconciledAttemptAndClosedRequest(t *testing.T) {
 }
 
 func TestEvalPendingLaunchAndFlush(t *testing.T) {
-	s, sp, _ := newMockHerdrEnv(t, nil)
+	s, sp := newTestServerEnv(t)
 	l := sp.ledger
 	ok := ledgerOK[TaskReceipt](t)
 	ok(l.Dispatch("dispatch/t", ledgerContract()))

@@ -11,7 +11,7 @@ import (
 )
 
 func TestOnDemandMemoryDetail(t *testing.T) {
-	s, sp, _ := newMockHerdrEnv(t, nil)
+	s, sp := newTestServerEnv(t)
 	p := filepath.Join(sp.memDir(), "notes", "sample.md")
 	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
 		t.Fatal(err)
@@ -56,7 +56,7 @@ func TestOnDemandMemoryDetail(t *testing.T) {
 	}
 }
 func TestOnDemandWorkerIndexAndHistory(t *testing.T) {
-	s, sp, _ := newMockHerdrEnv(t, nil)
+	s, sp := newTestServerEnv(t)
 	w := &Worker{Name: "ended", Kind: "codex", Task: "full brief", LastReport: "full report", CreatedAt: time.Now(), Ended: true}
 	sp.st.Workers[w.Name] = w
 	sp.markWorkerDirtyLocked(w.Name)

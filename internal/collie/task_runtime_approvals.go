@@ -1,13 +1,7 @@
 package collie
 
 import (
-	"bytes"
-	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"slices"
 	"strings"
 )
 
@@ -70,45 +64,6 @@ func (sp *Super) observeApprovalLocked(w *Worker, a *Approval) (TaskRequest, err
 	return sp.ledger.GetRequest(id)
 }
 
-func (sp *Super) pollApprovals(ctx context.Context, live map[string]liveAgent) error {
-	sp.mu.Lock()
-	var workers []Worker
-	for _, w := range sp.st.Workers {
-		a, ok := live[w.Name]
-		if w.usesWorkerPane() && w.AttemptID != "" && !w.Ended && !w.Stopped && ok && a.Pane == w.PaneID && (a.Status == "blocked" || w.ApprovalID != "") {
-			workers = append(workers, *w)
-		}
-	}
-	sp.mu.Unlock()
-	for _, w := range workers {
-		if err := sp.pollApproval(ctx, w); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (sp *Super) pollApproval(ctx context.Context, w Worker) error {
-	sp.requestMu.Lock()
-	defer sp.requestMu.Unlock()
-	rr, err := sp.s.herdr.Read(ctx, w.PaneID, "detection", "text", 0)
-	if err != nil {
-		return err
-	}
-	a := liveApproval(rr.Text)
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	cur := sp.st.Workers[w.Name]
-	if cur == nil || cur.AttemptID != w.AttemptID || cur.Stopped || cur.Ended {
-		return nil
-	}
-	_, err = sp.observeApprovalLocked(cur, a)
-	if err == ErrRequestVersion {
-		return nil
-	}
-	return err
-}
-
 func (sp *Super) bindAnswer(w *Worker, a Approval, id string, version int64) (TaskRequest, error) {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
@@ -131,84 +86,4 @@ func (sp *Super) answerApproval(req TaskRequest, by, answer string) error {
 		return fmt.Errorf("record approval answer: %w", err)
 	}
 	return nil
-}
-
-// Existing chat cards post terminal keys/text. On the hub, recognize an exact
-// choice on a managed worker before proxying ordinary terminal input.
-func (s *Server) handleApprovalInput(out http.ResponseWriter, r *http.Request) bool {
-	if s.sup == nil || r.Method != "POST" || !strings.HasPrefix(r.URL.Path, "/api/panes/") || !(strings.HasSuffix(r.URL.Path, "/keys") || strings.HasSuffix(r.URL.Path, "/text")) {
-		return false
-	}
-	sp := s.sup
-	pane := r.PathValue("id")
-	raw, err := io.ReadAll(http.MaxBytesReader(out, r.Body, 1<<20))
-	if err != nil {
-		runtimeHTTPError(out, err)
-		return true
-	}
-	r.Body = io.NopCloser(bytes.NewReader(raw))
-	var b struct {
-		Keys      []string
-		Text      string
-		RequestID string `json:"request_id"`
-		Version   int64
-	}
-	if json.Unmarshal(raw, &b) != nil {
-		return false
-	}
-	sp.mu.Lock()
-	var worker *Worker
-	for _, w := range sp.st.Workers {
-		if w.PaneID == pane && w.AttemptID != "" && !w.Ended && !w.Stopped {
-			worker = w
-			break
-		}
-	}
-	sp.mu.Unlock()
-	if worker == nil {
-		if b.RequestID != "" || b.Version != 0 {
-			runtimeHTTPError(out, ErrRequestVersion)
-			return true
-		}
-		return false
-	}
-	sp.requestMu.Lock()
-	defer sp.requestMu.Unlock()
-	rr, err := s.herdr.Read(r.Context(), pane, "detection", "text", 0)
-	if err != nil {
-		if b.RequestID != "" {
-			runtimeHTTPError(out, err)
-			return true
-		}
-		return false
-	}
-	a := liveApproval(rr.Text)
-	if a != nil {
-		for _, c := range a.Choices {
-			if !(c.Text != "" && b.Text == c.Text || len(b.Keys) > 0 && slices.Equal(c.Keys, b.Keys)) {
-				continue
-			}
-			q, err := sp.bindAnswer(worker, *a, b.RequestID, b.Version)
-			if err == nil {
-				err = sp.choose(r.Context(), pane, c)
-			}
-			if err == nil {
-				err = sp.answerApproval(q, "human", c.Label)
-			}
-			if err != nil {
-				runtimeHTTPError(out, err)
-				return true
-			}
-			sp.mu.Lock()
-			sp.noteAnsweredLocked(pane)
-			sp.mu.Unlock()
-			writeJSON(out, 200, map[string]bool{"ok": true})
-			return true
-		}
-	}
-	if b.RequestID != "" || b.Version != 0 {
-		runtimeHTTPError(out, ErrRequestVersion)
-		return true
-	}
-	return false
 }

@@ -162,13 +162,13 @@ func (sp *Super) pushRouterToNode(ctx context.Context, machine string) (string, 
 	}
 	sp.seedMissingSkillsFromNode(ctx, machine)
 	normalizeRouterSkills(sp.routerDir())
-	client, err := sp.s.herdr.Client(machine)
+	client, err := sp.s.fleet.Client(machine)
 	if err != nil {
 		return "", err
 	}
 	// Old POST prunes files even if its client omits the cleanup list.
 	if !sp.s.nodeSupports(machine, treeCap) {
-		mc, e := sp.s.herdr.machine(machine)
+		mc, e := sp.s.fleet.machine(machine)
 		if e != nil {
 			return "", e
 		}
@@ -221,7 +221,7 @@ func (sp *Super) pullRouterFromNode(ctx context.Context, machine, kind, session,
 	if machine == "" {
 		return ctxUsage{}, nil
 	}
-	client, err := sp.s.herdr.Client(machine)
+	client, err := sp.s.fleet.Client(machine)
 	if err != nil {
 		return ctxUsage{}, err
 	}
@@ -277,29 +277,28 @@ func (sp *Super) pullRouterFromNode(ctx context.Context, machine, kind, session,
 func (sp *Super) resolveRouterTarget(st Settings) (*Machine, string, error) {
 	kind := st.RouterKind
 	id := routerMachineID(st)
-	if sp.s == nil || sp.s.herdr == nil {
-		if id == "" && st.RouterEngine && engineDriverName(kinds[kind]) != "" {
+	canonical := kinds[kind]
+	if canonical == "" || engineDriverName(canonical) == "" {
+		return nil, kind, fmt.Errorf("selected router %s has no structured engine driver", kind)
+	}
+	if sp.s == nil || sp.s.fleet == nil {
+		if id == "" {
 			return &Machine{ID: "", Name: "hub", Local: true, Online: true}, kind, nil
 		}
-		return nil, kind, fmt.Errorf("herdr unavailable")
+		return nil, kind, fmt.Errorf("fleet unavailable")
 	}
-	m, err := sp.s.herdr.machine(id)
+	m, err := sp.s.fleet.machine(id)
 	if err != nil {
 		return nil, kind, err
 	}
 	have := m.Agents
 	if m.Local {
 		have = localAgents(m.Home, true)
-		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		defer cancel()
-		if _, err := m.conn.call(ctx, "workspace.list", nil); err != nil {
-			return nil, kind, err
-		}
 	}
-	if kinds[kind] == "" || (have != nil && !slices.Contains(have, kinds[kind])) {
+	if have != nil && !slices.Contains(have, canonical) {
 		return nil, kind, fmt.Errorf("selected router %s @ %s unavailable", kind, firstNonEmpty(id, "hub"))
 	}
-	if bad, why := sp.s.isAgentUnusableForDispatch(id, kinds[kind]); bad {
+	if bad, why := sp.s.isAgentUnusableForDispatch(id, canonical); bad {
 		return nil, kind, fmt.Errorf("selected router unavailable: %s", why)
 	}
 	return m, kind, nil

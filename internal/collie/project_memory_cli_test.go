@@ -11,7 +11,6 @@ import (
 )
 
 func TestProjectMemoryCLIAndReviewAuthorization(t *testing.T) {
-	t.Setenv("HERDR_PANE_ID", "")
 	t.Setenv("COLLIE_ATTEMPT_ID", "")
 	t.Setenv("COLLIE_TASK_ID", "")
 	t.Setenv("COLLIE_WORKER", "")
@@ -71,7 +70,7 @@ func TestProjectMemoryCLIAndReviewAuthorization(t *testing.T) {
 		t.Fatal("unauthenticated search")
 	}
 	config("win-fixture")
-	t.Setenv("HERDR_PANE_ID", "new:p1")
+	t.Setenv("COLLIE_WORKER", "worker")
 	cli("propose", "--project-id", "project", "--base-rev", "1", "--evidence", "audit/12", "new")
 	if err := cliProjectMemory([]string{"show", "--project-id", "other", "--attempt-id", a}); err == nil {
 		t.Fatal("foreign document read")
@@ -90,7 +89,7 @@ func TestProjectMemoryCLIAndReviewAuthorization(t *testing.T) {
 	cli("revert", "--rev-id", docs[0].RevisionID, "--reason", "withdraw")
 	cli("commit", "--project-id", "project", "--layer", "decisions", "--slug", "api", "--reason", "reviewed", "API contract")
 	config("win-fixture")
-	t.Setenv("HERDR_PANE_ID", "")
+	t.Setenv("COLLIE_WORKER", "")
 	t.Setenv("COLLIE_ATTEMPT_ID", a)
 	t.Setenv("COLLIE_TASK_ID", "task")
 	cli("propose", "--project-id", "project", "--base-rev", "3", "--evidence", "audit/19", "retry")

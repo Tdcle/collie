@@ -15,8 +15,7 @@
 #     sh docs/install.sh [hub | node …]
 #
 # 环境变量：COLLIE_REPO（默认 Tdcle/collie）、COLLIE_BIN_DIR（默认 ~/.local/bin）、
-# COLLIE_BINARY（直接安装这个现成的文件）、COLLIE_VERSION（下载时的版本，默认 latest）、
-# COLLIE_NO_HERDR（设为 1 跳过自动装 herdr 和集成）、COLLIE_NO_INTEGRATION（设为 1 跳过自动装 herdr 的 agent 集成）。
+# COLLIE_BINARY（直接安装这个现成的文件）、COLLIE_VERSION（下载时的版本，默认 latest）。
 set -eu
 
 REPO=${COLLIE_REPO:-Tdcle/collie}
@@ -240,83 +239,7 @@ WantedBy=default.target"
   fi
 }
 
-# ------------------------------------------------------------------ herdr
 warn() { printf '\033[33m!\033[0m %s\n' "$*"; }
-
-# check_herdr: Collie drives agents through herdr, which is installed and
-# set up on its own. Say what is missing on this computer; change nothing.
-check_herdr() {
-  if [ "$os" = windows ]; then
-    hb=$(command -v herdr 2>/dev/null || command -v herdr.exe 2>/dev/null || true)
-    [ -z "$hb" ] && [ -f "$HOME/.local/bin/herdr.exe" ] && hb=$HOME/.local/bin/herdr.exe
-    if [ -z "$hb" ]; then
-      warn "没找到 herdr：在 PowerShell 运行 irm https://herdr.dev/install.ps1 | iex 安装。"
-      return 0
-    fi
-    if ! "$hb" status 2>/dev/null | grep -q "status: running"; then
-      powershell.exe -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -Command "Start-Process -FilePath '$hb' -ArgumentList 'server' -WindowStyle Hidden" >/dev/null 2>&1 || true
-      sleep 2
-    fi
-    return 0
-  fi
-  hb=$(command -v herdr 2>/dev/null || true)
-  [ -z "$hb" ] && [ -x "$HOME/.local/bin/herdr" ] && hb=$HOME/.local/bin/herdr
-  # Collie talks to herdr (the CLI at herdr.dev/install.sh), not to the Herdr
-  # app or herdr-core that releases.herdr.dev/app/install.sh puts in.
-  if [ -z "$hb" ] && [ -z "${COLLIE_NO_HERDR:-}" ]; then
-    step "安装 herdr（Collie 通过它看到和管理 agent；不想装就设 COLLIE_NO_HERDR=1）"
-    if curl -fsSL https://herdr.dev/install.sh | HERDR_INSTALL_DIR="$HOME/.local/bin" sh >/dev/null; then
-      hb=$HOME/.local/bin/herdr
-    else
-      warn "herdr 没装上，可以稍后自己装：curl -fsSL https://herdr.dev/install.sh | sh"
-    fi
-  fi
-  if [ -z "$hb" ]; then
-    warn "没找到 herdr：没有它，这台电脑上的 agent 不会出现在 Collie 里${1:+（${1}）}。"
-    say "    安装：curl -fsSL https://herdr.dev/install.sh | sh"
-    return 0
-  fi
-  if ! "$hb" status 2>/dev/null | grep -q "status: running"; then
-    # Collie needs herdr's server (its socket), not a terminal UI.
-    nohup "$hb" server >/dev/null 2>&1 </dev/null &
-    sleep 2
-    if "$hb" status 2>/dev/null | grep -q "status: running"; then
-      step "已在后台启动 herdr 服务端（herdr server）；之后运行 herdr 会直接接上它"
-    else
-      warn "herdr 服务端没起来：运行一次 herdr 或 herdr server（Collie 连的是它的 socket）。"
-    fi
-  fi
-  st=$("$hb" integration status 2>/dev/null) || return 0
-  missing=""
-  for pair in claude:claude codex:codex agy:antigravity-cli; do
-    command -v "${pair%%:*}" >/dev/null 2>&1 || continue # this agent isn't installed here
-    target=${pair#*:}
-    line=$(printf '%s\n' "$st" | grep "^$target:" || true)
-    case "$line" in
-      "" | *": current"*) ;; # unknown to this herdr version, or fine
-      *) missing="$missing $target" ;;
-    esac
-  done
-  if [ -n "$missing" ]; then
-    if [ -z "${COLLIE_NO_HERDR:-}" ] && [ -z "${COLLIE_NO_INTEGRATION:-}" ]; then
-      list=${missing# }
-      step "安装 herdr 的 agent 集成：${list}（不想自动改 agent 配置可设 COLLIE_NO_INTEGRATION=1）"
-      failed=""
-      for t in $missing; do
-        if ! "$hb" integration install "$t" </dev/null; then
-          failed="$failed $t"
-        fi
-      done
-      if [ -n "$failed" ]; then
-        warn "以下 agent 的 herdr 集成没装上，可以稍后手动运行："
-        for t in $failed; do say "      herdr integration install $t"; done
-      fi
-    else
-      warn "这些 agent 还没装 herdr 集成：herdr 认不出它们在干什么，Collie 也就没法给它们发消息。运行："
-      for t in $missing; do say "      herdr integration install $t"; done
-    fi
-  fi
-}
 
 # ------------------------------------------------------------------ main
 mode=${1:-}
@@ -330,7 +253,6 @@ case "$mode" in
     say "  让这台电脑做 hub：   collie -url http://<本机内网 IP>:7788"
     say "  把电脑加入 hub：     collie node --hub http://<hub>:7788 --code <配对码>"
     say "  （加 node / hub 参数重跑这个脚本，会顺便装成后台服务）"
-    check_herdr
     ;;
   node)
     if [ -z "${COLLIE_HUB_MIRROR:-}" ]; then
@@ -359,8 +281,8 @@ case "$mode" in
     while [ "$i" -lt "$n" ]; do
       a=$1; shift; i=$((i + 1))
       case "$a" in
-        --name | --socket) set -- "$@" "$a" "$1"; shift; i=$((i + 1)) ;;
-        --name=* | --socket=*) set -- "$@" "$a" ;;
+        --name) set -- "$@" "$a" "$1"; shift; i=$((i + 1)) ;;
+        --name=*) set -- "$@" "$a" ;;
         --hub | --code) shift; i=$((i + 1)) ;;
         *) ;;
       esac
@@ -368,14 +290,12 @@ case "$mode" in
     service node node "$@"
     say "    在 hub 的侧栏里能看到这台电脑了。"
     say "    本机界面：http://127.0.0.1:17788（用 Chrome 打开可以安装成 app）"
-    check_herdr
     ;;
   hub)
     install_binary
     service hub serve "$@"
     say "    打开 hub 的地址；手机配对：collie pair（或在「设备」页扫码）。"
     say "    首次登录的令牌在 ~/.collie/token。"
-    check_herdr "hub 本身照常能用"
     ;;
   *)
     die "不认识的参数：${mode}（可以是 node、hub，或者不带参数）"

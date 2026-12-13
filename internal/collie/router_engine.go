@@ -40,7 +40,7 @@ type routerEngineSession struct {
 }
 
 // routerEngineState tracks the active structured EngineDriver session for the
-// resident Collie Router (Phase D1). Protected by sp.mu.
+// resident Collie Router. Protected by sp.mu.
 type routerEngineState struct {
 	HandleID        string
 	Epoch           uint64
@@ -112,10 +112,10 @@ func (re *routerEngineState) liveView() liveAgent {
 	}
 }
 
-// routerEngineEnabledLocked reports whether the current Router settings should
-// run on the native structured EngineDriver instead of a herdr PTY pane.
+// routerEngineEnabledLocked reports whether the current Router settings have a
+// supported native structured EngineDriver.
 func (sp *Super) routerEngineEnabledLocked() bool {
-	if sp == nil || sp.st == nil || !sp.st.Settings.RouterEngine {
+	if sp == nil || sp.st == nil {
 		return false
 	}
 	return engineDriverName(kinds[sp.st.Settings.RouterKind]) != ""
@@ -148,10 +148,10 @@ func (sp *Super) routerEngineTargetAvailableLocked() bool {
 	if m == "" {
 		return sp.s.engines != nil && sp.s.receipts != nil
 	}
-	if sp.s.herdr == nil {
+	if sp.s.fleet == nil {
 		return false
 	}
-	_, err := sp.s.herdr.machine(m)
+	_, err := sp.s.fleet.machine(m)
 	return err == nil
 }
 
@@ -287,7 +287,6 @@ func (sp *Super) openRouterEngine(ctx context.Context, target *Machine, kind, cw
 		return false, errors.New("router settings changed while opening")
 	}
 	sp.routerEngine = re
-	sp.routerInvalidPane = ""
 	sp.mu.Unlock()
 
 	if re.SessionID != "" {
@@ -400,7 +399,7 @@ func (sp *Super) sendRouterEngine(ctx context.Context, text string, list []*Trig
 }
 
 // interruptRouterEngine sends a structured native Interrupt RPC to the active
-// Router turn (replaces herdr's `pane.send_keys esc`).
+// Router turn.
 func (sp *Super) interruptRouterEngine(ctx context.Context) error {
 	sp.mu.Lock()
 	re := sp.routerEngine

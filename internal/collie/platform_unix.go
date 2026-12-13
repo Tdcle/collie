@@ -18,11 +18,6 @@ import (
 	"time"
 )
 
-func dialHerdrRaw(ctx context.Context, socket string) (net.Conn, error) {
-	var d net.Dialer
-	return d.DialContext(ctx, "unix", socket)
-}
-
 func dialLocalSocket(ctx context.Context, sock string) (net.Conn, error) {
 	var d net.Dialer
 	return d.DialContext(ctx, "unix", sock)

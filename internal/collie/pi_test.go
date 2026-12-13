@@ -37,9 +37,6 @@ func TestPiRegistrationAndArgs(t *testing.T) {
 	if got := resumeArgs("pi", "12345678-1234-1234-1234-123456789abc"); !reflect.DeepEqual(got, []string{"--session", "12345678-1234-1234-1234-123456789abc"}) {
 		t.Fatalf("resumeArgs(pi) = %v", got)
 	}
-	if got := resumedSessionArg("pi", []string{"--session", "12345678-1234-1234-1234-123456789abc"}); got != "12345678-1234-1234-1234-123456789abc" {
-		t.Fatalf("resumedSessionArg(pi) = %q", got)
-	}
 	if got := explicitSessionArg("pi", []string{"--session-id=abcdef01-2345-6789-abcd-ef0123456789"}); got != "abcdef01-2345-6789-abcd-ef0123456789" {
 		t.Fatalf("explicitSessionArg(pi) = %q", got)
 	}

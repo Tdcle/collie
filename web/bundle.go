@@ -18,7 +18,7 @@ import (
 // single strict-mode IIFE closure so all hoisted functions and shared lexical
 // state keep their exact evaluation order without global pollution or TDZ bugs.
 const (
-	AppJSHeader = "/* Collie — web console + super-agent for herdr. No build step, no framework. */\n(() => {\n  \"use strict\";\n"
+	AppJSHeader = "/* Collie — web console + super-agent. No build step, no framework. */\n(() => {\n  \"use strict\";\n"
 	AppJSFooter = "})();\n"
 )
 

@@ -7,7 +7,7 @@ import (
 )
 
 func TestAnchorHistoryWindow(t *testing.T) {
-	s, sp, _ := newMockHerdrEnv(t, nil)
+	s, sp := newTestServerEnv(t)
 	var ids []string
 	for i := 0; i < 131; i++ {
 		e := sp.addEntryLocked("collie", mainThread, "main", "", "")

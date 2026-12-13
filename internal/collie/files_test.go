@@ -72,8 +72,8 @@ func TestVideoOriginalAcrossHub(t *testing.T) {
 	}}
 	defer tr.CloseIdleConnections()
 	hub := &Server{home: t.TempDir(), token: "test-only", web: fstest.MapFS{}}
-	hub.herdr = newHerdr("", "hub", hub.home)
-	hub.herdr.attach(&Machine{ID: "win", Online: true, client: &http.Client{Transport: tr}})
+	hub.fleet = newFleet("hub", hub.home)
+	hub.fleet.attach(&Machine{ID: "win", Online: true, client: &http.Client{Transport: tr}})
 	hs := httptest.NewServer(hub.Routes())
 	defer hs.Close()
 	link := hs.URL + "/api/file?download=1&path=" + url.QueryEscape("~/"+name)

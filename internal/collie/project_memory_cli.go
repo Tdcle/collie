@@ -31,8 +31,7 @@ func cliProjectMemory(args []string) error {
 		fs.Int64Var(&c.Base, "base-rev", 0, "expected current revision (0 for a new document)")
 		if action == "propose" {
 			fs.Var(&evidence, "evidence", "evidence pointer (repeatable)")
-			fs.StringVar(&c.Worker, "worker", os.Getenv("COLLIE_WORKER"), "source worker name (default: detected from the herdr pane)")
-			c.Pane = os.Getenv("HERDR_PANE_ID")
+			fs.StringVar(&c.Worker, "worker", os.Getenv("COLLIE_WORKER"), "source worker name")
 		}
 		fs.StringVar(&c.Task, "task-id", "", "source task")
 	case "approve", "reject":

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"testing"
-	"time"
 )
 
 func TestSessionGuardWindowsPathNormalizationAndClaims(t *testing.T) {
@@ -39,7 +38,7 @@ func TestSessionGuardWindowsPathNormalizationAndClaims(t *testing.T) {
 
 func TestSessionGuardBindingAndCrossNodeExclusion(t *testing.T) {
 	t.Parallel()
-	srv, sp, _ := newMockHerdrEnv(t, nil)
+	srv, sp := newTestServerEnv(t)
 
 	if got := explicitSessionArg("claude", []string{"--session-id", "sid-claude-1"}); got != "sid-claude-1" {
 		t.Fatalf("claude explicitSessionArg = %q", got)
@@ -89,33 +88,4 @@ func TestSessionGuardBindingAndCrossNodeExclusion(t *testing.T) {
 		t.Fatalf("expected sessionOwnedByOtherWorkerLocked=false for self wk-1")
 	}
 	sp.mu.Unlock()
-}
-
-func TestClaudeWorkerForceStop(t *testing.T) {
-	t.Parallel()
-	convID := "12345678-1234-1234-1234-1234567890ab"
-
-	srv, sp, mock := newMockHerdrEnv(t, []mockHerdrPane{
-		{name: "wk-force", paneID: "w2:p1", wsID: "w2", kind: "claude", status: "working", cwd: `C:\Users\dev\repo`, session: convID, screen: "Streaming..."},
-	})
-	sp.mu.Lock()
-	sp.st.Workers["wk-force"] = &Worker{
-		Name: "wk-force", Kind: "claude", Cwd: `C:\Users\dev\repo`, Thread: mainThread,
-		PaneID: "w2:p1", WorkspaceID: "w2", Session: convID,
-		Status: "working", ReportAt: time.Now(),
-	}
-	sp.mu.Unlock()
-
-	body, _ := json.Marshal(map[string]any{"worker": "wk-force", "force": true})
-	req := httptest.NewRequest("POST", "/api/super/stop", bytes.NewReader(body))
-	rec := httptest.NewRecorder()
-	srv.superStop(rec, req)
-	if rec.Code != 200 {
-		t.Fatalf("superStop force = %d %s", rec.Code, rec.Body.String())
-	}
-	mock.mu.Lock()
-	defer mock.mu.Unlock()
-	if len(mock.sentKeys) != 1 {
-		t.Fatalf("expected 1 Esc send_keys on force=true, got %+v", mock.sentKeys)
-	}
 }

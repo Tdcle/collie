@@ -127,7 +127,6 @@ func TestNodeCLIReportWithArtifactAndLedger(t *testing.T) {
 	id := f.spawn(t, "worker", "dispatch")["attempt_id"].(string)
 	dir := t.TempDir()
 	t.Setenv("COLLIE_HOME", dir)
-	t.Setenv("HERDR_PANE_ID", "new:p1")
 	ts := httptest.NewServer(f.api)
 	defer ts.Close()
 	cfg, _ := json.Marshal(nodeConfig{Hub: ts.URL, Token: "win-fixture"})

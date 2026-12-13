@@ -671,10 +671,10 @@ func (s *Server) collectRemoteExcludeSessions(machine string) []string {
 // syncRemotePaneContext pushes launch/session/exclusion metadata to a remote
 // node over its yamux tunnel.
 func (s *Server) syncRemotePaneContext(ctx context.Context, machine string, payload nodePaneContext) {
-	if s == nil || machine == "" || s.herdr == nil {
+	if s == nil || machine == "" || s.fleet == nil {
 		return
 	}
-	client, err := s.herdr.Client(machine)
+	client, err := s.fleet.Client(machine)
 	if err != nil {
 		return
 	}
@@ -709,9 +709,6 @@ func (s *Server) applyNodePaneContext(pc nodePaneContext) {
 		}
 		if pc.Name != "" {
 			s.observePaneName(local, pc.Name)
-			if s.herdr != nil {
-				s.herdr.Remember(local, pc.Name)
-			}
 		}
 		if pc.ExplicitSession != "" && pc.Kind != "" {
 			kind := canonicalSessionKind(pc.Kind)

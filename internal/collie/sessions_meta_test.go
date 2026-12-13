@@ -1,15 +1,11 @@
 package collie
 
 import (
-	"bufio"
 	"bytes"
-	"context"
 	"encoding/json"
-	"net"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -29,7 +25,7 @@ func TestDeviceRenameAndSessionLifecycle(t *testing.T) {
 	sessionMetaStore.Unlock()
 
 	srv := &Server{
-		herdr: newHerdr("", "old-hub-host", dir),
+		fleet: newFleet("old-hub-host", dir),
 		token: "tok",
 		home:  dir,
 		sup:   &Super{db: db},
@@ -40,7 +36,7 @@ func TestDeviceRenameAndSessionLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("redeem: %v", err)
 	}
-	srv.herdr.attach(&Machine{ID: dev.ID, Name: dev.Name, OS: "darwin/arm64", Online: true})
+	srv.fleet.attach(&Machine{ID: dev.ID, Name: dev.Name, OS: "darwin/arm64", Online: true})
 
 	// 1. Rename remote machine and Hub
 	r := httptest.NewRequest("POST", "/api/devices/"+dev.ID+"/rename", bytes.NewBufferString(`{"name":"我的 MacBook"}`))
@@ -50,7 +46,7 @@ func TestDeviceRenameAndSessionLifecycle(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("renameDevice code=%d body=%s", w.Code, w.Body.String())
 	}
-	ms := srv.herdr.Machines()
+	ms := srv.fleet.Machines()
 	found := false
 	for _, m := range ms {
 		if m.ID == dev.ID && m.Name == "我的 MacBook" {
@@ -58,15 +54,15 @@ func TestDeviceRenameAndSessionLifecycle(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Fatalf("machine name was not updated in herdr.Machines(): %+v", ms)
+		t.Fatalf("machine name was not updated in fleet.Machines(): %+v", ms)
 	}
 
 	rHub := httptest.NewRequest("POST", "/api/devices/hub/rename", bytes.NewBufferString(`{"name":"阿里云中枢"}`))
 	rHub.SetPathValue("id", "hub")
 	wHub := httptest.NewRecorder()
 	srv.renameDevice(wHub, rHub)
-	if wHub.Code != 200 || srv.herdr.Machines()[0].Name != "阿里云中枢" || srv.auths.HubName() != "阿里云中枢" {
-		t.Fatalf("hub rename failed: code=%d name=%s", wHub.Code, srv.herdr.Machines()[0].Name)
+	if wHub.Code != 200 || srv.fleet.Machines()[0].Name != "阿里云中枢" || srv.auths.HubName() != "阿里云中枢" {
+		t.Fatalf("hub rename failed: code=%d name=%s", wHub.Code, srv.fleet.Machines()[0].Name)
 	}
 
 	// 2. Rename, archive, and delete session metadata
@@ -165,7 +161,7 @@ func TestProjectsLifecycleAndMakeDir(t *testing.T) {
 	sessionMetaStore.Unlock()
 
 	srv := &Server{
-		herdr: newHerdr("", "hub", dir),
+		fleet: newFleet("hub", dir),
 		token: "tok",
 		home:  dir,
 		sup:   &Super{db: db},
@@ -268,10 +264,10 @@ func TestHostCodexProjectSyncAndDismiss(t *testing.T) {
 	hostProjectSync.running = false
 	hostProjectSync.Unlock()
 
-	h := newHerdr("", "hub", dir)
+	h := newFleet("hub", dir)
 	h.local.Online = true
 	srv := &Server{
-		herdr: h,
+		fleet: h,
 		token: "tok",
 		home:  dir,
 		sup:   &Super{db: db},
@@ -302,29 +298,6 @@ func TestHostCodexProjectSyncAndDismiss(t *testing.T) {
 	}
 }
 
-func TestEnsureNonBlockingAgentArgs(t *testing.T) {
-	got := ensureNonBlockingAgentArgs("codex", []string{"resume", "abc-123"})
-	want := []string{"--no-daemon", "-c", "check_for_update_on_startup=false", "-c", "features.respect_system_proxy=true", "resume", "abc-123"}
-	if len(got) != len(want) {
-		t.Fatalf("unexpected codex args len: got %v, want %v", got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("unexpected codex args[%d]: got %q, want %q (%v)", i, got[i], want[i], got)
-		}
-	}
-	// Idempotent if already specified
-	got2 := ensureNonBlockingAgentArgs("codex", got)
-	if len(got2) != len(want) {
-		t.Fatalf("expected idempotent args, got %v", got2)
-	}
-	// Non-codex untouched
-	got3 := ensureNonBlockingAgentArgs("claude", []string{"--resume", "s1"})
-	if len(got3) != 2 || got3[0] != "--resume" {
-		t.Fatalf("expected claude args untouched, got %v", got3)
-	}
-}
-
 func TestSuperReportBlockedTone(t *testing.T) {
 	dir := t.TempDir()
 	srv := &Server{home: dir}
@@ -350,85 +323,6 @@ func TestSuperReportBlockedTone(t *testing.T) {
 	}
 	if sp.st.Entries[1].Tone != "done" {
 		t.Fatalf("expected normal report to have tone=done, got %q", sp.st.Entries[1].Tone)
-	}
-}
-
-func TestPromptUnlocksReadOnlyCodexPaneWithoutForking(t *testing.T) {
-	lockedScreen := "Worked for 4m 0s\n\n  🔒  This conversation is open in another app   r to retry\n   r retry   f fork\n"
-	unlockedScreen := "› Ask Codex to do anything\n"
-
-	screen := lockedScreen
-	retryResolves := true
-	var keysSent []string
-	var promptsSent []string
-
-	h := newHerdr("", "hub", t.TempDir())
-	h.local.conn = &herdrConn{
-		dial: func(ctx context.Context) (net.Conn, error) {
-			c1, c2 := net.Pipe()
-			go func() {
-				defer c2.Close()
-				r := bufio.NewReader(c2)
-				line, err := r.ReadBytes('\n')
-				if err != nil {
-					return
-				}
-				var req struct {
-					ID     string         `json:"id"`
-					Method string         `json:"method"`
-					Params map[string]any `json:"params"`
-				}
-				_ = json.Unmarshal(line, &req)
-				var res any = map[string]any{"ok": true}
-				switch req.Method {
-				case "pane.read":
-					res = map[string]any{"read": map[string]any{"text": screen}}
-				case "pane.send_keys":
-					if ks, ok := req.Params["keys"].([]any); ok {
-						for _, k := range ks {
-							if s, ok := k.(string); ok {
-								keysSent = append(keysSent, s)
-								if s == "r" && retryResolves {
-									screen = unlockedScreen
-								}
-							}
-						}
-					}
-				case "agent.prompt":
-					txt, _ := req.Params["text"].(string)
-					promptsSent = append(promptsSent, txt)
-				}
-				b, _ := json.Marshal(map[string]any{"id": req.ID, "result": res})
-				_, _ = c2.Write(append(b, '\n'))
-			}()
-			return c1, nil
-		},
-	}
-
-	// Case 1: Desktop released lock, 'r' unlocks same session cleanly without 'f'
-	if err := h.Prompt(t.Context(), "w7:p1", "检查表 III 数据"); err != nil {
-		t.Fatalf("Prompt failed: %v", err)
-	}
-	if !slices.Equal(keysSent, []string{"r"}) {
-		t.Fatalf("expected only retry key [r] (never fork [f]), got %v", keysSent)
-	}
-	if !slices.Equal(promptsSent, []string{"检查表 III 数据"}) {
-		t.Fatalf("expected prompt sent once after retry unlock, got %v", promptsSent)
-	}
-
-	// Case 2: Desktop still holds lock, must NEVER press 'f' (fork) and must return clear error
-	screen = lockedScreen
-	retryResolves = false
-	keysSent = nil
-	promptsSent = nil
-	if err := h.Prompt(t.Context(), "w7:p1", "不应创建副本"); err == nil {
-		t.Fatal("expected error when desktop still holds lock instead of forking")
-	}
-	if slices.Contains(keysSent, "f") {
-		t.Fatalf("must NEVER send 'f' (fork), got %v", keysSent)
-	}
-	if len(promptsSent) != 0 {
-		t.Fatalf("must not submit prompt when locked, got %v", promptsSent)
 	}
 }
 
@@ -476,7 +370,7 @@ func TestCodexRolloutChainAndImageExtraction(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	srv := &Server{herdr: newHerdr("", "hub", dir), home: dir}
+	srv := &Server{fleet: newFleet("hub", dir), home: dir}
 
 	chain := srv.codexRolloutChain(forkPath)
 	if len(chain) != 2 || chain[0] != segPath || chain[1] != forkPath {
@@ -517,7 +411,7 @@ func TestCodexRolloutChainAndImageExtraction(t *testing.T) {
 		t.Fatalf("expected Turn 2 reply NOT to duplicate [image:...] when Markdown PNG link is present, got %q", msgs[8].Text)
 	}
 
-	// Regression test: when herdr omits agent_session (e.g. on Windows ConPTY) and only
+	// Regression test: when a runtime omits agent_session and only
 	// reports terminal_title_stripped ("论文返修 | SFD-Net 2"), transcriptFor must still
 	// resolve the structured transcript via session_index.jsonl / RememberSession!
 	sessIndex := filepath.Join(dir, ".codex", "session_index.jsonl")
@@ -534,17 +428,6 @@ func TestCodexRolloutChainAndImageExtraction(t *testing.T) {
 		t.Fatal("expected transcriptFor to resolve Codex transcript from TerminalTitle when agent_session is nil")
 	}
 
-	// And RememberSession resolves even when TerminalTitle is empty/generic:
-	srv.herdr.RememberSession("w9:p1", forkID)
-	trByRemember := srv.transcriptFor("pane:w9:p1", "w9:p1@wlc", agentDetail{
-		Agent:         &agentKind,
-		Cwd:           &cwd,
-		TerminalTitle: "codex",
-		Session:       nil,
-	}, map[string]*transcript{})
-	if trByRemember == nil {
-		t.Fatal("expected transcriptFor to resolve Codex transcript from RememberSession when agent_session is nil")
-	}
 
 	// And codexDaemonSock succeeds when socket file exists:
 	sockDir := filepath.Join(dir, ".codex", "app-server-control")
@@ -585,7 +468,7 @@ func TestRepairMachineDeduplicationAndDeleteCascade(t *testing.T) {
 	history.Unlock()
 
 	srv := &Server{
-		herdr: newHerdr("", "hub", dir),
+		fleet: newFleet("hub", dir),
 		token: "tok",
 		home:  dir,
 		sup:   &Super{db: db, subs: map[chan struct{}]bool{}, st: &State{Settings: Settings{RouterMachine: "wlc", WorkerMachine: "wlc"}}},
@@ -627,7 +510,7 @@ func TestRepairMachineDeduplicationAndDeleteCascade(t *testing.T) {
 	}
 
 	// 4. Populate projects, dismissed tombstones, session_meta, history, and ext_snapshot for "wlc"
-	srv.herdr.attach(&Machine{ID: "wlc", Name: "Win", OS: "windows/amd64", Online: true})
+	srv.fleet.attach(&Machine{ID: "wlc", Name: "Win", OS: "windows/amd64", Online: true})
 	projectStore.Lock()
 	srv.loadProjectsLocked()
 	projectStore.list = append(projectStore.list,
@@ -703,7 +586,7 @@ func TestCollieWorkerPersistenceAndBackfill(t *testing.T) {
 	history.Unlock()
 
 	srv := &Server{
-		herdr: newHerdr("", "hub", dir),
+		fleet: newFleet("hub", dir),
 		token: "tok",
 		home:  dir,
 	}

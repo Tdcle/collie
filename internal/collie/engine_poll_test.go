@@ -22,7 +22,7 @@ func TestSlowMachineIsolation(t *testing.T) {
 			f := newRuntimeFixture(t)
 			var active atomic.Int32
 			blocked := make(chan struct{}, 2)
-			slow := &attemptTunnel{handler: http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
+			slow := &nodeHTTPTransport{handler: http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
 				if active.Add(1) > pollsPerMachine {
 					t.Error("machine cap")
 				}
@@ -34,7 +34,7 @@ func TestSlowMachineIsolation(t *testing.T) {
 				<-r.Context().Done()
 				http.Error(out, "cancelled", 503)
 			})}
-			f.hub.herdr.attach(&Machine{ID: "slow", Online: true, client: &http.Client{Transport: slow}})
+			f.hub.fleet.attach(&Machine{ID: "slow", Online: true, client: &http.Client{Transport: slow}})
 			for i := range 4 {
 				name := fmt.Sprintf("a%d", i)
 				f.sp.st.Workers[name] = &Worker{Name: name, Machine: "slow", HandleID: name, Epoch: 1, Driver: appDriver}

@@ -135,7 +135,7 @@ func (sp *Super) resolveAutoWorkerTarget(requestedKind string) (machineID, resol
 	}
 
 	// Tier 4: Settings default computer if online and quota-healthy for wantK.
-	if dm, err := sp.s.herdr.machine(defM); err == nil {
+	if dm, err := sp.s.fleet.machine(defM); err == nil {
 		if ok, rk := sp.machineCanRun(dm, wantK, true); ok {
 			return dm.ID, rk
 		}
@@ -148,7 +148,7 @@ func (sp *Super) resolveAutoWorkerTarget(requestedKind string) (machineID, resol
 	}
 
 	// Tier 3: Live availability & quota-healthy fallback across connected computers.
-	all := sp.s.herdr.Machines()
+	all := sp.s.fleet.Machines()
 	var cands []*Machine
 	if routerM != "" {
 		for i := range all {
@@ -247,7 +247,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 			kind = autoK
 		}
 	}
-	m, err := sp.s.herdr.machine(machine)
+	m, err := sp.s.fleet.machine(machine)
 	if err != nil {
 		for _, km := range sp.s.allMachines() {
 			if km.ID == machine && !km.Local && !km.Online {
@@ -260,7 +260,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		return nil, nil, fmt.Errorf("machine %s (%s) is currently offline", m.Name, m.ID)
 	}
 	if m.Local && !m.Online && len(localAgents(sp.s.home, false)) == 0 {
-		return nil, nil, fmt.Errorf("hub is relay-only (no local herdr/agents); pick an online computer from `collie list`")
+		return nil, nil, fmt.Errorf("hub is relay-only (no local agents); pick an online computer from `collie list`")
 	}
 
 	sp.mu.Lock()
@@ -344,14 +344,6 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		sp.mu.Unlock()
 		return nil, nil, fmt.Errorf("worker %s already exists", name)
 	}
-	anchor := startAgentAnchor{sessionID: resume}
-	var previousSession string
-	if kinds[kind] == "claude" && !independent && (id.PreviousAttemptID == "" || resume != "") && previous != nil && (id.PreviousAttemptID == "" || previous.AttemptID == id.PreviousAttemptID) && previous.Machine == m.ID && kinds[previous.Kind] == kinds[kind] &&
-		(previous.PaneID == "" || machineOf(previous.PaneID) == m.ID) && (previous.WorkspaceID == "" || machineOf(previous.WorkspaceID) == m.ID) {
-		previousSession = previous.Session
-		anchor.paneID, anchor.wsID = previous.PaneID, previous.WorkspaceID
-		anchor.sessionID = firstNonEmpty(resume, previousSession)
-	}
 	dir := expandIn(m.Home, cwd)
 	if m.Local && !isDir(dir) {
 		sp.mu.Unlock()
@@ -407,43 +399,46 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	}
 	w.ReviewOfTaskID = id.ReviewOfTaskID
 	engineKind := kinds[kind]
-	if driver := engineDriverName(engineKind); driver != "" {
-		if !m.supportsWorker(engineKind) {
-			sp.mu.Unlock()
-			return nil, nil, fmt.Errorf("%s does not advertise %s:%s:v1", firstNonEmpty(m.Name, "Hub"), engineKind, driver)
+	driver := engineDriverName(engineKind)
+	if driver == "" {
+		sp.mu.Unlock()
+		return nil, nil, fmt.Errorf("agent %q has no structured engine driver", kind)
+	}
+	if !m.supportsWorker(engineKind) {
+		sp.mu.Unlock()
+		return nil, nil, fmt.Errorf("%s does not advertise %s:%s:v1", firstNonEmpty(m.Name, "Hub"), engineKind, driver)
+	}
+	var mode string
+	if driver == acpDriver {
+		switch {
+		case len(extraArgs) == 2 && extraArgs[0] == "--mode":
+			mode = extraArgs[1]
+		case len(extraArgs) == 1 && strings.HasPrefix(extraArgs[0], "--mode="):
+			mode = strings.TrimPrefix(extraArgs[0], "--mode=")
 		}
-		var mode string
-		if driver == acpDriver {
-			switch {
-			case len(extraArgs) == 2 && extraArgs[0] == "--mode":
-				mode = extraArgs[1]
-			case len(extraArgs) == 1 && strings.HasPrefix(extraArgs[0], "--mode="):
-				mode = strings.TrimPrefix(extraArgs[0], "--mode=")
-			}
-			if mode != "" {
-				extraArgs = nil
-			}
+		if mode != "" {
+			extraArgs = nil
 		}
-		if len(extraArgs) > 0 {
-			sp.mu.Unlock()
-			return nil, nil, fmt.Errorf("%s cannot map extraArgs %q", driver, extraArgs)
-		}
-		w.Driver = driver
-		w.EngineOpen = &OpenSpec{Identity: wire,
-			Driver: driver, Mode: mode, WorkerID: name, ThreadID: resume, Cwd: dir, Model: model, Effort: effort,
-			ApprovalPolicy: "never", Sandbox: "danger-full-access",
-		}
-		var policyErr error
-		switch driver {
-		case acpDriver:
-			_, policyErr = acpArgs(*w.EngineOpen)
-		case piDriver:
-			_, policyErr = piArgs(*w.EngineOpen)
-		}
-		if policyErr != nil {
-			sp.mu.Unlock()
-			return nil, nil, policyErr
-		}
+	}
+	if len(extraArgs) > 0 {
+		sp.mu.Unlock()
+		return nil, nil, fmt.Errorf("%s cannot map extraArgs %q", driver, extraArgs)
+	}
+	w.Driver = driver
+	w.EngineOpen = &OpenSpec{Identity: wire,
+		Driver: driver, Mode: mode, WorkerID: name, ThreadID: resume, Cwd: dir, Model: model, Effort: effort,
+		ApprovalPolicy: "never", Sandbox: "danger-full-access",
+	}
+	var policyErr error
+	switch driver {
+	case acpDriver:
+		_, policyErr = acpArgs(*w.EngineOpen)
+	case piDriver:
+		_, policyErr = piArgs(*w.EngineOpen)
+	}
+	if policyErr != nil {
+		sp.mu.Unlock()
+		return nil, nil, policyErr
 	}
 	w.NodeReceipts = m.attemptReceipts || structuredDriver(w.Driver)
 	w.LaunchPending = true
@@ -490,36 +485,9 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-
-		if structuredDriver(launchWorker.Driver) {
-			started <- sp.launchEngine(ctx, launchWorker)
-			return
-		}
-		args := resumeArgs("claude", resume)
-		args = append(args, withBypass(modelArgs("claude", model, effort), "claude")...)
-		args = append(args, extraArgs...)
-		args = append(args, "--allowedTools", strings.Join(collieAllow(sp.routerBinOn(m)), ","))
-		cmd := attemptCommand{Identity: wire, TaskID: launchWorker.TaskID, AttemptID: launchWorker.AttemptID, Engine: "claude", Name: name, Cwd: dir, Args: args, Pane: anchor.paneID, Workspace: anchor.wsID, Session: anchor.sessionID, Resume: resume}
-		result, opErr := sp.workerOperation(ctx, launchWorker, "start", &cmd)
-		sp.mu.Lock()
-		err := sp.finishWorkerLaunchLocked(w, result, opErr, previousSession)
-		sp.mu.Unlock()
-		started <- err
+		started <- sp.launchEngine(ctx, launchWorker)
 	}()
 	return w, started, nil
-}
-
-func (sp *Super) choicesText(ctx context.Context, pane string) string {
-	rr, err := sp.s.herdr.Read(ctx, pane, "detection", "text", 0)
-	if err != nil || !screenAsks(rr.Text) {
-		return ""
-	}
-	var b strings.Builder
-	b.WriteString("\nChoices:")
-	for i, c := range parseApproval(rr.Text).Choices {
-		fmt.Fprintf(&b, "\n  %d. %s", i+1, c.Label)
-	}
-	return b.String()
 }
 
 func firstLine(s string) string {

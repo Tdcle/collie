@@ -77,12 +77,12 @@ func trustAgyFolder(home, dir string) error {
 // trustForStart trusts cwd for an agy agent about to start with bypassed
 // permissions, on the machine it runs on. Failures only get logged: the
 // worst case is the dialog Collie already shows as "needs you".
-func (s *Server) trustForStart(ctx context.Context, machine, herdrKind, cwd string, args []string) {
-	if herdrKind != "agy" || !slices.Contains(args, "--dangerously-skip-permissions") {
+func (s *Server) trustForStart(ctx context.Context, machine, kind, cwd string, args []string) {
+	if kind != "agy" || !slices.Contains(args, "--dangerously-skip-permissions") {
 		return
 	}
 	var err error
-	if mc, e := s.herdr.machine(machine); e != nil {
+	if mc, e := s.fleet.machine(machine); e != nil {
 		err = e
 	} else if mc.Local {
 		err = trustAgyFolder(s.home, s.expand(cwd))
@@ -95,7 +95,7 @@ func (s *Server) trustForStart(ctx context.Context, machine, herdrKind, cwd stri
 }
 
 func (s *Server) trustRemote(ctx context.Context, machine, cwd string) error {
-	client, err := s.herdr.Client(machine)
+	client, err := s.fleet.Client(machine)
 	if err != nil {
 		return err
 	}

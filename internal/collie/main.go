@@ -60,7 +60,6 @@ func serve() {
 	home, _ := os.UserHomeDir()
 	dir := collieDir()
 	addr := flag.String("addr", envOr("COLLIE_ADDR", "0.0.0.0:7788"), "listen address")
-	sock := flag.String("socket", defaultHerdrSocket(home), "herdr API socket")
 	token := flag.String("token", "", "access token (default: generated and stored in ~/.collie/token)")
 	publicURL := flag.String("url", os.Getenv("COLLIE_URL"), "address phones and computers should use, e.g. http://10.0.0.5:7788 (default: detected LAN addresses)")
 	flag.Usage = func() {
@@ -83,7 +82,7 @@ func serve() {
 
 	host, _ := os.Hostname()
 	host = strings.TrimSuffix(host, ".local")
-	srv := &Server{herdr: newHerdr(*sock, host, home), token: *token, home: home, web: web.FS}
+	srv := &Server{fleet: newFleet(host, home), token: *token, home: home, web: web.FS}
 	if *publicURL != "" {
 		srv.publicURLs = strings.Split(*publicURL, ",")
 	}
@@ -95,18 +94,16 @@ func serve() {
 	srv.initReceipts(dir)
 	srv.initEngines()
 	defer srv.closeEngines()
-	srv.herdr.local.EngineCaps = srv.engineCapabilities()
+	srv.fleet.local.EngineCaps = srv.engineCapabilities()
 	srv.auths = newAuth(sup.db, *token)
 	if hn := srv.auths.HubName(); hn != "" {
-		srv.herdr.RenameMachine("hub", hn)
+		srv.fleet.RenameMachine("hub", hn)
 	}
-	srv.herdr.onChange = func() {
+	srv.fleet.onChange = func() {
 		sup.mu.Lock()
 		defer sup.mu.Unlock()
 		sup.changed()
 	}
-	loadAgentNames(sup.db, srv.herdr)
-	loadAgentRuns(sup.db, srv.herdr)
 	srv.pruneOrphanMachineState()
 	srv.backfillCollieWorkers()
 

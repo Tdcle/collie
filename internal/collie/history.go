@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"log"
 	"net/http"
 	"sort"
@@ -159,7 +158,7 @@ func (s *Server) watchEndings(ctx context.Context) {
 			if !online[p.Machine] {
 				continue // the machine went away, not the agent
 			}
-			// Two misses in a row: herdr can briefly drop an agent while it restarts.
+			// Two misses in a row: an agent can briefly disappear while restarting.
 			if p.missed++; p.missed < 2 {
 				continue
 			}
@@ -263,31 +262,4 @@ func (s *Server) externalEarlier(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeEarlier(w, e.path, e.format, queryOffset(r))
-}
-
-// paneEarlier: older messages of the agent in a herdr pane.
-func (s *Server) paneEarlier(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-	defer cancel()
-	var info struct {
-		Agent agentDetail `json:"agent"`
-	}
-	if err := s.herdr.Call(ctx, "agent.get", map[string]any{"target": id}, &info); err != nil {
-		var he *HerdrError
-		if !errors.As(err, &he) || (he.Code != "pane_not_found" && he.Code != "agent_not_found" && he.Code != "not_found") {
-			fail(w, err)
-			return
-		}
-	}
-	if info.Agent.Agent == nil {
-		writeJSON(w, 404, map[string]any{"error": "这个窗格里没有 agent", "code": "pane_agent_gone"})
-		return
-	}
-	tr := s.transcriptFor(id, id, info.Agent, map[string]*transcript{})
-	if tr == nil {
-		writeJSON(w, 404, map[string]any{"error": "这个 agent 没有会话记录"})
-		return
-	}
-	writeEarlier(w, tr.path, tr.format, queryOffset(r))
 }

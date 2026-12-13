@@ -18,7 +18,7 @@ Claude Code · Codex · Antigravity — 一个云端/内网 Hub，串联你的 M
 
 活多了就直接交给 **Collie** 主脑：它理解全局项目地图与各电脑模型剩余额度，把任务拆给合适的电脑并行执行，盯进度、处理卡点，并在任务完成、待确认提问或额度预警时通过飞书交互卡片第一时间通知你。
 
-> Collie 是一只边牧（Border Collie）：[herdr](https://herdr.dev) 负责跨平台终端守护，Collie 把分散在多台电脑上的 Agent 聚成一支井然有序的协作团队。
+> Collie 是一只边牧（Border Collie）：把分散在多台电脑上的 Agent（Codex / Antigravity / Pi）通过原生结构化协议聚成一支井然有序的协作团队。
 
 ---
 
@@ -76,7 +76,7 @@ powershell -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https
 
 启动后终端只打印访问地址。需要配对时运行 `collie pair` 获取临时二维码。
 
-如果云服务器无法访问模型服务，可在现有 `collie serve` 启动命令末尾加上 `-socket=`（保留等号，值留空），并重启 Hub。这会关闭 Hub 的本机 herdr 通道。把「运行 Collie 的电脑」设为已配对的节点，例如 Windows 电脑。可用节点都离线时，发给 Collie 的消息会排队，节点重新上线后继续处理。
+如果云服务器无法访问模型服务，可把「运行 Collie 的电脑」设为已配对的节点，例如 Windows 电脑。可用节点都离线时，发给 Collie 的消息会排队，节点重新上线后继续处理。
 
 ### 2. 接入你的 Mac / Windows / Linux 电脑（Node）
 
@@ -149,7 +149,6 @@ collie daemon <start|stop|restart|status> <hub|node> # 后台守护进程生命�
 | 参数 | 环境变量 | 默认值 | 说明 |
 |---|---|---|---|
 | `-addr` | `COLLIE_ADDR` | `0.0.0.0:7788` | Hub HTTP 监听地址 |
-| `-socket` | `HERDR_SOCKET_PATH` | Unix `~/.config/herdr/herdr.sock` / Win Named Pipe | 本机 herdr 通信地址 |
 | `-token` | `COLLIE_TOKEN` | 自动生成并持久化 | Hub 主访问令牌 |
 | `-url` | `COLLIE_URL` | 自动探测局域网地址 | 生成配对二维码、镜像下载与飞书深链的外部基础 URL |
 | — | `COLLIE_HOME` | `~/.collie` | 状态数据库、记忆与配置根目录 |
@@ -189,7 +188,7 @@ sh scripts/release.sh v0.2.52 --dry
 main.go                         入口与注入版本号
 internal/collie/
   server.go / hub.go / node.go  HTTP/SSE 路由、设备配对、yamux 加密隧道与跨机转发
-  herdr.go / fleet.go           herdr Unix Socket / Windows Named Pipe 客户端与多机聚合
+  fleet.go                      多机节点注册与隧道聚合
   super.go                      Super-Agent 核心状态机、事件循环与 `collie list` 全局视图
   super_router.go               Collie 主脑生命周期、唤醒/重启、休眠自动容灾漂移与无感回切
   super_dispatch.go             四级派活路由、配额健康度校验、Worker 启动与汇报接收

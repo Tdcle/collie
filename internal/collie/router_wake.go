@@ -1,11 +1,9 @@
 package collie
 
 import (
-	"context"
 	"database/sql"
 	"errors"
 	"fmt"
-	"log"
 	"time"
 )
 
@@ -86,95 +84,4 @@ func (sp *Super) wakeStatus(id string) (string, error) {
 	err := sp.db.QueryRow(`SELECT CASE WHEN status='cancelled' THEN 'ignored' ELSE coalesce(outcome,status) END
  FROM task_outbox LEFT JOIN router_wake_receipts USING(outbox_id) WHERE outbox_id=?`, id).Scan(&state)
 	return state, err
-}
-
-// A rejected pane must pass fresh discovery and native session confirmation.
-// Never paste into a shell or retry a prompt after an ambiguous response.
-func (sp *Super) promptRouter(ctx context.Context, pane, text string, list []*Trigger, hasWake bool) error {
-	h := sp.s.herdr
-	if err := h.unlockCodexPane(ctx, pane); err != nil {
-		return err
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if hasWake {
-		if err := sp.recordWake(list, "unknown"); err != nil {
-			return err
-		}
-	}
-	err := h.Call(ctx, "agent.prompt", map[string]any{"target": pane, "text": text}, nil)
-	var he *HerdrError
-	rejected := errors.As(err, &he) && (he.Code == "agent_not_found" || he.Code == "agent_not_ready" || he.Code == "agent_blocked" || he.Code == "not_found")
-	if rejected && (he.Code == "agent_not_found" || he.Code == "not_found") {
-		sp.mu.Lock()
-		sp.routerInvalidPane = pane
-		sp.mu.Unlock()
-	}
-	if !hasWake {
-		return err
-	}
-	var unsent *herdrUnsent
-	if rejected || errors.As(err, &unsent) {
-		if e := sp.recordWake(list, "retry"); e != nil {
-			log.Printf("release wake: %v", e)
-		}
-		return err
-	}
-	if err == nil {
-		// A read-only TUI can reject an RPC that herdr already acknowledged.
-		// Preserve the uncertain outcome without a second submission.
-		time.Sleep(180 * time.Millisecond)
-		if vis, e := h.Read(ctx, pane, "visible", "text", 0); e == nil && codexScreenLocked(vis.Text) {
-			err = errors.New("主脑窗格只读，唤醒回执待核")
-		}
-	}
-	if err == nil {
-		err = sp.recordWake(list, "delivered")
-	}
-	if err != nil {
-		sp.mu.Lock()
-		for _, t := range list {
-			if t.OutboxID != "" {
-				t.Status = "unknown"
-				t.Targets = nil
-				sp.markTriggerDirtyLocked(t.ID)
-			}
-		}
-		sp.wakeSubscribersLocked()
-		sp.mu.Unlock()
-	}
-	return err
-}
-
-func (sp *Super) routerReady(ctx context.Context, a liveAgent) bool {
-	if isRouterEnginePane(a.Pane) {
-		return true
-	}
-	sp.mu.Lock()
-	invalid := sp.routerInvalidPane
-	sp.mu.Unlock()
-	if invalid == "" {
-		return true
-	}
-	if a.Status != "idle" && a.Status != "done" {
-		return false
-	}
-	var info struct {
-		Agent Agent `json:"agent"`
-	}
-	if sp.s.herdr.Call(ctx, "agent.get", map[string]any{"target": a.Pane}, &info) != nil {
-		return false
-	}
-	got := observedAgent(info.Agent)
-	if got.Pane != a.Pane || got.Kind != a.Kind || deref(info.Agent.Name) != routerName || got.Session == "" || a.Session != "" && got.Session != a.Session || got.Status != "idle" && got.Status != "done" {
-		return false
-	}
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	if sp.routerInvalidPane != invalid {
-		return false
-	}
-	sp.routerInvalidPane = ""
-	return true
 }

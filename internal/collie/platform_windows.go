@@ -29,17 +29,6 @@ const (
 	statusBufferTooSmall            = 0xC0000023
 )
 
-func herdrPipePath(socket string) string {
-	if strings.HasPrefix(socket, `\\.\pipe\`) {
-		return socket
-	}
-	return `\\.\pipe\` + socket
-}
-
-func dialHerdrRaw(ctx context.Context, socket string) (net.Conn, error) {
-	return winio.DialPipeContext(ctx, herdrPipePath(socket))
-}
-
 func dialLocalSocket(ctx context.Context, sock string) (net.Conn, error) {
 	if strings.HasPrefix(sock, `\\.\pipe\`) {
 		return winio.DialPipeContext(ctx, sock)
@@ -558,8 +547,6 @@ func findBinPlatform(name, home string) string {
 	}
 	addDir(home, ".local", "bin")
 	addDir(roamingApp, "npm")
-	addDir(localApp, "Programs", "Herdr", "bin")
-	addDir(home, ".herdr", "packages", "standalone", "current")
 	addDir(localApp, "pnpm")
 	addDir(home, ".bun", "bin")
 	addDir(home, ".claude", "local")

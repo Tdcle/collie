@@ -74,7 +74,7 @@ func TestNotebookAggregation(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := newRuntimeFixture(t)
-	f.hub.herdr.local.Home = dir
+	f.hub.fleet.local.Home = dir
 	h := f.hub.Routes()
 	id := f.spawn(t, "author", "notebook-task")["attempt_id"].(string)
 	f.post(t, "report", map[string]any{"attempt_id": id, "text": "BLOCKED: draft", "artifacts": []ReportArtifact{

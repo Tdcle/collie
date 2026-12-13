@@ -7,8 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,9 +17,9 @@ import (
 	"time"
 )
 
-// Super is Collie's super-agent: one resident Router session (the herdr agent
-// named "collie") that talks to the human and dispatches work, plus isolated
-// Worker sessions (other herdr agents) that do it. Everything that reaches the
+// Super is Collie's super-agent: one resident Router session (named "collie")
+// that talks to the human and dispatches work, plus isolated Worker sessions
+// that do it via native structured EngineDrivers. Everything that reaches the
 // system is a Trigger in a durable inbox; Collie filters, routes, batches and
 // delivers triggers whenever the target session is free.
 type Super struct {
@@ -55,10 +53,9 @@ type Super struct {
 	deletedTimers []string
 	subs          map[chan struct{}]bool
 
-	routerInvalidPane   string
 	routerLaunching     bool
 	routerActiveMachine string             // machine ID hosting the active Router ("", "hub", or node ID)
-	routerEngine        *routerEngineState // active structured EngineDriver session when Settings.RouterEngine is on
+	routerEngine        *routerEngineState // active structured EngineDriver session for the Router
 	routerEngineSeq     uint64             // monotonic op/epoch sequence for routerEngine
 	rereadTrig          *Trigger // the pending "re-read ROUTER.md", if any
 	routerLaunchAt      time.Time
@@ -306,7 +303,7 @@ func (sp *Super) describeSessionTarget(id string) (title, kind, machineName, ref
 		return "主对话记录", "", "", ""
 	}
 	machineDisplay := func(mid string) string {
-		if sp.s == nil || sp.s.herdr == nil {
+		if sp.s == nil || sp.s.fleet == nil {
 			return mid
 		}
 		for _, m := range sp.s.allMachines() {
@@ -346,7 +343,7 @@ func (sp *Super) describeSessionTarget(id string) (title, kind, machineName, ref
 	if externalTarget(id) {
 		_, mid := split(id)
 		mName := machineDisplay(mid)
-		if sp.s.herdr != nil {
+		if sp.s.fleet != nil {
 			for _, e := range sp.s.collectAllExternal(false) {
 				if e.ID == id {
 					lbl := strings.TrimSpace(e.Title)
@@ -367,23 +364,6 @@ func (sp *Super) describeSessionTarget(id string) (title, kind, machineName, ref
 		mName := machineDisplay(mid)
 		if sm := metaSnap["p:"+id]; sm != nil && strings.TrimSpace(sm.Title) != "" {
 			return clip(strings.TrimSpace(sm.Title), 42), "", mName, "p:" + id
-		}
-		if sp.s.herdr != nil {
-			lctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-			st := sp.s.state(lctx)
-			cancel()
-			for _, a := range st.Agents {
-				if a.PaneID == id {
-					lbl := strings.TrimSpace(a.Topic)
-					if sm := findMeta(a.Kind, a.Machine, a.Session, "p:"+a.PaneID); sm != nil && strings.TrimSpace(sm.Title) != "" {
-						lbl = strings.TrimSpace(sm.Title)
-					}
-					if lbl == "" {
-						lbl = firstNonEmpty(a.WorkspaceLabel, a.Name)
-					}
-					return clip(lbl, 42), a.Kind, machineDisplay(a.Machine), "p:" + id
-				}
-			}
 		}
 		return "", "", mName, "p:" + id
 	}
@@ -697,144 +677,31 @@ func (sp *Super) liveSnapshot(ctx context.Context) (agentSnapshot, bool) {
 	if sp.s == nil {
 		return agentSnapshot{}, false
 	}
-	var snap agentSnapshot
-	haveHerdr := false
-	if sp.s.herdr != nil {
-		if agents, evidence, err := sp.s.herdr.AgentsWithEvidence(ctx); err == nil {
-			snap = sp.liveSnapshotFromList(agents, evidence)
-			haveHerdr = true
-		}
-	}
 	sp.mu.Lock()
 	engineOn := sp.routerEngineEnabledLocked()
 	hasEngine := sp.hasRouterEngineLocked()
-	if !haveHerdr && !engineOn && !hasEngine {
+	if !engineOn && !hasEngine {
 		sp.mu.Unlock()
 		return agentSnapshot{}, false
 	}
-	if snap.live == nil {
-		snap.live = map[string]liveAgent{}
-	}
-	if snap.present == nil {
-		snap.present = map[string]bool{}
-	}
-	if snap.answered == nil {
-		snap.answered = map[string]bool{}
+	snap := agentSnapshot{
+		live:     map[string]liveAgent{},
+		present:  map[string]bool{},
+		answered: map[string]bool{},
 	}
 	if hasEngine {
 		re := sp.routerEngine
 		if engineOn && re.Machine == routerMachineID(sp.st.Settings) && re.Kind == kinds[sp.st.Settings.RouterKind] {
 			snap.live[routerName] = re.liveView()
 			snap.answered[re.Machine] = true
-		} else {
-			delete(snap.live, routerName)
 		}
 	} else if engineOn {
-		delete(snap.live, routerName)
 		if sp.routerEngineTargetAvailableLocked() {
 			snap.answered[routerMachineID(sp.st.Settings)] = true
 		}
 	}
 	sp.mu.Unlock()
 	return snap, true
-}
-
-func (sp *Super) liveSnapshotFromList(agents []Agent, evidence agentListEvidence) agentSnapshot {
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	m := map[string]liveAgent{}
-	unnamed := map[string]Agent{}
-	count := map[string]int{}
-	for _, a := range agents {
-		count[a.PaneID]++
-	}
-	for _, a := range agents {
-		if a.PaneID == "" || count[a.PaneID] != 1 {
-			continue // conflicting observations cannot establish ownership
-		}
-		name := deref(a.Name)
-		w := sp.st.Workers[name]
-		if name == "" || (w != nil && evidence.inferred[a.PaneID]) {
-			unnamed[a.PaneID] = a
-			continue
-		}
-		if w != nil && machineOf(a.PaneID) != workerMachineID(w) {
-			continue
-		}
-		la := observedAgent(a)
-		if w != nil && w.AttemptID != "" && (w.LaunchPending || (w.PaneID != "" && w.PaneID != a.PaneID) || (w.Session != "" && la.Session != "" && w.Session != la.Session)) {
-			continue
-		}
-		if name == routerName {
-			// A shell is not a live router. Workers have separate shell checks.
-			if la.Kind == "" {
-				continue
-			}
-			if machineOf(la.Pane) != routerMachineID(sp.st.Settings) || la.Kind != kinds[sp.st.Settings.RouterKind] {
-				continue
-			}
-			if bad, _ := sp.s.isAgentUnusableForDispatch(machineOf(la.Pane), la.Kind); bad {
-				continue
-			}
-		}
-		m[name] = la
-	}
-	present := map[string]bool{}
-	owners := map[string]int{}
-	for _, w := range sp.st.Workers {
-		if !w.Ended && !w.Stopped {
-			owners[w.PaneID]++
-		}
-	}
-	for name, w := range sp.st.Workers {
-		if _, named := m[name]; named || w.Ended || w.Stopped {
-			continue
-		}
-		a, ok := unnamed[w.PaneID]
-		if !ok || owners[w.PaneID] != 1 || workerMachineID(w) != machineOf(a.PaneID) || (deref(a.Name) != "" && deref(a.Name) != name) {
-			continue
-		}
-		if la := observedAgent(a); matchesUnnamedWorker(w, a, la) {
-			if deref(a.Name) == name || (w.Session != "" && w.Session == la.Session) {
-				m[name] = la
-			} else {
-				present[name] = true
-			}
-		}
-	}
-	return agentSnapshot{live: m, present: present, answered: evidence.answered}
-}
-
-func matchesUnnamedWorker(w *Worker, a Agent, la liveAgent) bool {
-	if la.Kind == "" || canonicalSessionKind(w.Kind) != canonicalSessionKind(la.Kind) {
-		return false
-	}
-	if w.WorkspaceID != "" && a.WorkspaceID != "" && w.WorkspaceID != a.WorkspaceID {
-		return false
-	}
-	cwd := deref(a.Cwd)
-	if cwd != "" && w.Cwd != "" && !samePath(cwd, w.Cwd) {
-		return false
-	}
-	if la.Session != "" && w.Session != "" {
-		return la.Session == w.Session
-	}
-	// ConPTY may omit session IDs. Workspace and cwd corroborate a continuous
-	// observation, but cannot prove continuity once the pane has disappeared.
-	return w.missedSnapshots == 0 && w.WorkspaceID != "" && w.WorkspaceID == a.WorkspaceID && cwd != "" && samePath(w.Cwd, cwd)
-}
-
-func observedAgent(a Agent) liveAgent {
-	tTitle := strings.TrimSpace(a.TerminalTitle)
-	if idx := strings.Index(tTitle, " | "); idx > 0 {
-		tTitle = strings.TrimSpace(tTitle[:idx])
-	}
-	tTitle = strings.TrimSpace(liveBullet.ReplaceAllString(tTitle, ""))
-	la := liveAgent{Pane: a.PaneID, Status: a.AgentStatus, Ready: a.Ready, Kind: deref(a.Agent), Title: tTitle}
-	if a.Session != nil {
-		la.Session = sessionID(a.Session.Kind, a.Session.Value)
-	}
-	return la
 }
 
 // A worker waiting for its brief has no task progress yet. The separate live
@@ -849,9 +716,9 @@ func (w *Worker) observedStatus(raw string) string {
 	return raw
 }
 
-// Connectivity is known independently of agent.list, even on a relay-only Hub.
+// Connectivity is known independently of agent discovery, even on a relay-only Hub.
 func (sp *Super) reconcileWorkerConnections() {
-	if sp.s == nil || sp.s.herdr == nil {
+	if sp.s == nil || sp.s.fleet == nil {
 		return
 	}
 	sp.mu.Lock()
@@ -861,7 +728,7 @@ func (sp *Super) reconcileWorkerConnections() {
 		if machine == "" || w.Ended || w.Stopped || w.Hibernating {
 			continue
 		}
-		_, err := sp.s.herdr.machine(machine)
+		_, err := sp.s.fleet.machine(machine)
 		offline := err != nil
 		if offline == w.MachineOffline {
 			continue
@@ -895,33 +762,14 @@ func (sp *Super) tick(parent context.Context) {
 	sp.reconcileWorkerConnections()
 	sp.pollEngines(parent)
 	sp.pollRouterEngine(parent)
-	sp.reconcileLaunches(parent)
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
-	snapshotAt := time.Now()
 	snap, ok := sp.liveSnapshot(ctx)
 	if !ok {
-		return // herdr unavailable; keep everything queued
+		return
 	}
 	now := time.Now()
 	live := snap.live
-	if err := sp.pollApprovals(ctx, live); err != nil {
-		log.Printf("approval observation: %v", err)
-	}
-
-	type finished struct {
-		w           *Worker
-		blocked     bool
-		fromWaiting bool
-	}
-	type noAgentCheck struct {
-		w *Worker
-		a liveAgent
-	}
-	var fin []finished
-	var dead []*Worker
-	var reconcile []gcReconcile
-	var noAgentChecks []noAgentCheck
 	deliveries := map[string][]*Trigger{}
 
 	sp.mu.Lock()
@@ -934,215 +782,6 @@ func (sp *Super) tick(parent context.Context) {
 			t.advance(now)
 			sp.markTimerDirtyLocked(t.ID)
 			sp.ingestLocked("timer", t.Thread, t.ID, t.Text, "", t.Target, t.ID)
-		}
-	}
-	// 2. Worker lifecycle → triggers for the router.
-	for _, w := range sp.st.Workers {
-		if !w.usesWorkerPane() || w.Stopped || w.LaunchPending {
-			delete(live, w.Name)
-			continue
-		}
-		if w.Hibernating {
-			w.missedSnapshots = 0
-			if !sp.isWorkerGCClosingLocked(w.Name) && snap.answered[workerMachineID(w)] {
-				_, alive := live[w.Name]
-				reconcile = append(reconcile, gcReconcile{name: w.Name, alive: alive || snap.present[w.Name]})
-			}
-			continue
-		}
-		if w.Ended {
-			if a, ok := live[w.Name]; ok && w.Status == "gone" && w.PaneID != "" && a.Pane == w.PaneID {
-				w.Ended, w.Status = false, w.observedStatus(a.Status)
-				sp.markWorkerDirtyLocked(w.Name)
-				sp.ingestLocked("worker", w.Thread, w.Name, fmt.Sprintf("worker %s is back: herdr restored its pane (status %s).", w.Name, a.Status), "", "", w.Name)
-				sp.addEntryLocked("event", w.Thread, w.Name+" 回来了（herdr 恢复了它的窗格）", w.Name, "info")
-			}
-			continue
-		}
-		a, alive := live[w.Name]
-		if snap.present[w.Name] {
-			w.missedSnapshots = 0
-			delete(sp.noAgent, w.Name)
-			continue
-		}
-		if alive {
-			w.missedSnapshots = 0
-		}
-		if !alive || a.Kind == "" {
-			// A new remote pane can appear as a bare shell while its CLI loads.
-			// A snapshot taken before spawn cannot establish a subsequent exit.
-			if snapshotAt.Before(w.CreatedAt) || (w.FirstTurn == "queued" &&
-				(w.PaneID == "" || now.Sub(w.CreatedAt) < 45*time.Second)) {
-				continue
-			}
-		}
-		if !alive {
-			if sp.isWorkerGCClosingLocked(w.Name) || !snap.answered[workerMachineID(w)] {
-				continue
-			}
-			if w.Status != "starting" && w.Status != "failed" {
-				w.missedSnapshots++
-				if w.missedSnapshots < 3 {
-					continue
-				}
-				w.missedSnapshots = 0
-				sp.cancelWorkerRetryLocked(w.Name)
-				delete(sp.noAgent, w.Name)
-				delete(sp.workerAskedAt, w.Name)
-				if err := sp.terminateWorkerLocked(w); err != nil {
-					log.Printf("terminate missing worker: %v", err)
-					continue
-				}
-				w.Ended, w.Status = true, "gone"
-				sp.markWorkerDirtyLocked(w.Name)
-				for _, t := range sp.st.Triggers {
-					if t.Status == "queued" && len(t.Targets) == 1 && t.Targets[0] == w.Name && t.Source == "system" {
-						t.Status = "ignored"
-						sp.markTriggerDirtyLocked(t.ID)
-					}
-				}
-				// Its old pane/workspace IDs may already belong to another user.
-				sp.ingestLocked("worker", w.Thread, w.Name, fmt.Sprintf("worker %s exited (its herdr pane is gone).", w.Name), "", "", w.Name)
-				sp.addEntryLocked("event", w.Thread, w.Name+" 已退出", w.Name, "info")
-			}
-			continue
-		}
-		if a.Kind == "" {
-			since, seen := sp.noAgent[w.Name]
-			if !seen {
-				sp.noAgent[w.Name], since = now, now
-			}
-			if w.Status != "starting" && now.Sub(since) > 5*time.Second && now.Sub(w.CreatedAt) > 6*time.Second {
-				noAgentChecks = append(noAgentChecks, noAgentCheck{w: w, a: a})
-			}
-			continue
-		}
-		delete(sp.noAgent, w.Name)
-		if a.Session != "" && a.Session != w.Session {
-			if w.AttemptID != "" && w.PaneID == a.Pane {
-				if _, err := sp.db.Exec("UPDATE task_attempts SET native_session_id=? WHERE attempt_id=? AND pane_id=? AND native_session_id=''", a.Session, w.AttemptID, a.Pane); err != nil {
-					log.Printf("record native session: %v", err)
-					continue
-				}
-			}
-			w.Session = a.Session
-			sp.markWorkerDirtyLocked(w.Name)
-			if sp.s != nil && (w.SpawnedFresh || w.CreatedBy == "" || w.CreatedBy == routerName || w.CreatedBy == "collie") {
-				wKind, wMach, wSess, wPane := w.Kind, w.Machine, a.Session, w.PaneID
-				go sp.s.markCollieWorkerSession(wKind, wMach, wSess, prefixKey("p:", wPane))
-			}
-		}
-		// Keep retrying workers shielded until their scheduled retry prompt is sent and settles.
-		if w.Status == "retrying" {
-			if a.Status == "working" {
-				w.Status = "working"
-				w.IdleSince = nil
-				sp.markWorkerDirtyLocked(w.Name)
-				sp.wakeSubscribersLocked()
-			} else if a.Status == "blocked" {
-				sp.cancelWorkerRetryLocked(w.Name)
-				w.Status = "blocked"
-				w.PaneID = a.Pane
-				sp.markWorkerDirtyLocked(w.Name)
-				sp.wakeSubscribersLocked()
-				fin = append(fin, finished{w: w, blocked: true})
-			} else if sent := sp.workerRetrySentAt[w.Name]; !sent.IsZero() && (a.Status == "done" || a.Status == "idle") && now.Sub(sent) >= 2*time.Second {
-				delete(sp.workerRetrySentAt, w.Name)
-				delete(sp.workerAskedAt, w.Name)
-				fin = append(fin, finished{w: w})
-			}
-			continue
-		}
-		// Keep explicit error workers parked until a new working/blocked turn starts.
-		if w.Status == "error" {
-			if a.Status == "working" {
-				w.Status = "working"
-				w.LastError = ""
-				w.RetryCount = 0
-				w.IdleSince = nil
-				sp.markWorkerDirtyLocked(w.Name)
-				sp.wakeSubscribersLocked()
-			} else if a.Status == "blocked" {
-				w.Status = "blocked"
-				w.PaneID = a.Pane
-				sp.markWorkerDirtyLocked(w.Name)
-				sp.wakeSubscribersLocked()
-				fin = append(fin, finished{w: w, blocked: true})
-			}
-			continue
-		}
-		// A new pane can alternate between working and done while drawing its
-		// welcome screen. Keep delivery on raw readiness, but publish completion
-		// only once the dispatched brief has a result.
-		if w.FirstTurn == "reported" && (a.Status == "idle" || a.Status == "done") {
-			w.FirstTurn, w.Status = "", a.Status
-			t := now
-			w.IdleSince = &t
-			delete(sp.workerAskedAt, w.Name)
-			sp.markWorkerDirtyLocked(w.Name)
-			sp.wakeSubscribersLocked()
-			continue
-		}
-		if w.FirstTurn == "delivered" && (a.Status == "done" || a.Status == "idle") {
-			if w.PaneID != a.Pane || w.Status != "waiting" {
-				w.PaneID, w.Status = a.Pane, "waiting"
-				sp.markWorkerDirtyLocked(w.Name)
-				sp.wakeSubscribersLocked()
-			}
-			fin = append(fin, finished{w: w})
-			continue
-		}
-		a.Status = w.observedStatus(a.Status)
-		prev := w.Status
-		asked := sp.workerAskedAt[w.Name]
-		// Waiting workers with background tasks/timers are rechecked periodically
-		// until background work clears silently or a new working/blocked turn begins.
-		if prev == "waiting" && (a.Status == "done" || a.Status == "idle") {
-			lastChk := sp.workerBgCheckAt[w.Name]
-			if lastChk.IsZero() || now.Sub(lastChk) >= sp.bgRecheckInterval() {
-				sp.initWorkerRetryMapsLocked()
-				sp.workerBgCheckAt[w.Name] = now
-				fin = append(fin, finished{w: w, fromWaiting: true})
-			}
-			continue
-		}
-		if a.Status != prev {
-			w.Status = a.Status
-			w.PaneID = a.Pane
-			if a.Status == "working" {
-				w.IdleSince = nil
-				sp.touchWorkerActivityLocked(w.Name, now, true)
-			}
-			sp.markWorkerDirtyLocked(w.Name)
-			sp.wakeSubscribersLocked()
-			switch {
-			case a.Status == "blocked":
-				fin = append(fin, finished{w: w, blocked: true})
-			case (prev == "working" || prev == "waiting") && (a.Status == "done" || a.Status == "idle"):
-				delete(sp.workerAskedAt, w.Name)
-				if now.Sub(w.ReportAt) > 90*time.Second {
-					fin = append(fin, finished{w: w})
-				} else {
-					t := now
-					w.IdleSince = &t
-				}
-			case !asked.IsZero() && (a.Status == "done" || a.Status == "idle"):
-				delete(sp.workerAskedAt, w.Name)
-				if now.Sub(w.ReportAt) > 90*time.Second {
-					fin = append(fin, finished{w: w})
-				} else {
-					t := now
-					w.IdleSince = &t
-				}
-			}
-		} else if !asked.IsZero() && (a.Status == "done" || a.Status == "idle") && now.Sub(asked) >= 5*time.Second {
-			delete(sp.workerAskedAt, w.Name)
-			if now.Sub(w.ReportAt) > 90*time.Second {
-				fin = append(fin, finished{w: w})
-			} else {
-				t := now
-				w.IdleSince = &t
-			}
 		}
 	}
 	if err := sp.projectOutboxLocked(); err != nil {
@@ -1244,48 +883,6 @@ func (sp *Super) tick(parent context.Context) {
 	}
 	sp.mu.Unlock()
 
-	for _, r := range reconcile {
-		sp.reconcileHibernatingWorker(ctx, r.name, r.alive, now)
-	}
-	for _, nc := range noAgentChecks {
-		if alive, why := sp.s.checkPaneLiveness(ctx, nc.a.Pane, nc.w.Kind, nc.w.Session, nc.w.Cwd, nc.a.Title, now.Add(-60*time.Second)); alive {
-			log.Printf("worker %s: kept alive across transient no-agent frame (%s)", nc.w.Name, why)
-			sp.mu.Lock()
-			delete(sp.noAgent, nc.w.Name)
-			sp.mu.Unlock()
-			continue
-		}
-		sp.mu.Lock()
-		w := nc.w
-		if !w.Ended && sp.st.Workers[w.Name] == w {
-			sp.cancelWorkerRetryLocked(w.Name)
-			delete(sp.noAgent, w.Name)
-			delete(sp.workerAskedAt, w.Name)
-			if err := sp.terminateWorkerLocked(w); err != nil {
-				log.Printf("terminate failed worker: %v", err)
-				sp.mu.Unlock()
-				continue
-			}
-			w.Ended, w.Status, w.PaneID = true, "failed", nc.a.Pane
-			sp.markWorkerDirtyLocked(w.Name)
-			for _, t := range sp.st.Triggers {
-				if t.Status == "queued" && len(t.Targets) == 1 && t.Targets[0] == w.Name {
-					t.Status = "ignored"
-					sp.markTriggerDirtyLocked(t.ID)
-				}
-			}
-			dead = append(dead, w)
-			sp.wakeSubscribersLocked()
-		}
-		sp.mu.Unlock()
-	}
-	for _, f := range fin {
-		sp.workerSettled(ctx, f.w, f.blocked, f.fromWaiting)
-	}
-	for _, w := range dead {
-		sp.workerDead(ctx, w)
-	}
-
 	// 4. Deliver batches to free sessions (deliver human router messages first so
 	// slow remote worker RPCs never add latency ahead of chat:main replies).
 	targets := make([]string, 0, len(deliveries))
@@ -1308,7 +905,6 @@ func (sp *Super) tick(parent context.Context) {
 		sp.mu.Lock()
 		wk := sp.st.Workers[target]
 		engine := wk != nil && structuredDriver(wk.Driver)
-		workerPane := wk != nil && wk.usesWorkerPane() && !wk.Ended && !wk.Stopped
 		sp.mu.Unlock()
 		if engine {
 			continue
@@ -1318,7 +914,7 @@ func (sp *Super) tick(parent context.Context) {
 			continue
 		}
 		a, alive := live[target]
-		if !alive || (target != routerName && !workerPane) {
+		if !alive || target != routerName {
 			if target == routerName {
 				if slices.ContainsFunc(list, func(t *Trigger) bool { return t.OutboxID != "" }) && len(sp.pendingWakes(list)) == 0 {
 					continue
@@ -1337,30 +933,7 @@ func (sp *Super) tick(parent context.Context) {
 		if a.Kind == "" {
 			continue
 		}
-		if target == routerName && a.Status == "blocked" {
-			sp.trustOwnDir(ctx, a.Pane)
-		}
-		sp.mu.Lock()
-		recentlyAnswered := !sp.lastAnswer[a.Pane].IsZero() && now.Sub(sp.lastAnswer[a.Pane]) < 2*time.Second
-		sp.mu.Unlock()
-		if (a.Status == "blocked" && !recentlyAnswered) || a.Status == "starting" || (!a.Ready && a.Status == "unknown") {
-			continue
-		}
-		sp.mu.Lock()
-		awaitFirstIdle := (target == routerName && sp.routerFresh) || (target != routerName && sp.workerAskedAt[target].IsZero())
-		sp.mu.Unlock()
-		if awaitFirstIdle && a.Status != "idle" && a.Status != "done" {
-			continue
-		}
-		if a.Status == "working" && target == routerName {
-			if isRouterEnginePane(a.Pane) {
-				continue
-			}
-			if list = fromHuman(list); len(list) == 0 {
-				continue
-			}
-		}
-		if target == routerName && !sp.routerReady(ctx, a) {
+		if a.Status == "blocked" || a.Status == "starting" || a.Status == "working" || (!a.Ready && a.Status == "unknown") {
 			continue
 		}
 		sp.deliver(ctx, target, a.Pane, list, a.Session)
@@ -1372,10 +945,9 @@ func (sp *Super) tick(parent context.Context) {
 	sp.checkHandover(ctx, live, len(deliveries[routerName]) > 0)
 	sp.checkDream(ctx, live, len(deliveries[routerName]) > 0)
 
-	// 5. Standalone session notifications, low-quota alerts & idle worker GC.
+	// 5. Standalone session notifications & low-quota alerts.
 	sp.watchStandaloneSessions(ctx)
 	sp.checkQuotaAlerts(ctx)
-	sp.maybeRunWorkerGC(parent, live, snap.answered, now)
 }
 
 func fromHuman(list []*Trigger) []*Trigger {
@@ -1658,22 +1230,12 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 	firstAttempt := firstBrief && contextWorker.AttemptID != ""
 	if structuredDriver(contextWorker.Driver) {
 		err = sp.engineSend(ctx, contextWorker, packetKey, list[0].ID, b.String(), firstAttempt)
-	} else if firstAttempt {
-		if pane != contextWorker.PaneID {
-			return
-		}
-		err = sp.deliverBrief(ctx, contextWorker, b.String())
 	} else if target == routerName {
-		if isRouterEnginePane(pane) {
-			err = sp.sendRouterEngine(ctx, b.String(), list, routerWake)
-		} else {
-			err = sp.promptRouter(ctx, pane, b.String(), list, routerWake)
-		}
+		err = sp.sendRouterEngine(ctx, b.String(), list, routerWake)
 	} else {
-		err = sp.s.herdr.Prompt(ctx, pane, b.String())
+		return
 	}
-	var he *HerdrError
-	if err != nil && (errors.Is(err, errRouterEngineBusy) || (errors.As(err, &he) && (he.Code == "agent_blocked" || he.Code == "agent_not_ready"))) {
+	if err != nil && errors.Is(err, errRouterEngineBusy) {
 		return
 	}
 	sp.mu.Lock()
@@ -1769,300 +1331,11 @@ func indent(s, p string) string {
 	return p + strings.ReplaceAll(s, "\n", "\n"+p)
 }
 
-func (sp *Super) workerDead(ctx context.Context, w *Worker) {
-	tail := ""
-	if w.PaneID != "" {
-		if res, err := sp.s.herdr.Read(ctx, w.PaneID, "recent_unwrapped", "text", 40); err == nil {
-			var keep []string
-			for _, l := range strings.Split(res.Text, "\n") {
-				if l = strings.TrimRight(l, " \r"); strings.TrimSpace(l) != "" {
-					keep = append(keep, l)
-				}
-			}
-			if len(keep) > 12 {
-				keep = keep[len(keep)-12:]
-			}
-			tail = strings.Join(keep, "\n")
-		}
-	}
-	if w.WorkspaceID != "" {
-		_ = sp.s.herdr.Call(ctx, "workspace.close", map[string]any{"workspace_id": w.WorkspaceID}, nil)
-	}
-	why := deathReason(tail)
-	if len([]rune(why)) > 200 {
-		why = string([]rune(why)[:200]) + "…"
-	}
-	log.Printf("worker %s: no agent in its pane %s (status=%s); why=%q", w.Name, w.PaneID, w.Status, why)
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	w.Status = "failed"
-	sp.st.recordWorkerStart(w, "failed", firstNonEmpty(why, firstLine(tail)))
-	if why != "" {
-		w.Note = why
-	}
-	sp.markWorkerDirtyLocked(w.Name)
-	sp.markKVDirtyLocked("worker_starts")
-	sp.ingestLocked("worker", w.Thread, w.Name, fmt.Sprintf(
-		"worker %s failed: %s isn't running in its pane (it never started, or exited early). Last lines on its screen:\n%s\nFix the cause (pass `--arg` flags to `collie spawn`, switch to another agent on that computer, or use `collie exec --machine %s` if no agent CLI on that computer can start) or tell the human.",
-		w.Name, w.Kind, tail, firstNonEmpty(w.Machine, "hub")), "", "", w.Name)
-	msg := w.Name + " 的 " + w.Kind + " 没有跑起来（或异常退出）"
-	if why != "" {
-		msg += "：" + why
-	}
-	sp.addEntryLocked("event", w.Thread, msg, w.Name, "error")
-}
-
 func firstNonEmpty(a, b string) string {
 	if a != "" {
 		return a
 	}
 	return b
-}
-
-func deathReason(screen string) string {
-	lines := diagnosticLines(screen)
-	var loose string
-	for i, l := range lines {
-		t := strings.TrimSpace(l)
-		if shellProfileNoise.MatchString(t) {
-			continue
-		}
-		low := strings.ToLower(t)
-		if strings.Contains(low, "error:") || strings.HasPrefix(low, "error ") || strings.HasPrefix(low, "fatal") || strings.Contains(low, "panic:") ||
-			strings.Contains(low, "command not found") || strings.Contains(low, "no such file") || strings.Contains(low, "not recognized as") {
-			if i+1 < len(lines) {
-				next := strings.TrimSpace(lines[i+1])
-				nlow := strings.ToLower(next)
-				if next != "" && !strings.HasPrefix(nlow, "at ") && !strings.HasPrefix(nlow, "ps ") &&
-					!strings.HasPrefix(nlow, "(base)") && !strings.HasPrefix(nlow, "node.js ") &&
-					!strings.HasSuffix(next, ">") && !strings.HasSuffix(next, "$") && len(next) < 80 {
-					return t + " " + next
-				}
-			}
-			return t
-		}
-		if loose == "" && strings.Contains(low, "error") {
-			loose = t
-		}
-	}
-	return loose
-}
-
-func (sp *Super) workerSettled(ctx context.Context, w *Worker, blocked, fromWaiting bool) {
-	sp.mu.Lock()
-	snapshot := *w
-	sp.mu.Unlock()
-	if !blocked && snapshot.FirstTurn == "reported" {
-		return
-	}
-	first := !blocked && snapshot.FirstTurn == "delivered"
-	if blocked && sp.answerTrust(ctx, snapshot.PaneID, snapshot.Cwd) {
-		log.Printf("worker %s: trusted its folder %s", w.Name, w.Cwd)
-		return
-	}
-	var summary string
-	if first {
-		summary = sp.firstWorkerReply(ctx, &snapshot)
-	} else {
-		summary = sp.lastAssistant(ctx, &snapshot)
-	}
-	var apiErr workerAPIError
-	if !blocked {
-		apiErr = sp.detectWorkerAPIError(ctx, &snapshot, summary)
-	}
-	var bgWaiting bool
-	if !blocked && apiErr.Message == "" && snapshot.PaneID != "" && sp.s != nil && sp.s.herdr != nil {
-		if rr, err := sp.s.herdr.Read(ctx, snapshot.PaneID, "detection", "text", 0); err == nil && hasBackground(rr.Text) {
-			bgWaiting = true
-		}
-	}
-	var choices string
-	if blocked && snapshot.PaneID != "" {
-		choices = sp.choicesText(ctx, snapshot.PaneID)
-	}
-
-	sp.requestMu.Lock()
-	defer sp.requestMu.Unlock()
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	if w.Ended || sp.st.Workers[w.Name] != w || (first && w.FirstTurn != "delivered") {
-		return
-	}
-	if blocked {
-		if w.AttemptID != "" && w.ApprovalID != "" {
-			return
-		}
-		sp.cancelWorkerRetryLocked(w.Name)
-		if w.FirstTurn != "" {
-			sp.st.recordWorkerStart(w, "blocked", "")
-			sp.markKVDirtyLocked("worker_starts")
-		}
-		sp.markWorkerDirtyLocked(w.Name)
-		sp.ingestLocked("worker", w.Thread, w.Name,
-			fmt.Sprintf("worker %s is BLOCKED on a dialog in its terminal (the human also sees it as a card in chat). Screen:\n%s%s\nIf the answer follows from what the human asked, or is routine, answer it yourself: `collie answer %s <choice>`. Leave it to the human only when it is theirs to decide (see ROUTER.md).", w.Name, summary, choices, w.Name), "", "", w.Name)
-		sp.addEntryLocked("event", w.Thread, w.Name+" 等你确认", w.Name, "blocked")
-		return
-	}
-	if apiErr.Message != "" {
-		if first {
-			w.FirstTurn = ""
-			delete(sp.workerAskedAt, w.Name)
-		}
-		waits := sp.retryWaits()
-		if apiErr.Retryable && w.RetryCount < len(waits) {
-			wait := waits[w.RetryCount]
-			w.RetryCount++
-			w.Status = "retrying"
-			w.LastError = apiErr.Message
-			w.IdleSince = nil
-			log.Printf("worker %s: transient API error (%d/%d), auto-retrying in %s: %s", w.Name, w.RetryCount, len(waits), wait, apiErr.Message)
-			sp.scheduleWorkerRetryLocked(w.Name, wait, apiErr.Message)
-			sp.markWorkerDirtyLocked(w.Name)
-			sp.wakeSubscribersLocked()
-			return
-		}
-		sp.failWorkerAPIErrorLocked(w, apiErr.Message, summary, w.RetryCount)
-		return
-	}
-	if bgWaiting {
-		sp.initWorkerRetryMapsLocked()
-		w.Status = "waiting"
-		w.IdleSince = nil
-		sp.workerBgCheckAt[w.Name] = time.Now()
-		sp.markWorkerDirtyLocked(w.Name)
-		sp.wakeSubscribersLocked()
-		return
-	}
-	if fromWaiting {
-		delete(sp.workerBgCheckAt, w.Name)
-		if time.Since(w.ReportAt) <= 90*time.Second {
-			w.Status = "done"
-			now := time.Now()
-			w.IdleSince = &now
-			sp.markWorkerDirtyLocked(w.Name)
-			sp.wakeSubscribersLocked()
-			return
-		}
-	}
-	if first {
-		if summary == "" {
-			return
-		}
-		w.FirstTurn, w.Status = "", "done"
-		delete(sp.workerAskedAt, w.Name)
-		sp.st.recordWorkerStart(w, "replied", "")
-		sp.markKVDirtyLocked("worker_starts")
-	} else {
-		w.Status = "done"
-	}
-	now := time.Now()
-	w.IdleSince = &now
-	w.LastError = ""
-	w.RetryCount = 0
-	sp.markWorkerDirtyLocked(w.Name)
-	sp.cancelWorkerRetryLocked(w.Name)
-	if w.AttemptID != "" && summary != "" {
-		a, err := sp.ledger.GetAttempt(w.AttemptID)
-		if err == nil {
-			_, err = sp.recordReportLocked(a, summary, "native-"+hashToken(summary))
-		}
-		if err != nil {
-			log.Printf("native worker report: %v", err)
-		}
-		return
-	}
-	sp.ingestLocked("worker", w.Thread, w.Name,
-		fmt.Sprintf("worker %s finished a turn. Last message:\n%s", w.Name, summary), "", "", w.Name)
-	sp.addEntryLocked("event", w.Thread, w.Name+" 完成了一轮", w.Name, "done")
-}
-
-// Ask the pane owner for a final transcript message belonging to this dispatch.
-func (sp *Super) firstWorkerReply(ctx context.Context, w *Worker) string {
-	brief := w.briefHeader()
-	pane, machine := split(w.PaneID)
-	if machine == "" {
-		return sp.s.workerReply(ctx, pane, brief, sp.transcripts)
-	}
-	c, err := sp.s.herdr.Client(machine)
-	if err != nil {
-		return ""
-	}
-	req, _ := http.NewRequestWithContext(ctx, "GET", "http://node/api/panes/"+url.PathEscape(pane)+"/last?worker_brief="+url.QueryEscape(brief), nil)
-	resp, err := c.Do(req)
-	if err != nil {
-		return ""
-	}
-	defer resp.Body.Close()
-	var out struct {
-		Reply *string `json:"worker_reply"`
-		User  string  `json:"user"`
-		Text  string  `json:"text"`
-	}
-	if json.NewDecoder(resp.Body).Decode(&out) != nil {
-		return ""
-	}
-	if out.Reply != nil {
-		return *out.Reply
-	}
-	// Older nodes return a user/reply pair or a bare screen. Confirm the
-	// phase using their existing transcript endpoint before accepting a pair.
-	if firstLine(out.User) != brief || w.Session == "" || out.Text == "" {
-		return ""
-	}
-	query := url.Values{"kind": {w.Kind}, "session": {w.Session}, "cwd": {w.Cwd}}
-	req, _ = http.NewRequestWithContext(ctx, "GET", "http://node/api/transcript?"+query.Encode(), nil)
-	legacy, err := c.Do(req)
-	if err != nil {
-		return ""
-	}
-	defer legacy.Body.Close()
-	var page struct {
-		Messages []*Message `json:"messages"`
-	}
-	if json.NewDecoder(legacy.Body).Decode(&page) == nil && len(page.Messages) > 0 {
-		last := page.Messages[len(page.Messages)-1]
-		if last.Text == out.Text {
-			return last.finalReply()
-		}
-	}
-	return ""
-}
-
-func (sp *Super) lastAssistant(ctx context.Context, w *Worker) string {
-	if pane, machine := split(w.PaneID); machine != "" {
-		if c, err := sp.s.herdr.Client(machine); err == nil {
-			req, _ := http.NewRequestWithContext(ctx, "GET", "http://node/api/panes/"+url.PathEscape(pane)+"/last", nil)
-			if resp, err := c.Do(req); err == nil {
-				var out struct {
-					Text string `json:"text"`
-				}
-				json.NewDecoder(resp.Body).Decode(&out)
-				resp.Body.Close()
-				if out.Text != "" {
-					return clip(out.Text, 1200)
-				}
-			}
-		}
-	} else if w.PaneID != "" {
-		var info struct {
-			Agent agentDetail `json:"agent"`
-		}
-		if sp.s.herdr.Call(ctx, "agent.get", map[string]any{"target": w.Name}, &info) == nil {
-			if tr := sp.s.transcriptFor(w.Name, w.PaneID, info.Agent, sp.transcripts); tr != nil {
-				tr.update()
-				msgs := tr.view()
-				for i := len(msgs) - 1; i >= 0; i-- {
-					if msgs[i].Kind == "assistant" {
-						return clip(msgs[i].Text, 1200)
-					}
-				}
-			}
-		}
-		if res, err := sp.s.herdr.Read(ctx, w.PaneID, "detection", "text", 0); err == nil {
-			return tailLines(res.Text, 14)
-		}
-	}
-	return "(no output captured)"
 }
 
 // ---------------------------------------------------------------- recall
@@ -2116,10 +1389,6 @@ func (sp *Super) Show(id string) (string, bool) {
 			b.WriteString(sp.showEngine(*w))
 			return b.String(), true
 		}
-		if w.historicalPTY {
-			return b.String(), true
-		}
-		fmt.Fprintf(&b, "\nterminal: herdr agent read %s --source recent-unwrapped --lines 80\n", w.Name)
 		return b.String(), true
 	}
 	return "", false
@@ -2150,7 +1419,7 @@ func (sp *Super) list(opts listOptions) string {
 		return nil
 	}
 	var st PaneState
-	if opts.details && sp.s != nil && sp.s.herdr != nil {
+	if opts.details && sp.s != nil && sp.s.fleet != nil {
 		lctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		st = sp.s.state(lctx)
 		cancel()

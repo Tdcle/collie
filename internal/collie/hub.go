@@ -58,9 +58,6 @@ func (s *Server) routed(h http.HandlerFunc) http.HandlerFunc {
 			writeJSON(w, 400, map[string]any{"error": "unknown agent kind"})
 			return
 		}
-		if s.handleApprovalInput(w, r) {
-			return
-		}
 		var body []byte
 		var agentProjectID string
 		var extSentID string
@@ -130,7 +127,7 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, machine, path s
 }
 
 func (s *Server) forwardWithProject(w http.ResponseWriter, r *http.Request, machine, path string, body []byte, agentProjectID string) {
-	client, err := s.herdr.Client(machine)
+	client, err := s.fleet.Client(machine)
 	if err != nil {
 		writeJSON(w, 503, map[string]any{"error": "这台电脑现在不在线（" + machine + "）"})
 		return
@@ -174,15 +171,6 @@ func (s *Server) forwardWithProject(w http.ResponseWriter, r *http.Request, mach
 			resp.Body.Close()
 			if err != nil {
 				return err
-			}
-			b = suffixIDs(b, machine)
-			if agentProjectID != "" && (resp.StatusCode == 200 || resp.StatusCode == 202) {
-				var launched struct {
-					PaneID string `json:"pane_id"`
-				}
-				if json.Unmarshal(b, &launched) == nil && launched.PaneID != "" {
-					s.bindPaneProject(launched.PaneID, agentProjectID)
-				}
 			}
 			resp.Body = io.NopCloser(bytes.NewReader(b))
 			resp.ContentLength = int64(len(b))
@@ -691,7 +679,6 @@ func (s *Server) hubRoutes(mux *http.ServeMux) {
 	api("POST /api/sessions/archive", s.archiveSession)
 	api("POST /api/sessions/delete", s.deleteSession)
 	api("POST /api/sessions/project", s.assignSessionProject)
-	api("POST /api/sessions/model", s.switchSessionModel)
 	api("GET /api/projects", s.listProjects)
 	api("POST /api/projects", s.createProject)
 	api("POST /api/projects/sync", s.syncProjectsHandler)
@@ -804,8 +791,8 @@ func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 401, map[string]any{"error": err.Error()})
 		return
 	}
-	if rebound && d.Kind == "machine" && s.herdr != nil {
-		s.herdr.detach(d.ID, nil)
+	if rebound && d.Kind == "machine" && s.fleet != nil {
+		s.fleet.detach(d.ID, nil)
 	}
 
 	if d.Kind == "browser" && !body.WantToken {
@@ -841,7 +828,7 @@ func (s *Server) qr(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) listDevices(w http.ResponseWriter, r *http.Request) {
 	machines := map[string]Machine{}
-	for _, m := range s.herdr.Machines() {
+	for _, m := range s.fleet.Machines() {
 		machines[m.ID] = m
 	}
 	type view struct {
@@ -865,11 +852,11 @@ func (s *Server) listDevices(w http.ResponseWriter, r *http.Request) {
 		v.Current = me != nil && me.ID == d.ID
 		out = append(out, v)
 	}
-	local := s.herdr.Machines()[0]
-	_, herdrErr := s.herdr.local.conn.call(r.Context(), "workspace.list", nil)
+	local := s.fleet.Machines()[0]
+	localAgentList := localAgents(local.Home, true)
 	writeJSON(w, 200, map[string]any{
 		"devices":   out,
-		"hub":       map[string]any{"name": local.Name, "os": runtime.GOOS + "/" + runtime.GOARCH, "home": local.Home, "herdr": herdrErr == nil, "version": version, "agents": localAgents(local.Home, true)},
+		"hub":       map[string]any{"name": local.Name, "os": runtime.GOOS + "/" + runtime.GOARCH, "home": local.Home, "version": version, "agents": localAgentList, "engine_caps": local.EngineCaps},
 		"addresses": s.addresses(r),
 		"latest":    latestVersion(true),
 	})
@@ -896,7 +883,7 @@ func (s *Server) renameDevice(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 503, map[string]string{"error": errDeviceStore.Error()})
 			return
 		}
-		s.herdr.RenameMachine("hub", name)
+		s.fleet.RenameMachine("hub", name)
 		writeJSON(w, 200, map[string]any{"ok": true, "name": name})
 		return
 	}
@@ -910,7 +897,7 @@ func (s *Server) renameDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if d.Kind == "machine" {
-		s.herdr.RenameMachine(d.ID, name)
+		s.fleet.RenameMachine(d.ID, name)
 	}
 
 	writeJSON(w, 200, map[string]any{"ok": true, "name": name})
@@ -920,7 +907,7 @@ func (s *Server) deleteDevice(w http.ResponseWriter, r *http.Request) {
 	d, err := s.auths.remove(r.PathValue("id"))
 	if err != nil {
 		if d.Kind == "machine" {
-			s.herdr.detach(d.ID, nil)
+			s.fleet.detach(d.ID, nil)
 		}
 		writeJSON(w, 503, map[string]string{"error": err.Error()})
 		return
@@ -937,8 +924,8 @@ func (s *Server) deleteDevice(w http.ResponseWriter, r *http.Request) {
 }
 
 // nodeConnect upgrades a computer's connection into a multiplexed tunnel.
-// The hub opens streams on it: "herdr" reaches that computer's herdr socket,
-// "http" its node API (chat, screens, directories, launching).
+// The hub opens "http" streams on it for that computer's node API (engines,
+// transcripts, directories, quotas).
 func (s *Server) nodeConnect(w http.ResponseWriter, r *http.Request) {
 	_, d := s.identity(r)
 	if d == nil || d.Kind != "machine" {
@@ -979,7 +966,6 @@ func (s *Server) nodeConnect(w http.ResponseWriter, r *http.Request) {
 		EngineCaps:      strings.Fields(r.Header.Get("X-Collie-Engine-Caps")),
 		attemptReceipts: r.Header.Get("X-Collie-Attempt-Receipts") == "1",
 		sendReceipts:    r.Header.Get("X-Collie-Send-Receipts") == "1",
-		conn:            &herdrConn{dial: streamDialer(open, "herdr")},
 		client: &http.Client{Transport: &http.Transport{
 			DialContext:         func(ctx context.Context, _, _ string) (net.Conn, error) { return httpDial(ctx) },
 			MaxIdleConnsPerHost: 8, IdleConnTimeout: 60 * time.Second, ResponseHeaderTimeout: 0,
@@ -996,9 +982,9 @@ func (s *Server) nodeConnect(w http.ResponseWriter, r *http.Request) {
 	if s.auths != nil {
 		s.auths.noteMachineMeta(d.ID, m.OS, m.Home, strings.TrimSpace(r.Header.Get("X-Collie-Hostname")))
 	}
-	s.herdr.attach(m)
+	s.fleet.attach(m)
 	if _, current := s.identity(r); current == nil || current.Hash != d.Hash {
-		s.herdr.detach(m.ID, m)
+		s.fleet.detach(m.ID, m)
 		sess.Close()
 		return
 	}
@@ -1007,7 +993,7 @@ func (s *Server) nodeConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("node %s (%s) connected from %s", m.ID, m.Name, r.RemoteAddr)
 	<-sess.CloseChan()
-	s.herdr.detach(m.ID, m)
+	s.fleet.detach(m.ID, m)
 	log.Printf("node %s disconnected", m.ID)
 }
 

@@ -85,12 +85,6 @@ func TestWorkerFastFailureDetection(t *testing.T) {
 		t.Fatalf("agentStopLine 402 = %q", gotStop)
 	}
 
-	codexCrash := "(base) PS C:\\Users\\26422> codex -m gpt-6-astra\nError loading config.toml: unknown variant `default`, expected `fast` or `flex`\nin `service_tier`\n(base) PS C:\\Users\\26422>"
-	gotDeath := deathReason(codexCrash)
-	if gotDeath != "Error loading config.toml: unknown variant `default`, expected `fast` or `flex` in `service_tier`" {
-		t.Fatalf("deathReason = %q", gotDeath)
-	}
-
 	res, err := runLocalShellCommand(t.Context(), t.TempDir(), "", "echo hello-exec", 10)
 	if err != nil || res.ExitCode != 0 || res.Output == "" {
 		t.Fatalf("runLocalShellCommand = %+v, err=%v", res, err)

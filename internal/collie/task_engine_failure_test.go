@@ -253,8 +253,11 @@ func TestEngineFailureToRouter(t *testing.T) {
 			}
 			f.sp.tick(t.Context())
 			f.sp.tick(t.Context())
-			if len(f.router.prompts) != 1 || !strings.Contains(f.router.prompts[0].text, tc.needle) {
-				t.Fatal(f.router.prompts)
+			f.routerDriver.mu.Lock()
+			sends := append([]string(nil), f.routerDriver.sentTexts...)
+			f.routerDriver.mu.Unlock()
+			if len(sends) != 1 || !strings.Contains(sends[0], tc.needle) {
+				t.Fatal(sends)
 			}
 			checkFailureWake(t, f.sp.ledger, w, "failed", "delivered")
 			if tc.kind == "codex" {
@@ -402,8 +405,11 @@ func TestEngineFailureControlRejection(t *testing.T) {
 			}
 			f.sp.tick(t.Context())
 			f.sp.tick(t.Context())
-			if len(f.router.prompts) != 1 || strings.Count(f.router.prompts[0].text, "fixture rejected") != 1 {
-				t.Fatal(f.router.prompts)
+			f.routerDriver.mu.Lock()
+			sends := append([]string(nil), f.routerDriver.sentTexts...)
+			f.routerDriver.mu.Unlock()
+			if len(sends) != 1 || strings.Count(sends[0], "fixture rejected") != 1 {
+				t.Fatal(sends)
 			}
 			checkFailureWake(t, f.sp.ledger, w, "failed", "delivered")
 		})

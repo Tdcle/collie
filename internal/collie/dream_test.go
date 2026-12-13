@@ -10,7 +10,7 @@ import (
 
 func TestDreamCatchUpBackoffAndOfflineDeferral(t *testing.T) {
 	dir := t.TempDir()
-	srv := &Server{herdr: newHerdr("", "hub", dir), home: dir}
+	srv := &Server{fleet: newFleet("hub", dir), home: dir}
 	sp, err := newSuper(srv, dir)
 	if err != nil {
 		t.Fatal(err)
@@ -49,9 +49,9 @@ func TestDreamCatchUpBackoffAndOfflineDeferral(t *testing.T) {
 
 	// 2. Offline RouterMachine ("mac1") at checkDream time: must quietly defer
 	//    with zero error entries and sp.dream == nil!
-	srv.herdr.mu.Lock()
-	srv.herdr.remote["mac1"] = &Machine{ID: "mac1", Name: "Mac", Online: false, Agents: []string{"codex"}}
-	srv.herdr.mu.Unlock()
+	srv.fleet.mu.Lock()
+	srv.fleet.remote["mac1"] = &Machine{ID: "mac1", Name: "Mac", Online: false, Agents: []string{"codex"}}
+	srv.fleet.mu.Unlock()
 	entriesBefore := len(sp.st.Entries)
 	sp.checkDream(context.Background(), map[string]liveAgent{}, false)
 	if sp.dreaming() || len(sp.st.Entries) != entriesBefore {
@@ -89,22 +89,29 @@ func TestDreamCatchUpBackoffAndOfflineDeferral(t *testing.T) {
 	sp.finishDream(context.Background(), &dreamRun{at: dAt, reason: "nightly"})
 	sp.mu.Lock()
 	failsAfter := sp.dreamFailures
-	nEntries := len(sp.st.Entries)
-	wakeEntry := sp.st.Entries[nEntries-3]
-	skillEntry := sp.st.Entries[nEntries-2]
-	fixEntry := sp.st.Entries[nEntries-1]
+	var wakeEntry, skillEntry, fixEntry *Entry
+	for _, e := range sp.st.Entries {
+		switch {
+		case e.Text == "Collie 醒了。整理记忆：精简了常驻指令并归档旧任务。":
+			wakeEntry = e
+		case len(e.Options) == 3 && e.Options[0] == "做成个人 skill":
+			skillEntry = e
+		case len(e.Options) == 2 && e.Options[0] == "派人去修":
+			fixEntry = e
+		}
+	}
 	sp.mu.Unlock()
 	if failsAfter != 0 {
 		t.Fatalf("expected dreamFailures reset to 0 after ok dream, got %d", failsAfter)
 	}
-	if wakeEntry.Text != "Collie 醒了。整理记忆：精简了常驻指令并归档旧任务。" {
-		t.Fatalf("unexpected wake entry: %q", wakeEntry.Text)
+	if wakeEntry == nil {
+		t.Fatalf("missing expected wake entry")
 	}
-	if len(skillEntry.Options) != 3 || skillEntry.Options[0] != "做成个人 skill" {
-		t.Fatalf("expected 3 quick-reply options on dream skill suggestion, got %+v", skillEntry.Options)
+	if skillEntry == nil {
+		t.Fatalf("expected 3 quick-reply options on dream skill suggestion")
 	}
-	if len(fixEntry.Options) != 2 || fixEntry.Options[0] != "派人去修" {
-		t.Fatalf("expected 2 quick-reply options on dream skill fix, got %+v", fixEntry.Options)
+	if fixEntry == nil {
+		t.Fatalf("expected 2 quick-reply options on dream skill fix")
 	}
 
 	// 5. Verify split upFrontSize vs messagesSize budget accounting.

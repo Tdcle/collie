@@ -10,7 +10,7 @@
   // already linked inline via Markdown `[label](path)` or `<a class="fpath">`!
   const ARTIFACT_EXTS = new Set([
     "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "tsv",
-    "zip", "tar", "gz", "tgz", "7z", "rar"
+    "zip", "tar", "gz", "tgz", "7z", "rar", "mp4", "mov", "webm", "m4v"
   ]);
 
   const BADGE_META = {
@@ -44,7 +44,9 @@
   // Matches unlinked spaced paths (`C:\Users\26422\Documents\SFD-Net 2\summary.csv` or `<C:/path with spaces/report.pdf>`)
   // while skipping files already wrapped in clickable Markdown `[label](path)` links!
   const ANGLE_FILE_RE = /(?<!\]\()<(?:file:\/\/\/?)?((?:~[\\/]|\/|[A-Za-z]:[\\/])[^>#\r\n]+\.([A-Za-z0-9]{1,8}))(?:#[^>\r\n]*)?>/gi;
-  const SPACED_WIN_UNIX_RE = /(?:^|[\s(（"':：])((?:~[\\/]|\/(?:Users|home|root|tmp|var|opt|private)[\\/]|[A-Za-z]:[\\/])[^\r\n`"'<>|*?]+\.(?:pdf|docx?|xlsx?|pptx?|csv|tsv|zip|tar|tgz|gz|7z|rar))(?=$|[\s)）"'，。,;；])/gim;
+  const SPACED_WIN_UNIX_RE = /(?:^|[\s(（"':：])((?:~[\\/]|\/(?:Users|home|root|tmp|var|opt|private)[\\/]|[A-Za-z]:[\\/])[^\r\n`"'<>|*?]+\.(?:pdf|docx?|xlsx?|pptx?|csv|tsv|zip|tar|tgz|gz|7z|rar|mp4|mov|webm|m4v))(?=$|[\s)）"'，。,;；])/gim;
+
+  const isVideoPath = (p) => /\.(?:mp4|mov|webm|m4v)$/i.test(String(p).trim());
 
   function extOf(p) {
     const clean = String(p || "").split(/[?#]/)[0];
@@ -124,21 +126,22 @@
   const NUM_CELL_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?%?$/;
 
   function initArtifacts(deps) {
-    const { $, esc, tilde, fmtSize, toast, routeReq, fileTries, machineName, getMachinesCount, mdRender, setFileHead, HL } = deps;
+    const { $, esc, tilde, fmtSize, toast, routeReq, machineName, getMachinesCount, mdRender, setFileHead, HL } = deps;
 
-    function artifactsIn(text, renderedHTML = "") {
+    function artifactsIn(text, renderedHTML = "", machine) {
       const list = extractArtifacts(text, renderedHTML);
       if (!list.length) return "";
       const dlIco = `<svg viewBox="0 0 24 24"><path d="M12 3v12m0 0l-4-4m4 4l4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>`;
       const eyeIco = `<svg viewBox="0 0 24 24"><path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.8"/></svg>`;
       return `<div class="artifact-cards">${list.map((it) => {
         const fname = it.path.split(/[\\/]/).pop() || it.path;
-        const shortDir = tilde(it.path);
+        const source = machine == null ? "选择电脑" : machineName(machine);
+        const shortDir = source + " · " + tilde(it.path);
         return `<div class="art-card" data-art-open="${esc(it.path)}" title="${esc(shortDir)}">
           <span class="art-badge ${esc(it.meta.tone)}">${esc(it.meta.badge)}</span>
           <span class="art-main">
             <span class="art-name">${esc(fname)}</span>
-            <span class="art-sub mono">${esc(shortDir)}</span>
+            <span class="art-sub mono" title="${esc(shortDir)}">${esc(shortDir)}</span>
           </span>
           <span class="art-acts">
             ${it.meta.canPreview ? `<button type="button" class="art-btn" data-art-preview="${esc(it.path)}" title="在线预览">${eyeIco}</button>` : ""}
@@ -148,36 +151,39 @@
       }).join("")}</div>`;
     }
 
-    async function downloadArtifact(path, knownMachine, triggerBtn) {
+    async function downloadArtifact(path, knownMachine, triggerBtn, meta) {
       if (triggerBtn) { triggerBtn.disabled = true; triggerBtn.classList.add("busy"); }
       try {
-        const tries = knownMachine !== undefined ? [knownMachine] : fileTries();
-        let blob = null, finalName = path.split(/[\\/]/).pop() || "download";
-        for (const m of tries) {
-          const q = `/api/file?path=${encodeURIComponent(path)}${m ? "&machine=" + encodeURIComponent(m) : ""}&download=1`;
-          const r = routeReq(q);
-          const res = await fetch(r.url, { headers: r.hub ? { Authorization: "Bearer " + r.hub.token } : {}, credentials: r.hub ? "omit" : "same-origin" });
-          if (res.status === 404) continue;
-          if (!res.ok) {
-            let e = {}; try { e = await res.json(); } catch {}
-            throw new Error(e.error || "下载失败");
+        const file = meta || await deps.findFile(path, knownMachine, triggerBtn);
+        if (!file || file.signal?.aborted) return;
+        if (file.kind !== "video" && file.size > FILE_DL_MAX) throw new Error("文件超过 100 MB 下载上限");
+        const query = new URLSearchParams({ path, machine: file.machine, download: "1" });
+        if (file.direct) query.set("direct", "1");
+        if (file.version) query.set("version", file.version);
+        const r = routeReq("/api/file?" + query);
+        if (r.hub) {
+          const dest = new URL(r.url);
+          const form = document.createElement("form");
+          form.method = "post";
+          form.action = dest.origin + dest.pathname + "/download";
+          for (const [name, value] of Object.entries({ path: dest.searchParams.get("path"), machine: dest.searchParams.get("machine"), token: r.hub.token, ...(file.direct ? {direct:"1"} : {}), ...(file.version ? {version:file.version} : {}) })) {
+            const input = document.createElement("input");
+            input.type = "hidden";
+            input.name = name;
+            input.value = value;
+            form.append(input);
           }
-          if (res.headers.get("X-File-Kind") === "binary" && (+res.headers.get("X-File-Size") || 0) > FILE_DL_MAX) {
-            throw new Error("文件超过 100 MB 在线传输上限");
-          }
-          blob = await res.blob();
-          break;
+          document.body.append(form);
+          form.submit();
+          form.remove();
+        } else {
+          const a = document.createElement("a");
+          a.href = r.url;
+          a.download = path.split(/[\\/]/).pop();
+          document.body.append(a);
+          a.click();
+          a.remove();
         }
-        if (!blob) throw new Error("在连接的电脑上未找到该文件");
-        const u = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = u;
-        a.download = finalName;
-        document.body.append(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(u), 8000);
-        toast(`已下载 ${finalName}`);
       } catch (err) {
         toast(err.message || "下载失败", "attn");
       } finally {
@@ -202,29 +208,22 @@
         ${rightHTML ? `<span class="spacer"></span>${rightHTML}` : ""}
       </div>`;
       const bindDl = () => {
-        body.querySelector("[data-fv-dl-btn]")?.addEventListener("click", (ev) => downloadArtifact(path, f.machine, ev.currentTarget));
+        body.querySelector("[data-fv-dl-btn]")?.addEventListener("click", (ev) => downloadArtifact(path, f.machine, ev.currentTarget, f));
       };
 
       // 1. Sandboxed HTML Preview + Preview/Source Toggle
       if (ext === "html" || ext === "htm" || f.kind === "html") {
-        let htmlText = "";
-        if (f.size <= (5 << 20)) {
-          const q = `/api/file?path=${encodeURIComponent(path)}${f.machine ? "&machine=" + encodeURIComponent(f.machine) : ""}&as=html`;
-          const r = routeReq(q);
-          try {
-            const res = await fetch(r.url, { headers: r.hub ? { Authorization: "Bearer " + r.hub.token } : {}, credentials: r.hub ? "omit" : "same-origin" });
-            if (res.ok) htmlText = await res.text();
-          } catch {}
-        }
-        if (!htmlText && f.blob) {
-          htmlText = await f.blob.text();
-        }
+        const htmlText = f.text;
         if (htmlText) {
           if (headSetter) headSetter("HTML", htmlText, true);
           body.classList.add("is-flush");
           const renderHTMLMode = (mode) => {
-            const seg = `<div class="fv-seg" role="tablist" aria-label="HTML 查看方式">
+            if (f.signal?.aborted) return;
+            const interactive = mode === "interactive";
+            if (interactive && !window.confirm("仅本次预览允许该文件在隔离沙箱内运行内联脚本。请确认你信任文件来源。")) return;
+            const seg = `<div class="fv-seg" role="group" aria-label="HTML 查看方式">
               <button type="button" class="fv-seg-btn ${mode === "preview" ? "active" : ""}" data-html-mode="preview">预览</button>
+              ${f.size === f.blob?.size ? `<button type="button" class="fv-seg-btn ${interactive ? "active" : ""}" data-html-mode="interactive">交互预览</button>` : ""}
               <button type="button" class="fv-seg-btn ${mode === "source" ? "active" : ""}" data-html-mode="source">源码</button>
             </div>`;
             if (mode === "source") {
@@ -243,12 +242,19 @@
               body.innerHTML = `${makeToolbar("HTML 源码 · " + fmtSize(f.size), seg)}${srcHTML}`;
             } else {
               body.classList.remove("is-code");
-              body.innerHTML = `${makeToolbar("沙箱网页预览 · " + fmtSize(f.size), seg)}<iframe class="fv-pdf fv-html" sandbox="allow-scripts allow-forms allow-popups allow-modals" referrerpolicy="no-referrer" title="${esc(path)}"></iframe>`;
+              body.innerHTML = `${makeToolbar("沙箱网页预览 · " + fmtSize(f.size), seg)}<iframe class="fv-pdf fv-html" sandbox="${interactive ? "allow-scripts" : ""}" referrerpolicy="no-referrer" title="${esc(path)}"></iframe>`;
               const frame = body.querySelector("iframe.fv-html");
-              if (frame) frame.srcdoc = htmlText;
+              const policy = "default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'"
+                + (interactive ? "; script-src 'unsafe-inline'" : "");
+              if (frame) frame.srcdoc = `<meta http-equiv="Content-Security-Policy" content="${policy}">` + htmlText;
             }
             body.querySelectorAll("[data-html-mode]").forEach((btn) => {
-              btn.addEventListener("click", () => renderHTMLMode(btn.dataset.htmlMode));
+              btn.setAttribute("aria-pressed", String(btn.dataset.htmlMode === mode));
+              btn.addEventListener("click", () => {
+                if (btn.dataset.htmlMode === mode) return;
+                renderHTMLMode(btn.dataset.htmlMode);
+                body.querySelector("[aria-pressed=true]")?.focus({ preventScroll: true });
+              });
             });
           };
           renderHTMLMode("preview");
@@ -257,13 +263,7 @@
       }
 
       if (f.kind === "pdf") {
-        let pdfBlob = f.blob;
-        if (!pdfBlob || pdfBlob.size === 0) {
-          const q = `/api/file?path=${encodeURIComponent(path)}${f.machine ? "&machine=" + encodeURIComponent(f.machine) : ""}&as=pdf`;
-          const r = routeReq(q);
-          const res = await fetch(r.url, { headers: r.hub ? { Authorization: "Bearer " + r.hub.token } : {}, credentials: r.hub ? "omit" : "same-origin" });
-          if (res.ok) pdfBlob = await res.blob();
-        }
+        const pdfBlob = f.blob;
         if (pdfBlob && pdfBlob.size > 0) {
           if (headSetter) headSetter("PDF", "", false);
           body.classList.add("is-flush");
@@ -275,7 +275,7 @@
       }
 
       if (f.kind === "csv" || ext === "csv" || ext === "tsv") {
-        const text = await f.blob.text();
+        const text = f.text;
         const rows = parseDelimitedTable(text, ext === "tsv" ? "\t" : ",", rowCap + 20);
         if (rows.length >= 1) {
           if (headSetter) headSetter(ext === "tsv" ? "TSV" : "CSV", text, true);
@@ -307,26 +307,25 @@
         }
       }
 
-      if (f.kind === "office" || f.kind === "archive" || f.kind === "binary") {
+      if (f.kind === "video" || f.kind === "office" || f.kind === "archive" || f.kind === "binary") {
         if (headSetter) headSetter((BADGE_META[ext]?.badge) || "", "", false);
-        const typeDesc = f.kind === "office" ? "Office 文档（Word / Excel / PPT）" : f.kind === "archive" ? "压缩归档包" : "二进制文件";
-        const canDl = f.size > 0 && f.size <= FILE_DL_MAX;
+        const typeDesc = f.kind === "video" ? "视频原件" : f.kind === "office" ? "Office 文档（Word / Excel / PPT）" : f.kind === "archive" ? "压缩归档包" : "二进制文件";
+        const canDl = f.kind === "video" || (f.size > 0 && f.size <= FILE_DL_MAX);
         body.innerHTML = `<div class="fv-binary-card">
           <div class="fv-bin-badge">${esc((BADGE_META[ext]?.badge) || ext.toUpperCase() || "FILE")}</div>
           <h4>${esc(path.split(/[\\/]/).pop() || path)}</h4>
           <p class="muted">${typeDesc} · ${fmtSize(f.size)}${where ? " · 位于 " + esc(machineName(f.machine)) : ""}</p>
-          ${canDl ? `<button type="button" class="btn primary" data-fv-dl-btn>一键下载到本机打开</button>` : `<p class="muted">文件体积超过 100 MB 在线下载限制</p>`}
+          ${canDl ? `<button type="button" class="btn primary" data-fv-dl-btn>下载原件</button>` : `<p class="muted">文件体积超过 100 MB 在线下载限制</p>`}
         </div>`;
         bindDl();
         return true;
       }
 
       if (f.kind === "markdown" || /\.(md|markdown|mdx)$/i.test(path)) {
-        const text = await f.blob.text();
+        const text = f.text;
         if (headSetter) headSetter("Markdown", text, true);
         body.classList.add("is-flush");
-        const cut = f.size > f.blob.size ? `<p class="fv-note muted" style="padding:0 20px 16px">文件共 ${fmtSize(f.size)}，当前预览前 1 MB。</p>` : "";
-        body.innerHTML = `${makeToolbar()}<div class="msg assistant fv-md ${opts.wide ? "rv-md" : ""}" id="${codeId}" style="padding:18px 24px 28px">${mdRender(text)}</div>${cut}`;
+        body.innerHTML = `${makeToolbar()}<div class="msg assistant fv-md ${opts.wide ? "rv-md" : ""}" id="${codeId}" style="padding:18px 24px 28px">${mdRender(text)}</div>`;
         bindDl();
         return true;
       }
@@ -347,7 +346,7 @@
       if (prevBtn) {
         e.preventDefault();
         e.stopPropagation();
-        deps.openFile(prevBtn.dataset.artPreview);
+        deps.openFile(prevBtn.dataset.artPreview, prevBtn);
         return;
       }
       const card = e.target.closest("[data-art-open]");
@@ -356,10 +355,10 @@
         const p = card.dataset.artOpen;
         const ext = extOf(p);
         const meta = BADGE_META[ext];
-        if (meta && !meta.canPreview) {
+        if (isVideoPath(p) || (meta && !meta.canPreview)) {
           downloadArtifact(p, undefined, card.querySelector("[data-art-dl]"));
         } else {
-          deps.openFile(p);
+          deps.openFile(p, card);
         }
       }
     });
@@ -367,5 +366,5 @@
     return { artifactsIn, downloadArtifact, renderRichFilePane, extOf, FILE_DL_MAX };
   }
 
-  window.CollieArtifacts = { initArtifacts };
+  window.CollieArtifacts = { initArtifacts, isVideoPath };
 })();

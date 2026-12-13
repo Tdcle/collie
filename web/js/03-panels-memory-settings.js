@@ -3078,8 +3078,7 @@
           <label>Agent<select name="router_kind" data-title="Collie 自己用的 agent">${kindOpts(s.router_kind)}</select></label>
           ${modelPick("router", s.router_model, s.router_effort)}
         </div>
-        <details class="set-adv" ${(s.router_args || []).length || s.router_engine ? "open" : ""}><summary>更多启动参数与驱动模式</summary>
-          <label class="check"><input type="checkbox" name="router_engine" ${s.router_engine ? "checked" : ""}> 主脑启用原生结构化驱动（Phase D1，关闭即回退 herdr）<small>支持 Codex / Antigravity / Pi；Hub 重启自动续接原会话，支持原生中止</small></label>
+        <details class="set-adv" ${(s.router_args || []).length ? "open" : ""}><summary>更多启动参数</summary>
           <label><input name="router_args" class="mono" value="${esc((s.router_args || []).join(" "))}" placeholder="例如 --permission-mode plan"><small>原样附加在启动命令末尾，一般无需填写</small></label>
         </details>
       </section>
@@ -3249,11 +3248,10 @@
         return;
       } else if (f.id === "settings-form") {
         const cur = (await api("/api/super/settings")).settings;
-        const routerEngineEl = f.router_engine || f.elements?.router_engine || (typeof f.querySelector === "function" ? f.querySelector('[name="router_engine"]') : null);
         const s = {
           ...cur,
           router_machine: f.router_machine ? f.router_machine.value : (cur.router_machine || ""),
-          router_kind: f.router_kind.value, router_engine: !!routerEngineEl?.checked, router_args: f.router_args.value.split(/\s+/).filter(Boolean),
+          router_kind: f.router_kind.value, router_args: f.router_args.value.split(/\s+/).filter(Boolean),
           router_model: f.router_model.value === "__custom" ? "" : f.router_model.value, router_effort: f.router_effort.value,
           worker_kind: f.worker_kind.value, worker_cwd: f.worker_cwd.value,
           worker_model: f.worker_model.value === "__custom" ? "" : f.worker_model.value, worker_effort: f.worker_effort.value,
@@ -3261,19 +3259,16 @@
           rotate_pct: +f.rotate_pct.value, dream_at: f.dream_at.value,
           notify_webhook: f.notify_webhook.value.trim(), notify_lark: f.notify_lark.checked, notify_level: f.notify_level.value,
         };
+        delete s.router_engine;
         delete s.reply_chars;
         delete s.stall_minutes;
         delete s.ask_permissions;
         delete s.paused;
         saveLastModel(s.router_kind, s.router_machine, s.router_model, s.router_effort);
         saveLastModel(s.worker_kind, s.worker_machine, s.worker_model, s.worker_effort);
-        const engineChanged = s.router_engine !== !!cur.router_engine;
-        const relaunch = s.router_machine !== (cur.router_machine || "") || s.router_kind !== cur.router_kind || engineChanged || s.router_model !== (cur.router_model || "") || s.router_effort !== (cur.router_effort || "") || s.router_args.join(" ") !== (cur.router_args || []).join(" ");
-        const shouldRestart = engineChanged || (relaunch && !!(sup.router?.alive || sup.router?.status === "failed"));
+        const relaunch = s.router_machine !== (cur.router_machine || "") || s.router_kind !== cur.router_kind || s.router_model !== (cur.router_model || "") || s.router_effort !== (cur.router_effort || "") || s.router_args.join(" ") !== (cur.router_args || []).join(" ");
+        const shouldRestart = relaunch && !!(sup.router?.alive || sup.router?.status === "failed");
         const res = await api("/api/super/settings", { body: { settings: s, restart: shouldRestart } });
-        if (routerEngineEl && res?.settings && typeof res.settings.router_engine === "boolean") {
-          routerEngineEl.checked = res.settings.router_engine;
-        }
         renderTarget(true);
         toast(res.restarted ? "已保存，Collie 正在用新配置重启" : "已保存");
       }

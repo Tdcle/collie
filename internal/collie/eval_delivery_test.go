@@ -8,7 +8,7 @@ import (
 )
 
 func TestDeliveryMetricsReviewHistoryAndEngines(t *testing.T) {
-	s, sp, _ := newMockHerdrEnv(t, nil)
+	s, sp := newTestServerEnv(t)
 	l := sp.ledger
 	ok := ledgerOK[TaskReceipt](t)
 	exec := ledgerOK[sql.Result](t)
@@ -78,7 +78,7 @@ func TestDeliveryMetricsReviewHistoryAndEngines(t *testing.T) {
 }
 
 func TestDeliveryLatencyThresholds(t *testing.T) {
-	s, sp, _ := newMockHerdrEnv(t, nil)
+	s, sp := newTestServerEnv(t)
 	at := time.Now().Add(-time.Hour)
 	evalTask(t, sp.ledger, "cold", at, 0, "confirmed")
 	for _, tc := range []struct {
@@ -147,7 +147,7 @@ func TestProjectIntentDenominator(t *testing.T) {
 }
 
 func TestEvalOutcomeDenominatorsAndWakeReceipt(t *testing.T) {
-	s, sp, _ := newMockHerdrEnv(t, nil)
+	s, sp := newTestServerEnv(t)
 	exec := ledgerOK[sql.Result](t)
 	now := time.Now().Add(-time.Minute).UnixMilli()
 	for _, status := range []string{"failed", "interrupted", "cancelled", "superseded", "completed"} {

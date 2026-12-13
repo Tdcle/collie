@@ -23,7 +23,7 @@ import (
 	"github.com/coder/websocket"
 )
 
-// Talking to agents that run outside herdr, where they are, without taking
+// Talking to agents that run externally, where they are, without taking
 // them over:
 //
 //   - Claude Code (2.1.29x+) gives every interactive session a peer inbox: a
@@ -930,7 +930,7 @@ func (s *Server) stopCodexTurn(ctx context.Context, machine, thread string) erro
 	if machine == "" {
 		return s.codexInterrupt(ctx, thread)
 	}
-	c, err := s.herdr.Client(machine)
+	c, err := s.fleet.Client(machine)
 	if err != nil {
 		return err
 	}
@@ -968,7 +968,7 @@ func (s *Server) markCodexReadOn(ctx context.Context, machine, thread string) {
 		s.codexMarkThreadRead(ctx, thread)
 		return
 	}
-	c, err := s.herdr.Client(machine)
+	c, err := s.fleet.Client(machine)
 	if err != nil {
 		return
 	}

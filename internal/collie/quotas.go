@@ -277,8 +277,8 @@ func (s *Server) localMachineQuota(parent context.Context, fresh bool) MachineQu
 	})
 
 	name := ""
-	if s.herdr != nil && s.herdr.local != nil {
-		name = s.herdr.local.Name
+	if s.fleet != nil && s.fleet.local != nil {
+		name = s.fleet.local.Name
 	}
 	mq := MachineQuota{
 		Name:      name,
@@ -361,8 +361,8 @@ func (s *Server) cachedClusterQuotas() ([]MachineQuota, time.Time) {
 func (s *Server) collectClusterQuotas(parent context.Context, fresh bool) ([]MachineQuota, time.Time) {
 	machines := map[string]Machine{}
 	var onlineSigParts []string
-	if s.herdr != nil {
-		for _, m := range s.herdr.Machines() {
+	if s.fleet != nil {
+		for _, m := range s.fleet.Machines() {
 			machines[m.ID] = m
 			if m.ID != "" {
 				onlineSigParts = append(onlineSigParts, fmt.Sprintf("%s:%v:%s", m.ID, m.Online, m.Name))
@@ -390,15 +390,9 @@ func (s *Server) collectClusterQuotas(parent context.Context, fresh bool) ([]Mac
 		}
 	}
 
-	// Include Hub itself if it runs herdr locally or if there are no paired remote machines.
-	herdrOK := false
-	if s.herdr != nil && s.herdr.local != nil && s.herdr.local.conn != nil {
-		hCtx, cancel := context.WithTimeout(parent, 1200*time.Millisecond)
-		_, err := s.herdr.local.conn.call(hCtx, "workspace.list", nil)
-		cancel()
-		herdrOK = err == nil
-	}
-	includeHub := herdrOK || len(paired) == 0
+	// Include Hub itself if it has local agents/engines or if there are no paired remote machines.
+	hasLocalAgents := len(localAgents(s.home, false)) > 0
+	includeHub := hasLocalAgents || len(paired) == 0
 
 	type slot struct {
 		mq MachineQuota
@@ -422,7 +416,7 @@ func (s *Server) collectClusterQuotas(parent context.Context, fresh bool) ([]Mac
 			if mq.Name == "" {
 				mq.Name = "Hub"
 			}
-			mq.Relay = !herdrOK
+			mq.Relay = !hasLocalAgents
 			hubQuotaState.Lock()
 			hubQuotaState.lastMap["hub"] = mq
 			hubQuotaState.Unlock()
@@ -459,7 +453,7 @@ func (s *Server) collectClusterQuotas(parent context.Context, fresh bool) ([]Mac
 			if osName == "" {
 				osName = "unknown"
 			}
-			if online && s.herdr != nil {
+			if online && s.fleet != nil {
 				if mq, err := s.fetchRemoteQuota(parent, d.ID, fresh); err == nil {
 					for i := range mq.Agents {
 						// Nodes predating summary_buckets still supply the raw windows.
@@ -910,7 +904,7 @@ func (sp *Super) checkQuotaAlerts(parent context.Context) {
 
 func (s *Server) fetchRemoteQuota(parent context.Context, machine string, fresh bool) (MachineQuota, error) {
 	var mq MachineQuota
-	client, err := s.herdr.Client(machine)
+	client, err := s.fleet.Client(machine)
 	if err != nil {
 		return mq, err
 	}

@@ -33,7 +33,7 @@ type Server struct {
 
 	engines *EngineManager
 	seen    seenPanes // panes you have opened here since they finished
-	herdr   *Herdr
+	fleet   *Fleet
 	token   string
 	home    string
 	web     fs.FS
@@ -80,7 +80,7 @@ func (s *Server) startedAt(pane string) (time.Time, bool) {
 	return t, ok
 }
 
-// Agent kinds Collie offers in its launcher, mapped to herdr's --kind values.
+// Agent kinds Collie supports across its structured engines and session views.
 // resumeArgs open an agent on an earlier conversation of its own.
 func resumeArgs(agent, session string) []string {
 	if session == "" {
@@ -138,16 +138,6 @@ func (s *Server) machineRoutes(mux *http.ServeMux, wrap func(http.HandlerFunc) h
 	mux.Handle("GET /api/dirs", wrap(s.listDirs))
 	mux.Handle("POST /api/dirs", wrap(s.makeDir))
 	mux.Handle("GET /api/file", wrap(s.readFile))
-	mux.Handle("POST /api/agents", wrap(s.launchAgent))
-	mux.Handle("POST /api/agents/{target}/prompt", wrap(s.promptAgent))
-	mux.Handle("POST /api/panes/{id}/interrupt", wrap(s.interruptPane))
-	mux.Handle("GET /api/panes/{id}/chat", wrap(s.streamChat))
-	mux.Handle("GET /api/panes/{id}/earlier", wrap(s.paneEarlier))
-	mux.Handle("GET /api/panes/{id}/last", wrap(s.lastMessage))
-	mux.Handle("GET /api/panes/{id}/ask", wrap(s.paneAsk))
-	mux.Handle("POST /api/panes/{id}/text", wrap(s.sendText))
-	mux.Handle("POST /api/panes/{id}/keys", wrap(s.sendKeys))
-	mux.Handle("POST /api/workspaces/{id}/close", wrap(s.closeWorkspace))
 	mux.Handle("POST /api/uploads", wrap(s.upload))
 	mux.Handle("GET /api/link-meta", wrap(s.linkMeta))
 	mux.Handle("GET /api/titles", wrap(s.getTitles))
@@ -169,7 +159,6 @@ func (s *Server) machineRoutes(mux *http.ServeMux, wrap func(http.HandlerFunc) h
 	mux.Handle("GET /api/external/{id}/chat", wrap(s.streamExternal))
 	mux.Handle("GET /api/external/{id}/earlier", wrap(s.externalEarlier))
 	mux.Handle("GET /api/external/{id}/last", wrap(s.externalLastMessage))
-	mux.Handle("POST /api/external/{id}/takeover", wrap(s.takeOverExternal))
 	mux.Handle("POST /api/external/{id}/send", wrap(s.sendExternal))
 	mux.Handle("POST /api/external/{id}/interrupt", wrap(s.interruptExternal))
 	mux.Handle("GET /api/codex/lock", wrap(s.checkCodexLock))
@@ -186,8 +175,6 @@ func (s *Server) NodeRoutes() http.Handler {
 	mux.HandleFunc("PUT /api/sidebar/sends/{id}", s.sidebarReceipt)
 	mux.HandleFunc("GET /api/sidebar/sends/{id}", s.sidebarReceipt)
 	s.engineRoutes(mux)
-	mux.HandleFunc("PUT /api/node/attempts/{id}/{op}", s.nodeAttempt)
-	mux.HandleFunc("GET /api/node/attempts/{id}/{op}", s.nodeAttempt)
 	mux.HandleFunc("POST /api/node/pane-context", s.handleNodePaneContext)
 	return mux
 }
@@ -341,7 +328,10 @@ func deref(p *string) string {
 }
 
 func (s *Server) allMachines() []Machine {
-	list := s.herdr.Machines()
+	if s.fleet == nil {
+		return nil
+	}
+	list := s.fleet.Machines()
 	if s.auths == nil {
 		return list
 	}
@@ -361,115 +351,15 @@ func (s *Server) allMachines() []Machine {
 	return list
 }
 
-func (s *Server) state(ctx context.Context) PaneState {
-	return s.stateWithAgents(ctx, nil, false)
-}
-
-func (s *Server) stateWithAgents(ctx context.Context, preAgents []Agent, hasPreAgents bool) PaneState {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	machines := s.allMachines()
-	ws, err := s.herdr.Workspaces(ctx)
-	if err != nil {
-		return PaneState{Error: err.Error(), Agents: []AgentView{}, Shells: []AgentView{}, Machines: machines, SessionMeta: s.sessionMetaSnapshot(), Projects: s.projectsSnapshot()}
+func (s *Server) state(_ context.Context) PaneState {
+	return PaneState{
+		OK:          true,
+		Agents:      []AgentView{},
+		Shells:      []AgentView{},
+		Machines:    s.allMachines(),
+		SessionMeta: s.sessionMetaSnapshot(),
+		Projects:    s.projectsSnapshot(),
 	}
-	panes, err := s.herdr.Panes(ctx)
-	if err != nil {
-		return PaneState{Error: err.Error(), Agents: []AgentView{}, Shells: []AgentView{}, Machines: machines, SessionMeta: s.sessionMetaSnapshot(), Projects: s.projectsSnapshot()}
-	}
-	var agents []Agent
-	if hasPreAgents {
-		agents = preAgents
-	} else {
-		agents, _ = s.herdr.Agents(ctx)
-	}
-
-	labels := map[string]string{}
-	order := map[string]int{}
-	for _, w := range ws {
-		labels[w.ID] = w.Label
-		order[w.ID] = w.Number
-	}
-	names := map[string]string{}
-	for _, a := range agents {
-		names[a.PaneID] = deref(a.Name)
-	}
-
-	st := PaneState{OK: true, Agents: []AgentView{}, Shells: []AgentView{}, Machines: machines, Projects: s.projectsSnapshot()}
-	topics := map[string]map[string]paneSession{"": s.titlesFor("", ctx)}
-	for _, m := range machines {
-		if !m.Local && m.Online {
-			topics[m.ID] = s.titlesFor(m.ID, ctx)
-		}
-	}
-	for _, p := range panes {
-		cwd := deref(p.ForegroundCwd)
-		if cwd == "" {
-			cwd = deref(p.Cwd)
-		}
-		v := AgentView{
-			PaneID: p.ID, WorkspaceID: p.WorkspaceID, WorkspaceLabel: labels[p.WorkspaceID],
-			Kind: deref(p.Agent), Status: p.AgentStatus, Cwd: cwd, Title: deref(p.Title),
-			Name: names[p.ID], IsAgent: p.Agent != nil,
-		}
-		var local string
-		local, v.Machine = split(p.ID)
-		if v.IsAgent {
-			ps := topics[v.Machine][local]
-			v.Topic, v.Session = ps.Title, ps.Session
-			if v.Session != "" {
-				s.promotePaneProjectToSession(p.ID, v.Kind, v.Machine, v.Session)
-			}
-			if r, ok := s.herdr.Run(p.ID); ok {
-				v.Run = r // started from here
-			} else {
-				v.Run = ps.Run // started by that machine's own node
-			}
-		}
-		if v.Name == "" {
-			v.Name = v.WorkspaceLabel
-		}
-		if v.IsAgent {
-			prevSt := v.Status
-			v.Status = s.seen.status(p.ID, v.Status)
-			if prevSt == "done" && v.Status == "idle" && v.Kind == "codex" && v.Session != "" {
-				go s.markCodexReadOn(context.Background(), v.Machine, v.Session)
-			}
-		}
-		if v.IsAgent && s.waiting(p.ID, v.Status) {
-			v.Status = "waiting"
-		}
-		if v.IsAgent {
-			st.Agents = append(st.Agents, v)
-		} else {
-			v.Status = "shell"
-			st.Shells = append(st.Shells, v)
-		}
-	}
-	less := func(list []AgentView) func(i, j int) bool {
-		return func(i, j int) bool {
-			if list[i].Machine != list[j].Machine {
-				return list[i].Machine < list[j].Machine
-			}
-			if order[list[i].WorkspaceID] != order[list[j].WorkspaceID] {
-				return order[list[i].WorkspaceID] < order[list[j].WorkspaceID]
-			}
-			return list[i].PaneID < list[j].PaneID
-		}
-	}
-	alive := map[string]bool{}
-	for _, p := range panes { // shells too: an agent may not show as one yet
-		alive[p.ID] = true
-	}
-	online := map[string]bool{"": true}
-	for _, m := range machines {
-		online[m.ID] = m.Local || m.Online
-	}
-	s.herdr.pruneRuns(alive, func(m string) bool { return online[m] })
-	sort.SliceStable(st.Agents, less(st.Agents))
-	sort.SliceStable(st.Shells, less(st.Shells))
-	st.SessionMeta = s.sessionMetaSnapshot()
-	return st
 }
 
 func (s *Server) getState(w http.ResponseWriter, r *http.Request) {
@@ -610,21 +500,10 @@ func (b *stateBroadcaster) sample(ctx context.Context) {
 	sampleCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	var agents []Agent
-	var evidence agentListEvidence
-	var agentErr error
-	hasAgents := false
-	if b.s.herdr != nil {
-		agents, evidence, agentErr = b.s.herdr.AgentsWithEvidence(sampleCtx)
-		hasAgents = agentErr == nil
-	}
 	// Collie's chat first: it is quick, and a message just sent should
 	// show before the slower look across every computer's sessions.
 	if b.s.sup != nil {
-		var live map[string]liveAgent
-		if hasAgents {
-			live = b.s.sup.liveSnapshotFromList(agents, evidence).live
-		}
+		live, _ := b.s.sup.liveAgents(sampleCtx)
 		view := b.s.superStateWithLive(live)
 		b.mu.Lock()
 		var full, index bool
@@ -654,8 +533,8 @@ func (b *stateBroadcaster) sample(ctx context.Context) {
 			}
 		}
 	}
-	if b.s.herdr != nil {
-		if raw, err := json.Marshal(b.s.stateWithAgents(sampleCtx, agents, hasAgents)); err == nil {
+	if b.s.fleet != nil {
+		if raw, err := json.Marshal(b.s.state(sampleCtx)); err == nil {
 			b.broadcast(ctx, "state", raw)
 		}
 	}
@@ -694,7 +573,7 @@ func (b *stateBroadcaster) broadcast(ctx context.Context, event string, data []b
 	}
 }
 
-// streamState pushes the herdr session state and the super-agent view over one
+// streamState pushes the fleet state and the super-agent view over one
 // SSE connection. Browsers allow ~6 HTTP/1.1 connections per origin, so every
 // stream a tab opens counts.
 func (s *Server) streamState(w http.ResponseWriter, r *http.Request) {
@@ -729,412 +608,6 @@ func (s *Server) streamState(w http.ResponseWriter, r *http.Request) {
 		case <-client.notify:
 		}
 	}
-}
-
-// ---------------------------------------------------------------- actions
-
-func (s *Server) sendText(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Text  string `json:"text"`
-		Enter bool   `json:"enter"`
-	}
-	if !decode(w, r, &body) {
-		return
-	}
-	id := r.PathValue("id")
-	ctx := r.Context()
-	if body.Text != "" {
-		if err := s.herdr.Call(ctx, "pane.send_text", map[string]any{"pane_id": id, "text": body.Text}, nil); err != nil {
-			fail(w, err)
-			return
-		}
-	}
-	if body.Enter {
-		if err := s.herdr.Call(ctx, "pane.send_keys", map[string]any{"pane_id": id, "keys": []string{"enter"}}, nil); err != nil {
-			fail(w, err)
-			return
-		}
-	}
-	writeJSON(w, 200, map[string]any{"ok": true})
-}
-
-func (s *Server) sendKeys(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Keys []string `json:"keys"`
-	}
-	if !decode(w, r, &body) {
-		return
-	}
-	if len(body.Keys) == 0 || len(body.Keys) > 64 {
-		writeJSON(w, 400, map[string]any{"error": "keys required"})
-		return
-	}
-	if err := s.herdr.Call(r.Context(), "pane.send_keys", map[string]any{"pane_id": r.PathValue("id"), "keys": body.Keys}, nil); err != nil {
-		fail(w, err)
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true})
-}
-
-func (s *Server) promptAgent(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Text string `json:"text"`
-	}
-	if !decode(w, r, &body) {
-		return
-	}
-	if strings.TrimSpace(body.Text) == "" {
-		writeJSON(w, 400, map[string]any{"error": "empty prompt"})
-		return
-	}
-	if err := s.herdr.Prompt(r.Context(), r.PathValue("target"), body.Text); err != nil {
-		fail(w, err)
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true})
-}
-
-// interruptPane stops the currently running turn inside a herdr pane without
-// closing the workspace or losing conversation history.
-func (s *Server) interruptPane(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
-	defer cancel()
-
-	var info struct {
-		Agent agentDetail `json:"agent"`
-	}
-	kind, sess := "", ""
-	if s.herdr.Call(ctx, "agent.get", map[string]any{"target": id}, &info) == nil && info.Agent.Agent != nil {
-		kind = kinds[*info.Agent.Agent]
-	}
-	if ps := s.titlesFor("", ctx)[id]; ps.Session != "" {
-		sess = ps.Session
-	}
-	if sess == "" {
-		sess = s.herdr.SessionOf(id)
-	}
-
-	// Send Esc first (clean TUI turn cancel for Claude Code, Codex TUI, Agy).
-	_ = s.herdr.Call(ctx, "pane.send_keys", map[string]any{"pane_id": id, "keys": []string{"esc"}}, nil)
-	if kind == "codex" && sess != "" {
-		// Codex turns also live in the shared app-server daemon.
-		_ = s.codexInterrupt(ctx, sess)
-	}
-	if kind == "" {
-		// Plain shell pane: send Ctrl-C.
-		_ = s.herdr.Call(ctx, "pane.send_keys", map[string]any{"pane_id": id, "keys": []string{"ctrl+c"}}, nil)
-	} else {
-		time.Sleep(250 * time.Millisecond)
-		var check struct {
-			Agent agentDetail `json:"agent"`
-		}
-		if s.herdr.Call(ctx, "agent.get", map[string]any{"target": id}, &check) == nil && check.Agent.Status == "working" {
-			_ = s.herdr.Call(ctx, "pane.send_keys", map[string]any{"pane_id": id, "keys": []string{"esc", "ctrl+c"}}, nil)
-		}
-	}
-	writeJSON(w, 200, map[string]any{"ok": true})
-}
-
-// launchAgent opens a fresh herdr workspace in cwd and starts an agent in its
-// shell pane, optionally handing it a first task.
-func (s *Server) launchAgent(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Kind      string   `json:"kind"`
-		Name      string   `json:"name"`
-		Cwd       string   `json:"cwd"`
-		Prompt    string   `json:"prompt"`
-		Label     string   `json:"label"`
-		Args      []string `json:"args"`
-		Model     string   `json:"model"`      // "" = the agent's own default
-		Effort    string   `json:"effort"`     // likewise
-		ProjectID string   `json:"project_id"` // optional project binding on Hub
-	}
-	if !decode(w, r, &body) {
-		return
-	}
-	if !modelNameRe.MatchString(body.Model) || !modelNameRe.MatchString(body.Effort) {
-		writeJSON(w, 400, map[string]any{"error": "invalid model or effort"})
-		return
-	}
-	if body.Kind == "shell" {
-		s.openShell(w, r, body.Cwd, body.Label)
-		return
-	}
-	kind, ok := kinds[body.Kind]
-	if !ok {
-		writeJSON(w, 400, map[string]any{"error": "unsupported agent kind"})
-		return
-	}
-	if body.Name == "" {
-		body.Name = s.freeName(r.Context(), body.Kind)
-	}
-	if !nameRe.MatchString(body.Name) || (body.Name == routerName && !s.node) {
-		writeJSON(w, 400, map[string]any{"error": "name must be lowercase letters, digits, - or _ (max 32), starting with a letter; 'collie' is reserved"})
-		return
-	}
-	cwd := s.expand(body.Cwd)
-	if !isDir(cwd) {
-		writeJSON(w, 400, map[string]any{"error": "directory not found: " + cwd})
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
-	defer cancel()
-	label := body.Label
-	if label == "" {
-		label = body.Name
-	}
-	extra := append([]string{}, body.Args...)
-	if kind == "codex" && len(extra) == 2 && extra[0] == "resume" && s.codexThreadWriterLocked(extra[1]) {
-		_ = s.tryClearCodexWriterLock(extra[1])
-	}
-	args := append(modelArgs(body.Kind, body.Model, body.Effort), extra...)
-	paneID, wsID, err := s.startAgent(ctx, "", kind, body.Name, cwd, label, args)
-	if paneID != "" {
-		s.herdr.RememberRun(paneID, body.Model, body.Effort)
-		if sess := resumedSessionArg(body.Kind, extra); sess != "" {
-			local, _ := split(paneID)
-			s.herdr.RememberSession(local, sess)
-		}
-		if body.ProjectID != "" {
-			s.bindPaneProject(paneID, body.ProjectID)
-		}
-	}
-	if err != nil {
-		var he *HerdrError
-		if errors.As(err, &he) && he.Code == "agent_not_ready" {
-			writeJSON(w, 202, map[string]any{"pane_id": paneID, "workspace_id": wsID, "warning": "agent 启动时停在了一个对话框上，请在页面里处理"})
-			return
-		}
-		writeJSON(w, 502, map[string]any{"error": err.Error(), "pane_id": paneID, "workspace_id": wsID})
-		return
-	}
-	if p := strings.TrimSpace(body.Prompt); p != "" {
-		if err := s.waitIdleAndPrompt(ctx, paneID, cwd, p, 25*time.Second); err != nil {
-			writeJSON(w, 202, map[string]any{"pane_id": paneID, "workspace_id": wsID, "warning": "已启动，但第一个任务发送失败：" + err.Error()})
-			return
-		}
-	}
-	writeJSON(w, 200, map[string]any{"pane_id": paneID, "workspace_id": wsID})
-}
-
-// waitIdleAndPrompt waits for a freshly started herdr agent to finish its
-// startup banner / MCP initialization (where TUI briefly reports "working")
-// and settle into "idle" before submitting its very first prompt.
-func (s *Server) waitIdleAndPrompt(ctx context.Context, paneID, cwd, prompt string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	var lastErr error
-	for {
-		var detail struct {
-			Agent agentDetail `json:"agent"`
-		}
-		if err := s.herdr.Call(ctx, "agent.get", map[string]any{"target": paneID}, &detail); err == nil {
-			st := detail.Agent.Status
-			if st == "blocked" && s.sup != nil && cwd != "" {
-				_ = s.sup.answerTrust(ctx, paneID, cwd)
-			}
-			if st != "" && st != "idle" && st != "done" {
-				lastErr = fmt.Errorf("agent still %s during startup", st)
-				if time.Now().After(deadline) || ctx.Err() != nil {
-					break
-				}
-				time.Sleep(500 * time.Millisecond)
-				continue
-			}
-		}
-		err := s.herdr.Prompt(ctx, paneID, prompt)
-		if err == nil {
-			return nil
-		}
-		lastErr = err
-		var he *HerdrError
-		if !errors.As(err, &he) || (he.Code != "agent_not_ready" && he.Code != "agent_not_found" && he.Code != "agent_blocked") || time.Now().After(deadline) || ctx.Err() != nil {
-			break
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-	return lastErr
-}
-
-func resumedSessionArg(kind string, extra []string) string {
-	switch kind {
-	case "codex":
-		if len(extra) >= 2 && extra[0] == "resume" {
-			return strings.TrimSpace(extra[1])
-		}
-	case "claude":
-		for i := 0; i+1 < len(extra); i++ {
-			if extra[i] == "-r" || extra[i] == "--resume" {
-				return strings.TrimSpace(extra[i+1])
-			}
-		}
-	case "pi":
-		return piSessionArg(extra)
-	}
-	return ""
-}
-
-// openShell opens a plain terminal: a herdr workspace in cwd, no agent.
-func (s *Server) openShell(w http.ResponseWriter, r *http.Request, dir, label string) {
-	cwd := s.expand(dir)
-	if !isDir(cwd) {
-		writeJSON(w, 400, map[string]any{"error": "directory not found: " + cwd})
-		return
-	}
-	if label == "" {
-		label = baseOfPath(cwd)
-		if samePath(cwd, s.home) {
-			label = "~"
-		}
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	defer cancel()
-	wsID, paneID, err := s.herdr.CreateWorkspace(ctx, "", cwd, label)
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	writeJSON(w, 200, map[string]any{"pane_id": paneID, "workspace_id": wsID})
-}
-
-func ensureNonBlockingAgentArgs(herdrKind string, args []string) []string {
-	if herdrKind != "codex" {
-		return args
-	}
-	hasNoDaemon, hasUpdateCfg, hasProxyCfg, hasRemote := false, false, false, false
-	for _, a := range args {
-		switch {
-		case a == "--no-daemon":
-			hasNoDaemon = true
-		case a == "--remote" || strings.HasPrefix(a, "--remote="):
-			hasRemote = true
-		case strings.Contains(a, "check_for_update_on_startup"):
-			hasUpdateCfg = true
-		case strings.Contains(a, "respect_system_proxy"):
-			hasProxyCfg = true
-		}
-	}
-	var prefix []string
-	if !hasNoDaemon && !hasRemote {
-		prefix = append(prefix, "--no-daemon")
-	}
-	if !hasUpdateCfg {
-		prefix = append(prefix, "-c", "check_for_update_on_startup=false")
-	}
-	if !hasProxyCfg {
-		prefix = append(prefix, "-c", "features.respect_system_proxy=true")
-	}
-	if len(prefix) == 0 {
-		return args
-	}
-	out := make([]string, 0, len(prefix)+len(args))
-	out = append(out, prefix...)
-	out = append(out, args...)
-	return out
-}
-
-// startAgent creates a workspace in cwd and starts a herdr agent in its pane.
-// An "agent_not_ready" error means the agent is up but sitting on a dialog.
-func (s *Server) startAgent(ctx context.Context, machine, herdrKind, name, cwd, label string, args []string) (paneID, wsID string, err error) {
-	return s.startAgentWithAnchor(ctx, machine, herdrKind, name, cwd, label, args, nil)
-}
-
-func (s *Server) startAgentWithAnchor(ctx context.Context, machine, herdrKind, name, cwd, label string, args []string, worker *startAgentAnchor) (paneID, wsID string, err error) {
-	if err := s.agentMissing(machine, herdrKind); err != nil {
-		return "", "", err
-	}
-	args = ensureNonBlockingAgentArgs(herdrKind, args)
-	s.trustForStart(ctx, machine, herdrKind, cwd, args)
-	wsID, paneID, err = s.herdr.CreateWorkspace(ctx, machine, cwd, label)
-	if err != nil {
-		return "", "", err
-	}
-	if worker != nil && worker.onCreated != nil {
-		if err := worker.onCreated(paneID, wsID); err != nil {
-			return paneID, wsID, err
-		}
-	}
-	// A brand-new shell needs a moment to reach its prompt; retry until herdr
-	// accepts the pane or we run out of patience.
-	params := map[string]any{"name": name, "kind": herdrKind, "pane_id": paneID, "timeout_ms": 60000}
-	if len(args) > 0 {
-		params["args"] = args
-	}
-	nameTakenRetried := false
-	var anchor startAgentAnchor
-	if worker != nil {
-		anchor = *worker
-	}
-	closeNewShell := func() bool {
-		return ctx.Err() == nil && paneID != anchor.paneID && wsID != anchor.wsID && s.closeEmptyLaunchWorkspace(ctx, machine, paneID, wsID)
-	}
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		err = s.herdr.Call(ctx, "agent.start", params, nil)
-		var he *HerdrError
-		if err != nil && errors.As(err, &he) && he.Code == "agent_name_taken" && !nameTakenRetried {
-			nameTakenRetried = true
-			rebindPane, rebindWS, rebound, retryStart := s.resolveAgentNameTaken(ctx, machine, herdrKind, name, cwd, paneID, wsID, anchor, he)
-			if rebound {
-				closeNewShell()
-				s.markStarted(rebindPane)
-				s.herdr.Remember(rebindPane, name)
-				return rebindPane, rebindWS, nil
-			}
-			if retryStart {
-				continue
-			}
-		}
-		if err == nil || !errors.As(err, &he) || launchTimedOut(he) || he.Code == "agent_not_ready" || he.Code == "agent_blocked" ||
-			he.Code == "agent_launch_pending" || he.Code == "agent_start_transport_failed" || ctx.Err() != nil || time.Now().After(deadline) {
-			break
-		}
-		if rejectedAgentStart(he) && he.Code != "agent_pane_unavailable" {
-			break
-		}
-		time.Sleep(250 * time.Millisecond)
-	}
-	var he *HerdrError
-	// These IDs still belong to workspace.create. A successful rebind has
-	// already returned above, so it can never enter failed-launch cleanup.
-	if worker != nil && errors.As(err, &he) && rejectedAgentStart(he) && closeNewShell() {
-		return "", "", err
-	}
-	if err == nil || (errors.As(err, &he) && he.Code == "agent_not_ready") {
-		s.markStarted(paneID)
-		s.herdr.Remember(paneID, name)
-		if sid := explicitSessionArg(herdrKind, args); sid != "" {
-			s.rememberPaneSession(paneID, herdrKind, sid)
-			if machine != "" {
-				go s.syncRemotePaneContext(context.Background(), machine, nodePaneContext{
-					PaneID:          paneID,
-					Name:            name,
-					Kind:            herdrKind,
-					Cwd:             cwd,
-					ExplicitSession: sid,
-					MarkStarted:     true,
-				})
-			}
-		} else if machine != "" {
-			go s.syncRemotePaneContext(context.Background(), machine, nodePaneContext{
-				PaneID:          paneID,
-				Name:            name,
-				Kind:            herdrKind,
-				Cwd:             cwd,
-				MarkStarted:     true,
-				ExcludeSessions: s.collectRemoteExcludeSessions(machine),
-			})
-		}
-	}
-	return paneID, wsID, err
-}
-
-func (s *Server) closeWorkspace(w http.ResponseWriter, r *http.Request) {
-	if err := s.herdr.Call(r.Context(), "workspace.close", map[string]any{"workspace_id": r.PathValue("id")}, nil); err != nil {
-		fail(w, err)
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 // listDirs powers the hierarchical directory tree picker in the launcher.
@@ -1376,10 +849,10 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 
 func fail(w http.ResponseWriter, err error) {
 	code := 502
-	var he *HerdrError
-	if errors.As(err, &he) {
+	var me *MachineError
+	if errors.As(err, &me) {
 		code = 409
-		if strings.Contains(he.Code, "not_found") {
+		if strings.Contains(me.Code, "not_found") {
 			code = 404
 		}
 	}

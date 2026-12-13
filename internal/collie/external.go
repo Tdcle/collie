@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -23,10 +22,10 @@ import (
 )
 
 // External sessions are claude / codex / agy running in an ordinary terminal
-// (iTerm, VS Code, tmux, an SSH session…) rather than inside herdr. Collie
+// (iTerm, VS Code, tmux, an SSH session…). Collie discovers them from the
 // cannot type into those terminals, but every agent keeps its conversation on
 // disk, so it can show them read-only, and take one over: stop the original
-// process and resume the same conversation in a herdr pane, where it becomes
+// process and resume the same conversation cleanly.
 // a normal agent you can talk to from anywhere.
 type External struct {
 	ID      string    `json:"id"` // "<kind>-<pid>", plus "@machine" on the hub
@@ -47,7 +46,7 @@ type External struct {
 	// Live: it runs right now (a process, or a turn the app is running). A
 	// desktop app's conversation is listed while it rests too.
 	Live bool `json:"live"`
-	// CanTakeOver: it can be continued in a herdr pane from here.
+	// CanTakeOver: whether this external session can be resumed/continued.
 	CanTakeOver bool       `json:"can_take_over,omitempty"`
 	Run         *[2]string `json:"run,omitempty"`
 
@@ -168,13 +167,10 @@ func isDesktopOrHelperProc(kind string, args []string) bool {
 }
 
 // terminalApp names what an agent process runs in, from its ancestors.
-func terminalApp(ps map[int]*proc, p *proc) (app string, inHerdr bool) {
+func terminalApp(ps map[int]*proc, p *proc) (app string, skip bool) {
 	sawShell := false
 	for q, n := ps[p.ppid], 0; q != nil && n < 30; q, n = ps[q.ppid], n+1 {
 		name := strings.ToLower(q.name)
-		if strings.HasPrefix(name, "herdr") {
-			return "", true
-		}
 		if shells[name] {
 			sawShell = true
 		}
@@ -222,7 +218,7 @@ var externalCache struct {
 	list []*External
 }
 
-// externalSessions finds interactive agents on this machine outside herdr.
+// externalSessions finds interactive agents running on this machine.
 func (s *Server) externalSessions() []*External {
 	externalCache.Lock()
 	defer externalCache.Unlock()
@@ -240,7 +236,7 @@ func (s *Server) externalSessions() []*External {
 		if kind == "" || isDesktopOrHelperProc(kind, p.args) {
 			continue
 		}
-		// Even a wrapper child or a herdr process can own a CLI transcript.
+		// Even a wrapper child can own a CLI transcript.
 		if kind == "agy" {
 			if id := agyConversationArg(p.args); conversationRe.MatchString(id) {
 				listed[sessionExcludeKey(kind, id)] = true
@@ -275,11 +271,11 @@ func (s *Server) externalSessions() []*External {
 	used := map[int]bool{}
 	var candidates, codex []*External
 	for _, p := range cands {
-		app, inHerdr := terminalApp(ps, p)
+		app, skip := terminalApp(ps, p)
 		if r := regOf[p.pid]; r != nil {
 			used[r.PID] = true
 		}
-		if inHerdr {
+		if skip {
 			continue
 		}
 		if r := regOf[p.pid]; r != nil && strings.HasPrefix(r.Entrypoint, "claude-desktop") {
@@ -334,7 +330,7 @@ func (s *Server) externalSessions() []*External {
 	}
 	// The desktop apps' conversations, running or resting (desktop.go).
 	list = append(list, s.desktopSessions(regs, listed, now)...)
-	// Collie's own workers (a herdr pane while they run, its history after)
+	// Collie's own workers (while they run, and their history after)
 	// are listed as Collie's, not as the computer's other sessions.
 	kept := list[:0]
 	for _, e := range list {
@@ -376,9 +372,9 @@ func (s *Server) reachable(e *External) {
 			e.CanSend = true
 		}
 	case "pi":
-		e.ReadOnly = "Pi 不支持从外面发消息；要对话可以在 herdr 里接管"
+		e.ReadOnly = "Pi 不支持从外面发消息"
 	default:
-		e.ReadOnly = "Antigravity 不支持从外面发消息；要对话可以在 herdr 里接管"
+		e.ReadOnly = "Antigravity 不支持从外面发消息"
 	}
 }
 
@@ -922,7 +918,7 @@ func (s *Server) offlineExternalSnapshot(machine string) []*External {
 }
 
 func (s *Server) fetchRemoteExternal(m Machine) []*External {
-	client, err := s.herdr.Client(m.ID)
+	client, err := s.fleet.Client(m.ID)
 	if err != nil {
 		return nil
 	}
@@ -1121,7 +1117,7 @@ func (s *Server) isCodexSessionLockedOn(ctx context.Context, machine, session st
 	if machine == "" {
 		return s.codexThreadWriterLocked(session)
 	}
-	client, err := s.herdr.Client(machine)
+	client, err := s.fleet.Client(machine)
 	if err != nil {
 		return false
 	}
@@ -1137,123 +1133,6 @@ func (s *Server) isCodexSessionLockedOn(ctx context.Context, machine, session st
 		Locked bool `json:"locked"`
 	}
 	return json.NewDecoder(resp.Body).Decode(&body) == nil && body.Locked
-}
-
-// takeOverExternal stops an external agent (if live) and resumes its
-// conversation in a new herdr workspace on the same machine, optionally
-// sending an initial user prompt right away.
-func (s *Server) takeOverExternal(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Prompt string `json:"prompt"`
-		Label  string `json:"label"`
-		Model  string `json:"model"`
-		Effort string `json:"effort"`
-	}
-	if r.Body != nil {
-		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body)
-	}
-	if !modelNameRe.MatchString(body.Model) || !modelNameRe.MatchString(body.Effort) {
-		writeJSON(w, 400, map[string]any{"error": "invalid model or effort"})
-		return
-	}
-	id := r.PathValue("id")
-	if strings.HasPrefix(id, "ag-cli-") {
-		if _, busy := s.agyResuming.LoadOrStore(id, true); busy {
-			writeJSON(w, 409, map[string]any{"error": "正在恢复这个会话"})
-			return
-		}
-		defer s.agyResuming.Delete(id)
-		s.invalidateExternalCaches()
-		defer s.invalidateExternalCaches()
-	}
-	e := s.externalByID(id)
-	if e == nil {
-		writeJSON(w, 404, map[string]any{"error": "这个会话已经结束了"})
-		return
-	}
-	if e.App == appAgyCLI && !e.CanTakeOver {
-		writeJSON(w, 409, map[string]any{"error": e.ReadOnly})
-		return
-	}
-	if e.Session == "" || e.Cwd == "" {
-		writeJSON(w, 409, map[string]any{"error": "找不到这个会话的记录或目录，无法继续对话"})
-		return
-	}
-	args := resumeArgs(e.Kind, e.Session)
-	if len(args) == 0 {
-		writeJSON(w, 409, map[string]any{"error": "暂不支持继续这种类型的会话"})
-		return
-	}
-	if e.Kind == "codex" && s.codexThreadWriterLocked(e.Session) {
-		_ = s.tryClearCodexWriterLock(e.Session)
-	}
-	args = append(modelArgs(e.Kind, body.Model, body.Effort), args...)
-	if e.Live && !e.CanTakeOver {
-		writeJSON(w, 409, map[string]any{"error": "这个会话正在 " + e.App + " 里执行，请等它当前步骤跑完后再发消息"})
-		return
-	}
-	// Two processes writing one conversation would garble it: stop the
-	// original first, the way Ctrl-C would, and give it a moment to save.
-	if e.PID > 0 && !stopProcess(e.PID) {
-		writeJSON(w, 409, map[string]any{"error": "原来的进程没有退出（PID " + strconv.Itoa(e.PID) + "），请先关闭原终端里的会话"})
-		return
-	}
-	cwd := s.expand(e.Cwd)
-	if e.App == appAgyCLI {
-		cwd = e.Cwd
-		if issue := s.agyCLIResumeIssue(e.Session, cwd); issue != "" {
-			writeJSON(w, 409, map[string]any{"error": issue})
-			return
-		}
-	} else if !isDir(cwd) {
-		cwd = s.home
-	}
-	externalCache.Lock()
-	externalCache.at = time.Time{}
-	externalCache.Unlock()
-	forgetDesktopRows()
-	name := s.freeName(r.Context(), e.Kind)
-	if !nameRe.MatchString(name) {
-		name = e.Kind + "-" + strings.SplitN(e.Session, "-", 2)[0]
-	}
-	label := strings.TrimSpace(body.Label)
-	if label == "" {
-		label = strings.TrimSpace(e.Title)
-	}
-	if label == "" {
-		label = name
-	}
-	if len([]rune(label)) > 48 {
-		label = string([]rune(label)[:48])
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
-	defer cancel()
-	pane, ws, err := s.startAgent(ctx, "", kinds[e.Kind], name, cwd, label, args)
-	var he *HerdrError
-	if err != nil && !(errors.As(err, &he) && he.Code == "agent_not_ready") {
-		fail(w, err)
-		return
-	}
-	if pane != "" {
-		local, _ := split(pane)
-		s.herdr.RememberSession(local, e.Session)
-	}
-	if pane != "" && (body.Model != "" || body.Effort != "") {
-		s.herdr.RememberRun(pane, body.Model, body.Effort)
-	} else if pane != "" && e.Run != nil {
-		s.herdr.RememberRun(pane, e.Run[0], e.Run[1])
-	}
-	var warn string
-	if p := strings.TrimSpace(body.Prompt); p != "" && pane != "" {
-		if perr := s.waitIdleAndPrompt(ctx, pane, cwd, p, 25*time.Second); perr != nil {
-			warn = "会话已连接，但消息发送失败：" + perr.Error()
-		}
-	}
-	out := map[string]any{"pane_id": pane, "workspace_id": ws, "name": name}
-	if warn != "" {
-		out["warning"] = warn
-	}
-	writeJSON(w, 200, out)
 }
 
 // sortSessions puts running sessions first, then the most recently active.

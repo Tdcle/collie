@@ -1,11 +1,9 @@
 package collie
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
@@ -87,92 +85,6 @@ func memoryCatalog(t *testing.T, f *runtimeFixture) {
 		projectStore.list, projectStore.loaded = prev, loaded
 		projectStore.Unlock()
 	})
-}
-
-func TestMemoryProposalDispatchAndRouterDelta(t *testing.T) {
-	f := newRuntimeFixture(t)
-	memoryCatalog(t, f)
-	ctx := context.Background()
-	c := memoryCommand{Project: "project", Layer: "current", Slug: "current", Content: "first approved state", Reason: "checked log"}
-	f.post(t, "project-memory/commit", c, 200)
-	other := c
-	other.Project = "other"
-	other.Content = "foreign state"
-	f.post(t, "project-memory/commit", other, 200)
-	a := f.spawn(t, "worker", "original")["attempt_id"].(string)
-	c.Attempt = a
-	c.Task = "task"
-	c.Base = 1
-	c.Content = "newly verified state"
-	c.Evidence = []string{"test-output/42"}
-	proposal := f.postAs(t, "win-fixture", "project-memory/propose", c, 201)["proposal_id"].(string)
-	f.postAs(t, "win-fixture", "project-memory/approve", map[string]string{"proposal_id": proposal, "role": "router", "reason": "spoof"}, 403)
-	bad := c
-	bad.Project = "other"
-	f.postAs(t, "win-fixture", "project-memory/propose", bad, 400)
-	review := memoryCommand{Proposal: proposal, Reason: "checked test-output/42"}
-	rev := f.post(t, "project-memory/approve", review, 200)["rev_id"].(string)
-	// Approval between dispatch reservation and first transport must not alter a retry.
-	f.spawn(t, "worker", "original")
-	f.sp.tick(ctx)
-	if len(f.worker.prompts) != 1 || !strings.Contains(f.worker.prompts[0].text, "first approved state") || strings.Contains(f.worker.prompts[0].text, "newly verified state") {
-		t.Fatal(f.worker.prompts)
-	}
-	w := f.sp.st.Workers["worker"]
-	for i := range 2 {
-		tr := &Trigger{ID: fmt.Sprint("follow", i), Source: "router", Text: "continue"}
-		f.sp.deliver(ctx, w.Name, w.PaneID, []*Trigger{tr})
-		if len(f.worker.prompts) != 2+i || strings.Contains(f.worker.prompts[1+i].text, "newly verified state") != (i == 0) {
-			t.Fatal(f.worker.prompts)
-		}
-	}
-	f.post(t, "spawn", map[string]string{"machine": "win", "kind": "claude", "cwd": "C:/repo", "task": "next task", "name": "next", "request_id": "next"}, 202)
-	next := f.sp.st.Workers["next"]
-	for _, tr := range f.sp.st.Triggers {
-		if tr.Key == "brief/"+next.AttemptID {
-			f.sp.deliver(ctx, next.Name, next.PaneID, []*Trigger{tr})
-			break
-		}
-	}
-	last := f.worker.prompts[len(f.worker.prompts)-1].text
-	if !strings.Contains(last, "next task") || !strings.Contains(last, "newly verified state") || !strings.Contains(last, "test-output/42") || strings.Contains(last, "foreign state") {
-		t.Fatal(last)
-	}
-	// Verified ledger identity on a different machine must be vetoed even if the path matches.
-	wrong := *w
-	wrong.Machine = "other-machine"
-	b := ledgerOK[ProjectBinding](t)(f.sp.workerMemoryBinding(&wrong))
-	if !b.Ambiguous || b.ProjectID != "" {
-		t.Fatal(b)
-	}
-	for i, tr := range []*Trigger{
-		{MemoryHints: []string{"project"}}, {MemoryProject: "project"}, {MemoryProject: "project"},
-	} {
-		tr.ID = fmt.Sprintf("router%d", i)
-		tr.Source = "chat"
-		tr.Text = "same project name"
-		f.sp.deliver(ctx, routerName, "r:p1", []*Trigger{tr}, "native-router")
-		if strings.Contains(f.router.prompts[i].text, "newly verified state") != (i == 1) {
-			t.Fatal(f.router.prompts)
-		}
-	}
-	f.post(t, "project-memory/revert", memoryCommand{Revision: rev, Reason: "withdraw after audit"}, 200)
-	f.post(t, "project-memory/revert", memoryCommand{Revision: rev, Reason: "stale undo"}, 409)
-	req := httptest.NewRequest("GET", "/api/super/eval?window=all", nil)
-	req.Header.Set("Authorization", "Bearer fixture")
-	rec := httptest.NewRecorder()
-	f.api.ServeHTTP(rec, req)
-	var r evalReport
-	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &r) != nil || !r.Sections[2].Active || len(r.Sections[2].Metrics) != 5 {
-		t.Fatal(rec.Body.String())
-	}
-	assertMetric(t, r, "memory_project_hit_pct", "crit", 75)
-	assertMetric(t, r, "memory_cross_project_leaks", "ok", 0)
-	assertMetric(t, r, "memory_proposal_accept_pct", "ok", 100)
-	rejected := f.postAs(t, "win-fixture", "project-memory/propose", c, 201)["proposal_id"].(string)
-	f.post(t, "project-memory/reject", memoryCommand{Proposal: rejected, Reason: "superseded"}, 200)
-	assertMetric(t, getEval(t, f.hub, ""), "memory_proposal_accept_pct", "ok", 50)
-	assertMetric(t, r, "memory_conflict_reverts", "ok", 2)
 }
 
 func TestMemoryEvalPercentileAndWindow(t *testing.T) {

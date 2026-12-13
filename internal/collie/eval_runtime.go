@@ -74,7 +74,7 @@ func (h *tunnelHistory) counts(since int64) (connections, reconnects int) {
 
 func (s *Server) addRuntime(r *evalReport, since int64) {
 	online, total, connections, reconnects := 0, 0, 0, 0
-	if s.herdr != nil {
+	if s.fleet != nil {
 		for _, m := range s.allMachines() {
 			if !m.Local && m.isWindows() {
 				total++
@@ -83,9 +83,9 @@ func (s *Server) addRuntime(r *evalReport, since int64) {
 				}
 			}
 		}
-		s.herdr.mu.RLock()
-		connections, reconnects = s.herdr.winConnections.counts(since)
-		s.herdr.mu.RUnlock()
+		s.fleet.mu.RLock()
+		connections, reconnects = s.fleet.winConnections.counts(since)
+		s.fleet.mu.RUnlock()
 	}
 	r.add(1, percentMetric("win_online_pct", "Windows 节点当前在线率", "分母为已知 Windows 节点，检查离线节点的 collie node 服务与 Hub 连通性。", online, total), "")
 	samples := connections

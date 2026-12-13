@@ -185,7 +185,7 @@ func outdated(have, latest string) bool {
 func (s *Server) getVersion(w http.ResponseWriter, r *http.Request) {
 	latest := latestVersion(false)
 	var old []string
-	for _, m := range s.herdr.Machines() {
+	for _, m := range s.fleet.Machines() {
 		v := m.Version
 		if m.Local {
 			v = version
@@ -199,7 +199,7 @@ func (s *Server) getVersion(w http.ResponseWriter, r *http.Request) {
 
 // selfUpdate replaces this computer's collie with the latest release and
 // restarts it in place (same process id, so launchd, systemd or nohup keep
-// tracking it). herdr and the agents in it keep running meanwhile.
+// tracking it). Local sessions keep running meanwhile.
 func (s *Server) selfUpdate(w http.ResponseWriter, r *http.Request) {
 	if !selfUpdateMu.TryLock() {
 		writeJSON(w, 409, map[string]any{"error": "升级已在进行中，请稍候"})

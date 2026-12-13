@@ -97,7 +97,7 @@ func notebookEntryWorker(e *Entry) string {
 
 func (s *Server) notebookMachines() map[string]Machine {
 	machines := map[string]Machine{"": {Home: s.home}}
-	if s.herdr != nil {
+	if s.fleet != nil {
 		for _, m := range s.allMachines() {
 			machines[m.ID] = m
 		}

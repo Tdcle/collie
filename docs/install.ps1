@@ -14,7 +14,7 @@
 #     powershell -ExecutionPolicy Bypass -File docs\install.ps1 node --hub http://<hub>:7788 --code <配对码>
 #
 # 环境变量：COLLIE_REPO（默认 Tdcle/collie）、COLLIE_BIN_DIR（默认 ~/.local/bin）、
-# COLLIE_BINARY（直接安装这个现成的文件）、COLLIE_VERSION（默认 latest）、COLLIE_NO_HERDR=1。
+# COLLIE_BINARY（直接安装这个现成的文件）、COLLIE_VERSION（默认 latest）。
 
 $ErrorActionPreference = "Stop"
 
@@ -252,89 +252,6 @@ function Register-AutoStart([string]$Name, [string[]]$SubArgs) {
   Say "    管理：collie daemon status|restart|stop $Name"
 }
 
-# ------------------------------------------------------------------ herdr
-function Find-Herdr {
-  $c = Get-Command herdr -ErrorAction SilentlyContinue
-  if ($c) { return $c.Source }
-  $cands = @(
-    (Join-Path $HOME ".local\bin\herdr.exe"),
-    (Join-Path $env:LOCALAPPDATA "Programs\Herdr\bin\herdr.exe"),
-    (Join-Path $HOME ".herdr\packages\standalone\current\herdr.exe")
-  )
-  foreach ($p in $cands) {
-    if ($p -and (Test-Path $p)) { return $p }
-  }
-  return $null
-}
-
-function Check-Herdr([string]$Note = "") {
-  $hb = Find-Herdr
-  if (-not $hb -and -not $env:COLLIE_NO_HERDR) {
-    Step "安装 herdr（Collie 通过它看到和管理 agent；不想装可设 `$env:COLLIE_NO_HERDR=1）"
-    try {
-      $script = Invoke-RestMethod -UseBasicParsing -Uri "https://herdr.dev/install.ps1"
-      & ([scriptblock]::Create($script)) | Out-Null
-      $hb = Find-Herdr
-    } catch {
-      Warn "herdr 自动安装未成功，可稍后手动运行：irm https://herdr.dev/install.ps1 | iex"
-    }
-  }
-  if (-not $hb) {
-    $suffix = if ($Note) { "（$Note）" } else { "" }
-    Warn "没找到 herdr：没有它，这台电脑上的 agent 不会出现在 Collie 里$suffix。"
-    Say "    安装：irm https://herdr.dev/install.ps1 | iex"
-    return
-  }
-  $hbDir = Split-Path -Parent $hb
-  Ensure-UserPath $hbDir
-
-  $stOut = ""
-  try { $stOut = (& $hb status 2>$null) -join "`n" } catch {}
-  if ($stOut -notmatch "status:\s*running") {
-    Start-Process -FilePath $hb -ArgumentList @("server") -WindowStyle Hidden
-    Start-Sleep -Seconds 2
-    try { $stOut = (& $hb status 2>$null) -join "`n" } catch {}
-    if ($stOut -match "status:\s*running") {
-      Step "已在后台启动 herdr 服务端（herdr server）"
-    } else {
-      Warn "herdr 服务端没起来：请运行一次 herdr 或 herdr server。"
-    }
-  }
-
-  $intOut = ""
-  try { $intOut = (& $hb integration status 2>$null) -join "`n" } catch { return }
-  $missing = @()
-  foreach ($pair in @(@("claude","claude"), @("codex","codex"), @("agy","antigravity-cli"))) {
-    if (-not (Get-Command $pair[0] -ErrorAction SilentlyContinue)) { continue }
-    $target = $pair[1]
-    $line = ($intOut -split "`r?`n" | Where-Object { $_ -like "${target}:*" } | Select-Object -First 1)
-    if ($line -and ($line -notlike "*: current*")) {
-      $missing += $target
-    }
-  }
-  if ($missing.Count -gt 0) {
-    if (-not $env:COLLIE_NO_HERDR -and -not $env:COLLIE_NO_INTEGRATION) {
-      Step ("安装 herdr 的 agent 集成：" + ($missing -join " ") + "（不想自动改 agent 配置可设 `$env:COLLIE_NO_INTEGRATION=1）")
-      $failed = @()
-      foreach ($t in $missing) {
-        try {
-          & $hb integration install $t 2>$null | Out-Null
-          if ($LASTEXITCODE -ne 0) { $failed += $t }
-        } catch {
-          $failed += $t
-        }
-      }
-      if ($failed.Count -gt 0) {
-        Warn "以下 agent 的 herdr 集成没装上，可以稍后手动运行："
-        foreach ($t in $failed) { Say "      herdr integration install $t" }
-      }
-    } else {
-      Warn "这些 agent 还没装 herdr 集成：运行下面的命令让 herdr 能识别它们："
-      foreach ($t in $missing) { Say "      herdr integration install $t" }
-    }
-  }
-}
-
 # ------------------------------------------------------------------ main
 $Mode = if ($args.Count -gt 0) { $args[0] } else { "" }
 $Rest = if ($args.Count -gt 1) { @($args[1..($args.Count - 1)]) } else { @() }
@@ -347,7 +264,6 @@ switch ($Mode) {
     Say "  让这台电脑做 hub：   collie -url http://<本机内网 IP>:7788"
     Say "  把电脑加入 hub：     collie node --hub http://<hub>:7788 --code <配对码>"
     Say "  （加 node / hub 参数运行本脚本，会顺便配置后台常驻与登录自启）"
-    Check-Herdr
   }
   "node" {
     $hubArg = ""
@@ -377,12 +293,12 @@ switch ($Mode) {
     $svcArgs = @()
     for ($i = 0; $i -lt $Rest.Count; $i++) {
       $a = $Rest[$i]
-      if ($a -eq "--name" -or $a -eq "--socket" -or $a -eq "--ui") {
+      if ($a -eq "--name" -or $a -eq "--ui") {
         if ($i + 1 -lt $Rest.Count) {
           $svcArgs += @($a, $Rest[$i + 1])
           $i++
         }
-      } elseif ($a -like "--name=*" -or $a -like "--socket=*" -or $a -like "--ui=*") {
+      } elseif ($a -like "--name=*" -or $a -like "--ui=*") {
         $svcArgs += $a
       } elseif ($a -eq "--hub" -or $a -eq "--code") {
         $i++
@@ -391,14 +307,12 @@ switch ($Mode) {
     Register-AutoStart "node" $svcArgs
     Say "    在 hub 的侧栏里能看到这台 Windows 电脑了。"
     Say "    本机界面：http://127.0.0.1:17788（用 Chrome/Edge 打开可以安装成桌面应用）"
-    Check-Herdr
   }
   "hub" {
     Install-Binary
     Register-AutoStart "hub" $Rest
     Say "    打开 hub 的地址；手机配对：collie pair（或在「设备」页扫码）。"
     Say "    首次登录的令牌在 $HOME\.collie\token。"
-    Check-Herdr "hub 本身照常能用"
   }
   default {
     Die "不认识的参数：$Mode（可以是 node、hub，或者不带参数）"

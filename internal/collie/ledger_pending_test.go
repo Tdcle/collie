@@ -56,7 +56,7 @@ func TestPendingAndManualReview(t *testing.T) {
 
 func TestAuthorizedReview(t *testing.T) {
 	f := newRuntimeFixture(t)
-	id := f.post(t, "spawn", map[string]any{"task_id": "task", "machine": "win", "kind": "claude", "task": "release", "name": "worker", "high_impact": true, "acceptance": []AcceptanceCriterion{{"test", "check"}}}, 202)["attempt_id"].(string)
+	id := f.post(t, "spawn", map[string]any{"task_id": "task", "machine": "win", "kind": "codex", "task": "release", "name": "worker", "high_impact": true, "acceptance": []AcceptanceCriterion{{"test", "check"}}}, 202)["attempt_id"].(string)
 	f.report(t, id, "result", "ready")
 	task := ledgerOK[Task](t)(f.sp.ledger.GetTask("task"))
 	if !task.HighImpact {

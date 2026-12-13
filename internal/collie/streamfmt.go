@@ -18,14 +18,14 @@ var (
 	linkMarkerBare  = regexp.MustCompile("\x01L:([^\x02]+)\x02")
 	plainParenLink  = regexp.MustCompile(`([\p{Han}A-Za-z0-9][^\n。！？；：()（）]{1,36}?)\s*\(\s*(https?://[^\s()<>"]+)\s*\)`)
 	listOrBlockLead = regexp.MustCompile("(?m)^\\s*(?:[-*•+]\\s+|\\d+[.)]\\s+|#{1,6}\\s+|>\\s+|\\|.*\\||```|\\\\\\[|\\$\\$)")
-	shellCmdLeadRe  = regexp.MustCompile(`^(?:\$\s+|#\s+)?(?:curl|wget|sudo|ssh|scp|rsync|git|cd|ls|pwd|cat|head|tail|less|echo|printf|export|env|source|chmod|chown|mkdir|rmdir|cp|mv|rm|ln|find|grep|rg|sed|awk|xargs|tar|unzip|zip|ps|top|kill|pkill|lsof|nohup|systemctl|journalctl|service|apt|apt-get|yum|dnf|pacman|apk|brew|winget|choco|scoop|pip|pip3|uv|conda|poetry|python|python3|pytest|node|npm|npx|pnpm|yarn|bun|deno|go|gofmt|cargo|rustc|javac|java|mvn|gradle|dotnet|docker|docker-compose|kubectl|helm|terraform|make|cmake|ninja|tailscale|whoami|ip|ifconfig|ping|netstat|ss|ufw|tmux|screen|launchctl|powershell|pwsh|cmd|herdr|collie)\b`)
+	shellCmdLeadRe  = regexp.MustCompile(`^(?:\$\s+|#\s+)?(?:curl|wget|sudo|ssh|scp|rsync|git|cd|ls|pwd|cat|head|tail|less|echo|printf|export|env|source|chmod|chown|mkdir|rmdir|cp|mv|rm|ln|find|grep|rg|sed|awk|xargs|tar|unzip|zip|ps|top|kill|pkill|lsof|nohup|systemctl|journalctl|service|apt|apt-get|yum|dnf|pacman|apk|brew|winget|choco|scoop|pip|pip3|uv|conda|poetry|python|python3|pytest|node|npm|npx|pnpm|yarn|bun|deno|go|gofmt|cargo|rustc|javac|java|mvn|gradle|dotnet|docker|docker-compose|kubectl|helm|terraform|make|cmake|ninja|tailscale|whoami|ip|ifconfig|ping|netstat|ss|ufw|tmux|screen|launchctl|powershell|pwsh|cmd|collie)\b`)
 	codeStmtLeadRe  = regexp.MustCompile(`^(?:import\s+\S|from\s+\S+\s+import\s+|package\s+\w+|func\s+\w+|def\s+\w+|async\s+def\s+|class\s+\w+|const\s+\w+|let\s+\w+|var\s+\w+|export\s+(?:default|const|function|class)\b|return\b|if\s*\(|for\s*\(|while\s*\(|#include\b)`)
 	mdStripFenceRe  = regexp.MustCompile("(?m)^```[A-Za-z0-9_+-]*\\s*$")
 	mdStripLinkRe   = regexp.MustCompile(`\[([^\]\n]+)\]\((?:<[^>\n]+>|[^)\s]+)\)`)
 )
 
 // stripANSICodes removes CSI/OSC escape sequences and HTML comments (`<!-- -->`)
-// injected by ratatui/herdr while preserving line breaks.
+// injected by TUI renderers while preserving line breaks.
 func stripANSICodes(s string) string {
 	if !strings.Contains(s, "\x1b") && !strings.Contains(s, "<!--") {
 		return s

@@ -10,7 +10,7 @@ import (
 
 func TestBrowserSayReceiptSurvivesRetry(t *testing.T) {
 	dir := t.TempDir()
-	srv := &Server{herdr: newHerdr("", "hub", dir), home: dir}
+	srv := &Server{fleet: newFleet("hub", dir), home: dir}
 	sp, err := newSuper(srv, dir)
 	if err != nil {
 		t.Fatal(err)
@@ -47,7 +47,7 @@ func TestBrowserSayReceiptSurvivesRetry(t *testing.T) {
 
 func TestDispatchPriorityAndProjectAwareness(t *testing.T) {
 	dir := t.TempDir()
-	srv := &Server{herdr: newHerdr("", "hub", dir), home: dir}
+	srv := &Server{fleet: newFleet("hub", dir), home: dir}
 	sp, err := newSuper(srv, dir)
 	if err != nil {
 		t.Fatal(err)
@@ -64,10 +64,10 @@ func TestDispatchPriorityAndProjectAwareness(t *testing.T) {
 	sp.mu.Unlock()
 
 	// Register two remote computers: Mac (online) and Win (online).
-	srv.herdr.mu.Lock()
-	srv.herdr.remote["mac1"] = &Machine{ID: "mac1", Name: "Mac", Home: "/Users/test", Online: true, Agents: []string{"codex", "claude"}}
-	srv.herdr.remote["wlc"] = &Machine{ID: "wlc", Name: "Win", Home: `C:\Users\26422`, Online: true, EngineCaps: []string{engineCapability}, Agents: []string{"codex"}}
-	srv.herdr.mu.Unlock()
+	srv.fleet.mu.Lock()
+	srv.fleet.remote["mac1"] = &Machine{ID: "mac1", Name: "Mac", Home: "/Users/test", Online: true, Agents: []string{"codex", "claude"}}
+	srv.fleet.remote["wlc"] = &Machine{ID: "wlc", Name: "Win", Home: `C:\Users\26422`, Online: true, EngineCaps: []string{engineCapability}, Agents: []string{"codex"}}
+	srv.fleet.mu.Unlock()
 
 	// Seed sidebar projects on Win and Mac.
 	projectStore.Lock()
@@ -142,9 +142,9 @@ func TestDispatchPriorityAndProjectAwareness(t *testing.T) {
 
 	// 4. Tier 3 live availability fallback: when default WorkerMachine ("mac1") goes offline,
 	//    resolveAutoWorkerTarget("") automatically switches to online "wlc" ("Win")!
-	srv.herdr.mu.Lock()
-	srv.herdr.remote["mac1"].Online = false
-	srv.herdr.mu.Unlock()
+	srv.fleet.mu.Lock()
+	srv.fleet.remote["mac1"].Online = false
+	srv.fleet.mu.Unlock()
 
 	autoM, autoK := sp.resolveAutoWorkerTarget("")
 	if autoM != "wlc" || autoK != "codex" {

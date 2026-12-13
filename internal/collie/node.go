@@ -29,11 +29,8 @@ import (
 
 // A node joins this computer to a Collie hub. It dials out to the hub (so
 // laptops behind NAT work, and no port is opened here), keeps one multiplexed
-// connection, and serves two kinds of streams the hub opens on it:
-//
-//	"herdr" — piped straight to this computer's herdr socket
-//	"http"  — this computer's own pane API: chat transcripts, screens,
-//	          directories, launching agents
+// connection, and serves "http" streams the hub opens on it for this
+// computer's node API: structured engines, transcripts, directories, quotas.
 type nodeConfig struct {
 	Hub   string `json:"hub"`
 	ID    string `json:"id"`
@@ -63,7 +60,6 @@ func runNode(args []string) {
 	pairOnly := fs.Bool("pair-only", false, "join the hub and exit (a service runs `collie node` afterwards)")
 	daemonFlag := fs.Bool("daemon", false, "after pairing, start background daemon supervisor and register logon auto-start")
 	ui := fs.String("ui", envOr("COLLIE_UI", defaultLocalUI), "serve the hub's web UI on this computer at this address (off: don't)")
-	sock := fs.String("socket", defaultHerdrSocket(home), "herdr API socket")
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: collie node --hub <address> --code <pairing code>   (first time)\n       collie node                                          (afterwards)\n\n")
 		fs.PrintDefaults()
@@ -93,7 +89,7 @@ func runNode(args []string) {
 			var svcArgs []string
 			fs.Visit(func(f *flag.Flag) {
 				switch f.Name {
-				case "name", "socket", "ui":
+				case "name", "ui":
 					svcArgs = append(svcArgs, "--"+f.Name, f.Value.String())
 				}
 			})
@@ -123,7 +119,7 @@ func runNode(args []string) {
 		bin = r
 	}
 	bin = stableBin(bin, collieDir())
-	srv := &Server{herdr: newHerdr(*sock, host, home), home: home, node: true}
+	srv := &Server{fleet: newFleet(host, home), home: home, node: true}
 	srv.initReceipts(collieDir())
 	srv.initEngines()
 	defer srv.closeEngines()
@@ -137,7 +133,7 @@ func runNode(args []string) {
 	backoff := time.Second
 	for ctx.Err() == nil {
 		start := time.Now()
-		err := nodeSession(ctx, cfg, *name, host, home, bin, *sock, api, caps)
+		err := nodeSession(ctx, cfg, *name, host, home, bin, api, caps)
 		if errors.Is(err, errRevoked) {
 			fmt.Fprintln(os.Stderr, "hub 拒绝了这台电脑（可能已在设备列表里移除）。重新配对：collie node --hub", cfg.Hub, "--code <新配对码>")
 			os.Exit(78)
@@ -216,12 +212,9 @@ func pairNode(hub, code, name, hostname, home string) (nodeConfig, error) {
 
 var errRevoked = errors.New("revoked")
 
-const (
-	nodeStreamHeaderTimeout = 5 * time.Second
-	nodeHerdrDialTimeout    = 12 * time.Second
-)
+const nodeStreamHeaderTimeout = 5 * time.Second
 
-func nodeSession(ctx context.Context, cfg nodeConfig, name, hostname, home, bin, sock string, api http.Handler, caps ...string) error {
+func nodeSession(ctx context.Context, cfg nodeConfig, name, hostname, home, bin string, api http.Handler, caps ...string) error {
 	u, err := url.Parse(cfg.Hub)
 	if err != nil {
 		return err
@@ -333,16 +326,6 @@ func nodeSession(ctx context.Context, cfg nodeConfig, name, hostname, home, bin,
 				return
 			}
 			switch kind {
-			case "herdr":
-				dctx, dcancel := context.WithTimeout(sessCtx, nodeHerdrDialTimeout)
-				h, err := dialHerdr(dctx, sock)
-				dcancel()
-				if err != nil {
-					log.Printf("herdr: %v", err)
-					st.Close()
-					return
-				}
-				bridgeNodeStream(sessCtx, st, h)
 			case "http":
 				select {
 				case ln.ch <- st:

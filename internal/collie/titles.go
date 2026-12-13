@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -95,9 +94,6 @@ func (s *Server) codexIDByNameAndCwd(name, cwd string) string {
 }
 
 func (s *Server) resolveCodexPaneSession(localPane, terminalTitle, cwd string) string {
-	if rem := s.herdr.SessionOf(localPane); rem != "" {
-		return rem
-	}
 	tt := terminalTitle
 	if i := strings.LastIndex(tt, " | "); i > 0 {
 		tt = tt[:i]
@@ -195,82 +191,9 @@ type paneSession struct {
 	Run     *[2]string `json:"run,omitempty"`     // model, effort it was started with
 }
 
-// localSessions maps this machine's agent panes (local ids) to their sessions.
-func (s *Server) localSessions(ctx context.Context) map[string]paneSession {
-	out := map[string]paneSession{}
-	agents, err := s.herdr.Agents(ctx)
-	if err != nil {
-		return out
-	}
-	if panes, err := s.herdr.Panes(ctx); err == nil {
-		alive := map[string]bool{}
-		for _, p := range panes {
-			alive[p.ID] = true
-		}
-		s.herdr.pruneRuns(alive, func(m string) bool { return m == "" })
-	}
-	for _, a := range agents {
-		local, machine := split(a.PaneID)
-		if machine != "" {
-			continue
-		}
-		sess := ""
-		if a.Session != nil {
-			if s := sessionID(a.Session.Kind, a.Session.Value); !strings.ContainsAny(s, `/\`) {
-				sess = s
-			}
-		}
-		kind := deref(a.Agent)
-		if sess == "" && kind == "codex" {
-			sess = s.resolveCodexPaneSession(local, a.TerminalTitle, deref(a.Cwd))
-		} else if sess == "" {
-			sess = s.herdr.SessionOf(local)
-		}
-		if kind == "codex" && sess != "" {
-			if f := s.herdr.Forked(local); f != "" {
-				sess = f
-			}
-		}
-		var t string
-		switch kind {
-		case "codex":
-			t = s.codexThreadName(sess)
-		case "agy":
-			if sess == "" {
-				// Antigravity doesn't tell herdr its conversation; pair it like the chat view does.
-				if p, _ := s.findTranscript("agy", "", "", local, deref(a.Cwd)); p != "" {
-					sess = filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(p))))
-				}
-			}
-			t = s.agyTitle(sess)
-		case "pi":
-			if p, _ := s.findTranscript("pi", "", sess, local, deref(a.Cwd)); p != "" {
-				if id, _, name := piSessionMeta(p); name != "" {
-					t = name
-				} else if t = firstUserLine(p, "pi"); t == "" && sess == "" {
-					sess = id
-				}
-			}
-		}
-		if t = cleanTitle(t); t == "" {
-			tt := a.TerminalTitle
-			if kind == "codex" {
-				// codex titles its terminal "<thread name> | <user>"
-				if i := strings.LastIndex(tt, " | "); i > 0 {
-					tt = tt[:i]
-				}
-			}
-			t = cleanTitle(tt)
-		}
-		run, _ := s.herdr.Run(local)
-		if run == nil && kind == "codex" && sess != "" {
-			run = s.codexThreadRun(sess)
-		}
-		if t != "" || sess != "" || run != nil {
-			out[local] = paneSession{Title: t, Session: sess, Run: run}
-		}
-	}
-	return out
+// localSessions maps this machine's sessions.
+func (s *Server) localSessions(_ context.Context) map[string]paneSession {
+	return map[string]paneSession{}
 }
 
 func (s *Server) getTitles(w http.ResponseWriter, r *http.Request) {
@@ -312,7 +235,7 @@ func (s *Server) titlesFor(machine string, ctx context.Context) map[string]paneS
 		var got map[string]paneSession
 		if machine == "" {
 			got = s.localSessions(ctx)
-		} else if client, err := s.herdr.Client(machine); err == nil {
+		} else if client, err := s.fleet.Client(machine); err == nil {
 			req, _ := http.NewRequestWithContext(ctx, "GET", "http://node/api/titles", nil)
 			if resp, err := client.Do(req); err == nil {
 				var body struct {
@@ -342,22 +265,11 @@ func (s *Server) titlesFor(machine string, ctx context.Context) map[string]paneS
 	return m
 }
 
-// freeName picks an unused handle like "claude-2" for an agent the human
-// didn't name; the UI shows the session's title instead.
-func (s *Server) freeName(ctx context.Context, kind string) string {
+// freeName picks an unused handle like "codex-2".
+func (s *Server) freeName(_ context.Context, kind string) string {
 	base := kind
 	if base == "antigravity" {
 		base = "agy"
 	}
-	taken := map[string]bool{}
-	if agents, err := s.herdr.Agents(ctx); err == nil {
-		for _, a := range agents {
-			taken[deref(a.Name)] = true
-		}
-	}
-	for i := 1; ; i++ {
-		if n := base + "-" + strconv.Itoa(i); !taken[n] {
-			return n
-		}
-	}
+	return base + "-1"
 }

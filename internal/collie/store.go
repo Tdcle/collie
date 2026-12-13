@@ -219,10 +219,9 @@ func normalizeRoles(roles []RoleProfile) error {
 
 type Settings struct {
 	Roles         []RoleProfile `json:"roles,omitempty"`
-	RouterKind    string   `json:"router_kind"`
-	RouterMachine string   `json:"router_machine,omitempty"`
-	RouterEngine  bool     `json:"router_engine"`
-	RouterArgs    []string `json:"router_args,omitempty"`
+	RouterKind    string        `json:"router_kind"`
+	RouterMachine string        `json:"router_machine,omitempty"`
+	RouterArgs    []string      `json:"router_args,omitempty"`
 	// Model and thinking effort, "" for the agent's own default.
 	RouterModel   string `json:"router_model,omitempty"`
 	RouterEffort  string `json:"router_effort,omitempty"`
@@ -280,7 +279,7 @@ func defaultState(home string) *State {
 		},
 		Settings: Settings{
 			Roles: []RoleProfile{},
-			RouterKind: "claude", WorkerKind: "claude", WorkerCwd: home,
+			RouterKind: "codex", WorkerKind: "codex", WorkerCwd: home,
 			NotifyLevel: "normal",
 		},
 	}

@@ -57,7 +57,7 @@ func (s *Server) scopeFor(kind string) driverScope {
 	if known {
 		account = hex.EncodeToString(mac.Sum(nil)[:12])
 	}
-	driver := kind + ":" + firstNonEmpty(engineDriverName(kind), "herdr") + ":v1"
+	driver := kind + ":" + firstNonEmpty(engineDriverName(kind), "native") + ":v1"
 	if st, e := os.Stat(findBin(kind, s.home)); e == nil {
 		driver += fmt.Sprintf("/%x-%x", st.Size(), st.ModTime().UnixNano())
 	}

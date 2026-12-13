@@ -461,7 +461,7 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 	}
 
 	// Cached cluster quotas & auth status (non-blocking; refreshes asynchronously when stale).
-	if s.herdr != nil {
+	if s.fleet != nil {
 		mqs, _ := s.cachedClusterQuotas()
 		for _, mq := range mqs {
 			mName := mq.Name
@@ -530,10 +530,10 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 
 	// Nodes health list.
 	c.Nodes = append(c.Nodes, evalNodeHealth{Name: "Hub", OS: "Linux", Local: true, Online: true})
-	if s.herdr != nil {
-		s.herdr.mu.RLock()
-		conns, reconns := s.herdr.winConnections.counts(since)
-		s.herdr.mu.RUnlock()
+	if s.fleet != nil {
+		s.fleet.mu.RLock()
+		conns, reconns := s.fleet.winConnections.counts(since)
+		s.fleet.mu.RUnlock()
 		for _, m := range s.allMachines() {
 			if m.Local {
 				continue

@@ -202,7 +202,7 @@ func TestSidebarDurableConsumption(t *testing.T) {
 	if jobs, e = s.sidebarJobs(); e != nil || len(jobs) != 0 {
 		t.Fatal(jobs, e)
 	}
-	// With no active watches this also works on a server with no herdr/RPC client.
+	// With no active watches this also works on a server with no remote RPC client.
 	sp.scanSidebarWatches(context.Background())
 	if len(sp.st.Triggers) != 1 {
 		t.Fatal(sp.st.Triggers)
@@ -298,9 +298,9 @@ func TestSidebarManagedPaneUsesWorkerMonitor(t *testing.T) {
 	defer db.Close()
 	s.sup = &Super{s: s, db: db, st: defaultState(dir)}
 	s.sup.st.Workers["owned"] = &Worker{Name: "owned", Thread: "origin", PaneID: "w1:p1@win"}
-	s.herdr = newHerdr("", "hub", dir)
+	s.fleet = newFleet("hub", dir)
 	win := &Machine{ID: "win", Online: true}
-	s.herdr.attach(win)
+	s.fleet.attach(win)
 	for i := 0; i < 2; i++ {
 		req := httptest.NewRequest("PUT", "/api/super/sends/one", strings.NewReader(`{"to":"w1:p1@win","text":"follow up"}`))
 		req.SetPathValue("id", "one")
@@ -317,7 +317,7 @@ func TestSidebarManagedPaneUsesWorkerMonitor(t *testing.T) {
 	if jobs, err := s.sidebarJobs(); err != nil || len(jobs) != 0 {
 		t.Fatal(jobs, err)
 	}
-	s.herdr.detach("win", win)
+	s.fleet.detach("win", win)
 	for _, target := range []string{"owned", "w1:p1@win"} {
 		req := httptest.NewRequest("PUT", "/api/super/sends/offline", strings.NewReader(`{"to":"`+target+`","text":"follow up"}`))
 		req.SetPathValue("id", "offline-"+strings.Split(target, ":")[0])

@@ -82,33 +82,6 @@ func externalAnchor(e *External, text string) sidebarAnchor {
 	return a
 }
 
-func (s *Server) paneAnchor(ctx context.Context, id, text string) *sidebarAnchor {
-	var out struct{ Agent agentDetail }
-	a := &sidebarAnchor{Input: inputDigest(text), Title: id}
-	if s.herdr.Call(ctx, "agent.get", map[string]any{"target": id}, &out) != nil {
-		return a
-	}
-	ag := out.Agent
-	a.Kind = canonicalSessionKind(deref(ag.Agent))
-	if ag.TerminalTitle != "" {
-		a.Title = clip(ag.TerminalTitle, 160)
-	}
-	if ag.Session != nil {
-		a.Session = sessionID(ag.Session.Kind, ag.Session.Value)
-	}
-	if a.Session == "" {
-		a.Session = s.boundSessionFor(a.Kind, id)
-	}
-	if a.Session == "" && a.Kind == "agy" && s.herdr.SessionOf(id) == "" {
-		return a
-	}
-	if t := s.transcriptFor("send:"+id, id, ag, map[string]*transcript{}); t != nil {
-		a.Kind = t.format
-		a.bind(t.path)
-	}
-	return a
-}
-
 func codexReplyTurn(b json.RawMessage) string {
 	var v struct {
 		Turn   struct{ ID string }
@@ -120,54 +93,7 @@ func codexReplyTurn(b json.RawMessage) string {
 
 func (s *Server) sidebarStatus(ctx context.Context, target string, a *sidebarAnchor) string {
 	if strings.Contains(target, ":") {
-		var out struct{ Agent agentDetail }
-		err := s.herdr.Call(ctx, "agent.get", map[string]any{"target": target}, &out)
-		if err != nil || out.Agent.Agent == nil {
-			if err != nil && !isHerdrNotFoundErr(err) {
-				return ""
-			}
-			panes, e := s.herdr.PanesOnMachine(ctx, "")
-			if e != nil {
-				return ""
-			}
-			for _, p := range panes {
-				if p.ID == target {
-					if deref(p.Agent) != "" || deref(p.DisplayAgent) != "" || isActiveAgentStatus(p.AgentStatus) {
-						return ""
-					}
-					screen, e := s.herdr.Read(ctx, target, "detection", "text", 0)
-					if e == nil && screenLooksLikeBareShell(screen.Text) {
-						return "missing"
-					}
-					return ""
-				}
-			}
-			return "missing"
-		}
-		if a.Kind != "" && canonicalSessionKind(deref(out.Agent.Agent)) != a.Kind {
-			return "missing"
-		}
-		if ref := out.Agent.Session; ref != nil && a.Session != "" {
-			if current := sessionID(ref.Kind, ref.Value); current != "" && current != a.Session {
-				return "missing"
-			}
-		}
-		st := out.Agent.Status
-		if st == "idle" || st == "done" {
-			rr, e := s.herdr.Read(ctx, target, "detection", "text", 0)
-			if e != nil {
-				return ""
-			}
-			switch {
-			case screenAsks(rr.Text):
-				return "blocked"
-			case hasBackground(rr.Text):
-				return "waiting"
-			case screenLooksActivelyWorking(rr.Text):
-				return "working"
-			}
-		}
-		return st
+		return "missing"
 	}
 	if a.PID > 0 {
 		// The process owner must actually answer. A denied process handle alone is

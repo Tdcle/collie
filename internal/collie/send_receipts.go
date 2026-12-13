@@ -78,7 +78,7 @@ func openSendReceipts(dir string) (*sql.DB, error) {
 		id TEXT PRIMARY KEY, target TEXT NOT NULL, digest TEXT NOT NULL, preview TEXT NOT NULL,
 		status TEXT NOT NULL DEFAULT 'unconfirmed', detail TEXT NOT NULL DEFAULT '')`)
 	if err == nil {
-		_, err = db.Exec(sidebarWatchSchema + attemptReceiptSchema + engineOpSchema + replaySchema)
+		_, err = db.Exec(sidebarWatchSchema + engineOpSchema + replaySchema)
 		if err == nil {
 			err = migrateEngineOps(db)
 		}
@@ -214,7 +214,7 @@ func (s *Server) handleSidebarReceipt(w http.ResponseWriter, r *http.Request, le
 			v.respond(w, legacy)
 			return
 		}
-		m, err := s.herdr.machine(machine)
+		m, err := s.fleet.machine(machine)
 		if err != nil {
 			v.Detail = err.Error()
 			v.respond(w, legacy)
@@ -304,11 +304,7 @@ func (s *Server) submitSidebar(parent context.Context, body sidebarSend) (string
 		return "rejected", "empty prompt", nil
 	}
 	if strings.Contains(body.To, ":") {
-		anchor := s.paneAnchor(ctx, body.To, text)
-		if err := s.herdr.prompt(ctx, body.To, text, false); err != nil {
-			return "unconfirmed", err.Error(), nil
-		}
-		return "accepted", "", anchor
+		return "rejected", "pane sessions are no longer supported", nil
 	}
 	anchor := new(sidebarAnchor)
 	code, detail := s.sendExternalText(ctx, body.To, text, "", "", anchor)

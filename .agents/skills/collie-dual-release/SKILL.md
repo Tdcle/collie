@@ -166,7 +166,7 @@ if ($launch.ReturnValue -eq 5) {
 ```
 
 - 在 `codex app-server` 下，若 `Win32_Process.Create` 返回 `5`（现场遇到的拒绝访问），上述分支由任务计划程序在当前用户的交互会话 1 延迟启动隐藏的 PowerShell，避免 Windows Terminal 闪黑窗。WMI 返回成功或一次性任务登记成功后即等待重连，勿手动启动任务或重复投递。
-- 正常换版只需重启节点，现有 herdr 可继续使用。若节点停止时连带退出 herdr，Collie 在下次连接时会尝试拉起 `herdr server`。严禁在发布窗格按进程名批量终止 `collie` 或 `herdr`。
+- 正常换版只需重启节点，严禁在发布窗格按进程名批量终止 `collie`。
 - **重连收尾。** Win 切换时发布助手窗格退出属预期中断。重连后由轻量核验助手读取上述交接记录，只做以下核验，**严禁整套重跑发布**：
   - 核对 `GET /api/devices` 返回 200，`hub.version` 与 `devices` 中 `id == "wlc"` 的 `version` 均等于交接的目标 `$version`，且该节点 `online == true`。
   - 在本地 `main` 主工作区带显式超时执行 `git -c http.lowSpeedLimit=1 -c http.lowSpeedTime=30 fetch origin main`，核对 `git rev-parse HEAD`、`git rev-parse origin/main` 和交接的完整 SHA 三者一致。

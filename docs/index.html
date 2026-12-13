@@ -301,9 +301,9 @@ footer a { color: var(--fg-2); }
       <div class="center reveal">
         <p class="kicker">架构</p>
         <h2>hub 常开，电脑连上来</h2>
-        <p class="sub">一个 hub 放在常开的开发机上；其他电脑运行 <code>collie node</code> 主动连上 hub；手机、平板、浏览器只连 hub。agent 本身跑在 <a href="https://herdr.dev">herdr</a> 里，关掉网页也不停。</p>
+        <p class="sub">一个 hub 放在常开的开发机上；其他电脑运行 <code>collie node</code> 主动连上 hub；手机、平板、浏览器只连 hub。agent 由 Collie 原生结构化引擎驱动，关掉网页也不停。</p>
       </div>
-      <div class="arch reveal"><img src="img/architecture-light.svg" alt="Collie 架构：浏览器和事件进 hub，hub 里有 Web 控制台、super-agent 和 herdr，其他电脑通过出站隧道连上来" loading="lazy"></div>
+      <div class="arch reveal"><img src="img/architecture-light.svg" alt="Collie 架构：浏览器和事件进 hub，hub 里有 Web 控制台、super-agent 和原生引擎，其他电脑通过出站隧道连上来" loading="lazy"></div>
       <div class="facts reveal">
         <div><b>轻量单二进制</b><span>Go 编写，无构建纯净前端内嵌，无需任何外部 CDN</span></div>
         <div><b>出站加密隧道</b><span>yamux 多路复用长连接，休眠唤醒断线自动重连</span></div>
@@ -317,7 +317,7 @@ footer a { color: var(--fg-2); }
     <div class="wrap narrow center">
       <p class="kicker reveal">安装</p>
       <h2 class="reveal">两分钟装好</h2>
-      <p class="sub reveal">macOS、Linux、Windows（amd64 / arm64）。下载会校验 SHA-256，装成后台常驻服务；没有 herdr 的话顺便装上。</p>
+      <p class="sub reveal">macOS、Linux、Windows（amd64 / arm64）。下载会校验 SHA-256，装成后台常驻服务。</p>
       <div class="install reveal">
         <div class="tabs" role="tablist">
           <button role="tab" aria-selected="true" data-tab="hub">做 hub</button>
@@ -335,7 +335,7 @@ footer a { color: var(--fg-2); }
           <div class="cmd"><pre>curl -fsSL https://raw.githubusercontent.com/Tdcle/collie/main/docs/install.sh | sh -s -- node --hub http://&lt;hub&gt;:7788 --code &lt;配对码&gt;</pre><button class="copy">复制</button></div>
         </div>
         <div class="panel" data-panel="win" hidden>
-          <p>在 Windows PowerShell 里运行。会自动安装或编译 <code>collie.exe</code>、检测/安装 <code>herdr</code>，并注册后台常驻与登录自启。</p>
+          <p>在 Windows PowerShell 里运行。会自动安装或编译 <code>collie.exe</code>，并注册后台常驻与登录自启。</p>
           <div class="cmd"><pre class="multi">powershell -ExecutionPolicy Bypass -Command "&amp; ([scriptblock]::Create((irm https://raw.githubusercontent.com/Tdcle/collie/main/docs/install.ps1))) node --hub http://&lt;hub&gt;:7788 --code &lt;配对码&gt;"</pre><button class="copy">复制</button></div>
         </div>
         <div class="panel" data-panel="bin" hidden>
@@ -351,7 +351,7 @@ sh docs/install.sh hub</pre><button class="copy">复制</button></div>
       </div>
       <p class="note reveal"><a href="install.sh">install.sh</a> · <a href="install.ps1">install.ps1</a> · <a href="https://github.com/Tdcle/collie#readme">完整文档</a></p>
       <ol class="steps">
-        <li class="reveal"><b>开发机上起 hub</b><span>跑上面的「做 hub」。装好 herdr 的 agent 集成：<code>herdr integration install claude</code>。</span></li>
+        <li class="reveal"><b>开发机上起 hub</b><span>跑上面的「做 hub」，并通过原生结构化引擎（<code>agy acp</code> / <code>codex app-server</code> / <code>pi rpc</code>）驱动主脑与 worker。</span></li>
         <li class="reveal"><b>手机扫码</b><span>扫终端里的二维码，每台设备一个令牌，添加到主屏幕后就像一个 app。</span></li>
         <li class="reveal"><b>其他电脑加入</b><span>在「设备 → 连接一台电脑」里拿命令，在那台电脑上跑一下就连上了。</span></li>
       </ol>
@@ -369,7 +369,7 @@ sh docs/install.sh hub</pre><button class="copy">复制</button></div>
 
 <footer>
   <div class="wrap">
-    <span>Collie · 一只边牧：herdr 管终端，Collie 把 agent 赶到一处干活</span>
+    <span>Collie · 一只边牧：原生引擎把多机 agent 赶到一处干活</span>
     <a href="https://github.com/Tdcle/collie">源码</a>
     <a href="https://github.com/Tdcle/collie/releases">下载</a>
     <a href="https://github.com/Tdcle/collie#readme">文档</a>

@@ -83,7 +83,7 @@
   <text class="s" x="340" y="394">长期记忆 · 做梦整理 · 定时跟进</text>
 
   <rect class="inner" x="740" y="208" width="218" height="202" rx="10"/>
-  <text class="t2" x="758" y="236">herdr</text>
+  <text class="t2" x="758" y="236">engine</text>
   <text class="s" x="758" y="260">终端会话常驻，关掉网页也不停</text>
   <rect class="inner" x="758" y="276" width="182" height="30" rx="7"/>
   <text class="k" x="772" y="296">claude code</text>
@@ -100,14 +100,14 @@
 
   <rect class="box" x="40" y="492" width="320" height="96" rx="10"/>
   <text class="t" x="60" y="520">你的 Mac</text>
-  <text class="k" x="60" y="544">collie node + herdr</text>
+  <text class="k" x="60" y="544">collie node</text>
   <text class="s" x="60" y="568">在 NAT 后面也行，断线自动重连</text>
   <rect class="box" x="380" y="492" width="260" height="96" rx="10"/>
   <text class="t" x="400" y="520">另一台开发机</text>
-  <text class="k" x="400" y="544">collie node + herdr</text>
+  <text class="k" x="400" y="544">collie node</text>
   <text class="s" x="400" y="568">hub 把所有电脑的 agent 合在一起</text>
   <rect class="box" x="660" y="492" width="300" height="96" rx="10"/>
   <text class="t" x="680" y="520">云电脑 / 服务器</text>
-  <text class="k" x="680" y="544">collie node + herdr</text>
+  <text class="k" x="680" y="544">collie node</text>
   <text class="s" x="680" y="568">在设备页一键更新到新版本</text>
 </svg>

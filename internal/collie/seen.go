@@ -8,10 +8,10 @@ import (
 	"time"
 )
 
-// herdr says "done" (finished, not looked at yet) until its own TUI focuses
+// Session status says "done" (finished, not looked at yet) until viewed.
 // the pane. Opening it in Collie is looking at it too, so the hub keeps that
 // here: a pane that finished before you last opened it reads "idle". Asking
-// herdr to focus it instead would move your terminal's focus.
+// Focusing it remotely would steal your terminal's focus.
 
 type seenPanes struct {
 	mu        sync.Mutex
@@ -19,7 +19,7 @@ type seenPanes struct {
 	doneSince map[string]time.Time // pane → when it turned "done"
 }
 
-// status is what to show for a pane herdr reports as status.
+// status is what to show for a pane reported with status.
 func (sp *seenPanes) status(pane, status string) string {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()

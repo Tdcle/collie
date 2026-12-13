@@ -2,31 +2,6 @@ package collie
 
 import "testing"
 
-func TestDefaultHerdrSocketFor(t *testing.T) {
-	env := func(m map[string]string) func(string) string {
-		return func(k string) string { return m[k] }
-	}
-	if got := defaultHerdrSocketFor("windows", `C:\Users\Alice`, env(map[string]string{
-		"APPDATA": `C:\Users\Alice\AppData\Roaming`,
-	})); got != `C:\Users\Alice\AppData\Roaming\herdr\herdr.sock` {
-		t.Fatalf("windows default socket = %q", got)
-	}
-	if got := defaultHerdrSocketFor("windows", `C:\Users\Alice`, env(map[string]string{
-		"APPDATA":       `C:\Users\Alice\AppData\Roaming`,
-		"HERDR_SESSION": "work",
-	})); got != `C:\Users\Alice\AppData\Roaming\herdr\sessions\work\herdr.sock` {
-		t.Fatalf("windows session socket = %q", got)
-	}
-	if got := defaultHerdrSocketFor("darwin", "/Users/alice", env(nil)); got != "/Users/alice/.config/herdr/herdr.sock" {
-		t.Fatalf("unix default socket = %q", got)
-	}
-	if got := defaultHerdrSocketFor("windows", `C:\Users\Alice`, env(map[string]string{
-		"HERDR_SOCKET_PATH": `\\.\pipe\custom-herdr`,
-	})); got != `\\.\pipe\custom-herdr` {
-		t.Fatalf("explicit socket = %q", got)
-	}
-}
-
 func TestExpandAndTildeWindowsAndUnix(t *testing.T) {
 	winHome := `C:\Users\Alice`
 	cases := []struct {

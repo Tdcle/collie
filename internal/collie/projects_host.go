@@ -222,10 +222,10 @@ var hostProjectSync = struct {
 // triggerHostProjectSync refreshes host projects asynchronously in the background
 // when any connected machine hasn't been synced in the last 30s.
 func (s *Server) triggerHostProjectSync() {
-	if s.node || s.sup == nil || s.sup.db == nil || s.herdr == nil {
+	if s.node || s.sup == nil || s.sup.db == nil || s.fleet == nil {
 		return
 	}
-	machines := s.herdr.Machines()
+	machines := s.fleet.Machines()
 	now := time.Now()
 	hostProjectSync.Lock()
 	if hostProjectSync.running {
@@ -268,7 +268,7 @@ func (s *Server) fetchMachineHostProjects(ctx context.Context, m Machine) ([]*Ho
 	if m.Local {
 		return s.localHostProjects(), true
 	}
-	client, err := s.herdr.Client(m.ID)
+	client, err := s.fleet.Client(m.ID)
 	if err != nil {
 		return nil, false
 	}
@@ -328,10 +328,10 @@ func compactDisplayCwd(cwd, home string) string {
 }
 
 func (s *Server) syncHostProjectsNow(ctx context.Context) (added int, changed bool) {
-	if s.node || s.sup == nil || s.sup.db == nil || s.herdr == nil {
+	if s.node || s.sup == nil || s.sup.db == nil || s.fleet == nil {
 		return 0, false
 	}
-	machines := s.herdr.Machines()
+	machines := s.fleet.Machines()
 	type mResult struct {
 		m    Machine
 		list []*HostProject

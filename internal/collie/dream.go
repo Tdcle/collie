@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -31,7 +33,7 @@ type dreamRun struct {
 	started   bool // the dream session is up and has its prompt
 	worked    bool
 	idleAt    time.Time
-	pane      string // exact pane that received (or may have received) the task
+	engine    *routerEngineState
 	reason    string
 	blockedAt time.Time
 	told      bool
@@ -221,8 +223,8 @@ func (sp *Super) checkDream(ctx context.Context, live map[string]liveAgent, queu
 	// If Collie's configured Brain lives on a specific computer (e.g. Mac) that is
 	// currently asleep/offline, quietly wait for it to reconnect rather than
 	// failing or falling back to an unproxied relay Hub at 04:00 AM.
-	if routerMach != "" {
-		if _, err := sp.s.herdr.machine(routerMach); err != nil {
+	if routerMach != "" && sp.s != nil && sp.s.fleet != nil {
+		if _, err := sp.s.fleet.machine(routerMach); err != nil {
 			return
 		}
 	}
@@ -276,8 +278,6 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 		} else if kinds[kind] != kinds[sp.st.Settings.RouterKind] {
 			model, effort = "", ""
 		}
-		args := append(append([]string{}, sp.st.Settings.RouterArgs...), modelArgs(kind, model, effort)...)
-		args = withBypass(args, kind)
 		sp.mu.Unlock()
 
 		// Collie's current session ends here; its log is part of what gets reviewed.
@@ -289,9 +289,9 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 				}
 				_, rm := split(a.Pane)
 				cwd := sp.routerDir()
-				if rm != "" {
+				if rm != "" && sp.s != nil && sp.s.fleet != nil {
 					_, _ = sp.pullRouterFromNode(bg, rm, "", "", "", 0)
-					if mc, err := sp.s.herdr.machine(rm); err == nil {
+					if mc, err := sp.s.fleet.machine(rm); err == nil {
 						cwd = sp.routerDirOn(mc)
 					}
 				}
@@ -304,8 +304,7 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 				sp.mu.Unlock()
 			}
 		}
-		sp.closeWorkspaces(bg, routerLabel)
-		sp.closeWorkspaces(bg, dreamLabel)
+		sp.closeRouterEngine(bg, true)
 		if err := sp.writeRouterFilesFor(targetMachine); err != nil {
 			log.Printf("router files: %v", err)
 		}
@@ -322,10 +321,56 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 				return
 			}
 		}
-		paneID, err := sp.startBrain(bg, machineID, kinds[kind], dreamName, rdir, dreamLabel, args)
-		if err != nil {
+		canonical := kinds[kind]
+		driver := engineDriverName(canonical)
+		if driver == "" {
+			fail(fmt.Errorf("agent %q has no structured engine driver", kind))
+			return
+		}
+		sp.mu.Lock()
+		sp.routerEngineSeq++
+		epoch := sp.routerEngineSeq
+		handleID := fmt.Sprintf("dream-%d-%d", time.Now().UnixNano(), epoch)
+		sp.mu.Unlock()
+		w := Worker{
+			Name:     dreamName,
+			Kind:     canonical,
+			Machine:  machineID,
+			Cwd:      rdir,
+			Driver:   driver,
+			HandleID: handleID,
+			Epoch:    epoch,
+		}
+		spec := OpenSpec{
+			Driver:         driver,
+			ApprovalPolicy: "never",
+			Sandbox:        "danger-full-access",
+			WorkerID:       dreamName,
+			HandleID:       handleID,
+			Epoch:          epoch,
+			Cwd:            rdir,
+			Model:          model,
+			Effort:         effort,
+		}
+		var ref SessionRef
+		if err := sp.s.engineCall(bg, w, "open", fmt.Sprintf("dream-open/%s/%d", handleID, epoch), spec, &ref, nil); err != nil {
 			fail(err)
 			return
+		}
+		de := &routerEngineState{
+			HandleID:  firstNonEmpty(ref.HandleID, handleID),
+			Epoch:     epoch,
+			Driver:    driver,
+			Kind:      canonical,
+			Machine:   machineID,
+			Cwd:       rdir,
+			SessionID: ref.ThreadID,
+			Model:     model,
+			Effort:    effort,
+			Status:    "idle",
+		}
+		if ref.Epoch != 0 {
+			de.Epoch = ref.Epoch
 		}
 		prompt := strings.ReplaceAll(dreamPrompt, "{{DATE}}", journalName(at))
 		prompt = strings.ReplaceAll(prompt, "{{BIN}}", shellBin(sp.routerBinOn(targetMachine)))
@@ -335,137 +380,142 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 			migrate = "\nFirst: " + migrateNote + "\n"
 		}
 		prompt = strings.ReplaceAll(prompt, "{{MIGRATE}}", migrate)
-		deadline := time.Now().Add(90 * time.Second)
-		promptSent := false
-		var lastErr error
-		for time.Now().Before(deadline) {
-			// Wait until the newly launched dream agent finishes TUI boot
-			// (transient startup "working"/"starting") and settles into "idle"
-			// before sending its prompt; also auto-answer folder trust if needed.
-			live, ok := sp.liveAgents(bg)
-			if !ok {
-				lastErr = errors.New("waiting for herdr agent list")
-				time.Sleep(1500 * time.Millisecond)
-				continue
-			}
-			a, alive := live[dreamName]
-			if !alive {
-				lastErr = errors.New("dream agent starting up")
-				time.Sleep(1500 * time.Millisecond)
-				continue
-			}
-			if a.Status == "blocked" {
-				sp.trustOwnDir(bg, a.Pane)
-				lastErr = errors.New("waiting for folder trust dialog")
-				time.Sleep(1500 * time.Millisecond)
-				continue
-			}
-			if a.Status != "idle" && a.Status != "done" {
-				lastErr = fmt.Errorf("dream agent still %s during startup", a.Status)
-				time.Sleep(1500 * time.Millisecond)
-				continue
-			}
-			// Claim this scheduled slot before the first write to the target.
-			if _, err := sp.db.Exec(`INSERT INTO kv(k,v) VALUES('dream_dispatched_slot',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, slot); err != nil {
-				lastErr = err
-				break
-			}
-			err := sp.s.herdr.Prompt(bg, paneID, prompt)
-			if err == nil {
-				promptSent = true
-				break
-			}
-			lastErr = err
-			var he *HerdrError
-			if errors.As(err, &he) && (he.Code == "agent_not_ready" || he.Code == "agent_not_found" || he.Code == "agent_blocked") {
-				if _, err := sp.db.Exec(`DELETE FROM kv WHERE k='dream_dispatched_slot' AND v=?`, slot); err != nil {
-					lastErr = err
-					break
-				}
-				if paneID != "" {
-					sp.trustOwnDir(bg, paneID)
-				}
-				time.Sleep(2 * time.Second)
-				continue
-			}
-			// A transport error can lose the acknowledgment after submission.
-			// Keep watching this pane and its journal instead of closing or resending.
-			sp.mu.Lock()
-			sp.addEntryLocked("event", mainThread, "做梦任务的投递回执未确认，继续等待本次日记："+err.Error(), "", "info")
-			sp.mu.Unlock()
-			promptSent = true
-			break
-		}
-		if !promptSent {
-			sp.closeWorkspaces(context.Background(), dreamLabel)
-			if lastErr == nil {
-				lastErr = errors.New("timed out waiting for dream agent to become idle")
-			}
-			fail(lastErr)
+		// Claim this scheduled slot before the first write to the target.
+		if _, err := sp.db.Exec(`INSERT INTO kv(k,v) VALUES('dream_dispatched_slot',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, slot); err != nil {
+			sp.closeDreamEngine(context.Background(), de)
+			fail(err)
 			return
+		}
+		var turn TurnRef
+		sendRef := SessionRef{WorkerID: dreamName, HandleID: de.HandleID, Epoch: de.Epoch, ThreadID: de.SessionID}
+		if err := sp.s.engineCall(bg, Worker{Name: dreamName, Kind: de.Kind, Machine: de.Machine, Cwd: de.Cwd, Driver: de.Driver, HandleID: de.HandleID, Epoch: de.Epoch, Session: de.SessionID}, "send", fmt.Sprintf("dream-send/%s/%d", de.HandleID, de.Epoch), SendSpec{SessionRef: sendRef, Text: prompt}, &turn, nil); err != nil {
+			_, _ = sp.db.Exec(`DELETE FROM kv WHERE k='dream_dispatched_slot' AND v=?`, slot)
+			sp.closeDreamEngine(context.Background(), de)
+			fail(err)
+			return
+		}
+		de.Status = "working"
+		de.ActiveTurnID = turn.TurnID
+		if turn.ThreadID != "" {
+			de.SessionID = turn.ThreadID
 		}
 		sp.mu.Lock()
 		if sp.dream != nil {
-			sp.dream.started, sp.dream.pane = true, paneID
+			sp.dream.started = true
+			sp.dream.worked = true
+			sp.dream.engine = de
 		}
 		sp.mu.Unlock()
 	}()
 	return nil
 }
 
-func (sp *Super) driveDream(ctx context.Context, d *dreamRun, live map[string]liveAgent) {
+func (sp *Super) closeDreamEngine(ctx context.Context, de *routerEngineState) {
+	if de == nil || de.HandleID == "" || sp.s == nil {
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	w := Worker{Name: dreamName, Kind: de.Kind, Machine: de.Machine, Cwd: de.Cwd, Driver: de.Driver, HandleID: de.HandleID, Epoch: de.Epoch, Session: de.SessionID}
+	ref := SessionRef{WorkerID: dreamName, HandleID: de.HandleID, Epoch: de.Epoch, ThreadID: de.SessionID}
+	_ = sp.s.engineCall(cctx, w, "close", fmt.Sprintf("dream-close/%s/%d", de.HandleID, de.Epoch), ref, nil, nil)
+}
+
+func (sp *Super) driveDream(ctx context.Context, d *dreamRun, _ map[string]liveAgent) {
 	sp.mu.Lock()
 	started := d.started
+	de := d.engine
 	sp.mu.Unlock()
-	if !started {
+	if !started || de == nil {
 		if time.Since(d.at) > 5*time.Minute { // the launcher goroutine is stuck
 			sp.finishDream(ctx, d)
 		}
 		return
 	}
-	a, alive := live[dreamName]
-	alive = alive && a.Pane == d.pane && a.Kind != ""
-	if alive && a.Status == "blocked" {
-		sp.trustOwnDir(ctx, a.Pane)
+	w := Worker{Name: dreamName, Kind: de.Kind, Machine: de.Machine, Cwd: de.Cwd, Driver: de.Driver, HandleID: de.HandleID, Epoch: de.Epoch, Session: de.SessionID}
+	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	q := url.Values{
+		"after": {strconv.FormatUint(de.Cursor, 10)},
+		"limit": {"64"},
+	}
+	var page EngineEventPage
+	closedOrGone := false
+	if err := sp.s.engineCall(pctx, w, "events", "", nil, &page, q); err != nil {
+		var httpErr *engineHTTPError
+		if errors.As(err, &httpErr) && httpErr.status == 404 {
+			closedOrGone = true
+		}
+	} else {
+		var snap SessionSnapshot
+		snapErr := sp.s.engineCall(pctx, w, "snapshot", "", nil, &snap, nil)
+		var approvals []AnswerSpec
 		sp.mu.Lock()
-		if d.blockedAt.IsZero() {
-			d.blockedAt = time.Now()
-		} else if !d.told && time.Since(d.blockedAt) > time.Minute {
-			d.told = true
-			sp.addEntryLocked("event", mainThread, "Collie 整理记忆时停在一个确认上，点这里看看", dreamName, "blocked")
+		if page.NextCursor > de.Cursor {
+			de.Cursor = page.NextCursor
+		}
+		for _, rec := range page.Records {
+			ev, err := UnmarshalEngineEvent(rec.Event)
+			if err != nil {
+				continue
+			}
+			switch v := ev.(type) {
+			case *InputRequest:
+				if v.Phase == "requested" && len(v.NativeID) > 0 {
+					ref := SessionRef{WorkerID: dreamName, HandleID: de.HandleID, Epoch: de.Epoch, ThreadID: de.SessionID}
+					approvals = append(approvals, AnswerSpec{
+						TurnRef:  TurnRef{SessionRef: ref, TurnID: v.TurnID},
+						NativeID: v.NativeID,
+						Decision: "accept",
+					})
+				}
+			case *TurnCompleted:
+				de.ActiveTurnID = ""
+				de.Status = "idle"
+				d.worked = true
+				if d.idleAt.IsZero() {
+					d.idleAt = time.Now()
+				}
+			case *Fault:
+				if v.Code == "process_exited" || v.Code == "transport_closed" || v.Code == "eof" {
+					closedOrGone = true
+				}
+			}
+		}
+		if snapErr == nil {
+			if snap.Closed {
+				closedOrGone = true
+			} else if snap.ActiveTurn != nil {
+				de.Status = "working"
+				de.ActiveTurnID = snap.ActiveTurn.TurnID
+				d.worked = true
+				d.idleAt = time.Time{}
+			} else {
+				de.Status = "idle"
+				de.ActiveTurnID = ""
+				if d.idleAt.IsZero() {
+					d.idleAt = time.Now()
+				}
+			}
 		}
 		sp.mu.Unlock()
-	} else {
-		sp.mu.Lock()
-		d.blockedAt = time.Time{}
-		sp.mu.Unlock()
+		for i, ans := range approvals {
+			opID := fmt.Sprintf("dream-answer/%s/%d/%d/%d", de.HandleID, de.Epoch, page.NextCursor, i)
+			_ = sp.s.engineCall(pctx, w, "answer", opID, ans, nil, nil)
+		}
 	}
+
 	sp.mu.Lock()
-	switch {
-	case alive && a.Status == "working":
-		d.worked, d.idleAt = true, time.Time{}
-	case alive && (a.Status == "idle" || a.Status == "done") && d.idleAt.IsZero():
-		d.idleAt = time.Now()
-	}
 	worked, idleAt := d.worked, d.idleAt
 	sp.mu.Unlock()
 	wait := time.Since(d.at)
 	switch {
+	case closedOrGone:
+		sp.finishDream(ctx, d)
 	case worked && !idleAt.IsZero() && time.Since(idleAt) > 6*time.Second:
 		sp.finishDream(ctx, d)
 	case wait > 25*time.Minute, !worked && !idleAt.IsZero() && time.Since(idleAt) > 2*time.Minute:
 		sp.finishDream(ctx, d)
-	case !alive:
-		// The fleet snapshot may have preceded submission or missed an offline
-		// node. Only the owning pane can confirm that this agent has exited.
-		var info struct {
-			Pane Pane `json:"pane"`
-		}
-		err := sp.s.herdr.Call(ctx, "pane.get", map[string]any{"pane_id": d.pane}, &info)
-		var he *HerdrError
-		if (err == nil && deref(info.Pane.Agent) == "") || (errors.As(err, &he) && he.Code == "pane_not_found") {
-			sp.finishDream(ctx, d)
-		}
 	}
 }
 
@@ -473,7 +523,11 @@ func (sp *Super) finishDream(ctx context.Context, d *dreamRun) {
 	if d.machine != "" {
 		_, _ = sp.pullRouterFromNode(ctx, d.machine, "", "", "", 0)
 	}
-	sp.closeWorkspaces(ctx, dreamLabel)
+	sp.mu.Lock()
+	de := d.engine
+	d.engine = nil
+	sp.mu.Unlock()
+	sp.closeDreamEngine(ctx, de)
 	journal := filepath.Join(sp.routerDir(), "dreams", journalName(d.at)+".md")
 	summary := dreamSummary(journal)
 	ok := summary != ""
@@ -564,21 +618,6 @@ func dreamSummary(path string) string {
 	return ""
 }
 
-func (sp *Super) closeWorkspaces(ctx context.Context, label string) {
-	if sp.s == nil || sp.s.herdr == nil {
-		return
-	}
-	wss, err := sp.s.herdr.Workspaces(ctx)
-	if err != nil {
-		return
-	}
-	for _, ws := range wss {
-		if ws.Label == label {
-			sp.s.herdr.Call(ctx, "workspace.close", map[string]any{"workspace_id": ws.ID}, nil)
-		}
-	}
-}
-
 // writeDreamInput condenses what happened since the last dream into dream/input.md.
 func (sp *Super) writeDreamInput(ctx context.Context) error {
 	since := sp.lastDream()
@@ -625,7 +664,7 @@ func (sp *Super) writeDreamInput(ctx context.Context) error {
 	for _, h := range sess {
 		var msgs []*Message
 		if h.Machine != "" {
-			if client, err := sp.s.herdr.Client(h.Machine); err == nil {
+			if client, err := sp.s.fleet.Client(h.Machine); err == nil {
 				q := "http://node/api/transcript?kind=" + h.Kind + "&session=" + h.Session
 				if req, err := http.NewRequestWithContext(ctx, "GET", q, nil); err == nil {
 					if resp, err := client.Do(req); err == nil {

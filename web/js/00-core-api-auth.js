@@ -693,7 +693,7 @@
   });
 
   // A finished agent you have open here has been seen: the hub then shows
-  // it as idle everywhere (herdr itself only counts its own terminal).
+  // it as idle everywhere.
   const seenAt = new Map();
   function markSeen(v) {
     if (!v || document.hidden || Date.now() - (seenAt.get(v.pane_id) || 0) < 3000) return;
@@ -801,7 +801,7 @@
   // nothing, so until there's a title use the folder it works in.
   const autoName = (n) => /^(claude|codex|agy|antigravity|gemini|pi)-[0-9a-f]+$/i.test(n || "");
   const base = (p) => cleanPath(p).replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "~";
-  // A cloud Hub with neither herdr nor agents installed is a pure relay server:
+  // A cloud Hub with no local agents installed is a pure relay server:
   // don't count it as a runnable computer or offer it as an agent execution target.
   const isAgentlessHub = (m) => !!(m?.local && !m.online && Array.isArray(m.agents) && m.agents.length === 0);
   const runnableMachines = (keepId = "") => (state.machines || [{ id: "", name: "本机", local: true, online: state.ok }]).filter((m) => {

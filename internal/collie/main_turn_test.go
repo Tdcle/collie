@@ -7,7 +7,7 @@ import (
 )
 
 func TestMainTurnOnlyOwnsDeliveredHumanEntries(t *testing.T) {
-	s, sp, _ := newMockHerdrEnv(t, nil)
+	s, sp := newTestServerEnv(t)
 	sp.routerAskedAt = time.Now()
 	sp.routerAskedChat = true
 	sp.lastRouter = []*Trigger{{Source: "worker", Ref: "bg"}, {Source: "chat", Thread: "other", Ref: "foreign"}, {Source: "chat", Thread: mainThread, Ref: "e6"}}

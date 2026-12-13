@@ -9,7 +9,7 @@ import (
 
 func TestSmartPendingRulesAndDismissAll(t *testing.T) {
 	t.Parallel()
-	_, sp, _ := newMockHerdrEnv(t, nil)
+	_, sp := newTestServerEnv(t)
 
 	// Rule 1: Quoted reply closes referenced --opt card as picked (matching option) or custom.
 	eOpt1, _ := sp.Reply(mainThread, "选择部署环境？", "", []string{"预发环境", "生产环境"}, false)
@@ -85,7 +85,7 @@ func TestSmartPendingRulesAndDismissAll(t *testing.T) {
 
 func TestDuplicateOptionsAutoSupersedeAndChainCompression(t *testing.T) {
 	t.Parallel()
-	_, sp, _ := newMockHerdrEnv(t, nil)
+	_, sp := newTestServerEnv(t)
 	sp.mu.Lock()
 	sp.st.Settings.NotifyLark = true
 	sp.mu.Unlock()
@@ -183,7 +183,7 @@ func TestFeishuCardSanitizeHeaderHierarchyAndExternalBypass(t *testing.T) {
 }
 
 func TestPendingUpstreamQuote(t *testing.T) {
-	_, sp, _ := newMockHerdrEnv(t, nil)
+	_, sp := newTestServerEnv(t)
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	root := sp.addEntryLocked("collie", mainThread, "background", "", "")

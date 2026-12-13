@@ -2,11 +2,9 @@ package collie
 
 import (
 	"bufio"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -258,24 +256,6 @@ func (t *transcript) add(m *Message) {
 	}
 	m.at = t.lineAt
 	t.msgs = append(t.msgs, m)
-}
-
-func (s *Server) workerReply(ctx context.Context, pane, brief string, cache map[string]*transcript) string {
-	var info struct {
-		Agent agentDetail `json:"agent"`
-	}
-	if s.herdr.Call(ctx, "agent.get", map[string]any{"target": pane}, &info) != nil {
-		return ""
-	}
-	tr := s.transcriptFor(pane, pane, info.Agent, cache)
-	if tr == nil {
-		return ""
-	}
-	tr.update()
-	if tr.workerBrief != brief || len(tr.msgs) == 0 {
-		return ""
-	}
-	return tr.msgs[len(tr.msgs)-1].finalReply()
 }
 
 func (m *Message) finalReply() string {
@@ -1220,18 +1200,9 @@ func (s *Server) transcriptFor(key, pane string, a agentDetail, cache map[string
 	}
 	cwd := deref(a.Cwd)
 	local, _ := split(pane)
-	if value == "" {
-		if kind == "codex" {
-			if resolved := s.resolveCodexPaneSession(local, a.TerminalTitle, cwd); resolved != "" {
-				sessKind, value = "id", resolved
-			}
-		} else if rem := s.herdr.SessionOf(local); rem != "" {
-			sessKind, value = "id", rem
-		}
-	}
-	if kind == "codex" && value != "" {
-		if f := s.herdr.Forked(local); f != "" {
-			sessKind, value = "id", f
+	if value == "" && kind == "codex" {
+		if resolved := s.resolveCodexPaneSession(local, a.TerminalTitle, cwd); resolved != "" {
+			sessKind, value = "id", resolved
 		}
 	}
 	ck := key + "|" + kind + "|" + sessKind + ":" + value
@@ -1730,266 +1701,6 @@ func splitCounters(l string) (string, string) {
 		}
 	}
 	return strings.TrimSpace(l[:m[0]]), strings.Join(counters, " · ")
-}
-
-// ---------------------------------------------------------------- streaming
-
-// streamChat wraps an agent terminal as a conversation: structured messages
-// from the agent's own transcript, plus a live card with what the terminal is
-// showing right now (progress, or the question it is blocked on).
-func (s *Server) streamChat(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	sse, ok := newSSE(w)
-	if !ok {
-		return
-	}
-	s.activeSSE.Add(1)
-	defer s.activeSSE.Add(-1)
-	cache := map[string]*transcript{}
-	var (
-		tr                *transcript
-		lastLive, lastLog string
-		lastApproval      *Approval
-		lastMeta          string
-		usage             ctxUsage
-		usageAt           time.Time
-		beat              = time.Now()
-		ms                msgSync
-	)
-	send := func(ev string, v any) bool {
-		b, _ := json.Marshal(v)
-		beat = time.Now()
-		return sse.send(ev, b) == nil
-	}
-	for {
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		var info struct {
-			Agent agentDetail `json:"agent"`
-		}
-		err := s.herdr.Call(ctx, "agent.get", map[string]any{"target": id}, &info)
-		kind, status := "", "shell"
-		if err == nil && info.Agent.Agent != nil {
-			kind, status = *info.Agent.Agent, info.Agent.Status
-			// herdr says "idle" while a startup dialog is up (Codex's hooks
-			// review, a folder trust); the header already shows it as needing
-			// you, and the card with its choices belongs here too.
-			if status == "idle" && s.herdr.idleButAsking(ctx, id) {
-				status = "blocked"
-			}
-		} else if err != nil {
-			if _, e := s.herdr.Read(ctx, id, "visible", "text", 1); e != nil {
-				cancel()
-				send("gone", map[string]any{"error": e.Error()})
-				return
-			}
-		}
-
-		if err == nil && kind != "" {
-			if next := s.transcriptFor(id, id, info.Agent, cache); next != tr {
-				tr, lastLog, lastLive = next, "", ""
-				usage, usageAt = ctxUsage{}, time.Time{}
-				if !send("reset", map[string]any{}) {
-					cancel()
-					return
-				}
-			}
-		}
-		meta := kind + "|" + status + "|" + boolStr(tr != nil)
-		if meta != lastMeta {
-			lastMeta = meta
-			if !send("meta", map[string]any{"kind": kind, "status": status, "structured": tr != nil}) {
-				cancel()
-				return
-			}
-		}
-		if tr != nil {
-			if lastLog == "" {
-				tr.openTail()
-				ms = msgSync{}
-			}
-			if tr.update() || lastLog == "" {
-				lastLog = "-"
-				if p := ms.patch(tr); p != nil && !send("patch", p) {
-					cancel()
-					return
-				}
-			}
-		} else if kind == "" && s.herdr.namedFor(id) == "" {
-			if res, e := s.herdr.Read(ctx, id, "recent_unwrapped", "text", 400); e == nil && res.Text != lastLog {
-				// Only an unmanaged shell can use the plain log fallback.
-				lastLog = res.Text
-				if !send("log", map[string]any{"text": res.Text}) {
-					cancel()
-					return
-				}
-			}
-		}
-
-		// Live card: progress + live streaming assistant bubble while working, the question while blocked.
-		live := map[string]any{"status": status}
-		if tr == nil && (kind != "" || s.herdr.namedFor(id) != "") {
-			if rr, e := s.herdr.Read(ctx, id, "detection", "text", 0); e == nil {
-				if why := startupFailure(rr.Text); why != "" {
-					live["startup_error"] = why
-				}
-			}
-		}
-		if kind != "" && tr != nil {
-			if time.Since(usageAt) >= 2*time.Second {
-				window := 0
-				if tr.format == "claude" {
-					var args []string
-					if run, ok := s.herdr.Run(id); ok && run[0] != "" {
-						args = []string{"--model", run[0]}
-					}
-					window = s.claudeWindow(args)
-				}
-				usage = contextUsage(tr.path, tr.format, window)
-				usageAt = time.Now()
-			}
-			if usage.Window > 0 && usage.Used > 0 {
-				live["context"] = usage
-			}
-		}
-		if status != "blocked" {
-			lastApproval = nil
-		}
-		if status == "blocked" {
-			if res, e := s.herdr.Read(ctx, id, "detection", "text", 0); e == nil {
-				lastApproval = liveApproval(res.Text)
-			}
-			if lastApproval != nil {
-				live["approval"] = lastApproval
-			}
-		} else if status == "working" {
-			// Read `recent_unwrapped` in `ansi` mode (140 logical lines) so:
-			// 1) SGR bold/code/underline styling, shell/code blocks, and TUI box tables reconstruct into live Markdown;
-			// 2) Long multi-paragraph answers never push the leading `• ` bullet out of range mid-stream;
-			// 3) Terminal 88-col soft wraps reflow cleanly without mid-word breaks!
-			if res, e := s.herdr.Read(ctx, id, "recent_unwrapped", "ansi", 140); e == nil {
-				if compactingScreen(res.Text) {
-					live["compacting"] = true
-				}
-				tail, metaStr, streaming, streamPhase := activityLine(res.Text)
-				if streaming != "" {
-					alreadyFlushed := false
-					wantCompact := compactComparable(streaming)
-					if tr != nil && wantCompact != "" {
-						msgs := tr.view()
-						for k := len(msgs) - 1; k >= 0; k-- {
-							if msgs[k].Kind == "user" {
-								break
-							}
-							if msgs[k].Kind == "assistant" {
-								gotCompact := compactComparable(msgs[k].Text)
-								if gotCompact != "" && (gotCompact == wantCompact || strings.HasPrefix(gotCompact, wantCompact) || strings.HasSuffix(gotCompact, wantCompact)) {
-									alreadyFlushed = true
-								}
-							}
-						}
-					}
-					if !alreadyFlushed && wantCompact != "" {
-						phase := streamPhase
-						if phase == "" {
-							phase = "final_answer"
-						}
-						live["streaming"] = streaming
-						live["stream_phase"] = phase
-					}
-				}
-				if live["streaming"] == nil && tail != "" {
-					live["tail"] = tail
-				}
-				if metaStr != "" {
-					live["meta"] = metaStr
-				}
-			}
-		}
-		cancel()
-		if b, _ := json.Marshal(live); string(b) != lastLive {
-			lastLive = string(b)
-			if sse.send("live", b) != nil {
-				return
-			}
-			beat = time.Now()
-		}
-
-		if time.Since(beat) > 15*time.Second {
-			sse.comment()
-			beat = time.Now()
-		}
-		wait := 700 * time.Millisecond
-		if status == "working" {
-			wait = 240 * time.Millisecond
-		}
-		select {
-		case <-r.Context().Done():
-			return
-		case <-time.After(wait):
-		}
-	}
-}
-
-func boolStr(b bool) string {
-	if b {
-		return "1"
-	}
-	return "0"
-}
-
-// lastMessage returns the agent's latest reply (or its screen), for the hub's
-// worker summaries.
-func (s *Server) lastMessage(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if brief := r.URL.Query().Get("worker_brief"); brief != "" {
-		reply := s.workerReply(r.Context(), id, brief, map[string]*transcript{})
-		writeJSON(w, 200, map[string]string{"worker_reply": reply})
-		return
-	}
-	var info struct {
-		Agent agentDetail `json:"agent"`
-	}
-	if s.herdr.Call(r.Context(), "agent.get", map[string]any{"target": id}, &info) == nil {
-		if tr := s.transcriptFor("last:"+id, id, info.Agent, map[string]*transcript{}); tr != nil {
-			tr.openTail()
-			tr.update()
-			msgs := tr.view()
-			var reply, userQ string
-			for i := len(msgs) - 1; i >= 0; i-- {
-				if reply == "" && ((msgs[i].Kind == "assistant" && msgs[i].Phase != "reasoning") || msgs[i].Kind == "ask") {
-					reply = formatMessageSummary(msgs[i])
-				} else if reply != "" && msgs[i].Kind == "user" {
-					userQ = msgs[i].Text
-					break
-				}
-			}
-			if reply != "" {
-				writeJSON(w, 200, map[string]any{"text": reply, "user": userQ})
-				return
-			}
-		}
-	}
-	if res, err := s.herdr.Read(r.Context(), id, "detection", "text", 0); err == nil {
-		writeJSON(w, 200, map[string]any{"text": tailLines(res.Text, 14)})
-		return
-	}
-	writeJSON(w, 404, map[string]any{"error": "pane not found"})
-}
-
-// paneAsk: the dialog a pane is showing, if any, so it can be answered from
-// Collie's conversation without opening the pane.
-func (s *Server) paneAsk(w http.ResponseWriter, r *http.Request) {
-	res, err := s.herdr.Read(r.Context(), r.PathValue("id"), "detection", "text", 0)
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	approval := liveApproval(res.Text)
-	if approval == nil {
-		writeJSON(w, 200, map[string]any{"asking": false})
-		return
-	}
-	writeJSON(w, 200, map[string]any{"asking": true, "approval": approval})
 }
 
 func formatMessageSummary(m *Message) string {

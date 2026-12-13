@@ -303,9 +303,9 @@
 
     const online = countMachines.filter((m) => m.local ? m.online !== false && state.ok : m.online).length;
     $("#conn").className = "conn " + (online ? "on" : "off");
-    $("#herdr-status").textContent = !online ? (allMachines.some((m) => !m.local) ? `0/${countMachines.length} 台电脑在线` : "herdr 不可用")
-      : countMachines.length > 1 || allMachines.some((m) => !m.local) ? `${online}/${countMachines.length} 台电脑在线` : `${state.agents.length} 个 agent`;
-    if (!state.ok && state.error) $("#herdr-status").title = state.error;
+    $("#fleet-status").textContent = !online ? (allMachines.some((m) => !m.local) ? `0/${countMachines.length} 台电脑在线` : "服务离线")
+      : countMachines.length > 1 || allMachines.some((m) => !m.local) ? `${online}/${countMachines.length} 台电脑在线` : `Hub 在线`;
+    if (!state.ok && state.error) $("#fleet-status").title = state.error;
     const pend = activePending();
     const attnTotal = blockedAll.length + pend.length;
     document.title = attnTotal ? `(${attnTotal}) Collie` : "Collie";

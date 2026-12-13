@@ -291,7 +291,7 @@ function runScenario(authed, initHash = "#/collie?quotas=1") {
   vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
   vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
   const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
-  const appJS = '/* Collie — web console + super-agent for herdr. No build step, no framework. */\n(() => {\n  "use strict";\n'
+  const appJS = '/* Collie — web console + super-agent. No build step, no framework. */\n(() => {\n  "use strict";\n'
     + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
     + "})();\n";
   vm.runInContext(appJS.replace("  boot();\n})();", "  window.fixture = { mdRender, artifactUI, routeReq }; boot();\n})();"), ctx, { filename: "web/app.js" });
@@ -769,7 +769,7 @@ async function runSSERecoveryTests() {
   vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
   vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
   const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
-  const appJS = '/* Collie — web console + super-agent for herdr. No build step, no framework. */\n(() => {\n  "use strict";\n'
+  const appJS = '/* Collie — web console + super-agent. No build step, no framework. */\n(() => {\n  "use strict";\n'
     + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
     + "})();\n";
   vm.runInContext(appJS, ctx, { filename: "web/app.js" });
