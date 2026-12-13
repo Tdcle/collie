@@ -50,6 +50,7 @@ type Worker struct {
 	Driver     string    `json:"driver,omitempty"`
 	HandleID   string    `json:"handle_id,omitempty"`
 	Epoch      uint64    `json:"epoch,omitempty"`
+	Generation uint64    `json:"generation,omitempty"`
 	EngineOpen *OpenSpec `json:"engine_open,omitempty"` // durable until the node confirms launch
 
 	DetailPending bool `json:"detail_pending,omitempty"` // set only in lightweight snapshots

@@ -450,7 +450,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		sp.mu.Unlock()
 		return nil, nil, err
 	}
-	sp.st.Workers[name] = w
+	sp.installWorkerGenerationLocked(w)
 	sp.st.recordWorkerStart(w, "starting", "")
 	sp.markKVDirtyLocked("worker_starts")
 	if subscribe {

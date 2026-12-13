@@ -87,6 +87,8 @@ type Super struct {
 	transcripts   map[string]*transcript
 	noAgent                 map[string]time.Time       // worker → since when its pane has had no agent in it
 	workerAskedAt           map[string]time.Time       // worker → when its latest prompt was delivered
+	workerGenSeq            uint64                     // monotonic worker generation counter
+	workerStops             map[string]*workerStopAttempt // worker → in-flight Stop awaiting close confirmation
 	workerRetryWaits        []time.Duration            // optional test override for worker API error retry backoff
 	workerBgRecheckInterval time.Duration              // optional test override for waiting-worker background recheck interval
 	workerRetryGen          map[string]uint64          // worker → monotonic retry generation token
@@ -131,6 +133,7 @@ func newSuper(s *Server, dir string) (*Super, error) {
 		transcripts:   map[string]*transcript{},
 		noAgent:       map[string]time.Time{},
 		workerAskedAt: map[string]time.Time{},
+		workerStops:   map[string]*workerStopAttempt{},
 		gc:            workerGCState{startedAt: time.Now()},
 		paneWatch:     map[string]string{},
 		panePrimed:    map[string]bool{},
@@ -770,7 +773,6 @@ func (sp *Super) tick(parent context.Context) {
 	}
 	now := time.Now()
 	live := snap.live
-	deliveries := map[string][]*Trigger{}
 
 	sp.mu.Lock()
 	routerLaunching := sp.routerLaunching
@@ -788,53 +790,7 @@ func (sp *Super) tick(parent context.Context) {
 		log.Printf("task outbox: %v", err)
 	}
 	// 3. Route queued triggers to sessions: subscribed workers first (fast path), router otherwise.
-	for _, t := range sp.st.Triggers {
-		if t.Status != "queued" {
-			continue
-		}
-		if t.AttemptID != "" {
-			w := sp.st.Workers[t.Ref]
-			if w == nil || w.Stopped || w.Ended || w.AttemptID != t.AttemptID {
-				t.Status = "ignored"
-				sp.markTriggerDirtyLocked(t.ID)
-				continue
-			}
-		}
-		if strings.HasPrefix(t.Key, "brief/") && t.Source == "system" {
-			w := sp.st.Workers[t.Ref]
-			if w == nil || t.Key != "brief/"+w.AttemptID || w.Stopped || w.Ended {
-				t.Status = "ignored"
-				sp.markTriggerDirtyLocked(t.ID)
-				continue
-			}
-			if w.DeliveryPending {
-				continue
-			}
-			if w.FirstTurn != "queued" {
-				t.Status = "delivered"
-				t.Targets = nil
-				sp.markTriggerDirtyLocked(t.ID)
-				continue
-			}
-		}
-		if len(t.Targets) == 0 {
-			if t.Source != "worker" && t.Source != "chat" {
-				if th := sp.st.Threads[t.Thread]; th != nil {
-					for _, sub := range th.Subscribers {
-						if w := sp.st.Workers[sub]; w != nil && !w.Ended && sub != t.From {
-							t.Targets = append(t.Targets, sub)
-						}
-					}
-				}
-			}
-			if len(t.Targets) == 0 {
-				t.Targets = []string{routerName}
-			}
-		}
-		for _, target := range t.Targets {
-			deliveries[target] = append(deliveries[target], t)
-		}
-	}
+	deliveries := sp.routeQueuedTriggersLocked()
 	if ra, hasR := live[routerName]; hasR {
 		_, rm := split(ra.Pane)
 		if sp.routerActiveMachine == "" {
@@ -1035,20 +991,37 @@ func (sp *Super) rerouteToRouter(target string, list []*Trigger, answered map[st
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	w := sp.st.Workers[target]
+	if sp.workerStoppingLocked(w) {
+		return
+	}
 	if w != nil && !w.Ended && (w.LaunchPending || w.Status == "starting" || time.Since(w.CreatedAt) < 2*time.Minute ||
 		w.missedSnapshots > 0 || !answered[workerMachineID(w)]) {
 		return
 	}
+	changed := false
 	for _, t := range list {
+		if t.Status != "queued" || !contains(t.Targets, target) {
+			continue
+		}
+		if workerUnreachableForQueueLocked(w) {
+			if sp.discardWorkerTriggerTargetLocked(t, target) {
+				changed = true
+			}
+			continue
+		}
 		if t.AttemptID != "" || t.Source == "system" && t.From == routerName && len(t.Targets) == 1 && t.Targets[0] == target {
 			t.Status = "ignored"
 			sp.markTriggerDirtyLocked(t.ID)
+			changed = true
 			continue
 		}
 		t.Targets = replace(t.Targets, target, routerName)
 		sp.markTriggerDirtyLocked(t.ID)
+		changed = true
 	}
-	sp.wakeSubscribersLocked()
+	if changed {
+		sp.wakeSubscribersLocked()
+	}
 }
 
 func replace(list []string, from, to string) []string {

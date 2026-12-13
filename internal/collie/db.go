@@ -231,17 +231,21 @@ func loadState(db *sql.DB, home string) (*State, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Anything still queued but older than the working set is pulled in too.
+	// Keep older queued triggers in ascending ID order too.
 	seen := map[string]bool{}
 	for _, t := range trig {
 		seen[t.ID] = true
 	}
-	loadRows(db, `SELECT data FROM triggers WHERE status='queued' ORDER BY n`, func(t *Trigger) {
+	var older []*Trigger
+	err = loadRows(db, `SELECT data FROM triggers WHERE status='queued' ORDER BY n`, func(t *Trigger) {
 		if !seen[t.ID] {
-			trig = append([]*Trigger{t}, trig...)
+			older = append(older, t)
 		}
 	})
-	st.Triggers = trig
+	if err != nil {
+		return nil, err
+	}
+	st.Triggers = append(older, trig...)
 	loadRows(db, `SELECT data FROM (SELECT data, n FROM entries ORDER BY n DESC LIMIT 600) ORDER BY n`, func(e *Entry) { st.Entries = append(st.Entries, e) })
 	loadRows(db, `SELECT data FROM threads ORDER BY last_at DESC LIMIT 500`, func(t *Thread) { st.Threads[t.ID] = t })
 	startsChanged := false

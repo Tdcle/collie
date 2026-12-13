@@ -34,16 +34,17 @@ func (sp *Super) launchReserved(ctx context.Context, w Worker) error {
 
 	sp.mu.Lock()
 	cur := sp.st.Workers[w.Name]
-	if cur == nil || cur.AttemptID != w.AttemptID || cur.Ended || cur.Stopped || !cur.LaunchPending {
+	if cur == nil || cur.AttemptID != w.AttemptID || (w.Generation != 0 && cur.Generation != w.Generation) || cur.Ended || cur.Stopped || !cur.LaunchPending || sp.workerStoppingLocked(cur) {
 		sp.mu.Unlock()
 		return nil
 	}
+	refSnap := sp.workerRefLocked(cur)
 	sp.mu.Unlock()
 	var ref SessionRef
 	err := sp.s.engineCall(ctx, w, "open", "open/"+w.AttemptID, w.EngineOpen, &ref, nil)
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
-	if cur.Ended || cur.Stopped || sp.st.Workers[w.Name] != cur {
+	if cur.Ended || cur.Stopped || sp.workerStoppingLocked(cur) || sp.workerMatchesRefLocked(refSnap) != cur {
 		return ErrTaskTransition
 	}
 	if err != nil {
@@ -152,11 +153,12 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 
 	sp.mu.Lock()
 	cur := sp.st.Workers[w.Name]
-	if cur == nil || cur.AttemptID != w.AttemptID || cur.engineRef() != w.engineRef() || cur.Ended || cur.Stopped {
+	if cur == nil || cur.AttemptID != w.AttemptID || (w.Generation != 0 && cur.Generation != w.Generation) || cur.engineRef() != w.engineRef() || cur.Ended || cur.Stopped || sp.workerStoppingLocked(cur) {
 		sp.mu.Unlock()
 
 		return nil
 	}
+	refSnap := sp.workerRefLocked(cur)
 	cur.missedSnapshots = 0
 	// The per-worker reservation serializes poll, answer and stop. The
 	// transaction rechecks the cursor before applying a delayed page.
@@ -167,7 +169,7 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 		sp.acknowledgePage(ctx, w, page)
 	}
 	sp.mu.Lock()
-	if err != nil || sp.st.Workers[w.Name] != cur || cur.AttemptID != w.AttemptID || cur.engineRef() != w.engineRef() || cur.Ended || cur.Stopped {
+	if err != nil || sp.workerMatchesRefLocked(refSnap) != cur || cur.Ended || cur.Stopped || sp.workerStoppingLocked(cur) {
 		sp.mu.Unlock()
 		return err
 	}
@@ -208,6 +210,10 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 			cur.ApprovalID = card
 			sp.markWorkerDirtyLocked(w.Name)
 			sp.wakeSubscribersLocked()
+		}
+		if cur.Ended {
+			sp.cancelWorkerRetryLocked(cur.Name)
+			sp.clearUnreachableWorkerQueueLocked(cur.Name)
 		}
 		// A failed turn can leave its conversation open for a new attempt.
 		if (status == "idle" || status == "error") && !snap.Closed && observed >= snap.Sequence {
@@ -283,6 +289,10 @@ func (sp *Super) syncEngineFailureLocked(w *Worker) error {
 		sp.markWorkerDirtyLocked(w.Name)
 		sp.addEntryLocked("event", w.Thread, w.Name+" 执行异常："+w.LastError, w.Name, "error")
 	}
+	if w.Ended {
+		sp.cancelWorkerRetryLocked(w.Name)
+		sp.clearUnreachableWorkerQueueLocked(w.Name)
+	}
 	return nil
 }
 
@@ -298,7 +308,7 @@ func (sp *Super) engineUnavailable(w Worker, page EngineEventPage, err error) er
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	cur := sp.st.Workers[w.Name]
-	if cur == nil || cur.engineRef() != w.engineRef() || cur.AttemptID != w.AttemptID || cur.Ended || cur.Stopped {
+	if cur == nil || (w.Generation != 0 && cur.Generation != w.Generation) || cur.engineRef() != w.engineRef() || cur.AttemptID != w.AttemptID || cur.Ended || cur.Stopped || sp.workerStoppingLocked(cur) {
 		return err
 	}
 	var he *engineHTTPError
@@ -322,6 +332,8 @@ func (sp *Super) engineUnavailable(w Worker, page EngineEventPage, err error) er
 		return e
 	}
 	cur.Ended, cur.Status, cur.Note = true, "gone", engineDiagnostic(err.Error())
+	sp.cancelWorkerRetryLocked(w.Name)
+	sp.clearUnreachableWorkerQueueLocked(w.Name)
 	sp.markWorkerDirtyLocked(w.Name)
 	sp.wakeSubscribersLocked()
 	return err
@@ -357,7 +369,7 @@ func (sp *Super) engineSend(ctx context.Context, w Worker, key, triggerID, text 
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	cur := sp.st.Workers[w.Name]
-	if cur == nil || cur.AttemptID != w.AttemptID || cur.engineRef() != w.engineRef() || cur.Stopped || cur.Ended {
+	if cur == nil || (w.Generation != 0 && cur.Generation != w.Generation) || cur.AttemptID != w.AttemptID || cur.engineRef() != w.engineRef() || cur.Stopped || cur.Ended || sp.workerStoppingLocked(cur) {
 		return ErrTaskTransition
 	}
 	if _, err := sp.db.Exec(`INSERT INTO engine_turn_watch(attempt_id,turn_id,started_at,seq) SELECT ?,?,?,after_seq FROM engine_deliveries WHERE op_id=? ON CONFLICT DO NOTHING`, w.AttemptID, turn.TurnID, time.Now().UnixMilli(), key); err != nil {

@@ -848,8 +848,11 @@ func (sp *Super) queueWorkerAt(to, text, thread, pane string) (string, error) {
 	if wk != nil && wk.historicalPTY {
 		return "", fmt.Errorf("historical worker %s is read-only", to)
 	}
-	if wk == nil || wk.Ended || (pane != "" && wk.PaneID != pane && !(structuredDriver(wk.Driver) && pane == wk.engineExternalID())) {
+	if wk == nil || wk.Ended || wk.Stopped || (pane != "" && wk.PaneID != pane && !(structuredDriver(wk.Driver) && pane == wk.engineExternalID())) {
 		return "", nil
+	}
+	if sp.workerStoppingLocked(wk) {
+		return "", fmt.Errorf("worker %s is stopping", to)
 	}
 	if machine := workerMachineID(wk); machine != "" {
 		if _, err := sp.s.fleet.machine(machine); err != nil {
@@ -1101,18 +1104,29 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "historical worker is read-only"})
 		return
 	}
+	stopAttempt, startedStop := sp.beginWorkerStopLocked(wk, now)
+	if !startedStop {
+		sp.mu.Unlock()
+		sp.requestMu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "worker stop already in progress"})
+		return
+	}
 	wkCopy := *wk
 	if structuredDriver(wkCopy.Driver) && !wkCopy.Ended {
 		sp.mu.Unlock()
 		sp.requestMu.Unlock()
 		release := sp.slots.acquire(r.Context(), wkCopy, true)
 		if release == nil {
+			sp.mu.Lock()
+			sp.rollbackWorkerStopLocked(stopAttempt)
+			sp.mu.Unlock()
 			runtimeHTTPError(w, r.Context().Err())
 			return
 		}
 		defer release()
 		sp.mu.Lock()
-		if sp.st.Workers[body.Worker] != wk || wk.AttemptID != wkCopy.AttemptID {
+		if sp.workerMatchesRefLocked(stopAttempt.ref) != wk {
+			sp.rollbackWorkerStopLocked(stopAttempt)
 			sp.mu.Unlock()
 			runtimeHTTPError(w, ErrTaskTransition)
 			return
@@ -1122,7 +1136,8 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 		err := sp.stopEngine(r.Context(), wkCopy)
 		sp.requestMu.Lock()
 		sp.mu.Lock()
-		if err != nil || sp.st.Workers[body.Worker] != wk {
+		if err != nil || sp.workerMatchesRefLocked(stopAttempt.ref) != wk {
+			sp.rollbackWorkerStopLocked(stopAttempt)
 			sp.mu.Unlock()
 			sp.requestMu.Unlock()
 			if err == nil {
@@ -1133,26 +1148,21 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := sp.terminateWorkerLocked(wk); err != nil {
+		sp.rollbackWorkerStopLocked(stopAttempt)
 		sp.mu.Unlock()
 		sp.requestMu.Unlock()
 		runtimeHTTPError(w, err)
 		return
 	}
-	wk.Stopped = true
-	sp.cancelWorkerRetryLocked(wk.Name)
-	sp.recordRecentlyClosedPaneLocked(wk.PaneID, now)
+	if _, ok := sp.commitWorkerStopLocked(stopAttempt, now); !ok {
+		sp.rollbackWorkerStopLocked(stopAttempt)
+		sp.mu.Unlock()
+		sp.requestMu.Unlock()
+		runtimeHTTPError(w, ErrTaskTransition)
+		return
+	}
 	sp.mu.Unlock()
 	sp.requestMu.Unlock()
-
-	sp.mu.Lock()
-	delete(sp.workerAskedAt, wk.Name)
-	wk.Ended, wk.Status = true, "gone"
-	sp.markWorkerDirtyLocked(wk.Name)
-	for _, th := range sp.st.Threads {
-		th.Subscribers = remove(th.Subscribers, wk.Name)
-	}
-	sp.addEntryLocked("event", wk.Thread, wk.Name+" 已停止", wk.Name, "info")
-	sp.mu.Unlock()
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 

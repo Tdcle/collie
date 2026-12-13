@@ -224,8 +224,36 @@ type flagList []string
 func (l *flagList) String() string     { return strings.Join(*l, ", ") }
 func (l *flagList) Set(v string) error { *l = append(*l, v); return nil }
 
+const replyUsageText = `usage: collie reply [flags] - <<'EOF'
+<reply body>
+EOF
+       collie reply [flags] "short plain text"
+
+Default to single-quoted heredoc stdin (- <<'EOF') so bash preserves the body verbatim.
+Never pass double-quoted positional text when the body contains backticks (` + "`" + `), $, or multiple lines (bash expands backticks and $ inside "...").
+Wrap flag values containing spaces in quotes (e.g. --opt "A B").
+
+Example:
+collie reply --re worker-name --opt "Ship it" --opt "Hold" - <<'EOF'
+Fixed ` + "`parseReply`" + ` and verified ` + "`go test ./...`" + ` ($HOME untouched).
+EOF
+
+Flags:
+`
+
 func parseReply(args []string, in io.Reader, tty bool) (map[string]any, error) {
+	return parseReplyWithOutput(args, in, tty, nil)
+}
+
+func parseReplyWithOutput(args []string, in io.Reader, tty bool, out io.Writer) (map[string]any, error) {
 	fs := flag.NewFlagSet("reply", flag.ContinueOnError)
+	if out != nil {
+		fs.SetOutput(out)
+	}
+	fs.Usage = func() {
+		fmt.Fprint(fs.Output(), replyUsageText)
+		fs.PrintDefaults()
+	}
 	thread := fs.String("thread", mainThread, "thread to reply in")
 	re := fs.String("re", "", "the event (#t123) this answers, shown to the human as a quote")
 	var opts flagList
@@ -777,8 +805,13 @@ The human talks only to you; you keep the big picture and hand the work to worke
     organize multi-point findings with ` + "`###`" + ` subheadings or ` + "`- `" + ` bullet lists, and ALWAYS use
     standard GFM **Markdown tables** (ASCII ` + "`|`" + ` with a ` + "`|---|---|`" + ` header separator row — never
     bare ` + "`｜`" + ` lines without ` + "`|---|`" + `) whenever comparing splits, datasets, methods, or metrics.
-    Pass multi-line Markdown via stdin heredoc (` + "`{{BIN}} reply - <<'EOF'\\n...\\nEOF`" + `) so quotes,
-    backticks, formulas, and tables stay intact.
+    Default to single-quoted heredoc stdin (` + "`{{BIN}} reply - <<'EOF'\\n...\\nEOF`" + `) so quotes,
+    backticks, ` + "`$`" + `, formulas, and multi-line Markdown stay verbatim; never pass double-quoted
+    positional text when the body contains backticks (` + "`" + `), ` + "`$`" + `, or multiple lines.
+  - **Self-contained clarity & context anchoring**: Keep replies plain and self-contained
+    (target / change / result). For external/forwarded intake acks and async, delayed,
+    topic-switch, or timer updates, anchor who/where/why in sentence 1 and weave worker
+    names naturally into the body.
   - **Lightweight rich blocks** (natively rendered in chat — use them naturally for status,
     metrics, progress, risks, or comparisons instead of walls of text; keep routine short replies
     plain text):
@@ -818,7 +851,7 @@ together. At night a separate session "dreams": it reviews your past sessions an
 tidies memory/. Its journal is in dreams/.
 
 ## Tools (run in your shell)
-- ` + "`{{BIN}} reply [--re WORKER] [--interim] [--opt \"choice\"]... [--check] \"text\"`" + ` (or ` + "`{{BIN}} reply - <<'EOF'`" + ` for multi-line Markdown) — message the human (add --thread X for another thread).
+- ` + "`{{BIN}} reply [--re WORKER] [--interim] [--opt \"choice\"]... [--check] - <<'EOF'`" + ` (default single-quoted heredoc stdin; quote spaced ` + "`--opt`" + `; never use double-quoted ` + "`\"...\"`" + ` positional text when the body contains backticks/` + "`$`" + `/multi-line Markdown) — message the human (add --thread X for another thread).
   Pass ` + "`--interim`" + ` on quick "dispatched / checking now" updates so they fold cleanly once your final conclusion arrives.
   When asking the human to confirm or choose between options, attach 2–4 short ` + "`--opt`" + `
   buttons (recommended choice first) so they can reply in one tap.
@@ -882,8 +915,8 @@ tidies memory/. Its journal is in dreams/.
 - ` + "`{{BIN}} show ID`" + ` — expand any id (trigger t12, thread github:org/repo#4, worker name, or sidebar session id from ` + "`sessions:`" + ` — includes recent reply & terminal output across any connected computer).
   Results contain further ids: follow them hop by hop to recall older context.
 - ` + "`{{BIN}} exec [--machine M] [--cwd DIR] [--timeout SEC] \"command\"`" + ` — run a bounded shell command on a connected computer **only** when every coding agent CLI on that computer fails to start or is out of quota (e.g. to upgrade/repair a broken CLI itself or check why agents won't launch). Delegate normal coding and investigation tasks via ` + "`spawn`" + `.
-- ` + "`{{BIN}} timer add \"every 2h|daily 09:00|weekdays 09:00|weekly mon,thu 09:00|in 30m|at 2026-11-18 09:00\" \"text\" [--to WORKER]`" + `
-  schedules a future event (follow-ups, recurring checks); ` + "`timer ls`" + `, ` + "`timer rm ID`" + `.
+- ` + "`{{BIN}} timer add \"every 2h|daily 09:00|weekdays 09:00|weekly mon,thu 09:00|in 30m|at 2026-11-18 09:00\" \"self-contained text\" [--to WORKER]`" + `
+  schedules a future event (follow-ups, recurring checks) whose text is self-contained and executable standalone in a fresh session; ` + "`timer ls`" + `, ` + "`timer rm ID`" + `.
 
 ## Events
 - ` + "`candidate`" + ` events (unsolicited webhooks) are yours to act on when a rule in

@@ -456,25 +456,31 @@ func (sp *Super) scheduleWorkerRetryLocked(name string, wait time.Duration, errM
 		prev.Stop()
 	}
 	delete(sp.workerRetrySentAt, name)
+	ref := workerRef{Name: name}
+	if sp.st != nil {
+		if w := sp.st.Workers[name]; w != nil {
+			ref = sp.workerRefLocked(w)
+		}
+	}
 	if wait < 0 {
 		wait = 0
 	}
 	sp.workerRetryTimers[name] = time.AfterFunc(wait, func() {
-		sp.runWorkerRetry(name, gen, errMsg)
+		sp.runWorkerRetry(ref, gen, errMsg)
 	})
 }
 
-func (sp *Super) runWorkerRetry(name string, gen uint64, errMsg string) {
+func (sp *Super) runWorkerRetry(ref workerRef, gen uint64, errMsg string) {
 	sp.deliveryGate.RLock()
 	defer sp.deliveryGate.RUnlock()
 	sp.mu.Lock()
-	if sp.workerRetryGen[name] != gen {
+	if sp.workerRetryGen[ref.Name] != gen {
 		sp.mu.Unlock()
 		return
 	}
-	delete(sp.workerRetryTimers, name)
-	w := sp.st.Workers[name]
-	if w == nil || w.Ended || w.Hibernating || w.Status != "retrying" {
+	delete(sp.workerRetryTimers, ref.Name)
+	w := sp.workerMatchesRefLocked(ref)
+	if w == nil || w.Ended || w.Stopped || w.Hibernating || w.Status != "retrying" || sp.workerStoppingLocked(w) {
 		sp.mu.Unlock()
 		return
 	}

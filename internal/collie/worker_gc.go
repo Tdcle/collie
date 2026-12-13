@@ -45,11 +45,15 @@ func (sp *Super) touchWorkerActivityLocked(name string, now time.Time, clearIdle
 	if name == "" {
 		return
 	}
+	w := sp.st.Workers[name]
+	if w != nil && (w.Ended || w.Stopped || w.Hibernating || sp.workerStoppingLocked(w)) {
+		return
+	}
 	if sp.gc.activity == nil {
 		sp.gc.activity = map[string]time.Time{}
 	}
 	sp.gc.activity[name] = now
-	if w := sp.st.Workers[name]; w != nil && !w.Ended && !w.Hibernating {
+	if w != nil {
 		if clearIdle {
 			w.IdleSince = nil
 		} else if w.IdleSince != nil {
@@ -57,6 +61,15 @@ func (sp *Super) touchWorkerActivityLocked(name string, now time.Time, clearIdle
 			w.IdleSince = &t
 		}
 	}
+}
+
+func (sp *Super) touchWorkerActivityForRefLocked(ref workerRef, now time.Time, clearIdle bool) bool {
+	w := sp.workerMatchesRefLocked(ref)
+	if w == nil || w.Ended || w.Stopped || w.Hibernating || sp.workerStoppingLocked(w) {
+		return false
+	}
+	sp.touchWorkerActivityLocked(w.Name, now, clearIdle)
+	return true
 }
 
 func (sp *Super) touchPaneActivity(paneOrName string) {

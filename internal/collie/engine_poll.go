@@ -71,7 +71,7 @@ func (sp *Super) dueEngines(now time.Time) []Worker {
 	defer sp.mu.Unlock()
 	var jobs []Worker
 	for _, w := range sp.st.Workers {
-		if structuredDriver(w.Driver) && !w.Ended && !w.Stopped && !w.pollDue.After(now) {
+		if structuredDriver(w.Driver) && !w.Ended && !w.Stopped && !sp.workerStoppingLocked(w) && !w.pollDue.After(now) {
 			jobs = append(jobs, *w)
 		}
 	}
@@ -118,7 +118,7 @@ func (sp *Super) runEnginePolls(ctx context.Context, wake chan struct{}) {
 				sp.mu.Lock()
 				defer sp.mu.Unlock()
 				cur := sp.st.Workers[w.Name]
-				if cur != nil && cur.AttemptID == w.AttemptID && cur.pollVersion == w.pollVersion {
+				if cur != nil && cur.Generation == w.Generation && cur.AttemptID == w.AttemptID && cur.pollVersion == w.pollVersion {
 					delay := 500 * time.Millisecond
 					if cur.Status == "idle" || cur.Status == "blocked" {
 						delay = min(8*time.Second, max(delay, cur.pollDelay*2))

@@ -113,7 +113,9 @@ powershell -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https
 Collie 的主脑、Worker 以及你本人都可以通过同一个 `collie` 命令交互：
 
 ```bash
-collie reply [--re ID] "…"                         # Router 向用户发送正式回复
+collie reply [--re ID] [--opt "选项"]... [--check] - <<'EOF'  # Router 向用户发送正式回复（默认单引号 heredoc 走 stdin；含反引号/$/多行禁双引号参数）
+…
+EOF
 collie spawn [-kind codex] [-machine win] [-cwd D:\proj] [-name n] [-thread t] [-subscribe] "任务描述"
 collie send <worker> "追加指令"                     # Hub 优先匹配活跃助手名
 collie send [--id ID] <侧栏会话ID> "续派内容"      # 发送前在 stderr 打印回执号

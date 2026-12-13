@@ -13,8 +13,19 @@
 | **自研主分支** | `origin/main` = `https://github.com/Tdcle/collie.git` (`main`) |
 | **当前基线 Tag** | `v0.4.2`（标签提交 `b3a5e28`） |
 | **日报巡检截止提交** | `4833056` |
-| **上次巡检日期** | `2026-12-05` |
+| **上次巡检日期** | `2026-12-12`（`v0.4.10` 批次） |
 | **独立上游 PR 分支（勿动）** | `fix/new-task-agent-selectors`、`fix/web-terminal-wrapped-links` |
+
+### 2026-12-13 精选采纳（上游 2026-12-12 `v0.4.10` 批次）
+
+本批次上游 `lihuanyu0w0/collie` `v0.4.10` 共巡检 24 项提交：单点精准采纳/局部采纳 **4 项（P1+P2）**，其余 **20 项**暂缓或按自研红线跳过（跳过上游自动化收件箱前端 UI、Notebook `--topic` 分类规范、Pals/飞书双向 WS/插件/第三方 Bridge/重型前端与 `herdr` 专属路径等）。
+
+| 优先级 | 能力 | 上游参考 | 采纳方式 | 自研适配范围（零 `herdr` 纯结构化原生引擎） |
+| :---: | :--- | :--- | :---: | :--- |
+| **P1** | **`collie reply` 默认单引号 heredoc stdin** | `71f94fe0` | 已采纳 | `internal/collie/cli.go` 新增 `replyUsageText` 与 `parseReplyWithOutput`，更新 `routerDoc`、`collie reply --help` 与 `README.md` 示例，默认推荐 `- <<'EOF'` 并明确禁止含反引号/`$`/多行 Markdown 时使用双引号位置参数；补齐 `cli_reply_heredoc_test.go`。 |
+| **P1** | **不可用 Worker 目标的排队触发器结清** | `3031f462` | 局部采纳（纯 Go 后端） | 在 `worker_lifecycle.go`、`super.go`、`superapi.go`、`task_runtime_engine.go` 中于 Worker 确认 `stop` 或永久 `failed`/`gone` 后自动结清指向该不可达目标的 `queued` 触发器（并修复 `db.go` 历史排队触发器载入顺序），防死触发器长期挂起并污染 `Queued` 计数；**跳过**上游自动化收件箱前端 UI。 |
+| **P2** | **Router 与 Dream 提示词自包含与首句上下文锚定** | `28e2041c`、`3c1b038e` | 局部采纳 | 在 `cli.go` 自研 `routerDoc` 与 `dream.go` `dreamPrompt` 中融入正向自包含规范（外部/异步/定时回复首句先锚定「谁/在哪/为什么」，`spawn` brief、`timer` 文本与 Dream 沉淀的笔记/技能在新会话可独立执行）；**跳过**上游 Notebook `--topic` 分类规范。 |
+| **P2** | **异步 Worker 生命周期代际围栏与 `Stop` 失败回滚** | `6f3c0253`、`42ded558` | 局部采纳（纯原生引擎） | 新增 `worker_lifecycle.go`（`workerRef`、`workerStopAttempt`）并在 `store.go` 增加 `Worker.Generation`；为 `worker_error.go` 异步重试、`worker_gc.go` 活跃追踪、`engine_poll.go` 与 `task_runtime_engine.go` 引擎状态回调补齐代际/会话围栏，防旧代异步结果覆盖新代；`superStop` 延迟到引擎关闭确认后再清理重试/订阅/队列，关闭失败时回滚保留恢复路径；补齐 `worker_lifecycle_test.go` `-race` 单测。 |
 
 ### 2026-12-11 精选采纳（上游 2026-12-10）
 
