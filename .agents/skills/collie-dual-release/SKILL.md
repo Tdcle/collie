@@ -134,38 +134,80 @@ systemctl is-active collie-hub.service
 - 绝不改动或重启 `collie-egress.service`，Mihomo 固定监听 `127.0.0.1:18793`。沿用现有 SSH 配置，绝不覆盖 `/root/.ssh/id_ed25519`。不留本地回滚备份。
 - 核验 Hub 运行版本：确认 `GET /api/devices` 返回 200 且 `hub.version == $version`。此时 Win 端 `wlc` 仍运行原版本。
 
-## 4. Win 端交接汇报与静默延迟切换
+## 4. Win 端静默延迟切换与交接汇报
 
-- 在可重连的发布线程通过 `collie report` 记下提交范围、完整 `$sha`、目标 `$version`、Win 候选路径与 SHA-256、Hub 实际版本及已核对的远端 SHA，注明「待切换并核验 wlc」。**完成 `collie report` 汇报后才能触发 Win 切换。**
-- 使用当前用户已有配对和 HKCU Run 自启配置。在主工作区通过本机 WMI 并传入 `Win32_ProcessStartup{ShowWindow=[uint16]0}` 启动[切换脚本](scripts/switch-wlc.ps1)（确保无黑窗闪烁）。它在同一登录会话、独立于发布窗格的进程树中延迟执行 `collie.exe daemon stop node`、替换文件、`collie.exe daemon start node --` 和 `daemon status node`。窗格内直接停 daemon 可能因 Windows 的 `taskkill /T` 连带退出，普通 `Start-Process` 加隐藏窗口或延迟也不能保证脱离父进程树。
+- 使用当前用户已有配对和 HKCU Run 自启配置。**严禁在未确认切换调度成功前提前执行 `collie report`**，避免调度失败被提前汇报掩盖或漏报。
+- **优先使用当前用户一次性隐藏计划任务（Session 1 延迟执行）**调度[切换脚本](scripts/switch-wlc.ps1)（无黑窗闪烁）。在 `codex app-server` 下，WMI `Win32_Process.Create` 易返回退出码 `5`（拒绝访问）或即使返回 PID 仍偶发静默失败，因此以计划任务作为默认主路径，WMI 仅作显式失败回退路径且绝不吞错。脚本在独立于发布窗格的进程树中延迟执行 `collie.exe daemon stop node`、替换文件、`collie.exe daemon start node --` 和 `daemon status node`。窗格内直接停 daemon 可能因 Windows 的 `taskkill /T` 连带退出，普通 `Start-Process` 加隐藏窗口或延迟也不能保证脱离父进程树。
 
 ```powershell
 $switchScript = (Resolve-Path -LiteralPath '.agents\skills\collie-dual-release\scripts\switch-wlc.ps1' -ErrorAction Stop).Path
 $shellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $session = (Get-Process -Id $PID).SessionId
 $switchArgs = '-NoProfile -NonInteractive -WindowStyle Hidden -File "{0}" -Sha256 {1} -SessionId {2}' -f $switchScript, $winHash, $session
-$command = '"{0}" {1}' -f $shellExe, $switchArgs
-$startup = New-CimInstance -ClientOnly -CimClass (Get-CimClass Win32_ProcessStartup) -Property @{ShowWindow=[uint16]0}
-$launch = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
-    CommandLine = $command
-    ProcessStartupInformation = $startup
-} -ErrorAction Stop
-if ($launch.ReturnValue -eq 5) {
-    if ($session -ne 1) { throw '请在发布用户的交互会话 1 中登记切换任务' }
-    $taskName = "Collie-Switch-wlc-$winHash"
-    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-    $action = New-ScheduledTaskAction -Execute $shellExe -Argument $switchArgs
-    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(30)
-    $settings = New-ScheduledTaskSettingsSet -Hidden -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-    Register-ScheduledTask -TaskName $taskName -Principal $principal -Action $action `
-        -Trigger $trigger -Settings $settings -ErrorAction Stop | Out-Null
-} elseif ($launch.ReturnValue -ne 0) {
-    throw "WMI 启动失败 ($($launch.ReturnValue))"
+$errorLog = "$pending.error.log"
+$switchMethod = ''
+$taskName = "Collie-Switch-wlc-$winHash"
+$triggerAt = $null
+$wmiPid = $null
+
+# 1) 主路径：当前用户交互会话 1 一次性隐藏计划任务（延迟 30s，留出 collie report 窗口）
+$scheduledOk = $false
+$scheduleErr = $null
+if ($session -eq 1) {
+    try {
+        $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+        $action = New-ScheduledTaskAction -Execute $shellExe -Argument $switchArgs
+        $triggerAt = (Get-Date).AddSeconds(30)
+        $trigger = New-ScheduledTaskTrigger -Once -At $triggerAt
+        $settings = New-ScheduledTaskSettingsSet -Hidden -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+        Register-ScheduledTask -TaskName $taskName -Principal $principal -Action $action `
+            -Trigger $trigger -Settings $settings -Force -ErrorAction Stop | Out-Null
+        $registered = Get-ScheduledTask -TaskName $taskName -ErrorAction Stop
+        if (-not $registered) { throw "计划任务登记后未查到: $taskName" }
+        $scheduledOk = $true
+        $switchMethod = "scheduled-task:$taskName@$($triggerAt.ToString('o'))"
+    } catch {
+        $scheduleErr = $_
+        Write-Warning "计划任务登记失败，将回退 WMI: $($_.Exception.Message)"
+    }
+} else {
+    $scheduleErr = "当前会话为 Session $session（非交互会话 1），跳过计划任务主路径"
+    Write-Warning $scheduleErr
 }
+
+# 2) 回退路径：本机 WMI Win32_Process.Create（必须记录退出码与错误日志，严禁吞错）
+if (-not $scheduledOk) {
+    $command = '"{0}" {1}' -f $shellExe, $switchArgs
+    try {
+        $startup = New-CimInstance -ClientOnly -CimClass (Get-CimClass Win32_ProcessStartup) -Property @{ShowWindow=[uint16]0}
+        $launch = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+            CommandLine = $command
+            ProcessStartupInformation = $startup
+        } -ErrorAction Stop
+    } catch {
+        $msg = "[$(Get-Date -Format o)] WMI 回退调用异常 (scheduleErr=$scheduleErr): $($_.Exception.Message)"
+        $msg | Set-Content -LiteralPath $errorLog -Encoding UTF8
+        Write-Error $msg
+        throw
+    }
+    $rv = $launch.ReturnValue
+    $wmiPid = $launch.ProcessId
+    if ($rv -ne 0 -or -not $wmiPid) {
+        $hint = if ($rv -eq 5) { '（退出码 5 = 拒绝访问，常见于 codex app-server 环境）' } else { '' }
+        $msg = "[$(Get-Date -Format o)] WMI 启动失败: ReturnValue=$rv$hint, ProcessId=$wmiPid, scheduleErr=$scheduleErr"
+        $msg | Set-Content -LiteralPath $errorLog -Encoding UTF8
+        Write-Error $msg
+        throw $msg
+    }
+    $switchMethod = "wmi-fallback:pid=$wmiPid"
+}
+Write-Output "Win 切换已确认调度: $switchMethod"
 ```
 
-- 在 `codex app-server` 下，若 `Win32_Process.Create` 返回 `5`（现场遇到的拒绝访问），上述分支由任务计划程序在当前用户的交互会话 1 延迟启动隐藏的 PowerShell，避免 Windows Terminal 闪黑窗。WMI 返回成功或一次性任务登记成功后即等待重连，勿手动启动任务或重复投递。
+- **确认调度成功后再执行 `collie report`**：只有在上述脚本明确输出 `Win 切换已确认调度: ...`（计划任务已登记核实，或 WMI 回退返回 `ReturnValue=0` 且拿到有效 `ProcessId`）后，才在可重连的发布线程通过 `collie report` 记下提交范围、完整 `$sha`、目标 `$version`、Win 候选路径与 SHA-256、Hub 实际版本、已核对的远端 SHA 及本次切换调度信息（`$switchMethod`），注明「切换已登记，待重连核验 wlc」。
+- **若切换调度失败**：立即中止并显式回报错误（包含计划任务失败原因、WMI `ReturnValue` 及 `$errorLog` 路径），**绝不**伪装为「待切换」或静默跳过。
+- 调度成功后等待自动触发与重连，勿手动启动任务或重复投递。
 - 正常换版只需重启节点，严禁在发布窗格按进程名批量终止 `collie`。
 - **重连收尾。** Win 切换时发布助手窗格退出属预期中断。重连后由轻量核验助手读取上述交接记录，只做以下核验，**严禁整套重跑发布**：
   - 核对 `GET /api/devices` 返回 200，`hub.version` 与 `devices` 中 `id == "wlc"` 的 `version` 均等于交接的目标 `$version`，且该节点 `online == true`。

@@ -11,23 +11,26 @@ $errorLog = "$pending.error.log"
 
 try {
     $process = Get-CimInstance Win32_Process -Filter "ProcessId=$PID"
-    $parent = Get-Process -Id $process.ParentProcessId
+    $parent = Get-Process -Id $process.ParentProcessId -ErrorAction Stop
     if ($process.SessionId -ne $SessionId -or $SessionId -eq 0) {
-        throw 'The switch must run in the release user session.'
+        throw "The switch must run in the release user session (actual=$($process.SessionId), expected=$SessionId)."
     }
-    if ($parent.ProcessName -ne 'WmiPrvSE') {
-        $scheduler = Get-CimInstance Win32_Service -Filter "Name='Schedule'"
-        if ($SessionId -ne 1 -or ($parent.ProcessName -ne 'taskeng' -and $parent.Id -ne $scheduler.ProcessId)) {
-            throw 'Launch the switch through local WMI or an interactive scheduled task in session 1.'
-        }
+    $scheduler = Get-CimInstance Win32_Service -Filter "Name='Schedule'" -ErrorAction SilentlyContinue
+    $isScheduledTask = ($SessionId -eq 1) -and (
+        $parent.ProcessName -eq 'taskeng' -or
+        ($scheduler -and $scheduler.ProcessId -gt 0 -and $parent.Id -eq $scheduler.ProcessId)
+    )
+    $isWmi = ($parent.ProcessName -eq 'WmiPrvSE')
+    if (-not ($isScheduledTask -or $isWmi)) {
+        throw "Launch the switch through an interactive scheduled task in session 1 (preferred) or local WMI fallback (parent=$($parent.ProcessName) pid=$($parent.Id) session=$($process.SessionId))."
     }
     Start-Sleep -Seconds 5
     if ((Get-FileHash -LiteralPath $pending -Algorithm SHA256).Hash -ne $Sha256) {
         throw 'Staged wlc hash mismatch.'
     }
 
-    & $bin daemon stop node
-    if ($LASTEXITCODE -ne 0) { throw 'Could not stop the node daemon.' }
+    $stopOut = (& $bin daemon stop node 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { throw "Could not stop the node daemon (exit=$LASTEXITCODE): $stopOut" }
     $replaced = $false
     $lastErr = $null
     for ($attempt = 1; $attempt -le 8; $attempt++) {
@@ -44,22 +47,24 @@ try {
     }
     if (-not $replaced) {
         # Bring the installed node back online if replacement failed (e.g. a file lock).
-        & $bin daemon start node --
+        & $bin daemon start node -- | Out-Null
         throw $lastErr
     }
     if ((Get-FileHash -LiteralPath $bin -Algorithm SHA256).Hash -ne $Sha256) {
         throw 'Installed wlc hash mismatch.'
     }
-    & $bin daemon start node --
-    if ($LASTEXITCODE -ne 0) { throw 'Could not start the node daemon.' }
-    & $bin daemon status node
-    if ($LASTEXITCODE -ne 0) { throw 'Node daemon is not running.' }
+    $startOut = (& $bin daemon start node -- 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { throw "Could not start the node daemon (exit=$LASTEXITCODE): $startOut" }
+    $statusOut = (& $bin daemon status node 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { throw "Node daemon is not running (exit=$LASTEXITCODE): $statusOut" }
     if (Test-Path -LiteralPath $errorLog) { Remove-Item -LiteralPath $errorLog -Force -ErrorAction SilentlyContinue }
     foreach ($pat in @('collie-*.pending.exe', 'collie-*.pending.exe.error.log', '.collie-stage-*.exe')) {
         Get-ChildItem -LiteralPath $binDir -Filter $pat -Force -ErrorAction SilentlyContinue |
             Remove-Item -Force -ErrorAction SilentlyContinue
     }
 } catch {
-    $_ | Out-String | Set-Content -LiteralPath $errorLog -Encoding UTF8
+    $parentInfo = if ($parent) { "$($parent.ProcessName) (pid=$($parent.Id))" } else { 'unknown' }
+    $header = "[$(Get-Date -Format o)] switch-wlc failed (pid=$PID, session=$SessionId, parent=$parentInfo)"
+    @($header, ($_ | Out-String)) -join "`r`n" | Set-Content -LiteralPath $errorLog -Encoding UTF8
     exit 1
 }
