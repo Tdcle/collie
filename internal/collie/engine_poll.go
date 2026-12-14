@@ -93,7 +93,9 @@ func (sp *Super) runEnginePolls(ctx context.Context, wake chan struct{}) {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
-		for _, w := range sp.dueEngines(time.Now()) {
+		now := time.Now()
+		sp.checkWatchSleepJump(now)
+		for _, w := range sp.dueEngines(now) {
 			release := sp.slots.acquire(ctx, w, false)
 			if release == nil {
 				continue
@@ -145,8 +147,10 @@ func (sp *Super) pollEngines(ctx context.Context) {
 	if running {
 		return
 	}
+	now := time.Now()
+	sp.checkWatchSleepJump(now)
 	var wg sync.WaitGroup
-	for _, w := range sp.dueEngines(time.Now()) {
+	for _, w := range sp.dueEngines(now) {
 		wg.Go(func() {
 			release := sp.slots.acquire(ctx, w, true)
 			if release != nil {

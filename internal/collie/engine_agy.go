@@ -468,6 +468,9 @@ func (d *AgyAcpDriver) sessionUpdate(raw json.RawMessage) {
 				phase = "started"
 			}
 		}
+		if phase == "completed" && toolOutputIndicatesFailure(raw) {
+			phase = "failed"
+		}
 		d.emit(ToolActivity{d.header(id), tool.ToolCallID, firstNonEmpty(tool.Kind, "tool"), phase, raw})
 	case "usage_update":
 		var usage struct{ Used, Size *int64 }
@@ -475,6 +478,91 @@ func (d *AgyAcpDriver) sessionUpdate(raw json.RawMessage) {
 			d.turn.usage = &Usage{ContextUsedTokens: usage.Used, ModelContextWindow: usage.Size}
 		}
 	}
+}
+
+var toolOutputFailureRe = regexp.MustCompile(`(?i)\bexited with code [1-9]\d*\b|CommandNotFoundException`)
+
+const toolOutputScanWindow = 32 * 1024
+
+// toolOutputIndicatesFailure reports whether a completed ToolActivity JSON item
+// indicates command/tool failure. It prefers an explicit rawOutput.exitCode (or
+// top-level exitCode) when present; otherwise it scans the first and last 32 KB
+// of the tool output text for non-zero exit signatures or CommandNotFoundException.
+func toolOutputIndicatesFailure(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var item struct {
+		ExitCode         *int            `json:"exitCode"`
+		ExitCodeSnake    *int            `json:"exit_code"`
+		RawOutput        json.RawMessage `json:"rawOutput"`
+		Content          json.RawMessage `json:"content"`
+		AggregatedOutput string          `json:"aggregatedOutput"`
+		Output           string          `json:"output"`
+	}
+	if json.Unmarshal(raw, &item) != nil {
+		return scanHeadTailFailure(string(raw))
+	}
+	if len(item.RawOutput) > 0 {
+		trimmed := bytes.TrimSpace(item.RawOutput)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			var ro struct {
+				ExitCode      *int `json:"exitCode"`
+				ExitCodeSnake *int `json:"exit_code"`
+			}
+			if json.Unmarshal(trimmed, &ro) == nil {
+				if ro.ExitCode != nil {
+					return *ro.ExitCode != 0
+				}
+				if ro.ExitCodeSnake != nil {
+					return *ro.ExitCodeSnake != 0
+				}
+			}
+		}
+	}
+	if item.ExitCode != nil {
+		return *item.ExitCode != 0
+	}
+	if item.ExitCodeSnake != nil {
+		return *item.ExitCodeSnake != 0
+	}
+
+	var texts []string
+	if len(item.RawOutput) > 0 {
+		if s, ok := acpContentText(item.RawOutput); ok && s != "" {
+			texts = append(texts, s)
+		} else {
+			texts = append(texts, string(item.RawOutput))
+		}
+	}
+	if len(item.Content) > 0 {
+		if s, ok := acpContentText(item.Content); ok && s != "" {
+			texts = append(texts, s)
+		}
+	}
+	if item.AggregatedOutput != "" {
+		texts = append(texts, item.AggregatedOutput)
+	}
+	if item.Output != "" {
+		texts = append(texts, item.Output)
+	}
+	for _, s := range texts {
+		if scanHeadTailFailure(s) {
+			return true
+		}
+	}
+	return false
+}
+
+func scanHeadTailFailure(s string) bool {
+	if s == "" {
+		return false
+	}
+	if len(s) <= toolOutputScanWindow*2 {
+		return toolOutputFailureRe.MatchString(s)
+	}
+	return toolOutputFailureRe.MatchString(s[:toolOutputScanWindow]) ||
+		toolOutputFailureRe.MatchString(s[len(s)-toolOutputScanWindow:])
 }
 
 func acpContentText(raw json.RawMessage) (string, bool) {

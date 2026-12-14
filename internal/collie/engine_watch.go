@@ -73,6 +73,63 @@ type engineAttention struct {
 	turn   string
 	code   string
 	reason string
+	abort  bool
+	active *TurnRef
+}
+
+const (
+	watchSleepJumpThreshold = 30 * time.Second
+	watchStallAbortTimeout  = 15 * time.Minute
+)
+
+// checkWatchSleepJump detects host suspend/hibernate gaps between consecutive
+// poll ticks (> 30s) and resets active turn-watch silence watermarks so
+// Windows/macOS sleep recovery does not trigger false stall alarms or aborts.
+func (sp *Super) checkWatchSleepJump(now time.Time) bool {
+	if sp == nil {
+		return false
+	}
+	sp.watchTickMu.Lock()
+	prev := sp.watchLastTick
+	sp.watchLastTick = now
+	sp.watchTickMu.Unlock()
+	if prev.IsZero() {
+		return false
+	}
+	// Compare wall-clock delta (Round(0) strips monotonic reading so OS sleep
+	// is always captured even on platforms where monotonic clocks pause).
+	wallDelta := now.Round(0).Sub(prev.Round(0))
+	monoDelta := now.Sub(prev)
+	if wallDelta <= watchSleepJumpThreshold && monoDelta <= watchSleepJumpThreshold {
+		return false
+	}
+	if err := sp.resetTurnWatchSilence(now); err != nil {
+		log.Printf("engine watch sleep reset: %v", err)
+	}
+	return true
+}
+
+func (sp *Super) resetTurnWatchSilence(now time.Time) error {
+	if sp == nil || sp.db == nil {
+		return nil
+	}
+	ms := now.UnixMilli()
+	_, err := sp.db.Exec(`UPDATE engine_turn_watch
+ SET event_at=max(event_at,?), probe_at=max(probe_at,?), checked_at=max(checked_at,?)
+ WHERE phase='active'`, ms, ms, ms)
+	return err
+}
+
+func (sp *Super) abortStalledTurn(ctx context.Context, w Worker, attn *engineAttention) {
+	if sp == nil || sp.s == nil || attn == nil || !attn.abort || attn.active == nil {
+		return
+	}
+	abortCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	opID := "interrupt/stall/" + w.HandleID + "/" + attn.turn
+	if err := sp.s.engineCall(abortCtx, w, "interrupt", opID, *attn.active, nil, nil); err != nil {
+		log.Printf("engine watch auto-abort %s (%s): %v", w.Name, attn.turn, err)
+	}
 }
 
 // watchEngineDB performs the SQLite reads/updates for turn watching without
@@ -167,8 +224,21 @@ func (sp *Super) watchEngineDB(w Worker, snap *SessionSnapshot, now time.Time) (
 			return nil, nil
 		}
 	}
-	if ms-max(last, a.report) < 600000 {
+	silentMs := ms - max(last, a.report)
+	if silentMs < 600000 {
 		return nil, nil
+	}
+	// If silent for >= 15 minutes with no active approval request and no active
+	// tool call, auto-abort the wedged turn and wake Router with turn_stalled.
+	if silentMs >= watchStallAbortTimeout.Milliseconds() && snap != nil && snap.ActiveTurn != nil && !a.blocked && !a.tool {
+		active := *snap.ActiveTurn
+		return &engineAttention{
+			turn:   a.turn,
+			code:   "turn_stalled",
+			reason: "活动轮静默超过 15 分钟且无活跃工具或审批，已自动中止（turn_stalled）",
+			abort:  true,
+			active: &active,
+		}, nil
 	}
 	reason := "活动轮无新事件"
 	switch {
@@ -213,10 +283,30 @@ func (sp *Super) probeQuiet(ctx context.Context, w Worker) *SessionSnapshot {
 
 func (sp *Super) watchUnavailable(w Worker, snap *SessionSnapshot) {
 	sp.mu.Lock()
-	defer sp.mu.Unlock()
 	cur := sp.st.Workers[w.Name]
-	if cur != nil && cur.AttemptID == w.AttemptID && cur.engineRef() == w.engineRef() {
-		if err := sp.watchEngineLocked(cur, snap, time.Now()); err != nil {
+	if cur == nil || cur.AttemptID != w.AttemptID || cur.engineRef() != w.engineRef() {
+		sp.mu.Unlock()
+		return
+	}
+	owner := *cur
+	refSnap := sp.workerRefLocked(cur)
+	sp.mu.Unlock()
+
+	attn, err := sp.watchEngineDB(owner, snap, time.Now())
+	if err != nil {
+		log.Printf("engine watch: %v", err)
+		return
+	}
+	if attn == nil {
+		return
+	}
+	if attn.abort {
+		sp.abortStalledTurn(context.Background(), owner, attn)
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if cur := sp.workerMatchesRefLocked(refSnap); cur != nil {
+		if err := sp.attentionLocked(*cur, attn.turn, attn.code, attn.reason); err != nil {
 			log.Printf("engine watch: %v", err)
 		}
 	}

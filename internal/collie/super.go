@@ -42,6 +42,8 @@ type Super struct {
 	offlineWakeTimers    map[string]*time.Timer
 	offlineDrainLocks    sync.Map // machineID -> *sync.Mutex
 	offlineQueueDebounce time.Duration
+	watchTickMu          sync.Mutex
+	watchLastTick        time.Time
 	bin        string
 	dir        string // ~/.config/collie
 

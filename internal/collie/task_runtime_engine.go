@@ -202,6 +202,9 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 			if err != nil {
 				return err
 			}
+			if attn != nil && attn.abort {
+				sp.abortStalledTurn(ctx, owner, attn)
+			}
 		}
 		if err = roDB.QueryRow(`SELECT coalesce(min(request_id),''),coalesce((SELECT seq FROM engine_watermarks WHERE handle_id=?),0)
  FROM task_requests WHERE attempt_id=? AND status='open' AND native_request_id!=''`, w.HandleID, w.AttemptID).Scan(&card, &observed); err != nil {

@@ -147,7 +147,7 @@ func (c *engineChat) load(db *sql.DB, w Worker) error {
 			json.Unmarshal(v.Item, &tool)
 			m.Input = firstNonEmpty(tool.Command, string(v.Item))
 			if v.Phase == "completed" || v.Phase == "failed" {
-				m.Error = v.Phase == "failed"
+				m.Error = v.Phase == "failed" || toolOutputIndicatesFailure(v.Item)
 				m.Output = firstNonEmpty(tool.AggregatedOutput, v.Phase)
 			}
 		case *TurnCompleted:
