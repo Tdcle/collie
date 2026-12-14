@@ -661,10 +661,19 @@ func cliSubscribe(args []string) error {
 }
 
 func cliStop(args []string) error {
-	if len(args) != 1 {
-		return fmt.Errorf("usage: collie stop <worker>")
+	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
+	discardWorktree := fs.Bool("discard-worktree", false, "force-remove worker git worktree even with uncommitted or unmerged changes")
+	if err := fs.Parse(args); err != nil {
+		return err
 	}
-	b, err := cliCall("POST", "/api/super/stop", map[string]any{"worker": args[0]})
+	if fs.NArg() != 1 {
+		return fmt.Errorf("usage: collie stop [--discard-worktree] <worker>")
+	}
+	body := map[string]any{"worker": fs.Arg(0)}
+	if *discardWorktree {
+		body["discard_worktree"] = true
+	}
+	b, err := cliCall("POST", "/api/super/stop", body)
 	if err == nil {
 		printResult(b)
 	}

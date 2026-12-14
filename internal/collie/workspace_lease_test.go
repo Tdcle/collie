@@ -1,7 +1,11 @@
 package collie
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -94,18 +98,34 @@ func TestSpawnWorkspaceLeaseAndWorktree(t *testing.T) {
 	// Non-git directory must fail with explicit error.
 	nonGit := t.TempDir()
 	wtBad := filepath.Join(t.TempDir(), "wt-bad")
-	if _, err := createGitWorktree(context.Background(), nonGit, wtBad); err == nil || !strings.Contains(err.Error(), "Git repository") {
+	if _, err := createGitWorktree(context.Background(), worktreeCreateReq{RepoDir: nonGit, WorktreePath: wtBad, WorkerName: "w-bad", Hash8: "12345678"}); err == nil || !strings.Contains(err.Error(), "Git repository") {
 		t.Fatalf("expected explicit Git repository error, got %v", err)
 	}
 
-	// Create and remove worktree in real Git repo.
+	// Create named-branch worktree in real Git repo.
 	wtDir := filepath.Join(t.TempDir(), "wt-worker-1")
-	root, err := createGitWorktree(context.Background(), repo, wtDir)
+	created, err := createGitWorktree(context.Background(), worktreeCreateReq{
+		RepoDir:      repo,
+		WorktreePath: wtDir,
+		WorkerName:   "w-1",
+		Hash8:        "abcdef12",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if canonicalWorkspacePath(root) != canonicalWorkspacePath(repo) {
-		t.Fatalf("repoRoot = %q, want %q", root, repo)
+	if canonicalWorkspacePath(created.RepoRoot) != canonicalWorkspacePath(repo) {
+		t.Fatalf("repoRoot = %q, want %q", created.RepoRoot, repo)
+	}
+	if created.Branch != "collie/w-1-abcdef12" {
+		t.Fatalf("branch = %q, want collie/w-1-abcdef12", created.Branch)
+	}
+	if created.BaseSHA == "" || created.BaseRef == "" {
+		t.Fatalf("expected BaseRef and BaseSHA recorded, got %+v", created)
+	}
+	// Verify worktree is actually checked out on the named branch (not detached).
+	branchOut, err := exec.Command("git", "-C", wtDir, "symbolic-ref", "--short", "HEAD").Output()
+	if err != nil || strings.TrimSpace(string(branchOut)) != created.Branch {
+		t.Fatalf("worktree HEAD branch = %q (err=%v), want %q", strings.TrimSpace(string(branchOut)), err, created.Branch)
 	}
 	if _, err := os.Stat(filepath.Join(wtDir, "README.md")); err != nil {
 		t.Fatalf("expected README.md in worktree: %v", err)
@@ -114,13 +134,76 @@ func TestSpawnWorkspaceLeaseAndWorktree(t *testing.T) {
 	if workspacePathsOverlap(repo, wtDir) {
 		t.Fatalf("worktree %q should not overlap parent repo %q", wtDir, repo)
 	}
-	// Make a read-only file inside worktree to exercise Windows-compatible cleanup.
+
+	// Dirty worktree (uncommitted file) must be RETAINED when Force=false.
+	dirtyFile := filepath.Join(wtDir, "uncommitted.txt")
+	if err := os.WriteFile(dirtyFile, []byte("draft"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resDirty, err := removeGitWorktree(context.Background(), worktreeRemoveReq{
+		RepoRoot:     created.RepoRoot,
+		WorktreePath: wtDir,
+		Branch:       created.Branch,
+		BaseSHA:      created.BaseSHA,
+		Force:        false,
+	})
+	if err != nil {
+		t.Fatalf("removeGitWorktree dirty: %v", err)
+	}
+	if !resDirty.Retained || resDirty.Removed || !strings.Contains(resDirty.Hint, created.Branch) {
+		t.Fatalf("expected dirty worktree to be retained with branch hint, got %+v", resDirty)
+	}
+	if _, err := os.Stat(dirtyFile); err != nil {
+		t.Fatalf("expected dirty worktree file preserved, got %v", err)
+	}
+
+	// Commit the file: unmerged commit ahead of BaseSHA must ALSO be RETAINED when Force=false.
+	runGitAt := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGitAt(wtDir, "add", "uncommitted.txt")
+	runGitAt(wtDir, "commit", "-m", "worker draft")
+	resUnmerged, err := removeGitWorktree(context.Background(), worktreeRemoveReq{
+		RepoRoot:     created.RepoRoot,
+		WorktreePath: wtDir,
+		Branch:       created.Branch,
+		BaseSHA:      created.BaseSHA,
+		Force:        false,
+	})
+	if err != nil {
+		t.Fatalf("removeGitWorktree unmerged: %v", err)
+	}
+	if !resUnmerged.Retained || resUnmerged.Removed || !strings.Contains(resUnmerged.Reason, "unmerged") {
+		t.Fatalf("expected unmerged commit worktree to be retained, got %+v", resUnmerged)
+	}
+
+	// Make a read-only file inside worktree and remove with Force=true (--discard-worktree).
 	roFile := filepath.Join(wtDir, "readonly.txt")
 	if err := os.WriteFile(roFile, []byte("ro"), 0o444); err != nil {
 		t.Fatal(err)
 	}
-	if err := removeGitWorktree(context.Background(), root, wtDir); err != nil {
-		t.Fatalf("removeGitWorktree failed: %v", err)
+	resForced, err := removeGitWorktree(context.Background(), worktreeRemoveReq{
+		RepoRoot:     created.RepoRoot,
+		WorktreePath: wtDir,
+		Branch:       created.Branch,
+		BaseSHA:      created.BaseSHA,
+		Force:        true,
+	})
+	if err != nil {
+		t.Fatalf("removeGitWorktree forced failed: %v", err)
+	}
+	if !resForced.Removed || resForced.Retained {
+		t.Fatalf("expected forced removal to succeed, got %+v", resForced)
 	}
 	if _, err := os.Stat(wtDir); !os.IsNotExist(err) {
 		t.Fatalf("expected worktree dir %q removed, stat err = %v", wtDir, err)
@@ -152,6 +235,116 @@ func TestSuperSpawnLeaseEnforcementAndAllowSharedCwd(t *testing.T) {
 	}, 202)
 	if okResp["worker"] != "w-shared" {
 		t.Fatalf("expected w-shared to spawn, got %#v", okResp)
+	}
+
+	// Read-only reviewer worker coexists with active write worker WITHOUT --allow-shared-cwd.
+	f.hub.sup.mu.Lock()
+	f.hub.sup.st.Settings.Roles = []RoleProfile{{
+		Name:    "reviewer",
+		Kind:    "codex",
+		Sandbox: "read-only",
+	}}
+	f.hub.sup.mu.Unlock()
+	roResp := f.post(t, "spawn", map[string]any{
+		"machine": "win", "role": "reviewer", "cwd": `C:\repo\pkg`, "name": "w-reviewer", "task": "review task",
+	}, 202)
+	if roResp["worker"] != "w-reviewer" {
+		t.Fatalf("expected read-only w-reviewer to coexist with write worker, got %#v", roResp)
+	}
+}
+
+func TestNodeWorktreeHTTPEndpoints(t *testing.T) {
+	repo := t.TempDir()
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit(repo, "init")
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(repo, "add", "main.go")
+	runGit(repo, "commit", "-m", "init")
+
+	srv := &Server{fleet: newFleet("node-test", t.TempDir()), home: t.TempDir(), node: true}
+	routes := srv.NodeRoutes()
+
+	call := func(path string, body any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
+		rec := httptest.NewRecorder()
+		routes.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Create worktree via POST /node/worktree/create.
+	rec := call("/node/worktree/create", worktreeCreateReq{
+		RepoDir:    repo,
+		WorkerName: "win-w1",
+		Hash8:      "99887766",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /node/worktree/create = %d: %s", rec.Code, rec.Body.String())
+	}
+	var created worktreeCreateResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode create resp: %v", err)
+	}
+	if created.Branch != "collie/win-w1-99887766" || created.WorktreePath == "" || created.BaseSHA == "" {
+		t.Fatalf("unexpected create resp: %+v", created)
+	}
+
+	// Write an uncommitted file; non-force remove must retain it.
+	if err := os.WriteFile(filepath.Join(created.WorktreePath, "draft.txt"), []byte("wip"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	recRetain := call("/node/worktree/remove", worktreeRemoveReq{
+		RepoRoot:     created.RepoRoot,
+		WorktreePath: created.WorktreePath,
+		Branch:       created.Branch,
+		BaseSHA:      created.BaseSHA,
+		Force:        false,
+	})
+	if recRetain.Code != http.StatusOK {
+		t.Fatalf("POST /node/worktree/remove (non-force) = %d: %s", recRetain.Code, recRetain.Body.String())
+	}
+	var retained worktreeRemoveResp
+	if err := json.Unmarshal(recRetain.Body.Bytes(), &retained); err != nil {
+		t.Fatalf("decode retain resp: %v", err)
+	}
+	if !retained.Retained || retained.Removed {
+		t.Fatalf("expected retained worktree, got %+v", retained)
+	}
+
+	// Force remove (--discard-worktree) must remove directory and branch.
+	recForce := call("/node/worktree/remove", worktreeRemoveReq{
+		RepoRoot:     created.RepoRoot,
+		WorktreePath: created.WorktreePath,
+		Branch:       created.Branch,
+		BaseSHA:      created.BaseSHA,
+		Force:        true,
+	})
+	if recForce.Code != http.StatusOK {
+		t.Fatalf("POST /node/worktree/remove (force) = %d: %s", recForce.Code, recForce.Body.String())
+	}
+	var removed worktreeRemoveResp
+	if err := json.Unmarshal(recForce.Body.Bytes(), &removed); err != nil {
+		t.Fatalf("decode remove resp: %v", err)
+	}
+	if !removed.Removed || removed.Retained {
+		t.Fatalf("expected removed worktree, got %+v", removed)
+	}
+	if _, err := os.Stat(created.WorktreePath); !os.IsNotExist(err) {
+		t.Fatalf("expected worktree path %q deleted, stat err=%v", created.WorktreePath, err)
 	}
 }
 

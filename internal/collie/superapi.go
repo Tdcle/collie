@@ -1149,8 +1149,9 @@ func hasTriggerForWorkerAfterLocked(triggers []*Trigger, workerName string, afte
 
 func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Worker string `json:"worker"`
-		Force  bool   `json:"force,omitempty"`
+		Worker          string `json:"worker"`
+		Force           bool   `json:"force,omitempty"`
+		DiscardWorktree bool   `json:"discard_worktree,omitempty"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -1238,17 +1239,45 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 		runtimeHTTPError(w, ErrTaskTransition)
 		return
 	}
-	wtRepo, wtPath := wk.WorktreeRepo, wk.WorktreePath
-	if wtPath != "" {
-		wk.WorktreeRepo, wk.WorktreePath = "", ""
-		sp.markWorkerDirtyLocked(wk.Name)
+	wtMachine := wk.Machine
+	wtReq := worktreeRemoveReq{
+		RepoRoot:     wk.WorktreeRepo,
+		WorktreePath: wk.WorktreePath,
+		Branch:       wk.WorktreeBranch,
+		BaseSHA:      wk.WorktreeBaseSHA,
+		Force:        body.DiscardWorktree,
 	}
 	sp.mu.Unlock()
 	sp.requestMu.Unlock()
-	if wtPath != "" {
-		sp.cleanupWorkerWorktree(wtRepo, wtPath)
+	resp := map[string]any{"ok": true}
+	if wtReq.WorktreePath != "" {
+		if wtRes, wtErr := sp.cleanupWorkerWorktree(wtMachine, wtReq); wtErr == nil {
+			sp.mu.Lock()
+			if cur := sp.st.Workers[body.Worker]; cur != nil && cur.WorktreePath == wtReq.WorktreePath {
+				if wtRes.Retained {
+					cur.WorktreeRetained = true
+					cur.WorktreeNote = wtRes.Hint
+					sp.markWorkerDirtyLocked(cur.Name)
+					_ = sp.saveLocked()
+				} else if wtRes.Removed {
+					cur.WorktreeRepo, cur.WorktreePath = "", ""
+					cur.WorktreeBranch, cur.WorktreeBaseRef, cur.WorktreeBaseSHA = "", "", ""
+					cur.WorktreeRetained, cur.WorktreeNote = false, ""
+					sp.markWorkerDirtyLocked(cur.Name)
+					_ = sp.saveLocked()
+				}
+			}
+			sp.mu.Unlock()
+			if wtRes.Retained {
+				resp["worktree_retained"] = true
+				resp["worktree_branch"] = wtRes.Branch
+				resp["worktree_path"] = wtRes.Path
+				resp["worktree_reason"] = wtRes.Reason
+				resp["worktree_hint"] = wtRes.Hint
+			}
+		}
 	}
-	writeJSON(w, 200, map[string]any{"ok": true})
+	writeJSON(w, 200, resp)
 }
 
 func (s *Server) acceptStaleTasks(w http.ResponseWriter, r *http.Request) {

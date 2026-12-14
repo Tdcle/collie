@@ -99,14 +99,22 @@ func (sp *Super) listWork(opts listOptions) (string, error) {
 			modelTag = " [" + modelID + "]"
 		}
 		prefix := fmt.Sprintf("%s %s@%s%s %s", w.Name, w.Kind, firstNonEmpty(w.Machine, "hub"), modelTag, w.Status)
+		wtSuffix := ""
+		if w.WorktreeRetained && w.WorktreeBranch != "" {
+			wtSuffix = fmt.Sprintf(" [worktree=retained branch=%s]", w.WorktreeBranch)
+		}
 		if opts.details {
-			return fmt.Sprintf("%s thread=%s task=%s attempt=%s cwd=%q\n    %s", prefix, w.Thread, w.TaskID, w.AttemptID, w.Cwd, w.Task)
+			detail := fmt.Sprintf("%s%s thread=%s task=%s attempt=%s cwd=%q\n    %s", prefix, wtSuffix, w.Thread, w.TaskID, w.AttemptID, w.Cwd, w.Task)
+			if w.WorktreeRetained && w.WorktreeNote != "" {
+				detail += "\n    " + w.WorktreeNote
+			}
+			return detail
 		}
 		text := w.Task
 		if workerIssue(w) {
 			text = firstNonEmpty(w.LastError, firstNonEmpty(w.Note, text))
 		}
-		return prefix + " " + clip(firstLine(text), 48)
+		return prefix + wtSuffix + " " + clip(firstLine(text), 48)
 	}
 	for _, w := range workers {
 		q := tasks[w.TaskID]
@@ -154,7 +162,12 @@ func (sp *Super) listWork(opts listOptions) (string, error) {
 		}
 		return a.CreatedAt.After(b.CreatedAt)
 	})
+	var retainedWorktrees []string
 	for _, w := range ended {
+		if w.WorktreeRetained && w.WorktreePath != "" {
+			hint := firstNonEmpty(w.WorktreeNote, worktreeRetainedHint(w.WorktreePath, w.WorktreeBranch, "retained"))
+			retainedWorktrees = append(retainedWorktrees, fmt.Sprintf("%s branch=%s %s", w.Name, w.WorktreeBranch, hint))
+		}
 		if opts.history || workerIssue(w) && len(history) < 3 {
 			history = append(history, line(w))
 		}
@@ -188,6 +201,9 @@ func (sp *Super) listWork(opts listOptions) (string, error) {
 		for _, l := range history {
 			fmt.Fprintln(&b, "  "+l)
 		}
+	}
+	if len(retainedWorktrees) > 0 {
+		section("保留的 Worktree（含未提交或未合并改动）", retainedWorktrees)
 	}
 	return b.String(), nil
 }

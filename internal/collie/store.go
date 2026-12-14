@@ -71,8 +71,13 @@ type Worker struct {
 	Kind         string    `json:"kind"`
 	Machine      string    `json:"machine,omitempty"` // "" = the hub's own machine
 	Cwd          string    `json:"cwd"`
-	WorktreePath string    `json:"worktree_path,omitempty"` // isolated git worktree created by --worktree
-	WorktreeRepo string    `json:"worktree_repo,omitempty"` // parent git repo root for worktree cleanup
+	WorktreePath     string    `json:"worktree_path,omitempty"`      // isolated git worktree created by --worktree
+	WorktreeRepo     string    `json:"worktree_repo,omitempty"`      // parent git repo root for worktree cleanup
+	WorktreeBranch   string    `json:"worktree_branch,omitempty"`    // named git branch collie/<worker>-<hash8>
+	WorktreeBaseRef  string    `json:"worktree_base_ref,omitempty"`  // base git ref when worktree was created
+	WorktreeBaseSHA  string    `json:"worktree_base_sha,omitempty"`  // base commit SHA when worktree was created
+	WorktreeRetained bool      `json:"worktree_retained,omitempty"`  // true if worktree was preserved due to uncommitted/unmerged work
+	WorktreeNote     string    `json:"worktree_note,omitempty"`      // retention reason and manual cleanup hint
 	Task         string    `json:"task"`
 	Thread      string    `json:"thread"`
 	PaneID      string    `json:"pane_id,omitempty"`

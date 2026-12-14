@@ -422,44 +422,6 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 			return nil, nil, fmt.Errorf("worker %s already exists", name)
 		}
 	}
-	var worktreePath, worktreeRepo string
-	rollbackWorktree := func() {
-		if worktreePath != "" {
-			wtRepo, wtPath := worktreeRepo, worktreePath
-			worktreeRepo, worktreePath = "", ""
-			sp.cleanupWorkerWorktree(wtRepo, wtPath)
-		}
-	}
-	if id.Worktree {
-		if !m.Local {
-			sp.mu.Unlock()
-			return nil, nil, errors.New("--worktree is only supported on local machine workspaces")
-		}
-		wtBase := filepath.Join(os.TempDir(), "collie-worktrees")
-		wtDir := filepath.Join(wtBase, fmt.Sprintf("%s-%s", name, hashToken(id.RequestID)[:8]))
-		sp.mu.Unlock()
-		wtCtx, wtCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		repoRoot, wtErr := createGitWorktree(wtCtx, dir, wtDir)
-		wtCancel()
-		sp.mu.Lock()
-		if wtErr != nil {
-			sp.mu.Unlock()
-			return nil, nil, wtErr
-		}
-		worktreeRepo, worktreePath = repoRoot, wtDir
-		dir = wtDir
-		w.Cwd = dir
-		w.WorktreePath = worktreePath
-		w.WorktreeRepo = worktreeRepo
-		identity.Cwd = dir
-	}
-	if !id.AllowSharedCwd {
-		if conflict := findWorkspaceLeaseConflict(sp.st.Workers, m.ID, dir); conflict != nil {
-			sp.mu.Unlock()
-			rollbackWorktree()
-			return nil, nil, fmt.Errorf("workspace %q overlaps active worker %q (%s); pass --allow-shared-cwd to share or --worktree to isolate", dir, conflict.Name, conflict.Cwd)
-		}
-	}
 	w.ActualModel, w.ActualEffort = actualModel, actualEffort
 	w.TaskID = firstNonEmpty(id.TaskID, "t-"+hashToken(id.RequestID))
 	w.AttemptID = id.attempt()
@@ -474,12 +436,10 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	driver := engineDriverName(engineKind)
 	if driver == "" {
 		sp.mu.Unlock()
-		rollbackWorktree()
 		return nil, nil, fmt.Errorf("agent %q has no structured engine driver", kind)
 	}
 	if !m.supportsWorker(engineKind) {
 		sp.mu.Unlock()
-		rollbackWorktree()
 		return nil, nil, fmt.Errorf("%s does not advertise %s:%s:v1", firstNonEmpty(m.Name, "Hub"), engineKind, driver)
 	}
 	var mode string
@@ -496,15 +456,67 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	}
 	if len(extraArgs) > 0 {
 		sp.mu.Unlock()
-		rollbackWorktree()
 		return nil, nil, fmt.Errorf("%s cannot map extraArgs %q", driver, extraArgs)
 	}
 	w.Driver = driver
 	sandbox, approvalPolicy, resolvedMode, ceilingErr := resolveDriverSandboxCeiling(driver, id.RoleSandbox, mode, id.PermissionCeiling)
 	if ceilingErr != nil {
 		sp.mu.Unlock()
-		rollbackWorktree()
 		return nil, nil, ceilingErr
+	}
+	var worktreePath, worktreeRepo, worktreeBranch, worktreeBaseSHA string
+	rollbackWorktree := func() {
+		if worktreePath != "" {
+			req := worktreeRemoveReq{
+				RepoRoot:     worktreeRepo,
+				WorktreePath: worktreePath,
+				Branch:       worktreeBranch,
+				BaseSHA:      worktreeBaseSHA,
+				Force:        true,
+			}
+			worktreeRepo, worktreePath, worktreeBranch, worktreeBaseSHA = "", "", "", ""
+			_, _ = sp.cleanupWorkerWorktree(m.ID, req)
+		}
+	}
+	if id.Worktree {
+		hash8 := hashToken(id.RequestID)[:8]
+		wtReq := worktreeCreateReq{
+			RepoDir:    dir,
+			WorkerName: name,
+			Hash8:      hash8,
+		}
+		if m.Local {
+			wtBase := filepath.Join(os.TempDir(), "collie-worktrees")
+			wtReq.WorktreePath = filepath.Join(wtBase, fmt.Sprintf("%s-%s", sanitizeWorktreeSegment(name), hash8))
+		}
+		sp.mu.Unlock()
+		wtCtx, wtCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		wtResp, wtErr := sp.createWorkerWorktree(wtCtx, m.ID, m.Local, wtReq)
+		wtCancel()
+		sp.mu.Lock()
+		if wtErr != nil {
+			sp.mu.Unlock()
+			return nil, nil, wtErr
+		}
+		worktreeRepo = wtResp.RepoRoot
+		worktreePath = wtResp.WorktreePath
+		worktreeBranch = wtResp.Branch
+		worktreeBaseSHA = wtResp.BaseSHA
+		dir = worktreePath
+		w.Cwd = dir
+		w.WorktreePath = worktreePath
+		w.WorktreeRepo = worktreeRepo
+		w.WorktreeBranch = wtResp.Branch
+		w.WorktreeBaseRef = wtResp.BaseRef
+		w.WorktreeBaseSHA = wtResp.BaseSHA
+		identity.Cwd = dir
+	}
+	if !id.AllowSharedCwd && sandbox != "read-only" {
+		if conflict := findWorkspaceLeaseConflict(sp.st.Workers, m.ID, dir); conflict != nil {
+			sp.mu.Unlock()
+			rollbackWorktree()
+			return nil, nil, fmt.Errorf("workspace %q overlaps active worker %q (%s); pass --allow-shared-cwd to share or --worktree to isolate", dir, conflict.Name, conflict.Cwd)
+		}
 	}
 	w.EngineOpen = &OpenSpec{Identity: wire,
 		// Keep the user's canonical input for the node driver. The resolved
@@ -616,7 +628,11 @@ func (sp *Super) noteReportLocked(w *Worker, text string) {
 	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(text)), "BLOCKED:") {
 		tone = "blocked"
 	}
-	sp.addEntryLocked("event", w.Thread, name+" 回报："+clip(text, 160), name, tone)
+	summary := name + " 回报：" + clip(text, 160)
+	if w.WorktreeBranch != "" {
+		summary += fmt.Sprintf(" [worktree branch=%s]", w.WorktreeBranch)
+	}
+	sp.addEntryLocked("event", w.Thread, summary, name, tone)
 }
 
 func (sp *Super) workerByPane(pane string) string {

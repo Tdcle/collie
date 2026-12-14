@@ -3,8 +3,11 @@ package collie
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"os/exec"
 	"path"
@@ -105,14 +108,95 @@ func findWorkspaceLeaseConflict(workers map[string]*Worker, machine, cwd string)
 	return nil
 }
 
-// createGitWorktree verifies repoDir is inside a Git repository and creates a
-// detached worktree at worktreePath. On failure, any partial directory is
-// rolled back and an explicit error is returned.
-func createGitWorktree(ctx context.Context, repoDir, worktreePath string) (string, error) {
-	if strings.TrimSpace(repoDir) == "" {
-		return "", fmt.Errorf("--worktree requires a non-empty working directory")
+type worktreeCreateReq struct {
+	RepoDir      string `json:"repo_dir"`
+	WorktreePath string `json:"worktree_path,omitempty"`
+	WorkerName   string `json:"worker_name,omitempty"`
+	Hash8        string `json:"hash8,omitempty"`
+	Branch       string `json:"branch,omitempty"`
+}
+
+type worktreeCreateResp struct {
+	RepoRoot     string `json:"repo_root"`
+	WorktreePath string `json:"worktree_path"`
+	Branch       string `json:"branch"`
+	BaseRef      string `json:"base_ref"`
+	BaseSHA      string `json:"base_sha"`
+}
+
+type worktreeRemoveReq struct {
+	RepoRoot     string `json:"repo_root"`
+	WorktreePath string `json:"worktree_path"`
+	Branch       string `json:"branch,omitempty"`
+	BaseSHA      string `json:"base_sha,omitempty"`
+	Force        bool   `json:"force,omitempty"`
+}
+
+type worktreeRemoveResp struct {
+	Removed  bool   `json:"removed"`
+	Retained bool   `json:"retained,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+	Branch   string `json:"branch,omitempty"`
+	Path     string `json:"path,omitempty"`
+	Hint     string `json:"hint,omitempty"`
+}
+
+func sanitizeWorktreeSegment(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "worker"
 	}
-	topCmd := exec.CommandContext(ctx, "git", "-C", repoDir, "rev-parse", "--show-toplevel")
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-.")
+	if out == "" {
+		return "worker"
+	}
+	return out
+}
+
+func worktreeBranchName(workerName, hash8 string) string {
+	seg := sanitizeWorktreeSegment(workerName)
+	h := sanitizeWorktreeSegment(hash8)
+	if len(h) > 8 {
+		h = h[:8]
+	}
+	if h == "" || h == "worker" {
+		h = hashToken(workerName + time.Now().Format(time.RFC3339Nano))[:8]
+	}
+	return fmt.Sprintf("collie/%s-%s", seg, h)
+}
+
+func worktreeRetainedHint(wtPath, branch, reason string) string {
+	parts := []string{fmt.Sprintf("worktree retained (%s)", reason)}
+	if branch != "" {
+		parts = append(parts, "branch="+branch)
+	}
+	if wtPath != "" {
+		parts = append(parts, fmt.Sprintf("path=%q", wtPath))
+	}
+	cleanup := fmt.Sprintf("manual cleanup: git worktree remove --force %q", wtPath)
+	if branch != "" {
+		cleanup += fmt.Sprintf(" && git branch -D %s", branch)
+	}
+	return strings.Join(parts, " ") + "; " + cleanup
+}
+
+// createGitWorktree verifies repoDir is inside a Git repository and creates a
+// named-branch worktree (collie/<worker>-<hash8>) at worktreePath, recording
+// baseRef and baseSHA. On failure, any partial directory is rolled back.
+func createGitWorktree(ctx context.Context, req worktreeCreateReq) (worktreeCreateResp, error) {
+	if strings.TrimSpace(req.RepoDir) == "" {
+		return worktreeCreateResp{}, fmt.Errorf("--worktree requires a non-empty working directory")
+	}
+	topCmd := exec.CommandContext(ctx, "git", "-C", req.RepoDir, "rev-parse", "--show-toplevel")
 	var topOut, topErr bytes.Buffer
 	topCmd.Stdout = &topOut
 	topCmd.Stderr = &topErr
@@ -121,21 +205,56 @@ func createGitWorktree(ctx context.Context, repoDir, worktreePath string) (strin
 		if msg == "" {
 			msg = err.Error()
 		}
-		return "", fmt.Errorf("--worktree requires a Git repository (%s): %s", repoDir, msg)
+		return worktreeCreateResp{}, fmt.Errorf("--worktree requires a Git repository (%s): %s", req.RepoDir, msg)
 	}
 	repoRoot := strings.TrimSpace(topOut.String())
 	if repoRoot == "" {
-		return "", fmt.Errorf("--worktree could not resolve Git repository root for %s", repoDir)
+		return worktreeCreateResp{}, fmt.Errorf("--worktree could not resolve Git repository root for %s", req.RepoDir)
 	}
-	if err := os.MkdirAll(filepath.Dir(worktreePath), 0o755); err != nil {
-		return "", fmt.Errorf("create worktree parent directory: %w", err)
+
+	shaCmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "rev-parse", "HEAD")
+	var shaOut, shaErr bytes.Buffer
+	shaCmd.Stdout = &shaOut
+	shaCmd.Stderr = &shaErr
+	if err := shaCmd.Run(); err != nil {
+		msg := strings.TrimSpace(shaErr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return worktreeCreateResp{}, fmt.Errorf("--worktree requires at least one commit (HEAD): %s", msg)
 	}
-	addCmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "worktree", "add", "--detach", worktreePath, "HEAD")
+	baseSHA := strings.TrimSpace(shaOut.String())
+
+	baseRef := "HEAD"
+	refCmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "symbolic-ref", "--short", "-q", "HEAD")
+	if refOut, err := refCmd.Output(); err == nil {
+		if r := strings.TrimSpace(string(refOut)); r != "" {
+			baseRef = r
+		}
+	}
+
+	branch := strings.TrimSpace(req.Branch)
+	if branch == "" {
+		branch = worktreeBranchName(req.WorkerName, req.Hash8)
+	}
+
+	wtPath := strings.TrimSpace(req.WorktreePath)
+	if wtPath == "" {
+		wtBase := filepath.Join(os.TempDir(), "collie-worktrees")
+		leaf := strings.TrimPrefix(branch, "collie/")
+		leaf = sanitizeWorktreeSegment(leaf)
+		wtPath = filepath.Join(wtBase, leaf)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(wtPath), 0o755); err != nil {
+		return worktreeCreateResp{}, fmt.Errorf("create worktree parent directory: %w", err)
+	}
+	addCmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "-c", "user.name=collie", "-c", "user.email=collie@local", "worktree", "add", "-b", branch, wtPath, baseSHA)
 	var addOut, addErr bytes.Buffer
 	addCmd.Stdout = &addOut
 	addCmd.Stderr = &addErr
 	if err := addCmd.Run(); err != nil {
-		_ = removeDirAllRetry(worktreePath)
+		_ = removeDirAllRetry(wtPath)
 		msg := strings.TrimSpace(addErr.String())
 		if msg == "" {
 			msg = strings.TrimSpace(addOut.String())
@@ -143,34 +262,95 @@ func createGitWorktree(ctx context.Context, repoDir, worktreePath string) (strin
 		if msg == "" {
 			msg = err.Error()
 		}
-		return "", fmt.Errorf("git worktree add failed: %s", msg)
+		return worktreeCreateResp{}, fmt.Errorf("git worktree add failed: %s", msg)
 	}
-	return repoRoot, nil
+	return worktreeCreateResp{
+		RepoRoot:     repoRoot,
+		WorktreePath: wtPath,
+		Branch:       branch,
+		BaseRef:      baseRef,
+		BaseSHA:      baseSHA,
+	}, nil
 }
 
-// removeGitWorktree safely removes a worktree created by createGitWorktree,
-// including Windows-compatible read-only attribute clearing and retry cleanup
-// for residual directories.
-func removeGitWorktree(ctx context.Context, repoRoot, worktreePath string) error {
-	if strings.TrimSpace(worktreePath) == "" {
-		return nil
+// inspectWorktreeRetention checks whether worktreePath has uncommitted changes
+// or unmerged commits ahead of baseSHA.
+func inspectWorktreeRetention(ctx context.Context, worktreePath, baseSHA string) (retain bool, reason string) {
+	if _, err := os.Stat(worktreePath); os.IsNotExist(err) {
+		return false, ""
+	}
+	statusCmd := exec.CommandContext(ctx, "git", "-C", worktreePath, "status", "--porcelain")
+	if out, err := statusCmd.Output(); err == nil && strings.TrimSpace(string(out)) != "" {
+		return true, "uncommitted changes"
+	}
+	if strings.TrimSpace(baseSHA) != "" {
+		logCmd := exec.CommandContext(ctx, "git", "-C", worktreePath, "log", "--oneline", strings.TrimSpace(baseSHA)+"..HEAD")
+		if out, err := logCmd.Output(); err == nil {
+			trimmed := strings.TrimSpace(string(out))
+			if trimmed != "" {
+				n := len(strings.Split(trimmed, "\n"))
+				short := baseSHA
+				if len(short) > 8 {
+					short = short[:8]
+				}
+				return true, fmt.Sprintf("%d unmerged commit(s) ahead of %s", n, short)
+			}
+		}
+	}
+	return false, ""
+}
+
+// removeGitWorktree safely removes a worktree created by createGitWorktree.
+// Unless req.Force is true, any uncommitted changes or unmerged commits ahead
+// of BaseSHA prevent removal and return Retained=true with manual cleanup hints.
+func removeGitWorktree(ctx context.Context, req worktreeRemoveReq) (worktreeRemoveResp, error) {
+	if strings.TrimSpace(req.WorktreePath) == "" {
+		return worktreeRemoveResp{Removed: true}, nil
+	}
+	if !req.Force {
+		if retain, reason := inspectWorktreeRetention(ctx, req.WorktreePath, req.BaseSHA); retain {
+			return worktreeRemoveResp{
+				Removed:  false,
+				Retained: true,
+				Reason:   reason,
+				Branch:   req.Branch,
+				Path:     req.WorktreePath,
+				Hint:     worktreeRetainedHint(req.WorktreePath, req.Branch, reason),
+			}, nil
+		}
 	}
 	var firstErr error
-	if strings.TrimSpace(repoRoot) != "" {
-		rmCmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "worktree", "remove", "--force", worktreePath)
+	if strings.TrimSpace(req.RepoRoot) != "" {
+		args := []string{"-C", req.RepoRoot, "worktree", "remove"}
+		if req.Force {
+			args = append(args, "--force")
+		}
+		args = append(args, req.WorktreePath)
+		rmCmd := exec.CommandContext(ctx, "git", args...)
 		if out, err := rmCmd.CombinedOutput(); err != nil {
 			firstErr = fmt.Errorf("git worktree remove: %v (%s)", err, strings.TrimSpace(string(out)))
 		}
-		pruneCmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "worktree", "prune")
+		pruneCmd := exec.CommandContext(ctx, "git", "-C", req.RepoRoot, "worktree", "prune")
 		_ = pruneCmd.Run()
-	}
-	if err := removeDirAllRetry(worktreePath); err != nil {
-		if firstErr != nil {
-			return fmt.Errorf("%v; fallback cleanup: %w", firstErr, err)
+		if strings.TrimSpace(req.Branch) != "" {
+			delFlag := "-d"
+			if req.Force {
+				delFlag = "-D"
+			}
+			_ = exec.CommandContext(ctx, "git", "-C", req.RepoRoot, "branch", delFlag, req.Branch).Run()
 		}
-		return err
 	}
-	return nil
+	if err := removeDirAllRetry(req.WorktreePath); err != nil {
+		if firstErr != nil {
+			return worktreeRemoveResp{}, fmt.Errorf("%v; fallback cleanup: %w", firstErr, err)
+		}
+		return worktreeRemoveResp{}, err
+	}
+	return worktreeRemoveResp{
+		Removed: true,
+		Branch:  req.Branch,
+		Path:    req.WorktreePath,
+	}, nil
 }
 
 // removeDirAllRetry removes a directory tree with read-only chmod clearing and
@@ -208,30 +388,169 @@ func removeDirAllRetry(dir string) error {
 	return lastErr
 }
 
-func (sp *Super) cleanupWorkerWorktree(repoRoot, worktreePath string) {
-	if strings.TrimSpace(worktreePath) == "" {
+// handleNodeWorktreeCreate handles POST /node/worktree/create on a node.
+func (s *Server) handleNodeWorktreeCreate(w http.ResponseWriter, r *http.Request) {
+	var req worktreeCreateReq
+	if !decode(w, r, &req) {
 		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	resp, err := createGitWorktree(ctx, req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleNodeWorktreeRemove handles POST /node/worktree/remove on a node.
+func (s *Server) handleNodeWorktreeRemove(w http.ResponseWriter, r *http.Request) {
+	var req worktreeRemoveReq
+	if !decode(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	resp, err := removeGitWorktree(ctx, req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (sp *Super) postNodeWorktree(ctx context.Context, machineID, endpoint string, in, out any) error {
+	if sp == nil || sp.s == nil || sp.s.fleet == nil {
+		return fmt.Errorf("fleet unavailable for remote worktree on machine %q", machineID)
+	}
+	client, err := sp.s.fleet.Client(machineID)
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(in)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://node"+endpoint, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK {
+		var errBody struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(body, &errBody) == nil && errBody.Error != "" {
+			return fmt.Errorf("%s", errBody.Error)
+		}
+		return fmt.Errorf("remote node %s returned HTTP %d: %s", endpoint, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if out != nil {
+		if err := json.Unmarshal(body, out); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (sp *Super) isLocalMachineID(machineID string) bool {
+	if strings.TrimSpace(machineID) == "" {
+		return true
+	}
+	if sp != nil && sp.s != nil && sp.s.fleet != nil {
+		if m, err := sp.s.fleet.machine(machineID); err == nil && m != nil {
+			return m.Local
+		}
+	}
+	return false
+}
+
+func (sp *Super) createWorkerWorktree(ctx context.Context, machineID string, local bool, req worktreeCreateReq) (worktreeCreateResp, error) {
+	if local {
+		return createGitWorktree(ctx, req)
+	}
+	// Let the remote node resolve its own OS temp directory if WorktreePath is empty.
+	req.WorktreePath = ""
+	var resp worktreeCreateResp
+	if err := sp.postNodeWorktree(ctx, machineID, "/node/worktree/create", req, &resp); err != nil {
+		return worktreeCreateResp{}, err
+	}
+	return resp, nil
+}
+
+func (sp *Super) cleanupWorkerWorktree(machineID string, req worktreeRemoveReq) (worktreeRemoveResp, error) {
+	if strings.TrimSpace(req.WorktreePath) == "" {
+		return worktreeRemoveResp{Removed: true}, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	_ = removeGitWorktree(ctx, repoRoot, worktreePath)
+	if sp.isLocalMachineID(machineID) {
+		return removeGitWorktree(ctx, req)
+	}
+	var resp worktreeRemoveResp
+	if err := sp.postNodeWorktree(ctx, machineID, "/node/worktree/remove", req, &resp); err != nil {
+		return worktreeRemoveResp{}, err
+	}
+	return resp, nil
 }
 
 func (sp *Super) sweepEndedWorktrees() {
-	type target struct{ repo, path string }
+	type target struct {
+		name    string
+		machine string
+		req     worktreeRemoveReq
+	}
 	var pending []target
 	sp.mu.Lock()
 	if sp.st != nil {
 		for _, w := range sp.st.Workers {
-			if w != nil && (w.Ended || w.Stopped) && w.WorktreePath != "" {
-				pending = append(pending, target{repo: w.WorktreeRepo, path: w.WorktreePath})
-				w.WorktreeRepo, w.WorktreePath = "", ""
-				sp.markWorkerDirtyLocked(w.Name)
+			if w != nil && (w.Ended || w.Stopped) && w.WorktreePath != "" && !w.WorktreeRetained {
+				pending = append(pending, target{
+					name:    w.Name,
+					machine: w.Machine,
+					req: worktreeRemoveReq{
+						RepoRoot:     w.WorktreeRepo,
+						WorktreePath: w.WorktreePath,
+						Branch:       w.WorktreeBranch,
+						BaseSHA:      w.WorktreeBaseSHA,
+						Force:        false,
+					},
+				})
 			}
 		}
 	}
 	sp.mu.Unlock()
 	for _, item := range pending {
-		sp.cleanupWorkerWorktree(item.repo, item.path)
+		res, err := sp.cleanupWorkerWorktree(item.machine, item.req)
+		if err != nil {
+			continue
+		}
+		sp.mu.Lock()
+		if sp.st != nil {
+			if w := sp.st.Workers[item.name]; w != nil && w.WorktreePath == item.req.WorktreePath {
+				if res.Retained {
+					w.WorktreeRetained = true
+					w.WorktreeNote = res.Hint
+					sp.markWorkerDirtyLocked(w.Name)
+					sp.addEntryLocked("event", w.Thread, fmt.Sprintf("%s worktree 已保留（%s）：branch=%s；%s", w.Name, res.Reason, res.Branch, res.Hint), w.Name, "warn")
+				} else if res.Removed {
+					w.WorktreeRepo, w.WorktreePath = "", ""
+					w.WorktreeBranch, w.WorktreeBaseRef, w.WorktreeBaseSHA = "", "", ""
+					w.WorktreeRetained, w.WorktreeNote = false, ""
+					sp.markWorkerDirtyLocked(w.Name)
+				}
+			}
+		}
+		sp.mu.Unlock()
 	}
 }

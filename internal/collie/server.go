@@ -181,6 +181,8 @@ func (s *Server) NodeRoutes() http.Handler {
 	mux.HandleFunc("GET /api/sidebar/sends/{id}", s.sidebarReceipt)
 	s.engineRoutes(mux)
 	mux.HandleFunc("POST /api/node/pane-context", s.handleNodePaneContext)
+	mux.HandleFunc("POST /node/worktree/create", s.handleNodeWorktreeCreate)
+	mux.HandleFunc("POST /node/worktree/remove", s.handleNodeWorktreeRemove)
 	return mux
 }
 
