@@ -31,6 +31,93 @@ CREATE INDEX IF NOT EXISTS engine_deliveries_attempt ON engine_deliveries(attemp
 CREATE TABLE IF NOT EXISTS engine_prompts(handle_id TEXT NOT NULL,turn_id TEXT NOT NULL,text TEXT NOT NULL,PRIMARY KEY(handle_id,turn_id));
 `
 
+const maxToolActivityEventBytes = 16 * 1024
+
+func utf8TruncateBytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	cut := maxBytes
+	for cut > 0 && (s[cut]&0xc0) == 0x80 {
+		cut--
+	}
+	return s[:cut]
+}
+
+// truncateOversizedToolActivity caps a single raw toolActivity event to 16 KB
+// before inserting into engine_events, preserving valid ToolActivity JSON and
+// attaching explicit truncation markers.
+func truncateOversizedToolActivity(raw json.RawMessage, event EngineEvent) json.RawMessage {
+	if len(raw) <= maxToolActivityEventBytes {
+		return raw
+	}
+	ta, ok := event.(*ToolActivity)
+	if !ok {
+		return raw
+	}
+	origBytes := len(raw)
+	const marker = "\n...[truncated]"
+	var tool struct {
+		Command          string `json:"command,omitempty"`
+		AggregatedOutput string `json:"aggregatedOutput,omitempty"`
+	}
+	var item json.RawMessage
+	if err := json.Unmarshal(ta.Item, &tool); err == nil && (tool.Command != "" || tool.AggregatedOutput != "") {
+		cmd := tool.Command
+		if len(cmd) > 3072 {
+			cmd = utf8TruncateBytes(cmd, 3072) + marker
+		}
+		out := tool.AggregatedOutput
+		if len(out) > 8192 {
+			out = utf8TruncateBytes(out, 8192) + marker
+		}
+		item, _ = json.Marshal(struct {
+			Command          string `json:"command,omitempty"`
+			AggregatedOutput string `json:"aggregatedOutput,omitempty"`
+			Truncated        bool   `json:"truncated"`
+			OriginalBytes    int    `json:"originalBytes"`
+		}{
+			Command:          cmd,
+			AggregatedOutput: out,
+			Truncated:        true,
+			OriginalBytes:    origBytes,
+		})
+	} else {
+		preview := utf8TruncateBytes(string(ta.Item), 8192) + marker
+		item, _ = json.Marshal(struct {
+			AggregatedOutput string `json:"aggregatedOutput"`
+			Truncated        bool   `json:"truncated"`
+			OriginalBytes    int    `json:"originalBytes"`
+		}{
+			AggregatedOutput: preview,
+			Truncated:        true,
+			OriginalBytes:    origBytes,
+		})
+	}
+	cp := *ta
+	cp.Item = item
+	encoded, err := MarshalEngineEvent(&cp)
+	if err != nil || len(encoded) > maxToolActivityEventBytes {
+		fallbackItem, _ := json.Marshal(struct {
+			AggregatedOutput string `json:"aggregatedOutput"`
+			Truncated        bool   `json:"truncated"`
+			OriginalBytes    int    `json:"originalBytes"`
+		}{
+			AggregatedOutput: "[truncated]",
+			Truncated:        true,
+			OriginalBytes:    origBytes,
+		})
+		cp.Item = fallbackItem
+		if encoded, err = MarshalEngineEvent(&cp); err != nil {
+			return raw
+		}
+	}
+	return encoded
+}
+
 type decodedEngineRecord struct {
 	rec   EngineRecord
 	event EngineEvent
@@ -56,6 +143,7 @@ func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap Sess
 		if h.SessionRef != wantRef || h.Sequence == 0 || r.Cursor == 0 {
 			return "", errors.New("foreign engine event")
 		}
+		r.Event = truncateOversizedToolActivity(r.Event, e)
 		decoded = append(decoded, decodedEngineRecord{rec: r, event: e, hdr: h})
 	}
 	tx, err := l.db.Begin()

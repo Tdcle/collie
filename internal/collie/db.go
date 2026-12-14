@@ -16,6 +16,7 @@ import (
 // recent working set in memory and upserts it back; history stays in the DB.
 
 const schema = `
+PRAGMA auto_vacuum=INCREMENTAL;
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
 CREATE TABLE IF NOT EXISTS kv       (k TEXT PRIMARY KEY, v TEXT NOT NULL);

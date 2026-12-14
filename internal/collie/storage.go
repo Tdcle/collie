@@ -6,9 +6,24 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"os"
 	"time"
+)
+
+const (
+	storageGCBatchLimit         = 500
+	storageGCMaxBatchesPerCycle = 10
+	storageDeltaRetention       = 7 * 24 * time.Hour
+	storageToolCompactRetention = 48 * time.Hour
+	storageIncrementalVacPages  = 64
+)
+
+var (
+	storageGCInitialDelay = 5 * time.Minute
+	storageGCInterval     = time.Hour
 )
 
 const storageSchema = `
@@ -79,7 +94,7 @@ func (sp *Super) sampleStorage(ctx context.Context) {
 	}
 }
 
-const retentionSQL = `
+const eligibleTerminalTasksCTE = `
 WITH eligible AS MATERIALIZED (
  SELECT t.task_id FROM tasks t
  WHERE t.schedule_state='terminal' AND t.updated_at>0 AND t.updated_at<?1
@@ -98,7 +113,9 @@ WITH eligible AS MATERIALIZED (
  OR EXISTS(SELECT 1 FROM notebook_pins p WHERE p.worker=x.worker_name AND p.worker<>'')
  OR EXISTS(SELECT 1 FROM task_attempts y WHERE y.task_id<>x.task_id AND (y.previous_attempt_id=x.attempt_id OR (x.handle_id<>'' AND y.handle_id=x.handle_id)))
  ))
-)
+)`
+
+const retentionSQL = eligibleTerminalTasksCTE + `
 SELECT e.rowid,e.event FROM eligible t JOIN task_attempts a USING(task_id)
  JOIN engine_events e ON e.attempt_id=a.attempt_id AND e.handle_id=a.handle_id
  JOIN engine_watermarks m ON m.handle_id=e.handle_id AND m.epoch=e.epoch AND m.machine=e.machine
@@ -108,26 +125,81 @@ SELECT e.rowid,e.event FROM eligible t JOIN task_attempts a USING(task_id)
  AND json_extract(e.event,'$.kind') IN ('delta','toolActivity') AND json_extract(e.event,'$.archived') IS NULL
  ORDER BY e.rowid LIMIT 128`
 
+const deleteOldDeltasSQL = eligibleTerminalTasksCTE + `
+SELECT e.rowid, length(e.event) FROM eligible t JOIN task_attempts a USING(task_id)
+ JOIN engine_events e ON e.attempt_id=a.attempt_id AND e.handle_id=a.handle_id
+ JOIN engine_watermarks m ON m.handle_id=e.handle_id AND m.epoch=e.epoch AND m.machine=e.machine
+ WHERE e.machine=a.machine AND e.epoch=cast(a.instance_epoch AS INTEGER)
+ AND e.cursor<m.cursor AND e.seq<m.seq
+ AND e.cursor<(SELECT max(cursor) FROM engine_events WHERE handle_id=e.handle_id)
+ AND json_extract(e.event,'$.kind')='delta'
+ ORDER BY e.rowid LIMIT ?2`
+
+const compactOldToolsSQL = eligibleTerminalTasksCTE + `
+SELECT e.rowid, e.event FROM eligible t JOIN task_attempts a USING(task_id)
+ JOIN engine_events e ON e.attempt_id=a.attempt_id AND e.handle_id=a.handle_id
+ JOIN engine_watermarks m ON m.handle_id=e.handle_id AND m.epoch=e.epoch AND m.machine=e.machine
+ WHERE e.machine=a.machine AND e.epoch=cast(a.instance_epoch AS INTEGER)
+ AND e.cursor<m.cursor AND e.seq<m.seq AND length(e.event)>768
+ AND e.cursor<(SELECT max(cursor) FROM engine_events WHERE handle_id=e.handle_id)
+ AND json_extract(e.event,'$.kind')='toolActivity' AND json_extract(e.event,'$.archived') IS NULL
+ ORDER BY e.rowid LIMIT ?2`
+
 type retentionPlan struct {
-	Rows    int    `json:"rows"`
-	Bytes   int    `json:"estimated_payload_bytes"`
-	Digest  string `json:"digest,omitempty"`
-	Applied bool   `json:"applied"`
+	Rows          int    `json:"rows"`
+	Bytes         int    `json:"estimated_payload_bytes"`
+	Digest        string `json:"digest,omitempty"`
+	Applied       bool   `json:"applied"`
+	DeletedDeltas int    `json:"deleted_deltas,omitempty"`
+	CompactedRows int    `json:"compacted_rows,omitempty"`
+}
+
+func compactEngineEventRaw(raw []byte) ([]byte, string, bool, error) {
+	var envelope engineEnvelope
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return nil, "", false, err
+	}
+	event, err := UnmarshalEngineEvent(raw)
+	if err != nil {
+		return nil, "", false, err
+	}
+	switch v := event.(type) {
+	case *Delta:
+		v.Text = "[已归档]"
+	case *ToolActivity:
+		v.Item = json.RawMessage(`{"aggregatedOutput":"已归档"}`)
+	default:
+		return nil, "", false, ErrTaskTransition
+	}
+	envelope.Payload, err = json.Marshal(event)
+	if err != nil {
+		return nil, "", false, err
+	}
+	hash := hashToken(string(raw))
+	compact, err := json.Marshal(struct {
+		engineEnvelope
+		Archived      string `json:"archived"`
+		OriginalBytes int    `json:"originalBytes"`
+	}{envelope, hash, len(raw)})
+	if err != nil {
+		return nil, "", false, err
+	}
+	if len(compact) >= len(raw) {
+		return nil, hash, false, nil
+	}
+	return compact, hash, true, nil
 }
 
 // Keep the indexed envelope and typed, readable summary in place. The
 // payload digest binds the plan to the exact rows seen in the dry run.
 func retention(ctx context.Context, db *sql.DB, now time.Time, digest string) (retentionPlan, error) {
 	var plan retentionPlan
-	if digest != "" && (now.Hour() < 1 || now.Hour() >= 5) {
-		return plan, errors.New("archive window is 01:00–05:00 Hub local time")
-	}
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: digest == ""})
 	if err != nil {
 		return plan, err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, retentionSQL, now.Add(-48*time.Hour).UnixMilli())
+	rows, err := tx.QueryContext(ctx, retentionSQL, now.Add(-storageToolCompactRetention).UnixMilli())
 	if err != nil {
 		return plan, err
 	}
@@ -148,36 +220,11 @@ func retention(ctx context.Context, db *sql.DB, now time.Time, digest string) (r
 			break
 		}
 		scanned += len(raw)
-		var envelope engineEnvelope
-		if err := json.Unmarshal(raw, &envelope); err != nil {
-			return plan, err
-		}
-		event, err := UnmarshalEngineEvent(raw)
+		compact, hash, ok, err := compactEngineEventRaw(raw)
 		if err != nil {
 			return plan, err
 		}
-		switch v := event.(type) {
-		case *Delta:
-			v.Text = "[已归档]"
-		case *ToolActivity:
-			v.Item = json.RawMessage(`{"aggregatedOutput":"已归档"}`)
-		default:
-			return plan, ErrTaskTransition
-		}
-		envelope.Payload, err = json.Marshal(event)
-		if err != nil {
-			return plan, err
-		}
-		hash := hashToken(string(raw))
-		compact, err := json.Marshal(struct {
-			engineEnvelope
-			Archived      string `json:"archived"`
-			OriginalBytes int    `json:"originalBytes"`
-		}{envelope, hash, len(raw)})
-		if err != nil {
-			return plan, err
-		}
-		if len(compact) >= len(raw) {
+		if !ok {
 			continue
 		}
 		edits = append(edits, patch{id, compact})
@@ -210,7 +257,223 @@ func retention(ctx context.Context, db *sql.DB, now time.Time, digest string) (r
 		return plan, err
 	}
 	plan.Applied = true
+	plan.CompactedRows = plan.Rows
+	_, _ = db.ExecContext(ctx, fmt.Sprintf("PRAGMA incremental_vacuum(%d)", storageIncrementalVacPages))
 	return plan, nil
+}
+
+// runStorageGCBatch executes one bounded batch (<=batchLimit rows per phase)
+// of incremental storage GC:
+// 1. Delete terminal delta rows older than 7 days (preserving turnCompleted/ready/fault).
+// 2. Compact terminal toolActivity rows older than 48 hours.
+// 3. Run lightweight PRAGMA incremental_vacuum(64) when space was reclaimed.
+func runStorageGCBatch(ctx context.Context, db *sql.DB, now time.Time, batchLimit int) (retentionPlan, error) {
+	var plan retentionPlan
+	if db == nil {
+		return plan, nil
+	}
+	if batchLimit <= 0 || batchLimit > storageGCBatchLimit {
+		batchLimit = storageGCBatchLimit
+	}
+
+	// Phase 1: Delete terminal delta rows older than 7 days.
+	deltaCutoff := now.Add(-storageDeltaRetention).UnixMilli()
+	var deltaIDs []int64
+	var deltaBytes int
+	rows, err := db.QueryContext(ctx, deleteOldDeltasSQL, deltaCutoff, batchLimit)
+	if err != nil {
+		return plan, err
+	}
+	for rows.Next() {
+		var id int64
+		var n int
+		if err := rows.Scan(&id, &n); err != nil {
+			rows.Close()
+			return plan, err
+		}
+		deltaIDs = append(deltaIDs, id)
+		deltaBytes += n
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return plan, err
+	}
+	rows.Close()
+
+	if len(deltaIDs) > 0 {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return plan, err
+		}
+		stmt, err := tx.PrepareContext(ctx, "DELETE FROM engine_events WHERE rowid=?")
+		if err != nil {
+			tx.Rollback()
+			return plan, err
+		}
+		for _, id := range deltaIDs {
+			res, err := stmt.ExecContext(ctx, id)
+			if err != nil {
+				stmt.Close()
+				tx.Rollback()
+				return plan, err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				plan.DeletedDeltas += int(n)
+			}
+		}
+		stmt.Close()
+		if err := tx.Commit(); err != nil {
+			return plan, err
+		}
+		plan.Rows += plan.DeletedDeltas
+		plan.Bytes += deltaBytes
+	}
+
+	// Phase 2: Compact terminal toolActivity rows older than 48 hours.
+	// Decode and build compacted payloads outside the write transaction.
+	toolCutoff := now.Add(-storageToolCompactRetention).UnixMilli()
+	type patch struct {
+		id    int64
+		data  []byte
+		saved int
+	}
+	var edits []patch
+	var scanned int
+	tRows, err := db.QueryContext(ctx, compactOldToolsSQL, toolCutoff, batchLimit)
+	if err != nil {
+		return plan, err
+	}
+	for tRows.Next() {
+		var id int64
+		var raw []byte
+		if err := tRows.Scan(&id, &raw); err != nil {
+			tRows.Close()
+			return plan, err
+		}
+		if scanned > 0 && scanned+len(raw) > 4<<20 {
+			break
+		}
+		scanned += len(raw)
+		compact, _, ok, err := compactEngineEventRaw(raw)
+		if err != nil {
+			tRows.Close()
+			return plan, err
+		}
+		if !ok {
+			continue
+		}
+		edits = append(edits, patch{id: id, data: compact, saved: len(raw) - len(compact)})
+	}
+	if err := tRows.Err(); err != nil {
+		tRows.Close()
+		return plan, err
+	}
+	tRows.Close()
+
+	if len(edits) > 0 {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return plan, err
+		}
+		stmt, err := tx.PrepareContext(ctx, "UPDATE engine_events SET event=? WHERE rowid=?")
+		if err != nil {
+			tx.Rollback()
+			return plan, err
+		}
+		for _, p := range edits {
+			res, err := stmt.ExecContext(ctx, p.data, p.id)
+			if err != nil {
+				stmt.Close()
+				tx.Rollback()
+				return plan, err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				plan.CompactedRows += int(n)
+				plan.Bytes += p.saved
+			}
+		}
+		stmt.Close()
+		if err := tx.Commit(); err != nil {
+			return plan, err
+		}
+		plan.Rows += plan.CompactedRows
+	}
+
+	if plan.Rows > 0 {
+		plan.Applied = true
+		_, _ = db.ExecContext(ctx, fmt.Sprintf("PRAGMA incremental_vacuum(%d)", storageIncrementalVacPages))
+	}
+	return plan, nil
+}
+
+// runStorageGC runs bounded incremental GC batches up to maxBatches per cycle.
+func runStorageGC(ctx context.Context, db *sql.DB, now time.Time, batchLimit, maxBatches int) (retentionPlan, error) {
+	var total retentionPlan
+	if maxBatches <= 0 {
+		maxBatches = storageGCMaxBatchesPerCycle
+	}
+	for i := 0; i < maxBatches; i++ {
+		if ctx.Err() != nil {
+			return total, ctx.Err()
+		}
+		batch, err := runStorageGCBatch(ctx, db, now, batchLimit)
+		if err != nil {
+			return total, err
+		}
+		total.Rows += batch.Rows
+		total.Bytes += batch.Bytes
+		total.DeletedDeltas += batch.DeletedDeltas
+		total.CompactedRows += batch.CompactedRows
+		if batch.Applied {
+			total.Applied = true
+		}
+		if batch.Rows == 0 {
+			break
+		}
+	}
+	return total, nil
+}
+
+func (sp *Super) autoStorageGC(ctx context.Context) {
+	if sp == nil || sp.db == nil {
+		return
+	}
+	initial := storageGCInitialDelay
+	if initial < 0 {
+		initial = 0
+	}
+	timer := time.NewTimer(initial)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-timer.C:
+	}
+
+	runOnce := func() {
+		plan, err := runStorageGC(ctx, sp.db, time.Now(), storageGCBatchLimit, storageGCMaxBatchesPerCycle)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("storage auto-gc: %v", err)
+		} else if plan.Rows > 0 {
+			log.Printf("storage auto-gc: deleted_deltas=%d compacted_tools=%d reclaimed_bytes=%d", plan.DeletedDeltas, plan.CompactedRows, plan.Bytes)
+		}
+	}
+	runOnce()
+
+	interval := storageGCInterval
+	if interval <= 0 {
+		interval = time.Hour
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			runOnce()
+		}
+	}
 }
 
 func (s *Server) ledgerStorage(w http.ResponseWriter, r *http.Request) {
@@ -218,11 +481,30 @@ func (s *Server) ledgerStorage(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	var body struct{ Digest string }
 	if r.Method == "POST" {
-		if !decode(w, r, &body) {
+		if r.Body != nil {
+			rawBody, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+			if err != nil {
+				writeJSON(w, 400, map[string]string{"error": "invalid request body"})
+				return
+			}
+			if len(rawBody) > 0 {
+				if err := json.Unmarshal(rawBody, &body); err != nil {
+					writeJSON(w, 400, map[string]string{"error": "invalid JSON body"})
+					return
+				}
+			}
+		}
+		if body.Digest == "" {
+			plan, err := runStorageGC(ctx, s.sup.db, now, storageGCBatchLimit, storageGCMaxBatchesPerCycle)
+			if err != nil {
+				writeJSON(w, 409, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, 200, plan)
 			return
 		}
 		if len(body.Digest) != 64 {
-			writeJSON(w, 400, map[string]string{"error": "preview digest required"})
+			writeJSON(w, 400, map[string]string{"error": "invalid preview digest"})
 			return
 		}
 	}
