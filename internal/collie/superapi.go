@@ -1352,7 +1352,7 @@ func (s *Server) superShow(w http.ResponseWriter, r *http.Request) {
 	}
 	if out, ok := s.sup.Show(id); ok {
 		if strings.HasPrefix(out, "thread ") {
-			if older := threadHistory(s.sup.db, id, 1<<62, 40); len(older) > 15 {
+			if older := threadHistory(s.sup.readDB(), id, 1<<62, 40); len(older) > 15 {
 				out += fmt.Sprintf("  … %d older triggers in history (SQLite)\n", len(older)-15)
 			}
 		}

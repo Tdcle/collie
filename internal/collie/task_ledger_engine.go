@@ -31,11 +31,32 @@ CREATE INDEX IF NOT EXISTS engine_deliveries_attempt ON engine_deliveries(attemp
 CREATE TABLE IF NOT EXISTS engine_prompts(handle_id TEXT NOT NULL,turn_id TEXT NOT NULL,text TEXT NOT NULL,PRIMARY KEY(handle_id,turn_id));
 `
 
+type decodedEngineRecord struct {
+	rec   EngineRecord
+	event EngineEvent
+	hdr   EventHeader
+}
+
 // The cursor, raw typed event, input binding and its task projection are
 // committed together. Rollback leaves the previous cursor safe to replay.
 func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap SessionSnapshot) (string, error) {
 	if len(page.Records) == 0 && !page.Truncated && !page.Done {
 		return "", nil
+	}
+	// Decode and validate all events before opening the SQLite write transaction
+	// so CPU-bound JSON parsing never holds the single writer connection.
+	decoded := make([]decodedEngineRecord, 0, len(page.Records))
+	wantRef := w.engineRef()
+	for _, r := range page.Records {
+		e, err := UnmarshalEngineEvent(r.Event)
+		if err != nil {
+			return "", err
+		}
+		h := e.Header()
+		if h.SessionRef != wantRef || h.Sequence == 0 || r.Cursor == 0 {
+			return "", errors.New("foreign engine event")
+		}
+		decoded = append(decoded, decodedEngineRecord{rec: r, event: e, hdr: h})
 	}
 	tx, err := l.db.Begin()
 	if err != nil {
@@ -55,20 +76,21 @@ func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap Sess
 	if err != nil {
 		return "", err
 	}
+	var insertStmt *sql.Stmt
+	if len(decoded) > 0 {
+		insertStmt, err = tx.Prepare("INSERT INTO engine_events(machine,attempt_id,handle_id,epoch,seq,cursor,event) VALUES(?,?,?,?,?,?,?) ON CONFLICT(machine,attempt_id,epoch,seq) DO NOTHING")
+		if err != nil {
+			return "", err
+		}
+		defer insertStmt.Close()
+	}
 	turns := map[string]turnActivity{}
 	var fatal *Fault
 	var report string
 	changed := false
-	for _, r := range page.Records {
-		e, err := UnmarshalEngineEvent(r.Event)
-		if err != nil {
-			return "", err
-		}
-		h := e.Header()
-		if h.SessionRef != w.engineRef() || h.Sequence == 0 || r.Cursor == 0 {
-			return "", errors.New("foreign engine event")
-		}
-		res, err := tx.Exec("INSERT INTO engine_events(machine,attempt_id,handle_id,epoch,seq,cursor,event) VALUES(?,?,?,?,?,?,?) ON CONFLICT(machine,attempt_id,epoch,seq) DO NOTHING", w.Machine, w.AttemptID, w.HandleID, w.Epoch, h.Sequence, r.Cursor, []byte(r.Event))
+	for _, d := range decoded {
+		r, e, h := d.rec, d.event, d.hdr
+		res, err := insertStmt.Exec(w.Machine, w.AttemptID, w.HandleID, w.Epoch, h.Sequence, r.Cursor, []byte(r.Event))
 		if err != nil {
 			return "", err
 		}
@@ -167,6 +189,7 @@ func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap Sess
 		l.pages.truncated++
 	}
 	l.pages.Unlock()
+	l.notifyEngineEvents(w.HandleID)
 	return report, nil
 }
 

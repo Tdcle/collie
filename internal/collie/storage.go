@@ -226,7 +226,11 @@ func (s *Server) ledgerStorage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	plan, err := retention(ctx, s.sup.db, now, body.Digest)
+	targetDB := s.sup.db
+	if body.Digest == "" {
+		targetDB = s.sup.readDB()
+	}
+	plan, err := retention(ctx, targetDB, now, body.Digest)
 	if err != nil {
 		writeJSON(w, 409, map[string]string{"error": err.Error()})
 		return
@@ -235,14 +239,14 @@ func (s *Server) ledgerStorage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, plan)
 		return
 	}
-	sizes, wal, err := storageSizes(ctx, s.sup.db)
+	sizes, wal, err := storageSizes(ctx, s.sup.readDB())
 	if err != nil {
 		runtimeHTTPError(w, err)
 		return
 	}
 	var growth map[string]int64
 	var raw []byte
-	err = s.sup.db.QueryRowContext(ctx, "SELECT sizes FROM storage_samples WHERE day=?", now.AddDate(0, 0, -1).Format(time.DateOnly)).Scan(&raw)
+	err = s.sup.readDB().QueryRowContext(ctx, "SELECT sizes FROM storage_samples WHERE day=?", now.AddDate(0, 0, -1).Format(time.DateOnly)).Scan(&raw)
 	if err == nil {
 		var prior map[string]int64
 		if err = json.Unmarshal(raw, &prior); err != nil {

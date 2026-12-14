@@ -11,13 +11,76 @@ import (
 // TaskLedger shares the herd.db handle. It has no transport or scheduler hooks.
 type TaskLedger struct {
 	db    *sql.DB
+	roDB  *sql.DB
 	pages struct {
 		sync.Mutex
 		committed, truncated int
 	}
+	engineSubs struct {
+		sync.Mutex
+		byHandle map[string]map[chan struct{}]struct{}
+	}
 }
 
 func NewTaskLedger(db *sql.DB) *TaskLedger { return &TaskLedger{db: db} }
+
+func (l *TaskLedger) SetReadDB(ro *sql.DB) {
+	if l != nil {
+		l.roDB = ro
+	}
+}
+
+func (l *TaskLedger) readDB() *sql.DB {
+	if l == nil {
+		return nil
+	}
+	if l.roDB != nil {
+		return l.roDB
+	}
+	return l.db
+}
+
+func (l *TaskLedger) subscribeEngineEvents(handleID string) (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	if l == nil || handleID == "" {
+		return ch, func() {}
+	}
+	l.engineSubs.Lock()
+	if l.engineSubs.byHandle == nil {
+		l.engineSubs.byHandle = map[string]map[chan struct{}]struct{}{}
+	}
+	set := l.engineSubs.byHandle[handleID]
+	if set == nil {
+		set = map[chan struct{}]struct{}{}
+		l.engineSubs.byHandle[handleID] = set
+	}
+	set[ch] = struct{}{}
+	l.engineSubs.Unlock()
+	return ch, func() {
+		l.engineSubs.Lock()
+		if set := l.engineSubs.byHandle[handleID]; set != nil {
+			delete(set, ch)
+			if len(set) == 0 {
+				delete(l.engineSubs.byHandle, handleID)
+			}
+		}
+		l.engineSubs.Unlock()
+	}
+}
+
+func (l *TaskLedger) notifyEngineEvents(handleID string) {
+	if l == nil || handleID == "" {
+		return
+	}
+	l.engineSubs.Lock()
+	for ch := range l.engineSubs.byHandle[handleID] {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	l.engineSubs.Unlock()
+}
 
 type ledgerReader interface{ QueryRow(string, ...any) *sql.Row }
 
@@ -44,7 +107,7 @@ func readTask(db ledgerReader, id string) (Task, error) {
 	return t, err
 }
 
-func (l *TaskLedger) GetTask(id string) (Task, error) { return readTask(l.db, id) }
+func (l *TaskLedger) GetTask(id string) (Task, error) { return readTask(l.readDB(), id) }
 
 func readAttempt(db ledgerReader, id string) (TaskAttempt, error) {
 	var a TaskAttempt
@@ -58,11 +121,11 @@ func readAttempt(db ledgerReader, id string) (TaskAttempt, error) {
 	}
 	return a, err
 }
-func (l *TaskLedger) GetAttempt(id string) (TaskAttempt, error) { return readAttempt(l.db, id) }
+func (l *TaskLedger) GetAttempt(id string) (TaskAttempt, error) { return readAttempt(l.readDB(), id) }
 
 func (l *TaskLedger) GetRequest(id string) (TaskRequest, error) {
 	var r TaskRequest
-	err := l.db.QueryRow(`SELECT request_id,task_id,attempt_id,kind,blocking,prompt,native_request_id,dialog_fingerprint,
+	err := l.readDB().QueryRow(`SELECT request_id,task_id,attempt_id,kind,blocking,prompt,native_request_id,dialog_fingerprint,
  status,resolution,resolved_by,version,created_at,resolved_at,coalesce(i.epoch,0) FROM task_requests LEFT JOIN engine_inputs i USING(request_id) WHERE request_id=?`, id).
 		Scan(&r.RequestID, &r.TaskID, &r.AttemptID, &r.Kind, &r.Blocking, &r.Prompt, &r.NativeRequestID, &r.DialogFingerprint,
 			&r.Status, &r.Resolution, &r.ResolvedBy, &r.Version, &r.CreatedAt, &r.ResolvedAt, &r.Epoch)
@@ -78,7 +141,7 @@ func readTaskReceipt(db ledgerReader, key string) (TaskReceipt, error) {
  FROM task_receipts WHERE scope_key=?`, key).Scan(&r.ScopeKey, &r.Kind, &r.PayloadHash, &r.TaskID, &r.AttemptID, &r.ResponseJSON, &r.CreatedAt)
 	return r, err
 }
-func (l *TaskLedger) GetReceipt(key string) (TaskReceipt, error) { return readTaskReceipt(l.db, key) }
+func (l *TaskLedger) GetReceipt(key string) (TaskReceipt, error) { return readTaskReceipt(l.readDB(), key) }
 
 func (l *TaskLedger) TaskEvents(taskID string) ([]TaskEvent, error) {
 	return l.queryEvents(context.Background(), " WHERE task_id=? ORDER BY rowid", taskID)
@@ -93,7 +156,7 @@ func (l *TaskLedger) recentEvents(ctx context.Context, taskID string, limit int)
 }
 
 func (l *TaskLedger) queryEvents(ctx context.Context, clause string, args ...any) ([]TaskEvent, error) {
-	rows, err := l.db.QueryContext(ctx, `SELECT event_id,scope_key,task_id,attempt_id,request_id,seq,kind,audit_only,CAST(payload_json AS BLOB),created_at
+	rows, err := l.readDB().QueryContext(ctx, `SELECT event_id,scope_key,task_id,attempt_id,request_id,seq,kind,audit_only,CAST(payload_json AS BLOB),created_at
  FROM task_events`+clause, args...)
 	if err != nil {
 		return nil, err

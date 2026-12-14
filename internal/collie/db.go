@@ -118,6 +118,30 @@ func openDB(path string) (*sql.DB, error) {
 	return db, nil
 }
 
+func isMemorySQLitePath(path string) bool {
+	p := strings.TrimSpace(strings.ToLower(path))
+	return p == "" || p == ":memory:" || strings.HasPrefix(p, ":memory:") || strings.Contains(p, "mode=memory")
+}
+
+// openReadOnlyDB opens a dedicated read-only SQLite pool (MaxOpenConns=4) for
+// concurrent WAL readers. In-memory databases gracefully fall back to fallback.
+func openReadOnlyDB(path string, fallback *sql.DB) (*sql.DB, error) {
+	if isMemorySQLitePath(path) {
+		return fallback, nil
+	}
+	roDB, err := openObservedSQLite(sqliteURI(path, "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)"))
+	if err != nil {
+		return nil, err
+	}
+	roDB.SetMaxOpenConns(4)
+	roDB.SetMaxIdleConns(4)
+	if err := roDB.Ping(); err != nil {
+		_ = roDB.Close()
+		return nil, err
+	}
+	return roDB, nil
+}
+
 func idNum(id string) int64 {
 	n, _ := strconv.ParseInt(strings.TrimLeft(id, "abcdefghijklmnopqrstuvwxyz"), 10, 64)
 	return n

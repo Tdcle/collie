@@ -27,6 +27,7 @@ type Super struct {
 	engineWake            chan struct{}
 	s                     *Server
 	db                    *sql.DB
+	roDB                  *sql.DB
 	flushTimes            flushHistory
 	notebookCache         notebookCache
 	ledger                *TaskLedger
@@ -144,27 +145,63 @@ func newSuper(s *Server, dir string) (*Super, error) {
 		extPrimed:     map[string]bool{},
 		extSentAt:     map[string]time.Time{},
 	}
-	db, err := openDB(filepath.Join(dir, "herd.db")) // ~/.collie/collie.db belongs to another app
+	dbPath := filepath.Join(dir, "herd.db") // ~/.collie/collie.db belongs to another app
+	db, err := openDB(dbPath)
 	if err != nil {
 		return nil, err
 	}
+	roDB, err := openReadOnlyDB(dbPath, db)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	sp.db = db
+	sp.roDB = roDB
 	sp.ledger = NewTaskLedger(db)
+	sp.ledger.SetReadDB(roDB)
 	if err := sp.rebuildProjectMemoryProjections(); err != nil {
 		log.Printf("project memory projections: %v", err)
 	}
 	if sp.st, err = loadState(db, s.home); err != nil {
+		_ = sp.closeDB()
 		return nil, err
 	}
 	if err := sp.restoreDeliveries(); err != nil {
-		db.Close()
+		_ = sp.closeDB()
 		return nil, err
 	}
 	if err := sp.scanMissingBindings(); err != nil {
-		db.Close()
+		_ = sp.closeDB()
 		return nil, err
 	}
 	return sp, nil
+}
+
+func (sp *Super) readDB() *sql.DB {
+	if sp == nil {
+		return nil
+	}
+	if sp.roDB != nil {
+		return sp.roDB
+	}
+	return sp.db
+}
+
+func (sp *Super) closeDB() error {
+	if sp == nil {
+		return nil
+	}
+	var err1, err2 error
+	if sp.roDB != nil && sp.roDB != sp.db {
+		err1 = sp.roDB.Close()
+	}
+	if sp.db != nil {
+		err2 = sp.db.Close()
+	}
+	if err1 != nil {
+		return err1
+	}
+	return err2
 }
 
 // ---------------------------------------------------------------- state plumbing

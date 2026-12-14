@@ -228,10 +228,11 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 		return idx
 	}
 
-	if s.sup != nil && s.sup.db != nil {
+	if s.sup != nil && s.sup.readDB() != nil {
+		roDB := s.sup.readDB()
 		nowMS := r.GeneratedAt.UnixMilli()
 		trendSince := bucketStarts[0].UnixMilli()
-		if rows, err := s.sup.db.QueryContext(ctx, `SELECT t.created_at, t.schedule_state, t.review_state, coalesce(a.status,'')
+		if rows, err := roDB.QueryContext(ctx, `SELECT t.created_at, t.schedule_state, t.review_state, coalesce(a.status,'')
 			FROM tasks t LEFT JOIN task_attempts a ON a.attempt_id=t.latest_attempt_id
 			WHERE t.created_at <= ?`, nowMS); err == nil {
 			defer rows.Close()
@@ -272,7 +273,7 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 			}
 		}
 
-		if rows, err := s.sup.db.QueryContext(ctx, `SELECT delivered_at, delivered_at - created_at
+		if rows, err := roDB.QueryContext(ctx, `SELECT delivered_at, delivered_at - created_at
 			FROM task_outbox
 			WHERE event_kind='report_result' AND status='delivered' AND delivered_at >= created_at AND delivered_at BETWEEN ? AND ?`, since, nowMS); err == nil {
 			defer rows.Close()
@@ -306,9 +307,9 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 
 		// Pending & overdue (>7d) memory proposals + pending outbox count.
 		overdueCut := nowMS - (7 * 24 * time.Hour).Milliseconds()
-		_ = s.sup.db.QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (WHERE created_at <= ?)
+		_ = roDB.QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (WHERE created_at <= ?)
 			FROM project_memory_proposals WHERE status='pending'`, overdueCut).Scan(&c.Memory.PendingProposals, &c.Memory.OverdueProposals)
-		_ = s.sup.db.QueryRowContext(ctx, `SELECT count(*) FROM task_outbox WHERE status='pending'`).Scan(&c.Brain.PendingOutbox)
+		_ = roDB.QueryRowContext(ctx, `SELECT count(*) FROM task_outbox WHERE status='pending'`).Scan(&c.Brain.PendingOutbox)
 
 		if sizes, wal, ok := s.cachedStorageSizes(ctx); ok {
 			c.Storage.WALBytes = wal
@@ -579,7 +580,7 @@ func (s *Server) cachedStorageSizes(ctx context.Context) (map[string]int64, int6
 				}()
 				bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
-				if sz, w, err := storageSizes(bgCtx, s.sup.db); err == nil {
+				if sz, w, err := storageSizes(bgCtx, s.sup.readDB()); err == nil {
 					s.evalCacheMu.Lock()
 					s.evalStorage.sizes = sz
 					s.evalStorage.wal = w
@@ -592,7 +593,7 @@ func (s *Server) cachedStorageSizes(ctx context.Context) (map[string]int64, int6
 	}
 	s.evalCacheMu.Unlock()
 
-	sizes, wal, err := storageSizes(ctx, s.sup.db)
+	sizes, wal, err := storageSizes(ctx, s.sup.readDB())
 	if err != nil {
 		return nil, 0, false
 	}

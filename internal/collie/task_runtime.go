@@ -162,22 +162,26 @@ func (sp *Super) confirmBriefLocked(w *Worker, pane, session string) error {
 
 // A pre-ledger worker, or a follow-up to an already submitted task, keeps
 // its native conversation. Binding it never executes a launch operation.
-func (sp *Super) bindExistingSessionLocked(w *Worker, goal, key string) error {
+func (sp *Super) prepareExistingSessionBind(w Worker, goal, key string) (Worker, error) {
 	id := spawnIdentity{RequestID: key}
-	bound := *w
+	bound := w
 	bound.ReworkMode, bound.ReviewOfTaskID = "", ""
 	bound.Task = firstNonEmpty(goal, w.Name)
 	bound.Thread = firstNonEmpty(w.Thread, mainThread)
 	bound.TaskID = "t-" + hashToken(key)
 	bound.AttemptID = id.attempt()
 	if err := sp.registerDispatch(&bound, id, w.Model, w.Effort); err != nil {
-		return err
+		return Worker{}, err
 	}
 	if structuredDriver(w.Driver) || w.PaneID != "" {
 		if err := sp.recordAttemptAck(&bound, "start", "confirmed", w.PaneID, w.Session); err != nil {
-			return err
+			return Worker{}, err
 		}
 	}
+	return bound, nil
+}
+
+func (sp *Super) applyExistingSessionBindLocked(w *Worker, bound Worker) {
 	w.TaskID, w.AttemptID, w.ApprovalID = bound.TaskID, bound.AttemptID, ""
 	if structuredDriver(w.Driver) {
 		// The new attempt shares a conversation, but owns its own report.
@@ -189,6 +193,14 @@ func (sp *Super) bindExistingSessionLocked(w *Worker, goal, key string) error {
 	w.ReworkMode, w.ReviewOfTaskID = "", ""
 	w.DeliveryPending = false
 	sp.markWorkerDirtyLocked(w.Name)
+}
+
+func (sp *Super) bindExistingSessionLocked(w *Worker, goal, key string) error {
+	bound, err := sp.prepareExistingSessionBind(*w, goal, key)
+	if err != nil {
+		return err
+	}
+	sp.applyExistingSessionBindLocked(w, bound)
 	return sp.saveLocked()
 }
 

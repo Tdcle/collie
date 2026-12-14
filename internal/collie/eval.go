@@ -147,7 +147,7 @@ func (s *Server) superEval(w http.ResponseWriter, req *http.Request) {
 		{"dispatch", "调度闭环健康", true, []Metric{}}, {"runtime", "底层运行水位", true, []Metric{}},
 		{"memory", "记忆与注入效果", true, []Metric{}}, {"delivery", "模型交付与效率", true, []Metric{}},
 	}}
-	if err := r.readLedger(req.Context(), s.sup.db, since); err != nil {
+	if err := r.readLedger(req.Context(), s.sup.readDB(), since); err != nil {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}

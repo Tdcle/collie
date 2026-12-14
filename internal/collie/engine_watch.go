@@ -69,22 +69,31 @@ type turnWatch struct {
 	fresh                                  int
 }
 
-func (sp *Super) watchEngineLocked(w *Worker, snap *SessionSnapshot, now time.Time) error {
+type engineAttention struct {
+	turn   string
+	code   string
+	reason string
+}
+
+// watchEngineDB performs the SQLite reads/updates for turn watching without
+// requiring sp.mu. If an attention notice should be emitted, it returns the
+// attention payload for the caller to apply under sp.mu.
+func (sp *Super) watchEngineDB(w Worker, snap *SessionSnapshot, now time.Time) (*engineAttention, error) {
 	if w.Stopped || w.Ended || w.AttemptID == "" {
-		return nil
+		return nil, nil
 	}
 	ms := now.UnixMilli()
 	if snap != nil {
 		if snap.SessionRef != w.engineRef() || snap.Closed {
-			return nil
+			return nil, nil
 		}
 		if active := snap.ActiveTurn; active != nil {
 			if active.SessionRef != w.engineRef() {
-				return nil
+				return nil, nil
 			}
 			if _, err := sp.db.Exec(`INSERT INTO engine_turn_watch(attempt_id,turn_id,started_at,seq)
  VALUES(?,?,?,?) ON CONFLICT DO NOTHING`, w.AttemptID, active.TurnID, ms, snap.Sequence); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
@@ -98,15 +107,15 @@ func (sp *Super) watchEngineLocked(w *Worker, snap *SessionSnapshot, now time.Ti
  WHERE watch.attempt_id=?1 AND t.schedule_state NOT IN ('terminal','queued')
  ORDER BY seq DESC,watch.rowid DESC LIMIT 1`, w.AttemptID).Scan(&a.turn, &a.phase, &a.seq, &a.started, &a.event, &a.probe, &a.report, &a.checked, &a.tool, &a.fresh, &a.blocked, &a.result, &a.progress)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return nil, nil
 	}
 	if err != nil || a.result {
-		return err
+		return nil, err
 	}
 	last := max(a.event, a.started)
 	if snap != nil {
 		if snap.Sequence < a.seq {
-			return nil
+			return nil, nil
 		}
 		a.blocked = a.blocked || len(snap.Pending) > 0
 		switch a.phase {
@@ -116,50 +125,50 @@ func (sp *Super) watchEngineLocked(w *Worker, snap *SessionSnapshot, now time.Ti
 				if ms > a.probe {
 					_, err = sp.db.Exec("UPDATE engine_turn_watch SET probe_at=?,fresh=0 WHERE attempt_id=? AND turn_id=?", ms, w.AttemptID, a.turn)
 				}
-				return err
+				return nil, err
 			}
 			a.fresh = min(2, a.fresh+1)
 		case "active":
 			if snap.ActiveTurn == nil || snap.ActiveTurn.TurnID != a.turn {
-				return nil
+				return nil, nil
 			}
 		}
 		if ms-last >= 120000 && a.checked < last {
 			a.checked = ms
 		}
 		if _, err = sp.db.Exec(`UPDATE engine_turn_watch SET probe_at=?,checked_at=?,fresh=? WHERE attempt_id=? AND turn_id=?`, ms, a.checked, a.fresh, w.AttemptID, a.turn); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if snap != nil && snap.Sequence > a.seq {
 		// The server has advanced beyond the drained event page.
-		return nil
+		return nil, nil
 	}
 	if a.phase == "empty" {
 		if snap == nil || a.fresh < 2 || a.blocked {
-			return nil
+			return nil, nil
 		}
 		reason := "已完成但没有正式结论"
 		if a.progress {
 			reason = "只收到进度，未收到正式结论"
 		}
-		return sp.attentionLocked(*w, a.turn, "empty", reason+"，请核对结果")
+		return &engineAttention{turn: a.turn, code: "empty", reason: reason + "，请核对结果"}, nil
 	}
 	if ms-last < 120000 {
-		return nil
+		return nil, nil
 	}
 	// A normal events+snapshot poll is already a probe. Failed probes never
 	// advance probe_at or authorize a retry, interrupt, or model change.
 	if a.checked < last || (snap == nil && ms-a.checked >= 120000) {
 		if _, err = sp.db.Exec("UPDATE engine_turn_watch SET checked_at=? WHERE attempt_id=? AND turn_id=?", ms, w.AttemptID, a.turn); err != nil {
-			return err
+			return nil, err
 		}
 		if a.checked < last {
-			return nil
+			return nil, nil
 		}
 	}
 	if ms-max(last, a.report) < 600000 {
-		return nil
+		return nil, nil
 	}
 	reason := "活动轮无新事件"
 	switch {
@@ -170,7 +179,15 @@ func (sp *Super) watchEngineLocked(w *Worker, snap *SessionSnapshot, now time.Ti
 	case a.tool:
 		reason = "工具仍在运行"
 	}
-	return sp.attentionLocked(*w, a.turn, "silent", reason+"，10 分钟未见新进展，任务未中止")
+	return &engineAttention{turn: a.turn, code: "silent", reason: reason + "，10 分钟未见新进展，任务未中止"}, nil
+}
+
+func (sp *Super) watchEngineLocked(w *Worker, snap *SessionSnapshot, now time.Time) error {
+	attn, err := sp.watchEngineDB(*w, snap, now)
+	if err != nil || attn == nil {
+		return err
+	}
+	return sp.attentionLocked(*w, attn.turn, attn.code, attn.reason)
 }
 
 // Event reads may fail independently from the snapshot RPC. Once a turn

@@ -731,7 +731,7 @@ func (s *Server) notebook(w http.ResponseWriter, r *http.Request) {
 	} else {
 		view.Active.Tasks = tasks
 	}
-	if err := view.Active.addApprovals(r.Context(), s.sup.db); err != nil {
+	if err := view.Active.addApprovals(r.Context(), s.sup.readDB()); err != nil {
 		view.Partial = append(view.Partial, "approvals")
 	}
 	writeJSON(w, http.StatusOK, view)

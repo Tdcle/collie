@@ -153,12 +153,10 @@ func (sp *Super) enginePage(ctx context.Context, w Worker) (page EngineEventPage
 }
 
 func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEventPage, snap SessionSnapshot) error {
-
 	sp.mu.Lock()
 	cur := sp.st.Workers[w.Name]
 	if cur == nil || cur.AttemptID != w.AttemptID || (w.Generation != 0 && cur.Generation != w.Generation) || cur.engineRef() != w.engineRef() || cur.Ended || cur.Stopped || sp.workerStoppingLocked(cur) {
 		sp.mu.Unlock()
-
 		return nil
 	}
 	refSnap := sp.workerRefLocked(cur)
@@ -167,97 +165,172 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 	// transaction rechecks the cursor before applying a delayed page.
 	owner := *cur
 	sp.mu.Unlock()
+
 	summary, err := sp.ledger.consumeEnginePage(owner, page, snap)
-	if err == nil {
-		sp.acknowledgePage(ctx, w, page)
-	}
-	sp.mu.Lock()
-	if err != nil || sp.workerMatchesRefLocked(refSnap) != cur || cur.Ended || cur.Stopped || sp.workerStoppingLocked(cur) {
-		sp.mu.Unlock()
+	if err != nil {
 		return err
 	}
-	err = sp.projectEnginePageLocked(cur, page, summary, false)
+	sp.acknowledgePage(ctx, w, page)
+
+	// Perform all post-commit DB reads/updates without holding sp.mu so
+	// SQLite IO never blocks unrelated Hub state readers or writers.
+	roDB := sp.readDB()
+	var actualModel, actualEffort string
+	if len(page.Records) > 0 && roDB != nil && owner.AttemptID != "" {
+		_ = roDB.QueryRow("SELECT actual_model,actual_effort FROM task_attempts WHERE attempt_id=?", owner.AttemptID).Scan(&actualModel, &actualEffort)
+	}
+	var failSnap engineFailureSnap
+	if summary == "" && (len(page.Records) > 0 || page.Done) {
+		failSnap, err = readEngineFailure(roDB, owner.AttemptID)
+		if err != nil {
+			return err
+		}
+	}
+	var attn *engineAttention
+	var card string
+	var observed uint64
+	if !page.more {
+		if !page.Done && (snap.ActiveTurn != nil || len(page.Records) == 0) {
+			attn, err = sp.watchEngineDB(owner, &snap, time.Now())
+			if err != nil {
+				return err
+			}
+		}
+		if err = roDB.QueryRow(`SELECT coalesce(min(request_id),''),coalesce((SELECT seq FROM engine_watermarks WHERE handle_id=?),0)
+ FROM task_requests WHERE attempt_id=? AND status='open' AND native_request_id!=''`, w.HandleID, w.AttemptID).Scan(&card, &observed); err != nil {
+			return err
+		}
+	}
+
+	// Short lock: project pre-fetched results into memory and pick any queued trigger.
+	sp.mu.Lock()
+	if sp.workerMatchesRefLocked(refSnap) != cur || cur.Ended || cur.Stopped || sp.workerStoppingLocked(cur) {
+		sp.mu.Unlock()
+		return nil
+	}
+	sp.applyRunProjectionLocked(cur, actualModel, actualEffort)
+	if summary != "" {
+		sp.noteReportLocked(cur, summary)
+	} else if failSnap.found {
+		sp.applyEngineFailureLocked(cur, failSnap)
+	}
 	if page.more {
 		sp.wakeEngineLocked(w.Name)
 		sp.mu.Unlock()
-		return err
+		return nil
 	}
-	if err == nil && !page.Done && (snap.ActiveTurn != nil || len(page.Records) == 0) {
-		err = sp.watchEngineLocked(cur, &snap, time.Now())
-	}
-	var list []*Trigger
-	if err == nil {
-		var card string
-		var observed uint64
-		err = sp.db.QueryRow(`SELECT coalesce(min(request_id),''),coalesce((SELECT seq FROM engine_watermarks WHERE handle_id=?),0)
- FROM task_requests WHERE attempt_id=? AND status='open' AND native_request_id!=''`, w.HandleID, w.AttemptID).Scan(&card, &observed)
-		if err != nil {
+	if attn != nil {
+		if err = sp.attentionLocked(*cur, attn.turn, attn.code, attn.reason); err != nil {
 			sp.mu.Unlock()
-
 			return err
 		}
-		status := "idle"
-		switch {
-		case page.Done:
-			status = "gone"
-			cur.Ended = true
-		case card != "":
-			status = "blocked"
-		case snap.ActiveTurn != nil:
-			status = "working"
-		case cur.LastError != "":
-			status = "error"
-		}
-		if cur.Status != status || cur.ApprovalID != card {
-			cur.Status = status
-			cur.ApprovalID = card
-			sp.markWorkerDirtyLocked(w.Name)
-			sp.wakeSubscribersLocked()
-		}
-		if cur.Ended {
-			sp.cancelWorkerRetryLocked(cur.Name)
-			sp.clearUnreachableWorkerQueueLocked(cur.Name)
-		}
-		// A failed turn can leave its conversation open for a new attempt.
-		if (status == "idle" || status == "error") && !snap.Closed && observed >= snap.Sequence {
-			// One durable operation per trigger. A lost ACK cannot change its batch.
-			for _, t := range sp.st.Triggers {
-				if t.Status == "queued" && contains(t.Targets, w.Name) {
-					if cur.FirstTurn == "queued" && t.Key != "brief/"+w.AttemptID {
-						continue
-					}
-					task, e := sp.ledger.GetTask(cur.TaskID)
-					if e != nil {
-						err = e
-						break
-					}
-					if task.ScheduleState == ScheduleTerminal && cur.FirstTurn != "queued" {
-						key := "followup/" + t.ID
-						var replay bool
-						err = sp.db.QueryRow("SELECT EXISTS(SELECT 1 FROM engine_deliveries WHERE attempt_id=? AND trigger_id=?)", cur.AttemptID, t.ID).Scan(&replay)
-						if err != nil {
-							break
-						}
-						if !replay {
-							err = sp.bindExistingSessionLocked(cur, t.Text, key)
-						}
-						if err != nil {
-							break
-						}
-					}
-					w = *cur
-					list = []*Trigger{t}
-					break
+	}
+	status := "idle"
+	switch {
+	case page.Done:
+		status = "gone"
+		cur.Ended = true
+	case card != "":
+		status = "blocked"
+	case snap.ActiveTurn != nil:
+		status = "working"
+	case cur.LastError != "":
+		status = "error"
+	}
+	if cur.Status != status || cur.ApprovalID != card {
+		cur.Status = status
+		cur.ApprovalID = card
+		sp.markWorkerDirtyLocked(w.Name)
+		sp.wakeSubscribersLocked()
+	}
+	if cur.Ended {
+		sp.cancelWorkerRetryLocked(cur.Name)
+		sp.clearUnreachableWorkerQueueLocked(cur.Name)
+	}
+	var candidate *Trigger
+	var curSnap Worker
+	// A failed turn can leave its conversation open for a new attempt.
+	if (status == "idle" || status == "error") && !snap.Closed && observed >= snap.Sequence {
+		// One durable operation per trigger. A lost ACK cannot change its batch.
+		for _, t := range sp.st.Triggers {
+			if t.Status == "queued" && contains(t.Targets, w.Name) {
+				if cur.FirstTurn == "queued" && t.Key != "brief/"+w.AttemptID {
+					continue
 				}
+				candidate = t
+				curSnap = *cur
+				break
 			}
 		}
 	}
 	sp.mu.Unlock()
 
-	if err == nil && len(list) > 0 {
-		sp.deliverBound(ctx, w.Name, "", list, &w, w.Session)
+	if candidate == nil {
+		return nil
 	}
-	return err
+
+	// Unlocked DB IO for follow-up trigger binding.
+	task, err := sp.ledger.GetTask(curSnap.TaskID)
+	if err != nil {
+		return err
+	}
+	deliverWorker := curSnap
+	if task.ScheduleState == ScheduleTerminal && curSnap.FirstTurn != "queued" {
+		key := "followup/" + candidate.ID
+		var replay bool
+		if err = roDB.QueryRow("SELECT EXISTS(SELECT 1 FROM engine_deliveries WHERE attempt_id=? AND trigger_id=?)", curSnap.AttemptID, candidate.ID).Scan(&replay); err != nil {
+			return err
+		}
+		if !replay {
+			bound, err := sp.prepareExistingSessionBind(curSnap, candidate.Text, key)
+			if err != nil {
+				return err
+			}
+			sp.mu.Lock()
+			if sp.workerMatchesRefLocked(refSnap) != cur || cur.Ended || cur.Stopped || sp.workerStoppingLocked(cur) {
+				sp.mu.Unlock()
+				return nil
+			}
+			sp.applyExistingSessionBindLocked(cur, bound)
+			deliverWorker = *cur
+			sp.mu.Unlock()
+			if err := sp.flush(); err != nil {
+				return err
+			}
+		}
+	}
+
+	sp.deliverBound(ctx, deliverWorker.Name, "", []*Trigger{candidate}, &deliverWorker, deliverWorker.Session)
+	return nil
+}
+
+func (sp *Super) applyRunProjectionLocked(w *Worker, actualModel, actualEffort string) {
+	if (actualModel != "" && actualModel != w.ActualModel) || (actualEffort != "" && actualEffort != w.ActualEffort) {
+		if actualModel != "" {
+			w.ActualModel = actualModel
+		}
+		if actualEffort != "" {
+			w.ActualEffort = actualEffort
+		}
+		w.Run = &[2]string{firstNonEmpty(w.ActualModel, w.Model), firstNonEmpty(w.ActualEffort, w.Effort)}
+		sp.markWorkerDirtyLocked(w.Name)
+	}
+}
+
+func (sp *Super) applyEngineFailureLocked(w *Worker, snap engineFailureSnap) {
+	previous := w.LastError
+	w.applyEngineFailure(snap)
+	if w.LastError != "" && w.LastError != previous {
+		delete(sp.workerAskedAt, w.Name)
+		sp.st.recordWorkerStart(w, "failed", w.LastError)
+		sp.markKVDirtyLocked("worker_starts")
+		sp.markWorkerDirtyLocked(w.Name)
+		sp.addEntryLocked("event", w.Thread, w.Name+" 执行异常："+w.LastError, w.Name, "error")
+	}
+	if w.Ended {
+		sp.cancelWorkerRetryLocked(w.Name)
+		sp.clearUnreachableWorkerQueueLocked(w.Name)
+	}
 }
 
 func (sp *Super) consumeEnginePageLocked(w *Worker, page EngineEventPage, snap SessionSnapshot, stopping bool) error {
@@ -274,17 +347,8 @@ func (sp *Super) consumeEnginePageLocked(w *Worker, page EngineEventPage, snap S
 func (sp *Super) projectEnginePageLocked(w *Worker, page EngineEventPage, summary string, stopping bool) error {
 	if len(page.Records) > 0 && sp.db != nil && w.AttemptID != "" {
 		var actualModel, actualEffort string
-		if err := sp.db.QueryRow("SELECT actual_model,actual_effort FROM task_attempts WHERE attempt_id=?", w.AttemptID).Scan(&actualModel, &actualEffort); err == nil {
-			if (actualModel != "" && actualModel != w.ActualModel) || (actualEffort != "" && actualEffort != w.ActualEffort) {
-				if actualModel != "" {
-					w.ActualModel = actualModel
-				}
-				if actualEffort != "" {
-					w.ActualEffort = actualEffort
-				}
-				w.Run = &[2]string{firstNonEmpty(w.ActualModel, w.Model), firstNonEmpty(w.ActualEffort, w.Effort)}
-				sp.markWorkerDirtyLocked(w.Name)
-			}
+		if err := sp.readDB().QueryRow("SELECT actual_model,actual_effort FROM task_attempts WHERE attempt_id=?", w.AttemptID).Scan(&actualModel, &actualEffort); err == nil {
+			sp.applyRunProjectionLocked(w, actualModel, actualEffort)
 		}
 	}
 	if summary != "" {
@@ -296,21 +360,11 @@ func (sp *Super) projectEnginePageLocked(w *Worker, page EngineEventPage, summar
 }
 
 func (sp *Super) syncEngineFailureLocked(w *Worker) error {
-	previous := w.LastError
-	if err := w.loadEngineFailure(sp.db); err != nil {
+	snap, err := readEngineFailure(sp.readDB(), w.AttemptID)
+	if err != nil {
 		return err
 	}
-	if w.LastError != "" && w.LastError != previous {
-		delete(sp.workerAskedAt, w.Name)
-		sp.st.recordWorkerStart(w, "failed", w.LastError)
-		sp.markKVDirtyLocked("worker_starts")
-		sp.markWorkerDirtyLocked(w.Name)
-		sp.addEntryLocked("event", w.Thread, w.Name+" 执行异常："+w.LastError, w.Name, "error")
-	}
-	if w.Ended {
-		sp.cancelWorkerRetryLocked(w.Name)
-		sp.clearUnreachableWorkerQueueLocked(w.Name)
-	}
+	sp.applyEngineFailureLocked(w, snap)
 	return nil
 }
 

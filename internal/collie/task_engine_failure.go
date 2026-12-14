@@ -180,29 +180,51 @@ func engineMutation(tx *sql.Tx, w Worker) (*ledgerMutation, error) {
 	return &ledgerMutation{tx: tx, task: task, now: time.Now().UnixMilli()}, nil
 }
 
-// Recover the same projection after a crash between ledger commit and worker flush.
-func (w *Worker) loadEngineFailure(db *sql.DB) error {
-	var msg, code string
-	err := db.QueryRow("SELECT json_extract(payload_json,'$.message'),json_extract(payload_json,'$.code') FROM task_events WHERE scope_key=?", engineTerminalKey(w.AttemptID)).Scan(&msg, &code)
+type engineFailureSnap struct {
+	found bool
+	msg   string
+	code  string
+}
+
+func readEngineFailure(db *sql.DB, attemptID string) (engineFailureSnap, error) {
+	var snap engineFailureSnap
+	err := db.QueryRow("SELECT json_extract(payload_json,'$.message'),json_extract(payload_json,'$.code') FROM task_events WHERE scope_key=?", engineTerminalKey(attemptID)).Scan(&snap.msg, &snap.code)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return snap, nil
 	}
 	if err != nil {
-		return err
+		return snap, err
 	}
-	w.LastError, w.ApprovalID = msg, ""
+	snap.found = true
+	return snap, nil
+}
+
+func (w *Worker) applyEngineFailure(snap engineFailureSnap) {
+	if !snap.found {
+		return
+	}
+	w.LastError, w.ApprovalID = snap.msg, ""
 	if !w.Ended && !w.Stopped {
 		w.Status = "error"
-		switch code {
+		switch snap.code {
 		case "open_rejected":
-			w.LaunchPending, w.Ended, w.Status, w.Note = false, true, "failed", msg
+			w.LaunchPending, w.Ended, w.Status, w.Note = false, true, "failed", snap.msg
 		case "handle_lost":
-			w.Ended, w.Status, w.Note = true, "gone", msg
+			w.Ended, w.Status, w.Note = true, "gone", snap.msg
 		case "send_rejected":
 			if w.FirstTurn == "queued" {
 				w.FirstTurn = ""
 			}
 		}
 	}
+}
+
+// Recover the same projection after a crash between ledger commit and worker flush.
+func (w *Worker) loadEngineFailure(db *sql.DB) error {
+	snap, err := readEngineFailure(db, w.AttemptID)
+	if err != nil {
+		return err
+	}
+	w.applyEngineFailure(snap)
 	return nil
 }

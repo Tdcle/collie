@@ -359,7 +359,7 @@ func (s *Server) memoryProposals(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	rows, err := s.sup.db.QueryContext(r.Context(), `SELECT proposal_id,project_id,layer,slug,base_rev,proposed_content,evidence_refs,status,author,source_task_id,source_attempt_id,coalesce(reviewer,''),coalesce(reason,''),
+	rows, err := s.sup.readDB().QueryContext(r.Context(), `SELECT proposal_id,project_id,layer,slug,base_rev,proposed_content,evidence_refs,status,author,source_task_id,source_attempt_id,coalesce(reviewer,''),coalesce(reason,''),
  coalesce((SELECT rev FROM project_memory_docs d WHERE (d.project_id,d.layer,d.slug)=(p.project_id,p.layer,p.slug)),0),c.observed_at,c.legacy
  FROM project_memory_proposals p JOIN proposal_clock c USING(proposal_id) WHERE (?1='' OR project_id=?1) AND (?2='' OR status=?2) ORDER BY project_id,c.observed_at,p.rowid`, q.Get("project_id"), q.Get("status"))
 	if err != nil {

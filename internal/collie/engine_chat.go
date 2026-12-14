@@ -235,21 +235,24 @@ func (s *Server) streamEngineChat(out http.ResponseWriter, r *http.Request, w Wo
 		return err == nil && stream.send(name, data) == nil
 	}
 	var c engineChat
+	roDB := s.sup.readDB()
+	eventsCh, unsubEvents := s.sup.ledger.subscribeEngineEvents(w.HandleID)
+	defer unsubEvents()
 	// Start at the tail. An intentional seek isn't a missing event.
-	if err := s.sup.db.QueryRow("SELECT coalesce((SELECT cursor FROM engine_events WHERE handle_id=? ORDER BY cursor DESC LIMIT 1 OFFSET 512),0)", w.HandleID).Scan(&c.cursor); err != nil {
+	if err := roDB.QueryRow("SELECT coalesce((SELECT cursor FROM engine_events WHERE handle_id=? ORDER BY cursor DESC LIMIT 1 OFFSET 512),0)", w.HandleID).Scan(&c.cursor); err != nil {
 		return
 	}
 	var ms msgSync
 	if !send("reset", map[string]any{}) {
 		return
 	}
-	every := time.NewTicker(350 * time.Millisecond)
-	defer every.Stop()
+	fallback := time.NewTicker(3 * time.Second)
+	defer fallback.Stop()
 	beat := time.Now()
 	last := ""
 	for {
 		beforeGap := c.gapAt
-		if err := c.load(s.sup.db, w); err != nil {
+		if err := c.load(roDB, w); err != nil {
 			return
 		}
 		if c.gapAt != beforeGap {
@@ -258,7 +261,7 @@ func (s *Server) streamEngineChat(out http.ResponseWriter, r *http.Request, w Wo
 			}
 			ms = msgSync{}
 		}
-		cards, err := engineCards(s.sup.db, w)
+		cards, err := engineCards(roDB, w)
 		if err != nil {
 			return
 		}
@@ -302,7 +305,7 @@ func (s *Server) streamEngineChat(out http.ResponseWriter, r *http.Request, w Wo
 			beat = time.Now()
 		}
 		var end uint64
-		if err := s.sup.db.QueryRow("SELECT coalesce(max(cursor),0) FROM engine_events WHERE handle_id=?", w.HandleID).Scan(&end); err != nil {
+		if err := roDB.QueryRow("SELECT coalesce(max(cursor),0) FROM engine_events WHERE handle_id=?", w.HandleID).Scan(&end); err != nil {
 			return
 		}
 		if c.cursor < end {
@@ -323,16 +326,18 @@ func (s *Server) streamEngineChat(out http.ResponseWriter, r *http.Request, w Wo
 		select {
 		case <-r.Context().Done():
 			return
-		case <-every.C:
+		case <-eventsCh:
+		case <-fallback.C:
 		}
 	}
 }
 
 func (sp *Super) showEngine(w Worker) string {
 	var c engineChat
+	roDB := sp.readDB()
 	for {
 		prev := c.cursor
-		if err := c.load(sp.db, w); err != nil {
+		if err := c.load(roDB, w); err != nil {
 			return err.Error()
 		}
 		if prev == c.cursor {
@@ -347,7 +352,7 @@ func (sp *Super) showEngine(w Worker) string {
 	for _, m := range c.tr.view() {
 		fmt.Fprintf(&b, "%s %s: %s\n", m.Kind, m.Name, clip(firstNonEmpty(m.Text, firstNonEmpty(m.Output, m.Input)), 2000))
 	}
-	cards, err := engineCards(sp.db, w)
+	cards, err := engineCards(roDB, w)
 	if err != nil {
 		fmt.Fprintln(&b, err)
 	}
@@ -378,7 +383,7 @@ func (s *Server) engineExternal(out http.ResponseWriter, r *http.Request, w Work
 		// The existing sidebar composer posts the option label. Its suffix binds
 		// the button to the exact request even after a redraw or epoch change.
 		if before, suffix, ok := strings.Cut(text, " [q-"); ok && strings.HasSuffix(suffix, "]") {
-			cards, err := engineCards(s.sup.db, w)
+			cards, err := engineCards(s.sup.readDB(), w)
 			if err != nil {
 				runtimeHTTPError(out, err)
 				return true
@@ -392,7 +397,7 @@ func (s *Server) engineExternal(out http.ResponseWriter, r *http.Request, w Work
 			runtimeHTTPError(out, ErrRequestVersion)
 			return true
 		}
-		cards, err := engineCards(s.sup.db, w)
+		cards, err := engineCards(s.sup.readDB(), w)
 		if err != nil {
 			runtimeHTTPError(out, err)
 			return true
