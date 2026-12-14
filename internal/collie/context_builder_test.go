@@ -49,8 +49,11 @@ func TestBuildContextBudgetAndIsolation(t *testing.T) {
 	req.Router = false
 	req.Brief = strings.Repeat("mandatory ", 1000)
 	p = BuildContext(req)
-	if len(p.Sources) != 0 || !strings.Contains(p.Text, "go test -race") || len(p.Reasons) == 0 {
-		t.Fatal(p)
+	if len(p.Sources) == 0 || !strings.Contains(p.Text, "go test -race") {
+		t.Fatalf("expected memory to be decoupled from oversized brief and still inject: %+v", p)
+	}
+	if p.Tokens > p.Budget {
+		t.Fatalf("expected total tokens (%d) <= decoupled budget (%d)", p.Tokens, p.Budget)
 	}
 	req.Brief = "original"
 	for _, b := range []ProjectBinding{{}, {Ambiguous: true, Candidates: []string{"project"}}, {ProjectID: "other"}} {
@@ -109,4 +112,110 @@ func TestMemoryEvalPercentileAndWindow(t *testing.T) {
 	assertMetric(t, r, "memory_project_hit_pct", "ok", 100)
 	r = getEval(t, f.hub, "?window=all")
 	assertMetric(t, r, "memory_budget_p95_pct", "ok", 20)
+}
+
+func TestBuildContextChineseBigramAndSectionPruning(t *testing.T) {
+	doc := func(layer, slug, content string) ProjectMemoryDoc {
+		return ProjectMemoryDoc{ProjectMemoryKey: ProjectMemoryKey{"proj", layer, slug}, Content: content, Rev: 1}
+	}
+
+	// 1. Chinese Han bigram matching scores > 0 and injects relevant decisions/conventions.
+	zhDoc := doc("decisions", "queue-design", "离线队列机制采用断连防抖与孤儿任务自动恢复策略。")
+	p := BuildContext(ContextRequest{
+		Binding:   ProjectBinding{ProjectID: "proj"},
+		Documents: []ProjectMemoryDoc{zhDoc},
+		Brief:     "修复问题",
+		Query:     "修复离线队列断连重连僵死",
+	})
+	if len(p.Sources) != 1 || p.Sources[0].Slug != "queue-design" || !strings.Contains(p.Text, "孤儿任务自动恢复") {
+		t.Fatalf("expected Chinese Han bigram match to inject queue-design, got %+v", p)
+	}
+
+	// 2. Oversized conventions doc with ## sections is pruned by section relevance instead of dropped.
+	bigFiller := strings.Repeat("无关背景描述填充内容。", 600)
+	sectioned := strings.Join([]string{
+		"# 项目约定",
+		"## 历史归档背景\n" + bigFiller,
+		"## SQLite 并发读写规范\n写库保持 MaxOpenConns=1，只读查询走独立 roDB 连接池。",
+		"## 其他长篇规范\n" + bigFiller,
+	}, "\n\n")
+	p2 := BuildContext(ContextRequest{
+		Binding:   ProjectBinding{ProjectID: "proj"},
+		Documents: []ProjectMemoryDoc{doc("conventions", "db-rules", sectioned)},
+		Brief:     "优化数据库",
+		Query:     "SQLite 并发读写连接池",
+	})
+	if len(p2.Sources) != 1 || !strings.Contains(p2.Text, "MaxOpenConns=1") {
+		t.Fatalf("expected relevant ## section to be kept after pruning, got sources=%v text=%q", p2.Sources, p2.Text)
+	}
+	if strings.Contains(p2.Text, "无关背景描述填充内容") {
+		t.Fatalf("expected irrelevant oversized ## sections to be pruned out")
+	}
+	if p2.Tokens > p2.Budget {
+		t.Fatalf("pruned packet exceeded budget: tokens=%d budget=%d", p2.Tokens, p2.Budget)
+	}
+}
+
+func TestPrepareMemoryVersionsOnlyTracksDeliveredSources(t *testing.T) {
+	_, sp := newTestServerEnv(t)
+	// Seed two docs: current/current and decisions/sqlite-rw.
+	for i, d := range []struct {
+		layer, slug, content string
+	}{
+		{"current", "current", "系统处于日常运行状态"},
+		{"decisions", "sqlite-rw", "SQLite 读写分离采用只读连接池 MaxOpenConns=4"},
+	} {
+		if _, err := sp.db.Exec(`INSERT INTO project_memory_docs(project_id,layer,slug,content,rev,content_hash) VALUES('proj',?,?,?,1,'h1')`,
+			d.layer, d.slug, d.content); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sp.db.Exec(`INSERT INTO project_memory_revisions(rev_id,project_id,layer,slug,base_rev,new_rev,before_hash,after_hash,before_content,after_content,author,reviewer,source_task_id,source_attempt_id,reason,created_at) VALUES(?,'proj',?,?,0,1,'','h1','',?,'test','test','t0','a0','seed',1)`,
+			fmt.Sprintf("rev-%d", i), d.layer, d.slug, d.content); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Turn 1: query does NOT match sqlite-rw -> only current/current is injected.
+	d1 := memoryDelivery{
+		key:     "router/p1/s1/t1",
+		session: "router/p1/s1",
+		first:   true,
+		ContextRequest: ContextRequest{
+			Router:  true,
+			Binding: ProjectBinding{ProjectID: "proj"},
+			Query:   "查看天气预报",
+		},
+	}
+	p1, err := sp.prepareMemory(d1)
+	if err != nil {
+		t.Fatalf("prepareMemory turn 1: %v", err)
+	}
+	if len(p1.Sources) != 1 || p1.Sources[0].Slug != "current" {
+		t.Fatalf("turn 1 expected only current injected, got %+v", p1.Sources)
+	}
+	if err := sp.acknowledgeMemory(d1.key, ""); err != nil {
+		t.Fatalf("ack turn 1: %v", err)
+	}
+
+	// Turn 2: query DOES match sqlite-rw -> must NOT be permanently omitted!
+	d2 := memoryDelivery{
+		key:     "router/p1/s1/t2",
+		session: "router/p1/s1",
+		first:   false,
+		ContextRequest: ContextRequest{
+			Router:  true,
+			Binding: ProjectBinding{ProjectID: "proj"},
+			Query:   "SQLite 读写分离连接池配置",
+		},
+	}
+	p2, err := sp.prepareMemory(d2)
+	if err != nil {
+		t.Fatalf("prepareMemory turn 2: %v", err)
+	}
+	if len(p2.Sources) != 1 || p2.Sources[0].Slug != "sqlite-rw" {
+		t.Fatalf("turn 2 expected sqlite-rw to be injected (not permanently omitted), got %+v", p2.Sources)
+	}
+	if !strings.Contains(p2.Text, "MaxOpenConns=4") {
+		t.Fatalf("turn 2 missing sqlite-rw content: %q", p2.Text)
+	}
 }

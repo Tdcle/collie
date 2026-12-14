@@ -62,7 +62,7 @@ func TestUniqueContextAndMandatoryConstraints(t *testing.T) {
 	}
 	req.Brief = strings.Repeat("must keep constraints ", 400)
 	got = BuildContext(req)
-	if len(got.Reasons) == 0 || got.Tokens <= got.Budget || !strings.Contains(got.Text, "Permission ceiling") || !strings.Contains(got.Text, "go test -race") {
+	if got.Tokens > got.Budget || len(got.Sources) == 0 || !strings.Contains(got.Text, "Permission ceiling") || !strings.Contains(got.Text, "go test -race") || !strings.Contains(got.Text, "facts") {
 		t.Fatal(got)
 	}
 }

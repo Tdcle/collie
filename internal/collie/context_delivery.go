@@ -165,8 +165,11 @@ func (sp *Super) prepareMemory(d memoryDelivery) (ContextPacket, error) {
 	p := BuildContext(d.ContextRequest)
 	p.ProjectIntent = d.projectIntent || d.Binding.ProjectID != "" || d.Router && d.Binding.Ambiguous
 	versions := map[string]int64{}
-	for _, doc := range d.Documents {
-		versions[doc.Layer+"/"+doc.Slug] = doc.Rev
+	for k, v := range d.Previous {
+		versions[k] = v
+	}
+	for _, src := range p.Sources {
+		versions[src.Layer+"/"+src.Slug] = src.Rev
 	}
 	ver, _ := json.Marshal(versions)
 	data, _ := json.Marshal(p)

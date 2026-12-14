@@ -47,11 +47,29 @@ type acpSession struct {
 		CurrentModelID  string
 		AvailableModels []struct {
 			ModelID string `json:"modelId"`
+			Name    string `json:"name,omitempty"`
 		}
 	}
 	Modes struct {
 		CurrentModeID string
 	}
+}
+
+func (s *acpSession) availableModelOpts() []ModelOpt {
+	if s == nil || len(s.Models.AvailableModels) == 0 {
+		return nil
+	}
+	out := make([]ModelOpt, 0, len(s.Models.AvailableModels))
+	seen := make(map[string]bool, len(s.Models.AvailableModels))
+	for _, m := range s.Models.AvailableModels {
+		id := strings.TrimSpace(m.ModelID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, ModelOpt{ID: id, Label: strings.TrimSpace(m.Name)})
+	}
+	return out
 }
 
 func (s *acpSession) hasConfigOption(category string) bool {
@@ -250,6 +268,9 @@ func (d *AgyAcpDriver) Open(ctx context.Context, s OpenSpec) (SessionRef, error)
 	var remote *engineRPCError
 	if method == "session/resume" && errors.As(err, &remote) && remote.Code == -32601 && (init.AgentCapabilities.LoadSession || init.AgentCapabilities.LegacyLoad || init.AgentCapabilities.SessionCapabilities.Load != nil || init.AgentCapabilities.LegacySessions.Load != nil) {
 		err = r.call(ctx, "session/load", p, &session)
+	}
+	if err == nil && len(session.Models.AvailableModels) > 0 {
+		cacheLiveACPModels("", &session)
 	}
 	id := firstNonEmpty(session.SessionID, s.ThreadID)
 	var run RunInfo

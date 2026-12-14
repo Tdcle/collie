@@ -3,6 +3,8 @@ package collie
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -93,6 +95,7 @@ func TestCanonicalModelEffortResolverAndPreflight(t *testing.T) {
 	var sess acpSession
 	sess.Models.AvailableModels = []struct {
 		ModelID string `json:"modelId"`
+		Name    string `json:"name,omitempty"`
 	}{
 		{ModelID: "gemini-3-pro-low"},
 		{ModelID: "gemini-3-pro-medium"},
@@ -204,5 +207,65 @@ func TestFailedModelProbeWithDataWarmsPreflightCache(t *testing.T) {
 	msg, _ := second["error"].(string)
 	if !strings.Contains(msg, "gemini-4-neon-medium") || probes.Load() != 1 {
 		t.Fatalf("warm preflight should synchronously reject and list models: %q (probes=%d)", msg, probes.Load())
+	}
+}
+
+func TestAgyScopeFallbackEmptyCacheGuardAndACPBackfill(t *testing.T) {
+	home := t.TempDir()
+	srv := &Server{home: home}
+
+	// 1. Without any credential files, scopeFor("agy") must fall back to a non-empty local key.
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("ANTIGRAVITY_API_KEY", "")
+	s0 := srv.scopeFor("agy")
+	if s0.Account == "" {
+		t.Fatalf("expected non-empty fallback account key for agy")
+	}
+
+	// 2. Adding ~/.gemini/antigravity-cli credentials changes the agy scope key.
+	cliDir := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(cliDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cliDir, "auth.json"), []byte(`{"token":"abc"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s1 := srv.scopeFor("agy")
+	if s1.Account == "" || s1.Account == s0.Account {
+		t.Fatalf("expected antigravity-cli auth.json to produce distinct account key: s0=%q s1=%q", s0.Account, s1.Account)
+	}
+
+	// 3. Empty Models list must NEVER be written into s.modelCache.
+	srv.cacheMachineModels("hub\x00agy", &ModelInfo{Kind: "agy", Models: nil})
+	srv.cacheMachineModels("hub\x00agy", &ModelInfo{Kind: "agy", Models: []ModelOpt{}})
+	srv.modelCacheMu.Lock()
+	_, exists := srv.modelCache["hub\x00agy"]
+	srv.modelCacheMu.Unlock()
+	if exists {
+		t.Fatalf("empty Models list must not be written into s.modelCache")
+	}
+
+	// 4. Live ACP session AvailableModels backfills both s.modelCache and local probeModels cache.
+	var sess acpSession
+	sess.Models.CurrentModelID = "gemini-4-neon-medium"
+	sess.Models.AvailableModels = []struct {
+		ModelID string `json:"modelId"`
+		Name    string `json:"name,omitempty"`
+	}{
+		{ModelID: "gemini-4-neon-medium", Name: "Gemini 4 Neon (Medium)"},
+		{ModelID: "gemini-4-neon-high", Name: "Gemini 4 Neon (High)"},
+	}
+	srv.backfillACPModels("hub", &sess)
+
+	// machineModels should hit s.modelCache without invoking any subprocess.
+	got, err := srv.machineModels(context.Background(), "hub", "agy", false)
+	if err != nil || got == nil || len(got.Models) != 2 {
+		t.Fatalf("expected machineModels cache hit from ACP backfill, got=%+v err=%v", got, err)
+	}
+	// probeModels should also hit global modelCache for this scope.
+	probed := srv.probeModels(context.Background(), "agy", false)
+	if probed == nil || len(probed.Models) != 2 || probed.Default != "gemini-4-neon-medium" {
+		t.Fatalf("expected probeModels cache hit from ACP backfill, got=%+v", probed)
 	}
 }

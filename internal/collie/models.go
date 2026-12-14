@@ -150,12 +150,45 @@ func (s *Server) probeModels(parent context.Context, kind string, refresh bool) 
 				delete(modelCache.m, k)
 			}
 		}
-		if scope.Account != "" {
+		if scope.Account != "" && len(info.Models) > 0 {
 			modelCache.m[key] = mk
 		}
 		modelCache.Unlock()
 	}
 	return mk.info
+}
+
+// cacheLiveACPModels backfills the local agy model cache from a live ACP
+// session's AvailableModels list so subsequent probes/preflights hit cache
+// immediately without spawning a subprocess.
+func cacheLiveACPModels(home string, sess *acpSession) {
+	if sess == nil {
+		return
+	}
+	models := sess.availableModelOpts()
+	if len(models) == 0 {
+		return
+	}
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	if home == "" {
+		return
+	}
+	srv := &Server{home: home}
+	scope := srv.scopeFor("agy")
+	key := scope.key(home)
+	info := &ModelInfo{
+		Scope:    &scope,
+		ProbedAt: time.Now().UnixMilli(),
+		Kind:     "agy",
+		Models:   models,
+		Efforts:  []string{},
+		Default:  sess.Models.CurrentModelID,
+	}
+	modelCache.Lock()
+	modelCache.m[key] = modelMark{at: time.Now(), info: info}
+	modelCache.Unlock()
 }
 
 // claudeSettings is the part of Claude Code's settings.json that matters here.

@@ -42,14 +42,32 @@ func (s *Server) scopeFor(kind string) driverScope {
 	case "pi":
 		files = []string{filepath.Join(piAgentDir(s.home), "auth.json")}
 	case "agy":
-		files = []string{filepath.Join(s.home, ".gemini", "oauth_creds.json")}
-		env = []string{"GEMINI_API_KEY", "GOOGLE_API_KEY"}
+		cliDir := filepath.Join(s.home, ".gemini", "antigravity-cli")
+		files = []string{
+			filepath.Join(cliDir, "oauth_creds.json"),
+			filepath.Join(cliDir, "auth.json"),
+			filepath.Join(cliDir, "credentials.json"),
+			filepath.Join(cliDir, "settings.json"),
+			filepath.Join(cliDir, "config.json"),
+			filepath.Join(s.home, ".gemini", "oauth_creds.json"),
+		}
+		env = []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTIGRAVITY_API_KEY"}
 	}
 	mac := hmac.New(sha256.New, probeSalt)
 	known := false
 	for _, p := range files {
 		if data, e := os.ReadFile(p); e == nil && len(data) > 0 {
 			mac.Write(data)
+			known = true
+		}
+	}
+	if kind == "agy" && !known {
+		cliDir := filepath.Join(s.home, ".gemini", "antigravity-cli")
+		if entries, e := os.ReadDir(cliDir); e == nil && len(entries) > 0 {
+			mac.Write([]byte("dir:" + cliDir))
+			for _, ent := range entries {
+				mac.Write([]byte(ent.Name()))
+			}
 			known = true
 		}
 	}
@@ -62,6 +80,11 @@ func (s *Server) scopeFor(kind string) driverScope {
 	account := ""
 	if known {
 		account = hex.EncodeToString(mac.Sum(nil)[:12])
+	} else {
+		// Fall back to a deterministic local-machine key so probing does not
+		// permanently bypass the model cache when credentials live in an OS keychain.
+		mac.Write([]byte("local-default:" + kind + ":" + s.home))
+		account = "local-" + hex.EncodeToString(mac.Sum(nil)[:8])
 	}
 	driver := kind + ":" + firstNonEmpty(engineDriverName(kind), "native") + ":v1"
 	if st, e := os.Stat(findBin(kind, s.home)); e == nil {
@@ -253,7 +276,7 @@ func (s *Server) machineModels(ctx context.Context, machineID, kind string, refr
 }
 
 func (s *Server) cacheMachineModels(key string, info *ModelInfo) {
-	if info == nil {
+	if info == nil || len(info.Models) == 0 {
 		return
 	}
 	s.modelCacheMu.Lock()
@@ -267,6 +290,27 @@ func (s *Server) cacheMachineModels(key string, info *ModelInfo) {
 	}
 	s.modelCache[key] = modelMark{at: time.Now(), info: info}
 	s.modelCacheMu.Unlock()
+}
+
+// backfillACPModels populates both the machine model cache and the local probe
+// cache when a live ACP session (e.g. RouterEngine or worker acpSession) reports
+// its AvailableModels.
+func (s *Server) backfillACPModels(machineID string, sess *acpSession) {
+	if sess == nil {
+		return
+	}
+	models := sess.availableModelOpts()
+	if len(models) == 0 {
+		return
+	}
+	info := &ModelInfo{Kind: "agy", Models: models, Efforts: []string{}, ProbedAt: time.Now().UnixMilli()}
+	if s != nil {
+		key := firstNonEmpty(machineID, "hub") + "\x00agy"
+		s.cacheMachineModels(key, info)
+		if machineID == "" || machineID == "hub" || (s.fleet != nil && func() bool { m, e := s.fleet.machine(machineID); return e == nil && m.Local }()) {
+			cacheLiveACPModels(s.home, sess)
+		}
+	}
 }
 
 // cacheAvailableModelsFromOpenError captures ACP's available-model diagnostic

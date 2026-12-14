@@ -5,11 +5,11 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 )
 
 const workerContextBudget = 1600
+const workerMemoryBudget = 1400
 const routerContextBudget = 2400
 
 type ContextSource struct {
@@ -158,20 +158,42 @@ func BuildContext(req ContextRequest) ContextPacket {
 		}
 	}
 	base := ""
+	contractText := ""
 	if !req.Router && (req.Previous == nil || req.Brief != "") {
 		base = req.Brief
-		p.Text = contractContext(req.Contract, base)
+		contractText = contractContext(req.Contract, base)
 	}
-	cost := func(extra string) int { return contextTokens(base + p.Text + extra) }
-	if cost("") >= p.Budget {
-		p.Reasons = []string{fmt.Sprintf("mandatory brief %d + contract %d tokens, budget %d", contextTokens(base), contextTokens(p.Text), p.Budget)}
-		// An oversized mandatory contract is delivered intact. No memory is added.
-		p.Bytes = len(base + p.Text)
-		p.Tokens = cost("")
-		p.AddedBytes, p.AddedTokens = len(p.Text), contextTokens(p.Text)
-		return p
+	memBudget := workerMemoryBudget
+	if req.Router {
+		memBudget = routerContextBudget
+	} else {
+		p.Budget = contextTokens(base+contractText) + memBudget
+		p.Reasons = nil
 	}
-	terms := strings.FieldsFunc(strings.ToLower(req.Query), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) })
+	memText := ""
+	memCost := func(extra string) int { return contextTokens(memText + extra) }
+
+	queryTerms := searchTerms(req.Query, false)
+	queryLower := strings.ToLower(req.Query)
+	scoreText := func(slug, body string) int {
+		score := 0
+		slugLower := strings.ToLower(slug)
+		bodyLower := strings.ToLower(body)
+		slugTerms := searchTerms(slug, true)
+		bodyTerms := searchTerms(body, true)
+		for term := range queryTerms {
+			if slug != "" && (slugTerms[term] || strings.Contains(slugLower, term)) {
+				score += 3
+			} else if bodyTerms[term] || strings.Contains(bodyLower, term) {
+				score++
+			}
+		}
+		if slugLower != "" && strings.Contains(queryLower, slugLower) {
+			score += 5
+		}
+		return score
+	}
+
 	type candidate struct {
 		doc             ProjectMemoryDoc
 		priority, score int
@@ -185,18 +207,7 @@ func BuildContext(req ContextRequest) ContextPacket {
 		if d.Layer == "archive" || (req.Previous != nil && req.Previous[d.Layer+"/"+d.Slug] == d.Rev) {
 			continue
 		}
-		score := 0
-		slug, body := strings.ToLower(d.Slug), strings.ToLower(d.Content)
-		for _, term := range terms {
-			if strings.Contains(slug, term) {
-				score += 3
-			} else if strings.Contains(body, term) {
-				score++
-			}
-		}
-		if strings.Contains(strings.ToLower(req.Query), slug) {
-			score += 5
-		}
+		score := scoreText(d.Slug, d.Content)
 		priority := 0
 		content := strings.TrimSpace(d.Content)
 		switch d.Layer {
@@ -254,21 +265,29 @@ func BuildContext(req ContextRequest) ContextPacket {
 			header = intro + header
 		}
 		body := item.body
-		if cost(header+body) > p.Budget {
+		if memCost(header+body) > memBudget {
 			p.Reasons = append(p.Reasons, "budget: "+d.Layer+"/"+d.Slug)
-			// Only current state gets an excerpt. A partial convention or decision
-			// could omit a critical exception; skip it as an indivisible document.
-			if item.priority != 0 {
+			switch item.priority {
+			case 0:
+				runes := []rune(body)
+				n := sort.Search(len(runes), func(i int) bool { return memCost(header+string(runes[:i+1])+"…") > memBudget })
+				if n == 0 {
+					continue
+				}
+				body = string(runes[:n]) + "…"
+			case 1:
+				pruned, ok := pruneMarkdownSections(body, queryTerms, func(cand string) bool {
+					return memCost(header+cand) <= memBudget
+				})
+				if !ok {
+					continue
+				}
+				body = pruned
+			default:
 				continue
 			}
-			runes := []rune(body)
-			n := sort.Search(len(runes), func(i int) bool { return cost(header+string(runes[:i+1])+"…") > p.Budget })
-			if n == 0 {
-				continue
-			}
-			body = string(runes[:n]) + "…"
 		}
-		p.Text += header + body
+		memText += header + body
 		p.Sources = append(p.Sources, ContextSource{d.ProjectID, d.Layer, d.Slug, d.Rev})
 		if req.ReviewOfTaskID != "" {
 			continue
@@ -283,18 +302,118 @@ func BuildContext(req ContextRequest) ContextPacket {
 		}
 	}
 	for _, ref := range refs {
-		if cost(ref) <= p.Budget {
-			p.Text += ref
+		if memCost(ref) <= memBudget {
+			memText += ref
 		} else {
 			p.Reasons = append(p.Reasons, "budget: evidence")
 		}
 	}
+	p.Text = contractText + memText
 	if p.Text != "" {
 		p.AddedBytes, p.AddedTokens = len(p.Text), contextTokens(p.Text)
 		p.Bytes = len(base + p.Text)
-		p.Tokens = cost("")
+		p.Tokens = contextTokens(base + p.Text)
 	}
 	return p
+}
+
+// pruneMarkdownSections splits a conventions/decisions document by level-2
+// markdown headings (## ), scores each section against queryTerms, and selects
+// the highest-scoring sections that fit within fits(). Returns ("", false) when
+// the document has no ## headings or no section fits.
+func pruneMarkdownSections(body string, queryTerms map[string]bool, fits func(string) bool) (string, bool) {
+	lines := strings.Split(body, "\n")
+	type mdSection struct {
+		idx   int
+		text  string
+		score int
+	}
+	var preambleLines []string
+	var sections []mdSection
+	var cur []string
+	inSection := false
+	flush := func() {
+		if inSection && len(cur) > 0 {
+			secText := strings.TrimSpace(strings.Join(cur, "\n"))
+			if secText != "" {
+				sections = append(sections, mdSection{idx: len(sections), text: secText})
+			}
+		}
+		cur = nil
+	}
+	for _, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "## ") {
+			flush()
+			inSection = true
+			cur = []string{line}
+			continue
+		}
+		if inSection {
+			cur = append(cur, line)
+		} else {
+			preambleLines = append(preambleLines, line)
+		}
+	}
+	flush()
+	if len(sections) == 0 {
+		return "", false
+	}
+	for i := range sections {
+		secTerms := searchTerms(sections[i].text, true)
+		secLower := strings.ToLower(sections[i].text)
+		s := 0
+		for term := range queryTerms {
+			if secTerms[term] || strings.Contains(secLower, term) {
+				s++
+			}
+		}
+		sections[i].score = s
+	}
+	ranked := append([]mdSection(nil), sections...)
+	sort.SliceStable(ranked, func(i, j int) bool {
+		if ranked[i].score != ranked[j].score {
+			return ranked[i].score > ranked[j].score
+		}
+		return ranked[i].idx < ranked[j].idx
+	})
+	preamble := strings.TrimSpace(strings.Join(preambleLines, "\n"))
+	const prunedNote = "\n…(部分章节已按相关性裁剪)"
+	selected := make([]mdSection, 0, len(ranked))
+	build := func(sel []mdSection, withPreamble bool) string {
+		ordered := append([]mdSection(nil), sel...)
+		sort.Slice(ordered, func(i, j int) bool { return ordered[i].idx < ordered[j].idx })
+		var parts []string
+		if withPreamble && preamble != "" {
+			parts = append(parts, preamble)
+		}
+		for _, s := range ordered {
+			parts = append(parts, s.text)
+		}
+		out := strings.Join(parts, "\n\n")
+		if len(ordered) < len(sections) {
+			out += prunedNote
+		}
+		return out
+	}
+	usePreamble := preamble != ""
+	for _, sec := range ranked {
+		if len(queryTerms) > 0 && sec.score == 0 && len(selected) > 0 {
+			break
+		}
+		cand := append(append([]mdSection(nil), selected...), sec)
+		if fits(build(cand, usePreamble)) {
+			selected = cand
+			continue
+		}
+		if usePreamble && len(selected) == 0 && fits(build(cand, false)) {
+			usePreamble = false
+			selected = cand
+		}
+	}
+	if len(selected) == 0 {
+		return "", false
+	}
+	return build(selected, usePreamble), true
 }
 
 // Project only the artifact field from the latest effective submission. Summary,
