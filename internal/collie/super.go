@@ -617,6 +617,17 @@ func (sp *Super) Run(ctx context.Context) {
 	sp.mu.Unlock()
 	drained := make(chan struct{})
 	go func() { defer close(drained); sp.runEnginePolls(ctx, wake) }()
+	// Capture only restart tasks that were already persisted when this Hub
+	// entered its initialized run state. Tasks registered later belong to the
+	// next Hub restart.
+	restartIDs := sp.pendingRestartTimerIDs()
+	if len(restartIDs) > 0 {
+		time.AfterFunc(2*time.Second, func() {
+			if ctx.Err() == nil {
+				sp.fireRestartTimers(restartIDs)
+			}
+		})
+	}
 	tick := time.NewTicker(1500 * time.Millisecond)
 	defer tick.Stop()
 	save := time.NewTicker(2 * time.Second)
@@ -642,6 +653,66 @@ func (sp *Super) Run(ctx context.Context) {
 				defer cancel()
 				sp.tick(turn)
 			}()
+		}
+	}
+}
+
+func (sp *Super) pendingRestartTimerIDs() []string {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	var ids []string
+	for _, t := range sp.st.Timers {
+		if t.Enabled && strings.TrimSpace(t.Spec) == "on-restart" {
+			ids = append(ids, t.ID)
+		}
+	}
+	return ids
+}
+
+// fireRestartTimers consumes captured startup tasks and creates their queued
+// triggers in the same SQLite transaction. Re-running this method is safe:
+// consumed timer IDs are no longer present.
+func (sp *Super) fireRestartTimers(ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	wanted := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		wanted[id] = true
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	kept := sp.st.Timers[:0]
+	fired := false
+	for _, t := range sp.st.Timers {
+		if wanted[t.ID] && t.Enabled && strings.TrimSpace(t.Spec) == "on-restart" {
+			sp.ingestLocked("timer", t.Thread, t.ID, t.Text, "", t.Target, t.ID)
+			sp.deletedTimers = append(sp.deletedTimers, t.ID)
+			fired = true
+			continue
+		}
+		kept = append(kept, t)
+	}
+	if !fired {
+		return
+	}
+	sp.st.Timers = kept
+	sp.changed()
+	if err := sp.saveLocked(); err != nil {
+		log.Printf("consume restart timers: %v", err)
+	}
+}
+
+// collectDueTimersLocked queues all expired scheduled timers. Run calls it on
+// its 1.5-second scheduler tick, including for second-level one-shots.
+func (sp *Super) collectDueTimersLocked(now time.Time) {
+	for _, t := range sp.st.Timers {
+		if t.Enabled && strings.TrimSpace(t.Spec) != "on-restart" && !t.NextRun.After(now) {
+			at := now
+			t.LastRun = &at
+			t.advance(now)
+			sp.markTimerDirtyLocked(t.ID)
+			sp.ingestLocked("timer", t.Thread, t.ID, t.Text, "", t.Target, t.ID)
 		}
 	}
 }
@@ -781,15 +852,7 @@ func (sp *Super) tick(parent context.Context) {
 	sp.mu.Lock()
 	routerLaunching := sp.routerLaunching
 	// 1. Timers → triggers.
-	for _, t := range sp.st.Timers {
-		if t.Enabled && !t.NextRun.After(now) {
-			at := now
-			t.LastRun = &at
-			t.advance(now)
-			sp.markTimerDirtyLocked(t.ID)
-			sp.ingestLocked("timer", t.Thread, t.ID, t.Text, "", t.Target, t.ID)
-		}
-	}
+	sp.collectDueTimersLocked(now)
 	if err := sp.projectOutboxLocked(); err != nil {
 		log.Printf("task outbox: %v", err)
 	}

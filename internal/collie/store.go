@@ -398,16 +398,28 @@ func (st *State) policyFor(source string) Policy {
 // parseSpec returns the first run time for a timer spec.
 func parseSpec(spec string, now time.Time) (time.Time, error) {
 	f := strings.Fields(strings.TrimSpace(spec))
+	if len(f) == 1 && f[0] == "on-restart" {
+		return time.Time{}, nil
+	}
 	if len(f) < 2 {
 		return time.Time{}, fmt.Errorf("spec must be 'in 30m', 'every 2h', 'daily 09:00', 'weekdays 09:00', 'weekly mon,thu 09:00' or 'at 2026-11-18 09:00'")
 	}
 	switch f[0] {
 	case "in", "every":
 		d, err := time.ParseDuration(f[1])
-		if err != nil || d < time.Minute {
-			return time.Time{}, fmt.Errorf("duration must be ≥1m, like 30m or 2h")
+		min := time.Minute
+		if f[0] == "in" {
+			min = 5 * time.Second
+		}
+		if err != nil || d < min {
+			if f[0] == "in" {
+				return time.Time{}, fmt.Errorf("one-shot duration must be ≥5s, like 10s or 30m")
+			}
+			return time.Time{}, fmt.Errorf("recurring duration must be ≥1m, like 30m or 2h")
 		}
 		return now.Add(d), nil
+	case "on-restart":
+		return time.Time{}, nil
 	case "daily", "weekdays", "weekly":
 		days, clock, err := clockSpec(f)
 		if err != nil {

@@ -1504,6 +1504,13 @@ func (s *Server) superAddTimer(w http.ResponseWriter, r *http.Request) {
 	sp.st.Timers = append(sp.st.Timers, t)
 	created := *t
 	sp.changed()
+	if err := sp.saveLocked(); err != nil {
+		sp.st.Timers = sp.st.Timers[:len(sp.st.Timers)-1]
+		sp.changed()
+		sp.mu.Unlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "could not save timer"})
+		return
+	}
 	sp.mu.Unlock()
 	writeJSON(w, 200, created)
 }

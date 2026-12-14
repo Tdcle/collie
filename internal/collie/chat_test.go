@@ -124,6 +124,17 @@ func TestTimerSpecs(t *testing.T) {
 	if n, _ := parseSpec("every 30m", now); n.Sub(now) != 30*time.Minute {
 		t.Fatalf("every = %v", n)
 	}
+	for _, spec := range []string{"in 5s", "in 10s", "in 30s"} {
+		if n, err := parseSpec(spec, now); err != nil || n.Sub(now) < 5*time.Second {
+			t.Fatalf("%s should be accepted: next=%v err=%v", spec, n, err)
+		}
+	}
+	if _, err := parseSpec("in 4s", now); err == nil {
+		t.Fatal("in 4s should be rejected")
+	}
+	if _, err := parseSpec("every 30s", now); err == nil {
+		t.Fatal("every 30s should be rejected")
+	}
 	tm := &Timer{Spec: "in 5m", NextRun: now, Enabled: true}
 	tm.advance(now)
 	if tm.Enabled {
@@ -131,6 +142,26 @@ func TestTimerSpecs(t *testing.T) {
 	}
 	if _, err := parseSpec("every 10s", now); err == nil {
 		t.Fatal("sub-minute intervals should be rejected")
+	}
+}
+
+func TestSecondLevelTimerFiresOnSchedulerTick(t *testing.T) {
+	now := time.Now()
+	next, err := parseSpec("in 5s", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := &Super{st: defaultState(t.TempDir())}
+	tm := &Timer{ID: "m1", Spec: "in 5s", Thread: mainThread, Text: "wake", NextRun: next, Enabled: true}
+	sp.st.Timers = []*Timer{tm}
+	sp.mu.Lock()
+	sp.collectDueTimersLocked(next.Add(1500 * time.Millisecond))
+	sp.mu.Unlock()
+	if tm.Enabled || tm.LastRun == nil || !tm.LastRun.Equal(next.Add(1500*time.Millisecond)) {
+		t.Fatalf("second timer did not fire on next scheduler tick: %+v", tm)
+	}
+	if len(sp.st.Triggers) != 1 || sp.st.Triggers[0].Text != "wake" {
+		t.Fatalf("missing queued timer trigger: %+v", sp.st.Triggers)
 	}
 }
 

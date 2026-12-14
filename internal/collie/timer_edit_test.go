@@ -123,3 +123,48 @@ func TestTimerEditAPI(t *testing.T) {
 		t.Fatal("scheduler picked up an edit after persistence failed")
 	}
 }
+
+func TestOnRestartTimerIsConsumedOnceAfterStartup(t *testing.T) {
+	dir := t.TempDir()
+	db, err := openDB(filepath.Join(dir, "herd.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	sp := &Super{st: defaultState(dir), db: db}
+	srv := &Server{sup: sp, token: "test-token", node: true}
+	mux := http.NewServeMux()
+	srv.superRoutes(mux)
+	r := httptest.NewRequest("POST", "/api/super/timers", strings.NewReader(`{"spec":"on-restart","text":"resume after deploy","thread":"chat:main","target":""}`))
+	r.Header.Set("Authorization", "Bearer test-token")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("register on-restart: %d %s", w.Code, w.Body.String())
+	}
+	if len(sp.st.Triggers) != 0 {
+		t.Fatal("registration triggered immediately")
+	}
+	if err := sp.flush(); err != nil {
+		t.Fatal(err)
+	}
+	ids := sp.pendingRestartTimerIDs()
+	if len(ids) != 1 {
+		t.Fatalf("startup did not find persisted task: %v", ids)
+	}
+	sp.fireRestartTimers(ids)
+	if len(sp.st.Triggers) != 1 || sp.st.Triggers[0].Text != "resume after deploy" || len(sp.st.Timers) != 0 {
+		t.Fatalf("startup did not enqueue and consume task: triggers=%+v timers=%+v", sp.st.Triggers, sp.st.Timers)
+	}
+	sp.fireRestartTimers(ids) // duplicate callback / later startup pass
+	if len(sp.st.Triggers) != 1 {
+		t.Fatalf("restart task fired more than once: %+v", sp.st.Triggers)
+	}
+	loaded, err := loadState(db, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.Triggers) != 1 || len(loaded.Timers) != 0 {
+		t.Fatalf("trigger and consumption were not persisted together: triggers=%d timers=%d", len(loaded.Triggers), len(loaded.Timers))
+	}
+}

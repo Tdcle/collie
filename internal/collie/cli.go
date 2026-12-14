@@ -754,7 +754,11 @@ func cliTimer(args []string) error {
 		for _, t := range r.Timers {
 			state := "off"
 			if t.Enabled {
-				state = "next " + t.NextRun.Format("01-02 15:04")
+				if strings.TrimSpace(t.Spec) == "on-restart" {
+					state = "next Hub restart"
+				} else {
+					state = "next " + t.NextRun.Format("01-02 15:04:05")
+				}
 			}
 			fmt.Printf("%-5s %-18s %-18s → %s  %s\n", t.ID, t.Spec, state, orStr(t.Target, "router"), clip(t.Text, 70))
 		}
@@ -770,13 +774,28 @@ func cliTimer(args []string) error {
 		return err
 	case "add":
 		fs := flag.NewFlagSet("timer add", flag.ExitOnError)
+		fs.Usage = func() {
+			fmt.Fprintln(fs.Output(), "Usage: collie timer add [--thread T] [--to worker] [--on-restart \"self-contained text\"] \"in 10s | every 2h | daily 09:00 | weekdays 09:00 | weekly mon,thu 09:00 | at 2026-11-18 09:00\" <text>")
+			fmt.Fprintln(fs.Output(), "  in duration: one-shot, minimum 5s; every duration: recurring, minimum 1m")
+			fmt.Fprintln(fs.Output(), "  --on-restart: queue text after the next Hub startup has initialized")
+			fs.PrintDefaults()
+		}
 		thread := fs.String("thread", mainThread, "thread the timer fires into")
 		to := fs.String("to", "", "worker to wake (default: router)")
+		onRestart := fs.String("on-restart", "", "wake after the next Hub startup completes (text)")
 		fs.Parse(args[1:])
-		if fs.NArg() < 2 {
-			return fmt.Errorf(`usage: collie timer add [--thread T] [--to worker] "<every 2h | daily 09:00 | weekdays 09:00 | weekly mon,thu 09:00 | in 30m | at 2026-11-18 09:00>" <text>`)
+		spec, text := "", ""
+		if *onRestart != "" {
+			if fs.NArg() > 0 {
+				return fmt.Errorf(`use either --on-restart "text" or a time spec followed by text`)
+			}
+			spec, text = "on-restart", strings.TrimSpace(*onRestart)
+		} else if fs.NArg() >= 2 {
+			spec, text = fs.Arg(0), strings.Join(fs.Args()[1:], " ")
+		} else {
+			return fmt.Errorf("usage: collie timer add [--thread T] [--to worker] [--on-restart \"self-contained text\"] \"in 10s | every 2h | daily 09:00 | weekdays 09:00 | weekly mon,thu 09:00 | at 2026-11-18 09:00\" <text>")
 		}
-		b, err := cliCall("POST", "/api/super/timers", map[string]any{"spec": fs.Arg(0), "text": strings.Join(fs.Args()[1:], " "), "thread": *thread, "target": *to, "owner": by()})
+		b, err := cliCall("POST", "/api/super/timers", map[string]any{"spec": spec, "text": text, "thread": *thread, "target": *to, "owner": by()})
 		if err == nil {
 			printResult(b)
 		}
@@ -947,8 +966,8 @@ tidies memory/. Its journal is in dreams/.
 - ` + "`{{BIN}} show ID`" + ` — expand any id (trigger t12, thread github:org/repo#4, worker name, or sidebar session id from ` + "`sessions:`" + ` — includes recent reply & terminal output across any connected computer).
   Results contain further ids: follow them hop by hop to recall older context.
 - ` + "`{{BIN}} exec [--machine M] [--cwd DIR] [--timeout SEC] \"command\"`" + ` — run a bounded shell command on a connected computer **only** when every coding agent CLI on that computer fails to start or is out of quota (e.g. to upgrade/repair a broken CLI itself or check why agents won't launch). Delegate normal coding and investigation tasks via ` + "`spawn`" + `.
-- ` + "`{{BIN}} timer add \"every 2h|daily 09:00|weekdays 09:00|weekly mon,thu 09:00|in 30m|at 2026-11-18 09:00\" \"self-contained text\" [--to WORKER]`" + `
-  schedules a future event (follow-ups, recurring checks) whose text is self-contained and executable standalone in a fresh session; ` + "`timer ls`" + `, ` + "`timer rm ID`" + `.
+- ` + "`{{BIN}} timer add \"in 10s|every 2h|daily 09:00|weekdays 09:00|weekly mon,thu 09:00|at 2026-11-18 09:00\" \"self-contained text\" [--thread T] [--to WORKER]`" + ` or ` + "`{{BIN}} timer add --on-restart \"self-contained text\" [--thread T] [--to WORKER]`" + `
+  schedules a future event (one-shot ` + "`in`" + ` supports ≥5s; recurring ` + "`every`" + ` supports ≥1m), or wakes after the next initialized Hub startup; ` + "`timer ls`" + ` and ` + "`timer rm ID`" + ` manage timers.
 
 ## Events
 - ` + "`candidate`" + ` events (unsolicited webhooks) are yours to act on when a rule in
