@@ -4,9 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
+	"log"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -116,7 +119,48 @@ func openDB(path string) (*sql.DB, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := ensureIncrementalAutoVacuum(db, path); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return db, nil
+}
+
+func sqliteAutoVacuumMode(mode int) string {
+	switch mode {
+	case 0:
+		return "NONE"
+	case 1:
+		return "FULL"
+	case 2:
+		return "INCREMENTAL"
+	default:
+		return fmt.Sprintf("UNKNOWN(%d)", mode)
+	}
+}
+
+func ensureIncrementalAutoVacuum(db *sql.DB, path string) error {
+	if isMemorySQLitePath(path) {
+		return nil
+	}
+	var before int
+	if err := db.QueryRow("PRAGMA auto_vacuum").Scan(&before); err != nil {
+		return err
+	}
+	if before == 2 {
+		return nil
+	}
+	start := time.Now()
+	if _, err := db.Exec("PRAGMA auto_vacuum=INCREMENTAL; VACUUM;"); err != nil {
+		return err
+	}
+	var after int
+	if err := db.QueryRow("PRAGMA auto_vacuum").Scan(&after); err != nil {
+		return err
+	}
+	log.Printf("sqlite auto_vacuum migrated: path=%s before=%d(%s) after=%d(%s) elapsed=%s",
+		path, before, sqliteAutoVacuumMode(before), after, sqliteAutoVacuumMode(after), time.Since(start).Round(time.Millisecond))
+	return nil
 }
 
 func isMemorySQLitePath(path string) bool {

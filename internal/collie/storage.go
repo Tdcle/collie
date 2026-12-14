@@ -146,12 +146,32 @@ SELECT e.rowid, e.event FROM eligible t JOIN task_attempts a USING(task_id)
  ORDER BY e.rowid LIMIT ?2`
 
 type retentionPlan struct {
-	Rows          int    `json:"rows"`
-	Bytes         int    `json:"estimated_payload_bytes"`
-	Digest        string `json:"digest,omitempty"`
-	Applied       bool   `json:"applied"`
-	DeletedDeltas int    `json:"deleted_deltas,omitempty"`
-	CompactedRows int    `json:"compacted_rows,omitempty"`
+	Rows              int    `json:"rows"`
+	Bytes             int    `json:"estimated_payload_bytes"`
+	Digest            string `json:"digest,omitempty"`
+	Applied           bool   `json:"applied"`
+	DeletedDeltas     int    `json:"deleted_deltas,omitempty"`
+	CompactedRows     int    `json:"compacted_rows,omitempty"`
+	AutoVacuum        int    `json:"auto_vacuum"`
+	AutoVacuumMode    string `json:"auto_vacuum_mode"`
+	AutoVacuumWarning string `json:"auto_vacuum_warning,omitempty"`
+}
+
+func populateAutoVacuumInfo(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, plan *retentionPlan) {
+	if q == nil || plan == nil {
+		return
+	}
+	var mode int
+	if err := q.QueryRowContext(ctx, "PRAGMA auto_vacuum").Scan(&mode); err != nil {
+		return
+	}
+	plan.AutoVacuum = mode
+	plan.AutoVacuumMode = sqliteAutoVacuumMode(mode)
+	if mode != 2 {
+		plan.AutoVacuumWarning = fmt.Sprintf("SQLite auto_vacuum is %d (%s), expected 2 (INCREMENTAL); incremental_vacuum cannot shrink database pages until VACUUM is run", mode, plan.AutoVacuumMode)
+	}
 }
 
 func compactEngineEventRaw(raw []byte) ([]byte, string, bool, error) {
@@ -238,6 +258,7 @@ func retention(ctx context.Context, db *sql.DB, now time.Time, digest string) (r
 	if err := rows.Err(); err != nil {
 		return plan, err
 	}
+	populateAutoVacuumInfo(ctx, tx, &plan)
 	if digest == "" {
 		return plan, nil
 	}

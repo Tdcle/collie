@@ -356,3 +356,110 @@ func TestAutoStorageGCBackgroundAndPostWithoutDigest(t *testing.T) {
 		t.Fatalf("autoStorageGC did not exit on ctx cancel")
 	}
 }
+
+func TestOpenDBMigratesLegacyAutoVacuumAndShrinksPages(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+
+	// Construct a legacy SQLite file with auto_vacuum=0 (NONE) and freed pages.
+	rawDB, err := sql.Open("sqlite", sqliteURI(path, "_pragma=busy_timeout(5000)"))
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+	if _, err := rawDB.Exec(`
+		PRAGMA auto_vacuum=NONE;
+		CREATE TABLE legacy_junk (id INTEGER PRIMARY KEY, payload TEXT);
+	`); err != nil {
+		rawDB.Close()
+		t.Fatalf("init legacy table: %v", err)
+	}
+	blob := strings.Repeat("x", 4096)
+	for i := 0; i < 120; i++ {
+		if _, err := rawDB.Exec("INSERT INTO legacy_junk(payload) VALUES(?)", blob); err != nil {
+			rawDB.Close()
+			t.Fatalf("insert legacy row %d: %v", i, err)
+		}
+	}
+	if _, err := rawDB.Exec("DELETE FROM legacy_junk"); err != nil {
+		rawDB.Close()
+		t.Fatalf("delete legacy rows: %v", err)
+	}
+	var modeBefore int
+	if err := rawDB.QueryRow("PRAGMA auto_vacuum").Scan(&modeBefore); err != nil || modeBefore != 0 {
+		rawDB.Close()
+		t.Fatalf("expected legacy auto_vacuum=0, got %d (err=%v)", modeBefore, err)
+	}
+	var freelistBefore int
+	if err := rawDB.QueryRow("PRAGMA freelist_count").Scan(&freelistBefore); err != nil || freelistBefore == 0 {
+		rawDB.Close()
+		t.Fatalf("expected non-zero freelist pages in legacy db, got %d (err=%v)", freelistBefore, err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+
+	// openDB should automatically migrate auto_vacuum to 2 (INCREMENTAL) via VACUUM.
+	db, err := openDB(path)
+	if err != nil {
+		t.Fatalf("openDB on legacy db: %v", err)
+	}
+	defer db.Close()
+
+	var modeAfter int
+	if err := db.QueryRow("PRAGMA auto_vacuum").Scan(&modeAfter); err != nil || modeAfter != 2 {
+		t.Fatalf("expected migrated auto_vacuum=2, got %d (err=%v)", modeAfter, err)
+	}
+
+	// Now allocate and delete pages again, and verify PRAGMA incremental_vacuum truly shrinks page_count.
+	for i := 0; i < 120; i++ {
+		if _, err := db.Exec("INSERT INTO kv(k,v) VALUES(?,?)", "junk-"+string(rune('a'+i%26))+"-"+strings.Repeat("k", 4)+string(rune(i/26+'a')), blob); err != nil {
+			t.Fatalf("insert kv junk %d: %v", i, err)
+		}
+	}
+	var pagesWithData int
+	if err := db.QueryRow("PRAGMA page_count").Scan(&pagesWithData); err != nil {
+		t.Fatalf("page_count with data: %v", err)
+	}
+	if _, err := db.Exec("DELETE FROM kv WHERE k LIKE 'junk-%'"); err != nil {
+		t.Fatalf("delete kv junk: %v", err)
+	}
+	var freelistAfterDelete int
+	if err := db.QueryRow("PRAGMA freelist_count").Scan(&freelistAfterDelete); err != nil || freelistAfterDelete == 0 {
+		t.Fatalf("expected freelist_count > 0 after delete, got %d (err=%v)", freelistAfterDelete, err)
+	}
+	if _, err := db.Exec("PRAGMA incremental_vacuum"); err != nil {
+		t.Fatalf("PRAGMA incremental_vacuum: %v", err)
+	}
+	var pagesAfterVacuum int
+	if err := db.QueryRow("PRAGMA page_count").Scan(&pagesAfterVacuum); err != nil {
+		t.Fatalf("page_count after incremental_vacuum: %v", err)
+	}
+	if pagesAfterVacuum >= pagesWithData {
+		t.Fatalf("expected PRAGMA incremental_vacuum to shrink page_count: before=%d after=%d", pagesWithData, pagesAfterVacuum)
+	}
+
+	// Verify retention preview reports auto_vacuum=2 without warning.
+	plan, err := retention(t.Context(), db, time.Now(), "")
+	if err != nil {
+		t.Fatalf("retention preview: %v", err)
+	}
+	if plan.AutoVacuum != 2 || plan.AutoVacuumMode != "INCREMENTAL" || plan.AutoVacuumWarning != "" {
+		t.Fatalf("unexpected auto_vacuum preview on migrated db: %+v", plan)
+	}
+}
+
+func TestRetentionPreviewReportsAutoVacuumWarning(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "no-autovac.db")
+	rawDB, err := sql.Open("sqlite", sqliteURI(path, "_pragma=busy_timeout(5000)"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer rawDB.Close()
+	if _, err := rawDB.Exec("PRAGMA auto_vacuum=NONE; CREATE TABLE t(id INTEGER);"); err != nil {
+		t.Fatalf("init db: %v", err)
+	}
+	var plan retentionPlan
+	populateAutoVacuumInfo(t.Context(), rawDB, &plan)
+	if plan.AutoVacuum != 0 || plan.AutoVacuumMode != "NONE" || plan.AutoVacuumWarning == "" {
+		t.Fatalf("expected warning for auto_vacuum=0, got %+v", plan)
+	}
+}
