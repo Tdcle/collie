@@ -243,8 +243,18 @@ func (s *Server) machineModels(ctx context.Context, machineID, kind string, refr
 			info = &decoded
 		}
 	}
-	if err != nil || info == nil {
-		return info, err
+	if info == nil {
+		return nil, err
+	}
+	// A probe may return useful model data together with a transport or
+	// decoding error. Keep that data so a follow-up dispatch can fail closed.
+	s.cacheMachineModels(key, info)
+	return info, err
+}
+
+func (s *Server) cacheMachineModels(key string, info *ModelInfo) {
+	if info == nil {
+		return
 	}
 	s.modelCacheMu.Lock()
 	if s.modelCache == nil {
@@ -257,7 +267,38 @@ func (s *Server) machineModels(ctx context.Context, machineID, kind string, refr
 	}
 	s.modelCache[key] = modelMark{at: time.Now(), info: info}
 	s.modelCacheMu.Unlock()
-	return info, nil
+}
+
+// cacheAvailableModelsFromOpenError captures ACP's available-model diagnostic
+// when probing is unavailable but engine open did enumerate the model list.
+func (s *Server) cacheAvailableModelsFromOpenError(machineID, kind string, err error) {
+	if err == nil {
+		return
+	}
+	const marker = "(available: "
+	msg := err.Error()
+	i := strings.Index(msg, marker)
+	if i < 0 {
+		return
+	}
+	msg = msg[i+len(marker):]
+	if end := strings.IndexByte(msg, ')'); end >= 0 {
+		msg = msg[:end]
+	}
+	var models []ModelOpt
+	for _, id := range strings.Split(msg, ",") {
+		id = strings.TrimSpace(id)
+		if id == "" || strings.HasPrefix(id, "+") {
+			continue
+		}
+		models = append(models, ModelOpt{ID: id})
+	}
+	if len(models) == 0 {
+		return
+	}
+	canon := firstNonEmpty(kinds[kind], kind)
+	key := firstNonEmpty(machineID, "hub") + "\x00" + canon
+	s.cacheMachineModels(key, &ModelInfo{Kind: canon, Models: models})
 }
 
 func (s *Server) preflightWorkerModel(ctx context.Context, machineID, kind, model, effort string) (string, string, error) {

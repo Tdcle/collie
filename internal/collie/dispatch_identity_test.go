@@ -2,6 +2,7 @@ package collie
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -108,6 +109,9 @@ func TestCanonicalModelEffortResolverAndPreflight(t *testing.T) {
 	if wm, we, comb := sess.resolveModel("gemini-3-pro", "high"); !comb || wm != "gemini-3-pro-high" || we != "high" {
 		t.Fatalf("acpSession.resolveModel explicit effort: got (%q, %q, %v)", wm, we, comb)
 	}
+	if wm, we, comb := sess.resolveModel("gemini-3-pro-medium", "medium"); comb || wm != "gemini-3-pro-medium" || we != "medium" {
+		t.Fatalf("already-resolved model must stay intact: got (%q, %q, %v)", wm, we, comb)
+	}
 
 	// 3. Hub machine+engine 10m TTL cache + preflight rejection + receipt & collie list echo
 	f := newRuntimeFixture(t)
@@ -158,8 +162,47 @@ func TestCanonicalModelEffortResolverAndPreflight(t *testing.T) {
 	if err != nil || a.ActualModel != "gemini-3-pro-medium" || a.ActualEffort != "medium" {
 		t.Fatalf("expected canonical model/effort in attempt, got %+v err=%v", a, err)
 	}
+	if worker := f.sp.st.Workers["agy-canon"]; worker.Model != "gemini-3-pro" || worker.Effort != "" {
+		t.Fatalf("worker must retain original model input for omitted effort: %+v", worker)
+	}
+	explicit := f.post(t, "spawn", map[string]string{
+		"machine": "win", "kind": "agy", "model": "gemini-3-pro", "effort": "medium", "name": "agy-explicit", "task": "run task",
+	}, 202)
+	if explicit["actual_model"] != "gemini-3-pro-medium" || explicit["actual_effort"] != "medium" {
+		t.Fatalf("expected explicit model/effort canonical receipt, got %#v", explicit)
+	}
+	if worker := f.sp.st.Workers["agy-explicit"]; worker.Model != "gemini-3-pro" || worker.Effort != "medium" {
+		t.Fatalf("worker must retain explicit base model and effort: %+v", worker)
+	}
 	listed := f.sp.List()
 	if !strings.Contains(listed, "[gemini-3-pro-medium]") {
 		t.Fatalf("expected canonical model in collie list, got:\n%s", listed)
+	}
+}
+
+func TestFailedModelProbeWithDataWarmsPreflightCache(t *testing.T) {
+	f := newRuntimeFixture(t)
+	f.machine.Agents = []string{"agy"}
+	f.machine.EngineCaps = []string{identityCap, engineCapability, "agy:" + acpDriver + ":v1"}
+	var probes atomic.Int32
+	f.hub.dispatchModels = func(context.Context, string, string) (*ModelInfo, error) {
+		probes.Add(1)
+		return nil, nil
+	}
+	first := f.post(t, "spawn", map[string]string{
+		"machine": "win", "kind": "agy", "model": "nonexistent-model-check", "name": "cold-bad", "task": "fails during open",
+	}, 202)
+	if first["status"] != "started" || probes.Load() != 1 {
+		t.Fatalf("first failed probe should proceed to engine open, response=%#v probes=%d", first, probes.Load())
+	}
+	// The worker's ACP open failure includes AvailableModels even though the
+	// Hub's cold preflight could not inspect them; ingest that diagnostic.
+	f.hub.cacheAvailableModelsFromOpenError("win", "agy", errors.New(`engine open: ACP rejected model (available: gemini-4-neon-high, gemini-4-neon-medium)`))
+	second := f.post(t, "spawn", map[string]string{
+		"machine": "win", "kind": "agy", "model": "nonexistent-model-check2", "name": "warm-bad", "task": "must be rejected",
+	}, 400)
+	msg, _ := second["error"].(string)
+	if !strings.Contains(msg, "gemini-4-neon-medium") || probes.Load() != 1 {
+		t.Fatalf("warm preflight should synchronously reject and list models: %q (probes=%d)", msg, probes.Load())
 	}
 }

@@ -42,6 +42,9 @@ func (sp *Super) launchReserved(ctx context.Context, w Worker) error {
 	sp.mu.Unlock()
 	var ref SessionRef
 	err := sp.s.engineCall(ctx, w, "open", "open/"+w.AttemptID, w.EngineOpen, &ref, nil)
+	if err != nil {
+		sp.s.cacheAvailableModelsFromOpenError(w.Machine, kinds[w.Kind], err)
+	}
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	if cur.Ended || cur.Stopped || sp.workerStoppingLocked(cur) || sp.workerMatchesRefLocked(refSnap) != cur {

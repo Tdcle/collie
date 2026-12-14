@@ -447,7 +447,9 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	}
 	w.Driver = driver
 	w.EngineOpen = &OpenSpec{Identity: wire,
-		Driver: driver, Mode: mode, WorkerID: name, ThreadID: resume, Cwd: dir, Model: actualModel, Effort: actualEffort,
+		// Keep the user's canonical input for the node driver. The resolved
+		// values remain on the worker as the Hub's preflight receipt.
+		Driver: driver, Mode: mode, WorkerID: name, ThreadID: resume, Cwd: dir, Model: model, Effort: effort,
 		ApprovalPolicy: "never", Sandbox: "danger-full-access",
 	}
 	var policyErr error
