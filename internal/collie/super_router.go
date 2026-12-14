@@ -216,12 +216,20 @@ func (sp *Super) writeRouterFiles() error {
 	return sp.writeRouterFilesFor(m)
 }
 
+func routerEntryFileForKind(kind string) string {
+	if kinds[kind] == "claude" {
+		return "CLAUDE.md"
+	}
+	return "AGENTS.md"
+}
+
 func (sp *Super) writeRouterFilesFor(m *Machine) error {
 	dir := sp.routerDir()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	sp.mu.Lock()
+	rkind := sp.st.Settings.RouterKind
 	wkind := sp.st.Settings.WorkerKind
 	wmachine := sp.st.Settings.WorkerMachine
 	wcwdRaw := sp.st.Settings.WorkerCwd
@@ -236,11 +244,17 @@ func (sp *Super) writeRouterFilesFor(m *Machine) error {
 	rdirOn := sp.routerDirOn(m)
 	layout := "   " + strings.ReplaceAll(memoryLayout, "\n", "\n   ")
 	doc := strings.NewReplacer("{{LAYOUT}}", layout, "{{BIN}}", shellBin(rbin), "{{WKIND}}", wkind, "{{WCWD}}", wcwd, "{{BUDGET}}", fmt.Sprint(upFrontBudget>>10)).Replace(routerDoc)
-	for _, name := range []string{"ROUTER.md", "CLAUDE.md", "AGENTS.md"} {
+	entry := routerEntryFileForKind(rkind)
+	for _, name := range []string{"ROUTER.md", entry} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(doc), 0o600); err != nil {
 			return err
 		}
 	}
+	stale := "CLAUDE.md"
+	if entry == "CLAUDE.md" {
+		stale = "AGENTS.md"
+	}
+	_ = os.Remove(filepath.Join(dir, stale))
 	sp.routerDocChanged(dir, []byte(doc))
 	perms, _ := json.MarshalIndent(map[string]any{"permissions": map[string]any{
 		"allow": collieAllow(rbin, memoryRules(rdirOn)...),

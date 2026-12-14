@@ -82,3 +82,47 @@ func TestRouterAndDreamSelfContainedGuidance(t *testing.T) {
 		t.Fatalf("dreamPrompt missing positive self-contained guidance")
 	}
 }
+
+func TestRouterDocSizeAndSingleEntryPerKind(t *testing.T) {
+	t.Parallel()
+
+	srv, sp := newTestServerEnv(t)
+	_ = srv
+	local := &Machine{ID: "", Name: "hub", Local: true, Online: true}
+
+	// Default / non-claude RouterKind -> writes ROUTER.md + AGENTS.md (no CLAUDE.md) and <= 8 KB.
+	sp.mu.Lock()
+	sp.st.Settings.RouterKind = "antigravity"
+	sp.mu.Unlock()
+	if err := sp.writeRouterFilesFor(local); err != nil {
+		t.Fatalf("writeRouterFilesFor(antigravity): %v", err)
+	}
+	dir := sp.routerDir()
+	raw, err := os.ReadFile(filepath.Join(dir, "ROUTER.md"))
+	if err != nil {
+		t.Fatalf("read ROUTER.md: %v", err)
+	}
+	if len(raw) > 8<<10 {
+		t.Fatalf("rendered ROUTER.md = %d bytes, want <= 8192 bytes", len(raw))
+	}
+	if _, err := os.Stat(filepath.Join(dir, "AGENTS.md")); err != nil {
+		t.Fatalf("expected AGENTS.md for antigravity router: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "CLAUDE.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected CLAUDE.md to be absent for antigravity router, got err=%v", err)
+	}
+
+	// Switching RouterKind to claude -> writes ROUTER.md + CLAUDE.md and removes stale AGENTS.md.
+	sp.mu.Lock()
+	sp.st.Settings.RouterKind = "claude"
+	sp.mu.Unlock()
+	if err := sp.writeRouterFilesFor(local); err != nil {
+		t.Fatalf("writeRouterFilesFor(claude): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "CLAUDE.md")); err != nil {
+		t.Fatalf("expected CLAUDE.md for claude router: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "AGENTS.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected stale AGENTS.md to be removed for claude router, got err=%v", err)
+	}
+}

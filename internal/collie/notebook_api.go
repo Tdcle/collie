@@ -86,9 +86,6 @@ func notebookMachine(id string) string {
 }
 
 func notebookEntryWorker(e *Entry) string {
-	if e.Role == "event" {
-		return e.Ref
-	}
 	if e.Re != nil {
 		return e.Re.Worker
 	}

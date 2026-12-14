@@ -261,45 +261,17 @@ const (
 )
 
 var (
-	feishuSubAtTagRe        = regexp.MustCompile(`(?i)<at\b[^>]*>.*?</at>|<at\b[^>]*/?>`)
-	feishuSubFontTagRe      = regexp.MustCompile(`(?i)</?font\b[^>]*>`)
-	feishuSubBrTagRe        = regexp.MustCompile(`(?i)<br\s*/?>`)
-	feishuSubMDImageRe      = regexp.MustCompile(`!\[([^\]\n]*)\]\([^)\s\n]+\)`)
-	feishuSubMDLinkRe       = regexp.MustCompile(`\[([^\]\n]+)\]\([^)\s\n]+\)`)
-	feishuSubInlineCodeRe   = regexp.MustCompile("`([^`\n]+)`")
-	feishuSubBoldStarRe     = regexp.MustCompile(`\*\*([^*\n]+?)\*\*`)
-	feishuSubBoldUnderRe    = regexp.MustCompile(`__([^_\n]+?)__`)
-	feishuSubStrikeRe       = regexp.MustCompile(`~~([^~\n]+?)~~`)
-	feishuSubItalicStarRe   = regexp.MustCompile(`\*([^*\s\n](?:[^*\n]*?[^*\s\n])?)\*`)
-	feishuSubItalicUnderRe  = regexp.MustCompile(`(^|[^A-Za-z0-9_])_([^_\s\n](?:[^_\n]*?[^_\s\n])?)_($|[^A-Za-z0-9_])`)
-	feishuSubLineHeadingRe  = regexp.MustCompile(`^\s*#{1,6}\s+`)
-	feishuSubLineQuoteRe    = regexp.MustCompile(`^\s*>\s*`)
-	feishuSubLineTaskRe     = regexp.MustCompile(`^\s*[-*+•]\s+\[[ xX]\]\s+`)
-	feishuSubLineBulletRe   = regexp.MustCompile(`^\s*[-*+•]\s+`)
-	feishuSubLineNumberRe   = regexp.MustCompile(`^\s*\d+[.)]\s+`)
-	feishuSubDividerRe      = regexp.MustCompile(`^\s*(?:[-*_=\s]{3,}|\|[\s:|-]+\|)\s*$`)
-	feishuSubBareURLRe      = regexp.MustCompile(`(?i)https?://[^\s，。；、）)】\]"'<>]+`)
-	feishuSubWinPathRe      = regexp.MustCompile(`[A-Za-z]:\\[^\s，。；、）)】\]"'<>]+`)
-	feishuSubHomePathRe     = regexp.MustCompile(`~/[A-Za-z0-9._/@:+~-]+`)
-	feishuSubAbsPathRe      = regexp.MustCompile(`(^|[^A-Za-z0-9_.:/-])((?:/(?:Users|home|data\d*|tmp|var|etc|opt|usr|root|private|mnt|srv|workspace|proc)/[A-Za-z0-9._/@:+-]+)|(?:/[A-Za-z0-9._-]+){3,}(?::\d+(?:[-:]\d+)?)?(?:#L\d+(?:-L?\d+)?)?)`)
-	feishuSubRelFilePathRe  = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_.:/-])((?:/?[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+)\.(?:go|js|jsx|ts|tsx|mjs|cjs|py|rs|java|kt|c|cc|cpp|h|hpp|rb|php|sh|bash|zsh|sql|json|jsonl|ya?ml|toml|ini|conf|cfg|env|md|txt|log|css|scss|html|xml|svg|csv|db|sqlite|lock)(?::\d+(?:[-:]\d+)?)?(?:#L\d+(?:-L?\d+)?)?)`)
-	feishuSubTriggerHashRe  = regexp.MustCompile(`(?i)#t\d+(?:/#?t\d+)*`)
-	feishuSubBareIDRe       = regexp.MustCompile(`(^|[^A-Za-z0-9_])(?:[te]\d{3,}|(?:ou|oc|om|on|cli|evt)_[A-Za-z0-9_-]{4,}|chat:[A-Za-z0-9_-]+)($|[^A-Za-z0-9_])`)
-	feishuSubUUIDRe         = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
-	feishuSubCommitSHARe    = regexp.MustCompile(`(?i)\b(?:commit|sha|rev)\s+[0-9a-f]{7,40}\b`)
-	feishuSubLongHexRe      = regexp.MustCompile(`\b[0-9a-fA-F]{12,40}\b`)
-	feishuSubParenSHARe     = regexp.MustCompile(`(?i)([（(])\s*([0-9a-f]{7,40})\s*([）)])`)
-	feishuSubEmptyPtrWrapRe = regexp.MustCompile(`(?i)(?:（|\()\s*(?:详见|见|路径|文件|位于|参考|提交|分支|see|in|at|from|commit|ref)?[\s:：,，、;；·/-]*(?:）|\))`)
-	feishuSubEmptyBracketRe = regexp.MustCompile(`(?:【[\s:：,，、;；·/-]*】|\[[\s:：,，、;；·/-]*\]|「\s*」)`)
-	feishuSubMultiPunctRe   = regexp.MustCompile(`([，,、；;])\s*[，,、；;]+`)
+	feishuSubMDLinkRe     = regexp.MustCompile(`!?\[([^\]\n]*)\]\([^)\s\n]+\)`)
+	feishuSubInlineCodeRe = regexp.MustCompile("`([^`\n]+)`")
+	feishuSubLinePrefixRe = regexp.MustCompile(`^\s*(?:#{1,6}\s+|>\s*|[-*+•]\s+\[[ xX]\]\s+|[-*+•]\s+|\d+[.)]\s+)`)
+	feishuSubDividerRe    = regexp.MustCompile(`^\s*(?:[-*_=\s]{3,}|\|[\s:|-]+\|)\s*$`)
+	feishuSubNoiseRe      = regexp.MustCompile(`(?i)https?://\S+|[A-Za-z]:\\\S+|~/\S+|/(?:Users|home|tmp|var|etc|opt|usr|root|private|mnt|srv|workspace)/\S+|#t\d+(?:/#?t\d+)*|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
 )
 
 var genericWorkerSlugs = map[string]bool{
 	"worker": true, "router": true, "collie": true, "agent": true,
 	"claude": true, "codex": true, "antigravity": true, "agy": true,
 }
-
-const boundCJKSuffixes = "态率数量性化中里内外上下前后时页端器层口点项组表库池链键值码权费额度期制型版号名称词语句段文图片卡"
 
 func collapseSingleLine(s string) string {
 	if s == "" {
@@ -336,118 +308,30 @@ func clipSubtitleRunes(s string, maxRunes int) string {
 	return head + "…"
 }
 
-func looksLikeHexHash(s string) bool {
-	hasDigit := false
-	hasHexLetter := false
-	for _, r := range s {
-		switch {
-		case r >= '0' && r <= '9':
-			hasDigit = true
-		case (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F'):
-			hasHexLetter = true
-		default:
-			return false
-		}
-	}
-	return (hasDigit && hasHexLetter) || len(s) >= 16
-}
-
 func stripFeishuSubtitleMarkdown(s string) string {
 	if s == "" {
 		return ""
 	}
 	s = sanitizeFeishuCardText(s)
-	s = feishuSubAtTagRe.ReplaceAllString(s, " ")
-	s = feishuSubFontTagRe.ReplaceAllString(s, "")
-	s = feishuSubBrTagRe.ReplaceAllString(s, "\n")
-	s = feishuSubMDImageRe.ReplaceAllString(s, "$1")
 	s = feishuSubMDLinkRe.ReplaceAllString(s, "$1")
 	s = feishuSubInlineCodeRe.ReplaceAllString(s, "$1")
-	s = feishuSubBoldStarRe.ReplaceAllString(s, "$1")
-	s = feishuSubBoldUnderRe.ReplaceAllString(s, "$1")
-	s = feishuSubStrikeRe.ReplaceAllString(s, "$1")
-	s = feishuSubItalicStarRe.ReplaceAllString(s, "$1")
-	for range 2 {
-		s = feishuSubItalicUnderRe.ReplaceAllString(s, "$1$2$3")
-	}
-	s = strings.NewReplacer("**", "", "~~", "", "`", "").Replace(s)
-	return s
+	return strings.NewReplacer("**", "", "__", "", "~~", "", "`", "").Replace(s)
 }
 
-func stripFeishuSubtitleNoise(s string) string {
-	if s == "" {
-		return ""
-	}
-	s = feishuSubBareURLRe.ReplaceAllString(s, " ")
-	s = feishuSubWinPathRe.ReplaceAllString(s, " ")
-	s = feishuSubHomePathRe.ReplaceAllString(s, " ")
-	for range 2 {
-		s = feishuSubAbsPathRe.ReplaceAllString(s, "$1")
-		s = feishuSubRelFilePathRe.ReplaceAllString(s, "$1")
-	}
-	s = feishuSubTriggerHashRe.ReplaceAllString(s, " ")
-	s = feishuSubUUIDRe.ReplaceAllString(s, " ")
-	s = feishuSubCommitSHARe.ReplaceAllString(s, " ")
-	s = feishuSubParenSHARe.ReplaceAllStringFunc(s, func(m string) string {
-		sub := feishuSubParenSHARe.FindStringSubmatch(m)
-		if len(sub) == 4 && looksLikeHexHash(sub[2]) {
-			return ""
-		}
-		return m
-	})
-	s = feishuSubLongHexRe.ReplaceAllStringFunc(s, func(m string) string {
-		if looksLikeHexHash(m) {
-			return ""
-		}
-		return m
-	})
-	for range 2 {
-		s = feishuSubBareIDRe.ReplaceAllString(s, "$1$2")
-	}
-	s = strings.ReplaceAll(s, "📎", " ")
-	for range 3 {
-		prev := s
-		s = feishuSubEmptyPtrWrapRe.ReplaceAllString(s, "")
-		s = feishuSubEmptyBracketRe.ReplaceAllString(s, "")
-		if s == prev {
-			break
-		}
-	}
-	s = feishuSubMultiPunctRe.ReplaceAllString(s, "$1")
-	s = strings.NewReplacer(
-		"（ ", "（", " ）", "）",
-		"( ", "(", " )", ")",
-		"【 ", "【", " 】", "】",
-		" ，", "，", " 。", "。", " ：", "：", " ；", "；", " 、", "、",
-		" ？", "？", " ！", "！",
-	).Replace(s)
-	s = collapseSingleLine(s)
-	s = strings.TrimLeft(s, " \t·•-—/:：,，;；、|。.")
-	s = strings.TrimRight(s, " \t·•-—/:：,，;；、|")
-	return strings.TrimSpace(s)
+func isASCIIAlphaNum(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
 }
 
 func isReadableWorkerLabel(label, workerName string) bool {
 	s := collapseSingleLine(sanitizeFeishuCardText(label))
-	if s == "" {
+	if s == "" || (workerName != "" && strings.EqualFold(s, strings.TrimSpace(workerName))) {
 		return false
 	}
-	if workerName != "" && strings.EqualFold(s, strings.TrimSpace(workerName)) {
+	if feishuSubNoiseRe.MatchString(s) {
 		return false
 	}
-	if feishuSubBareURLRe.MatchString(s) || feishuSubWinPathRe.MatchString(s) ||
-		feishuSubHomePathRe.MatchString(s) || feishuSubAbsPathRe.MatchString(s) ||
-		feishuSubRelFilePathRe.MatchString(s) || feishuSubUUIDRe.MatchString(s) ||
-		feishuSubTriggerHashRe.MatchString(s) {
-		return false
-	}
-	if stripFeishuSubtitleNoise(stripFeishuSubtitleMarkdown(s)) == "" {
-		return false
-	}
-	hasCJKOrNonASCII := false
-	hasSpace := false
+	hasCJKOrNonASCII, hasSpace, hasSlugSep := false, false, false
 	asciiLetters := 0
-	hasSlugSep := false
 	for _, r := range s {
 		switch {
 		case unicode.Is(unicode.Han, r) || (r > 127 && unicode.IsLetter(r)):
@@ -463,10 +347,7 @@ func isReadableWorkerLabel(label, workerName string) bool {
 	if hasCJKOrNonASCII {
 		return true
 	}
-	if genericWorkerSlugs[strings.ToLower(s)] {
-		return false
-	}
-	if hasSlugSep && !hasSpace {
+	if genericWorkerSlugs[strings.ToLower(s)] || (hasSlugSep && !hasSpace) {
 		return false
 	}
 	return hasSpace && asciiLetters >= 3
@@ -476,28 +357,20 @@ func firstVisibleBodyLine(raw string) string {
 	if raw == "" {
 		return ""
 	}
-	s := sanitizeFeishuCardText(raw)
-	s = feishuSubBrTagRe.ReplaceAllString(s, "\n")
-	s = strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(s)
+	s := strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(sanitizeFeishuCardText(raw))
 	for _, line := range strings.Split(s, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") || feishuSubDividerRe.MatchString(trimmed) {
 			continue
 		}
 		for range 4 {
-			prev := trimmed
-			trimmed = feishuSubLineHeadingRe.ReplaceAllString(trimmed, "")
-			trimmed = feishuSubLineQuoteRe.ReplaceAllString(trimmed, "")
-			trimmed = feishuSubLineTaskRe.ReplaceAllString(trimmed, "")
-			trimmed = feishuSubLineBulletRe.ReplaceAllString(trimmed, "")
-			trimmed = feishuSubLineNumberRe.ReplaceAllString(trimmed, "")
-			trimmed = strings.TrimSpace(trimmed)
-			if trimmed == prev {
+			next := strings.TrimSpace(feishuSubLinePrefixRe.ReplaceAllString(trimmed, ""))
+			if next == trimmed {
 				break
 			}
+			trimmed = next
 		}
-		cleaned := collapseSingleLine(stripFeishuSubtitleMarkdown(trimmed))
-		if cleaned != "" {
+		if cleaned := collapseSingleLine(stripFeishuSubtitleMarkdown(trimmed)); cleaned != "" {
 			return cleaned
 		}
 	}
@@ -508,114 +381,20 @@ func normalizeDedupKey(s string) string {
 	return strings.ToLower(strings.Trim(strings.TrimSpace(s), " \t。！？?!.：:,，;；·-—「」\"'"))
 }
 
-func allInformativeRunesInTopic(ctx, topic string) bool {
-	topicRunes := map[rune]bool{}
-	for _, r := range strings.ToLower(topic) {
-		if unicode.IsLetter(r) || unicode.IsNumber(r) {
-			topicRunes[r] = true
-		}
-	}
-	hasInformative := false
-	for _, r := range strings.ToLower(ctx) {
-		if !unicode.IsLetter(r) && !unicode.IsNumber(r) {
-			continue
-		}
-		hasInformative = true
-		if !topicRunes[r] {
-			return false
-		}
-	}
-	return hasInformative
-}
-
-func hasFoldRunePrefix(s, prefix string) (rest string, ok bool) {
-	sr := []rune(s)
-	pr := []rune(prefix)
-	if len(sr) < len(pr) || len(pr) == 0 {
-		return s, false
-	}
-	if !strings.EqualFold(string(sr[:len(pr)]), prefix) {
-		return s, false
-	}
-	return string(sr[len(pr):]), true
-}
-
-func isASCIIAlphaNum(r rune) bool {
-	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
-}
-
-func dedupContextAgainstTopic(ctx, topic string) string {
-	ctx = strings.TrimSpace(ctx)
-	topic = strings.TrimSpace(topic)
-	if ctx == "" {
-		return ""
-	}
-	if topic == "" {
-		return ctx
-	}
-	ctxNorm := normalizeDedupKey(ctx)
-	topicNorm := normalizeDedupKey(topic)
-	if ctxNorm == "" || ctxNorm == topicNorm || strings.Contains(topicNorm, ctxNorm) || allInformativeRunesInTopic(ctxNorm, topicNorm) {
-		return ""
-	}
-	if rawRest, ok := hasFoldRunePrefix(ctx, topic); ok {
-		trimmedRest := strings.TrimLeft(rawRest, " \t：:·—-,，、/|.。")
-		hadSep := len(trimmedRest) < len(rawRest)
-		if trimmedRest == "" {
-			return ""
-		}
-		stripOK := false
-		if hadSep {
-			stripOK = true
-		} else {
-			topicRunes := []rune(topic)
-			lastTopic := topicRunes[len(topicRunes)-1]
-			firstRest, _ := utf8.DecodeRuneInString(trimmedRest)
-			if isASCIIAlphaNum(lastTopic) {
-				stripOK = !isASCIIAlphaNum(firstRest)
-			} else if len(topicRunes) >= 3 && utf8.RuneCountInString(trimmedRest) >= 2 && !strings.ContainsRune(boundCJKSuffixes, firstRest) {
-				stripOK = true
-			}
-		}
-		if stripOK {
-			restNorm := normalizeDedupKey(trimmedRest)
-			if restNorm == "" || restNorm == topicNorm || strings.Contains(topicNorm, restNorm) || allInformativeRunesInTopic(restNorm, topicNorm) {
-				return ""
-			}
-			return trimmedRest
-		}
-	}
-	return ctx
-}
-
 func textDuplicatesSubtitle(target, cand string) bool {
-	targetNorm := normalizeDedupKey(target)
-	candNorm := normalizeDedupKey(cand)
-	if targetNorm == "" || candNorm == "" {
+	tNorm := normalizeDedupKey(target)
+	cNorm := normalizeDedupKey(cand)
+	if tNorm == "" || cNorm == "" {
 		return false
 	}
-	if targetNorm == candNorm {
-		return true
-	}
-	if rest, ok := hasFoldRunePrefix(targetNorm, candNorm); ok {
-		if rest == "" {
-			return true
-		}
-		candRunes := []rune(candNorm)
-		lastCand := candRunes[len(candRunes)-1]
-		firstRest, _ := utf8.DecodeRuneInString(rest)
-		if !(isASCIIAlphaNum(lastCand) && isASCIIAlphaNum(firstRest)) {
-			return true
-		}
-	}
-	return false
+	return tNorm == cNorm || strings.HasPrefix(tNorm, cNorm)
 }
 
 func feishuSubtitleDuplicatesBody(cand string, n notice) bool {
 	if cand == "" {
 		return true
 	}
-	if line := firstVisibleBodyLine(n.text); textDuplicatesSubtitle(line, cand) {
+	if textDuplicatesSubtitle(firstVisibleBodyLine(n.text), cand) {
 		return true
 	}
 	if n.re != nil {
@@ -623,7 +402,7 @@ func feishuSubtitleDuplicatesBody(cand string, n notice) bool {
 		if n.re.Who == "你选择了" {
 			qt = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(qt, "「"), "」"))
 		}
-		if line := firstVisibleBodyLine(qt); textDuplicatesSubtitle(line, cand) {
+		if textDuplicatesSubtitle(firstVisibleBodyLine(qt), cand) {
 			return true
 		}
 	}
@@ -631,10 +410,7 @@ func feishuSubtitleDuplicatesBody(cand string, n notice) bool {
 }
 
 // feishuSingleNoticeContext returns optional single-line metadata for one
-// notice card header. It only emits a human-readable Worker label that is
-// distinct from both the header topic and the card's rendered body/quote; it
-// never copies excerpts from the message body or inline quote into
-// header.subtitle (chat-list and mobile push previews use config.summary).
+// notice card header (a human-readable worker label distinct from topic/body).
 func feishuSingleNoticeContext(n notice, topic string) string {
 	workerName := ""
 	if n.re != nil {
@@ -644,8 +420,11 @@ func feishuSingleNoticeContext(n notice, topic string) string {
 	if !isReadableWorkerLabel(wl, workerName) {
 		return ""
 	}
-	cand := stripFeishuSubtitleNoise(stripFeishuSubtitleMarkdown(wl))
-	if cand = dedupContextAgainstTopic(cand, topic); cand == "" {
+	cand := collapseSingleLine(stripFeishuSubtitleMarkdown(wl))
+	if cand == "" {
+		return ""
+	}
+	if tNorm, cNorm := normalizeDedupKey(topic), normalizeDedupKey(cand); tNorm != "" && (cNorm == tNorm || strings.Contains(tNorm, cNorm)) {
 		return ""
 	}
 	if feishuSubtitleDuplicatesBody(cand, n) {
@@ -664,24 +443,21 @@ func feishuCombineTopicAndContext(topic, ctx string, maxRunes int, preserveCtx b
 		return clipSubtitleRunes(topic, maxRunes)
 	}
 	const sep = " · "
-	tRunes := utf8.RuneCountInString(topic)
-	cRunes := utf8.RuneCountInString(ctx)
+	tRunes, cRunes := utf8.RuneCountInString(topic), utf8.RuneCountInString(ctx)
 	if tRunes+3+cRunes <= maxRunes {
 		return topic + sep + ctx
 	}
 	if preserveCtx {
-		availTopic := maxRunes - 3 - cRunes
-		if availTopic < 4 {
+		avail := maxRunes - 3 - cRunes
+		if avail < 4 {
 			return clipSubtitleRunes(ctx, maxRunes)
 		}
-		return clipSubtitleRunes(topic, availTopic) + sep + ctx
+		return clipSubtitleRunes(topic, avail) + sep + ctx
 	}
-	availCtx := maxRunes - 3 - tRunes
-	if availCtx >= 6 {
+	if availCtx := maxRunes - 3 - tRunes; availCtx >= 6 {
 		return topic + sep + clipSubtitleRunes(ctx, availCtx)
 	}
-	ctxBudget := min(cRunes, 16)
-	availTopic := maxRunes - 3 - ctxBudget
+	availTopic := maxRunes - 3 - min(cRunes, 16)
 	if availTopic < 6 {
 		return clipSubtitleRunes(topic, maxRunes)
 	}
@@ -689,8 +465,7 @@ func feishuCombineTopicAndContext(topic, ctx string, maxRunes int, preserveCtx b
 }
 
 func feishuBatchSummary(ns []notice) string {
-	actionCount := 0
-	errorCount := 0
+	actionCount, errorCount := 0, 0
 	for _, n := range ns {
 		switch {
 		case n.needsYou():
@@ -709,71 +484,44 @@ func feishuBatchSummary(ns []notice) string {
 	}
 }
 
-func feishuCardTopic(raw string) string {
-	s := cleanTopic(sanitizeFeishuCardText(raw))
-	if s == "" {
-		return ""
-	}
-	return clipSubtitleRunes(s, feishuCardTopicMaxRunes)
-}
-
 func feishuCardUniqueTopics(ns []notice) (uniqueTopics []string, hasUntagged bool) {
-	seenTopics := map[string]bool{}
+	seen := map[string]bool{}
 	for _, n := range ns {
-		tp := feishuCardTopic(n.topic)
+		tp := clipSubtitleRunes(cleanTopic(sanitizeFeishuCardText(n.topic)), feishuCardTopicMaxRunes)
 		if tp == "" {
 			hasUntagged = true
 			continue
 		}
 		k := strings.ToLower(tp)
-		if !seenTopics[k] {
-			seenTopics[k] = true
-			uniqueTopics = append(uniqueTopics, tp)
+		if !seen[k] {
+			seen[k] = true
+			uniqueTopics = append(uniqueTopics, collapseSingleLine(stripFeishuSubtitleMarkdown(tp)))
 		}
 	}
 	return uniqueTopics, hasUntagged
 }
 
-func feishuBatchTopicTitle(uniqueTopics []string, hasUntagged bool, maxRunes int) string {
-	if len(uniqueTopics) == 0 {
+func feishuBatchTopicTitle(topics []string, hasUntagged bool, maxRunes int) string {
+	if len(topics) == 0 {
 		return ""
 	}
-	cleanTopics := make([]string, 0, len(uniqueTopics))
-	for _, tp := range uniqueTopics {
-		if c := collapseSingleLine(stripFeishuSubtitleMarkdown(tp)); c != "" {
-			cleanTopics = append(cleanTopics, c)
-		}
-	}
-	if len(cleanTopics) == 0 {
-		return ""
-	}
-	if len(cleanTopics) == 1 {
+	if len(topics) == 1 {
 		if !hasUntagged {
-			return clipSubtitleRunes(cleanTopics[0], maxRunes)
+			return clipSubtitleRunes(topics[0], maxRunes)
 		}
-		const suffix = " 等"
-		avail := maxRunes - utf8.RuneCountInString(suffix)
-		return clipSubtitleRunes(cleanTopics[0], avail) + suffix
+		return clipSubtitleRunes(topics[0], maxRunes-2) + " 等"
 	}
-	if len(cleanTopics) == 2 {
-		cand := cleanTopics[0] + " · " + cleanTopics[1]
+	if len(topics) == 2 {
+		cand := topics[0] + " · " + topics[1]
 		if hasUntagged {
 			cand += " 等"
 		}
 		if utf8.RuneCountInString(cand) <= maxRunes {
 			return cand
 		}
-		suffix := " 等 2 个话题"
-		avail := maxRunes - utf8.RuneCountInString(suffix)
-		return clipSubtitleRunes(cleanTopics[0], avail) + suffix
 	}
-	suffix := fmt.Sprintf(" 等 %d 个话题", len(cleanTopics))
-	twoJoined := cleanTopics[0] + " · " + cleanTopics[1] + suffix
-	if utf8.RuneCountInString(twoJoined) <= maxRunes {
-		return twoJoined
-	}
-	avail := maxRunes - utf8.RuneCountInString(suffix)
-	return clipSubtitleRunes(cleanTopics[0], avail) + suffix
+	suffix := fmt.Sprintf(" 等 %d 个话题", len(topics))
+	return clipSubtitleRunes(topics[0], maxRunes-utf8.RuneCountInString(suffix)) + suffix
 }
 
 func trimCollieStatusPrefix(s string) string {
@@ -784,47 +532,25 @@ func trimCollieStatusPrefix(s string) string {
 	return s
 }
 
-func feishuBatchTopicWithSuffix(uniqueTopics []string, hasUntagged bool, suffixLabel string, maxRunes int) string {
-	if len(uniqueTopics) == 0 {
+func feishuBatchTopicWithSuffix(topics []string, hasUntagged bool, suffixLabel string, maxRunes int) string {
+	if len(topics) == 0 {
 		return clipSubtitleRunes(suffixLabel, maxRunes)
 	}
-	cleanTopics := make([]string, 0, len(uniqueTopics))
-	for _, tp := range uniqueTopics {
-		if c := collapseSingleLine(stripFeishuSubtitleMarkdown(tp)); c != "" {
-			cleanTopics = append(cleanTopics, c)
+	if len(topics) == 1 {
+		if !hasUntagged {
+			return feishuCombineTopicAndContext(topics[0], suffixLabel, maxRunes, true)
 		}
-	}
-	if len(cleanTopics) == 0 {
+		suffix := "等 · " + suffixLabel
+		if avail := maxRunes - utf8.RuneCountInString(suffix); avail >= 4 {
+			return clipSubtitleRunes(topics[0], avail) + suffix
+		}
 		return clipSubtitleRunes(suffixLabel, maxRunes)
 	}
-	if len(cleanTopics) == 1 {
-		prefix := cleanTopics[0]
-		if hasUntagged {
-			suffix := "等 · " + suffixLabel
-			avail := maxRunes - utf8.RuneCountInString(suffix)
-			if avail < 4 {
-				return clipSubtitleRunes(suffixLabel, maxRunes)
-			}
-			return clipSubtitleRunes(prefix, avail) + suffix
-		}
-		return feishuCombineTopicAndContext(prefix, suffixLabel, maxRunes, true)
+	suffix := fmt.Sprintf("等 %d 个话题 · %s", len(topics), suffixLabel)
+	if avail := maxRunes - utf8.RuneCountInString(suffix); avail >= 4 {
+		return clipSubtitleRunes(topics[0], avail) + suffix
 	}
-	if len(cleanTopics) == 2 {
-		joined := cleanTopics[0] + "、" + cleanTopics[1]
-		if hasUntagged {
-			joined += "等"
-		}
-		cand := joined + " · " + suffixLabel
-		if utf8.RuneCountInString(cand) <= maxRunes {
-			return cand
-		}
-	}
-	suffix := fmt.Sprintf("等 %d 个话题 · %s", len(cleanTopics), suffixLabel)
-	avail := maxRunes - utf8.RuneCountInString(suffix)
-	if avail < 4 {
-		return clipSubtitleRunes(suffixLabel, maxRunes)
-	}
-	return clipSubtitleRunes(cleanTopics[0], avail) + suffix
+	return clipSubtitleRunes(suffixLabel, maxRunes)
 }
 
 // feishuCardHeaderFields computes the Feishu Card 2.0 header title & subtitle:
