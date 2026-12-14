@@ -114,8 +114,9 @@ type EngineEvent interface {
 }
 
 type Ready struct {
-	EventHeader `json:"-"`
-	RunInfo     RunInfo `json:"runInfo"`
+	EventHeader     `json:"-"`
+	RunInfo         RunInfo    `json:"runInfo"`
+	AvailableModels []ModelOpt `json:"availableModels,omitempty"`
 }
 
 type Delta struct {

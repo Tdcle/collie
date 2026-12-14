@@ -256,7 +256,7 @@ func TestAgyScopeFallbackEmptyCacheGuardAndACPBackfill(t *testing.T) {
 		{ModelID: "gemini-4-neon-medium", Name: "Gemini 4 Neon (Medium)"},
 		{ModelID: "gemini-4-neon-high", Name: "Gemini 4 Neon (High)"},
 	}
-	srv.backfillACPModels("hub", &sess)
+	srv.backfillACPModels("hub", sess.availableModelOpts(), sess.Models.CurrentModelID)
 
 	// machineModels should hit s.modelCache without invoking any subprocess.
 	got, err := srv.machineModels(context.Background(), "hub", "agy", false)
@@ -267,5 +267,38 @@ func TestAgyScopeFallbackEmptyCacheGuardAndACPBackfill(t *testing.T) {
 	probed := srv.probeModels(context.Background(), "agy", false)
 	if probed == nil || len(probed.Models) != 2 || probed.Default != "gemini-4-neon-medium" {
 		t.Fatalf("expected probeModels cache hit from ACP backfill, got=%+v", probed)
+	}
+}
+
+func TestReadyEventBackfillsACPModels(t *testing.T) {
+	srv, sp := newTestServerEnv(t)
+	w := seedEngineTestWorker(t, sp, "w-acp-ready", "h-acp-ready", "t-acp-ready", "a-acp-ready")
+
+	avail := []ModelOpt{
+		{ID: "gemini-4-neon-medium", Label: "Gemini 4 Neon (Medium)"},
+		{ID: "gemini-4-neon-high", Label: "Gemini 4 Neon (High)"},
+	}
+	raw, err := MarshalEngineEvent(&Ready{
+		EventHeader:     EventHeader{TurnRef: TurnRef{SessionRef: w.engineRef()}, Sequence: 1},
+		RunInfo:         RunInfo{Model: "gemini-4-neon-medium"},
+		AvailableModels: avail,
+	})
+	if err != nil {
+		t.Fatalf("marshal Ready: %v", err)
+	}
+	if err := sp.applyEnginePage(context.Background(), *w, EngineEventPage{
+		Records:    []EngineRecord{{Cursor: 1, Event: raw}},
+		NextCursor: 1,
+	}, SessionSnapshot{SessionRef: w.engineRef(), Sequence: 1}); err != nil {
+		t.Fatalf("applyEnginePage: %v", err)
+	}
+
+	got, err := srv.machineModels(context.Background(), "hub", "agy", false)
+	if err != nil || got == nil || len(got.Models) != 2 || got.Default != "gemini-4-neon-medium" {
+		t.Fatalf("expected Ready event to backfill machineModels for hub, got=%+v err=%v", got, err)
+	}
+	probed := srv.probeModels(context.Background(), "agy", false)
+	if probed == nil || len(probed.Models) != 2 || probed.Default != "gemini-4-neon-medium" {
+		t.Fatalf("expected Ready event to backfill local probeModels cache, got=%+v", probed)
 	}
 }

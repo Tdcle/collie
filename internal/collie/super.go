@@ -1348,22 +1348,41 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 	if err != nil && errors.Is(err, errRouterEngineBusy) {
 		return
 	}
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
 	if err != nil {
 		log.Printf("deliver to %s: %v", target, err)
 		var rejection *engineHTTPError
 		if structuredDriver(contextWorker.Driver) && errors.As(err, &rejection) && rejection.status >= 400 && rejection.status < 500 {
 			// This durable operation was rejected. Replaying its ID can only
 			// return the same result, so surface it and release the queue.
+			sp.mu.Lock()
+			var owner Worker
+			var refSnap workerRef
+			hasOwner := false
 			if cur := sp.st.Workers[target]; cur != nil && cur.AttemptID == contextWorker.AttemptID && cur.engineRef() == contextWorker.engineRef() && !cur.Ended && !cur.Stopped {
-				if e := sp.failEngineOperationLocked(cur, "send_rejected", err); e != nil {
+				owner = *cur
+				refSnap = sp.workerRefLocked(cur)
+				hasOwner = true
+			}
+			sp.mu.Unlock()
+
+			var failSnap engineFailureSnap
+			if hasOwner {
+				var e error
+				failSnap, e = sp.failEngineOperationUnlocked(owner, "send_rejected", err)
+				if e != nil {
 					log.Printf("record rejected engine delivery: %v", e)
 					return
 				}
-				if firstAttempt {
-					cur.FirstTurn = ""
-					sp.markWorkerDirtyLocked(target)
+			}
+
+			sp.mu.Lock()
+			if hasOwner {
+				if cur := sp.workerMatchesRefLocked(refSnap); cur != nil && !cur.Ended && !cur.Stopped {
+					sp.applyEngineFailureLocked(cur, failSnap)
+					if firstAttempt {
+						cur.FirstTurn = ""
+						sp.markWorkerDirtyLocked(target)
+					}
 				}
 			}
 			for _, t := range list {
@@ -1373,9 +1392,12 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 				}
 				sp.markTriggerDirtyLocked(t.ID)
 			}
+			sp.mu.Unlock()
 		}
 		return
 	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
 	if packetKey != "" && !firstAttempt {
 		if e := sp.acknowledgeMemory(packetKey, workerMemorySession(contextWorker)); e != nil {
 			log.Printf("acknowledge prompt memory: %v", e)
@@ -1452,7 +1474,6 @@ func firstNonEmpty(a, b string) string {
 
 func (sp *Super) Show(id string) (string, bool) {
 	sp.mu.Lock()
-	defer sp.mu.Unlock()
 	var b strings.Builder
 	if t := sp.st.trigger(id); t != nil {
 		fmt.Fprintf(&b, "trigger %s\nsource: %s  thread: %s  from: %s  at: %s  status: %s  action: %s\n", t.ID, t.Source, t.Thread, t.From, t.At.Format(time.RFC3339), t.Status, t.Action)
@@ -1460,6 +1481,7 @@ func (sp *Super) Show(id string) (string, bool) {
 			fmt.Fprintf(&b, "ref: %s\n", t.Ref)
 		}
 		fmt.Fprintf(&b, "\n%s\n", t.Text)
+		sp.mu.Unlock()
 		return b.String(), true
 	}
 	if th := sp.st.Threads[id]; th != nil {
@@ -1473,35 +1495,40 @@ func (sp *Super) Show(id string) (string, bool) {
 				fmt.Fprintf(&b, "  %s %s: %s\n", t.At.Format("01-02 15:04"), t.Source, clip(firstLine(t.Text), 100))
 			}
 		}
+		sp.mu.Unlock()
 		return b.String(), true
 	}
-	if w, err := sp.lookupWorkerLocked(id); err == nil && w != nil {
-		fmt.Fprintf(&b, "worker %s (%s)\nstatus: %s  thread: %s  pane: %s  cwd: %s\ncreated: %s by %s\n", w.Name, w.Kind, w.Status, w.Thread, w.PaneID, w.Cwd, w.CreatedAt.Format("01-02 15:04"), w.CreatedBy)
-		if w.Identity != nil {
-			raw, _ := json.Marshal(w.Identity)
-			fmt.Fprintf(&b, "identity: %s\n", raw)
-		}
-		fmt.Fprintf(&b, "\ntask:\n%s\n", w.Task)
-		if w.LastReport != "" {
-			fmt.Fprintf(&b, "\nlast report (%s):\n%s\n", w.ReportAt.Format("01-02 15:04"), w.LastReport)
-		}
-		if sp.db != nil && w.AttemptID != "" {
-			var raw []byte
-			var packet ContextPacket
-			if sp.db.QueryRow("SELECT packet FROM context_packets WHERE packet_key=?", "brief/"+w.AttemptID).Scan(&raw) == nil && json.Unmarshal(raw, &packet) == nil && len(packet.Reasons) > 0 {
-				fmt.Fprintf(&b, "\ncontext %d/%d: %s\n", packet.Tokens, packet.Budget, strings.Join(packet.Reasons, ", "))
-			}
-		}
-		if w.Note != "" {
-			fmt.Fprintf(&b, "\nnote: %s\n", w.Note)
-		}
-		if structuredDriver(w.Driver) {
-			b.WriteString(sp.showEngine(*w))
-			return b.String(), true
-		}
-		return b.String(), true
+	w, err := sp.lookupWorkerLocked(id)
+	if err != nil || w == nil {
+		sp.mu.Unlock()
+		return "", false
 	}
-	return "", false
+	wSnap := *w
+	sp.mu.Unlock()
+
+	fmt.Fprintf(&b, "worker %s (%s)\nstatus: %s  thread: %s  pane: %s  cwd: %s\ncreated: %s by %s\n", wSnap.Name, wSnap.Kind, wSnap.Status, wSnap.Thread, wSnap.PaneID, wSnap.Cwd, wSnap.CreatedAt.Format("01-02 15:04"), wSnap.CreatedBy)
+	if wSnap.Identity != nil {
+		raw, _ := json.Marshal(wSnap.Identity)
+		fmt.Fprintf(&b, "identity: %s\n", raw)
+	}
+	fmt.Fprintf(&b, "\ntask:\n%s\n", wSnap.Task)
+	if wSnap.LastReport != "" {
+		fmt.Fprintf(&b, "\nlast report (%s):\n%s\n", wSnap.ReportAt.Format("01-02 15:04"), wSnap.LastReport)
+	}
+	if roDB := sp.readDB(); roDB != nil && wSnap.AttemptID != "" {
+		var raw []byte
+		var packet ContextPacket
+		if roDB.QueryRow("SELECT packet FROM context_packets WHERE packet_key=?", "brief/"+wSnap.AttemptID).Scan(&raw) == nil && json.Unmarshal(raw, &packet) == nil && len(packet.Reasons) > 0 {
+			fmt.Fprintf(&b, "\ncontext %d/%d: %s\n", packet.Tokens, packet.Budget, strings.Join(packet.Reasons, ", "))
+		}
+	}
+	if wSnap.Note != "" {
+		fmt.Fprintf(&b, "\nnote: %s\n", wSnap.Note)
+	}
+	if structuredDriver(wSnap.Driver) {
+		b.WriteString(sp.showEngine(wSnap))
+	}
+	return b.String(), true
 }
 
 func (sp *Super) List() string {

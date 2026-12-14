@@ -314,15 +314,15 @@ func BuildContext(req ContextRequest) ContextPacket {
 		body := item.body
 		if memCost(header+body) > memBudget {
 			p.Reasons = append(p.Reasons, "budget: "+d.Layer+"/"+d.Slug)
-			switch item.priority {
-			case 0:
+			switch d.Layer {
+			case "current":
 				runes := []rune(body)
 				n := sort.Search(len(runes), func(i int) bool { return memCost(header+string(runes[:i+1])+"…") > memBudget })
 				if n == 0 {
 					continue
 				}
 				body = string(runes[:n]) + "…"
-			case 1:
+			case "conventions", "decisions":
 				pruned, ok := pruneMarkdownSections(body, queryTerms, func(cand string) bool {
 					return memCost(header+cand) <= memBudget
 				})

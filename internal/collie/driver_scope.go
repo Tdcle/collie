@@ -293,22 +293,18 @@ func (s *Server) cacheMachineModels(key string, info *ModelInfo) {
 }
 
 // backfillACPModels populates both the machine model cache and the local probe
-// cache when a live ACP session (e.g. RouterEngine or worker acpSession) reports
-// its AvailableModels.
-func (s *Server) backfillACPModels(machineID string, sess *acpSession) {
-	if sess == nil {
-		return
-	}
-	models := sess.availableModelOpts()
+// cache when a live ACP session (e.g. RouterEngine or worker Ready event)
+// reports its AvailableModels.
+func (s *Server) backfillACPModels(machineID string, models []ModelOpt, defaultModel string) {
 	if len(models) == 0 {
 		return
 	}
-	info := &ModelInfo{Kind: "agy", Models: models, Efforts: []string{}, ProbedAt: time.Now().UnixMilli()}
+	info := &ModelInfo{Kind: "agy", Models: models, Efforts: []string{}, Default: defaultModel, ProbedAt: time.Now().UnixMilli()}
 	if s != nil {
 		key := firstNonEmpty(machineID, "hub") + "\x00agy"
 		s.cacheMachineModels(key, info)
 		if machineID == "" || machineID == "hub" || (s.fleet != nil && func() bool { m, e := s.fleet.machine(machineID); return e == nil && m.Local }()) {
-			cacheLiveACPModels(s.home, sess)
+			cacheLiveACPModelOpts(s.home, models, defaultModel)
 		}
 	}
 }

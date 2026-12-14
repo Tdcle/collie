@@ -284,3 +284,63 @@ func TestApplyEnginePageConcurrentStateAccess(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestEngineUnavailableAndShowUnlockedConcurrency(t *testing.T) {
+	_, sp := newTestServerEnv(t)
+	w := seedEngineTestWorker(t, sp, "w-unavail", "h-unavail", "t-unavail", "a-unavail")
+
+	raw, err := MarshalEngineEvent(&Delta{
+		EventHeader: EventHeader{
+			TurnRef:  TurnRef{SessionRef: w.engineRef(), TurnID: "turn-1"},
+			Sequence: 1,
+		},
+		ItemID: "msg-1",
+		Text:   "partial before 404",
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	stopReader := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stopReader:
+				return
+			default:
+				if out, ok := sp.Show(w.Name); !ok || !strings.Contains(out, w.Name) {
+					t.Errorf("Show(%q) failed: ok=%v", w.Name, ok)
+					return
+				}
+				sp.mu.Lock()
+				_ = sp.st.Workers[w.Name].Status
+				sp.mu.Unlock()
+			}
+		}
+	}()
+
+	notFound := &engineHTTPError{status: 404, message: "handle gone"}
+	_ = sp.engineUnavailable(*w, EngineEventPage{
+		Records:    []EngineRecord{{Cursor: 1, Event: raw}},
+		NextCursor: 1,
+	}, notFound)
+	_ = sp.engineUnavailable(*w, EngineEventPage{}, notFound)
+	_ = sp.engineUnavailable(*w, EngineEventPage{}, notFound)
+
+	close(stopReader)
+	wg.Wait()
+
+	sp.mu.Lock()
+	cur := sp.st.Workers[w.Name]
+	ended, status := cur.Ended, cur.Status
+	sp.mu.Unlock()
+	if !ended || status != "gone" {
+		t.Fatalf("expected worker ended/gone after 3x 404, got ended=%v status=%q", ended, status)
+	}
+	if out, ok := sp.Show(w.Name); !ok || !strings.Contains(out, "partial before 404") {
+		t.Fatalf("expected Show output to include consumed delta, got ok=%v out=%q", ok, out)
+	}
+}

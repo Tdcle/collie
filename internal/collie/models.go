@@ -165,7 +165,10 @@ func cacheLiveACPModels(home string, sess *acpSession) {
 	if sess == nil {
 		return
 	}
-	models := sess.availableModelOpts()
+	cacheLiveACPModelOpts(home, sess.availableModelOpts(), sess.Models.CurrentModelID)
+}
+
+func cacheLiveACPModelOpts(home string, models []ModelOpt, defaultModel string) {
 	if len(models) == 0 {
 		return
 	}
@@ -184,7 +187,7 @@ func cacheLiveACPModels(home string, sess *acpSession) {
 		Kind:     "agy",
 		Models:   models,
 		Efforts:  []string{},
-		Default:  sess.Models.CurrentModelID,
+		Default:  defaultModel,
 	}
 	modelCache.Lock()
 	modelCache.m[key] = modelMark{at: time.Now(), info: info}

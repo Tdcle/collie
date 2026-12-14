@@ -16,7 +16,7 @@ import (
 func TestEngineEventWireFormat(t *testing.T) {
 	h := EventHeader{TurnRef{SessionRef{"w", "h", 4, "thread"}, "turn"}, 3}
 	for _, e := range []EngineEvent{
-		Ready{h, RunInfo{Model: "m"}}, Delta{h, "item", "text"},
+		Ready{EventHeader: h, RunInfo: RunInfo{Model: "m"}}, Delta{h, "item", "text"},
 		ToolActivity{h, "item", "fileChange", "completed", json.RawMessage(`{"id":"item"}`)},
 		InputRequest{h, InputDetails{json.RawMessage("0"), codexApproval, json.RawMessage("{}")}, "requested"},
 		TurnCompleted{EventHeader: h, Usage: &Usage{}}, TurnCompleted{EventHeader: h},

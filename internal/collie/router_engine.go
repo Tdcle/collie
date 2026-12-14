@@ -491,6 +491,8 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 
 	var approvals []AnswerSpec
 	var sessionToSave *routerEngineSession
+	var backfillMachine, backfillDefault string
+	var backfillModels []ModelOpt
 
 	sp.mu.Lock()
 	cur := sp.routerEngine
@@ -517,6 +519,11 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 			}
 			if v.RunInfo.ReasoningEffort != "" {
 				cur.Effort = v.RunInfo.ReasoningEffort
+			}
+			if len(v.AvailableModels) > 0 {
+				backfillMachine = firstNonEmpty(cur.Machine, "hub")
+				backfillModels = v.AvailableModels
+				backfillDefault = v.RunInfo.Model
 			}
 		case *ToolActivity:
 			if step := routerStepFromToolActivity(v); step != "" {
@@ -600,6 +607,10 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 		sp.routerStep = ""
 	}
 	sp.mu.Unlock()
+
+	if len(backfillModels) > 0 && sp.s != nil {
+		sp.s.backfillACPModels(backfillMachine, backfillModels, backfillDefault)
+	}
 
 	if clearPersistedSession {
 		sp.clearRouterEngineSession()

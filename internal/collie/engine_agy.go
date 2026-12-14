@@ -280,6 +280,9 @@ func (d *AgyAcpDriver) Open(ctx context.Context, s OpenSpec) (SessionRef, error)
 	}
 	if err == nil && len(session.Models.AvailableModels) > 0 {
 		cacheLiveACPModels("", &session)
+		d.mu.Lock()
+		d.availableModels = session.availableModelOpts()
+		d.mu.Unlock()
 	}
 	id := firstNonEmpty(session.SessionID, s.ThreadID)
 	var run RunInfo

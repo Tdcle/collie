@@ -239,7 +239,7 @@ func (d *CodexAppServerDriver) Open(ctx context.Context, s OpenSpec) (SessionRef
 	d.session.ThreadID = result.Thread.ID
 	d.run = result.RunInfo
 	d.ready = true
-	d.emit(Ready{d.header(""), d.run})
+	d.emit(Ready{EventHeader: d.header(""), RunInfo: d.run})
 	return d.session, nil
 }
 

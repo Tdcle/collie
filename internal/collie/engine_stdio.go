@@ -30,6 +30,7 @@ type stdioEngine struct {
 	mu                               sync.Mutex
 	session                          SessionRef
 	run                              RunInfo
+	availableModels                  []ModelOpt
 	ready, closing, closed, overflow bool
 	seq                              uint64
 	turn                             *engineTurn
@@ -253,7 +254,7 @@ func (d *stdioEngine) opened(s OpenSpec, id string, run RunInfo, err error) (Ses
 	d.session.ThreadID = id
 	d.run = run
 	d.ready = true
-	d.emit(Ready{d.header(""), run})
+	d.emit(Ready{EventHeader: d.header(""), RunInfo: run, AvailableModels: d.availableModels})
 	return d.session, nil
 }
 func (d *stdioEngine) newTurn(s SendSpec) (TurnRef, error) {

@@ -219,3 +219,35 @@ func TestPrepareMemoryVersionsOnlyTracksDeliveredSources(t *testing.T) {
 		t.Fatalf("turn 2 missing sqlite-rw content: %q", p2.Text)
 	}
 }
+
+func TestBuildContextPrunesDecisionsSections(t *testing.T) {
+	doc := func(layer, slug, content string) ProjectMemoryDoc {
+		return ProjectMemoryDoc{ProjectMemoryKey: ProjectMemoryKey{"proj", layer, slug}, Content: content, Rev: 1}
+	}
+	bigFiller := strings.Repeat("无关历史架构决策背景填充内容用于撑大预算。", 300)
+	decisionsDoc := strings.Join([]string{
+		"# 架构决策记录",
+		"## 旧版部署方案\n" + bigFiller,
+		"## 离线队列断连防抖\n采用 5 秒断连防抖与 60 秒孤儿任务自动恢复机制。",
+		"## 其他无关决策\n" + bigFiller,
+	}, "\n\n")
+
+	p := BuildContext(ContextRequest{
+		Binding:   ProjectBinding{ProjectID: "proj"},
+		Documents: []ProjectMemoryDoc{doc("decisions", "arch-decisions", decisionsDoc)},
+		Brief:     "排查队列问题",
+		Query:     "离线队列断连防抖与孤儿恢复",
+	})
+	if len(p.Sources) != 1 || p.Sources[0].Layer != "decisions" {
+		t.Fatalf("expected decisions doc to be pruned and injected, got sources=%+v reasons=%v", p.Sources, p.Reasons)
+	}
+	if !strings.Contains(p.Text, "5 秒断连防抖") {
+		t.Fatalf("expected relevant decisions ## section to be kept, got text=%q", p.Text)
+	}
+	if strings.Contains(p.Text, "无关历史架构决策背景填充内容") {
+		t.Fatalf("expected irrelevant oversized decisions ## sections to be pruned out")
+	}
+	if p.Tokens > p.Budget {
+		t.Fatalf("pruned decisions packet exceeded budget: tokens=%d budget=%d", p.Tokens, p.Budget)
+	}
+}

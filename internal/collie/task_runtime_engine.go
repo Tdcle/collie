@@ -45,27 +45,45 @@ func (sp *Super) launchReserved(ctx context.Context, w Worker) error {
 	if err != nil {
 		sp.s.cacheAvailableModelsFromOpenError(w.Machine, kinds[w.Kind], err)
 	}
+	if err != nil {
+		var he *engineHTTPError
+		if errors.As(err, &he) && he.status < 500 {
+			sp.mu.Lock()
+			cur := sp.workerMatchesRefLocked(refSnap)
+			if cur == nil || cur.Ended || cur.Stopped || sp.workerStoppingLocked(cur) {
+				sp.mu.Unlock()
+				return ErrTaskTransition
+			}
+			owner := *cur
+			sp.mu.Unlock()
+			failSnap, e := sp.failEngineOperationUnlocked(owner, "open_rejected", err)
+			if e != nil {
+				return e
+			}
+			sp.mu.Lock()
+			cur = sp.workerMatchesRefLocked(refSnap)
+			if cur == nil || cur.Ended || cur.Stopped || sp.workerStoppingLocked(cur) {
+				sp.mu.Unlock()
+				return ErrTaskTransition
+			}
+			sp.applyEngineFailureLocked(cur, failSnap)
+			sp.markWorkerDirtyLocked(w.Name)
+			sp.mu.Unlock()
+			return err
+		}
+	}
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	if cur.Ended || cur.Stopped || sp.workerStoppingLocked(cur) || sp.workerMatchesRefLocked(refSnap) != cur {
 		return ErrTaskTransition
 	}
 	if err != nil {
-		var he *engineHTTPError
-		if errors.As(err, &he) && he.status < 500 {
-			if e := sp.failEngineOperationLocked(cur, "open_rejected", err); e != nil {
-				return e
-			}
-		} else {
-			cur.Status = "unconfirmed"
-			if e := sp.recordAttemptAck(cur, "start", "unconfirmed", "", ""); e != nil {
-				return e
-			}
-			sp.markWorkerDirtyLocked(w.Name)
-			return nil
+		cur.Status = "unconfirmed"
+		if e := sp.recordAttemptAck(cur, "start", "unconfirmed", "", ""); e != nil {
+			return e
 		}
 		sp.markWorkerDirtyLocked(w.Name)
-		return err
+		return nil
 	}
 	if ref.WorkerID != w.Name || ref.HandleID == "" || ref.Epoch == 0 || ref.ThreadID == "" {
 		return errors.New("invalid engine launch receipt")
@@ -166,7 +184,7 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 	owner := *cur
 	sp.mu.Unlock()
 
-	summary, err := sp.ledger.consumeEnginePage(owner, page, snap)
+	out, err := sp.consumeEnginePageUnlocked(owner, page, snap, false)
 	if err != nil {
 		return err
 	}
@@ -175,17 +193,6 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 	// Perform all post-commit DB reads/updates without holding sp.mu so
 	// SQLite IO never blocks unrelated Hub state readers or writers.
 	roDB := sp.readDB()
-	var actualModel, actualEffort string
-	if len(page.Records) > 0 && roDB != nil && owner.AttemptID != "" {
-		_ = roDB.QueryRow("SELECT actual_model,actual_effort FROM task_attempts WHERE attempt_id=?", owner.AttemptID).Scan(&actualModel, &actualEffort)
-	}
-	var failSnap engineFailureSnap
-	if summary == "" && (len(page.Records) > 0 || page.Done) {
-		failSnap, err = readEngineFailure(roDB, owner.AttemptID)
-		if err != nil {
-			return err
-		}
-	}
 	var attn *engineAttention
 	var card string
 	var observed uint64
@@ -208,12 +215,7 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 		sp.mu.Unlock()
 		return nil
 	}
-	sp.applyRunProjectionLocked(cur, actualModel, actualEffort)
-	if summary != "" {
-		sp.noteReportLocked(cur, summary)
-	} else if failSnap.found {
-		sp.applyEngineFailureLocked(cur, failSnap)
-	}
+	sp.projectEnginePageOutcomeLocked(cur, out)
 	if page.more {
 		sp.wakeEngineLocked(w.Name)
 		sp.mu.Unlock()
@@ -333,81 +335,131 @@ func (sp *Super) applyEngineFailureLocked(w *Worker, snap engineFailureSnap) {
 	}
 }
 
-func (sp *Super) consumeEnginePageLocked(w *Worker, page EngineEventPage, snap SessionSnapshot, stopping bool) error {
+type enginePageOutcome struct {
+	summary      string
+	actualModel  string
+	actualEffort string
+	failSnap     engineFailureSnap
+}
+
+func (sp *Super) backfillReadyModelsFromPage(owner Worker, page EngineEventPage) {
+	if sp.s == nil || len(page.Records) == 0 {
+		return
+	}
+	for _, rec := range page.Records {
+		ev, err := UnmarshalEngineEvent(rec.Event)
+		if err != nil {
+			continue
+		}
+		if ready, ok := ev.(*Ready); ok && len(ready.AvailableModels) > 0 {
+			sp.s.backfillACPModels(firstNonEmpty(owner.Machine, "hub"), ready.AvailableModels, ready.RunInfo.Model)
+		}
+	}
+}
+
+func (sp *Super) consumeEnginePageUnlocked(owner Worker, page EngineEventPage, snap SessionSnapshot, stopping bool) (enginePageOutcome, error) {
 	// superStop reserves this worker through the final drain. Carry its intent
 	// only on this copy, before the live worker is marked Stopped.
-	owner := *w
 	owner.Stopped = stopping
 	summary, err := sp.ledger.consumeEnginePage(owner, page, snap)
 	if err != nil {
-		return err
+		return enginePageOutcome{}, err
 	}
-	return sp.projectEnginePageLocked(w, page, summary, stopping)
-}
-func (sp *Super) projectEnginePageLocked(w *Worker, page EngineEventPage, summary string, stopping bool) error {
-	if len(page.Records) > 0 && sp.db != nil && w.AttemptID != "" {
-		var actualModel, actualEffort string
-		if err := sp.readDB().QueryRow("SELECT actual_model,actual_effort FROM task_attempts WHERE attempt_id=?", w.AttemptID).Scan(&actualModel, &actualEffort); err == nil {
-			sp.applyRunProjectionLocked(w, actualModel, actualEffort)
+	sp.backfillReadyModelsFromPage(owner, page)
+	out := enginePageOutcome{summary: summary}
+	roDB := sp.readDB()
+	if len(page.Records) > 0 && roDB != nil && owner.AttemptID != "" {
+		_ = roDB.QueryRow("SELECT actual_model,actual_effort FROM task_attempts WHERE attempt_id=?", owner.AttemptID).Scan(&out.actualModel, &out.actualEffort)
+	}
+	if summary == "" && !stopping && (len(page.Records) > 0 || page.Done) {
+		out.failSnap, err = readEngineFailure(roDB, owner.AttemptID)
+		if err != nil {
+			return enginePageOutcome{}, err
 		}
 	}
-	if summary != "" {
-		sp.noteReportLocked(w, summary)
-	} else if !stopping && (len(page.Records) > 0 || page.Done) {
-		return sp.syncEngineFailureLocked(w)
-	}
-	return nil
+	return out, nil
 }
 
-func (sp *Super) syncEngineFailureLocked(w *Worker) error {
-	snap, err := readEngineFailure(sp.readDB(), w.AttemptID)
-	if err != nil {
-		return err
+func (sp *Super) projectEnginePageOutcomeLocked(w *Worker, out enginePageOutcome) {
+	sp.applyRunProjectionLocked(w, out.actualModel, out.actualEffort)
+	if out.summary != "" {
+		sp.noteReportLocked(w, out.summary)
+	} else if out.failSnap.found {
+		sp.applyEngineFailureLocked(w, out.failSnap)
 	}
-	sp.applyEngineFailureLocked(w, snap)
-	return nil
 }
 
-func (sp *Super) failEngineOperationLocked(w *Worker, code string, cause error) error {
-	if err := sp.ledger.failEngineOperation(*w, code, cause); err != nil {
-		return err
+func (sp *Super) failEngineOperationUnlocked(owner Worker, code string, cause error) (engineFailureSnap, error) {
+	if err := sp.ledger.failEngineOperation(owner, code, cause); err != nil {
+		return engineFailureSnap{}, err
 	}
-	return sp.syncEngineFailureLocked(w)
+	return readEngineFailure(sp.readDB(), owner.AttemptID)
 }
 
 func (sp *Super) engineUnavailable(w Worker, page EngineEventPage, err error) error {
-
 	sp.mu.Lock()
-	defer sp.mu.Unlock()
 	cur := sp.st.Workers[w.Name]
 	if cur == nil || (w.Generation != 0 && cur.Generation != w.Generation) || cur.engineRef() != w.engineRef() || cur.AttemptID != w.AttemptID || cur.Ended || cur.Stopped || sp.workerStoppingLocked(cur) {
+		sp.mu.Unlock()
 		return err
 	}
-	var he *engineHTTPError
+	refSnap := sp.workerRefLocked(cur)
+	owner := *cur
+	sp.mu.Unlock()
 
 	// A handle can disappear between fetching events and the snapshot.
 	// Keep the actual outcome, but never reconcile cards from a missing snapshot.
-	if len(page.Records) > 0 && !page.Truncated {
-		if e := sp.consumeEnginePageLocked(cur, EngineEventPage{Records: page.Records}, SessionSnapshot{}, false); e != nil {
+	hasRecords := len(page.Records) > 0 && !page.Truncated
+	var out enginePageOutcome
+	if hasRecords {
+		var e error
+		out, e = sp.consumeEnginePageUnlocked(owner, EngineEventPage{Records: page.Records}, SessionSnapshot{}, false)
+		if e != nil {
 			return e
 		}
 	}
+
+	sp.mu.Lock()
+	cur = sp.workerMatchesRefLocked(refSnap)
+	if cur == nil || cur.Ended || cur.Stopped || sp.workerStoppingLocked(cur) {
+		sp.mu.Unlock()
+		return err
+	}
+	if hasRecords {
+		sp.projectEnginePageOutcomeLocked(cur, out)
+	}
+	var he *engineHTTPError
 	if !errors.As(err, &he) || he.status != 404 {
 		cur.missedSnapshots = 0
+		sp.mu.Unlock()
 		return err
 	}
 	cur.missedSnapshots++
 	if cur.missedSnapshots < 3 {
+		sp.mu.Unlock()
 		return err
 	}
-	if e := sp.failEngineOperationLocked(cur, "handle_lost", err); e != nil {
+	owner = *cur
+	sp.mu.Unlock()
+
+	failSnap, e := sp.failEngineOperationUnlocked(owner, "handle_lost", err)
+	if e != nil {
 		return e
 	}
+
+	sp.mu.Lock()
+	cur = sp.workerMatchesRefLocked(refSnap)
+	if cur == nil || cur.Ended || cur.Stopped || sp.workerStoppingLocked(cur) {
+		sp.mu.Unlock()
+		return err
+	}
+	sp.applyEngineFailureLocked(cur, failSnap)
 	cur.Ended, cur.Status, cur.Note = true, "gone", engineDiagnostic(err.Error())
 	sp.cancelWorkerRetryLocked(w.Name)
 	sp.clearUnreachableWorkerQueueLocked(w.Name)
 	sp.markWorkerDirtyLocked(w.Name)
 	sp.wakeSubscribersLocked()
+	sp.mu.Unlock()
 	return err
 }
 
@@ -438,14 +490,14 @@ func (sp *Super) engineSend(ctx context.Context, w Worker, key, triggerID, text 
 	if _, err := sp.db.Exec("INSERT INTO engine_prompts(handle_id,turn_id,text) VALUES(?,?,?) ON CONFLICT DO NOTHING", w.HandleID, turn.TurnID, text); err != nil {
 		return err
 	}
+	if _, err := sp.db.Exec(`INSERT INTO engine_turn_watch(attempt_id,turn_id,started_at,seq) SELECT ?,?,?,after_seq FROM engine_deliveries WHERE op_id=? ON CONFLICT DO NOTHING`, w.AttemptID, turn.TurnID, time.Now().UnixMilli(), key); err != nil {
+		return err
+	}
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	cur := sp.st.Workers[w.Name]
 	if cur == nil || (w.Generation != 0 && cur.Generation != w.Generation) || cur.AttemptID != w.AttemptID || cur.engineRef() != w.engineRef() || cur.Stopped || cur.Ended || sp.workerStoppingLocked(cur) {
 		return ErrTaskTransition
-	}
-	if _, err := sp.db.Exec(`INSERT INTO engine_turn_watch(attempt_id,turn_id,started_at,seq) SELECT ?,?,?,after_seq FROM engine_deliveries WHERE op_id=? ON CONFLICT DO NOTHING`, w.AttemptID, turn.TurnID, time.Now().UnixMilli(), key); err != nil {
-		return err
 	}
 	if !first {
 		if cur.FirstTurn == "" {
@@ -495,11 +547,23 @@ func (sp *Super) stopEngine(ctx context.Context, w Worker) error {
 			sp.mu.Unlock()
 			return ErrTaskTransition
 		}
-		err = sp.consumeEnginePageLocked(cur, before, snap, false)
+		refSnap := sp.workerRefLocked(cur)
+		owner := *cur
 		sp.mu.Unlock()
-		if err != nil {
-			return err
+
+		out, e := sp.consumeEnginePageUnlocked(owner, before, snap, false)
+		if e != nil {
+			return e
 		}
+
+		sp.mu.Lock()
+		cur = sp.workerMatchesRefLocked(refSnap)
+		if cur == nil {
+			sp.mu.Unlock()
+			return ErrTaskTransition
+		}
+		sp.projectEnginePageOutcomeLocked(cur, out)
+		sp.mu.Unlock()
 	}
 	sp.acknowledgePage(ctx, w, before)
 	if snap.ActiveTurn != nil {
@@ -535,12 +599,26 @@ func (sp *Super) stopEngine(ctx context.Context, w Worker) error {
 		sp.mu.Unlock()
 		return ErrTaskTransition
 	}
-	err = sp.consumeEnginePageLocked(cur, page, final, true)
+	refSnap := sp.workerRefLocked(cur)
+	owner := *cur
 	sp.mu.Unlock()
-	if err == nil {
-		sp.acknowledgePage(ctx, w, page)
+
+	out, err := sp.consumeEnginePageUnlocked(owner, page, final, true)
+	if err != nil {
+		return err
 	}
-	return err
+
+	sp.mu.Lock()
+	cur = sp.workerMatchesRefLocked(refSnap)
+	if cur == nil {
+		sp.mu.Unlock()
+		return ErrTaskTransition
+	}
+	sp.projectEnginePageOutcomeLocked(cur, out)
+	sp.mu.Unlock()
+
+	sp.acknowledgePage(ctx, w, page)
+	return nil
 }
 
 func (sp *Super) engineAnswer(ctx context.Context, w Worker, body workerAnswer, by string) error {
@@ -596,13 +674,25 @@ func (sp *Super) drainPage(ctx context.Context, w Worker, stopping bool) (Engine
 		sp.mu.Lock()
 		cur := sp.st.Workers[w.Name]
 		if cur == nil || cur.AttemptID != w.AttemptID || cur.engineRef() != w.engineRef() {
-			err = ErrTaskTransition
-		} else {
-			err = sp.consumeEnginePageLocked(cur, page, snap, stopping)
+			sp.mu.Unlock()
+			return page, snap, ErrTaskTransition
 		}
+		refSnap := sp.workerRefLocked(cur)
+		owner := *cur
 		sp.mu.Unlock()
-		if err != nil {
-			return page, snap, err
+
+		out, e := sp.consumeEnginePageUnlocked(owner, page, snap, stopping)
+		if e != nil {
+			return page, snap, e
 		}
+
+		sp.mu.Lock()
+		cur = sp.workerMatchesRefLocked(refSnap)
+		if cur == nil {
+			sp.mu.Unlock()
+			return page, snap, ErrTaskTransition
+		}
+		sp.projectEnginePageOutcomeLocked(cur, out)
+		sp.mu.Unlock()
 	}
 }
