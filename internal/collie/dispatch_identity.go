@@ -128,10 +128,10 @@ func resolveDriverSandboxCeiling(driver, roleSandbox, requestedMode string, ceil
 		case appDriver:
 			return "read-only", "never", mode, nil
 		case acpDriver:
-			if mode == "" {
-				mode = "plan"
+			if m := strings.TrimSpace(mode); m != "" && !strings.EqualFold(m, "plan") {
+				return "", "", "", fmt.Errorf("read-only sandbox ceiling conflicts with --mode %q (only \"plan\" is allowed)", mode)
 			}
-			return "read-only", "on-request", mode, nil
+			return "read-only", "on-request", "plan", nil
 		default:
 			return "", "", "", fmt.Errorf("%s cannot enforce read-only sandbox ceiling", driver)
 		}

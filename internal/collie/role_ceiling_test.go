@@ -173,3 +173,45 @@ func (c *captureOpenDriver) Open(ctx context.Context, s OpenSpec) (SessionRef, e
 	}
 	return c.EngineDriver.Open(ctx, s)
 }
+
+func TestReadOnlySandboxFailClosedAndCodexResumeSandbox(t *testing.T) {
+	// read-only + conflicting --mode default must fail-closed (never silently downgrade).
+	if _, _, _, err := resolveDriverSandboxCeiling(acpDriver, "read-only", "default", nil); err == nil {
+		t.Fatal("expected error for agy read-only + --mode default")
+	}
+	if _, _, _, err := resolveDriverSandboxCeiling(acpDriver, "", "default", []string{"read"}); err == nil {
+		t.Fatal("expected error for agy read-only ceiling + --mode default")
+	}
+	if sb, ap, mode, err := resolveDriverSandboxCeiling(acpDriver, "read-only", "plan", nil); err != nil || sb != "read-only" || ap != "on-request" || mode != "plan" {
+		t.Fatalf("expected agy read-only + plan to succeed, got (%q, %q, %q, %v)", sb, ap, mode, err)
+	}
+	if _, err := acpArgs(OpenSpec{Sandbox: "read-only", ApprovalPolicy: "on-request", Mode: "default"}); err == nil {
+		t.Fatal("expected acpArgs defense-in-depth to reject read-only + default mode")
+	}
+
+	// Codex thread/resume must explicitly pass restricted sandbox when not danger-full-access.
+	method, params := codexOpenParams(OpenSpec{ThreadID: "th-ro", Sandbox: "read-only", ApprovalPolicy: "never"})
+	if method != "thread/resume" || params["sandbox"] != "read-only" {
+		t.Fatalf("codex resume read-only = (%q, %#v)", method, params)
+	}
+	method, params = codexOpenParams(OpenSpec{ThreadID: "th-empty", Sandbox: ""})
+	if method != "thread/resume" || params["sandbox"] != "workspace-write" {
+		t.Fatalf("codex resume empty sandbox should default fail-closed to workspace-write, got (%q, %#v)", method, params)
+	}
+	method, params = codexOpenParams(OpenSpec{ThreadID: "th-full", Sandbox: "danger-full-access"})
+	if method != "thread/resume" || params["sandbox"] != "danger-full-access" {
+		t.Fatalf("codex resume danger-full-access = (%q, %#v)", method, params)
+	}
+
+	// roleMentionHint must include Sandbox and PermissionCeiling.
+	hint := roleMentionHint("请 @审稿人 审查一下改动", []RoleProfile{{
+		Name:              "审稿人",
+		Kind:              "codex",
+		Sandbox:           "read-only",
+		PermissionCeiling: "read,inspect",
+		Note:              "只读审查",
+	}})
+	if !strings.Contains(hint, "sandbox=read-only") || !strings.Contains(hint, "ceiling=read,inspect") {
+		t.Fatalf("expected roleMentionHint to include sandbox and ceiling, got %q", hint)
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -99,14 +100,15 @@ func (sp *Super) enqueueOfflineSpawn(p queuedSpawnPayload, ttl time.Duration) (q
 	taskID := firstNonEmpty(p.Identity.TaskID, "t-"+hashToken(p.Identity.RequestID))
 	p.Identity.TaskID = taskID
 	contract := DispatchContractV1{
-		HighImpact:     p.Identity.HighImpact,
-		TaskID:         taskID,
-		ThreadID:       p.Thread,
-		Role:           "worker",
-		ContractVersion: 1,
-		Goal:           uniqueBrief(p.Task),
-		Acceptance:     uniqueCriteria(p.Identity.Acceptance),
-		ReviewOfTaskID: p.Identity.ReviewOfTaskID,
+		HighImpact:        p.Identity.HighImpact,
+		TaskID:            taskID,
+		ThreadID:          p.Thread,
+		Role:              "worker",
+		ContractVersion:   1,
+		Goal:              uniqueBrief(p.Task),
+		Acceptance:        uniqueCriteria(p.Identity.Acceptance),
+		ReviewOfTaskID:    p.Identity.ReviewOfTaskID,
+		PermissionCeiling: p.Identity.PermissionCeiling,
 	}
 	if p.Identity.Identity != nil && p.Identity.Identity.ProjectID != "" {
 		contract.ProjectID = p.Identity.Identity.ProjectID
@@ -247,6 +249,10 @@ func (sp *Super) drainOfflineQueue(machineID string) {
 	if sp == nil || sp.db == nil || sp.ledger == nil || sp.s == nil || machineID == "" {
 		return
 	}
+	muVal, _ := sp.offlineDrainLocks.LoadOrStore(machineID, &sync.Mutex{})
+	drainMu := muVal.(*sync.Mutex)
+	drainMu.Lock()
+	defer drainMu.Unlock()
 	now := time.Now()
 	sp.expireOfflineQueue(now)
 	sp.releaseOrphanOfflineClaims(now)

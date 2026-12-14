@@ -1,7 +1,9 @@
 package collie
 
 import (
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -228,5 +230,52 @@ func TestOfflineQueueOrphanClaimRecoveryAndPeriodicSweep(t *testing.T) {
 	var opStatus string
 	if err := f.sp.db.QueryRow("SELECT status FROM node_attempt_ops WHERE op_key=?", opKey).Scan(&opStatus); err != nil || opStatus != "launched" {
 		t.Fatalf("expected node_attempt_ops status='launched', got %q (err=%v)", opStatus, err)
+	}
+}
+
+func TestOfflineQueuePreservesPermissionCeilingAndSerializesDrain(t *testing.T) {
+	f := newRuntimeFixture(t)
+	f.machine.EngineCaps = []string{identityCap, engineCapability}
+	f.machine.Online = false
+
+	f.sp.mu.Lock()
+	f.sp.st.Settings.Roles = []RoleProfile{{
+		Name:              "审稿人",
+		Kind:              "codex",
+		Sandbox:           "read-only",
+		PermissionCeiling: "read",
+	}}
+	f.sp.mu.Unlock()
+
+	res := f.post(t, "spawn", map[string]any{
+		"machine": "win", "role": "审稿人", "name": "q-ro-ceil", "task": "offline readonly audit",
+		"thread": "t-ceil", "queue_if_offline": true, "queue_ttl_sec": 3600,
+	}, 202)
+	taskID := res["task_id"].(string)
+
+	// Queued contract must preserve PermissionCeiling.
+	task := ledgerOK[Task](t)(f.sp.ledger.GetTask(taskID))
+	if !slices.Equal(task.PermissionCeiling, []string{"read"}) {
+		t.Fatalf("expected offline queued task PermissionCeiling=[read], got %#v", task.PermissionCeiling)
+	}
+
+	// Bring machine online and race 6 concurrent drainOfflineQueue calls for the same machine.
+	f.machine.Online = true
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			f.sp.drainOfflineQueue("win")
+		}()
+	}
+	wg.Wait()
+
+	if f.sp.offlineQueueCount() != 0 {
+		t.Fatalf("expected offline queue empty after concurrent drains, remaining=%d", f.sp.offlineQueueCount())
+	}
+	var attempts int
+	if err := f.sp.db.QueryRow("SELECT count(*) FROM task_attempts WHERE task_id=?", taskID).Scan(&attempts); err != nil || attempts != 1 {
+		t.Fatalf("expected exactly 1 attempt after concurrent drains, got %d (err=%v)", attempts, err)
 	}
 }

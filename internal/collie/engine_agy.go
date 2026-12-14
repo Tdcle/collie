@@ -207,6 +207,9 @@ func acpArgs(s OpenSpec) ([]string, error) {
 	}
 	switch s.ApprovalPolicy {
 	case "", "on-request":
+		if s.Sandbox == "read-only" && s.Mode != "" && !strings.EqualFold(strings.TrimSpace(s.Mode), "plan") {
+			return nil, fmt.Errorf("ACP read-only sandbox forbids mode %q (only \"plan\" is allowed)", s.Mode)
+		}
 		if s.Mode != "" && s.Mode != "plan" && s.Mode != "default" {
 			return nil, fmt.Errorf("ACP mode %q requires explicit unattended permissions", s.Mode)
 		}

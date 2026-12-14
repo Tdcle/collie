@@ -161,17 +161,7 @@ func NewCodexAppServerDriver(executable string) *CodexAppServerDriver {
 func (*CodexAppServerDriver) Caps() Capabilities {
 	return Capabilities{Resume: true, Interrupt: true, CommandApproval: true, UserInput: true}
 }
-func (d *CodexAppServerDriver) Open(ctx context.Context, s OpenSpec) (SessionRef, error) {
-	r, err := d.start(ctx, s, d.command(), false, d.onFrame)
-	if err != nil {
-		return SessionRef{}, err
-	}
-	defer close(d.openDone)
-	initParams := map[string]any{"clientInfo": map[string]string{"name": "collie", "version": "1"}, "capabilities": map[string]bool{"experimentalApi": true}}
-	err = d.callWithWatchdog(ctx, r, "initialize", initParams, nil)
-	if err == nil {
-		err = r.write(ctx, rpcFrame{Method: "initialized", Params: json.RawMessage("{}")})
-	}
+func codexOpenParams(s OpenSpec) (string, map[string]any) {
 	method := "thread/start"
 	params := map[string]any{}
 	if s.ThreadID != "" {
@@ -187,12 +177,33 @@ func (d *CodexAppServerDriver) Open(ctx context.Context, s OpenSpec) (SessionRef
 	if s.ApprovalPolicy != "" {
 		params["approvalPolicy"] = s.ApprovalPolicy
 	}
-	if s.Sandbox != "" {
-		params["sandbox"] = s.Sandbox
+	sandbox := strings.TrimSpace(s.Sandbox)
+	if method == "thread/resume" && sandbox != "danger-full-access" {
+		if sandbox == "" {
+			sandbox = "workspace-write"
+		}
+		params["sandbox"] = sandbox
+	} else if sandbox != "" {
+		params["sandbox"] = sandbox
 	}
 	if s.Effort != "" {
 		params["config"] = map[string]string{"model_reasoning_effort": s.Effort}
 	}
+	return method, params
+}
+
+func (d *CodexAppServerDriver) Open(ctx context.Context, s OpenSpec) (SessionRef, error) {
+	r, err := d.start(ctx, s, d.command(), false, d.onFrame)
+	if err != nil {
+		return SessionRef{}, err
+	}
+	defer close(d.openDone)
+	initParams := map[string]any{"clientInfo": map[string]string{"name": "collie", "version": "1"}, "capabilities": map[string]bool{"experimentalApi": true}}
+	err = d.callWithWatchdog(ctx, r, "initialize", initParams, nil)
+	if err == nil {
+		err = r.write(ctx, rpcFrame{Method: "initialized", Params: json.RawMessage("{}")})
+	}
+	method, params := codexOpenParams(s)
 	var result struct {
 		Thread struct {
 			ID string `json:"id"`

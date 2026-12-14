@@ -40,6 +40,7 @@ type Super struct {
 	requestMu  sync.Mutex
 	offlineWakeMu        sync.Mutex
 	offlineWakeTimers    map[string]*time.Timer
+	offlineDrainLocks    sync.Map // machineID -> *sync.Mutex
 	offlineQueueDebounce time.Duration
 	bin        string
 	dir        string // ~/.config/collie

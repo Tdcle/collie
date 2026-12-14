@@ -66,6 +66,12 @@ func (r RoleProfile) writeDetails(b *strings.Builder) {
 		fmt.Fprintf(b, " effort=%s", r.Effort)
 	}
 	fmt.Fprintf(b, " machine=%s", firstNonEmpty(r.Machine, "auto"))
+	if r.Sandbox != "" {
+		fmt.Fprintf(b, " sandbox=%s", r.Sandbox)
+	}
+	if r.PermissionCeiling != "" {
+		fmt.Fprintf(b, " ceiling=%s", r.PermissionCeiling)
+	}
 	if r.Note != "" {
 		fmt.Fprintf(b, " note=%q", r.Note)
 	}
