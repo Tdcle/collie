@@ -205,3 +205,37 @@ func (sp *Super) terminateWorkerLocked(w *Worker) error {
 	}
 	return err
 }
+
+// autoAcceptOnStopLocked implicitly accepts routine tasks without structured
+// acceptance criteria or explicit review/authorization requirements when
+// stopped normally after submitting a result.
+func (sp *Super) autoAcceptOnStopLocked(w *Worker) error {
+	if w.AttemptID == "" || sp.ledger == nil {
+		return nil
+	}
+	t, err := sp.ledger.GetTask(w.TaskID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	if t.LatestAttemptID != w.AttemptID || t.ScheduleState != ScheduleTerminal || t.ReviewState != ReviewSubmitted {
+		return nil
+	}
+	if len(t.Acceptance) > 0 || t.requiresAuthorization() || t.ReviewOfTaskID != "" || len(t.FailedCriteria) > 0 {
+		return nil
+	}
+	_, err = sp.ledger.Review("auto-accept/"+w.AttemptID, TaskReview{
+		TaskID:    t.TaskID,
+		AttemptID: w.AttemptID,
+		Decision:  ReviewAccepted,
+		Note:      "无结构化标准自动结单",
+		Implicit:  true,
+		reviewer:  "stop-auto",
+	})
+	if errors.Is(err, ErrTaskTransition) {
+		return nil
+	}
+	return err
+}

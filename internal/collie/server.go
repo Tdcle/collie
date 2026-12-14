@@ -208,7 +208,7 @@ func (s *Server) machineAllowed(r *http.Request, d *Device) bool {
 		case "propose", "commit", "approve", "reject", "revert", "restore":
 			return true
 		}
-	case "GET /api/super/ledger/pending", "POST /api/super/spawn", "POST /api/super/reply", "POST /api/super/send", "OPTIONS /api/super/send",
+	case "GET /api/super/ledger/pending", "POST /api/super/ledger/accept-stale", "POST /api/super/spawn", "POST /api/super/reply", "POST /api/super/send", "OPTIONS /api/super/send",
 		"PUT /api/super/sends/{id}", "GET /api/super/sends/{id}", "POST /api/super/subscribe",
 		"POST /api/super/stop", "POST /api/super/answer", "GET /api/super/show/{id}",
 		"GET /api/super/timers", "POST /api/super/timers", "POST /api/super/timers/{id}/delete", "POST /api/super/exec":

@@ -14,6 +14,7 @@ import (
 const storageSchema = `
 CREATE TABLE IF NOT EXISTS storage_samples(day TEXT PRIMARY KEY, sizes TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS storage_candidates ON tasks(updated_at) WHERE review_state='accepted' AND schedule_state='terminal';
+CREATE INDEX IF NOT EXISTS storage_terminal_candidates ON tasks(updated_at) WHERE schedule_state='terminal';
 CREATE INDEX IF NOT EXISTS storage_outbox ON task_outbox(task_id) WHERE status='pending';
 `
 
@@ -81,9 +82,8 @@ func (sp *Super) sampleStorage(ctx context.Context) {
 const retentionSQL = `
 WITH eligible AS MATERIALIZED (
  SELECT t.task_id FROM tasks t
- WHERE t.review_state='accepted' AND t.schedule_state='terminal' AND t.updated_at>0 AND t.updated_at<?1
- AND EXISTS(SELECT 1 FROM task_attempts x WHERE x.task_id=t.task_id AND x.attempt_id=t.latest_attempt_id AND x.status='completed')
- AND EXISTS(SELECT 1 FROM task_events v WHERE v.task_id=t.task_id AND v.attempt_id=t.latest_attempt_id AND v.kind='reviewed' AND json_extract(v.payload_json,'$.decision')='accepted')
+ WHERE t.schedule_state='terminal' AND t.updated_at>0 AND t.updated_at<?1
+ AND EXISTS(SELECT 1 FROM task_attempts x WHERE x.task_id=t.task_id AND x.attempt_id=t.latest_attempt_id AND x.status IN ('completed','cancelled','failed','interrupted'))
  AND NOT EXISTS(SELECT 1 FROM task_attempts x WHERE x.task_id=t.task_id AND (x.ended_at<=0 OR x.ended_at>=?1 OR x.status NOT IN ('completed','cancelled','failed','interrupted','superseded')))
  AND NOT EXISTS(SELECT 1 FROM task_requests r WHERE r.task_id=t.task_id AND r.status='open')
  AND NOT EXISTS(SELECT 1 FROM task_outbox o WHERE o.task_id=t.task_id AND o.status='pending')
@@ -127,7 +127,7 @@ func retention(ctx context.Context, db *sql.DB, now time.Time, digest string) (r
 		return plan, err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, retentionSQL, now.AddDate(0, 0, -30).UnixMilli())
+	rows, err := tx.QueryContext(ctx, retentionSQL, now.Add(-48*time.Hour).UnixMilli())
 	if err != nil {
 		return plan, err
 	}

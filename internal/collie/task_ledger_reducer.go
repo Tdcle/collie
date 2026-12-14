@@ -194,6 +194,7 @@ func reportInTx(tx *sql.Tx, p ReportPayloadV1) (TaskReceipt, error) {
 type TaskReview struct {
 	ExpectedRevision int64 `json:"expected_revision,omitempty"`
 	Authorized       bool  `json:"authorized,omitempty"`
+	Implicit         bool  `json:"implicit,omitempty"`
 	reviewer         string
 	privileged       bool
 	TaskID           string        `json:"task_id"`

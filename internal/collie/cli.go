@@ -566,10 +566,33 @@ func cliReview(decision string, args []string) error {
 	fs.StringVar(&note, "note", "", "review rationale")
 	revision := fs.Int64("revision", 0, "submitted revision from ledger pending")
 	authorize := fs.Bool("authorize-review", false, "explicitly authorize high-impact review")
+	stale := fs.Bool("stale", false, "batch-accept stopped/gone tasks still in submitted state")
 	var passed, failed multiFlag
 	fs.Var(&passed, "passed", "passed criterion ID or ID=evidence (repeatable)")
 	fs.Var(&failed, "failed", "failed criterion as ID=evidence (repeatable)")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *stale {
+		if decision != "ledger accept" {
+			return fmt.Errorf("--stale is only supported for ledger accept")
+		}
+		if fs.NArg() != 0 || *attempt != "" || len(passed) > 0 || len(failed) > 0 {
+			return fmt.Errorf("usage: collie ledger accept --stale [--note TEXT]")
+		}
+		b, err := cliCall("POST", "/api/super/ledger/accept-stale", map[string]any{"note": note})
+		if err == nil {
+			var res struct {
+				Accepted int      `json:"accepted"`
+				Skipped  int      `json:"skipped"`
+				TaskIDs  []string `json:"task_ids"`
+			}
+			if json.Unmarshal(b, &res) == nil {
+				fmt.Printf("accepted=%d skipped=%d\n", res.Accepted, res.Skipped)
+			} else {
+				printResult(b)
+			}
+		}
 		return err
 	}
 	if fs.NArg() != 1 || *attempt == "" {

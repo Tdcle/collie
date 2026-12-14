@@ -76,7 +76,9 @@ func (t Task) requiresAuthorization() bool {
 // Add provenance to the audit only, preserving legacy receipt hashes.
 func (m *ledgerMutation) reviewAudit(r TaskReview) error {
 	mode := "manual"
-	if len(r.Checks) > 0 {
+	if r.Implicit {
+		mode = "implicit"
+	} else if len(r.Checks) > 0 {
 		mode = "evidence"
 		for _, c := range r.Checks {
 			if strings.TrimSpace(c.Evidence) == "" {

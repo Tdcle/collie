@@ -29,18 +29,25 @@ func TestRetentionReplica(t *testing.T) {
 	ok := ledgerOK[TaskReceipt](t)
 	ok(l.Report(ReportPayloadV1{EventID: "result", TaskID: "t", AttemptID: "a", Seq: 1, Kind: "result", Summary: "verified"}))
 	exec := func(q string, args ...any) { t.Helper(); ledgerOK[sql.Result](t)(db.Exec(q, args...)) }
-	age := func() {
-		exec("UPDATE tasks SET updated_at=?", old)
-		exec("UPDATE task_attempts SET ended_at=?", old)
+	ageAt := func(ts int64) {
+		exec("UPDATE tasks SET updated_at=?", ts)
+		exec("UPDATE task_attempts SET ended_at=?", ts)
 		exec("UPDATE task_outbox SET status='delivered'")
 	}
-	age()
+	age := func() { ageAt(old) }
 	preview := func() retentionPlan {
 		t.Helper()
 		return ledgerOK[retentionPlan](t)(retention(t.Context(), db, now, ""))
 	}
+	// Terminal submitted task younger than 48h is not eligible yet.
+	ageAt(now.Add(-24 * time.Hour).UnixMilli())
 	if p := preview(); p.Rows != 0 {
-		t.Fatal("submitted", p)
+		t.Fatal("too young", p)
+	}
+	// Terminal submitted task older than 48h IS eligible (decoupled from accepted review_state).
+	ageAt(now.Add(-49 * time.Hour).UnixMilli())
+	if p := preview(); p.Rows != 128 || p.Bytes <= 0 {
+		t.Fatal("submitted terminal >48h should be eligible", p)
 	}
 	review := TaskReview{TaskID: "t", AttemptID: "a", Decision: ReviewAccepted, Checks: []ReportCheck{{ID: "race", Outcome: "passed", Evidence: "verified"}}}
 	receipt := ok(l.Review("accept", review))

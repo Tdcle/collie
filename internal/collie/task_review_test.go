@@ -95,3 +95,87 @@ func TestReviewMigrationPreservesPhase2TaskAndAttempt(t *testing.T) {
 		t.Fatal(task, a)
 	}
 }
+
+func TestAutoAcceptOnStopAndStaleBatchAccept(t *testing.T) {
+	f := newRuntimeFixture(t)
+	f.machine.EngineCaps = []string{identityCap, engineCapability}
+
+	// 1. Routine task without --criterion -> stop auto-accepts with review_mode="implicit"
+	resRoutine := f.post(t, "spawn", map[string]any{
+		"machine": "win", "kind": "codex", "name": "routine-w", "task": "check status",
+	}, 202)
+	routineTaskID := resRoutine["task_id"].(string)
+	routineAttemptID := resRoutine["attempt_id"].(string)
+	if _, err := f.sp.ledger.Report(ReportPayloadV1{EventID: "r1", TaskID: routineTaskID, AttemptID: routineAttemptID, Seq: 1, Kind: "result", Summary: "all good"}); err != nil {
+		t.Fatal(err)
+	}
+	f.post(t, "stop", map[string]any{"worker": "routine-w"}, 200)
+	routineTask := ledgerOK[Task](t)(f.sp.ledger.GetTask(routineTaskID))
+	if routineTask.ReviewState != ReviewAccepted {
+		t.Fatalf("expected routine task auto-accepted on stop, got %s", routineTask.ReviewState)
+	}
+	var reviewMode, reviewNote string
+	if err := f.sp.db.QueryRow("SELECT json_extract(payload_json,'$.review_mode'),json_extract(payload_json,'$.note') FROM task_events WHERE kind='reviewed' AND task_id=?", routineTaskID).Scan(&reviewMode, &reviewNote); err != nil {
+		t.Fatal(err)
+	}
+	if reviewMode != "implicit" || reviewNote != "无结构化标准自动结单" {
+		t.Fatalf("unexpected implicit review audit: mode=%q note=%q", reviewMode, reviewNote)
+	}
+
+	// 2. Task WITH --criterion -> stop keeps review_state="submitted"
+	resCrit := f.post(t, "spawn", map[string]any{
+		"machine": "win", "kind": "codex", "name": "crit-w", "task": "implement feature",
+		"acceptance": []AcceptanceCriterion{{ID: "unit", Check: "go test"}},
+	}, 202)
+	critTaskID := resCrit["task_id"].(string)
+	critAttemptID := resCrit["attempt_id"].(string)
+	if _, err := f.sp.ledger.Report(ReportPayloadV1{EventID: "r2", TaskID: critTaskID, AttemptID: critAttemptID, Seq: 1, Kind: "result", Summary: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	f.post(t, "stop", map[string]any{"worker": "crit-w"}, 200)
+	critTask := ledgerOK[Task](t)(f.sp.ledger.GetTask(critTaskID))
+	if critTask.ReviewState != ReviewSubmitted {
+		t.Fatalf("expected criterion task to stay submitted on stop, got %s", critTask.ReviewState)
+	}
+
+	// 3. High-impact task -> stop keeps review_state="submitted"
+	resHigh := f.post(t, "spawn", map[string]any{
+		"machine": "win", "kind": "codex", "name": "high-w", "task": "deploy prod", "high_impact": true,
+	}, 202)
+	highTaskID := resHigh["task_id"].(string)
+	highAttemptID := resHigh["attempt_id"].(string)
+	if _, err := f.sp.ledger.Report(ReportPayloadV1{EventID: "r3", TaskID: highTaskID, AttemptID: highAttemptID, Seq: 1, Kind: "result", Summary: "deployed"}); err != nil {
+		t.Fatal(err)
+	}
+	f.post(t, "stop", map[string]any{"worker": "high-w"}, 200)
+	highTask := ledgerOK[Task](t)(f.sp.ledger.GetTask(highTaskID))
+	if highTask.ReviewState != ReviewSubmitted {
+		t.Fatalf("expected high-impact task to stay submitted on stop, got %s", highTask.ReviewState)
+	}
+
+	// 4. Live worker with submitted task should NOT be accepted by --stale
+	resLive := f.post(t, "spawn", map[string]any{
+		"machine": "win", "kind": "codex", "name": "live-w", "task": "keep running",
+		"acceptance": []AcceptanceCriterion{{ID: "c1", Check: "ok"}},
+	}, 202)
+	liveTaskID := resLive["task_id"].(string)
+	liveAttemptID := resLive["attempt_id"].(string)
+	if _, err := f.sp.ledger.Report(ReportPayloadV1{EventID: "r4", TaskID: liveTaskID, AttemptID: liveAttemptID, Seq: 1, Kind: "result", Summary: "reported"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Batch accept stale tasks: settles crit-w (stopped), skips high-w (high-impact), ignores live-w (still live)
+	staleRes := f.post(t, "ledger/accept-stale", map[string]any{"note": "cleanup old"}, 200)
+	if int(staleRes["accepted"].(float64)) != 1 || int(staleRes["skipped"].(float64)) != 1 {
+		t.Fatalf("unexpected stale accept result: %#v", staleRes)
+	}
+	if ledgerOK[Task](t)(f.sp.ledger.GetTask(critTaskID)).ReviewState != ReviewAccepted {
+		t.Fatal("expected stopped crit task accepted by --stale")
+	}
+	if ledgerOK[Task](t)(f.sp.ledger.GetTask(highTaskID)).ReviewState != ReviewSubmitted {
+		t.Fatal("expected high-impact task skipped by --stale")
+	}
+	if ledgerOK[Task](t)(f.sp.ledger.GetTask(liveTaskID)).ReviewState != ReviewSubmitted {
+		t.Fatal("expected live worker task untouched by --stale")
+	}
+}

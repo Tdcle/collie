@@ -37,6 +37,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("POST /api/super/ledger/storage", s.ledgerStorage)
 	api("GET /api/super/ledger/events", s.ledgerEvents)
 	api("POST /api/super/ledger/rework", s.reviewTask)
+	api("POST /api/super/ledger/accept-stale", s.acceptStaleTasks)
 	api("POST /api/super/say", s.superSay)
 	api("POST /api/super/reply", s.superReply)
 	api("POST /api/super/dismiss", s.superDismiss)
@@ -1171,6 +1172,15 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 		runtimeHTTPError(w, err)
 		return
 	}
+	if !body.Force {
+		if err := sp.autoAcceptOnStopLocked(wk); err != nil {
+			sp.rollbackWorkerStopLocked(stopAttempt)
+			sp.mu.Unlock()
+			sp.requestMu.Unlock()
+			runtimeHTTPError(w, err)
+			return
+		}
+	}
 	if _, ok := sp.commitWorkerStopLocked(stopAttempt, now); !ok {
 		sp.rollbackWorkerStopLocked(stopAttempt)
 		sp.mu.Unlock()
@@ -1181,6 +1191,100 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 	sp.mu.Unlock()
 	sp.requestMu.Unlock()
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) acceptStaleTasks(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Note string `json:"note,omitempty"`
+	}
+	if r.Body != nil {
+		var raw bytes.Buffer
+		if _, err := io.Copy(&raw, io.LimitReader(r.Body, 64<<10)); err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		if len(bytes.TrimSpace(raw.Bytes())) > 0 {
+			if err := json.Unmarshal(raw.Bytes(), &body); err != nil {
+				writeJSON(w, 400, map[string]string{"error": err.Error()})
+				return
+			}
+		}
+	}
+	sp := s.sup
+	if sp == nil || sp.db == nil || sp.ledger == nil {
+		writeJSON(w, 503, map[string]string{"error": "ledger unavailable"})
+		return
+	}
+	note := firstNonEmpty(strings.TrimSpace(body.Note), "批量结清历史已停机待验任务")
+	type cand struct {
+		taskID, attemptID, workerName string
+	}
+	rows, err := sp.db.Query(`SELECT t.task_id,t.latest_attempt_id,coalesce(a.worker_name,'')
+ FROM tasks t LEFT JOIN task_attempts a ON a.attempt_id=t.latest_attempt_id
+ WHERE t.review_state='submitted' AND t.latest_attempt_id!=''`)
+	if err != nil {
+		runtimeHTTPError(w, err)
+		return
+	}
+	var cands []cand
+	for rows.Next() {
+		var c cand
+		if err := rows.Scan(&c.taskID, &c.attemptID, &c.workerName); err != nil {
+			rows.Close()
+			runtimeHTTPError(w, err)
+			return
+		}
+		cands = append(cands, c)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		runtimeHTTPError(w, err)
+		return
+	}
+
+	accepted := []string{}
+	skipped := 0
+	for _, c := range cands {
+		live := false
+		sp.mu.Lock()
+		if wk := sp.st.Workers[c.workerName]; wk != nil && wk.AttemptID == c.attemptID && !wk.Ended && !wk.Stopped && wk.Status != "gone" {
+			live = true
+		}
+		sp.mu.Unlock()
+		if live {
+			continue
+		}
+		task, err := sp.ledger.GetTask(c.taskID)
+		if err != nil {
+			continue
+		}
+		if task.ReviewState != ReviewSubmitted || task.LatestAttemptID != c.attemptID {
+			continue
+		}
+		if task.requiresAuthorization() {
+			skipped++
+			continue
+		}
+		_, err = sp.ledger.Review("stale-accept/"+c.attemptID, TaskReview{
+			TaskID:    c.taskID,
+			AttemptID: c.attemptID,
+			Decision:  ReviewAccepted,
+			Note:      note,
+			Implicit:  true,
+			reviewer:  "stale-accept",
+		})
+		if err != nil {
+			skipped++
+			continue
+		}
+		accepted = append(accepted, c.taskID)
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok":       true,
+		"accepted": len(accepted),
+		"skipped":  skipped,
+		"task_ids": accepted,
+	})
 }
 
 type statusCaptureWriter struct {
