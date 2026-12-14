@@ -4,25 +4,73 @@ package collie
 
 import (
 	"io"
+	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"syscall"
 )
 
 type linuxKeepAwake struct {
-	mu    sync.Mutex
-	cmd   *exec.Cmd
-	stdin io.WriteCloser
+	mu     sync.Mutex
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	getenv func(string) string
+	stat   func(string) (os.FileInfo, error)
 }
 
 func newPlatformKeepAwake() keepAwakeBackend {
-	return &linuxKeepAwake{}
+	return &linuxKeepAwake{
+		getenv: os.Getenv,
+		stat:   os.Stat,
+	}
+}
+
+func isTruthyEnv(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+// shouldSkipLinuxKeepAwake returns true in headless/cloud Linux environments or
+// when COLLIE_NO_KEEPAWAKE is explicitly set, so cloud Hubs do not needlessly
+// spawn systemd-inhibit + cat processes.
+func shouldSkipLinuxKeepAwake(getenv func(string) string, stat func(string) (os.FileInfo, error)) bool {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	if stat == nil {
+		stat = os.Stat
+	}
+	if isTruthyEnv(getenv("COLLIE_NO_KEEPAWAKE")) {
+		return true
+	}
+	hasDisplay := strings.TrimSpace(getenv("DISPLAY")) != "" ||
+		strings.TrimSpace(getenv("WAYLAND_DISPLAY")) != ""
+	if !hasDisplay {
+		sessionType := strings.ToLower(strings.TrimSpace(getenv("XDG_SESSION_TYPE")))
+		hasDisplay = sessionType == "x11" || sessionType == "wayland"
+	}
+	if !hasDisplay {
+		return true
+	}
+	// Require systemd-logind D-Bus socket (org.freedesktop.login1) to be present.
+	if _, err := stat("/run/dbus/system_bus_socket"); err != nil {
+		return true
+	}
+	return false
 }
 
 func (l *linuxKeepAwake) Acquire() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.cmd != nil {
+		return nil
+	}
+	if shouldSkipLinuxKeepAwake(l.getenv, l.stat) {
 		return nil
 	}
 	bin, err := exec.LookPath("systemd-inhibit")

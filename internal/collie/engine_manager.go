@@ -26,13 +26,21 @@ type EngineManager struct {
 	factories      map[string]func() EngineDriver
 	epoch          uint64
 	closed         bool
+	keepAwake      *keepAwakeController
 }
 
 func NewEngineManager(limit, history int, factory func() EngineDriver) (*EngineManager, error) {
 	if limit < 1 || history < 1 || factory == nil {
 		return nil, errors.New("engine limit, history and driver factory are required")
 	}
-	return &EngineManager{bootID: uuid4(), active: make(map[string]*EngineHandle), limit: limit, history: history, factories: map[string]func() EngineDriver{appDriver: factory}}, nil
+	return &EngineManager{
+		bootID:    uuid4(),
+		active:    make(map[string]*EngineHandle),
+		limit:     limit,
+		history:   history,
+		factories: map[string]func() EngineDriver{appDriver: factory},
+		keepAwake: newKeepAwakeController(defaultKeepAwakeGrace, nil),
+	}, nil
 }
 
 type EngineRecord struct {
@@ -52,7 +60,9 @@ type EngineEventPage struct {
 
 type EngineHandle struct {
 	identity       SessionRef // immutable reservation identity
+	manager        *EngineManager
 	driver         EngineDriver
+	sessionState   string // guarded by manager.mu: starting, running, idle, waiting_input
 	mu             sync.Mutex
 	ring           []EngineRecord
 	latest         uint64
@@ -95,8 +105,16 @@ func (m *EngineManager) open(ctx context.Context, s OpenSpec, reserve func(Sessi
 	}
 	m.epoch++
 	s.HandleID, s.Epoch = uuid4(), m.epoch
-	h := &EngineHandle{identity: SessionRef{WorkerID: s.WorkerID, HandleID: s.HandleID, Epoch: s.Epoch}, driver: factory(), ring: make([]EngineRecord, m.history), done: make(chan struct{})}
+	h := &EngineHandle{
+		identity:     SessionRef{WorkerID: s.WorkerID, HandleID: s.HandleID, Epoch: s.Epoch},
+		manager:      m,
+		driver:       factory(),
+		sessionState: "starting",
+		ring:         make([]EngineRecord, m.history),
+		done:         make(chan struct{}),
+	}
 	m.active[s.WorkerID] = h
+	m.syncKeepAwakeLocked()
 	m.mu.Unlock()
 	if reserve != nil {
 		ref := h.identity
@@ -105,6 +123,7 @@ func (m *EngineManager) open(ctx context.Context, s OpenSpec, reserve func(Sessi
 			m.mu.Lock()
 			delete(m.active, s.WorkerID)
 			close(h.done)
+			m.syncKeepAwakeLocked()
 			m.mu.Unlock()
 			return nil, SessionRef{}, err
 		}
@@ -131,7 +150,60 @@ func (m *EngineManager) collect(worker string, h *EngineHandle) {
 	}
 	m.retired = append(m.retired, h)
 	close(h.done)
+	m.syncKeepAwakeLocked()
 	m.mu.Unlock()
+}
+
+func (m *EngineManager) hasActiveKeepAwakeSessionLocked() bool {
+	for _, h := range m.active {
+		if h == nil {
+			continue
+		}
+		if h.sessionState == "starting" || h.sessionState == "running" {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *EngineManager) syncKeepAwakeLocked() {
+	if m.keepAwake == nil {
+		return
+	}
+	m.keepAwake.Sync(m.hasActiveKeepAwakeSessionLocked())
+}
+
+func (m *EngineManager) setHandleState(h *EngineHandle, state string) {
+	if m == nil || h == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	h.sessionState = state
+	m.syncKeepAwakeLocked()
+}
+
+func (m *EngineManager) setHandleStateIf(h *EngineHandle, wantCurrent, next string) {
+	if m == nil || h == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if h.sessionState == wantCurrent {
+		h.sessionState = next
+		m.syncKeepAwakeLocked()
+	}
+}
+
+func (m *EngineManager) setKeepAwake(ka *keepAwakeController) {
+	m.mu.Lock()
+	old := m.keepAwake
+	m.keepAwake = ka
+	m.syncKeepAwakeLocked()
+	m.mu.Unlock()
+	if old != nil && old != ka {
+		old.Close()
+	}
 }
 
 func (m *EngineManager) findHandle(ref SessionRef) *EngineHandle {
@@ -160,13 +232,21 @@ func (m *EngineManager) Lookup(worker string) (*EngineHandle, bool) {
 
 func (h *EngineHandle) Caps() Capabilities { return h.driver.Caps() }
 func (h *EngineHandle) Send(ctx context.Context, s SendSpec) (TurnRef, error) {
-	return h.driver.Send(ctx, s)
+	ref, err := h.driver.Send(ctx, s)
+	if err == nil && h.manager != nil {
+		h.manager.setHandleState(h, "running")
+	}
+	return ref, err
 }
 func (h *EngineHandle) Interrupt(ctx context.Context, t TurnRef) error {
 	return h.driver.Interrupt(ctx, t)
 }
 func (h *EngineHandle) Answer(ctx context.Context, a AnswerSpec) error {
-	return h.driver.Answer(ctx, a)
+	err := h.driver.Answer(ctx, a)
+	if err == nil && h.manager != nil {
+		h.manager.setHandleState(h, "running")
+	}
+	return err
 }
 func (h *EngineHandle) Snapshot(ctx context.Context) (SessionSnapshot, error) {
 	return h.driver.Snapshot(ctx)
@@ -211,12 +291,16 @@ func (h *EngineHandle) Close(ctx context.Context) error {
 func (m *EngineManager) Close(ctx context.Context) error {
 	m.mu.Lock()
 	m.closed = true
+	ka := m.keepAwake
 	results := make(chan error, len(m.active))
 	count := len(m.active)
 	for _, h := range m.active {
 		go func() { results <- h.Close(ctx) }()
 	}
 	m.mu.Unlock()
+	if ka != nil {
+		defer ka.Close()
+	}
 	var errs []error
 	for range count {
 		select {
@@ -237,7 +321,6 @@ const ringBytes = 8 << 20
 // reader, even if a new chunk belongs to the same native item.
 func (m *EngineManager) publish(h *EngineHandle, e EngineEvent) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	n := uint64(len(h.ring))
 	d, isDelta := e.(Delta)
 	merge := isDelta && h.lastDelta != nil && h.exposed < h.latest && d.TurnRef == h.lastDelta.TurnRef && d.ItemID == h.lastDelta.ItemID && len(d.Text)+len(h.lastDelta.Text) <= 8192
@@ -276,4 +359,19 @@ func (m *EngineManager) publish(h *EngineHandle, e EngineEvent) {
 	h.ring[h.latest%n] = EngineRecord{h.latest + 1, data}
 	h.latest++
 	h.bytes += len(data)
+	h.mu.Unlock()
+	switch ev := e.(type) {
+	case Ready:
+		m.setHandleStateIf(h, "starting", "idle")
+	case Delta, ToolActivity:
+		m.setHandleState(h, "running")
+	case InputRequest:
+		if ev.Phase == "requested" {
+			m.setHandleState(h, "waiting_input")
+		} else if ev.Phase == "resolved" {
+			m.setHandleState(h, "running")
+		}
+	case TurnCompleted, Fault:
+		m.setHandleState(h, "idle")
+	}
 }

@@ -1,6 +1,7 @@
 package collie
 
 import (
+	"context"
 	"encoding/json"
 	"path/filepath"
 	"runtime"
@@ -205,5 +206,103 @@ func TestClassifyOOMAndPayloadTooLarge(t *testing.T) {
 	inc := turnIncident(&TurnCompleted{Status: "failed", Error: json.RawMessage(`{"message":"HTTP 413 Payload Too Large"}`)})
 	if inc.Category != FailurePayloadTooLarge {
 		t.Fatalf("turnIncident category = %q, want %q", inc.Category, FailurePayloadTooLarge)
+	}
+}
+
+type fakeKeepAwakeEngineDriver struct {
+	mu     sync.Mutex
+	events chan EngineEvent
+	closed bool
+}
+
+func newFakeKeepAwakeEngineDriver() *fakeKeepAwakeEngineDriver {
+	return &fakeKeepAwakeEngineDriver{events: make(chan EngineEvent, 16)}
+}
+
+func (d *fakeKeepAwakeEngineDriver) Caps() Capabilities { return Capabilities{} }
+func (d *fakeKeepAwakeEngineDriver) Open(_ context.Context, s OpenSpec) (SessionRef, error) {
+	return SessionRef{WorkerID: s.WorkerID, HandleID: s.HandleID, Epoch: s.Epoch, ThreadID: "th-1"}, nil
+}
+func (d *fakeKeepAwakeEngineDriver) Send(_ context.Context, _ SendSpec) (TurnRef, error) {
+	return TurnRef{TurnID: "turn-1"}, nil
+}
+func (d *fakeKeepAwakeEngineDriver) Interrupt(_ context.Context, _ TurnRef) error { return nil }
+func (d *fakeKeepAwakeEngineDriver) Answer(_ context.Context, _ AnswerSpec) error { return nil }
+func (d *fakeKeepAwakeEngineDriver) Snapshot(_ context.Context) (SessionSnapshot, error) {
+	return SessionSnapshot{}, nil
+}
+func (d *fakeKeepAwakeEngineDriver) Events() <-chan EngineEvent { return d.events }
+func (d *fakeKeepAwakeEngineDriver) Close(_ context.Context) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.closed {
+		d.closed = true
+		close(d.events)
+	}
+	return nil
+}
+
+func TestEngineManagerKeepAwakeLifecycle(t *testing.T) {
+	drv := newFakeKeepAwakeEngineDriver()
+	m, err := NewEngineManager(4, 32, func() EngineDriver { return drv })
+	if err != nil {
+		t.Fatalf("NewEngineManager: %v", err)
+	}
+	backend := &fakeKeepAwakeBackend{}
+	ka := newKeepAwakeController(40*time.Millisecond, backend)
+	m.setKeepAwake(ka)
+
+	waitHeld := func(want bool) {
+		t.Helper()
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for ka.Held() != want && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if ka.Held() != want {
+			t.Fatalf("ka.Held() = %v, want %v", ka.Held(), want)
+		}
+	}
+
+	h, ref, err := m.Open(context.Background(), OpenSpec{WorkerID: "w1", Driver: appDriver})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	// Starting session immediately acquires keep-awake.
+	waitHeld(true)
+
+	// Ready transitions starting -> idle; releases after grace period.
+	drv.events <- Ready{EventHeader: EventHeader{TurnRef: TurnRef{SessionRef: ref}, Sequence: 1}}
+	waitHeld(false)
+
+	// Send transitions idle -> running; acquires immediately.
+	if _, err := h.Send(context.Background(), SendSpec{Text: "work"}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	waitHeld(true)
+
+	// InputRequest(requested) pauses keep-awake after grace.
+	drv.events <- InputRequest{EventHeader: EventHeader{TurnRef: TurnRef{SessionRef: ref}, Sequence: 2}, Phase: "requested"}
+	waitHeld(false)
+
+	// Answer resumes running; acquires immediately.
+	if err := h.Answer(context.Background(), AnswerSpec{}); err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	waitHeld(true)
+
+	// TurnCompleted transitions back to idle; releases after grace.
+	drv.events <- TurnCompleted{EventHeader: EventHeader{TurnRef: TurnRef{SessionRef: ref}, Sequence: 3}, Status: "completed"}
+	waitHeld(false)
+
+	// Re-activate then Close EngineManager: must release immediately without waiting for grace.
+	if _, err := h.Send(context.Background(), SendSpec{Text: "more work"}); err != nil {
+		t.Fatalf("Send 2: %v", err)
+	}
+	waitHeld(true)
+	if err := m.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if ka.Held() {
+		t.Fatal("expected EngineManager.Close to immediately release keep-awake")
 	}
 }
