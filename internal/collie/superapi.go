@@ -567,6 +567,8 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		Resume         string                `json:"resume"` // a stopped worker to carry on from
 		QueueIfOffline bool                  `json:"queue_if_offline,omitempty"`
 		QueueTTLSec    int64                 `json:"queue_ttl_sec,omitempty"`
+		AllowSharedCwd bool                  `json:"allow_shared_cwd,omitempty"`
+		Worktree       bool                  `json:"worktree,omitempty"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -591,7 +593,7 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		sources["project"] = "explicit"
 	}
 	frozen := &dispatchIdentity{Sources: sources}
-	id := spawnIdentity{HighImpact: body.HighImpact, Identity: frozen, RequestID: body.RequestID, TaskID: body.TaskID, ReviewOfTaskID: body.ReviewOfTaskID, Acceptance: body.Acceptance}
+	id := spawnIdentity{HighImpact: body.HighImpact, AllowSharedCwd: body.AllowSharedCwd, Worktree: body.Worktree, Identity: frozen, RequestID: body.RequestID, TaskID: body.TaskID, ReviewOfTaskID: body.ReviewOfTaskID, Acceptance: body.Acceptance}
 	if id.RequestID == "" {
 		id.RequestID = uuid4()
 	}
@@ -1233,8 +1235,16 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 		runtimeHTTPError(w, ErrTaskTransition)
 		return
 	}
+	wtRepo, wtPath := wk.WorktreeRepo, wk.WorktreePath
+	if wtPath != "" {
+		wk.WorktreeRepo, wk.WorktreePath = "", ""
+		sp.markWorkerDirtyLocked(wk.Name)
+	}
 	sp.mu.Unlock()
 	sp.requestMu.Unlock()
+	if wtPath != "" {
+		sp.cleanupWorkerWorktree(wtRepo, wtPath)
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 

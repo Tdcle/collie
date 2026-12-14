@@ -346,6 +346,8 @@ func cliSpawn(args []string) error {
 	resume := fs.String("resume", "", "a stopped worker or native Codex session cx-<uuid>[@machine] to continue")
 	queueIfOffline := fs.Bool("queue-if-offline", false, "queue task if target machine is offline and auto-launch on reconnect")
 	queueTTL := fs.Duration("queue-ttl", defaultOfflineQueueTTL, "TTL for offline queued task (default 24h)")
+	allowSharedCwd := fs.Bool("allow-shared-cwd", false, "allow sharing cwd with another active write worker")
+	worktree := fs.Bool("worktree", false, "isolate worker in a temporary git worktree (auto-cleaned on stop)")
 	fs.Parse(args)
 	var t string
 	if *reviewOf == "" {
@@ -381,6 +383,12 @@ func cliSpawn(args []string) error {
 		}
 		body["queue_if_offline"] = true
 		body["queue_ttl_sec"] = int64(queueTTL.Seconds())
+	}
+	if *allowSharedCwd {
+		body["allow_shared_cwd"] = true
+	}
+	if *worktree {
+		body["worktree"] = true
 	}
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {

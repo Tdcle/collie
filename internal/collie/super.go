@@ -914,6 +914,7 @@ func (sp *Super) tick(parent context.Context) {
 	sp.reconcileWorkerConnections()
 	sp.pollEngines(parent)
 	sp.pollRouterEngine(parent)
+	sp.sweepEndedWorktrees()
 	sp.mu.Lock()
 	ka := sp.keepAwake
 	wantAwake := sp.st != nil && hasActiveKeepAwakeWorkers(sp.st.Workers)

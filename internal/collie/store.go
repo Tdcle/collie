@@ -68,9 +68,11 @@ type Worker struct {
 	Name        string    `json:"name"`
 	Role        string    `json:"role,omitempty"`
 	Kind        string    `json:"kind"`
-	Machine     string    `json:"machine,omitempty"` // "" = the hub's own machine
-	Cwd         string    `json:"cwd"`
-	Task        string    `json:"task"`
+	Machine      string    `json:"machine,omitempty"` // "" = the hub's own machine
+	Cwd          string    `json:"cwd"`
+	WorktreePath string    `json:"worktree_path,omitempty"` // isolated git worktree created by --worktree
+	WorktreeRepo string    `json:"worktree_repo,omitempty"` // parent git repo root for worktree cleanup
+	Task         string    `json:"task"`
 	Thread      string    `json:"thread"`
 	PaneID      string    `json:"pane_id,omitempty"`
 	WorkspaceID string    `json:"workspace_id,omitempty"`

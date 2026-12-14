@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 
 	"regexp"
 	"slices"
@@ -202,6 +204,8 @@ func (sp *Super) Spawn(kind, cwd, task, thread, name, by, machine, model, effort
 
 type spawnIdentity struct {
 	HighImpact                        bool
+	AllowSharedCwd                    bool
+	Worktree                          bool
 	Identity                          *dispatchIdentity
 	Role                              string
 	RequestID, TaskID, Hash           string
@@ -409,6 +413,44 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 			return nil, nil, fmt.Errorf("worker %s already exists", name)
 		}
 	}
+	var worktreePath, worktreeRepo string
+	rollbackWorktree := func() {
+		if worktreePath != "" {
+			wtRepo, wtPath := worktreeRepo, worktreePath
+			worktreeRepo, worktreePath = "", ""
+			sp.cleanupWorkerWorktree(wtRepo, wtPath)
+		}
+	}
+	if id.Worktree {
+		if !m.Local {
+			sp.mu.Unlock()
+			return nil, nil, errors.New("--worktree is only supported on local machine workspaces")
+		}
+		wtBase := filepath.Join(os.TempDir(), "collie-worktrees")
+		wtDir := filepath.Join(wtBase, fmt.Sprintf("%s-%s", name, hashToken(id.RequestID)[:8]))
+		sp.mu.Unlock()
+		wtCtx, wtCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		repoRoot, wtErr := createGitWorktree(wtCtx, dir, wtDir)
+		wtCancel()
+		sp.mu.Lock()
+		if wtErr != nil {
+			sp.mu.Unlock()
+			return nil, nil, wtErr
+		}
+		worktreeRepo, worktreePath = repoRoot, wtDir
+		dir = wtDir
+		w.Cwd = dir
+		w.WorktreePath = worktreePath
+		w.WorktreeRepo = worktreeRepo
+		identity.Cwd = dir
+	}
+	if !id.AllowSharedCwd {
+		if conflict := findWorkspaceLeaseConflict(sp.st.Workers, m.ID, dir); conflict != nil {
+			sp.mu.Unlock()
+			rollbackWorktree()
+			return nil, nil, fmt.Errorf("workspace %q overlaps active worker %q (%s); pass --allow-shared-cwd to share or --worktree to isolate", dir, conflict.Name, conflict.Cwd)
+		}
+	}
 	w.ActualModel, w.ActualEffort = actualModel, actualEffort
 	w.TaskID = firstNonEmpty(id.TaskID, "t-"+hashToken(id.RequestID))
 	w.AttemptID = id.attempt()
@@ -423,10 +465,12 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	driver := engineDriverName(engineKind)
 	if driver == "" {
 		sp.mu.Unlock()
+		rollbackWorktree()
 		return nil, nil, fmt.Errorf("agent %q has no structured engine driver", kind)
 	}
 	if !m.supportsWorker(engineKind) {
 		sp.mu.Unlock()
+		rollbackWorktree()
 		return nil, nil, fmt.Errorf("%s does not advertise %s:%s:v1", firstNonEmpty(m.Name, "Hub"), engineKind, driver)
 	}
 	var mode string
@@ -443,6 +487,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	}
 	if len(extraArgs) > 0 {
 		sp.mu.Unlock()
+		rollbackWorktree()
 		return nil, nil, fmt.Errorf("%s cannot map extraArgs %q", driver, extraArgs)
 	}
 	w.Driver = driver
@@ -461,16 +506,19 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	}
 	if policyErr != nil {
 		sp.mu.Unlock()
+		rollbackWorktree()
 		return nil, nil, policyErr
 	}
 	w.NodeReceipts = m.attemptReceipts || structuredDriver(w.Driver)
 	w.LaunchPending = true
 	if err := sp.registerDispatch(w, id, model, effort); err != nil {
 		sp.mu.Unlock()
+		rollbackWorktree()
 		return nil, nil, err
 	}
 	if err := sp.pinWorkerMemory(w); err != nil {
 		sp.mu.Unlock()
+		rollbackWorktree()
 		return nil, nil, err
 	}
 	sp.installWorkerGenerationLocked(w)
@@ -499,6 +547,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	sp.markWorkerDirtyLocked(name)
 	if err := sp.saveLocked(); err != nil {
 		sp.mu.Unlock()
+		rollbackWorktree()
 		return nil, nil, err
 	}
 	launchWorker := *w

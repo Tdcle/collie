@@ -106,13 +106,17 @@ func maxTokenCounts(a, b TokenCounts) TokenCounts {
 }
 
 // normalizeTokenUsage keeps cumulative token totals monotonically non-decreasing
-// across thread resumes or server-side counter resets. Caller holds d.mu.
+// across thread resumes or server-side counter resets, while preserving an
+// explicit all-zero usage report. Caller holds d.mu.
 func (d *CodexAppServerDriver) normalizeTokenUsage(u *Usage) *Usage {
 	if u == nil {
 		return nil
 	}
 	out := *u
 	raw := u.Total
+	if raw == (TokenCounts{}) {
+		return &out
+	}
 	if d.hasRawTotal && (raw.TotalTokens < d.lastRawTotal.TotalTokens ||
 		raw.InputTokens < d.lastRawTotal.InputTokens ||
 		raw.OutputTokens < d.lastRawTotal.OutputTokens) {

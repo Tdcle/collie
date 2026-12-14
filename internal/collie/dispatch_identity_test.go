@@ -168,8 +168,8 @@ func TestCanonicalModelEffortResolverAndPreflight(t *testing.T) {
 	if worker := f.sp.st.Workers["agy-canon"]; worker.Model != "gemini-3-pro" || worker.Effort != "" {
 		t.Fatalf("worker must retain original model input for omitted effort: %+v", worker)
 	}
-	explicit := f.post(t, "spawn", map[string]string{
-		"machine": "win", "kind": "agy", "model": "gemini-3-pro", "effort": "medium", "name": "agy-explicit", "task": "run task",
+	explicit := f.post(t, "spawn", map[string]any{
+		"machine": "win", "kind": "agy", "model": "gemini-3-pro", "effort": "medium", "name": "agy-explicit", "task": "run task", "allow_shared_cwd": true,
 	}, 202)
 	if explicit["actual_model"] != "gemini-3-pro-medium" || explicit["actual_effort"] != "medium" {
 		t.Fatalf("expected explicit model/effort canonical receipt, got %#v", explicit)
