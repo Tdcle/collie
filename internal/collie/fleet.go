@@ -159,10 +159,14 @@ func (f *Fleet) RenameMachine(id, name string) {
 	}
 }
 
-func (f *Fleet) detach(id string, m *Machine) {
+func (f *Fleet) detach(id string, m *Machine) bool {
 	f.mu.Lock()
+	detached := false
 	if cur := f.remote[id]; cur == m || m == nil {
 		if cur != nil {
+			if cur.Online {
+				detached = true
+			}
 			cur.Online = false
 			if cur.close != nil && m == nil {
 				cur.close()
@@ -177,6 +181,7 @@ func (f *Fleet) detach(id string, m *Machine) {
 	if cb != nil {
 		cb()
 	}
+	return detached
 }
 
 func (f *Fleet) purgeMachine(id string) {

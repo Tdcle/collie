@@ -994,8 +994,7 @@ func (s *Server) nodeConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("node %s (%s) connected from %s", m.ID, m.Name, r.RemoteAddr)
 	<-sess.CloseChan()
-	s.fleet.detach(m.ID, m)
-	if s.sup != nil {
+	if s.fleet.detach(m.ID, m) && s.sup != nil {
 		s.sup.cancelOfflineQueueWake(m.ID)
 	}
 	log.Printf("node %s disconnected", m.ID)

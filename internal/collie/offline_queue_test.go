@@ -131,3 +131,102 @@ func TestOfflineQueueTTLExpiryCancelsAndNotifiesThread(t *testing.T) {
 		t.Fatal("expected TTL expiry notification in original thread t-ttl")
 	}
 }
+
+func TestFleetDetachStaleConnDoesNotCancelNewWakeTimer(t *testing.T) {
+	f := newRuntimeFixture(t)
+	f.machine.EngineCaps = []string{identityCap, engineCapability}
+	f.sp.offlineQueueDebounce = 80 * time.Millisecond
+
+	oldConn := f.machine
+	oldConn.Online = false
+
+	res := f.post(t, "spawn", map[string]any{
+		"machine": "win", "kind": "codex", "name": "q-stale-detach", "task": "survive stale tcp close",
+		"thread": "t-stale", "queue_if_offline": true, "queue_ttl_sec": 3600,
+	}, 202)
+	if res["queued"] != true {
+		t.Fatalf("expected queued receipt, got %#v", res)
+	}
+
+	// New connection replaces oldConn in fleet and schedules the 5s (80ms in test) wake timer.
+	newConn := &Machine{
+		ID:         oldConn.ID,
+		Name:       oldConn.Name,
+		OS:         oldConn.OS,
+		Home:       oldConn.Home,
+		Online:     true,
+		client:     oldConn.client,
+		EngineCaps: oldConn.EngineCaps,
+	}
+	f.hub.fleet.attach(newConn)
+	f.sp.scheduleOfflineQueueWake("win")
+
+	// Stale oldConn closes right after newConn connected: detach must return false
+	// and must NOT cancel newConn's wake timer.
+	if detached := f.hub.fleet.detach("win", oldConn); detached {
+		t.Fatalf("expected stale detach(oldConn) to return false")
+	}
+	if f.hub.fleet.detach("win", oldConn) {
+		f.sp.cancelOfflineQueueWake("win")
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && f.sp.offlineQueueCount() > 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if f.sp.offlineQueueCount() != 0 {
+		t.Fatalf("expected queued task to drain via newConn wake timer, remaining=%d", f.sp.offlineQueueCount())
+	}
+
+	// Detaching the active online instance must return true.
+	if detached := f.hub.fleet.detach("win", newConn); !detached {
+		t.Fatalf("expected active detach(newConn) to return true")
+	}
+	// Detaching an already offline instance returns false.
+	if detached := f.hub.fleet.detach("win", newConn); detached {
+		t.Fatalf("expected second detach(newConn) to return false")
+	}
+}
+
+func TestOfflineQueueOrphanClaimRecoveryAndPeriodicSweep(t *testing.T) {
+	f := newRuntimeFixture(t)
+	f.machine.EngineCaps = []string{identityCap, engineCapability}
+	f.machine.Online = false
+
+	res := f.post(t, "spawn", map[string]any{
+		"machine": "win", "kind": "codex", "name": "q-orphan", "task": "recover orphan claim",
+		"thread": "t-orphan", "queue_if_offline": true, "queue_ttl_sec": 3600,
+	}, 202)
+	taskID := res["task_id"].(string)
+	opKey := "offline-launch/" + taskID
+
+	// Fresh claim (10s old) must NOT be released yet.
+	now := time.Now()
+	if _, err := f.sp.db.Exec(`INSERT INTO node_attempt_ops(op_key,task_id,machine,status,created_at) VALUES(?,?,?,'claimed',?)`,
+		opKey, taskID, "win", now.Add(-10*time.Second).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if released := f.sp.releaseOrphanOfflineClaims(now); released != 0 {
+		t.Fatalf("expected 0 released for fresh claim, got %d", released)
+	}
+
+	// Age the claim beyond 60s with 0 task_attempts -> orphan must be released and drained by sweep.
+	if _, err := f.sp.db.Exec(`UPDATE node_attempt_ops SET created_at=? WHERE op_key=?`,
+		now.Add(-90*time.Second).UnixMilli(), opKey); err != nil {
+		t.Fatal(err)
+	}
+	f.machine.Online = true
+	f.sp.sweepOfflineQueues(now)
+
+	if f.sp.offlineQueueCount() != 0 {
+		t.Fatalf("expected orphan task drained by sweep, remaining=%d", f.sp.offlineQueueCount())
+	}
+	var attempts int
+	if err := f.sp.db.QueryRow("SELECT count(*) FROM task_attempts WHERE task_id=?", taskID).Scan(&attempts); err != nil || attempts != 1 {
+		t.Fatalf("expected 1 attempt after orphan recovery, got %d (err=%v)", attempts, err)
+	}
+	var opStatus string
+	if err := f.sp.db.QueryRow("SELECT status FROM node_attempt_ops WHERE op_key=?", opKey).Scan(&opStatus); err != nil || opStatus != "launched" {
+		t.Fatalf("expected node_attempt_ops status='launched', got %q (err=%v)", opStatus, err)
+	}
+}

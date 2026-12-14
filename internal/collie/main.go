@@ -121,6 +121,7 @@ func serve() {
 	go srv.reapReplay(ctx)
 	go sup.sampleStorage(ctx)
 	go sup.autoStorageGC(ctx)
+	go sup.offlineQueueSweepLoop(ctx)
 	defer stop()
 	runDone := make(chan struct{})
 	go func() { defer close(runDone); sup.Run(ctx) }()

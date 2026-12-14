@@ -14,7 +14,10 @@ import (
 const (
 	defaultOfflineQueueTTL      = 24 * time.Hour
 	defaultOfflineQueueDebounce = 5 * time.Second
+	offlineClaimOrphanTTL       = 60 * time.Second
 )
+
+var offlineQueueSweepInterval = 30 * time.Second
 
 const offlineQueueSchema = `
 CREATE TABLE IF NOT EXISTS offline_queue (
@@ -180,11 +183,73 @@ func (sp *Super) cancelAllOfflineQueueWakes() {
 	}
 }
 
+func (sp *Super) releaseOrphanOfflineClaims(now time.Time) int {
+	if sp == nil || sp.db == nil {
+		return 0
+	}
+	cutoff := now.Add(-offlineClaimOrphanTTL).UnixMilli()
+	res, err := sp.db.Exec(`DELETE FROM node_attempt_ops
+ WHERE status='claimed' AND created_at<=?
+   AND NOT EXISTS(SELECT 1 FROM task_attempts a WHERE a.task_id=node_attempt_ops.task_id)`, cutoff)
+	if err != nil {
+		return 0
+	}
+	n, _ := res.RowsAffected()
+	return int(n)
+}
+
+func (sp *Super) sweepOfflineQueues(now time.Time) {
+	if sp == nil || sp.db == nil || sp.ledger == nil || sp.s == nil {
+		return
+	}
+	sp.expireOfflineQueue(now)
+	sp.releaseOrphanOfflineClaims(now)
+	rows, err := sp.readDB().Query(`SELECT DISTINCT machine FROM offline_queue WHERE expires_at>?`, now.UnixMilli())
+	if err != nil {
+		return
+	}
+	var machines []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err == nil && id != "" {
+			machines = append(machines, id)
+		}
+	}
+	rows.Close()
+	for _, machineID := range machines {
+		if m, err := sp.s.fleet.machine(machineID); err == nil && m.Online {
+			sp.drainOfflineQueue(machineID)
+		}
+	}
+}
+
+func (sp *Super) offlineQueueSweepLoop(ctx context.Context) {
+	if sp == nil {
+		return
+	}
+	interval := offlineQueueSweepInterval
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			sp.sweepOfflineQueues(time.Now())
+		}
+	}
+}
+
 func (sp *Super) drainOfflineQueue(machineID string) {
 	if sp == nil || sp.db == nil || sp.ledger == nil || sp.s == nil || machineID == "" {
 		return
 	}
-	sp.expireOfflineQueue(time.Now())
+	now := time.Now()
+	sp.expireOfflineQueue(now)
+	sp.releaseOrphanOfflineClaims(now)
 	if m, err := sp.s.fleet.machine(machineID); err != nil || !m.Online {
 		return
 	}
