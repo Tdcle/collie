@@ -15,6 +15,8 @@ const (
 	FailureAuthExpired      = "auth_expired"
 	FailureQuotaExceeded    = "quota_exceeded"
 	FailureContextOverflow  = "context_overflow"
+	FailureOOMKilled        = "oom_killed"
+	FailurePayloadTooLarge  = "payload_too_large"
 	FailureTransportLost    = "transport_lost"
 	FailureTurnError        = "turn_error"
 )
@@ -54,6 +56,19 @@ func classifyEngineFailure(code, message string) string {
 		strings.Contains(m, "insufficient_quota") || strings.Contains(m, "exceeded retry limit") ||
 		(strings.Contains(m, "credit") && strings.Contains(m, "exhausted")):
 		return FailureQuotaExceeded
+	case c == FailureOOMKilled ||
+		strings.Contains(m, "oom_killed") || strings.Contains(m, "oom-killed") ||
+		strings.Contains(m, "out of memory") || strings.Contains(m, "cannot allocate memory") ||
+		strings.Contains(m, "exit status 137") || strings.Contains(m, "exit code 137") ||
+		((strings.Contains(m, "signal: killed") || strings.Contains(m, "sigkill")) && (strings.Contains(m, "oom") || strings.Contains(m, "memory") || strings.Contains(m, "137"))):
+		return FailureOOMKilled
+	case c == FailurePayloadTooLarge ||
+		strings.Contains(m, "payload too large") || strings.Contains(m, "payload_too_large") ||
+		strings.Contains(m, "request entity too large") || strings.Contains(m, "content too large") ||
+		strings.Contains(m, "http 413") || strings.Contains(m, "status 413") ||
+		strings.Contains(m, "status code 413") || strings.Contains(m, "error 413") ||
+		strings.Contains(m, "413 payload") || strings.Contains(m, "413 request"):
+		return FailurePayloadTooLarge
 	case c == FailureContextOverflow ||
 		strings.Contains(m, "context_length_exceeded") || strings.Contains(m, "context_window_exceeded") ||
 		strings.Contains(m, "context window") || strings.Contains(m, "context token limit") ||

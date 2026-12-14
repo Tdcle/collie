@@ -57,6 +57,14 @@ func startEngineProcess(cmd *exec.Cmd) (*engineProcess, error) {
 	if term != nil {
 		termOnce = sync.OnceFunc(term)
 	}
+	pid := 0
+	if cmd.Process != nil {
+		pid = cmd.Process.Pid
+	}
+	ledger := getDefaultProcessLedger()
+	if ledger != nil && pid > 0 {
+		ledger.Record(pid, cmd.Path)
+	}
 	p := &engineProcess{stdin: stdin, stdout: stdout, terminate: termOnce, kill: sync.OnceFunc(kill), done: make(chan struct{})}
 	stderrDone := make(chan struct{})
 	go func() {
@@ -67,6 +75,9 @@ func startEngineProcess(cmd *exec.Cmd) (*engineProcess, error) {
 	go func() {
 		p.waitErr = cmd.Wait()
 		p.kill()
+		if ledger != nil && pid > 0 {
+			ledger.Remove(pid)
+		}
 		<-stderrDone
 		close(p.done)
 	}()

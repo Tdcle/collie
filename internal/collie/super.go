@@ -103,6 +103,7 @@ type Super struct {
 	workerRetrySentAt       map[string]time.Time       // worker → when the latest retry prompt was delivered
 	workerBgCheckAt         map[string]time.Time       // worker → last background footer check while waiting
 	gc                      workerGCState              // managed-worker lossless hibernation GC state
+	keepAwake               *keepAwakeController       // host sleep-inhibitor while active workers run
 	notifyBuf     []notice
 	notifyAt      time.Time
 	seenAt        time.Time // when a page of Collie was last open in front of you
@@ -671,7 +672,12 @@ func (sp *Super) Run(ctx context.Context) {
 	sp.mu.Lock()
 	sp.engineWake = wake
 	sp.routerWake = routerWake
+	if sp.keepAwake == nil {
+		sp.keepAwake = newKeepAwakeController(defaultKeepAwakeGrace, nil)
+	}
+	ka := sp.keepAwake
 	sp.mu.Unlock()
+	defer ka.Close()
 	drained := make(chan struct{})
 	go func() { defer close(drained); sp.runEnginePolls(ctx, wake) }()
 	// Capture only restart tasks that were already persisted when this Hub
@@ -908,6 +914,13 @@ func (sp *Super) tick(parent context.Context) {
 	sp.reconcileWorkerConnections()
 	sp.pollEngines(parent)
 	sp.pollRouterEngine(parent)
+	sp.mu.Lock()
+	ka := sp.keepAwake
+	wantAwake := sp.st != nil && hasActiveKeepAwakeWorkers(sp.st.Workers)
+	sp.mu.Unlock()
+	if ka != nil {
+		ka.Sync(wantAwake)
+	}
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
 	snap, ok := sp.liveSnapshot(ctx)

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,6 +29,17 @@ const engineOpSchema = `CREATE TABLE IF NOT EXISTS engine_ops (
 func (s *Server) initEngines() {
 	if s.receipts == nil {
 		return
+	}
+	ledgerDir := ""
+	if s.sup != nil && s.sup.dir != "" {
+		ledgerDir = s.sup.dir
+	} else if s.home != "" {
+		ledgerDir = filepath.Join(s.home, ".collie")
+	}
+	if ledgerDir != "" {
+		l := NewProcessLedger(filepath.Join(ledgerDir, "process_ledger.json"))
+		_ = l.SweepOrphans()
+		setDefaultProcessLedger(l)
 	}
 	m, err := NewEngineManager(16, 512, func() EngineDriver { return NewCodexAppServerDriver(findBin("codex", s.home)) })
 	if err != nil {
