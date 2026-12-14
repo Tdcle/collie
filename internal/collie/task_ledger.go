@@ -62,6 +62,8 @@ type AttemptSpec struct {
 	Machine           string            `json:"machine"`
 	Engine            string            `json:"engine"`
 	RequestedModel    string            `json:"requested_model"`
+	ActualModel       string            `json:"actual_model,omitempty"`
+	ActualEffort      string            `json:"actual_effort,omitempty"`
 	Effort            string            `json:"effort"`
 	WorkerName        string            `json:"worker_name"`
 }
@@ -69,8 +71,6 @@ type AttemptSpec struct {
 type TaskAttempt struct {
 	AttemptSpec
 	Seq             int    `json:"seq"`
-	ActualModel     string `json:"actual_model"`
-	ActualEffort    string `json:"actual_effort,omitempty"`
 	PaneID          string `json:"pane_id"`
 	NativeSessionID string `json:"native_session_id"`
 	InstanceEpoch   string `json:"instance_epoch"`

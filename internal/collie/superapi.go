@@ -826,6 +826,23 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 	}
 	res := map[string]any{"identity": wk.Identity, "task_id": wk.TaskID, "attempt_id": wk.AttemptID, "worker": wk.Name, "kind": wk.Kind, "status": status, "thread": wk.Thread,
 		"note": "worker launch requested; task delivery is pending. Report progress after the worker responds. A disconnect or launch failure will be reported to this thread"}
+	s.sup.mu.Lock()
+	if live := s.sup.st.Workers[wk.Name]; live != nil && live.AttemptID == wk.AttemptID {
+		if m := firstNonEmpty(live.ActualModel, live.Model); m != "" {
+			res["actual_model"] = m
+		}
+		if e := firstNonEmpty(live.ActualEffort, live.Effort); e != "" {
+			res["actual_effort"] = e
+		}
+	} else {
+		if m := firstNonEmpty(wk.ActualModel, wk.Model); m != "" {
+			res["actual_model"] = m
+		}
+		if e := firstNonEmpty(wk.ActualEffort, wk.Effort); e != "" {
+			res["actual_effort"] = e
+		}
+	}
+	s.sup.mu.Unlock()
 	writeJSON(w, 202, res)
 }
 

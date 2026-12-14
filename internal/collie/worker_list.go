@@ -13,6 +13,7 @@ type listOptions struct {
 }
 type listTask struct {
 	id, project, worker, attempt, schedule, review, ack string
+	actualModel, actualEffort                           string
 	requests                                            []string
 }
 
@@ -26,7 +27,7 @@ func (sp *Super) listWork(opts listOptions) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		rows, e := sp.db.Query(`SELECT t.task_id,t.project_id,coalesce(a.worker_name,''),t.latest_attempt_id,t.schedule_state,t.review_state,coalesce(a.ack_state,''),coalesce(r.request_id,''),coalesce(r.version,0),coalesce(r.prompt,'')
+		rows, e := sp.db.Query(`SELECT t.task_id,t.project_id,coalesce(a.worker_name,''),t.latest_attempt_id,t.schedule_state,t.review_state,coalesce(a.ack_state,''),coalesce(a.actual_model,''),coalesce(a.actual_effort,''),coalesce(r.request_id,''),coalesce(r.version,0),coalesce(r.prompt,'')
  FROM tasks t LEFT JOIN task_attempts a ON a.attempt_id=t.latest_attempt_id
  LEFT JOIN task_requests r ON r.task_id=t.task_id AND r.status='open'
  ORDER BY t.updated_at DESC,r.created_at,r.request_id`)
@@ -37,7 +38,7 @@ func (sp *Super) listWork(opts listOptions) (string, error) {
 			var q listTask
 			var id, text string
 			var version int
-			if e = rows.Scan(&q.id, &q.project, &q.worker, &q.attempt, &q.schedule, &q.review, &q.ack, &id, &version, &text); e != nil {
+			if e = rows.Scan(&q.id, &q.project, &q.worker, &q.attempt, &q.schedule, &q.review, &q.ack, &q.actualModel, &q.actualEffort, &id, &version, &text); e != nil {
 				rows.Close()
 				return "", e
 			}
@@ -82,7 +83,22 @@ func (sp *Super) listWork(opts listOptions) (string, error) {
 		}
 	}
 	line := func(w *Worker) string {
-		prefix := fmt.Sprintf("%s %s@%s %s", w.Name, w.Kind, firstNonEmpty(w.Machine, "hub"), w.Status)
+		q := tasks[w.TaskID]
+		modelID := w.ActualModel
+		if modelID == "" && q != nil {
+			modelID = q.actualModel
+		}
+		if modelID == "" && w.Run != nil {
+			modelID = w.Run[0]
+		}
+		if modelID == "" {
+			modelID = w.Model
+		}
+		modelTag := ""
+		if modelID != "" {
+			modelTag = " [" + modelID + "]"
+		}
+		prefix := fmt.Sprintf("%s %s@%s%s %s", w.Name, w.Kind, firstNonEmpty(w.Machine, "hub"), modelTag, w.Status)
 		if opts.details {
 			return fmt.Sprintf("%s thread=%s task=%s attempt=%s cwd=%q\n    %s", prefix, w.Thread, w.TaskID, w.AttemptID, w.Cwd, w.Task)
 		}

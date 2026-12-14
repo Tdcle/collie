@@ -389,6 +389,27 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 			effort = sp.st.Settings.WorkerEffort
 		}
 	}
+	actualModel, actualEffort := model, effort
+	if (model != "" || effort != "") && sp.s != nil {
+		sp.mu.Unlock()
+		pctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		rm, re, perr := sp.s.preflightWorkerModel(pctx, m.ID, kinds[kind], model, effort)
+		cancel()
+		sp.mu.Lock()
+		if perr != nil {
+			sp.mu.Unlock()
+			return nil, nil, perr
+		}
+		actualModel, actualEffort = rm, re
+		if prevNow, lerr := sp.lookupWorkerLocked(name); lerr != nil {
+			sp.mu.Unlock()
+			return nil, nil, lerr
+		} else if prevNow != nil && !prevNow.Ended {
+			sp.mu.Unlock()
+			return nil, nil, fmt.Errorf("worker %s already exists", name)
+		}
+	}
+	w.ActualModel, w.ActualEffort = actualModel, actualEffort
 	w.TaskID = firstNonEmpty(id.TaskID, "t-"+hashToken(id.RequestID))
 	w.AttemptID = id.attempt()
 	if id.PreviousAttemptID != "" {
@@ -426,7 +447,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	}
 	w.Driver = driver
 	w.EngineOpen = &OpenSpec{Identity: wire,
-		Driver: driver, Mode: mode, WorkerID: name, ThreadID: resume, Cwd: dir, Model: model, Effort: effort,
+		Driver: driver, Mode: mode, WorkerID: name, ThreadID: resume, Cwd: dir, Model: actualModel, Effort: actualEffort,
 		ApprovalPolicy: "never", Sandbox: "danger-full-access",
 	}
 	var policyErr error
@@ -472,7 +493,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		verb = "续上"
 	}
 	sp.addEntryLocked("event", thread, fmt.Sprintf("%s %s（%s%s）：%s", verb, name, kind, where, clip(firstLine(task), 120)), name, "spawn")
-	w.Run = &[2]string{model, effort}
+	w.Run = &[2]string{actualModel, actualEffort}
 	sp.markWorkerDirtyLocked(name)
 	if err := sp.saveLocked(); err != nil {
 		sp.mu.Unlock()

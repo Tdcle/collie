@@ -1,7 +1,9 @@
 package collie
 
 import (
+	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -58,5 +60,106 @@ func TestDriverScopeAndStaleQuota(t *testing.T) {
 	info := ModelInfo{Kind: "codex", Scope: &two, Models: []ModelOpt{{ID: "b", Efforts: []string{"low"}}}}
 	if info.check("a", "") == nil || info.check("b", "high") == nil || info.check("b", "low") != nil {
 		t.Fatal("unsupported capacity")
+	}
+}
+
+func TestCanonicalModelEffortResolverAndPreflight(t *testing.T) {
+	// 1. ModelInfo.resolve: agy omitted effort -> prefer -medium, else first prefix match
+	agyInfo := ModelInfo{
+		Kind: "agy",
+		Models: []ModelOpt{
+			{ID: "gemini-3-pro-low"},
+			{ID: "gemini-3-pro-medium"},
+			{ID: "gemini-3-pro-high"},
+			{ID: "claude-opus-4-high"},
+			{ID: "claude-opus-4-max"},
+		},
+	}
+	if m, e, err := agyInfo.resolve("gemini-3-pro", ""); err != nil || m != "gemini-3-pro-medium" || e != "medium" {
+		t.Fatalf("resolve omitted effort (prefer medium): got (%q, %q, %v)", m, e, err)
+	}
+	if m, e, err := agyInfo.resolve("claude-opus-4", ""); err != nil || m != "claude-opus-4-high" || e != "high" {
+		t.Fatalf("resolve omitted effort (first prefix): got (%q, %q, %v)", m, e, err)
+	}
+	if m, e, err := agyInfo.resolve("gemini-3-pro", "high"); err != nil || m != "gemini-3-pro-high" || e != "high" {
+		t.Fatalf("resolve explicit effort: got (%q, %q, %v)", m, e, err)
+	}
+	if _, _, err := agyInfo.resolve("nonexistent-model", ""); err == nil || !strings.Contains(err.Error(), "gemini-3-pro-medium") {
+		t.Fatalf("expected unavailable error listing available models, got: %v", err)
+	}
+
+	// 2. acpSession.resolveModel in engine_agy.go
+	var sess acpSession
+	sess.Models.AvailableModels = []struct {
+		ModelID string `json:"modelId"`
+	}{
+		{ModelID: "gemini-3-pro-low"},
+		{ModelID: "gemini-3-pro-medium"},
+		{ModelID: "gemini-3-pro-high"},
+		{ModelID: "claude-sonnet-4-low"},
+		{ModelID: "claude-sonnet-4-high"},
+	}
+	if wm, we, comb := sess.resolveModel("gemini-3-pro", ""); !comb || wm != "gemini-3-pro-medium" || we != "medium" {
+		t.Fatalf("acpSession.resolveModel medium: got (%q, %q, %v)", wm, we, comb)
+	}
+	if wm, we, comb := sess.resolveModel("claude-sonnet-4", ""); !comb || wm != "claude-sonnet-4-low" || we != "low" {
+		t.Fatalf("acpSession.resolveModel first prefix: got (%q, %q, %v)", wm, we, comb)
+	}
+	if wm, we, comb := sess.resolveModel("gemini-3-pro", "high"); !comb || wm != "gemini-3-pro-high" || we != "high" {
+		t.Fatalf("acpSession.resolveModel explicit effort: got (%q, %q, %v)", wm, we, comb)
+	}
+
+	// 3. Hub machine+engine 10m TTL cache + preflight rejection + receipt & collie list echo
+	f := newRuntimeFixture(t)
+	f.machine.Agents = []string{"codex", "agy"}
+	f.machine.EngineCaps = []string{identityCap, engineCapability, "agy:" + acpDriver + ":v1"}
+	var probes atomic.Int32
+	f.hub.dispatchModels = func(_ context.Context, machineID, kind string) (*ModelInfo, error) {
+		probes.Add(1)
+		switch kind {
+		case "agy":
+			return &agyInfo, nil
+		case "codex":
+			return &ModelInfo{
+				Kind: "codex",
+				Models: []ModelOpt{
+					{ID: "gpt-5.4", Efforts: []string{"low", "medium", "high"}},
+					{ID: "gpt-5.3-codex", Efforts: []string{"medium", "high"}},
+				},
+			}, nil
+		}
+		return nil, nil
+	}
+
+	// Reject nonexistent codex model and list available alternatives
+	rej := f.post(t, "spawn", map[string]string{
+		"machine": "win", "kind": "codex", "model": "gpt-9-ultra", "task": "check",
+	}, 400)
+	errMsg, _ := rej["error"].(string)
+	if !strings.Contains(errMsg, "gpt-5.4") || !strings.Contains(errMsg, "gpt-5.3-codex") {
+		t.Fatalf("expected available codex models in error, got: %q", errMsg)
+	}
+	// Second probe for same machine+engine hits 10m cache
+	_ = f.post(t, "spawn", map[string]string{
+		"machine": "win", "kind": "codex", "model": "gpt-9-ultra", "task": "check2",
+	}, 400)
+	if got := probes.Load(); got != 1 {
+		t.Fatalf("expected 1 cached codex probe, got %d", got)
+	}
+
+	// Spawn agy with bare model (omitted effort) -> resolves to gemini-3-pro-medium
+	res := f.post(t, "spawn", map[string]string{
+		"machine": "win", "kind": "agy", "model": "gemini-3-pro", "name": "agy-canon", "task": "run task",
+	}, 202)
+	if res["actual_model"] != "gemini-3-pro-medium" || res["actual_effort"] != "medium" {
+		t.Fatalf("expected canonical model/effort in spawn receipt, got: %#v", res)
+	}
+	a, err := f.sp.ledger.GetAttempt(res["attempt_id"].(string))
+	if err != nil || a.ActualModel != "gemini-3-pro-medium" || a.ActualEffort != "medium" {
+		t.Fatalf("expected canonical model/effort in attempt, got %+v err=%v", a, err)
+	}
+	listed := f.sp.List()
+	if !strings.Contains(listed, "[gemini-3-pro-medium]") {
+		t.Fatalf("expected canonical model in collie list, got:\n%s", listed)
 	}
 }

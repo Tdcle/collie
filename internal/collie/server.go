@@ -30,6 +30,11 @@ import (
 type Server struct {
 	// Optional quota source for isolated runtimes. Defaults to the Hub cache.
 	dispatchQuota func(string) (MachineQuota, bool)
+	// Optional model probe source for isolated runtimes. Defaults to local/remote /api/models.
+	dispatchModels func(context.Context, string, string) (*ModelInfo, error)
+
+	modelCacheMu sync.Mutex
+	modelCache   map[string]modelMark
 
 	engines *EngineManager
 	seen    seenPanes // panes you have opened here since they finished

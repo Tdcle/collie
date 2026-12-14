@@ -76,8 +76,10 @@ type Worker struct {
 	WorkspaceID string    `json:"workspace_id,omitempty"`
 	CreatedBy   string    `json:"created_by"`
 	CreatedAt   time.Time `json:"created_at"`
-	Model       string    `json:"model,omitempty"`  // asked for when spawned (empty: the default)
-	Effort      string    `json:"effort,omitempty"` // likewise
+	Model        string    `json:"model,omitempty"`         // asked for when spawned (empty: the default)
+	Effort       string    `json:"effort,omitempty"`        // likewise
+	ActualModel  string    `json:"actual_model,omitempty"`  // canonical model resolved by preflight or engine
+	ActualEffort string    `json:"actual_effort,omitempty"` // canonical effort resolved by preflight or engine
 	// Run is the model and effort it was launched with, settings' defaults
 	// applied; "" is the agent's own default. Nil for workers from before.
 	Run        *[2]string `json:"run,omitempty"`

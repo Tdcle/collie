@@ -69,6 +69,35 @@ func (s *acpSession) hasAvailableModel(id string) bool {
 	return false
 }
 
+func (s *acpSession) resolveModel(model, effort string) (wantModel, wantEffort string, combined bool) {
+	wantModel, wantEffort = model, effort
+	if wantModel == "" {
+		return wantModel, wantEffort, false
+	}
+	if wantEffort != "" {
+		if !s.hasConfigOption("thought_level") && !strings.HasSuffix(wantModel, "-"+wantEffort) {
+			candidate := wantModel + "-" + wantEffort
+			if len(s.Models.AvailableModels) == 0 || (s.hasAvailableModel(candidate) && !s.hasAvailableModel(wantModel)) {
+				return candidate, wantEffort, true
+			}
+		}
+		return wantModel, wantEffort, false
+	}
+	if len(s.Models.AvailableModels) > 0 && !s.hasAvailableModel(wantModel) {
+		prefix := wantModel + "-"
+		medium := prefix + "medium"
+		if s.hasAvailableModel(medium) {
+			return medium, "medium", true
+		}
+		for _, m := range s.Models.AvailableModels {
+			if strings.HasPrefix(m.ModelID, prefix) {
+				return m.ModelID, strings.TrimPrefix(m.ModelID, prefix), true
+			}
+		}
+	}
+	return wantModel, wantEffort, false
+}
+
 func (s *acpSession) configure(ctx context.Context, r *engineRPC, id, category, want string) (string, error) {
 	for _, c := range s.ConfigOptions {
 		if c.Category != category && c.ID != category {
@@ -202,15 +231,7 @@ func (d *AgyAcpDriver) Open(ctx context.Context, s OpenSpec) (SessionRef, error)
 			}
 		}
 		_, err = session.configure(ctx, r, id, "mode", mode)
-		wantModel, wantEffort := s.Model, s.Effort
-		combinedEffort := false
-		if wantModel != "" && wantEffort != "" && !session.hasConfigOption("thought_level") && !strings.HasSuffix(wantModel, "-"+wantEffort) {
-			candidate := wantModel + "-" + wantEffort
-			if len(session.Models.AvailableModels) == 0 || (session.hasAvailableModel(candidate) && !session.hasAvailableModel(wantModel)) {
-				wantModel = candidate
-				combinedEffort = true
-			}
-		}
+		wantModel, wantEffort, combinedEffort := session.resolveModel(s.Model, s.Effort)
 		if err == nil {
 			run.Model, err = session.configure(ctx, r, id, "model", wantModel)
 			if err != nil && combinedEffort {

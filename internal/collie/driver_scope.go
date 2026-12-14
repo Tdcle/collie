@@ -5,12 +5,18 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 )
+
+const machineModelCacheTTL = 10 * time.Minute
 
 // Process-scoped pseudonyms invalidate the cache on credential rotation and
 // restart. Neither account names, token digests nor paths leave the node.
@@ -71,7 +77,18 @@ func (d driverScope) key(machine string) string {
 	return machine + "\x00" + d.Account + "\x00" + d.DriverVersion
 }
 
-func (m *ModelInfo) check(model, effort string) error {
+func formatAvailableModels(avail []string) string {
+	if len(avail) == 0 {
+		return ""
+	}
+	if len(avail) > 12 {
+		return fmt.Sprintf(" (available: %s, +%d more)", strings.Join(avail[:12], ", "), len(avail)-12)
+	}
+	return fmt.Sprintf(" (available: %s)", strings.Join(avail, ", "))
+}
+
+func (m *ModelInfo) resolve(model, effort string) (actualModel, actualEffort string, err error) {
+	actualModel, actualEffort = model, effort
 	levels := m.DefaultEfforts
 	if model != "" {
 		found, verified := false, false
@@ -79,49 +96,183 @@ func (m *ModelInfo) check(model, effort string) error {
 		if effort != "" {
 			combined = model + "-" + effort
 		}
+		avail := make([]string, 0, len(m.Models))
 		for _, o := range m.Models {
 			if o.Note != "当前默认" {
 				verified = true
 			}
+			if o.ID != "" {
+				avail = append(avail, o.ID)
+			}
 			if o.ID == model || o.Label == model {
 				found = true
+				actualModel = firstNonEmpty(o.ID, model)
 				levels = o.Efforts
 				break
 			}
 			if combined != "" && (o.ID == combined || o.Label == combined) {
 				found = true
+				actualModel = firstNonEmpty(o.ID, combined)
+				actualEffort = effort
 				levels = []string{effort}
 				break
 			}
 		}
+		if !found && effort == "" {
+			prefix := model + "-"
+			medium := prefix + "medium"
+			var firstMatch *ModelOpt
+			for i := range m.Models {
+				o := &m.Models[i]
+				if o.ID == medium || o.Label == medium {
+					found = true
+					actualModel = firstNonEmpty(o.ID, medium)
+					actualEffort = "medium"
+					levels = nil
+					break
+				}
+				if firstMatch == nil && (strings.HasPrefix(o.ID, prefix) || strings.HasPrefix(o.Label, prefix)) {
+					firstMatch = o
+				}
+			}
+			if !found && firstMatch != nil {
+				found = true
+				actualModel = firstNonEmpty(firstMatch.ID, firstMatch.Label)
+				if strings.HasPrefix(firstMatch.ID, prefix) {
+					actualEffort = strings.TrimPrefix(firstMatch.ID, prefix)
+				} else {
+					actualEffort = strings.TrimPrefix(firstMatch.Label, prefix)
+				}
+				levels = nil
+			}
+		}
 		if verified && !found {
-			return fmt.Errorf("model %q is unavailable for %s on this account", model, m.Kind)
+			return "", "", fmt.Errorf("model %q is unavailable for %s on this account%s", model, m.Kind, formatAvailableModels(avail))
 		}
 	}
 	if levels == nil {
 		levels = m.Efforts
 	}
 	if effort != "" && len(levels) > 0 && !slices.Contains(levels, effort) {
-		return fmt.Errorf("effort %q unsupported by %s %q", effort, m.Kind, model)
+		return "", "", fmt.Errorf("effort %q unsupported by %s %q (supported: %s)", effort, m.Kind, actualModel, strings.Join(levels, ", "))
 	}
-	return nil
+	return actualModel, actualEffort, nil
 }
 
-func (s *Server) verifyDispatch(ctx context.Context, d *dispatchIdentity, cwd, kind, model, effort string) error {
+func (m *ModelInfo) check(model, effort string) error {
+	_, _, err := m.resolve(model, effort)
+	return err
+}
+
+func (s *Server) resolveDispatch(ctx context.Context, d *dispatchIdentity, cwd, kind, model, effort string) (string, string, error) {
 	if d == nil {
-		return nil
+		return model, effort, nil
 	}
 	if d.Cwd != cwd || d.Machine == "" {
-		return fmt.Errorf("dispatch identity mismatch")
+		return "", "", fmt.Errorf("dispatch identity mismatch")
 	}
 	if model == "" && effort == "" {
-		return nil
+		return "", "", nil
 	}
 	info := s.probeModels(ctx, kind, false)
 	if !slices.Contains(info.Scope.Permissions, "full-access") {
-		return fmt.Errorf("driver permission unavailable")
+		return "", "", fmt.Errorf("driver permission unavailable")
 	}
-	return info.check(model, effort)
+	return info.resolve(model, effort)
+}
+
+func (s *Server) verifyDispatch(ctx context.Context, d *dispatchIdentity, cwd, kind, model, effort string) error {
+	_, _, err := s.resolveDispatch(ctx, d, cwd, kind, model, effort)
+	return err
+}
+
+func (s *Server) machineModels(ctx context.Context, machineID, kind string, refresh bool) (*ModelInfo, error) {
+	canon := firstNonEmpty(kinds[kind], kind)
+	if canon == "" {
+		return nil, fmt.Errorf("unknown agent kind %q", kind)
+	}
+	key := firstNonEmpty(machineID, "hub") + "\x00" + canon
+	if !refresh {
+		s.modelCacheMu.Lock()
+		mk := s.modelCache[key]
+		s.modelCacheMu.Unlock()
+		if mk.info != nil && time.Since(mk.at) <= machineModelCacheTTL {
+			return mk.info, nil
+		}
+	}
+	var info *ModelInfo
+	var err error
+	if s.dispatchModels != nil {
+		info, err = s.dispatchModels(ctx, machineID, canon)
+	} else {
+		local := machineID == ""
+		if !local && s.fleet != nil {
+			if m, e := s.fleet.machine(machineID); e == nil && m.Local {
+				local = true
+			}
+		}
+		if local {
+			info = s.probeModels(ctx, canon, refresh)
+		} else if s.fleet != nil {
+			client, e := s.fleet.Client(machineID)
+			if e != nil {
+				return nil, e
+			}
+			pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			q := url.Values{"kind": {canon}}
+			if refresh {
+				q.Set("refresh", "1")
+			}
+			req, e := http.NewRequestWithContext(pctx, "GET", "http://node/api/models?"+q.Encode(), nil)
+			if e != nil {
+				return nil, e
+			}
+			resp, e := client.Do(req)
+			if e != nil {
+				return nil, e
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != 200 {
+				return nil, fmt.Errorf("probe models on %s failed: HTTP %d", machineID, resp.StatusCode)
+			}
+			var decoded ModelInfo
+			if e := json.NewDecoder(resp.Body).Decode(&decoded); e != nil {
+				return nil, e
+			}
+			info = &decoded
+		}
+	}
+	if err != nil || info == nil {
+		return info, err
+	}
+	s.modelCacheMu.Lock()
+	if s.modelCache == nil {
+		s.modelCache = map[string]modelMark{}
+	}
+	for k, v := range s.modelCache {
+		if time.Since(v.at) > machineModelCacheTTL {
+			delete(s.modelCache, k)
+		}
+	}
+	s.modelCache[key] = modelMark{at: time.Now(), info: info}
+	s.modelCacheMu.Unlock()
+	return info, nil
+}
+
+func (s *Server) preflightWorkerModel(ctx context.Context, machineID, kind, model, effort string) (string, string, error) {
+	if model == "" && effort == "" {
+		return "", "", nil
+	}
+	info, err := s.machineModels(ctx, machineID, kind, false)
+	if err != nil || info == nil {
+		return model, effort, nil
+	}
+	actualModel, actualEffort, err := info.resolve(model, effort)
+	if err != nil {
+		return "", "", fmt.Errorf("machine %s: %w", firstNonEmpty(machineID, "hub"), err)
+	}
+	return actualModel, actualEffort, nil
 }
 
 func quotaUnknown(m MachineQuota, a AgentQuota) bool {

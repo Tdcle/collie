@@ -269,6 +269,21 @@ func (sp *Super) consumeEnginePageLocked(w *Worker, page EngineEventPage, snap S
 	return sp.projectEnginePageLocked(w, page, summary, stopping)
 }
 func (sp *Super) projectEnginePageLocked(w *Worker, page EngineEventPage, summary string, stopping bool) error {
+	if len(page.Records) > 0 && sp.db != nil && w.AttemptID != "" {
+		var actualModel, actualEffort string
+		if err := sp.db.QueryRow("SELECT actual_model,actual_effort FROM task_attempts WHERE attempt_id=?", w.AttemptID).Scan(&actualModel, &actualEffort); err == nil {
+			if (actualModel != "" && actualModel != w.ActualModel) || (actualEffort != "" && actualEffort != w.ActualEffort) {
+				if actualModel != "" {
+					w.ActualModel = actualModel
+				}
+				if actualEffort != "" {
+					w.ActualEffort = actualEffort
+				}
+				w.Run = &[2]string{firstNonEmpty(w.ActualModel, w.Model), firstNonEmpty(w.ActualEffort, w.Effort)}
+				sp.markWorkerDirtyLocked(w.Name)
+			}
+		}
+	}
 	if summary != "" {
 		sp.noteReportLocked(w, summary)
 	} else if !stopping && (len(page.Records) > 0 || page.Done) {

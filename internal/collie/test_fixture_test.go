@@ -21,10 +21,11 @@ func newTestServerEnv(t *testing.T) (*Server, *Super) {
 		t.Fatal(err)
 	}
 	srv := &Server{
-		fleet:         newFleet("hub", home),
-		home:          home,
-		web:           fstest.MapFS{},
-		dispatchQuota: func(string) (MachineQuota, bool) { return MachineQuota{}, false },
+		fleet:          newFleet("hub", home),
+		home:           home,
+		web:            fstest.MapFS{},
+		dispatchQuota:  func(string) (MachineQuota, bool) { return MachineQuota{}, false },
+		dispatchModels: func(context.Context, string, string) (*ModelInfo, error) { return nil, nil },
 	}
 	sp, err := newSuper(srv, dir)
 	if err != nil {

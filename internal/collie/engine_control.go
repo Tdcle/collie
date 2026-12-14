@@ -166,7 +166,11 @@ func (s *Server) engineOp(ctx context.Context, op string, q url.Values, body jso
 		var spec OpenSpec
 		if err = json.Unmarshal(body, &spec); err == nil && spec.Identity != nil {
 			kind := map[string]string{appDriver: "codex", acpDriver: "agy", piDriver: "pi"}[spec.Driver]
-			err = s.verifyDispatch(ctx, spec.Identity, spec.Cwd, kind, spec.Model, spec.Effort)
+			var actualModel, actualEffort string
+			actualModel, actualEffort, err = s.resolveDispatch(ctx, spec.Identity, spec.Cwd, kind, spec.Model, spec.Effort)
+			if err == nil {
+				spec.Model, spec.Effort = actualModel, actualEffort
+			}
 		}
 		if err == nil {
 			_, value, err = s.engines.open(ctx, spec, func(ref SessionRef) error {
