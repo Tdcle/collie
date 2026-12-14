@@ -565,6 +565,8 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		ReviewOfTaskID string                `json:"review_of_task_id,omitempty"`
 		Acceptance     []AcceptanceCriterion `json:"acceptance,omitempty"`
 		Resume         string                `json:"resume"` // a stopped worker to carry on from
+		QueueIfOffline bool                  `json:"queue_if_offline,omitempty"`
+		QueueTTLSec    int64                 `json:"queue_ttl_sec,omitempty"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -789,6 +791,49 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		explicitMachine = true
+	}
+	if body.QueueIfOffline && explicitMachine {
+		if body.QueueTTLSec < 0 {
+			writeJSON(w, 400, map[string]any{"error": "queue_ttl_sec must be non-negative"})
+			return
+		}
+		if offline, label := s.sup.isTargetMachineOffline(machine); offline {
+			ttl := defaultOfflineQueueTTL
+			if body.QueueTTLSec > 0 {
+				ttl = time.Duration(body.QueueTTLSec) * time.Second
+			}
+			receipt, qerr := s.sup.enqueueOfflineSpawn(queuedSpawnPayload{
+				Kind:      kind,
+				Cwd:       body.Cwd,
+				Task:      body.Task,
+				Thread:    body.Thread,
+				Name:      body.Name,
+				By:        body.By,
+				Machine:   machine,
+				Model:     model,
+				Effort:    effort,
+				Args:      body.Args,
+				Subscribe: sub,
+				Resume:    session,
+				Identity:  id,
+			}, ttl)
+			s.sup.spawnMu.Unlock()
+			locked = false
+			if qerr != nil {
+				runtimeHTTPError(w, qerr)
+				return
+			}
+			writeJSON(w, 202, map[string]any{
+				"queued":     true,
+				"status":     "queued",
+				"task_id":    receipt.TaskID,
+				"machine":    receipt.Machine,
+				"thread":     receipt.Thread,
+				"expires_at": receipt.ExpiresAt.UTC().Format(time.RFC3339),
+				"note":       fmt.Sprintf("machine %s is offline; task queued and will auto-launch after reconnect (TTL %s)", firstNonEmpty(label, receipt.Machine), ttl.Round(time.Second)),
+			})
+			return
+		}
 	}
 	wk, started, err := s.sup.spawn(kind, body.Cwd, body.Task, body.Thread, body.Name, body.By, machine, model, effort, body.Args, sub, session, explicitMachine, id)
 	s.sup.spawnMu.Unlock()

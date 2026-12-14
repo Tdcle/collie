@@ -344,6 +344,8 @@ func cliSpawn(args []string) error {
 	fs.Var(&extraArgs, "arg", "extra flag passed to the agent CLI (repeatable, e.g. -arg -c -arg service_tier=\"fast\")")
 	sub := fs.Bool("subscribe", false, "route later events of --thread straight to this worker")
 	resume := fs.String("resume", "", "a stopped worker or native Codex session cx-<uuid>[@machine] to continue")
+	queueIfOffline := fs.Bool("queue-if-offline", false, "queue task if target machine is offline and auto-launch on reconnect")
+	queueTTL := fs.Duration("queue-ttl", defaultOfflineQueueTTL, "TTL for offline queued task (default 24h)")
 	fs.Parse(args)
 	var t string
 	if *reviewOf == "" {
@@ -372,6 +374,13 @@ func cliSpawn(args []string) error {
 	body["acceptance"] = acceptance
 	if len(extraArgs) > 0 {
 		body["args"] = []string(extraArgs)
+	}
+	if *queueIfOffline {
+		if *queueTTL <= 0 {
+			return fmt.Errorf("--queue-ttl must be positive")
+		}
+		body["queue_if_offline"] = true
+		body["queue_ttl_sec"] = int64(queueTTL.Seconds())
 	}
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {

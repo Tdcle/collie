@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS task_receipts (
  kind TEXT NOT NULL CHECK(kind IN ('dispatch_accepted','node_received','report_accepted','review_accepted')),
  payload_hash TEXT NOT NULL, task_id TEXT NOT NULL, attempt_id TEXT NOT NULL, response_json TEXT NOT NULL, created_at INTEGER NOT NULL
 );
-` + engineLedgerSchema + `
+` + engineLedgerSchema + offlineQueueSchema + `
 CREATE TABLE IF NOT EXISTS task_outbox (
  outbox_id TEXT PRIMARY KEY NOT NULL, task_id TEXT NOT NULL REFERENCES tasks(task_id),
  attempt_id TEXT NOT NULL, request_id TEXT NOT NULL, thread_id TEXT NOT NULL, event_kind TEXT NOT NULL,

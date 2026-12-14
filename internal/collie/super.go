@@ -37,6 +37,9 @@ type Super struct {
 	memoryMu   sync.Mutex // serialize project memory commits through projection publication
 	spawnMu    sync.Mutex
 	requestMu  sync.Mutex
+	offlineWakeMu        sync.Mutex
+	offlineWakeTimers    map[string]*time.Timer
+	offlineQueueDebounce time.Duration
 	bin        string
 	dir        string // ~/.config/collie
 
@@ -762,6 +765,7 @@ func (sp *Super) tick(parent context.Context) {
 		return
 	}
 	sp.resumeDeliveryRetries()
+	sp.expireOfflineQueue(time.Now())
 	sp.reconcileWorkerConnections()
 	sp.pollEngines(parent)
 	sp.pollRouterEngine(parent)

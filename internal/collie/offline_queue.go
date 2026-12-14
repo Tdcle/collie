@@ -1,0 +1,329 @@
+package collie
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"time"
+)
+
+const (
+	defaultOfflineQueueTTL      = 24 * time.Hour
+	defaultOfflineQueueDebounce = 5 * time.Second
+)
+
+const offlineQueueSchema = `
+CREATE TABLE IF NOT EXISTS offline_queue (
+ task_id TEXT PRIMARY KEY NOT NULL REFERENCES tasks(task_id),
+ machine TEXT NOT NULL,
+ request_id TEXT NOT NULL UNIQUE,
+ payload_json TEXT NOT NULL,
+ expires_at INTEGER NOT NULL,
+ created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS offline_queue_machine ON offline_queue(machine, created_at, task_id);
+CREATE TABLE IF NOT EXISTS node_attempt_ops (
+ op_key TEXT PRIMARY KEY NOT NULL,
+ task_id TEXT NOT NULL,
+ machine TEXT NOT NULL,
+ status TEXT NOT NULL DEFAULT 'claimed',
+ created_at INTEGER NOT NULL
+);
+`
+
+type queuedSpawnPayload struct {
+	Kind      string        `json:"kind,omitempty"`
+	Cwd       string        `json:"cwd,omitempty"`
+	Task      string        `json:"task"`
+	Thread    string        `json:"thread"`
+	Name      string        `json:"name,omitempty"`
+	By        string        `json:"by,omitempty"`
+	Machine   string        `json:"machine"`
+	Model     string        `json:"model,omitempty"`
+	Effort    string        `json:"effort,omitempty"`
+	Args      []string      `json:"args,omitempty"`
+	Subscribe bool          `json:"subscribe,omitempty"`
+	Resume    string        `json:"resume,omitempty"`
+	Identity  spawnIdentity `json:"identity"`
+}
+
+type queuedSpawnReceipt struct {
+	TaskID    string
+	Machine   string
+	Thread    string
+	ExpiresAt time.Time
+}
+
+func (sp *Super) offlineDebounce() time.Duration {
+	if sp.offlineQueueDebounce > 0 {
+		return sp.offlineQueueDebounce
+	}
+	return defaultOfflineQueueDebounce
+}
+
+func (sp *Super) isTargetMachineOffline(machine string) (offline bool, label string) {
+	if machine == "" || sp.s == nil {
+		return false, ""
+	}
+	if m, err := sp.s.fleet.machine(machine); err == nil {
+		if m.Local || m.Online {
+			return false, firstNonEmpty(m.Name, m.ID)
+		}
+		return true, firstNonEmpty(m.Name, m.ID)
+	}
+	for _, km := range sp.s.allMachines() {
+		if km.ID == machine && !km.Local && !km.Online {
+			return true, firstNonEmpty(km.Name, km.ID)
+		}
+	}
+	return false, ""
+}
+
+func (sp *Super) enqueueOfflineSpawn(p queuedSpawnPayload, ttl time.Duration) (queuedSpawnReceipt, error) {
+	if sp.db == nil || sp.ledger == nil {
+		return queuedSpawnReceipt{}, errors.New("ledger unavailable")
+	}
+	if ttl <= 0 {
+		ttl = defaultOfflineQueueTTL
+	}
+	if p.Thread == "" {
+		p.Thread = mainThread
+	}
+	taskID := firstNonEmpty(p.Identity.TaskID, "t-"+hashToken(p.Identity.RequestID))
+	p.Identity.TaskID = taskID
+	contract := DispatchContractV1{
+		HighImpact:     p.Identity.HighImpact,
+		TaskID:         taskID,
+		ThreadID:       p.Thread,
+		Role:           "worker",
+		ContractVersion: 1,
+		Goal:           uniqueBrief(p.Task),
+		Acceptance:     uniqueCriteria(p.Identity.Acceptance),
+		ReviewOfTaskID: p.Identity.ReviewOfTaskID,
+	}
+	if p.Identity.Identity != nil && p.Identity.Identity.ProjectID != "" {
+		contract.ProjectID = p.Identity.Identity.ProjectID
+	}
+	if _, err := sp.ledger.Dispatch("dispatch/"+p.Identity.RequestID, contract); err != nil {
+		return queuedSpawnReceipt{}, err
+	}
+	now := time.Now()
+	expiresAt := now.Add(ttl)
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return queuedSpawnReceipt{}, err
+	}
+	_, err = sp.db.Exec(`INSERT INTO offline_queue(task_id,machine,request_id,payload_json,expires_at,created_at)
+ VALUES(?,?,?,?,?,?) ON CONFLICT(task_id) DO NOTHING`,
+		taskID, p.Machine, p.Identity.RequestID, string(raw), expiresAt.UnixMilli(), now.UnixMilli())
+	if err != nil {
+		return queuedSpawnReceipt{}, err
+	}
+	_, label := sp.isTargetMachineOffline(p.Machine)
+	sp.mu.Lock()
+	sp.addEntryLocked("event", p.Thread, fmt.Sprintf("已入队（%s 离线，TTL %s）：%s", firstNonEmpty(label, p.Machine), ttl.Round(time.Second), clip(firstLine(p.Task), 120)), "collie", "info")
+	_ = sp.saveLocked()
+	sp.mu.Unlock()
+	return queuedSpawnReceipt{TaskID: taskID, Machine: p.Machine, Thread: p.Thread, ExpiresAt: expiresAt}, nil
+}
+
+func (sp *Super) scheduleOfflineQueueWake(machineID string) {
+	if sp == nil || machineID == "" || sp.db == nil {
+		return
+	}
+	debounce := sp.offlineDebounce()
+	sp.offlineWakeMu.Lock()
+	defer sp.offlineWakeMu.Unlock()
+	if sp.offlineWakeTimers == nil {
+		sp.offlineWakeTimers = map[string]*time.Timer{}
+	}
+	if prev := sp.offlineWakeTimers[machineID]; prev != nil {
+		prev.Stop()
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(debounce, func() {
+		sp.offlineWakeMu.Lock()
+		if sp.offlineWakeTimers[machineID] == timer {
+			delete(sp.offlineWakeTimers, machineID)
+		}
+		sp.offlineWakeMu.Unlock()
+		sp.drainOfflineQueue(machineID)
+	})
+	sp.offlineWakeTimers[machineID] = timer
+}
+
+func (sp *Super) cancelOfflineQueueWake(machineID string) {
+	if sp == nil || machineID == "" {
+		return
+	}
+	sp.offlineWakeMu.Lock()
+	defer sp.offlineWakeMu.Unlock()
+	if prev := sp.offlineWakeTimers[machineID]; prev != nil {
+		prev.Stop()
+		delete(sp.offlineWakeTimers, machineID)
+	}
+}
+
+func (sp *Super) cancelAllOfflineQueueWakes() {
+	if sp == nil {
+		return
+	}
+	sp.offlineWakeMu.Lock()
+	defer sp.offlineWakeMu.Unlock()
+	for id, t := range sp.offlineWakeTimers {
+		t.Stop()
+		delete(sp.offlineWakeTimers, id)
+	}
+}
+
+func (sp *Super) drainOfflineQueue(machineID string) {
+	if sp == nil || sp.db == nil || sp.ledger == nil || sp.s == nil || machineID == "" {
+		return
+	}
+	sp.expireOfflineQueue(time.Now())
+	if m, err := sp.s.fleet.machine(machineID); err != nil || !m.Online {
+		return
+	}
+	type row struct {
+		taskID    string
+		payload   string
+		expiresAt int64
+	}
+	rows, err := sp.db.Query(`SELECT task_id,payload_json,expires_at FROM offline_queue WHERE machine=? ORDER BY created_at ASC, task_id ASC`, machineID)
+	if err != nil {
+		return
+	}
+	var list []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.taskID, &r.payload, &r.expiresAt); err == nil {
+			list = append(list, r)
+		}
+	}
+	rows.Close()
+	nowMs := time.Now().UnixMilli()
+	for _, item := range list {
+		var p queuedSpawnPayload
+		if err := json.Unmarshal([]byte(item.payload), &p); err != nil {
+			_, _ = sp.db.Exec("DELETE FROM offline_queue WHERE task_id=?", item.taskID)
+			continue
+		}
+		if item.expiresAt <= nowMs {
+			sp.expireOfflineTask(item.taskID, machineID, p)
+			continue
+		}
+		// Re-check node liveness before claiming.
+		if m, err := sp.s.fleet.machine(machineID); err != nil || !m.Online {
+			return
+		}
+		task, err := sp.ledger.GetTask(item.taskID)
+		if err != nil || task.ScheduleState != ScheduleQueued {
+			_, _ = sp.db.Exec("DELETE FROM offline_queue WHERE task_id=?", item.taskID)
+			continue
+		}
+		opKey := "offline-launch/" + item.taskID
+		res, err := sp.db.Exec(`INSERT INTO node_attempt_ops(op_key,task_id,machine,status,created_at)
+ VALUES(?,?,?,'claimed',?) ON CONFLICT(op_key) DO NOTHING`, opKey, item.taskID, machineID, time.Now().UnixMilli())
+		if err != nil {
+			continue
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			// Already claimed by a prior reconnect wave; do not double-launch.
+			continue
+		}
+		// Re-verify online right after claim to guard rapid connect/disconnect flaps.
+		if m, err := sp.s.fleet.machine(machineID); err != nil || !m.Online {
+			_, _ = sp.db.Exec("DELETE FROM node_attempt_ops WHERE op_key=? AND status='claimed'", opKey)
+			return
+		}
+		sp.spawnMu.Lock()
+		wk, started, spawnErr := sp.spawn(p.Kind, p.Cwd, p.Task, p.Thread, p.Name, p.By, p.Machine, p.Model, p.Effort, p.Args, p.Subscribe, p.Resume, true, p.Identity)
+		sp.spawnMu.Unlock()
+		if spawnErr != nil {
+			// If the machine flapped offline before any attempt was registered, release claim to retry next reconnect.
+			var attempts int
+			_ = sp.db.QueryRow("SELECT count(*) FROM task_attempts WHERE task_id=?", item.taskID).Scan(&attempts)
+			if attempts == 0 && (strings.Contains(spawnErr.Error(), "offline") || strings.Contains(spawnErr.Error(), "not connected")) {
+				_, _ = sp.db.Exec("DELETE FROM node_attempt_ops WHERE op_key=? AND status='claimed'", opKey)
+				return
+			}
+			_, _ = sp.db.Exec("UPDATE node_attempt_ops SET status='failed' WHERE op_key=?", opKey)
+			_, _ = sp.db.Exec("DELETE FROM offline_queue WHERE task_id=?", item.taskID)
+			_, _ = sp.ledger.TerminateTask("offline-failed/"+item.taskID, item.taskID)
+			sp.Ingest("system", firstNonEmpty(p.Thread, mainThread), "collie", fmt.Sprintf("离线队列任务 %s 在 %s 回连后拉起失败：%v", item.taskID, machineID, spawnErr), "offline-fail/"+item.taskID, "", routerName)
+			continue
+		}
+		_, _ = sp.db.Exec("UPDATE node_attempt_ops SET status='launched' WHERE op_key=?", opKey)
+		_, _ = sp.db.Exec("DELETE FROM offline_queue WHERE task_id=?", item.taskID)
+		go func(name, thread string, ch <-chan error) {
+			if err := <-ch; err != nil {
+				log.Printf("offline queued worker %s launch error: %v", name, err)
+			}
+		}(wk.Name, wk.Thread, started)
+	}
+}
+
+func (sp *Super) expireOfflineQueue(now time.Time) {
+	if sp == nil || sp.db == nil || sp.ledger == nil {
+		return
+	}
+	rows, err := sp.db.Query(`SELECT task_id,machine,payload_json FROM offline_queue WHERE expires_at<=? ORDER BY created_at ASC`, now.UnixMilli())
+	if err != nil {
+		return
+	}
+	type expired struct {
+		taskID, machine, payload string
+	}
+	var list []expired
+	for rows.Next() {
+		var e expired
+		if err := rows.Scan(&e.taskID, &e.machine, &e.payload); err == nil {
+			list = append(list, e)
+		}
+	}
+	rows.Close()
+	for _, e := range list {
+		var p queuedSpawnPayload
+		_ = json.Unmarshal([]byte(e.payload), &p)
+		sp.expireOfflineTask(e.taskID, e.machine, p)
+	}
+}
+
+func (sp *Super) expireOfflineTask(taskID, machine string, p queuedSpawnPayload) {
+	res, err := sp.db.Exec("DELETE FROM offline_queue WHERE task_id=?", taskID)
+	if err != nil {
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return
+	}
+	if _, err := sp.ledger.TerminateTask("ttl-expired/"+taskID, taskID); err != nil && !errors.Is(err, ErrTaskTransition) && !errors.Is(err, sql.ErrNoRows) {
+		log.Printf("expire offline task %s: %v", taskID, err)
+	}
+	thread := firstNonEmpty(p.Thread, mainThread)
+	msg := fmt.Sprintf("离线队列任务 %s（目标 %s）已超过 TTL 自动取消：%s", taskID, machine, clip(firstLine(p.Task), 120))
+	sp.mu.Lock()
+	sp.addEntryLocked("event", thread, msg, "collie", "warn")
+	_ = sp.saveLocked()
+	sp.mu.Unlock()
+	sp.Ingest("system", thread, "collie", msg, "offline-ttl/"+taskID, "", routerName)
+}
+
+func (sp *Super) offlineQueueCount() int {
+	if sp == nil || sp.db == nil {
+		return 0
+	}
+	var n int
+	_ = sp.db.QueryRow("SELECT count(*) FROM offline_queue").Scan(&n)
+	return n
+}
+
+func (sp *Super) cancelRouterRetryAndTimers() {
+	sp.cancelAllOfflineQueueWakes()
+}
+
+var _ = context.Background

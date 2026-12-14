@@ -34,6 +34,7 @@ func newTestServerEnv(t *testing.T) (*Server, *Super) {
 	srv.sup = sp
 	t.Cleanup(func() {
 		sp.cancelRouterRetry()
+		sp.cancelAllOfflineQueueWakes()
 		_ = sp.db.Close()
 	})
 	return srv, sp
