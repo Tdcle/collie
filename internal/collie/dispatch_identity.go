@@ -28,6 +28,127 @@ func profileVersion(r RoleProfile) string {
 	return hashToken(string(b))[:16]
 }
 
+// parseRolePermissionCeiling parses a comma- or whitespace-separated
+// RoleProfile.PermissionCeiling string into deduplicated lowercase tokens.
+func parseRolePermissionCeiling(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, part := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == ';' }) {
+		p := strings.ToLower(strings.TrimSpace(part))
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	return out
+}
+
+// isReadOnlyCeiling reports whether a non-empty permission ceiling restricts
+// the worker strictly to read/inspection operations.
+func isReadOnlyCeiling(ceiling []string) bool {
+	if len(ceiling) == 0 {
+		return false
+	}
+	for _, raw := range ceiling {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "read", "read-only", "readonly", "inspect", "review", "search":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// effectivePermissionCeiling combines a role's permission ceiling and sandbox
+// with any existing contract permission ceiling, keeping the stricter bound.
+func effectivePermissionCeiling(roleSandbox string, roleCeiling, contractCeiling []string) []string {
+	norm := func(list []string) []string {
+		seen := make(map[string]bool, len(list))
+		out := make([]string, 0, len(list))
+		for _, item := range list {
+			p := strings.ToLower(strings.TrimSpace(item))
+			if p == "" || seen[p] {
+				continue
+			}
+			seen[p] = true
+			out = append(out, p)
+		}
+		return out
+	}
+	rc := norm(roleCeiling)
+	if len(rc) == 0 && strings.EqualFold(strings.TrimSpace(roleSandbox), "read-only") {
+		rc = []string{"read"}
+	}
+	cc := norm(contractCeiling)
+	switch {
+	case len(rc) == 0:
+		return cc
+	case len(cc) == 0:
+		return rc
+	case isReadOnlyCeiling(rc):
+		return rc
+	case isReadOnlyCeiling(cc):
+		return cc
+	default:
+		// Intersect when both ceilings are specified; fall back to role ceiling if disjoint.
+		inCC := make(map[string]bool, len(cc))
+		for _, p := range cc {
+			inCC[p] = true
+		}
+		var inter []string
+		for _, p := range rc {
+			if inCC[p] {
+				inter = append(inter, p)
+			}
+		}
+		if len(inter) > 0 {
+			return inter
+		}
+		return rc
+	}
+}
+
+// resolveDriverSandboxCeiling hard-maps RoleProfile sandbox and
+// DispatchContract.PermissionCeiling into driver OpenSpec parameters.
+func resolveDriverSandboxCeiling(driver, roleSandbox, requestedMode string, ceiling []string) (sandbox, approvalPolicy, mode string, err error) {
+	mode = requestedMode
+	want := strings.ToLower(strings.TrimSpace(roleSandbox))
+	if isReadOnlyCeiling(ceiling) {
+		want = "read-only"
+	}
+	switch want {
+	case "", "danger-full-access":
+		return "danger-full-access", "never", mode, nil
+	case "read-only":
+		switch driver {
+		case appDriver:
+			return "read-only", "never", mode, nil
+		case acpDriver:
+			if mode == "" {
+				mode = "plan"
+			}
+			return "read-only", "on-request", mode, nil
+		default:
+			return "", "", "", fmt.Errorf("%s cannot enforce read-only sandbox ceiling", driver)
+		}
+	case "workspace-write", "sandbox":
+		switch driver {
+		case appDriver:
+			return "workspace-write", "never", mode, nil
+		case acpDriver:
+			return "sandbox", "on-request", mode, nil
+		default:
+			return "", "", "", fmt.Errorf("%s cannot enforce %s sandbox ceiling", driver, want)
+		}
+	default:
+		return "", "", "", fmt.Errorf("unsupported sandbox ceiling %q", want)
+	}
+}
+
 func (s *Server) dispatchProject(taskID, projectID, cwd, brief string, machine *string) (*Project, error) {
 	all := s.snapshotProjects()
 	if taskID != "" {

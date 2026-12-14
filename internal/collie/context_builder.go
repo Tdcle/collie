@@ -27,6 +27,8 @@ type ContextRequest struct {
 	Router         bool
 	Disabled       bool
 	Brief          string // original worker instructions, never truncated
+	RoleName       string // optional RoleProfile.Name for first-turn constraint header
+	RoleNote       string // optional RoleProfile.Note injected as 1-3 lines on first turn
 	Contract       DispatchContractV1
 	Query          string
 	AttemptID      string
@@ -118,6 +120,38 @@ func contractContext(c DispatchContractV1, brief string) string {
 	return "\n\n" + strings.Join(parts, "\n")
 }
 
+// roleConstraintContext formats RoleProfile.Note as a concise 1-3 line
+// behavioral constraint block for first-turn worker context injection.
+func roleConstraintContext(roleName, roleNote, brief string) string {
+	raw := strings.TrimSpace(roleNote)
+	if raw == "" {
+		return ""
+	}
+	var lines []string
+	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		lines = append(lines, clip(trimmed, 200))
+		if len(lines) == 3 {
+			break
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	header := "Role constraints:"
+	if name := strings.TrimSpace(roleName); name != "" {
+		header = "Role constraints (" + name + "):"
+	}
+	block := header + "\n" + strings.Join(lines, "\n")
+	if strings.Contains(brief, block) {
+		return ""
+	}
+	return "\n\n" + block
+}
+
 // BuildContext operates only on its inputs. Text is the literal suffix to the
 // original prompt, including separators. Optional material is charged after
 // the entire worker brief and contract. Router budget covers its suffix only.
@@ -137,24 +171,37 @@ func BuildContext(req ContextRequest) ContextPacket {
 		p.Match = "disabled"
 		return p
 	}
+	roleText := ""
+	if !req.Router && req.Previous == nil {
+		roleText = roleConstraintContext(req.RoleName, req.RoleNote, req.Brief)
+	}
+	applyRoleOnly := func() ContextPacket {
+		if roleText != "" {
+			p.Text = roleText
+			p.AddedBytes, p.AddedTokens = len(p.Text), contextTokens(p.Text)
+			p.Bytes = len(req.Brief + p.Text)
+			p.Tokens = contextTokens(req.Brief + p.Text)
+		}
+		return p
+	}
 	if req.Binding.Ambiguous {
 		p.Match = "ambiguous"
 		p.Conflict = req.Binding.crossMachine || len(req.Binding.Candidates) > 1
-		return p
+		return applyRoleOnly()
 	}
 	id := req.Binding.ProjectID
 	if id == "" {
-		return p
+		return applyRoleOnly()
 	}
 	p.Match = "exact"
 	if len(req.Documents) == 0 {
-		return p
+		return applyRoleOnly()
 	}
 	for _, d := range req.Documents {
 		if d.ProjectID != id || d.Rev < 1 {
 			p.Conflict = true
 			p.Match = "conflict"
-			return p
+			return applyRoleOnly()
 		}
 	}
 	base := ""
@@ -167,7 +214,7 @@ func BuildContext(req ContextRequest) ContextPacket {
 	if req.Router {
 		memBudget = routerContextBudget
 	} else {
-		p.Budget = contextTokens(base+contractText) + memBudget
+		p.Budget = contextTokens(base+roleText+contractText) + memBudget
 		p.Reasons = nil
 	}
 	memText := ""
@@ -308,7 +355,7 @@ func BuildContext(req ContextRequest) ContextPacket {
 			p.Reasons = append(p.Reasons, "budget: evidence")
 		}
 	}
-	p.Text = contractText + memText
+	p.Text = roleText + contractText + memText
 	if p.Text != "" {
 		p.AddedBytes, p.AddedTokens = len(p.Text), contextTokens(p.Text)
 		p.Bytes = len(base + p.Text)

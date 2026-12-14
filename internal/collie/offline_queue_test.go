@@ -35,7 +35,7 @@ func TestOfflineQueueEnqueueDebounceFIFOAndIdempotency(t *testing.T) {
 
 	time.Sleep(10 * time.Millisecond)
 	r2 := f.post(t, "spawn", map[string]any{
-		"machine": "win", "kind": "codex", "name": "q-second", "task": "second offline task",
+		"machine": "win", "kind": "codex", "cwd": `C:\repo-second`, "name": "q-second", "task": "second offline task",
 		"thread": "t-offline", "queue_if_offline": true,
 	}, 202)
 	t2ID := r2["task_id"].(string)

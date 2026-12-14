@@ -65,9 +65,10 @@ type Worker struct {
 	DeliveryPending bool `json:"delivery_pending,omitempty"`
 	LaunchPending   bool `json:"launch_pending,omitempty"`
 
-	Name        string    `json:"name"`
-	Role        string    `json:"role,omitempty"`
-	Kind        string    `json:"kind"`
+	Name         string    `json:"name"`
+	Role         string    `json:"role,omitempty"`
+	RoleNote     string    `json:"role_note,omitempty"`
+	Kind         string    `json:"kind"`
 	Machine      string    `json:"machine,omitempty"` // "" = the hub's own machine
 	Cwd          string    `json:"cwd"`
 	WorktreePath string    `json:"worktree_path,omitempty"` // isolated git worktree created by --worktree
@@ -185,12 +186,14 @@ type Policy struct {
 }
 
 type RoleProfile struct {
-	Name    string `json:"name"`
-	Note    string `json:"note,omitempty"`
-	Machine string `json:"machine,omitempty"`
-	Kind    string `json:"kind"`
-	Model   string `json:"model,omitempty"`
-	Effort  string `json:"effort,omitempty"`
+	Name              string `json:"name"`
+	Note              string `json:"note,omitempty"`
+	Machine           string `json:"machine,omitempty"`
+	Kind              string `json:"kind"`
+	Model             string `json:"model,omitempty"`
+	Effort            string `json:"effort,omitempty"`
+	Sandbox           string `json:"sandbox,omitempty"`
+	PermissionCeiling string `json:"permission_ceiling,omitempty"`
 }
 
 func normalizeRoles(roles []RoleProfile) error {
@@ -210,13 +213,24 @@ func normalizeRoles(roles []RoleProfile) error {
 			return fmt.Errorf("role %q: kind must be codex, agy or pi", r.Name)
 		}
 		r.Machine = strings.TrimSpace(r.Machine)
-		if r.Machine!="" && !receiptID.MatchString(r.Machine) {
+		if r.Machine != "" && !receiptID.MatchString(r.Machine) {
 			return fmt.Errorf("role %q: invalid machine ID", r.Name)
 		}
 		r.Note = strings.TrimSpace(r.Note)
 		r.Model, r.Effort = strings.TrimSpace(r.Model), strings.TrimSpace(r.Effort)
 		if !modelNameRe.MatchString(r.Model) || !modelNameRe.MatchString(r.Effort) {
 			return fmt.Errorf("role %q: invalid model or effort", r.Name)
+		}
+		r.Sandbox = strings.ToLower(strings.TrimSpace(r.Sandbox))
+		switch r.Sandbox {
+		case "", "read-only", "workspace-write", "sandbox", "danger-full-access":
+		default:
+			return fmt.Errorf("role %q: unsupported sandbox %q", r.Name, r.Sandbox)
+		}
+		if perms := parseRolePermissionCeiling(r.PermissionCeiling); len(perms) > 0 {
+			r.PermissionCeiling = strings.Join(perms, ",")
+		} else {
+			r.PermissionCeiling = ""
 		}
 	}
 	return nil

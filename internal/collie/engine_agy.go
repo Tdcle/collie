@@ -200,7 +200,7 @@ func acpArgs(s OpenSpec) ([]string, error) {
 	args := []string{"acp", "--stdio"}
 	switch s.Sandbox {
 	case "", "danger-full-access":
-	case "sandbox":
+	case "sandbox", "read-only":
 		args = append(args, "--sandbox")
 	default:
 		return nil, fmt.Errorf("unsupported ACP sandbox %q", s.Sandbox)

@@ -31,7 +31,7 @@ func runtimeHTTPError(w http.ResponseWriter, err error) {
 
 func (sp *Super) registerDispatch(w *Worker, id spawnIdentity, model, effort string) error {
 	w.Task = uniqueBrief(w.Task)
-	contract := DispatchContractV1{HighImpact: id.HighImpact, TaskID: w.TaskID, ThreadID: w.Thread, Role: "worker", ContractVersion: 1, Goal: w.Task, Acceptance: uniqueCriteria(id.Acceptance), ReviewOfTaskID: id.ReviewOfTaskID}
+	contract := DispatchContractV1{HighImpact: id.HighImpact, TaskID: w.TaskID, ThreadID: w.Thread, Role: "worker", ContractVersion: 1, Goal: w.Task, Acceptance: uniqueCriteria(id.Acceptance), PermissionCeiling: id.PermissionCeiling, ReviewOfTaskID: id.ReviewOfTaskID}
 	t, err := sp.ledger.GetTask(w.TaskID)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):

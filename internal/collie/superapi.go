@@ -631,6 +631,9 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		id.Role = role.Name
+		id.RoleNote = role.Note
+		id.RoleSandbox = role.Sandbox
+		id.PermissionCeiling = parseRolePermissionCeiling(role.PermissionCeiling)
 		frozen.Profile, frozen.ProfileVersion = role.Name, profileVersion(role)
 		if body.ProfileVersion != "" && body.ProfileVersion != frozen.ProfileVersion {
 			runtimeHTTPError(w, errors.New("role profile changed, refresh collie list"))

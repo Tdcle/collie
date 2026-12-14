@@ -208,6 +208,9 @@ type spawnIdentity struct {
 	Worktree                          bool
 	Identity                          *dispatchIdentity
 	Role                              string
+	RoleNote                          string
+	RoleSandbox                       string
+	PermissionCeiling                 []string
 	RequestID, TaskID, Hash           string
 	ReviewOfTaskID, PreviousAttemptID string
 	Acceptance                        []AcceptanceCriterion
@@ -216,17 +219,22 @@ type spawnIdentity struct {
 func (id spawnIdentity) attempt() string { return "a-" + hashToken(id.RequestID) }
 func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort string, extraArgs []string, subscribe bool, resume string, isExplicit bool, id spawnIdentity) (*Worker, <-chan error, error) {
 	// A pre-issued review contract has the same isolation boundary as --review-of.
+	var contractCeiling []string
 	if id.TaskID != "" && sp.ledger != nil {
 		existing, e := sp.ledger.GetTask(id.TaskID)
-		if e == nil && existing.ReviewOfTaskID != "" {
-			if id.ReviewOfTaskID != "" && existing.ReviewOfTaskID != id.ReviewOfTaskID {
-				return nil, nil, ErrTaskTransition
+		if e == nil {
+			contractCeiling = append([]string(nil), existing.PermissionCeiling...)
+			if existing.ReviewOfTaskID != "" {
+				if id.ReviewOfTaskID != "" && existing.ReviewOfTaskID != id.ReviewOfTaskID {
+					return nil, nil, ErrTaskTransition
+				}
+				id.ReviewOfTaskID = existing.ReviewOfTaskID
 			}
-			id.ReviewOfTaskID = existing.ReviewOfTaskID
-		} else if e != nil && !errors.Is(e, sql.ErrNoRows) {
+		} else if !errors.Is(e, sql.ErrNoRows) {
 			return nil, nil, e
 		}
 	}
+	id.PermissionCeiling = effectivePermissionCeiling(id.RoleSandbox, id.PermissionCeiling, contractCeiling)
 	independent := id.ReviewOfTaskID != "" && id.PreviousAttemptID == ""
 	if independent {
 		subscribe = false
@@ -356,6 +364,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	spawnedFresh := resume == "" || (sp.s != nil && sp.s.isCollieWorkerSession(kind, m.ID, resume, ""))
 	w := &Worker{Name: name, Kind: kind, Model: model, Effort: effort, Machine: m.ID, Cwd: dir, Task: task, Thread: thread, CreatedBy: by, CreatedAt: time.Now(), Status: "waiting", FirstTurn: "queued", SpawnedFresh: spawnedFresh, Session: resume}
 	w.Role = id.Role
+	w.RoleNote = id.RoleNote
 	if id.Identity == nil {
 		id.Identity = &dispatchIdentity{Sources: map[string]string{"target": "internal"}}
 	}
@@ -491,11 +500,17 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		return nil, nil, fmt.Errorf("%s cannot map extraArgs %q", driver, extraArgs)
 	}
 	w.Driver = driver
+	sandbox, approvalPolicy, resolvedMode, ceilingErr := resolveDriverSandboxCeiling(driver, id.RoleSandbox, mode, id.PermissionCeiling)
+	if ceilingErr != nil {
+		sp.mu.Unlock()
+		rollbackWorktree()
+		return nil, nil, ceilingErr
+	}
 	w.EngineOpen = &OpenSpec{Identity: wire,
 		// Keep the user's canonical input for the node driver. The resolved
 		// values remain on the worker as the Hub's preflight receipt.
-		Driver: driver, Mode: mode, WorkerID: name, ThreadID: resume, Cwd: dir, Model: model, Effort: effort,
-		ApprovalPolicy: "never", Sandbox: "danger-full-access",
+		Driver: driver, Mode: resolvedMode, WorkerID: name, ThreadID: resume, Cwd: dir, Model: model, Effort: effort,
+		ApprovalPolicy: approvalPolicy, Sandbox: sandbox,
 	}
 	var policyErr error
 	switch driver {

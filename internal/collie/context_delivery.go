@@ -83,6 +83,10 @@ func (sp *Super) memoryDelivery(target, pane, session string, list []*Trigger, w
 		d.AttemptID = w.AttemptID
 		if first {
 			d.Brief = prompt
+			if w.Role != "" && w.RoleNote != "" {
+				d.RoleName = w.Role
+				d.RoleNote = w.RoleNote
+			}
 		}
 		d.ReviewOfTaskID = w.ReviewOfTaskID
 		if w.ReworkMode != "" && first || strings.HasPrefix(list[0].Key, "rework/") {
