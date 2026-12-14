@@ -159,7 +159,14 @@ func (sp *Super) listWork(opts listOptions) (string, error) {
 			history = append(history, line(w))
 		}
 	}
+	var pendingProposals int
+	if sp.db != nil && !opts.history && opts.status == "" {
+		_ = sp.db.QueryRow("SELECT count(*) FROM project_memory_proposals WHERE status='pending' AND (?1='' OR project_id=?1)", opts.project).Scan(&pendingProposals)
+	}
 	var b strings.Builder
+	if pendingProposals > 0 {
+		fmt.Fprintf(&b, "待审项目记忆提案 %d 条 · 查看: collie project-memory proposals --status pending · 批量通过: collie project-memory approve --all --reason \"...\"\n", pendingProposals)
+	}
 	section := func(title string, lines []string) {
 		fmt.Fprintf(&b, "%s (%d)\n", title, len(lines))
 		for _, l := range lines {

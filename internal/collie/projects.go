@@ -9,7 +9,9 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"os"
 	"path"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -50,7 +52,7 @@ func newProjectID() string {
 // A binding uses stored task/session identities. Names are hints even when
 // only one project currently has that name. An empty Machine denotes the Hub.
 type ProjectBindingQuery struct {
-	ProjectID, TaskID, Kind, Session, Machine, Cwd, Alias string
+	ProjectID, TaskID, Kind, Session, Machine, Cwd, Alias, Remote string
 }
 
 type ProjectBinding struct {
@@ -213,7 +215,180 @@ func (s *Server) ResolveProjectBinding(q ProjectBindingQuery) (ProjectBinding, e
 	if len(matches) > 0 {
 		return bindingCandidates(matches, true), nil
 	}
+	if len(hints) == 0 {
+		if fb, ok := resolveFallbackProjectBinding(projects, q); ok {
+			return fb, nil
+		}
+	}
 	return bindingCandidates(hints, false), nil
+}
+
+func extractRepoSlug(raw string) (owner, repo string) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", ""
+	}
+	s = strings.TrimSuffix(s, "/")
+	s = strings.TrimSuffix(s, ".git")
+	if idx := strings.Index(s, "://"); idx >= 0 {
+		s = s[idx+3:]
+		if slash := strings.IndexByte(s, '/'); slash >= 0 {
+			s = s[slash+1:]
+		} else {
+			return "", ""
+		}
+	} else if at := strings.IndexByte(s, '@'); at >= 0 {
+		if colon := strings.IndexByte(s[at:], ':'); colon >= 0 {
+			s = s[at+colon+1:]
+		}
+	}
+	parts := strings.Split(strings.Trim(s, "/"), "/")
+	if len(parts) >= 2 {
+		return strings.ToLower(parts[len(parts)-2]), strings.ToLower(parts[len(parts)-1])
+	}
+	if len(parts) == 1 && parts[0] != "" {
+		return "", strings.ToLower(parts[0])
+	}
+	return "", ""
+}
+
+func readLocalGitOriginRemote(cwd string) string {
+	dir := strings.TrimSpace(cwd)
+	if dir == "" || strings.Contains(dir, "://") {
+		return ""
+	}
+	for range 6 {
+		cfgPath := filepath.Join(dir, ".git", "config")
+		if b, err := os.ReadFile(cfgPath); err == nil {
+			inOrigin := false
+			for _, line := range strings.Split(string(b), "\n") {
+				trimmed := strings.TrimSpace(line)
+				if strings.HasPrefix(trimmed, "[") {
+					inOrigin = strings.EqualFold(trimmed, `[remote "origin"]`)
+					continue
+				}
+				if inOrigin {
+					if k, v, ok := strings.Cut(trimmed, "="); ok && strings.EqualFold(strings.TrimSpace(k), "url") {
+						return strings.TrimSpace(v)
+					}
+				}
+			}
+			return ""
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir || parent == "" {
+			break
+		}
+		dir = parent
+	}
+	return ""
+}
+
+func tempCheckoutDirName(cwd string) string {
+	norm := strings.ReplaceAll(strings.TrimSpace(cwd), `\`, "/")
+	if norm == "" || strings.Contains(norm, "://") {
+		return ""
+	}
+	lower := strings.ToLower(norm)
+	for _, prefix := range []string{"/tmp/", "/var/tmp/", "/private/tmp/"} {
+		if strings.HasPrefix(lower, prefix) {
+			rest := strings.TrimPrefix(norm[len(prefix):], "/")
+			seg, _, _ := strings.Cut(rest, "/")
+			return strings.ToLower(strings.TrimSpace(seg))
+		}
+	}
+	if idx := strings.Index(lower, "/temp/"); idx >= 0 {
+		rest := strings.TrimPrefix(norm[idx+len("/temp/"):], "/")
+		seg, _, _ := strings.Cut(rest, "/")
+		return strings.ToLower(strings.TrimSpace(seg))
+	}
+	return ""
+}
+
+func projectAliases(p *Project) []string {
+	var out []string
+	add := func(s string) {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if len(s) >= 3 && !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	add(p.Name)
+	add(baseOfPath(p.Cwd))
+	if !strings.HasPrefix(p.ID, "prj_") {
+		add(p.ID)
+	}
+	for _, r := range p.Roots {
+		add(baseOfPath(r))
+	}
+	return out
+}
+
+func matchesTempPrefix(tempDir, alias string) bool {
+	if tempDir == alias {
+		return true
+	}
+	// Normalize owner/repo to owner-repo for temp dir names like tdcle-collie-p0p1.
+	norm := strings.ReplaceAll(alias, "/", "-")
+	if tempDir == norm || strings.HasPrefix(tempDir, norm+"-") || strings.HasPrefix(tempDir, norm+"_") {
+		return true
+	}
+	if strings.Contains(tempDir, "-"+norm+"-") || strings.HasSuffix(tempDir, "-"+norm) {
+		return true
+	}
+	if strings.Contains(tempDir, "_"+norm+"_") || strings.HasSuffix(tempDir, "_"+norm) {
+		return true
+	}
+	return false
+}
+
+func resolveFallbackProjectBinding(projects []*Project, q ProjectBindingQuery) (ProjectBinding, bool) {
+	if len(projects) == 0 || strings.Contains(q.Cwd, "://") {
+		return ProjectBinding{}, false
+	}
+	remote := strings.TrimSpace(q.Remote)
+	if remote == "" && q.Machine == "" && q.Cwd != "" {
+		remote = readLocalGitOriginRemote(q.Cwd)
+	}
+	owner, repo := extractRepoSlug(remote)
+	tempDir := tempCheckoutDirName(q.Cwd)
+	if repo == "" && tempDir == "" {
+		return ProjectBinding{}, false
+	}
+	var sameMachine, anyMachine []string
+	for _, p := range projects {
+		aliases := projectAliases(p)
+		matched := false
+		if repo != "" {
+			for _, a := range aliases {
+				if a == repo || (owner != "" && (a == owner+"/"+repo || a == owner+"-"+repo)) {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched && tempDir != "" {
+			for _, a := range aliases {
+				if matchesTempPrefix(tempDir, a) {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
+			anyMachine = append(anyMachine, p.ID)
+			if p.Machine == q.Machine {
+				sameMachine = append(sameMachine, p.ID)
+			}
+		}
+	}
+	if len(sameMachine) == 1 {
+		return ProjectBinding{ProjectID: sameMachine[0]}, true
+	}
+	if len(sameMachine) == 0 && len(anyMachine) == 1 {
+		return ProjectBinding{ProjectID: anyMachine[0]}, true
+	}
+	return ProjectBinding{}, false
 }
 
 func defaultProjectName(cwd string) string {

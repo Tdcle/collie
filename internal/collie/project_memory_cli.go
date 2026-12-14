@@ -36,6 +36,9 @@ func cliProjectMemory(args []string) error {
 		fs.StringVar(&c.Task, "task-id", "", "source task")
 	case "approve", "reject":
 		fs.StringVar(&c.Proposal, "proposal-id", "", "proposal under review")
+		if action == "approve" {
+			fs.BoolVar(&c.All, "all", false, "batch approve all pending proposals (skipping base_rev conflicts)")
+		}
 	case "revert", "restore":
 		fs.StringVar(&c.Revision, "rev-id", "", "revision to undo, or Dream archive revision to restore")
 	case "search":
@@ -71,7 +74,10 @@ func cliProjectMemory(args []string) error {
 	if action == "restore" && (c.Project == "" || c.Revision == "") {
 		return fmt.Errorf("restore requires --project-id and archive --rev-id")
 	}
-	if c.Project != "" && (action == "approve" || action == "reject" || action == "revert" || action == "restore") {
+	if action == "approve" && c.All && c.Proposal != "" {
+		return fmt.Errorf("cannot combine --all with --proposal-id")
+	}
+	if (c.Project != "" || c.All) && (action == "approve" || action == "reject" || action == "revert" || action == "restore") {
 		if err := requireReviewCap(); err != nil {
 			return err
 		}

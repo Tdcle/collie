@@ -53,6 +53,7 @@ type memoryCommand struct {
 	Revision string   `json:"rev_id"`
 	Reason   string   `json:"reason"`
 	Force    bool     `json:"force"`
+	All      bool     `json:"all,omitempty"`
 }
 
 func memoryAPIError(w http.ResponseWriter, err error) {
@@ -191,6 +192,14 @@ func (s *Server) memoryAction(w http.ResponseWriter, r *http.Request) {
 		case "commit":
 			id, err = s.sup.CommitProjectMemory(actor, edit, review)
 		case "approve":
+			if c.All {
+				if c.Proposal != "" {
+					memoryAPIError(w, errors.New("cannot combine --all with --proposal-id"))
+					return
+				}
+				s.approveAllProposals(w, r, actor, c)
+				return
+			}
 			id, err = s.sup.ApproveProposal(actor, c.Proposal, review)
 		case "reject":
 			err = s.sup.rejectProjectProposal(actor, c.Project, c.Proposal, c.Reason)
@@ -208,6 +217,63 @@ func (s *Server) memoryAction(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	memoryAPIError(w, err)
+}
+
+func (s *Server) approveAllProposals(w http.ResponseWriter, r *http.Request, actor ProjectMemoryActor, c memoryCommand) {
+	rows, err := s.sup.db.QueryContext(r.Context(), `SELECT proposal_id,project_id FROM project_memory_proposals WHERE status='pending' AND (?1='' OR project_id=?1) ORDER BY rowid ASC`, c.Project)
+	if err != nil {
+		memoryAPIError(w, err)
+		return
+	}
+	type item struct{ id, project string }
+	var pending []item
+	for rows.Next() {
+		var it item
+		if err := rows.Scan(&it.id, &it.project); err != nil {
+			rows.Close()
+			memoryAPIError(w, err)
+			return
+		}
+		pending = append(pending, it)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		memoryAPIError(w, err)
+		return
+	}
+	type approvedItem struct {
+		ProposalID string `json:"proposal_id"`
+		ProjectID  string `json:"project_id"`
+		RevID      string `json:"rev_id"`
+	}
+	type skippedItem struct {
+		ProposalID string `json:"proposal_id"`
+		ProjectID  string `json:"project_id"`
+		Error      string `json:"error"`
+	}
+	approved := []approvedItem{}
+	conflicts := []skippedItem{}
+	skipped := []skippedItem{}
+	for _, it := range pending {
+		revID, err := s.sup.ApproveProposal(actor, it.id, ProjectMemoryReview{Reason: c.Reason, Force: c.Force, Project: it.project})
+		switch {
+		case err == nil:
+			approved = append(approved, approvedItem{ProposalID: it.id, ProjectID: it.project, RevID: revID})
+		case errors.Is(err, ErrProjectMemoryConflict):
+			conflicts = append(conflicts, skippedItem{ProposalID: it.id, ProjectID: it.project, Error: err.Error()})
+		default:
+			skipped = append(skipped, skippedItem{ProposalID: it.id, ProjectID: it.project, Error: err.Error()})
+		}
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok":             true,
+		"approved":       approved,
+		"approved_count": len(approved),
+		"conflicts":      conflicts,
+		"conflict_count": len(conflicts),
+		"skipped":        skipped,
+		"skipped_count":  len(skipped),
+	})
 }
 
 func (s *Server) memoryReadProject(w http.ResponseWriter, r *http.Request) (string, bool) {
