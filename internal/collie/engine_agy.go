@@ -39,6 +39,9 @@ type acpSession struct {
 	ConfigOptions []struct {
 		ID, Category string
 		CurrentValue json.RawMessage
+		Options      []struct {
+			Value string
+		} `json:"options"`
 	}
 	Models struct {
 		CurrentModelID  string
@@ -73,6 +76,37 @@ func (s *acpSession) resolveModel(model, effort string) (wantModel, wantEffort s
 	wantModel, wantEffort = model, effort
 	if wantModel == "" {
 		return wantModel, wantEffort, false
+	}
+	// Some ACP servers expose effective model IDs (base + effort) in
+	// models.availableModels while configOptions.model accepts only the base
+	// model and configOptions.thought_level selects the effort independently.
+	// The dispatch preflight canonicalizes agy models to the effective ID, so
+	// translate it back using the server's own option lists before configuring.
+	if s.hasConfigOption("thought_level") {
+		var modelValues, effortValues []string
+		for _, c := range s.ConfigOptions {
+			switch {
+			case c.Category == "model" || c.ID == "model":
+				for _, o := range c.Options {
+					modelValues = append(modelValues, o.Value)
+				}
+			case c.Category == "thought_level" || c.ID == "thought_level":
+				for _, o := range c.Options {
+					effortValues = append(effortValues, o.Value)
+				}
+			}
+		}
+		for _, base := range modelValues {
+			for _, level := range effortValues {
+				if model == base+"-"+level && s.hasAvailableModel(model) {
+					wantModel, wantEffort = base, level
+					break
+				}
+			}
+			if wantModel != model {
+				break
+			}
+		}
 	}
 	if wantEffort != "" {
 		if !s.hasConfigOption("thought_level") && !strings.HasSuffix(wantModel, "-"+wantEffort) {

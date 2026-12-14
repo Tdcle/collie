@@ -271,6 +271,36 @@ func TestPhaseBOpenAndResume(t *testing.T) {
 		}
 	}
 }
+
+func TestAgy1530CombinedModelAndSeparateThoughtLevel(t *testing.T) {
+	// Captured from /root/.local/bin/agy 1.5.30 session/new. The server lists
+	// effective IDs under models, but its model config accepts base IDs only.
+	const sessionNew = `{"sessionId":"redacted","models":{"availableModels":[{"modelId":"gemini-4-neon-high","name":"Gemini 4 Neon (High)"},{"modelId":"gemini-4-neon-medium","name":"Gemini 4 Neon (Medium)"},{"modelId":"gemini-4-neon-low","name":"Gemini 4 Neon (Low)"}],"currentModelId":"gemini-4-neon-high"},"configOptions":[{"id":"model","category":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon"},{"value":"gemini-4-carbon"}]},{"id":"thought_level","category":"thought_level","currentValue":"high","options":[{"value":"low"},{"value":"medium"},{"value":"high"},{"value":"xhigh"}]},{"id":"mode","category":"mode","currentValue":"default","options":[{"value":"default"}]}]}`
+	var session acpSession
+	if err := json.Unmarshal([]byte(sessionNew), &session); err != nil {
+		t.Fatal(err)
+	}
+	preflight := ModelInfo{Kind: "agy", Models: []ModelOpt{{ID: "gemini-4-neon-high"}, {ID: "gemini-4-neon-medium"}, {ID: "gemini-4-neon-low"}}}
+	for _, input := range []struct {
+		model, effort string
+	}{
+		{model: "gemini-4-neon", effort: "medium"}, // explicit effort
+		{model: "gemini-4-neon"},                   // default effort resolution
+	} {
+		model, effort, err := preflight.resolve(input.model, input.effort)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if model != "gemini-4-neon-medium" || effort != "medium" {
+			t.Fatalf("preflight.resolve(%q, %q) = (%q, %q)", input.model, input.effort, model, effort)
+		}
+		model, effort, combined := session.resolveModel(model, effort)
+		if model != "gemini-4-neon" || effort != "medium" || combined {
+			t.Fatalf("ACP resolveModel(%q, %q) = (%q, %q, %v)", input.model, input.effort, model, effort, combined)
+		}
+	}
+}
+
 func TestPhaseBInputAndInterrupt(t *testing.T) {
 	for _, kind := range []string{"agy", "pi"} {
 		t.Run(kind, func(t *testing.T) {
