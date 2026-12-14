@@ -9,11 +9,17 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 )
 
-const engineRPCLineLimit = 16 << 20
+const (
+	engineRPCLineLimit         = 16 << 20
+	maxConsecutiveNonJSONLines = 50
+	eofExitWait                = 250 * time.Millisecond
+)
 
 type engineRPCError struct {
 	Code    int    `json:"code"`
@@ -59,6 +65,8 @@ type rpcReply struct {
 type engineRPC struct {
 	pi                  bool
 	out                 io.Writer
+	diag                *engineStderr
+	waitExit            func(time.Duration) error
 	writes              chan rpcWrite
 	done                chan struct{}
 	readDone, writeDone chan struct{}
@@ -100,9 +108,19 @@ func (r *engineRPC) finish(err error) {
 	}
 }
 
+func (r *engineRPC) finalizeReadErr(err error) error {
+	if errors.Is(err, io.EOF) && r.waitExit != nil {
+		if exitErr := r.waitExit(eofExitWait); exitErr != nil {
+			return fmt.Errorf("%w: %v", err, exitErr)
+		}
+	}
+	return err
+}
+
 func (r *engineRPC) readLoop(input io.Reader, handle func(rpcFrame) error) error {
 	reader := bufio.NewReaderSize(input, 32<<10)
 	var line []byte
+	nonJSON := 0
 	for {
 		part, err := reader.ReadSlice('\n')
 		if len(line)+len(part) > engineRPCLineLimit {
@@ -117,15 +135,27 @@ func (r *engineRPC) readLoop(input io.Reader, handle func(rpcFrame) error) error
 			if !utf8.Valid(line) {
 				return errors.New("invalid engine RPC UTF-8")
 			}
+			var decodeErr error
 			if r.pi {
-				var e error
-				m, e = decodePiFrame(line)
-				if e != nil {
-					return e
-				}
+				m, decodeErr = decodePiFrame(line)
 			} else if json.Unmarshal(line, &m) != nil {
-				return errors.New("invalid engine RPC JSON")
+				decodeErr = errors.New("invalid engine RPC JSON")
 			}
+			if decodeErr != nil {
+				nonJSON++
+				if r.diag != nil {
+					r.diag.appendLine("[stdout] " + strings.TrimSpace(string(line)) + "\n")
+				}
+				if nonJSON > maxConsecutiveNonJSONLines {
+					return decodeErr
+				}
+				if err != nil {
+					return r.finalizeReadErr(err)
+				}
+				line = line[:0]
+				continue
+			}
+			nonJSON = 0
 			if m.ID != nil && !validRPCID(m.ID) {
 				return errors.New("invalid engine RPC id")
 			}
@@ -151,7 +181,7 @@ func (r *engineRPC) readLoop(input io.Reader, handle func(rpcFrame) error) error
 			}
 		}
 		if err != nil {
-			return err
+			return r.finalizeReadErr(err)
 		}
 		line = line[:0]
 	}

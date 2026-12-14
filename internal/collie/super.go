@@ -62,8 +62,11 @@ type Super struct {
 	routerEngine        *routerEngineState // active structured EngineDriver session for the Router
 	routerEngineSeq     uint64             // monotonic op/epoch sequence for routerEngine
 	rereadTrig          *Trigger // the pending "re-read ROUTER.md", if any
-	routerLaunchAt      time.Time
-	routerFresh         bool
+	routerLaunchAt       time.Time
+	routerLaunchFailures int
+	routerLaunchBackoff  []time.Duration // optional test override for launch backoff (3s/10s/30s)
+	routerWake           chan struct{}    // wakes Run loop immediately when Router finishes a turn with queued triggers
+	routerFresh          bool
 	routerAskedAt         time.Time       // last delivery to the router not yet followed by a reply or check
 	routerAskedChat       bool            // true when the active router turn includes a human chat message
 	routerRetries         int             // turns in a row that ended on a retryable error
@@ -316,6 +319,21 @@ func (sp *Super) wakeSubscribersLocked() {
 		select {
 		case ch <- struct{}{}:
 		default:
+		}
+	}
+}
+
+func (sp *Super) wakeRouterTriggersLocked() {
+	if sp == nil || sp.routerWake == nil || sp.st == nil {
+		return
+	}
+	for _, t := range sp.st.Triggers {
+		if t.Status == "queued" && (len(t.Targets) == 0 || contains(t.Targets, routerName)) {
+			select {
+			case sp.routerWake <- struct{}{}:
+			default:
+			}
+			return
 		}
 	}
 }
@@ -649,8 +667,10 @@ func (sp *Super) Run(ctx context.Context) {
 		log.Printf("router files: %v", err)
 	}
 	wake := make(chan struct{}, 1)
+	routerWake := make(chan struct{}, 1)
 	sp.mu.Lock()
 	sp.engineWake = wake
+	sp.routerWake = routerWake
 	sp.mu.Unlock()
 	drained := make(chan struct{})
 	go func() { defer close(drained); sp.runEnginePolls(ctx, wake) }()
@@ -678,6 +698,17 @@ func (sp *Super) Run(ctx context.Context) {
 		case <-save.C:
 			sp.flush()
 			sp.sendNotifications()
+		case <-routerWake:
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						log.Printf("super wake tick panic: %v", r)
+					}
+				}()
+				turn, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				defer cancel()
+				sp.tick(turn)
+			}()
 		case <-tick.C:
 			func() {
 				defer func() {

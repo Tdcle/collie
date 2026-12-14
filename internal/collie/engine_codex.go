@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -12,8 +13,9 @@ import (
 )
 
 const (
-	codexApproval = "item/commandExecution/requestApproval"
-	codexQuestion = "item/tool/requestUserInput"
+	codexApproval          = "item/commandExecution/requestApproval"
+	codexQuestion          = "item/tool/requestUserInput"
+	defaultCodexRPCTimeout = 30 * time.Second
 )
 
 // EngineError carries the same stable code as the corresponding Fault event.
@@ -45,7 +47,82 @@ func (t *engineTurn) completedItem(item codexTurnItem) {
 
 type CodexAppServerDriver struct {
 	*stdioEngine
-	command func() *exec.Cmd
+	command      func() *exec.Cmd
+	rpcTimeout   time.Duration
+	tokenOffset  TokenCounts
+	lastRawTotal TokenCounts
+	hasRawTotal  bool
+	maxTotal     TokenCounts
+}
+
+func (d *CodexAppServerDriver) callTimeout() time.Duration {
+	if d.rpcTimeout > 0 {
+		return d.rpcTimeout
+	}
+	return defaultCodexRPCTimeout
+}
+
+// callWithWatchdog enforces a single-RPC timeout so a wedged codex app-server
+// process is retired rather than hanging indefinitely.
+func (d *CodexAppServerDriver) callWithWatchdog(ctx context.Context, r *engineRPC, method string, params, result any) error {
+	timeout := d.callTimeout()
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	err := r.call(callCtx, method, params, result)
+	if err != nil && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		d.mu.Lock()
+		turnID := ""
+		if d.turn != nil {
+			turnID = d.turn.id
+		}
+		d.emit(Fault{d.header(turnID), "rpc_timeout", fmt.Sprintf("codex RPC %s timed out after %s", method, timeout)})
+		d.beginClose()
+		d.mu.Unlock()
+		return &EngineError{Code: "rpc_timeout", Cause: fmt.Errorf("codex RPC %s timed out after %s: %w", method, timeout, err)}
+	}
+	return err
+}
+
+func addTokenCounts(a, b TokenCounts) TokenCounts {
+	return TokenCounts{
+		InputTokens:           a.InputTokens + b.InputTokens,
+		CachedInputTokens:     a.CachedInputTokens + b.CachedInputTokens,
+		CacheWriteInputTokens: a.CacheWriteInputTokens + b.CacheWriteInputTokens,
+		OutputTokens:          a.OutputTokens + b.OutputTokens,
+		ReasoningOutputTokens: a.ReasoningOutputTokens + b.ReasoningOutputTokens,
+		TotalTokens:           a.TotalTokens + b.TotalTokens,
+	}
+}
+
+func maxTokenCounts(a, b TokenCounts) TokenCounts {
+	return TokenCounts{
+		InputTokens:           max(a.InputTokens, b.InputTokens),
+		CachedInputTokens:     max(a.CachedInputTokens, b.CachedInputTokens),
+		CacheWriteInputTokens: max(a.CacheWriteInputTokens, b.CacheWriteInputTokens),
+		OutputTokens:          max(a.OutputTokens, b.OutputTokens),
+		ReasoningOutputTokens: max(a.ReasoningOutputTokens, b.ReasoningOutputTokens),
+		TotalTokens:           max(a.TotalTokens, b.TotalTokens),
+	}
+}
+
+// normalizeTokenUsage keeps cumulative token totals monotonically non-decreasing
+// across thread resumes or server-side counter resets. Caller holds d.mu.
+func (d *CodexAppServerDriver) normalizeTokenUsage(u *Usage) *Usage {
+	if u == nil {
+		return nil
+	}
+	out := *u
+	raw := u.Total
+	if d.hasRawTotal && (raw.TotalTokens < d.lastRawTotal.TotalTokens ||
+		raw.InputTokens < d.lastRawTotal.InputTokens ||
+		raw.OutputTokens < d.lastRawTotal.OutputTokens) {
+		d.tokenOffset = addTokenCounts(d.tokenOffset, d.lastRawTotal)
+	}
+	d.lastRawTotal = raw
+	d.hasRawTotal = true
+	out.Total = maxTokenCounts(d.maxTotal, addTokenCounts(d.tokenOffset, raw))
+	d.maxTotal = out.Total
+	return &out
 }
 
 var _ EngineDriver = (*CodexAppServerDriver)(nil)
@@ -87,7 +164,7 @@ func (d *CodexAppServerDriver) Open(ctx context.Context, s OpenSpec) (SessionRef
 	}
 	defer close(d.openDone)
 	initParams := map[string]any{"clientInfo": map[string]string{"name": "collie", "version": "1"}, "capabilities": map[string]bool{"experimentalApi": true}}
-	err = r.call(ctx, "initialize", initParams, nil)
+	err = d.callWithWatchdog(ctx, r, "initialize", initParams, nil)
 	if err == nil {
 		err = r.write(ctx, rpcFrame{Method: "initialized", Params: json.RawMessage("{}")})
 	}
@@ -119,7 +196,7 @@ func (d *CodexAppServerDriver) Open(ctx context.Context, s OpenSpec) (SessionRef
 		RunInfo
 	}
 	if err == nil {
-		err = r.call(ctx, method, params, &result)
+		err = d.callWithWatchdog(ctx, r, method, params, &result)
 	}
 	if err == nil && (result.Thread.ID == "" || s.ThreadID != "" && s.ThreadID != result.Thread.ID) {
 		err = errors.New("invalid thread ID in open response")
@@ -170,7 +247,7 @@ func (d *CodexAppServerDriver) Send(ctx context.Context, s SendSpec) (TurnRef, e
 		} `json:"turn"`
 	}
 	params := map[string]any{"threadId": s.ThreadID, "input": []map[string]any{{"type": "text", "text": s.Text, "text_elements": []any{}}}}
-	err := d.rpc.call(ctx, "turn/start", params, &result)
+	err := d.callWithWatchdog(ctx, d.rpc, "turn/start", params, &result)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if err == nil && (result.Turn.ID == "" || t.id != "" && t.id != result.Turn.ID) {
@@ -423,7 +500,7 @@ func (d *CodexAppServerDriver) onFrame(m rpcFrame) error {
 			d.emit(ToolActivity{d.header(id), item.ID, item.Type, strings.TrimPrefix(m.Method, "item/"), p.Item})
 		}
 	case "thread/tokenUsage/updated":
-		t.usage = p.TokenUsage
+		t.usage = d.normalizeTokenUsage(p.TokenUsage)
 	case "turn/completed":
 		t.cancel()
 		d.turn = nil

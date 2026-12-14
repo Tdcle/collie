@@ -7,7 +7,9 @@ import (
 	"errors"
 	"os/exec"
 	"sort"
+	"strings"
 	"sync"
+	"time"
 )
 
 type engineTurn struct {
@@ -68,7 +70,17 @@ func (d *stdioEngine) start(ctx context.Context, s OpenSpec, cmd *exec.Cmd, pi b
 		d.mu.Unlock()
 		return nil, err
 	}
+	p.closeStdinAfterTerm = pi
 	r := newEngineRPC(p.stdin)
+	r.diag = &p.diagnostics
+	r.waitExit = func(wait time.Duration) error {
+		select {
+		case <-p.done:
+			return p.waitErr
+		case <-time.After(wait):
+			return nil
+		}
+	}
 	d.openDone = make(chan struct{})
 
 	d.proc, d.rpc, d.stop = p, r, sync.OnceFunc(p.stop)
@@ -167,7 +179,7 @@ func (d *stdioEngine) monitor(p *engineProcess, r *engineRPC) {
 	defer d.mu.Unlock()
 	if unexpected {
 		message := r.err.Error()
-		if p.waitErr != nil {
+		if p.waitErr != nil && !strings.Contains(message, p.waitErr.Error()) {
 			message += ": " + p.waitErr.Error()
 		}
 		if s := p.diagnostics.String(); s != "" {

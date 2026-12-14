@@ -9,17 +9,21 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 )
 
 const acpPermission = "session/request_permission"
 const acpForm = "elicitation/create"
+const acpInteractionPrefix = "interaction_"
 
 type AgyAcpDriver struct {
 	*stdioEngine
-	command func(...string) *exec.Cmd
-	text    strings.Builder
-	itemID  string
+	command          func(...string) *exec.Cmd
+	text             strings.Builder
+	itemID           string
+	sessionCorrupted bool
 }
 
 func NewAgyAcpDriver(executable string) *AgyAcpDriver {
@@ -233,7 +237,7 @@ func (d *AgyAcpDriver) Open(ctx context.Context, s OpenSpec) (SessionRef, error)
 	}
 	defer close(d.openDone)
 	var init struct {
-		ProtocolVersion   int
+		ProtocolVersion   json.RawMessage `json:"protocolVersion"`
 		AgentInfo         struct{ Version string }
 		AgentCapabilities struct {
 			LoadSession         bool
@@ -243,8 +247,10 @@ func (d *AgyAcpDriver) Open(ctx context.Context, s OpenSpec) (SessionRef, error)
 		}
 	}
 	err = r.call(ctx, "initialize", map[string]any{"protocolVersion": 1, "clientInfo": map[string]string{"name": "collie", "version": "1"}, "clientCapabilities": map[string]any{"elicitation": map[string]any{"form": struct{}{}}}}, &init)
-	if err == nil && init.ProtocolVersion != 1 {
-		err = fmt.Errorf("server %s negotiated protocolVersion %d", init.AgentInfo.Version, init.ProtocolVersion)
+	if err == nil {
+		if ver, ok := acpProtocolCompatible(init.ProtocolVersion); !ok {
+			err = fmt.Errorf("server %s negotiated protocolVersion %s", init.AgentInfo.Version, ver)
+		}
 	}
 	if err != nil {
 		return d.opened(s, "", RunInfo{}, fmt.Errorf("agy acp --stdio initialize (ACP v1): %w", err))
@@ -307,6 +313,12 @@ func (d *AgyAcpDriver) Open(ctx context.Context, s OpenSpec) (SessionRef, error)
 }
 
 func (d *AgyAcpDriver) Send(ctx context.Context, s SendSpec) (TurnRef, error) {
+	d.mu.Lock()
+	corrupted := d.sessionCorrupted
+	d.mu.Unlock()
+	if corrupted {
+		return TurnRef{}, errors.New("ACP session corrupted; cannot resume")
+	}
 	params := map[string]any{"sessionId": s.ThreadID, "prompt": []map[string]string{{"type": "text", "text": s.Text}}}
 	return d.sendPrompt(ctx, s, "session/prompt", params, func() { d.text.Reset(); d.itemID = "" }, d.finishPrompt)
 }
@@ -315,7 +327,9 @@ func (d *AgyAcpDriver) finishPrompt(reply rpcReply) {
 		StopReason string
 		Usage      *TokenCounts
 	}
+	finalText := d.text.String()
 	status, cause := "completed", ""
+	corruptSession := false
 	switch err := json.Unmarshal(reply.data, &result); {
 	case err != nil:
 		status, cause = "failed", err.Error()
@@ -325,6 +339,10 @@ func (d *AgyAcpDriver) finishPrompt(reply rpcReply) {
 		status, cause = "failed", "ACP stopReason: "+result.StopReason
 	case result.StopReason != "end_turn":
 		status, cause = "unconfirmed", "ACP stopReason: "+clip(result.StopReason, 128)
+	default:
+		if disguised, corrupt := detectACPDisguisedError(finalText); disguised != "" {
+			status, cause, corruptSession = "failed", disguised, corrupt
+		}
 	}
 	usage := d.turn.usage
 	if result.Usage != nil {
@@ -334,8 +352,14 @@ func (d *AgyAcpDriver) finishPrompt(reply rpcReply) {
 		usage.Last = *result.Usage
 		usage.Total = *result.Usage
 	}
-	d.complete(status, d.text.String(), usage, cause)
-
+	if corruptSession {
+		d.sessionCorrupted = true
+	}
+	d.complete(status, finalText, usage, cause)
+	if corruptSession {
+		d.emit(Fault{d.header(""), "session_corrupted", cause})
+		d.beginClose()
+	}
 }
 func (d *AgyAcpDriver) Interrupt(ctx context.Context, t TurnRef) error {
 	d.mu.Lock()
@@ -374,7 +398,7 @@ func (d *AgyAcpDriver) onFrame(f rpcFrame) error {
 		if d.turn == nil || d.session.ThreadID != p.SessionID {
 			return d.rpc.respondLater(rpcFrame{ID: f.ID, Error: &engineRPCError{-32602, "request outside active turn"}})
 		}
-		if f.Method == acpPermission || f.Method == acpForm && p.Mode == "form" {
+		if f.Method == acpPermission || (f.Method == acpForm && p.Mode == "form") || strings.HasPrefix(f.Method, acpInteractionPrefix) {
 			return d.input(f, f.Method)
 		}
 		return d.rpc.respondLater(rpcFrame{ID: f.ID, Error: &engineRPCError{-32601, "unsupported ACP request"}})
@@ -487,9 +511,13 @@ func appendACPText(dst *strings.Builder, content any) bool {
 }
 
 type acpInputParams struct {
-	ToolCall        struct{ Title string }
+	ToolCall struct {
+		ToolCallID string `json:"toolCallId"`
+		Title      string `json:"title"`
+	} `json:"toolCall"`
 	Options         []struct{ OptionID, Name, Kind string }
 	Message         string
+	Question        string
 	RequestedSchema struct {
 		Properties map[string]struct {
 			Type string
@@ -499,24 +527,106 @@ type acpInputParams struct {
 	}
 }
 
+func acpProtocolCompatible(raw json.RawMessage) (string, bool) {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" {
+		return "", true
+	}
+	var n int
+	if json.Unmarshal(raw, &n) == nil {
+		if n == 0 || n == 1 {
+			return strconv.Itoa(n), true
+		}
+		return strconv.Itoa(n), false
+	}
+	var str string
+	if json.Unmarshal(raw, &str) == nil {
+		str = strings.TrimSpace(str)
+		if str == "" || str == "1" || strings.HasPrefix(str, "1.") || strings.HasPrefix(str, "0.") || strings.HasPrefix(str, "202") {
+			return str, true
+		}
+		return str, false
+	}
+	return s, false
+}
+
+var (
+	acpInvalidThinkingRe = regexp.MustCompile(`(?i)\bINVALID_THINKING_SIGNATURE\b|invalid\s+thinking\s+signature|invalid\s+signature\s+in\s+thinking`)
+	acpDisguisedErrRe    = regexp.MustCompile(`(?i)(` +
+		`\bQUOTA_EXHAUSTED\b|\bRESOURCE_EXHAUSTED\b|` +
+		`\bapi\s+error\s*[:：]\s*(?:429|5\d\d)\b|` +
+		`\b(?:http(?:\s+error)?|status(?:\s+code)?)\s*[:=]?\s*(?:429|500|502|503|504|529)\b|` +
+		`\b(?:429\s+too\s+many\s+requests|500\s+internal\s+server\s+error|502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout|529\s+overloaded)\b|` +
+		`\b(?:rate_limit_error|overloaded_error)\b` +
+		`)`)
+)
+
+// detectACPDisguisedError detects upstream API/quota/corrupt-session errors
+// that agy ACP surfaces as plain assistant text with stopReason="end_turn".
+func detectACPDisguisedError(finalText string) (cause string, corruptSession bool) {
+	trimmed := strings.TrimSpace(finalText)
+	if trimmed == "" {
+		return "", false
+	}
+	if acpInvalidThinkingRe.MatchString(trimmed) {
+		return "session_corrupted: INVALID_THINKING_SIGNATURE: " + clip(firstLine(trimmed), 200), true
+	}
+	// Limit broad HTTP 429/5xx matching to concise error envelopes so normal
+	// long technical explanations mentioning status codes are not misclassified.
+	if len(trimmed) <= 600 && acpDisguisedErrRe.MatchString(trimmed) {
+		return "ACP disguised error: " + clip(firstLine(trimmed), 200), false
+	}
+	return "", false
+}
+
+func isACPInteractionOption(toolCallID, optionID, kind string) bool {
+	return strings.HasPrefix(toolCallID, acpInteractionPrefix) ||
+		strings.HasPrefix(optionID, acpInteractionPrefix) ||
+		strings.HasPrefix(kind, acpInteractionPrefix)
+}
+
+func isACPInteractionParams(raw json.RawMessage) bool {
+	var p acpInputParams
+	if json.Unmarshal(raw, &p) != nil {
+		return false
+	}
+	if strings.HasPrefix(p.ToolCall.ToolCallID, acpInteractionPrefix) {
+		return true
+	}
+	for _, o := range p.Options {
+		if isACPInteractionOption(p.ToolCall.ToolCallID, o.OptionID, o.Kind) {
+			return true
+		}
+	}
+	return false
+}
+
 func acpAnswer(e InputRequest, a AnswerSpec) (rpcFrame, error) {
 	var p acpInputParams
 	if err := json.Unmarshal(e.Params, &p); err != nil {
 		return rpcFrame{}, err
 	}
 	var result any
-	if e.Method == acpPermission {
+	if e.Method == acpPermission || strings.HasPrefix(e.Method, acpInteractionPrefix) {
 		outcome := map[string]string{"outcome": "cancelled"}
 		if a.Decision != "cancel" {
 			found := false
 			for _, o := range p.Options {
-				if o.OptionID == a.Decision && o.OptionID != "" && (o.Kind == "allow_once" || o.Kind == "reject_once") {
+				allowed := o.Kind == "allow_once" || o.Kind == "reject_once" ||
+					strings.HasPrefix(e.Method, acpInteractionPrefix) ||
+					isACPInteractionOption(p.ToolCall.ToolCallID, o.OptionID, o.Kind)
+				if o.OptionID == a.Decision && o.OptionID != "" && allowed {
 					outcome = map[string]string{"outcome": "selected", "optionId": o.OptionID}
 					found = true
 					break
 				}
 			}
 			if !found {
+				if strings.HasPrefix(e.Method, acpInteractionPrefix) && len(a.Answers) > 0 {
+					result = map[string]any{"action": "accept", "content": a.Answers}
+					raw, err := json.Marshal(result)
+					return rpcFrame{ID: e.NativeID, Result: raw}, err
+				}
 				return rpcFrame{}, errors.New("select an offered single-use ACP permission option")
 			}
 		}

@@ -7,10 +7,13 @@ import (
 	"syscall"
 )
 
-func startEngineTree(cmd *exec.Cmd) (func(), error) {
+func startEngineTree(cmd *exec.Cmd) (func(), func(), error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return func() { syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }, nil
+	pid := cmd.Process.Pid
+	term := func() { _ = syscall.Kill(-pid, syscall.SIGTERM) }
+	kill := func() { _ = syscall.Kill(-pid, syscall.SIGKILL) }
+	return term, kill, nil
 }

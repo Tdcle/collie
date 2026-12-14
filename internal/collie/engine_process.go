@@ -15,11 +15,13 @@ import (
 const engineCloseGrace = 2 * time.Second
 
 type engineProcess struct {
-	stdin, stdout *os.File
-	kill          func()
-	done          chan struct{}
-	waitErr       error // published by done
-	diagnostics   engineStderr
+	stdin, stdout       *os.File
+	terminate           func()
+	kill                func()
+	closeStdinAfterTerm bool
+	done                chan struct{}
+	waitErr             error // published by done
+	diagnostics         engineStderr
 }
 
 // Use our own pipes. Cmd.Wait may run as soon as the leader exits without
@@ -44,14 +46,18 @@ func startEngineProcess(cmd *exec.Cmd) (*engineProcess, error) {
 	}
 	defer childErr.Close()
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = childIn, childOut, childErr
-	kill, err := startEngineTree(cmd)
+	term, kill, err := startEngineTree(cmd)
 	if err != nil {
 		stdin.Close()
 		stdout.Close()
 		stderr.Close()
 		return nil, err
 	}
-	p := &engineProcess{stdin: stdin, stdout: stdout, kill: sync.OnceFunc(kill), done: make(chan struct{})}
+	var termOnce func()
+	if term != nil {
+		termOnce = sync.OnceFunc(term)
+	}
+	p := &engineProcess{stdin: stdin, stdout: stdout, terminate: termOnce, kill: sync.OnceFunc(kill), done: make(chan struct{})}
 	stderrDone := make(chan struct{})
 	go func() {
 		defer close(stderrDone)
@@ -67,11 +73,22 @@ func startEngineProcess(cmd *exec.Cmd) (*engineProcess, error) {
 	return p, nil
 }
 
-// stop closes stdin first. A blocked pipe write must not prevent escalation.
+// stop closes stdin first by default, or sends SIGTERM before closing stdin
+// when closeStdinAfterTerm is enabled (used by Pi so cleanup handlers run).
+// A blocked pipe write must not prevent escalation.
 func (p *engineProcess) stop() {
 	timer := time.AfterFunc(engineCloseGrace, p.kill)
 	defer timer.Stop()
-	p.stdin.Close()
+	if p.closeStdinAfterTerm && p.terminate != nil {
+		p.terminate()
+		select {
+		case <-p.done:
+			_ = p.stdin.Close()
+			return
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+	_ = p.stdin.Close()
 	<-p.done
 }
 
@@ -145,6 +162,25 @@ func redactEngineCredentials(s string) string {
 	s = redactKVSecretRe.ReplaceAllString(s, "${1}[***]${3}")
 	s = redactTokenAssign.ReplaceAllString(s, "${1}[***]${3}")
 	return s
+}
+
+func (s *engineStderr) appendLine(line string) {
+	if line == "" {
+		return
+	}
+	if len(line) > stderrLimit {
+		line = "[long diagnostic line omitted]\n"
+	} else if strings.Contains(line, "PRIVATE KEY-----") {
+		line = "[redacted]\n"
+	} else {
+		line = redactEngineCredentials(line)
+	}
+	s.mu.Lock()
+	s.tail += line
+	if len(s.tail) > stderrLimit {
+		s.tail = s.tail[len(s.tail)-stderrLimit:]
+	}
+	s.mu.Unlock()
 }
 
 func (s *engineStderr) String() string {

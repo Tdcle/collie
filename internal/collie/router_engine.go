@@ -504,6 +504,7 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 	}
 	sawTurnCompleted := false
 	fatalFault := false
+	clearPersistedSession := false
 	for _, rec := range page.Records {
 		ev, err := UnmarshalEngineEvent(rec.Event)
 		if err != nil {
@@ -517,6 +518,12 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 			if v.RunInfo.ReasoningEffort != "" {
 				cur.Effort = v.RunInfo.ReasoningEffort
 			}
+		case *ToolActivity:
+			if step := routerStepFromToolActivity(v); step != "" {
+				sp.routerStep = step
+				sp.routerStepAt = time.Now()
+				sp.wakeSubscribersLocked()
+			}
 		case *InputRequest:
 			if v.Phase == "requested" && len(v.NativeID) > 0 {
 				approvals = append(approvals, AnswerSpec{
@@ -529,6 +536,7 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 			sawTurnCompleted = true
 			cur.ActiveTurnID = ""
 			cur.Status = "idle"
+			sp.routerStep = ""
 			if u := routerUsageFromEngine(v.Usage); u.Window > 0 {
 				cur.LastUsage = u
 				sp.routerUsage = u
@@ -536,13 +544,22 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 			if v.Status == "failed" || (v.Status == "interrupted" && !cur.UserInterrupted) {
 				inc := turnIncident(v)
 				cur.LastError = inc.Message
+				if strings.Contains(strings.ToUpper(cur.LastError), "INVALID_THINKING_SIGNATURE") {
+					fatalFault = true
+					clearPersistedSession = true
+				}
 			} else {
 				cur.LastError = ""
 			}
 			cur.UserInterrupted = false
+			sp.wakeSubscribersLocked()
+			sp.wakeRouterTriggersLocked()
 		case *Fault:
 			cur.LastError = engineDiagnostic(v.Message)
-			if v.Code == "process_exited" || v.Code == "transport_closed" || v.Code == "eof" {
+			if v.Code == "session_corrupted" {
+				fatalFault = true
+				clearPersistedSession = true
+			} else if v.Code == "process_exited" || v.Code == "transport_closed" || v.Code == "eof" {
 				fatalFault = true
 			}
 		}
@@ -574,12 +591,19 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 		}
 	}
 	if fatalFault {
-		log.Printf("router engine handle %s closed/faulted (%s); keeping persisted session for auto-resume", handleID, cur.LastError)
+		if clearPersistedSession {
+			log.Printf("router engine handle %s corrupted (%s); clearing persisted session", handleID, cur.LastError)
+		} else {
+			log.Printf("router engine handle %s closed/faulted (%s); keeping persisted session for auto-resume", handleID, cur.LastError)
+		}
 		sp.routerEngine = nil
+		sp.routerStep = ""
 	}
 	sp.mu.Unlock()
 
-	if sessionToSave != nil {
+	if clearPersistedSession {
+		sp.clearRouterEngineSession()
+	} else if sessionToSave != nil {
 		sp.saveRouterEngineSession(*sessionToSave)
 	}
 	for i, ans := range approvals {
@@ -588,6 +612,49 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 			log.Printf("router engine auto-approve: %v", err)
 		}
 	}
+}
+
+func routerStepFromToolActivity(v *ToolActivity) string {
+	if v == nil {
+		return ""
+	}
+	label := ""
+	if len(v.Item) > 0 {
+		var meta struct {
+			Title    string `json:"title"`
+			Command  string `json:"command"`
+			ToolName string `json:"toolName"`
+			Name     string `json:"name"`
+			RawInput struct {
+				Command  string `json:"command"`
+				Path     string `json:"path"`
+				FilePath string `json:"file_path"`
+			} `json:"rawInput"`
+		}
+		if json.Unmarshal(v.Item, &meta) == nil {
+			for _, candidate := range []string{
+				meta.Title,
+				meta.Command,
+				meta.RawInput.Command,
+				meta.RawInput.Path,
+				meta.RawInput.FilePath,
+				meta.ToolName,
+				meta.Name,
+			} {
+				if s := strings.TrimSpace(candidate); s != "" {
+					label = s
+					break
+				}
+			}
+		}
+	}
+	if label == "" {
+		label = strings.TrimSpace(v.Type)
+	}
+	if label == "" {
+		return ""
+	}
+	return "执行 " + clip(firstLine(label), 64)
 }
 
 func routerUsageFromEngine(u *Usage) ctxUsage {

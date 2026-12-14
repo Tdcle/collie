@@ -216,7 +216,7 @@ func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap Sess
 		case *Fault:
 			// interrupt_failed is diagnostic only. An encoding fault can
 			// concern a single delta and is not evidence of process exit.
-			if v.Code == "transport_closed" || v.Code == "event_overflow" {
+			if v.Code == "transport_closed" || v.Code == "event_overflow" || v.Code == "session_corrupted" {
 				fatal = v
 			}
 		case *InputRequest:
@@ -472,18 +472,21 @@ type inputParams struct {
 }
 
 func isEngineQuestion(e *InputRequest) bool {
-	return e.Method == codexQuestion || e.Method == acpForm || e.Method == piUI
+	if e.Method == codexQuestion || e.Method == acpForm || e.Method == piUI || strings.HasPrefix(e.Method, acpInteractionPrefix) {
+		return true
+	}
+	return e.Method == acpPermission && isACPInteractionParams(e.Params)
 }
 func enginePrompt(e *InputRequest) string {
-	switch e.Method {
-	case acpForm, acpPermission:
+	switch {
+	case e.Method == acpForm || e.Method == acpPermission || strings.HasPrefix(e.Method, acpInteractionPrefix):
 		var p acpInputParams
 		json.Unmarshal(e.Params, &p)
 		if e.Method == acpForm {
 			return fmt.Sprintf("%s (%s)", p.Message, strings.Join(p.RequestedSchema.Required, ", "))
 		}
-		return firstNonEmpty(p.ToolCall.Title, "Approve tool call?")
-	case piUI:
+		return firstNonEmpty(firstNonEmpty(p.Question, p.Message), firstNonEmpty(p.ToolCall.Title, "Approve tool call?"))
+	case e.Method == piUI:
 		var ui piDialog
 		json.Unmarshal(e.Params, &ui)
 		return firstNonEmpty(strings.TrimSpace(ui.Title+" "+ui.Message), "Pi requests input")
@@ -511,18 +514,21 @@ func enginePrompt(e *InputRequest) string {
 	return firstNonEmpty(strings.Join(lines, "\n"), "Input requested")
 }
 func engineOptions(e *InputRequest) []string {
-	switch e.Method {
-	case acpPermission:
+	switch {
+	case e.Method == acpPermission || strings.HasPrefix(e.Method, acpInteractionPrefix):
 		var p acpInputParams
 		json.Unmarshal(e.Params, &p)
 		var opts []string
 		for _, o := range p.Options {
-			if o.Kind == "allow_once" || o.Kind == "reject_once" {
+			if o.OptionID == "" {
+				continue
+			}
+			if o.Kind == "allow_once" || o.Kind == "reject_once" || strings.HasPrefix(e.Method, acpInteractionPrefix) || isACPInteractionOption(p.ToolCall.ToolCallID, o.OptionID, o.Kind) {
 				opts = append(opts, o.OptionID)
 			}
 		}
 		return append(opts, "cancel")
-	case acpForm:
+	case e.Method == acpForm:
 		var p acpInputParams
 		json.Unmarshal(e.Params, &p)
 		var opts []string
@@ -532,7 +538,7 @@ func engineOptions(e *InputRequest) []string {
 			}
 		}
 		return append(opts, "decline", "cancel")
-	case piUI:
+	case e.Method == piUI:
 		var ui piDialog
 		json.Unmarshal(e.Params, &ui)
 		if ui.Method == "confirm" {
@@ -602,7 +608,7 @@ func engineChoice(e *InputRequest, choice string) (AnswerSpec, error) {
 		_, err := acpAnswer(*e, a)
 		return a, err
 	}
-	if e.Method == codexApproval || e.Method == acpPermission {
+	if e.Method == codexApproval || e.Method == acpPermission || strings.HasPrefix(e.Method, acpInteractionPrefix) {
 		if choice == "esc" {
 			choice = "cancel"
 		}

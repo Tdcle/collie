@@ -17,6 +17,26 @@ import (
 
 func (sp *Super) routerDir() string { return filepath.Join(sp.dir, "router") }
 
+var routerLaunchBackoffSchedule = []time.Duration{3 * time.Second, 10 * time.Second, 30 * time.Second}
+
+func (sp *Super) routerLaunchCooldownLocked() time.Duration {
+	if sp == nil || sp.routerLaunchAt.IsZero() {
+		return 0
+	}
+	waits := routerLaunchBackoffSchedule
+	if len(sp.routerLaunchBackoff) > 0 {
+		waits = sp.routerLaunchBackoff
+	}
+	idx := sp.routerLaunchFailures - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(waits) {
+		idx = len(waits) - 1
+	}
+	return waits[idx]
+}
+
 func (sp *Super) ensureRouter(ctx context.Context) {
 	if sp.s == nil {
 		return
@@ -26,7 +46,7 @@ func (sp *Super) ensureRouter(ctx context.Context) {
 		sp.mu.Unlock()
 		return
 	}
-	if sp.routerLaunching || time.Since(sp.routerLaunchAt) < 45*time.Second {
+	if sp.routerLaunching || time.Since(sp.routerLaunchAt) < sp.routerLaunchCooldownLocked() {
 		sp.mu.Unlock()
 		return
 	}
@@ -85,6 +105,7 @@ func (sp *Super) ensureRouter(ctx context.Context) {
 			sp.recordRouterLaunchErrorLocked(err)
 			return
 		}
+		sp.routerLaunchFailures = 0
 		sp.routerFresh = !resumed
 		sp.routerActiveMachine = machineID
 		where := kind
@@ -100,6 +121,7 @@ func (sp *Super) ensureRouter(ctx context.Context) {
 }
 
 func (sp *Super) recordRouterLaunchErrorLocked(err error) {
+	sp.routerLaunchFailures++
 	msg := "Collie 启动失败：" + err.Error()
 	if strings.Contains(err.Error(), "没装") {
 		msg += "。装上它，或在页面顶部 / 设置 → Collie 全局配置 里换一个电脑或 agent"
@@ -120,6 +142,7 @@ func (sp *Super) RestartRouter(ctx context.Context) error {
 	sp.closeRouterEngine(ctx, true)
 	sp.mu.Lock()
 	sp.routerLaunchAt = time.Time{}
+	sp.routerLaunchFailures = 0
 	sp.routerActiveMachine = ""
 	sp.routerAskedAt = time.Time{}
 	sp.routerAskedChat = false

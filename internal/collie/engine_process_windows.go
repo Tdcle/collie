@@ -10,10 +10,10 @@ import (
 
 // Start suspended so even a child spawned by the very first instruction
 // inherits job membership. The job handle is not inheritable.
-func startEngineTree(cmd *exec.Cmd) (func(), error) {
+func startEngineTree(cmd *exec.Cmd) (func(), func(), error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	closeJob := func() { windows.CloseHandle(job) }
 	var limits windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
@@ -21,12 +21,12 @@ func startEngineTree(cmd *exec.Cmd) (func(), error) {
 	_, err = windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits)))
 	if err != nil {
 		closeJob()
-		return nil, err
+		return nil, nil, err
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW | windows.CREATE_SUSPENDED}
 	if err = cmd.Start(); err != nil {
 		closeJob()
-		return nil, err
+		return nil, nil, err
 	}
 	pid := uint32(cmd.Process.Pid)
 	process, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, pid)
@@ -41,9 +41,9 @@ func startEngineTree(cmd *exec.Cmd) (func(), error) {
 		closeJob()
 		cmd.Process.Kill()
 		cmd.Wait()
-		return nil, err
+		return nil, nil, err
 	}
-	return closeJob, nil
+	return nil, closeJob, nil
 }
 
 func resumeEngineThread(pid uint32) error {
