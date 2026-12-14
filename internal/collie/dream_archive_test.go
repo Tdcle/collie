@@ -140,3 +140,57 @@ func TestDreamArchiveRevisionConflictIsAtomic(t *testing.T) {
 		})
 	}
 }
+
+func TestCharBigramDiceAndDreamArchiveLossGuard(t *testing.T) {
+	if s := charBigramDice("核心配置端口18793", "核心配置端口18793"); s != 1.0 {
+		t.Fatalf("identical strings dice = %v, want 1.0", s)
+	}
+	if s := charBigramDice("保留这一段\r\n\r\n核心配置", "保留这一段 核心配置"); s != 1.0 {
+		t.Fatalf("whitespace-normalized dice = %v, want 1.0", s)
+	}
+	if s := charBigramDice("保留这一段核心配置与端口18793", "保留这一段"); s >= dreamArchiveDiceThreshold {
+		t.Fatalf("truncated content dice = %v, want < %v", s, dreamArchiveDiceThreshold)
+	}
+	if s := charBigramDice("", ""); s != 1.0 {
+		t.Fatalf("empty strings dice = %v, want 1.0", s)
+	}
+	if s := charBigramDice("核心内容", ""); s != 0.0 {
+		t.Fatalf("dropped content dice = %v, want 0.0", s)
+	}
+
+	sp := testProjectMemory(t)
+	orig := "[stale] 旧的临时开关配置\n\n核心架构红线：保留轻量小本本与单向飞书通知，禁止引入重型前端依赖。"
+	seed := memoryEdit("current", orig)
+	rev := ledgerOK[string](t)(sp.CommitProjectMemory(testReviewer, seed, ProjectMemoryReview{Reason: "seed"}))
+
+	// A corrupted archive plan that silently drops non-stale content must be rejected.
+	badPlan := dreamArchivePlan{
+		ProjectMemoryEdit: ProjectMemoryEdit{
+			ProjectMemoryKey: seed.ProjectMemoryKey,
+			BaseRev:          1,
+			Content:          "核心架构", // silently lost most non-stale content
+		},
+		revisionID: rev,
+		archive:    "[stale] 旧的临时开关配置\n\n",
+	}
+	err := sp.applyDreamArchive(badPlan)
+	if !errors.Is(err, ErrDreamArchiveContentLoss) {
+		t.Fatalf("expected ErrDreamArchiveContentLoss, got %v", err)
+	}
+	// Verify DB and projected file remain completely untouched.
+	docs := ledgerOK[[]ProjectMemoryDoc](t)(sp.ProjectMemoryDocs("project", true))
+	if len(docs) != 1 || docs[0].Rev != 1 || docs[0].Content != orig {
+		t.Fatalf("document mutated despite Dice guard rejection: %+v", docs)
+	}
+
+	// A valid plan preserving non-stale content (Dice >= 0.6) succeeds.
+	goodPlan := badPlan
+	goodPlan.Content = "核心架构红线：保留轻量小本本与单向飞书通知，禁止引入重型前端依赖。"
+	if err := sp.applyDreamArchive(goodPlan); err != nil {
+		t.Fatalf("valid dream archive rejected: %v", err)
+	}
+	docs = ledgerOK[[]ProjectMemoryDoc](t)(sp.ProjectMemoryDocs("project", false))
+	if len(docs) != 1 || docs[0].Rev != 2 || docs[0].Content != goodPlan.Content {
+		t.Fatalf("unexpected docs after valid dream archive: %+v", docs)
+	}
+}

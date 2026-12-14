@@ -9,7 +9,7 @@ import (
 )
 
 func cliProjectMemory(args []string) error {
-	const usage = "usage: collie project-memory propose|proposals|approve|reject|commit|revert|restore|show|search [flags]"
+	const usage = "usage: collie project-memory write|propose|proposals|approve|reject|commit|revert|restore|show|search [flags]"
 	if len(args) == 0 {
 		return fmt.Errorf("%s", usage)
 	}
@@ -24,13 +24,20 @@ func cliProjectMemory(args []string) error {
 	var archive bool
 	var status, query string
 	var limit int
+	var baseRev int64
 	switch action {
-	case "propose", "commit":
+	case "write", "propose", "commit":
 		fs.StringVar(&c.Layer, "layer", "current", "current, conventions, decisions, tasks, archive")
 		fs.StringVar(&c.Slug, "slug", "current", "document slug")
-		fs.Int64Var(&c.Base, "base-rev", 0, "expected current revision (0 for a new document)")
+		defaultBase := int64(0)
+		if action == "write" {
+			defaultBase = -1
+		}
+		fs.Int64Var(&baseRev, "base-rev", defaultBase, "expected current revision (0 for a new document; write auto-resolves if omitted)")
 		if action == "propose" {
 			fs.Var(&evidence, "evidence", "evidence pointer (repeatable)")
+		}
+		if action == "propose" || action == "write" {
 			fs.StringVar(&c.Worker, "worker", os.Getenv("COLLIE_WORKER"), "source worker name")
 		}
 		fs.StringVar(&c.Task, "task-id", "", "source task")
@@ -53,23 +60,33 @@ func cliProjectMemory(args []string) error {
 		return fmt.Errorf("unknown project-memory action %q", action)
 	}
 	switch action {
-	case "propose", "commit", "search", "show", "proposals", "approve", "reject", "revert", "restore":
+	case "write", "propose", "commit", "search", "show", "proposals", "approve", "reject", "revert", "restore":
 		fs.StringVar(&c.Project, "project-id", "", "registered project ID")
 	}
 	switch action {
-	case "propose", "commit", "search", "show":
+	case "write", "propose", "commit", "search", "show":
 		fs.StringVar(&c.Attempt, "attempt-id", "", "source worker attempt")
 	}
 	switch action {
-	case "approve", "reject", "commit", "revert", "restore":
+	case "write", "approve", "reject", "commit", "revert", "restore":
 		fs.StringVar(&c.Reason, "reason", "", "review rationale and evidence checked")
 	}
 	switch action {
-	case "approve", "commit", "revert":
+	case "write", "approve", "commit", "revert":
 		fs.BoolVar(&c.Force, "force", false, "allow a non-append change to decisions")
 	}
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
+	}
+	if action == "write" {
+		if baseRev < 0 {
+			c.AutoBase = true
+			c.Base = 0
+		} else {
+			c.Base = baseRev
+		}
+	} else if action == "propose" || action == "commit" {
+		c.Base = baseRev
 	}
 	if action == "restore" && (c.Project == "" || c.Revision == "") {
 		return fmt.Errorf("restore requires --project-id and archive --rev-id")
@@ -82,11 +99,11 @@ func cliProjectMemory(args []string) error {
 			return err
 		}
 	}
-	if action == "propose" {
+	if action == "propose" || action == "write" {
 		c.Attempt = firstNonEmpty(c.Attempt, os.Getenv("COLLIE_ATTEMPT_ID"))
 		c.Task = firstNonEmpty(c.Task, os.Getenv("COLLIE_TASK_ID"))
 	}
-	if action == "propose" || action == "commit" {
+	if action == "write" || action == "propose" || action == "commit" {
 		content, err := textArg(fs)
 		if err != nil {
 			return err

@@ -205,7 +205,7 @@ func (s *Server) machineAllowed(r *http.Request, d *Device) bool {
 		return r.PathValue("decision") == "accept" || r.PathValue("decision") == "rework"
 	case "POST /api/super/project-memory/{action}":
 		switch r.PathValue("action") {
-		case "propose", "commit", "approve", "reject", "revert", "restore":
+		case "write", "propose", "commit", "approve", "reject", "revert", "restore":
 			return true
 		}
 	case "GET /api/super/ledger/pending", "POST /api/super/ledger/accept-stale", "POST /api/super/spawn", "POST /api/super/reply", "POST /api/super/send", "OPTIONS /api/super/send",

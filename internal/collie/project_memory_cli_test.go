@@ -292,3 +292,86 @@ func TestListPendingProposalsApproveAllAndFallbackBinding(t *testing.T) {
 		t.Fatalf("local .git/config fallback failed: %+v", b4)
 	}
 }
+
+func TestProjectMemoryDirectWriteAndRevert(t *testing.T) {
+	t.Setenv("COLLIE_ATTEMPT_ID", "")
+	t.Setenv("COLLIE_TASK_ID", "")
+	t.Setenv("COLLIE_WORKER", "")
+	f := newRuntimeFixture(t)
+	memoryCatalog(t, f)
+
+	// 1. Router/owner direct write without base_rev or reason succeeds and records revision.
+	res1 := f.post(t, "project-memory/write", memoryCommand{
+		Project: "project", Layer: "current", Slug: "current", Content: "v1 direct",
+	}, 200)
+	rev1, _ := res1["rev_id"].(string)
+	if rev1 == "" {
+		t.Fatalf("expected rev_id on first direct write: %#v", res1)
+	}
+
+	// 2. Second direct write without base_rev auto-resolves head rev (no 409 friction).
+	res2 := f.post(t, "project-memory/write", memoryCommand{
+		Project: "project", Layer: "current", Slug: "current", Content: "v2 direct",
+	}, 200)
+	rev2, _ := res2["rev_id"].(string)
+	if rev2 == "" || rev2 == rev1 {
+		t.Fatalf("expected new rev_id on second direct write: %#v", res2)
+	}
+
+	// 3. Explicit stale base_rev still enforces optimistic locking (409).
+	f.post(t, "project-memory/write", memoryCommand{
+		Project: "project", Layer: "current", Slug: "current", Base: 1, Content: "stale",
+	}, 409)
+
+	// 4. Bound worker can also direct-write in single-user mode without pending proposal friction,
+	//    recording author=worker and reviewer=auto in project_memory_revisions.
+	attID := f.spawn(t, "worker", "original")["attempt_id"].(string)
+	res3 := f.postAs(t, "win-fixture", "project-memory/write", memoryCommand{
+		Project: "project", Layer: "current", Slug: "current", Worker: "worker", Attempt: attID, Content: "v3 worker direct",
+	}, 200)
+	rev3, _ := res3["rev_id"].(string)
+	if rev3 == "" {
+		t.Fatalf("expected rev_id on worker direct write: %#v", res3)
+	}
+	// Verify foreign project write by worker is still blocked.
+	f.postAs(t, "win-fixture", "project-memory/write", memoryCommand{
+		Project: "other", Layer: "current", Slug: "current", Worker: "worker", Attempt: attID, Content: "nope",
+	}, 400)
+
+	// Verify revision provenance and zero pending proposals.
+	var author, reviewer, reason string
+	if err := f.sp.db.QueryRow("SELECT author,reviewer,reason FROM project_memory_revisions WHERE rev_id=?", rev3).Scan(&author, &reviewer, &reason); err != nil {
+		t.Fatal(err)
+	}
+	if author != "worker" || reviewer != "auto" || reason != "direct write" {
+		t.Fatalf("unexpected revision metadata: author=%q reviewer=%q reason=%q", author, reviewer, reason)
+	}
+	var pendingCount int
+	if err := f.sp.db.QueryRow("SELECT count(*) FROM project_memory_proposals WHERE status='pending'").Scan(&pendingCount); err != nil || pendingCount != 0 {
+		t.Fatalf("expected 0 pending proposals after direct write, got %d (err=%v)", pendingCount, err)
+	}
+
+	// 5. One-click revert restores previous content (v2 direct).
+	f.post(t, "project-memory/revert", memoryCommand{Revision: rev3, Reason: "undo worker direct write"}, 200)
+	docs := ledgerOK[[]ProjectMemoryDoc](t)(f.sp.ProjectMemoryDocs("project", false))
+	if len(docs) != 1 || docs[0].Content != "v2 direct" || docs[0].Rev != 4 {
+		t.Fatalf("expected reverted doc v2 direct at rev 4, got %+v", docs)
+	}
+
+	// 6. CLI `collie project-memory write` works end-to-end without --base-rev or --reason.
+	home := t.TempDir()
+	t.Setenv("COLLIE_HOME", home)
+	ts := httptest.NewServer(f.api)
+	defer ts.Close()
+	rawCfg, _ := json.Marshal(nodeConfig{Hub: ts.URL, Token: "fixture"})
+	if err := os.WriteFile(filepath.Join(home, "node.json"), rawCfg, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliProjectMemory([]string{"write", "--project-id", "project", "v5 via cli"}); err != nil {
+		t.Fatal(err)
+	}
+	docs = ledgerOK[[]ProjectMemoryDoc](t)(f.sp.ProjectMemoryDocs("project", false))
+	if len(docs) != 1 || docs[0].Content != "v5 via cli" || docs[0].Rev != 5 {
+		t.Fatalf("expected v5 via cli at rev 5, got %+v", docs)
+	}
+}

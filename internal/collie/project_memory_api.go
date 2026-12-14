@@ -54,6 +54,7 @@ type memoryCommand struct {
 	Reason   string   `json:"reason"`
 	Force    bool     `json:"force"`
 	All      bool     `json:"all,omitempty"`
+	AutoBase bool     `json:"auto_base,omitempty"`
 }
 
 func memoryAPIError(w http.ResponseWriter, err error) {
@@ -70,8 +71,10 @@ func memoryAPIError(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) memoryWorker(r *http.Request, c memoryCommand) (TaskAttempt, error) {
+	action := r.PathValue("action")
+	isWorkerWrite := action == "propose" || action == "write"
 	identityErr := errMemoryReview
-	if r.PathValue("action") == "propose" {
+	if action == "propose" {
 		identityErr = errMemoryPropose
 	}
 	master, d := s.identity(r)
@@ -84,7 +87,7 @@ func (s *Server) memoryWorker(r *http.Request, c memoryCommand) (TaskAttempt, er
 	}
 	pane := join(c.Pane, machine)
 	if c.Attempt == "" {
-		if r.PathValue("action") != "propose" {
+		if !isWorkerWrite {
 			return TaskAttempt{}, errors.New("--attempt-id is required to read project memory as a worker")
 		}
 		if pane == "" && c.Worker == "" && c.Task == "" {
@@ -148,7 +151,32 @@ func (s *Server) memoryAction(w http.ResponseWriter, r *http.Request) {
 	var id string
 	var err error
 	action := r.PathValue("action")
-	if action == "propose" {
+	if action == "write" {
+		autoBase := c.AutoBase || c.Base == 0
+		if strings.TrimSpace(review.Reason) == "" {
+			review.Reason = "direct write"
+		}
+		isLocalWorker := false
+		if reviewer {
+			master, _ := s.identity(r)
+			isLocalWorker = master && c.Pane != "" && s.sup.workerByPane(c.Pane) != ""
+		}
+		if !reviewer || isLocalWorker {
+			a, e := s.memoryWorker(r, c)
+			if e != nil {
+				memoryAPIError(w, e)
+				return
+			}
+			edit.SourceTaskID, edit.SourceAttemptID = a.TaskID, a.AttemptID
+			id, err = s.sup.WriteProjectMemory(ProjectMemoryActor{"worker", a.WorkerName}, edit, review, autoBase)
+		} else {
+			id, err = s.sup.WriteProjectMemory(actor, edit, review, autoBase)
+		}
+		if err == nil {
+			writeJSON(w, 200, map[string]any{"ok": true, "rev_id": id})
+			return
+		}
+	} else if action == "propose" {
 		// Hub workers share the master's transport token. Only a bound local
 		// worker pane distinguishes their CLI calls from the Hub router.
 		if reviewer {

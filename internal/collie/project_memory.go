@@ -227,10 +227,32 @@ type memoryChange struct {
 	ProjectMemoryEdit
 	author, proposalID, revertsID string
 	targetHash                    string
+	autoBase                      bool
 }
 
 func (sp *Super) CommitProjectMemory(actor ProjectMemoryActor, edit ProjectMemoryEdit, review ProjectMemoryReview) (string, error) {
 	return sp.reviewProjectMemory(actor, review, memoryChange{ProjectMemoryEdit: edit, author: actor.Name})
+}
+
+// WriteProjectMemory directly commits an edit (auto-resolving base_rev when
+// autoBase is true) while still recording a full revision entry for revert/restore.
+func (sp *Super) WriteProjectMemory(actor ProjectMemoryActor, edit ProjectMemoryEdit, review ProjectMemoryReview, autoBase bool) (string, error) {
+	author := actor.Name
+	reviewer := actor
+	if actor.Role == "worker" {
+		if strings.TrimSpace(actor.Name) == "" {
+			return "", errors.New("project memory write requires a non-empty worker identity")
+		}
+		reviewer = ProjectMemoryActor{Role: "router", Name: "auto"}
+	}
+	if strings.TrimSpace(review.Reason) == "" {
+		review.Reason = "direct write"
+	}
+	return sp.reviewProjectMemory(reviewer, review, memoryChange{
+		ProjectMemoryEdit: edit,
+		author:            author,
+		autoBase:          autoBase,
+	})
 }
 func (sp *Super) ApproveProposal(actor ProjectMemoryActor, id string, review ProjectMemoryReview) (string, error) {
 	if id == "" {
@@ -325,6 +347,9 @@ func applyMemoryChange(tx *sql.Tx, actor ProjectMemoryActor, review ProjectMemor
 	err := tx.QueryRow("SELECT rev,content,content_hash FROM project_memory_docs WHERE project_id=? AND layer=? AND slug=?", c.ProjectID, c.Layer, c.Slug).Scan(&rev, &before, &beforeHash)
 	if err != nil && err != sql.ErrNoRows {
 		return "", err
+	}
+	if c.autoBase {
+		c.BaseRev = rev
 	}
 	if c.revertsID != "" && (rev != c.BaseRev || beforeHash != c.targetHash) {
 		return "", ErrProjectMemoryRevertConflict
