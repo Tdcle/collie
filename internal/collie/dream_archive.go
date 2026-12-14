@@ -12,10 +12,6 @@ import (
 
 const dreamArchiveDiceThreshold = 0.6
 
-// ErrDreamArchiveContentLoss is returned when an automated Dream archive plan
-// would silently drop non-stale content (character bigram Dice < 0.6).
-var ErrDreamArchiveContentLoss = errors.New("dream archive rejected: non-stale content lost")
-
 type dreamArchivePlan struct {
 	ProjectMemoryEdit
 	revisionID, archive string
@@ -175,30 +171,43 @@ func charBigramDice(a, b string) float64 {
 	return float64(2*inter) / float64((len(ra)-1)+(len(rb)-1))
 }
 
-// verifyDreamArchiveRetention rejects automated archive plans that would
-// silently drop non-[stale]/[过时] content below the Dice similarity threshold.
-func verifyDreamArchiveRetention(before, layer, nextContent, archiveContent string) error {
-	switch layer {
-	case "current":
-		expectedKeep, expectedArchive := splitStaleCurrent(before)
-		if strings.TrimSpace(expectedKeep) != "" {
-			if score := charBigramDice(expectedKeep, nextContent); score < dreamArchiveDiceThreshold {
-				return fmt.Errorf("%w (keep dice=%.3f < %.1f)", ErrDreamArchiveContentLoss, score, dreamArchiveDiceThreshold)
+// charBigramCoverage computes the fraction of src character bigrams present in
+// dst (recall). Used by the Dream anti-loss guard to verify whether content
+// removed from an active memory file was preserved in archive additions.
+func charBigramCoverage(src, dst string) float64 {
+	ra := normalizeForDice(src)
+	rb := normalizeForDice(dst)
+	if len(ra) == 0 {
+		return 1.0
+	}
+	if len(rb) == 0 {
+		return 0.0
+	}
+	if len(ra) == 1 {
+		for _, r := range rb {
+			if r == ra[0] {
+				return 1.0
 			}
 		}
-		if strings.TrimSpace(expectedArchive) != "" {
-			if score := charBigramDice(expectedArchive, archiveContent); score < dreamArchiveDiceThreshold {
-				return fmt.Errorf("%w (archive dice=%.3f < %.1f)", ErrDreamArchiveContentLoss, score, dreamArchiveDiceThreshold)
-			}
-		}
-	case "tasks":
-		if strings.TrimSpace(before) != "" {
-			if score := charBigramDice(before, archiveContent); score < dreamArchiveDiceThreshold {
-				return fmt.Errorf("%w (task archive dice=%.3f < %.1f)", ErrDreamArchiveContentLoss, score, dreamArchiveDiceThreshold)
-			}
+		return 0.0
+	}
+	if len(rb) < 2 {
+		return 0.0
+	}
+	dstCounts := make(map[[2]rune]int, len(rb)-1)
+	for i := 0; i < len(rb)-1; i++ {
+		dstCounts[[2]rune{rb[i], rb[i+1]}]++
+	}
+	matched := 0
+	total := len(ra) - 1
+	for i := 0; i < total; i++ {
+		bg := [2]rune{ra[i], ra[i+1]}
+		if dstCounts[bg] > 0 {
+			dstCounts[bg]--
+			matched++
 		}
 	}
-	return nil
+	return float64(matched) / float64(total)
 }
 
 func (sp *Super) applyDreamArchive(p dreamArchivePlan) (err error) {
@@ -227,9 +236,6 @@ func (sp *Super) applyDreamArchive(p dreamArchivePlan) (err error) {
 	}
 	if errors.Is(err, sql.ErrNoRows) || currentRev != p.BaseRev {
 		return ErrProjectMemoryConflict
-	}
-	if err := verifyDreamArchiveRetention(currentContent, p.Layer, p.Content, p.archive); err != nil {
-		return err
 	}
 	archive := p.ProjectMemoryEdit
 	archive.Layer, archive.Slug, archive.BaseRev, archive.Content = "archive", "dream-"+p.revisionID, 0, p.archive

@@ -3,6 +3,7 @@ package collie
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -141,7 +142,7 @@ func TestDreamArchiveRevisionConflictIsAtomic(t *testing.T) {
 	}
 }
 
-func TestCharBigramDiceAndDreamArchiveLossGuard(t *testing.T) {
+func TestCharBigramDiceAndDreamMemoryLossGuard(t *testing.T) {
 	if s := charBigramDice("核心配置端口18793", "核心配置端口18793"); s != 1.0 {
 		t.Fatalf("identical strings dice = %v, want 1.0", s)
 	}
@@ -158,39 +159,58 @@ func TestCharBigramDiceAndDreamArchiveLossGuard(t *testing.T) {
 		t.Fatalf("dropped content dice = %v, want 0.0", s)
 	}
 
-	sp := testProjectMemory(t)
-	orig := "[stale] 旧的临时开关配置\n\n核心架构红线：保留轻量小本本与单向飞书通知，禁止引入重型前端依赖。"
-	seed := memoryEdit("current", orig)
-	rev := ledgerOK[string](t)(sp.CommitProjectMemory(testReviewer, seed, ProjectMemoryReview{Reason: "seed"}))
-
-	// A corrupted archive plan that silently drops non-stale content must be rejected.
-	badPlan := dreamArchivePlan{
-		ProjectMemoryEdit: ProjectMemoryEdit{
-			ProjectMemoryKey: seed.ProjectMemoryKey,
-			BaseRev:          1,
-			Content:          "核心架构", // silently lost most non-stale content
-		},
-		revisionID: rev,
-		archive:    "[stale] 旧的临时开关配置\n\n",
+	memDir := filepath.Join(t.TempDir(), "memory")
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		p := filepath.Join(memDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	err := sp.applyDreamArchive(badPlan)
-	if !errors.Is(err, ErrDreamArchiveContentLoss) {
-		t.Fatalf("expected ErrDreamArchiveContentLoss, got %v", err)
-	}
-	// Verify DB and projected file remain completely untouched.
-	docs := ledgerOK[[]ProjectMemoryDoc](t)(sp.ProjectMemoryDocs("project", true))
-	if len(docs) != 1 || docs[0].Rev != 1 || docs[0].Content != orig {
-		t.Fatalf("document mutated despite Dice guard rejection: %+v", docs)
+	mustRead := func(rel string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(memDir, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
 	}
 
-	// A valid plan preserving non-stale content (Dice >= 0.6) succeeds.
-	goodPlan := badPlan
-	goodPlan.Content = "核心架构红线：保留轻量小本本与单向飞书通知，禁止引入重型前端依赖。"
-	if err := sp.applyDreamArchive(goodPlan); err != nil {
-		t.Fatalf("valid dream archive rejected: %v", err)
+	origTrunc := "# 核心配置\n代理端口 18793 固定为日本节点，绝不改动。飞书仅保留单向推送，严禁引入重型前端依赖与 Web Terminal。"
+	origArchived := "# 任务记录\n第一部分保留：主脑手动切换。\n\n第二部分已归档：2026-12-10 完成的旧巡检与历史批次详细日志记录以及旧机器迁移步骤说明。"
+	origTrimmed := "# 简要笔记\n保持低饱和 Alpine Slate 配色，手机端使用透明伪元素扩展热区，零构建零重型 vendor。"
+
+	mustWrite("notes/collie.md", origTrunc)
+	mustWrite("notes/tasks.md", origArchived)
+	mustWrite("notes/ui.md", origTrimmed)
+
+	before := snapshotDreamMemory(memDir)
+
+	// Case 1: Abnormal truncation (>40% drop, Dice < 0.6, NOT in archive/) -> MUST restore.
+	mustWrite("notes/collie.md", "# 核心配置\n代理端口 18793")
+
+	// Case 2: Legitimate archiving (>40% drop, Dice < 0.6, but removed text moved to archive/) -> MUST allow.
+	mustWrite("notes/tasks.md", "# 任务记录\n第一部分保留：主脑手动切换。")
+	mustWrite("archive/2026-12-15.md", "第二部分已归档：2026-12-10 完成的旧巡检与历史批次详细日志记录以及旧机器迁移步骤说明。")
+
+	// Case 3: Normal light trimming (<40% drop) -> MUST allow.
+	trimmedAfter := "# 简要笔记\n保持低饱和 Alpine Slate 配色，手机端使用透明伪元素扩展热区。"
+	mustWrite("notes/ui.md", trimmedAfter)
+
+	restored := guardDreamMemoryLoss(memDir, before)
+	if len(restored) != 1 || restored[0] != "notes/collie.md" {
+		t.Fatalf("expected only notes/collie.md restored, got %v", restored)
 	}
-	docs = ledgerOK[[]ProjectMemoryDoc](t)(sp.ProjectMemoryDocs("project", false))
-	if len(docs) != 1 || docs[0].Rev != 2 || docs[0].Content != goodPlan.Content {
-		t.Fatalf("unexpected docs after valid dream archive: %+v", docs)
+	if got := mustRead("notes/collie.md"); got != origTrunc {
+		t.Fatalf("expected notes/collie.md restored to original, got %q", got)
+	}
+	if got := mustRead("notes/tasks.md"); got != "# 任务记录\n第一部分保留：主脑手动切换。" {
+		t.Fatalf("expected legitimately archived notes/tasks.md to stay trimmed, got %q", got)
+	}
+	if got := mustRead("notes/ui.md"); got != trimmedAfter {
+		t.Fatalf("expected lightly trimmed notes/ui.md to stay trimmed, got %q", got)
 	}
 }

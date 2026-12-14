@@ -37,6 +37,120 @@ type dreamRun struct {
 	reason    string
 	blockedAt time.Time
 	told      bool
+	memBefore *dreamMemorySnapshot
+}
+
+type dreamMemorySnapshot struct {
+	active  map[string]string // rel slash path -> content (excluding archive/ and tasks/done/)
+	archive map[string]string // rel slash path -> content (under archive/ or tasks/done/)
+}
+
+func isDreamArchiveRelPath(rel string) bool {
+	return rel == "archive" || strings.HasPrefix(rel, "archive/") ||
+		rel == "tasks/done" || strings.HasPrefix(rel, "tasks/done/")
+}
+
+func snapshotDreamMemory(memDir string) *dreamMemorySnapshot {
+	snap := &dreamMemorySnapshot{
+		active:  map[string]string{},
+		archive: map[string]string{},
+	}
+	if strings.TrimSpace(memDir) == "" {
+		return snap
+	}
+	_ = filepath.WalkDir(memDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if !strings.HasSuffix(strings.ToLower(d.Name()), ".md") {
+			return nil
+		}
+		rel, err := filepath.Rel(memDir, p)
+		if err != nil {
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return nil
+		}
+		if isDreamArchiveRelPath(rel) {
+			snap.archive[rel] = string(raw)
+		} else {
+			snap.active[rel] = string(raw)
+		}
+		return nil
+	})
+	return snap
+}
+
+// guardDreamMemoryLoss compares active memory/*.md files after Dream against
+// the pre-Dream snapshot. Any non-empty file that shrank by >40% with
+// charBigramDice < 0.6 and whose removed content does not appear in archive
+// additions is automatically restored from the snapshot.
+func guardDreamMemoryLoss(memDir string, before *dreamMemorySnapshot) []string {
+	if before == nil || len(before.active) == 0 || strings.TrimSpace(memDir) == "" {
+		return nil
+	}
+	afterSnap := snapshotDreamMemory(memDir)
+	var archBuf strings.Builder
+	archKeys := make([]string, 0, len(afterSnap.archive))
+	for k := range afterSnap.archive {
+		archKeys = append(archKeys, k)
+	}
+	sort.Strings(archKeys)
+	for _, k := range archKeys {
+		cur := afterSnap.archive[k]
+		prev := before.archive[k]
+		if cur != prev {
+			archBuf.WriteString(cur)
+			archBuf.WriteByte('\n')
+		}
+	}
+	archivedDelta := archBuf.String()
+
+	keys := make([]string, 0, len(before.active))
+	for k := range before.active {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var restored []string
+	for _, rel := range keys {
+		orig := before.active[rel]
+		beforeRunes := len(normalizeForDice(orig))
+		if beforeRunes == 0 {
+			continue
+		}
+		after := afterSnap.active[rel]
+		afterRunes := len(normalizeForDice(after))
+		// Only trigger when a non-empty file loses more than 40% of its runes.
+		if afterRunes*100 >= beforeRunes*60 {
+			continue
+		}
+		dice := charBigramDice(orig, after)
+		if dice >= dreamArchiveDiceThreshold {
+			continue
+		}
+		// Allow legitimate archiving if removed content appears in archive/ or tasks/done/ additions.
+		if archivedDelta != "" {
+			if cov := charBigramCoverage(orig, after+"\n"+archivedDelta); cov >= dreamArchiveDiceThreshold {
+				continue
+			}
+		}
+		dst := filepath.Join(memDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			log.Printf("dream anti-loss guard: mkdir %s: %v", rel, err)
+			continue
+		}
+		if err := os.WriteFile(dst, []byte(orig), 0o600); err != nil {
+			log.Printf("dream anti-loss guard: restore %s: %v", rel, err)
+			continue
+		}
+		log.Printf("dream anti-loss guard: restored %s (runes %d->%d, dice=%.3f)", rel, beforeRunes, afterRunes, dice)
+		restored = append(restored, rel)
+	}
+	return restored
 }
 
 func (sp *Super) dreaming() bool {
@@ -312,6 +426,12 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 			fail(err)
 			return
 		}
+		memSnap := snapshotDreamMemory(filepath.Join(sp.routerDir(), "memory"))
+		sp.mu.Lock()
+		if sp.dream != nil {
+			sp.dream.memBefore = memSnap
+		}
+		sp.mu.Unlock()
 		os.MkdirAll(filepath.Join(sp.routerDir(), "dreams"), 0o700)
 		rdir := sp.routerDir()
 		if machineID != "" {
@@ -526,10 +646,15 @@ func (sp *Super) finishDream(ctx context.Context, d *dreamRun) {
 	sp.mu.Lock()
 	de := d.engine
 	d.engine = nil
+	memBefore := d.memBefore
 	sp.mu.Unlock()
 	sp.closeDreamEngine(ctx, de)
+	restoredFiles := guardDreamMemoryLoss(filepath.Join(sp.routerDir(), "memory"), memBefore)
 	journal := filepath.Join(sp.routerDir(), "dreams", journalName(d.at)+".md")
 	summary := dreamSummary(journal)
+	if len(restoredFiles) > 0 && summary != "" {
+		summary += fmt.Sprintf("（防丢失守卫已回滚异常截断的记忆文件：%s）", strings.Join(restoredFiles, ", "))
+	}
 	ok := summary != ""
 	skills, fixes := "", ""
 	if ok {

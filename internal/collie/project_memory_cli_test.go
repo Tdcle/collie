@@ -309,16 +309,22 @@ func TestProjectMemoryDirectWriteAndRevert(t *testing.T) {
 		t.Fatalf("expected rev_id on first direct write: %#v", res1)
 	}
 
-	// 2. Second direct write without base_rev auto-resolves head rev (no 409 friction).
+	// 2. Second direct write with AutoBase=true auto-resolves head rev (no 409 friction).
 	res2 := f.post(t, "project-memory/write", memoryCommand{
-		Project: "project", Layer: "current", Slug: "current", Content: "v2 direct",
+		Project: "project", Layer: "current", Slug: "current", AutoBase: true, Content: "v2 direct",
 	}, 200)
 	rev2, _ := res2["rev_id"].(string)
 	if rev2 == "" || rev2 == rev1 {
 		t.Fatalf("expected new rev_id on second direct write: %#v", res2)
 	}
 
-	// 3. Explicit stale base_rev still enforces optimistic locking (409).
+	// 3. Explicit --base-rev 0 on an existing document must fail with 409 Conflict (create-only assertion),
+	//    never silently overwrite!
+	f.post(t, "project-memory/write", memoryCommand{
+		Project: "project", Layer: "current", Slug: "current", Base: 0, AutoBase: false, Content: "clobber",
+	}, 409)
+
+	// 3b. Explicit stale base_rev still enforces optimistic locking (409).
 	f.post(t, "project-memory/write", memoryCommand{
 		Project: "project", Layer: "current", Slug: "current", Base: 1, Content: "stale",
 	}, 409)
@@ -327,7 +333,7 @@ func TestProjectMemoryDirectWriteAndRevert(t *testing.T) {
 	//    recording author=worker and reviewer=auto in project_memory_revisions.
 	attID := f.spawn(t, "worker", "original")["attempt_id"].(string)
 	res3 := f.postAs(t, "win-fixture", "project-memory/write", memoryCommand{
-		Project: "project", Layer: "current", Slug: "current", Worker: "worker", Attempt: attID, Content: "v3 worker direct",
+		Project: "project", Layer: "current", Slug: "current", Worker: "worker", Attempt: attID, AutoBase: true, Content: "v3 worker direct",
 	}, 200)
 	rev3, _ := res3["rev_id"].(string)
 	if rev3 == "" {

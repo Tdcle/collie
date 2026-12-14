@@ -152,7 +152,7 @@ func (s *Server) memoryAction(w http.ResponseWriter, r *http.Request) {
 	var err error
 	action := r.PathValue("action")
 	if action == "write" {
-		autoBase := c.AutoBase || c.Base == 0
+		autoBase := c.AutoBase
 		if strings.TrimSpace(review.Reason) == "" {
 			review.Reason = "direct write"
 		}
