@@ -497,6 +497,24 @@ func clockSpec(f []string) (map[time.Weekday]bool, time.Time, error) {
 }
 
 // advance moves a fired timer to its next run; one-shot timers are disabled.
+// isRecurring reports whether the timer repeats after firing.
+// One-shot specs ("in ...", "at ...", "on-restart") return false.
+func (t *Timer) isRecurring() bool {
+	if t == nil {
+		return false
+	}
+	f := strings.Fields(t.Spec)
+	if len(f) == 0 {
+		return false
+	}
+	switch f[0] {
+	case "every", "daily", "weekdays", "weekly":
+		return true
+	default:
+		return false
+	}
+}
+
 func (t *Timer) advance(now time.Time) {
 	f := strings.Fields(t.Spec)
 	switch f[0] {

@@ -172,6 +172,13 @@ func newSuper(s *Server, dir string) (*Super, error) {
 		_ = sp.closeDB()
 		return nil, err
 	}
+	sp.mu.Lock()
+	if sp.pruneOffOneShotTimersLocked() > 0 {
+		if err := sp.saveLocked(); err != nil {
+			log.Printf("prune off one-shot timers: %v", err)
+		}
+	}
+	sp.mu.Unlock()
 	if err := sp.restoreDeliveries(); err != nil {
 		_ = sp.closeDB()
 		return nil, err
@@ -774,18 +781,56 @@ func (sp *Super) fireRestartTimers(ids []string) {
 	}
 }
 
+// pruneOffOneShotTimersLocked removes any disabled (off) non-recurring timers
+// from memory and queues them for SQLite deletion.
+func (sp *Super) pruneOffOneShotTimersLocked() int {
+	if sp.st == nil || len(sp.st.Timers) == 0 {
+		return 0
+	}
+	kept := sp.st.Timers[:0]
+	removed := 0
+	for _, t := range sp.st.Timers {
+		if !t.Enabled && !t.isRecurring() {
+			sp.deletedTimers = append(sp.deletedTimers, t.ID)
+			removed++
+			continue
+		}
+		kept = append(kept, t)
+	}
+	if removed > 0 {
+		sp.st.Timers = kept
+		sp.dirty = true
+	}
+	return removed
+}
+
 // collectDueTimersLocked queues all expired scheduled timers. Run calls it on
 // its 1.5-second scheduler tick, including for second-level one-shots.
+// Non-recurring one-shot timers that become disabled after firing (and any
+// historically disabled one-shots) are automatically deleted.
 func (sp *Super) collectDueTimersLocked(now time.Time) {
+	kept := sp.st.Timers[:0]
 	for _, t := range sp.st.Timers {
+		if !t.Enabled && !t.isRecurring() {
+			sp.deletedTimers = append(sp.deletedTimers, t.ID)
+			sp.dirty = true
+			continue
+		}
 		if t.Enabled && strings.TrimSpace(t.Spec) != "on-restart" && !t.NextRun.After(now) {
 			at := now
 			t.LastRun = &at
 			t.advance(now)
-			sp.markTimerDirtyLocked(t.ID)
 			sp.ingestLocked("timer", t.Thread, t.ID, t.Text, "", t.Target, t.ID)
+			if !t.Enabled && !t.isRecurring() {
+				sp.deletedTimers = append(sp.deletedTimers, t.ID)
+				sp.dirty = true
+				continue
+			}
+			sp.markTimerDirtyLocked(t.ID)
 		}
+		kept = append(kept, t)
 	}
+	sp.st.Timers = kept
 }
 
 type liveAgent struct {

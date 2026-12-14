@@ -24,7 +24,7 @@ var cliCommands = map[string]func([]string) error{
 	"accept": func(args []string) error { return cliReview("accept", args) }, "rework": func(args []string) error { return cliReview("rework", args) },
 	"subscribe": cliSubscribe, "stop": cliStop, "answer": cliAnswer, "show": cliShow, "list": cliList,
 	"timer": cliTimer, "say": cliSay, "hook": cliHook, "pair": cliPair, "exec": cliExec,
-	"eval": cliEval, "ledger": cliLedger, "project-memory": cliProjectMemory,
+	"eval": cliEval, "ledger": cliLedger, "project-memory": cliProjectMemory, "db": cliDB,
 }
 
 func collieDir() string {
@@ -762,6 +762,11 @@ func cliTimer(args []string) error {
 	}
 	switch args[0] {
 	case "ls", "list":
+		fs := flag.NewFlagSet("timer ls", flag.ContinueOnError)
+		all := fs.Bool("all", false, "include disabled (off) timers")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
 		b, err := cliCall("GET", "/api/super/timers", nil)
 		if err != nil {
 			return err
@@ -769,6 +774,9 @@ func cliTimer(args []string) error {
 		var r struct{ Timers []*Timer }
 		json.Unmarshal(b, &r)
 		for _, t := range r.Timers {
+			if !*all && !t.Enabled {
+				continue
+			}
 			state := "off"
 			if t.Enabled {
 				if strings.TrimSpace(t.Spec) == "on-restart" {
