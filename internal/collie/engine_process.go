@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -97,11 +98,13 @@ func (s *engineStderr) collect(src io.Reader) {
 			line := string(part)
 			if discard {
 				line = "[long stderr line omitted]\n"
-			} else if privateKey || sensitiveEngineLine(line) {
+			} else if privateKey || strings.Contains(line, "PRIVATE KEY-----") {
 				if strings.Contains(line, "PRIVATE KEY-----") {
 					privateKey = !strings.Contains(line, "-----END ")
 				}
 				line = "[redacted]\n"
+			} else {
+				line = redactEngineCredentials(line)
 			}
 			s.mu.Lock()
 			s.tail += line
@@ -117,14 +120,31 @@ func (s *engineStderr) collect(src io.Reader) {
 	}
 }
 
-func sensitiveEngineLine(line string) bool {
-	line = strings.ToLower(line)
-	for _, key := range []string{"bearer", "authorization", "token", "sk-", "api_key", "api-key", "apikey", "password", "secret", "cookie", "private key", "credential"} {
-		if strings.Contains(line, key) {
-			return true
-		}
+var (
+	redactBearerRe    = regexp.MustCompile(`(?i)\b(Bearer\s+|Basic\s+)([^\s"',;}\]]+)`)
+	redactSKRe        = regexp.MustCompile(`\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}\b`)
+	redactGitHubRe    = regexp.MustCompile(`\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})\b`)
+	redactJWTRe       = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
+	redactKVSecretRe  = regexp.MustCompile(`(?i)("?(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|password|passwd|private[_-]?key|cookie|set-cookie|x-api-key)"?\s*[:=]\s*"?)([^\s"',;}\]]{6,})("?)`)
+	redactTokenAssign = regexp.MustCompile(`(?i)("?\btoken"?\s*=\s*"?)([^\s"',;}\]]{6,})("?)`)
+	redactPEMRe       = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`)
+)
+
+// redactEngineCredentials replaces credential values in-place with [***] while
+// preserving human-readable diagnostic semantics (e.g. "context token limit",
+// "OAuth token expired", "rate limit").
+func redactEngineCredentials(s string) string {
+	if s == "" {
+		return s
 	}
-	return false
+	s = redactPEMRe.ReplaceAllString(s, "[***]")
+	s = redactBearerRe.ReplaceAllString(s, "${1}[***]")
+	s = redactJWTRe.ReplaceAllString(s, "[***]")
+	s = redactSKRe.ReplaceAllString(s, "[***]")
+	s = redactGitHubRe.ReplaceAllString(s, "[***]")
+	s = redactKVSecretRe.ReplaceAllString(s, "${1}[***]${3}")
+	s = redactTokenAssign.ReplaceAllString(s, "${1}[***]${3}")
+	return s
 }
 
 func (s *engineStderr) String() string {

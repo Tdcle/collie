@@ -131,7 +131,7 @@ func TestEngineRPCFrameLimitAndStderr(t *testing.T) {
 	var stderr engineStderr
 	stderr.collect(strings.NewReader(strings.Repeat("ok\n", 4000) + "Authorization: Bearer foo\n" + strings.Repeat("long", 3000) + "leaked-tail\nlast diagnostic"))
 	output := stderr.String()
-	if len(output) > stderrLimit || strings.Contains(output, "foo") || strings.Contains(output, "leaked-tail") || !strings.Contains(output, "[redacted]") || !strings.HasSuffix(output, "last diagnostic") {
+	if len(output) > stderrLimit || strings.Contains(output, "foo") || strings.Contains(output, "leaked-tail") || !strings.Contains(output, "Authorization: Bearer [***]") || !strings.HasSuffix(output, "last diagnostic") {
 		t.Fatalf("incorrect bounded redaction (%d bytes)", len(output))
 	}
 }

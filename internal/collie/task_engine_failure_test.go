@@ -168,12 +168,86 @@ func TestEngineFailureIdentity(t *testing.T) {
 func TestEngineFailureDiagnostics(t *testing.T) {
 	for _, tc := range []struct{ raw, want string }{
 		{"null", "engine turn failed"}, {`[]`, "engine turn failed"}, {`"rpc failed"`, "rpc failed"},
-		{`{"message":"one\n\u001b two"}`, "one two"}, {`{"message":"Authorization: Bearer abc"}`, "[redacted]"},
+		{`{"message":"one\n\u001b two"}`, "one two"}, {`{"message":"Authorization: Bearer abc"}`, "Authorization: Bearer [***]"},
 	} {
 		p := turnIncident(&TurnCompleted{Status: "failed", Error: json.RawMessage(tc.raw)})
 		if p.Message != tc.want {
-			t.Fatalf("%s: %q", tc.raw, p.Message)
+			t.Fatalf("%s: got %q want %q", tc.raw, p.Message, tc.want)
 		}
+	}
+}
+
+func TestFieldLevelCredentialRedactionAndFailureTaxonomy(t *testing.T) {
+	// 1. Real secrets must be redacted in-place to [***], keeping surrounding message readable
+	secretCases := []struct {
+		name     string
+		input    string
+		leaked   string
+		keepText string
+	}{
+		{"bearer", "HTTP 401 Authorization: Bearer eyJhbGci_secret_val_999 failed", "eyJhbGci_secret_val_999", "HTTP 401 Authorization: Bearer [***] failed"},
+		{"openai_sk", "upstream error with sk-proj-AbCdEf0123456789xyz rejected", "sk-proj-AbCdEf0123456789xyz", "upstream error with [***] rejected"},
+		{"github_ghp", "git push failed using ghp_0123456789abcdef0123456789abcdef1234", "ghp_0123456789abcdef0123456789abcdef1234", "git push failed using [***]"},
+		{"github_pat", "auth error github_pat_11ABCDEFG_0123456789abcdefghij on repo", "github_pat_11ABCDEFG_0123456789abcdefghij", "auth error [***] on repo"},
+		{"jwt", "invalid jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U expired", "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U", "invalid jwt [***] expired"},
+		{"kv_api_key", `request failed api_key=my_super_secret_key_12345 timeout`, "my_super_secret_key_12345", "request failed api_key=[***] timeout"},
+		{"kv_access_token", `POST /oauth access_token=ya29.a0AfH6SM_secret_tok refresh_token=1//0gXYZ_refresh_tok`, "ya29.a0AfH6SM_secret_tok", "access_token=[***] refresh_token=[***]"},
+		{"kv_token_assign", `callback url?token=secret_value_987654321 failed`, "secret_value_987654321", "token=[***] failed"},
+	}
+	for _, tc := range secretCases {
+		got := engineDiagnostic(tc.input)
+		if strings.Contains(got, tc.leaked) {
+			t.Errorf("%s: leaked secret in %q", tc.name, got)
+		}
+		if !strings.Contains(got, tc.keepText) {
+			t.Errorf("%s: got %q, want substring %q", tc.name, got, tc.keepText)
+		}
+	}
+
+	// 2. Normal diagnostic text mentioning "token" / "rate limit" MUST be preserved
+	preserved := []string{
+		"context token limit exceeded (128000 tokens)",
+		"OAuth token expired, please run /login",
+		"rate limit exceeded, retry after 30s",
+		"ACP stopReason: max_tokens",
+	}
+	for _, msg := range preserved {
+		if got := engineDiagnostic(msg); got != msg {
+			t.Errorf("normal diagnostic corrupted: got %q, want %q", got, msg)
+		}
+		var stderr engineStderr
+		stderr.collect(strings.NewReader(msg + "\n"))
+		if got := stderr.String(); got != msg {
+			t.Errorf("stderr corrupted normal diagnostic: got %q, want %q", got, msg)
+		}
+	}
+
+	// 3. Failure taxonomy classification & router wakeup message
+	taxCases := []struct {
+		code, msg, want string
+	}{
+		{"open_rejected", `model "gpt-9" is unavailable for codex`, FailureModelUnavailable},
+		{"turn_failed", "OAuth token expired, please run /login", FailureAuthExpired},
+		{"turn_failed", "HTTP 429 rate limit exceeded", FailureQuotaExceeded},
+		{"turn_failed", "your input exceeds the context window (context token limit)", FailureContextOverflow},
+		{"turn_failed", "ACP stopReason: max_tokens", FailureContextOverflow},
+		{"transport_closed", "process EOF", FailureTransportLost},
+		{"handle_lost", "missing handle", FailureTransportLost},
+		{"turn_failed", "workspace routing discovery failed", FailureTurnError},
+	}
+	for _, tc := range taxCases {
+		if got := classifyEngineFailure(tc.code, tc.msg); got != tc.want {
+			t.Errorf("classifyEngineFailure(%q, %q) = %q, want %q", tc.code, tc.msg, got, tc.want)
+		}
+	}
+
+	inc := turnIncident(&TurnCompleted{Status: "failed", Error: json.RawMessage(`{"message":"OAuth token expired, please run /login"}`)})
+	if inc.Category != FailureAuthExpired {
+		t.Fatalf("expected category %q, got %q", FailureAuthExpired, inc.Category)
+	}
+	wake := inc.routerMessage(TaskAttempt{AttemptSpec: AttemptSpec{WorkerName: "w1", Engine: "codex", Machine: "win", Driver: appDriver, TaskID: "t1", AttemptID: "a1"}})
+	if !strings.Contains(wake, "Category: auth_expired") || !strings.Contains(wake, "OAuth token expired") {
+		t.Fatalf("router wakeup missing category or preserved message:\n%s", wake)
 	}
 }
 

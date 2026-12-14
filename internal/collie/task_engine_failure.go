@@ -10,14 +10,65 @@ import (
 	"unicode"
 )
 
+const (
+	FailureModelUnavailable = "model_unavailable"
+	FailureAuthExpired      = "auth_expired"
+	FailureQuotaExceeded    = "quota_exceeded"
+	FailureContextOverflow  = "context_overflow"
+	FailureTransportLost    = "transport_lost"
+	FailureTurnError        = "turn_error"
+)
+
 // An execution failure is neither a submission nor a report sequence. Its
 // durable identity is the attempt, even when EOF follows a failed turn.
 type engineIncident struct {
-	Status  string `json:"status"`
-	Code    string `json:"code"`
-	Message string `json:"message"`
-	TurnID  string `json:"turn_id,omitempty"`
-	Tokens  *int64 `json:"tokens,omitempty"`
+	Status   string `json:"status"`
+	Code     string `json:"code"`
+	Category string `json:"category,omitempty"`
+	Message  string `json:"message"`
+	TurnID   string `json:"turn_id,omitempty"`
+	Tokens   *int64 `json:"tokens,omitempty"`
+}
+
+func classifyEngineFailure(code, message string) string {
+	c := strings.ToLower(strings.TrimSpace(code))
+	m := strings.ToLower(strings.TrimSpace(message))
+	switch {
+	case c == FailureModelUnavailable ||
+		(strings.Contains(m, "model") && (strings.Contains(m, "unavailable") || strings.Contains(m, "not found") || strings.Contains(m, "does not exist") || strings.Contains(m, "unsupported") || strings.Contains(m, "not supported") || strings.Contains(m, "unknown model") || strings.Contains(m, "invalid model"))) ||
+		(strings.Contains(m, "effort") && strings.Contains(m, "unsupported")):
+		return FailureModelUnavailable
+	case c == FailureAuthExpired ||
+		nativeLoginTimeout.MatchString(strings.TrimSpace(message)) ||
+		strings.Contains(m, "oauth token expired") ||
+		(strings.Contains(m, "oauth") && (strings.Contains(m, "expired") || strings.Contains(m, "revoked") || strings.Contains(m, "invalid"))) ||
+		strings.Contains(m, "token expired") || strings.Contains(m, "login expired") ||
+		strings.Contains(m, "unauthorized") || strings.Contains(m, "unauthenticated") ||
+		strings.Contains(m, "invalid_api_key") || strings.Contains(m, "invalid api key") ||
+		(strings.Contains(m, "authentication") && (strings.Contains(m, "failed") || strings.Contains(m, "expired") || strings.Contains(m, "required"))) ||
+		strings.Contains(m, "http 401") || strings.Contains(m, "status 401"):
+		return FailureAuthExpired
+	case c == FailureQuotaExceeded ||
+		strings.Contains(m, "quota") || strings.Contains(m, "rate limit") || strings.Contains(m, "rate_limit") ||
+		strings.Contains(m, "too many requests") || strings.Contains(m, "http 429") || strings.Contains(m, "status 429") ||
+		strings.Contains(m, "insufficient_quota") || strings.Contains(m, "exceeded retry limit") ||
+		(strings.Contains(m, "credit") && strings.Contains(m, "exhausted")):
+		return FailureQuotaExceeded
+	case c == FailureContextOverflow ||
+		strings.Contains(m, "context_length_exceeded") || strings.Contains(m, "context_window_exceeded") ||
+		strings.Contains(m, "context window") || strings.Contains(m, "context token limit") ||
+		strings.Contains(m, "maximum context length") || strings.Contains(m, "max_tokens") ||
+		strings.Contains(m, "prompt is too long") || strings.Contains(m, "too many tokens") ||
+		strings.Contains(m, "token limit"):
+		return FailureContextOverflow
+	case c == FailureTransportLost || c == "transport_closed" || c == "handle_lost" || c == "engine_exited" || c == "event_overflow" ||
+		strings.Contains(m, "eof") || strings.Contains(m, "broken pipe") || strings.Contains(m, "connection reset") ||
+		strings.Contains(m, "connect_timeout") || strings.Contains(m, "timed out") || strings.Contains(m, "timeout") ||
+		strings.Contains(m, "missing handle") || strings.Contains(m, "exited without a result"):
+		return FailureTransportLost
+	default:
+		return FailureTurnError
+	}
 }
 
 func engineDiagnostic(s string) string {
@@ -27,10 +78,7 @@ func engineDiagnostic(s string) string {
 		}
 		return r
 	}, s)
-	// The ACP limit is a protocol enum, not a secret-bearing diagnostic.
-	if s != "ACP stopReason: max_tokens" && sensitiveEngineLine(s) {
-		return "[redacted]"
-	}
+	s = redactEngineCredentials(s)
 	return clip(strings.Join(strings.Fields(s), " "), 400)
 }
 
@@ -39,8 +87,15 @@ func turnIncident(v *TurnCompleted) engineIncident {
 	if json.Unmarshal(v.Error, &detail) != nil {
 		_ = json.Unmarshal(v.Error, &detail.Message)
 	}
-	p := engineIncident{Status: v.Status, Code: "turn_" + v.Status, TurnID: v.TurnID,
-		Message: firstNonEmpty(engineDiagnostic(detail.Message), "engine turn "+v.Status)}
+	code := "turn_" + v.Status
+	msg := firstNonEmpty(engineDiagnostic(detail.Message), "engine turn "+v.Status)
+	p := engineIncident{
+		Status:   v.Status,
+		Code:     code,
+		Category: classifyEngineFailure(code, msg),
+		TurnID:   v.TurnID,
+		Message:  msg,
+	}
 	if v.Usage != nil {
 		p.Tokens = &v.Usage.Last.TotalTokens
 	}
@@ -52,8 +107,9 @@ func (p engineIncident) routerMessage(a TaskAttempt) string {
 	if p.Tokens != nil {
 		tokens = fmt.Sprintf(", tokens=%d", *p.Tokens)
 	}
-	return fmt.Sprintf("Worker %s %s (%s @ %s, driver=%s, epoch=%d%s). No result submitted.\nTask %s attempt %s. Check before retrying or reassigning.\nDiagnostic (%s): %q",
-		a.WorkerName, p.Status, a.Engine, firstNonEmpty(a.Machine, "hub"), a.Driver, a.Epoch, tokens, a.TaskID, a.AttemptID, p.Code, p.Message)
+	cat := firstNonEmpty(p.Category, classifyEngineFailure(p.Code, p.Message))
+	return fmt.Sprintf("Worker %s %s (%s @ %s, driver=%s, epoch=%d%s). No result submitted.\nTask %s attempt %s. Check before retrying or reassigning.\nCategory: %s\nDiagnostic (%s): %q",
+		a.WorkerName, p.Status, a.Engine, firstNonEmpty(a.Machine, "hub"), a.Driver, a.Epoch, tokens, a.TaskID, a.AttemptID, cat, p.Code, p.Message)
 }
 
 func engineTerminalKey(id string) string { return "engine-terminal/" + id }
@@ -61,6 +117,9 @@ func engineTerminalKey(id string) string { return "engine-terminal/" + id }
 func (m *ledgerMutation) failEngineAttempt(w Worker, p engineIncident) error {
 	if !m.currentAttempt(w.AttemptID) || w.Stopped {
 		return nil
+	}
+	if p.Category == "" {
+		p.Category = classifyEngineFailure(p.Code, p.Message)
 	}
 	if err := m.cancelRequests(); err != nil {
 		return err
