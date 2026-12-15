@@ -227,6 +227,7 @@ func TestFieldLevelCredentialRedactionAndFailureTaxonomy(t *testing.T) {
 	}{
 		{"open_rejected", `model "gpt-9" is unavailable for codex`, FailureModelUnavailable},
 		{"turn_failed", "OAuth token expired, please run /login", FailureAuthExpired},
+		{"turn_failed", "登录会话已过期, 请重新登录", FailureAuthExpired},
 		{"turn_failed", "HTTP 429 rate limit exceeded", FailureQuotaExceeded},
 		{"turn_failed", "your input exceeds the context window (context token limit)", FailureContextOverflow},
 		{"turn_failed", "ACP stopReason: max_tokens", FailureContextOverflow},

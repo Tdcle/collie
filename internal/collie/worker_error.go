@@ -172,6 +172,8 @@ func diagnosticLines(screen string) []string {
 	return lines
 }
 
+var nativeLoginTimeout = regexp.MustCompile(`(?i)^(?:(?:error|fatal)[:：] *)?(?:login reached its time limit|(?:login|authentication|oauth) (?:timed out|expired)|(?:your )?(?:login session|session|oauth token|access token|refresh token) (?:has )?expired|登录(?:已)?(?:超时|过期)|登录会话已过期)(?:[ .。·,:：-]+(?:please (?:run /login|log in again|sign in again)|请重新登录))?[.!。！]?$`)
+var idleFooterLineRe = regexp.MustCompile(`(?i)\?\s*for shortcuts\b|\bshift\+tab to cycle\b|⏎\s*send\b|\bbypass permissions on\b|\baccept edits on\b|\bplan mode on\b|\bauto mode on\b`)
 var loginVocabulary = regexp.MustCompile(`(?i)login|log(?:ged)? in|sign(?:ed|ing)? in|oauth|authenticat|session (?:has )?expired|登录|授权`)
 
 // scanWorkerScreenLines classifies non-empty terminal/transcript lines and

@@ -112,8 +112,8 @@ func TestClaimBestCandidateConcurrentAndDoubleCheck(t *testing.T) {
 	if got := claimBestCandidate("w3:p1", isAgyTranscriptPath, cands[:2], snap2); got != cands[2] {
 		t.Fatalf("expected existing owned file %q, got %q", cands[2], got)
 	}
-	if got := claimedTranscriptForPane("w3:p1"); got != cands[2] {
-		t.Fatalf("claimedTranscriptForPane = %q, want %q", got, cands[2])
+	if got := takeClaimedSnapshot("w3:p1", isAgyTranscriptPath).existingOwnedFile(); got != cands[2] {
+		t.Fatalf("existing owned transcript = %q, want %q", got, cands[2])
 	}
 }
 

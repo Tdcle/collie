@@ -12,8 +12,6 @@ func structuredDriver(driver string) bool {
 	return driver != "" && driver != "legacy" && driver != "rpc"
 }
 
-func (w *Worker) usesWorkerPane() bool { return false }
-
 type EngineDriver interface {
 	Caps() Capabilities
 	Events() <-chan EngineEvent

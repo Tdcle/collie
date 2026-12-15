@@ -37,6 +37,14 @@ type nodePaneContext struct {
 	Panes           []nodePaneContext `json:"panes,omitempty"`
 }
 
+func canonicalSessionKind(kind string) string {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	if canon, ok := kinds[k]; ok {
+		return canon
+	}
+	return k
+}
+
 func sessionExcludeKey(kind, session string) string {
 	kind = canonicalSessionKind(kind)
 	session = strings.TrimSpace(session)
