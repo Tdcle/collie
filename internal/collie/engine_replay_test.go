@@ -11,8 +11,8 @@ import (
 )
 
 func TestReplayDriverBoundaries(t *testing.T) {
-	cx, agy, pi := NewCodexAppServerDriver(""), NewAgyAcpDriver(""), NewPiRpcDriver("")
-	for name, d := range map[string]*stdioEngine{"codex": cx.stdioEngine, "agy": agy.stdioEngine, "pi": pi.stdioEngine} {
+	cx, agy := NewCodexAppServerDriver(""), NewAgyAcpDriver("")
+	for name, d := range map[string]*stdioEngine{"codex": cx.stdioEngine, "agy": agy.stdioEngine} {
 		t.Run(name, func(t *testing.T) {
 			l, w := failureWorker(t)
 			d.session = w.engineRef()
@@ -31,7 +31,7 @@ func TestReplayDriverBoundaries(t *testing.T) {
 			defer db.Close()
 			s := Server{receipts: db}
 			m := EngineManager{journal: db}
-			h := &EngineHandle{identity: d.session, driver: map[string]EngineDriver{"codex": cx, "agy": agy, "pi": pi}[name], ring: make([]EngineRecord, 512), done: make(chan struct{})}
+			h := &EngineHandle{identity: d.session, driver: map[string]EngineDriver{"codex": cx, "agy": agy}[name], ring: make([]EngineRecord, 512), done: make(chan struct{})}
 			for e := range d.events {
 				m.publish(h, e)
 			}
@@ -85,7 +85,7 @@ func TestReplayDriverBoundaries(t *testing.T) {
 	}
 }
 func TestUnknownStopAndEOF(t *testing.T) {
-	for _, kind := range []string{"codex", "agy", "pi"} {
+	for _, kind := range []string{"codex", "agy"} {
 		t.Run(kind, func(t *testing.T) {
 			l, w := failureWorker(t)
 			v := TurnCompleted{EventHeader: EventHeader{TurnRef{w.engineRef(), "turn"}, 1}, Status: "unexpected", FinalText: "partial"}
@@ -104,18 +104,6 @@ func TestUnknownStopAndEOF(t *testing.T) {
 				d.turn = &engineTurn{id: "turn", cancel: func() {}}
 				d.finishPrompt(rpcReply{data: json.RawMessage(`{"stopReason":"unknown"}`)})
 				v = (<-d.events).(TurnCompleted)
-			case "pi":
-				d := NewPiRpcDriver("")
-				d.session = w.engineRef()
-				d.turn = &engineTurn{id: "turn", cancel: func() {}}
-				d.reason = "length"
-				if err := d.onFrame(rpcFrame{Method: "agent_settled", Params: json.RawMessage("{}")}); err != nil {
-					t.Fatal(err)
-				}
-				v = (<-d.events).(TurnCompleted)
-				if v.Status != "unconfirmed" || !strings.Contains(string(v.Error), "length") {
-					t.Fatal(v)
-				}
 			}
 			p := failurePage(t, w, 2, "transport_closed", "done")
 			p.Records = append([]EngineRecord{{1, ledgerOK[[]byte](t)(MarshalEngineEvent(v))}}, p.Records...)

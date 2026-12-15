@@ -63,7 +63,6 @@ type rpcReply struct {
 }
 
 type engineRPC struct {
-	pi                  bool
 	out                 io.Writer
 	diag                *engineStderr
 	waitExit            func(time.Duration) error
@@ -136,9 +135,7 @@ func (r *engineRPC) readLoop(input io.Reader, handle func(rpcFrame) error) error
 				return errors.New("invalid engine RPC UTF-8")
 			}
 			var decodeErr error
-			if r.pi {
-				m, decodeErr = decodePiFrame(line)
-			} else if json.Unmarshal(line, &m) != nil {
+			if json.Unmarshal(line, &m) != nil {
 				decodeErr = errors.New("invalid engine RPC JSON")
 			}
 			if decodeErr != nil {
@@ -202,13 +199,7 @@ func (r *engineRPC) writeLoop() {
 				continue
 			}
 			w.frame.Version = "2.0"
-			var data []byte
-			var err error
-			if r.pi {
-				data, err = encodePiFrame(w.frame)
-			} else {
-				data, err = json.Marshal(w.frame)
-			}
+			data, err := json.Marshal(w.frame)
 			if err == nil && len(data)+1 > engineRPCLineLimit {
 				err = errors.New("outgoing engine frame exceeds size limit")
 			}

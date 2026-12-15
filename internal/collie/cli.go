@@ -333,7 +333,7 @@ func cliSpawn(args []string) error {
 	fs.String("project-id", "", "pin project, machine and working directory")
 	fs.String("profile-version", "", "require this role profile revision")
 	fs.String("role", "", "worker role profile (see collie list)")
-	fs.String("kind", "", "claude | codex | antigravity | pi (default from settings)")
+	fs.String("kind", "", "claude | codex | antigravity (default from settings)")
 	cwd := fs.String("cwd", "", "working directory (default from settings)")
 	thread := fs.String("thread", mainThread, "thread this work belongs to")
 	name := fs.String("name", "", "worker name (default kind-N)")

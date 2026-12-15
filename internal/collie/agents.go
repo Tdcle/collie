@@ -13,9 +13,9 @@ import (
 // Starting an agent checks again where it runs, so a stale list only greys
 // out the wrong choices in the UI, it never starts a pane for nothing.
 
-var agentKinds = []string{"claude", "codex", "agy", "pi"}
+var agentKinds = []string{"claude", "codex", "agy"}
 
-var agentNames = map[string]string{"claude": "Claude Code", "codex": "Codex", "agy": "Antigravity", "pi": "Pi"}
+var agentNames = map[string]string{"claude": "Claude Code", "codex": "Codex", "agy": "Antigravity"}
 
 func detectAgents(home string) []string {
 	out := []string{}
@@ -85,7 +85,7 @@ func localAgents(home string, wait bool) []string {
 	return c.list
 }
 
-// agentMissing says why kind (claude, codex, agy, pi) can't start on
+// agentMissing says why kind (claude, codex, agy) can't start on
 // machine, or nil. A list that isn't known yet lets it try.
 func (s *Server) agentMissing(machine, kind string) error {
 	name := agentNames[kind]

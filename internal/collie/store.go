@@ -214,8 +214,8 @@ func normalizeRoles(roles []RoleProfile) error {
 		}
 		names[r.Name] = true
 		r.Kind = kinds[strings.TrimSpace(r.Kind)]
-		if r.Kind != "codex" && r.Kind != "agy" && r.Kind != "pi" {
-			return fmt.Errorf("role %q: kind must be codex, agy or pi", r.Name)
+		if r.Kind != "codex" && r.Kind != "agy" {
+			return fmt.Errorf("role %q: kind must be codex or agy", r.Name)
 		}
 		r.Machine = strings.TrimSpace(r.Machine)
 		if r.Machine != "" && !receiptID.MatchString(r.Machine) {

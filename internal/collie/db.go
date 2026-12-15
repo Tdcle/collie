@@ -365,7 +365,8 @@ func loadState(db *sql.DB, home string) (*State, error) {
 	// so older fields (including "pane") survive the repair.
 	_, err = db.Exec(`UPDATE workers SET data = json_set(data, '$.ended', json('true'), '$.status', 'gone')
 		WHERE COALESCE(json_extract(data,'$.ended'), 0) = 0
-		  AND COALESCE(json_extract(data,'$.driver'), '') IN ('', 'legacy')
+		  AND (COALESCE(json_extract(data,'$.driver'), '') IN ('', 'legacy', 'rpc')
+		       OR COALESCE(json_extract(data,'$.kind'), '') = 'pi')
 		  AND COALESCE(json_extract(data,'$.kind'), '') <> 'claude'`)
 	if err != nil {
 		return nil, err

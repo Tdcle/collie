@@ -137,9 +137,6 @@ func agentTitleTokens(workerKind string) []string {
 		add("claude")
 	case "codex":
 		add("codex")
-	case "pi":
-		add("pi")
-		add("π")
 	default:
 		add(canon)
 	}

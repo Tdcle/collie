@@ -15,13 +15,11 @@ import (
 const engineCloseGrace = 2 * time.Second
 
 type engineProcess struct {
-	stdin, stdout       *os.File
-	terminate           func()
-	kill                func()
-	closeStdinAfterTerm bool
-	done                chan struct{}
-	waitErr             error // published by done
-	diagnostics         engineStderr
+	stdin, stdout *os.File
+	kill          func()
+	done          chan struct{}
+	waitErr       error // published by done
+	diagnostics   engineStderr
 }
 
 // Use our own pipes. Cmd.Wait may run as soon as the leader exits without
@@ -46,16 +44,12 @@ func startEngineProcess(cmd *exec.Cmd) (*engineProcess, error) {
 	}
 	defer childErr.Close()
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = childIn, childOut, childErr
-	term, kill, err := startEngineTree(cmd)
+	_, kill, err := startEngineTree(cmd)
 	if err != nil {
 		stdin.Close()
 		stdout.Close()
 		stderr.Close()
 		return nil, err
-	}
-	var termOnce func()
-	if term != nil {
-		termOnce = sync.OnceFunc(term)
 	}
 	pid := 0
 	if cmd.Process != nil {
@@ -65,7 +59,7 @@ func startEngineProcess(cmd *exec.Cmd) (*engineProcess, error) {
 	if ledger != nil && pid > 0 {
 		ledger.Record(pid, cmd.Path)
 	}
-	p := &engineProcess{stdin: stdin, stdout: stdout, terminate: termOnce, kill: sync.OnceFunc(kill), done: make(chan struct{})}
+	p := &engineProcess{stdin: stdin, stdout: stdout, kill: sync.OnceFunc(kill), done: make(chan struct{})}
 	stderrDone := make(chan struct{})
 	go func() {
 		defer close(stderrDone)
@@ -84,21 +78,11 @@ func startEngineProcess(cmd *exec.Cmd) (*engineProcess, error) {
 	return p, nil
 }
 
-// stop closes stdin first by default, or sends SIGTERM before closing stdin
-// when closeStdinAfterTerm is enabled (used by Pi so cleanup handlers run).
+// stop closes stdin and waits for exit, escalating to kill after grace period.
 // A blocked pipe write must not prevent escalation.
 func (p *engineProcess) stop() {
 	timer := time.AfterFunc(engineCloseGrace, p.kill)
 	defer timer.Stop()
-	if p.closeStdinAfterTerm && p.terminate != nil {
-		p.terminate()
-		select {
-		case <-p.done:
-			_ = p.stdin.Close()
-			return
-		case <-time.After(150 * time.Millisecond):
-		}
-	}
 	_ = p.stdin.Close()
 	<-p.done
 }

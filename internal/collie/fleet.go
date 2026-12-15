@@ -19,7 +19,7 @@ type Machine struct {
 	OS   string `json:"os,omitempty"`
 	// Version of collie it runs; "" for nodes from before v0.2.5.
 	Version string `json:"version,omitempty"`
-	// Agents it has installed (codex, agy, pi, claude); nil when not known.
+	// Agents it has installed (codex, agy, claude); nil when not known.
 	Agents []string  `json:"agents"`
 	Home   string    `json:"home,omitempty"`
 	Bin    string    `json:"-"`

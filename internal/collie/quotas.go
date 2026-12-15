@@ -10,7 +10,6 @@ import (
 	"math"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -113,10 +112,8 @@ func agentStatusRank(st string) int {
 }
 
 var agentDisplayOrder = map[string]int{
-	"codex":  0,
-	"claude": 1,
-	"agy":    2,
-	"pi":     3,
+	"codex": 0,
+	"agy":   1,
 }
 
 // nodeQuota serves GET /api/quota on a node (or local machine).
@@ -140,8 +137,6 @@ func quotaAgentTimeout(kind string) time.Duration {
 		return 40 * time.Second
 	case "codex":
 		return 35 * time.Second
-	case "claude":
-		return 15 * time.Second
 	default:
 		return 15 * time.Second
 	}
@@ -242,8 +237,6 @@ func (s *Server) localMachineQuota(parent context.Context, fresh bool) MachineQu
 			switch k {
 			case "codex":
 				q = s.collectCodexQuota(ctx)
-			case "claude":
-				q = s.collectClaudeQuota(ctx)
 			case "agy":
 				q = s.collectAgyQuota(ctx)
 			default:
@@ -647,13 +640,6 @@ func quotaSummaryBuckets(a AgentQuota) map[string]string {
 			default:
 				add(strings.ToLower(firstNonEmpty(b.Model, group)), b)
 			}
-		case "claude":
-			family, specific := strings.CutPrefix(b.ID, "seven_day_")
-			if specific {
-				add(family, b)
-			} else {
-				add("*", b)
-			}
 		case "codex":
 			pool := strings.TrimSuffix(strings.TrimSuffix(b.ID, "-primary"), "-secondary")
 			switch {
@@ -664,12 +650,6 @@ func quotaSummaryBuckets(a AgentQuota) map[string]string {
 			case pool == "codex_spark":
 				add("spark", b)
 			}
-		}
-	}
-	// Claude's account-wide windows apply alongside its per-family windows.
-	if shared, ok := best["*"]; ok && a.Kind == "claude" {
-		for family := range best {
-			add(family, shared)
 		}
 	}
 	ids := make(map[string]string, len(best))
@@ -828,7 +808,7 @@ func (sp *Super) checkQuotaAlerts(parent context.Context) {
 		}
 		mName := firstNonEmpty(m.Name, m.ID)
 		for _, a := range m.Agents {
-			agLabel := map[string]string{"codex": "Codex", "claude": "Claude Code", "agy": "Antigravity"}[a.Kind]
+			agLabel := map[string]string{"codex": "Codex", "agy": "Antigravity"}[a.Kind]
 			if agLabel == "" {
 				agLabel = a.Kind
 			}
@@ -1402,372 +1382,7 @@ func readLatestCodexRolloutRateLimits(codexHome string) (codexRateSnapshot, time
 	return codexRateSnapshot{}, time.Time{}, false
 }
 
-// ---------------------------------------------------------------- 2. Claude Code Quota
-
-func (s *Server) collectClaudeQuota(ctx context.Context) AgentQuota {
-	q := AgentQuota{Kind: "claude", Provider: "Anthropic", UpdatedAt: time.Now()}
-	cfg := s.readClaudeSettings()
-
-	baseURL := strings.TrimSpace(cfg.env("ANTHROPIC_BASE_URL"))
-	authTok := strings.TrimSpace(cfg.env("ANTHROPIC_AUTH_TOKEN"))
-	apiKey := strings.TrimSpace(cfg.env("ANTHROPIC_API_KEY"))
-	cfgModel := strings.TrimSpace(cfg.Model)
-	if cfgModel == "" {
-		cfgModel = strings.TrimSpace(cfg.env("ANTHROPIC_MODEL"))
-	}
-	if cfgModel == "" {
-		cfgModel = strings.TrimSpace(cfg.env("ANTHROPIC_DEFAULT_SONNET_MODEL"))
-	}
-
-	// Case A: Custom gateway / API key (e.g. DeepSeek, Moonshot, SiliconFlow, OpenRouter, custom proxy).
-	if baseURL != "" || apiKey != "" {
-		tok := authTok
-		if tok == "" {
-			tok = apiKey
-		}
-		if gq, handled := queryGatewayBalance(ctx, baseURL, tok, cfgModel); handled {
-			return gq
-		}
-		host := "Anthropic API"
-		if baseURL != "" {
-			if u, err := url.Parse(baseURL); err == nil && u.Host != "" {
-				host = u.Host
-			} else {
-				host = baseURL
-			}
-		}
-		q.Status = "api_key"
-		q.Provider = host
-		q.Plan = "API Key"
-		q.Model = cfgModel
-		q.Note = "按量计费接口（无固定配额窗口）"
-		return q
-	}
-
-	// Case B: Official Claude.ai OAuth subscription (Pro / Max / Team).
-	oauthTok, subType := s.readClaudeOAuthToken(ctx, cfg)
-	if oauthTok != "" {
-		if uq, err := fetchAnthropicOAuthUsage(ctx, oauthTok, subType); err == nil {
-			uq.Model = cfgModel
-			return uq
-		} else {
-			q.Status = "error"
-			q.Plan = formatClaudeSub(subType)
-			q.Note = "无法读取 Claude 用量：" + err.Error()
-			return q
-		}
-	}
-
-	q.Status = "unauthed"
-	q.Note = "尚未登录账号或配置 API Key"
-	return q
-}
-
-func queryGatewayBalance(ctx context.Context, baseURL, token, model string) (AgentQuota, bool) {
-	q := AgentQuota{
-		Kind:      "claude",
-		Model:     model,
-		Source:    "live",
-		UpdatedAt: time.Now(),
-	}
-	if token == "" || baseURL == "" {
-		return q, false
-	}
-	u, err := url.Parse(baseURL)
-	if err != nil || u.Host == "" {
-		return q, false
-	}
-	host := strings.ToLower(u.Host)
-	origin := u.Scheme + "://" + u.Host
-
-	switch {
-	case strings.Contains(host, "deepseek.com"):
-		q.Provider = "DeepSeek"
-		q.Plan = "API 余额"
-		reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		req, _ := http.NewRequestWithContext(reqCtx, "GET", origin+"/user/balance", nil)
-		req.Header.Set("Authorization", "Bearer "+token)
-		res, err := http.DefaultClient.Do(req)
-		if err != nil {
-			q.Status = "api_key"
-			q.Note = "DeepSeek 接口（暂无法查询余额）"
-			return q, true
-		}
-		defer res.Body.Close()
-		if res.StatusCode != 200 {
-			q.Status = "api_key"
-			q.Note = fmt.Sprintf("DeepSeek 接口（HTTP %d）", res.StatusCode)
-			return q, true
-		}
-		var body struct {
-			IsAvailable  bool `json:"is_available"`
-			BalanceInfos []struct {
-				Currency     string `json:"currency"`
-				TotalBalance string `json:"total_balance"`
-			} `json:"balance_infos"`
-		}
-		if json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&body) != nil || len(body.BalanceInfos) == 0 {
-			q.Status = "api_key"
-			q.Note = "DeepSeek 按量计费"
-			return q, true
-		}
-		bi := body.BalanceInfos[0]
-		sym := bi.Currency + " "
-		if bi.Currency == "CNY" {
-			sym = "¥ "
-		} else if bi.Currency == "USD" {
-			sym = "$ "
-		}
-		val, _ := strconv.ParseFloat(bi.TotalBalance, 64)
-		avail := body.IsAvailable && val > 0
-		q.Balance = sym + bi.TotalBalance
-		q.BalanceOK = &avail
-		if !avail {
-			q.Status = "exhausted"
-			if val < 0 {
-				q.Note = "账户已欠费，请充值后使用"
-			} else {
-				q.Note = "账户可用余额不足"
-			}
-		} else {
-			q.Status = "balance"
-			if model != "" {
-				q.Note = "默认模型 " + model
-			}
-		}
-		return q, true
-
-	case strings.Contains(host, "moonshot.cn") || strings.Contains(host, "moonshot.ai"):
-		q.Provider = "Moonshot"
-		q.Plan = "API 余额"
-		reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		req, _ := http.NewRequestWithContext(reqCtx, "GET", origin+"/v1/users/me/balance", nil)
-		req.Header.Set("Authorization", "Bearer "+token)
-		res, err := http.DefaultClient.Do(req)
-		if err == nil {
-			defer res.Body.Close()
-			var body struct {
-				Data struct {
-					AvailableBalance float64 `json:"available_balance"`
-				} `json:"data"`
-			}
-			if res.StatusCode == 200 && json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&body) == nil {
-				avail := body.Data.AvailableBalance > 0
-				q.Balance = fmt.Sprintf("¥ %.2f", body.Data.AvailableBalance)
-				q.BalanceOK = &avail
-				if avail {
-					q.Status = "balance"
-				} else {
-					q.Status = "exhausted"
-					q.Note = "账户可用余额不足"
-				}
-				return q, true
-			}
-		}
-		return q, false
-
-	case strings.Contains(host, "siliconflow.cn") || strings.Contains(host, "siliconflow.com"):
-		q.Provider = "SiliconFlow"
-		q.Plan = "API 余额"
-		reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		req, _ := http.NewRequestWithContext(reqCtx, "GET", origin+"/v1/user/info", nil)
-		req.Header.Set("Authorization", "Bearer "+token)
-		res, err := http.DefaultClient.Do(req)
-		if err == nil {
-			defer res.Body.Close()
-			var body struct {
-				Data struct {
-					TotalBalance string `json:"totalBalance"`
-				} `json:"data"`
-			}
-			if res.StatusCode == 200 && json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&body) == nil && body.Data.TotalBalance != "" {
-				val, _ := strconv.ParseFloat(body.Data.TotalBalance, 64)
-				avail := val > 0
-				q.Balance = "¥ " + body.Data.TotalBalance
-				q.BalanceOK = &avail
-				if avail {
-					q.Status = "balance"
-				} else {
-					q.Status = "exhausted"
-				}
-				return q, true
-			}
-		}
-		return q, false
-
-	case strings.Contains(host, "openrouter.ai"):
-		q.Provider = "OpenRouter"
-		q.Plan = "API 余额"
-		reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		req, _ := http.NewRequestWithContext(reqCtx, "GET", "https://openrouter.ai/api/v1/credits", nil)
-		req.Header.Set("Authorization", "Bearer "+token)
-		res, err := http.DefaultClient.Do(req)
-		if err == nil {
-			defer res.Body.Close()
-			var body struct {
-				Data struct {
-					TotalCredits float64 `json:"total_credits"`
-					TotalUsage   float64 `json:"total_usage"`
-				} `json:"data"`
-			}
-			if res.StatusCode == 200 && json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&body) == nil {
-				rem := body.Data.TotalCredits - body.Data.TotalUsage
-				avail := rem > 0
-				q.Balance = fmt.Sprintf("$ %.2f", rem)
-				q.BalanceOK = &avail
-				if avail {
-					q.Status = "balance"
-				} else {
-					q.Status = "exhausted"
-				}
-				return q, true
-			}
-		}
-		return q, false
-	}
-
-	return q, false
-}
-
-func formatClaudeSub(s string) string {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "max", "claude_max":
-		return "Max"
-	case "pro", "claude_pro":
-		return "Pro"
-	case "team", "claude_team":
-		return "Team"
-	case "enterprise":
-		return "Enterprise"
-	default:
-		if s == "" {
-			return "OAuth"
-		}
-		return s
-	}
-}
-
-func (s *Server) readClaudeOAuthToken(ctx context.Context, cfg claudeSettings) (string, string) {
-	if tok := strings.TrimSpace(cfg.env("CLAUDE_CODE_OAUTH_TOKEN")); tok != "" {
-		return tok, ""
-	}
-	parseCreds := func(raw []byte) (string, string) {
-		var doc struct {
-			ClaudeAiOauth *struct {
-				AccessToken      string `json:"accessToken"`
-				SubscriptionType string `json:"subscriptionType"`
-			} `json:"claudeAiOauth"`
-		}
-		if json.Unmarshal(raw, &doc) == nil && doc.ClaudeAiOauth != nil && doc.ClaudeAiOauth.AccessToken != "" {
-			return doc.ClaudeAiOauth.AccessToken, doc.ClaudeAiOauth.SubscriptionType
-		}
-		return "", ""
-	}
-	root := envOr("CLAUDE_CONFIG_DIR", filepath.Join(s.home, ".claude"))
-	for _, fn := range []string{".credentials.json", "credentials.json"} {
-		if b, err := os.ReadFile(filepath.Join(root, fn)); err == nil {
-			if tok, sub := parseCreds(b); tok != "" {
-				return tok, sub
-			}
-		}
-	}
-	if runtime.GOOS == "darwin" {
-		kCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(kCtx, "security", "find-generic-password", "-s", "Claude Code-credentials", "-w")
-		if out, err := cmd.Output(); err == nil {
-			if tok, sub := parseCreds(bytes.TrimSpace(out)); tok != "" {
-				return tok, sub
-			}
-		}
-	}
-	return "", ""
-}
-
-func fetchAnthropicOAuthUsage(ctx context.Context, token, subType string) (AgentQuota, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, "GET", "https://api.anthropic.com/api/oauth/usage", nil)
-	if err != nil {
-		return AgentQuota{}, err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("anthropic-beta", "oauth-2025-04-20")
-	req.Header.Set("User-Agent", "claude-code/2.1.0")
-	req.Header.Set("Accept", "application/json")
-	res, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return AgentQuota{}, err
-	}
-	defer res.Body.Close()
-	if res.StatusCode != 200 {
-		return AgentQuota{}, fmt.Errorf("HTTP %d", res.StatusCode)
-	}
-	type win struct {
-		Utilization *float64 `json:"utilization"`
-		ResetsAt    string   `json:"resets_at"`
-	}
-	var body struct {
-		FiveHour       *win `json:"five_hour"`
-		SevenDay       *win `json:"seven_day"`
-		SevenDaySonnet *win `json:"seven_day_sonnet"`
-		SevenDayOpus   *win `json:"seven_day_opus"`
-		ExtraUsage     *struct {
-			IsEnabled    bool     `json:"is_enabled"`
-			MonthlyLimit *float64 `json:"monthly_limit"`
-			UsedCredits  *float64 `json:"used_credits"`
-			Utilization  *float64 `json:"utilization"`
-		} `json:"extra_usage"`
-	}
-	if err := json.NewDecoder(io.LimitReader(res.Body, 128<<10)).Decode(&body); err != nil {
-		return AgentQuota{}, err
-	}
-	q := AgentQuota{
-		Kind:      "claude",
-		Status:    "ok",
-		Provider:  "Anthropic",
-		Plan:      formatClaudeSub(subType),
-		Source:    "live",
-		UpdatedAt: time.Now(),
-	}
-	exhausted := false
-	add := func(id, label string, mins int, w *win) {
-		if w == nil || w.Utilization == nil {
-			return
-		}
-		used := clampPct(*w.Utilization)
-		rem := clampPct(100 - used)
-		if rem <= 0 && (id == "five_hour" || id == "seven_day") {
-			exhausted = true
-		}
-		q.Buckets = append(q.Buckets, QuotaBucket{
-			ID:           id,
-			Label:        label,
-			RemainingPct: rem,
-			UsedPct:      used,
-			WindowMins:   mins,
-			ResetsAt:     w.ResetsAt,
-		})
-	}
-	add("five_hour", "5 小时窗口", 300, body.FiveHour)
-	add("seven_day", "每周总额度", 10080, body.SevenDay)
-	add("seven_day_sonnet", "Sonnet 每周额度", 10080, body.SevenDaySonnet)
-	add("seven_day_opus", "Opus 每周额度", 10080, body.SevenDayOpus)
-	if body.ExtraUsage != nil && body.ExtraUsage.IsEnabled && body.ExtraUsage.MonthlyLimit != nil && body.ExtraUsage.UsedCredits != nil && *body.ExtraUsage.MonthlyLimit > 0 {
-		remDollar := (*body.ExtraUsage.MonthlyLimit - *body.ExtraUsage.UsedCredits) / 100.0
-		q.Balance = fmt.Sprintf("Extra $%.2f", math.Max(0, remDollar))
-	}
-	if exhausted {
-		q.Status = "exhausted"
-	}
-	return q, nil
-}
-
-// ---------------------------------------------------------------- 3. Antigravity Quota
+// ---------------------------------------------------------------- 2. Antigravity Quota
 
 const agyQuotaSummarySource = "agy_quota_summary"
 

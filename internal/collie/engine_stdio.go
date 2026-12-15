@@ -48,7 +48,7 @@ type stdioEngine struct {
 func newStdioEngine() *stdioEngine {
 	return &stdioEngine{events: make(chan EngineEvent, 130), done: make(chan struct{}), pending: make(map[string]*engineInput)}
 }
-func (d *stdioEngine) start(ctx context.Context, s OpenSpec, cmd *exec.Cmd, pi bool, handle func(rpcFrame) error) (*engineRPC, error) {
+func (d *stdioEngine) start(ctx context.Context, s OpenSpec, cmd *exec.Cmd, handle func(rpcFrame) error) (*engineRPC, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -71,7 +71,6 @@ func (d *stdioEngine) start(ctx context.Context, s OpenSpec, cmd *exec.Cmd, pi b
 		d.mu.Unlock()
 		return nil, err
 	}
-	p.closeStdinAfterTerm = pi
 	r := newEngineRPC(p.stdin)
 	r.diag = &p.diagnostics
 	r.waitExit = func(wait time.Duration) error {
@@ -85,7 +84,6 @@ func (d *stdioEngine) start(ctx context.Context, s OpenSpec, cmd *exec.Cmd, pi b
 	d.openDone = make(chan struct{})
 
 	d.proc, d.rpc, d.stop = p, r, sync.OnceFunc(p.stop)
-	r.pi = pi
 	r.start(p.stdout, handle)
 	go d.monitor(p, r)
 	d.mu.Unlock()

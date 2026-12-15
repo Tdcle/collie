@@ -50,7 +50,6 @@ func (c *nodeHTTPTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		writeJSON(rec, 200, MachineQuota{Agents: []AgentQuota{
 			{Kind: "codex", Status: "ok"},
 			{Kind: "agy", Status: "ok"},
-			{Kind: "pi", Status: "ok"},
 		}})
 		return rec.Result(), nil
 	}
@@ -80,7 +79,6 @@ func newRuntimeFixture(t *testing.T) *runtimeFixture {
 		t.Fatal(err)
 	}
 	hubEM.factories[acpDriver] = func() EngineDriver { return routerDrv }
-	hubEM.factories[piDriver] = func() EngineDriver { return routerDrv }
 	hubEM.journal = hub.receipts
 	hub.engines = hubEM
 	t.Cleanup(hub.closeEngines)
@@ -104,11 +102,10 @@ func newRuntimeFixture(t *testing.T) *runtimeFixture {
 		t.Fatal(err)
 	}
 	em.factories[acpDriver] = func() EngineDriver { return newStubRouterDriver("fixture-worker-session") }
-	em.factories[piDriver] = func() EngineDriver { return newStubRouterDriver("fixture-worker-session") }
 	em.journal = node.receipts
 	node.engines = em
 	t.Cleanup(node.closeEngines)
-	for _, kind := range []string{"codex", "agy", "pi"} {
+	for _, kind := range []string{"codex", "agy"} {
 		old, ok := binCache.Swap(kind, "fixture-"+kind)
 		t.Cleanup(func() {
 			if ok {
@@ -125,8 +122,8 @@ func newRuntimeFixture(t *testing.T) *runtimeFixture {
 		OS:              "windows",
 		Home:            "C:/repo",
 		Online:          true,
-		Agents:          []string{"codex", "agy", "pi"},
-		EngineCaps:      []string{treeCap, identityCap, receiptCap, replayCap, engineCapability, "agy:acp:v1", "pi:rpc:v1"},
+		Agents:          []string{"codex", "agy"},
+		EngineCaps:      []string{treeCap, identityCap, receiptCap, replayCap, engineCapability, "agy:acp:v1"},
 		attemptReceipts: true,
 		client:          &http.Client{Transport: tunnel},
 	}

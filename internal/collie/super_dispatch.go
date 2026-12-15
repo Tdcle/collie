@@ -79,7 +79,7 @@ func (sp *Super) machineCanRun(m *Machine, wantKind string, checkQuota ...bool) 
 		}
 		return true, wantKind
 	}
-	for _, cand := range []string{"codex", "claude", "agy", "pi"} {
+	for _, cand := range []string{"codex", "claude", "agy"} {
 		if m.supportsWorker(cand) && (have == nil || slices.Contains(have, cand)) {
 			if strictQuota && sp.s != nil {
 				if bad, _ := sp.s.isAgentUnusableForDispatch(m.ID, cand); bad {
@@ -103,7 +103,7 @@ func (sp *Super) healthyFallbackKindOn(m *Machine, skipKind string) string {
 		have = localAgents(sp.s.home, false)
 	}
 	skipCanon := kinds[skipKind]
-	for _, cand := range []string{"codex", "claude", "agy", "pi"} {
+	for _, cand := range []string{"codex", "claude", "agy"} {
 		if cand == skipCanon || !m.supportsWorker(cand) || (have != nil && !slices.Contains(have, cand)) {
 			continue
 		}
@@ -282,7 +282,10 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	}
 	if _, ok := kinds[kind]; !ok {
 		sp.mu.Unlock()
-		return nil, nil, fmt.Errorf("unknown kind %q (claude, codex, antigravity, pi)", kind)
+		if kind == "pi" {
+			return nil, nil, fmt.Errorf("engine kind %q is no longer supported (use codex or antigravity)", kind)
+		}
+		return nil, nil, fmt.Errorf("unknown kind %q (claude, codex, antigravity)", kind)
 	}
 	have := m.Agents
 	if m.Local {
@@ -532,11 +535,8 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		ApprovalPolicy: approvalPolicy, Sandbox: sandbox,
 	}
 	var policyErr error
-	switch driver {
-	case acpDriver:
+	if driver == acpDriver {
 		_, policyErr = acpArgs(*w.EngineOpen)
-	case piDriver:
-		_, policyErr = piArgs(*w.EngineOpen)
 	}
 	if policyErr != nil {
 		sp.mu.Unlock()

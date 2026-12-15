@@ -24,13 +24,8 @@ func phaseBCommand(mode, dir string) func(...string) *exec.Cmd {
 	}
 }
 func phaseBDriver(kind, scenario, dir string) EngineDriver {
-	if kind == "agy" {
-		d := NewAgyAcpDriver("")
-		d.command = phaseBCommand("acp-"+scenario, dir)
-		return d
-	}
-	d := NewPiRpcDriver("")
-	d.command = phaseBCommand("pi-"+scenario, dir)
+	d := NewAgyAcpDriver("")
+	d.command = phaseBCommand("acp-"+scenario, dir)
 	return d
 }
 func mockDescendant() error {
@@ -242,11 +237,8 @@ func TestACPUpdateContentVariants(t *testing.T) {
 }
 
 func TestPhaseBOpenAndResume(t *testing.T) {
-	for _, kind := range []string{"agy", "pi"} {
+	for _, kind := range []string{"agy"} {
 		for _, scenario := range []string{"new", "resume", "load"} {
-			if kind == "pi" && scenario == "load" {
-				continue
-			}
 			t.Run(kind+"/"+scenario, func(t *testing.T) {
 				ctx := engineTestContext(t)
 				dir := t.TempDir()
@@ -302,7 +294,7 @@ func TestAgy1530CombinedModelAndSeparateThoughtLevel(t *testing.T) {
 }
 
 func TestPhaseBInputAndInterrupt(t *testing.T) {
-	for _, kind := range []string{"agy", "pi"} {
+	for _, kind := range []string{"agy"} {
 		t.Run(kind, func(t *testing.T) {
 			ctx := engineTestContext(t)
 			dir := t.TempDir()
@@ -328,9 +320,6 @@ func TestPhaseBInputAndInterrupt(t *testing.T) {
 				if i == 1 {
 					e := nextEngineEvent[InputRequest](t, ctx, d)
 					choice, native := "once", "0"
-					if kind == "pi" {
-						choice, native = "blue", strconvQuote("0")
-					}
 					if string(e.NativeID) != native || e.Epoch != 14 {
 						t.Fatal(e)
 					}
@@ -376,7 +365,7 @@ func TestPhaseBInputAndInterrupt(t *testing.T) {
 	}
 }
 func TestPhaseBProcessCrash(t *testing.T) {
-	for _, kind := range []string{"agy", "pi"} {
+	for _, kind := range []string{"agy"} {
 		t.Run(kind, func(t *testing.T) {
 			ctx := engineTestContext(t)
 			dir := t.TempDir()

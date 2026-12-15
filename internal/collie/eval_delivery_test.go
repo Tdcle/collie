@@ -36,7 +36,7 @@ func TestDeliveryMetricsReviewHistoryAndEngines(t *testing.T) {
 		review("redo", i, ReviewRework)
 	}
 	review("redo", 4, ReviewAccepted)
-	start("peer", "pi", "first")
+	start("peer", "agy", "first")
 	start("old", "codex", "")
 	review("old", 1, ReviewRework)
 	review("old", 2, ReviewAccepted)
@@ -56,19 +56,19 @@ func TestDeliveryMetricsReviewHistoryAndEngines(t *testing.T) {
 	assertMetric(t, r, "delivery_review_isolation_count", "ok", 1)
 	assertMetric(t, r, "dream_archive_count", "ok", 1)
 	m := assertMetric(t, r, "delivery_engine_breakdown", "ok", 4)
-	if len(m.Engines) != 3 {
+	if len(m.Engines) != 2 {
 		t.Fatal(m)
 	}
 	for i, e := range m.Engines {
-		tasks := []int{2, 1, 1}[i]
-		if e.Tasks != tasks || e.Engine != []string{"codex", "agy", "pi"}[i] {
+		tasks := []int{2, 2}[i]
+		if e.Tasks != tasks || e.Engine != []string{"codex", "agy"}[i] {
 			t.Fatal(e)
 		}
-		if i == 2 {
-			if e.SuccessPct != nil || e.Timed != 0 {
+		if i == 0 {
+			if e.SuccessPct == nil || *e.SuccessPct != 100 || e.Accepted != 2 || e.TotalSeconds != 4 {
 				t.Fatal(e)
 			}
-		} else if e.SuccessPct == nil || *e.SuccessPct != 100 || e.Accepted != tasks || e.TotalSeconds != 2*float64(tasks) {
+		} else if e.SuccessPct == nil || *e.SuccessPct != 100 || e.Accepted != 1 || e.TotalSeconds != 2 {
 			t.Fatal(e)
 		}
 	}
@@ -152,7 +152,7 @@ func TestEvalOutcomeDenominatorsAndWakeReceipt(t *testing.T) {
 	now := time.Now().Add(-time.Minute).UnixMilli()
 	for _, status := range []string{"failed", "interrupted", "cancelled", "superseded", "completed"} {
 		evalTask(t, sp.ledger, status, time.Now().Add(-time.Hour), time.Second, "confirmed")
-		exec(sp.db.Exec("UPDATE task_attempts SET engine='pi',status=?,ended_at=? WHERE task_id=?", status, now, status))
+		exec(sp.db.Exec("UPDATE task_attempts SET engine='agy',status=?,ended_at=? WHERE task_id=?", status, now, status))
 	}
 	exec(sp.db.Exec("UPDATE tasks SET review_state='submitted' WHERE task_id='completed'"))
 	for i := 1; i <= 20; i++ {
@@ -179,8 +179,8 @@ func TestEvalOutcomeDenominatorsAndWakeReceipt(t *testing.T) {
 	assertMetric(t, r, "awaiting_review", "ok", 1)
 	assertMetric(t, r, "engine_truncations", "warn", 1)
 	assertMetric(t, r, "result_delivery_p95_s", "ok", 19)
-	pi := assertMetric(t, r, "delivery_engine_breakdown", "ok", 5).Engines[2]
-	if pi.Reviewed != 2 || pi.Accepted != 0 || pi.SuccessPct == nil || *pi.SuccessPct != 0 {
-		t.Fatal(pi)
+	agy := assertMetric(t, r, "delivery_engine_breakdown", "ok", 5).Engines[1]
+	if agy.Reviewed != 2 || agy.Accepted != 0 || agy.SuccessPct == nil || *agy.SuccessPct != 0 {
+		t.Fatal(agy)
 	}
 }

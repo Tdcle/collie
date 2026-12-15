@@ -555,12 +555,6 @@ func findBinPlatform(name, home string) string {
 	if name == "agy" {
 		addDir(localApp, "agy", "bin")
 	}
-	if name == "pi" {
-		if piDir := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR")); piDir != "" {
-			addDir(piDir, "bin")
-		}
-		addDir(home, ".pi", "agent", "bin")
-	}
 	addDir(localApp, "Microsoft", "WinGet", "Links")
 	addDir(home, "scoop", "shims")
 	addDir(home, ".cargo", "bin")

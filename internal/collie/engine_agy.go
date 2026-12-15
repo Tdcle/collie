@@ -234,7 +234,7 @@ func (d *AgyAcpDriver) Open(ctx context.Context, s OpenSpec) (SessionRef, error)
 	}
 	cmd := d.command(args...)
 	cmd.Dir = cwd
-	r, err := d.start(ctx, s, cmd, false, d.onFrame)
+	r, err := d.start(ctx, s, cmd, d.onFrame)
 	if err != nil {
 		return SessionRef{}, err
 	}

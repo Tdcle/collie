@@ -18,8 +18,6 @@ func engineSessionPrefix(driver string) string {
 	switch driver {
 	case acpDriver:
 		return "ag-cli-"
-	case piDriver:
-		return "pi-cli-"
 	default:
 		return "cx-"
 	}
@@ -27,7 +25,7 @@ func engineSessionPrefix(driver string) string {
 
 func nativeResumeTarget(target string) (kind, session, machine string) {
 	local, m := split(target)
-	for _, kind := range []string{"codex", "agy", "pi"} {
+	for _, kind := range []string{"codex", "agy"} {
 		if id, ok := strings.CutPrefix(local, engineSessionPrefix(engineDriverName(kind))); ok && len(id) == 36 && uuidRe.MatchString(id) {
 			return kind, id, m
 		}
@@ -37,7 +35,7 @@ func nativeResumeTarget(target string) (kind, session, machine string) {
 
 // A native conversation has an existing sidebar identity, even with no pane.
 func (s *Server) engineWorker(id string) (Worker, bool) {
-	if s.sup == nil || !(strings.HasPrefix(id, "cx-") || strings.HasPrefix(id, "ag-cli-") || strings.HasPrefix(id, "pi-cli-")) {
+	if s.sup == nil || !(strings.HasPrefix(id, "cx-") || strings.HasPrefix(id, "ag-cli-")) {
 		return Worker{}, false
 	}
 	sp := s.sup

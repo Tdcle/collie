@@ -1,10 +1,7 @@
 package collie
 
 import (
-	"context"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -198,11 +195,6 @@ func TestModelQuotaSummary(t *testing.T) {
 			{ID: "codex-primary", RemainingPct: 88},
 			{ID: "codex_spark-primary", Model: "gpt-5.3-codex-spark", RemainingPct: 0},
 		}, map[string]string{"gpt-6.2-astra": "codex-primary", "gpt-5.3-codex-spark": "codex_spark-primary"}},
-		{"claude", []QuotaBucket{
-			{ID: "five_hour", RemainingPct: 60},
-			{ID: "seven_day_sonnet", RemainingPct: 22},
-			{ID: "seven_day_opus", RemainingPct: 95},
-		}, map[string]string{"claude-opus": "five_hour", "claude-sonnet-4": "seven_day_sonnet", "": "five_hour"}},
 	} {
 		a := AgentQuota{Kind: tc.kind, Buckets: tc.buckets}
 		for model, want := range tc.models {
@@ -217,7 +209,7 @@ func TestModelQuotaSummary(t *testing.T) {
 	}
 }
 
-func TestParseAgyQuotaAndGatewayBalance(t *testing.T) {
+func TestParseAgyLegacyQuota(t *testing.T) {
 	agyRaw := json.RawMessage(`{
 		"userStatus": {
 			"userTier": {"name": "Google AI Pro"},
@@ -244,24 +236,6 @@ func TestParseAgyQuotaAndGatewayBalance(t *testing.T) {
 	if aq.Buckets[1].Label != "Gemini" || aq.Buckets[1].RemainingPct != 94 || aq.Buckets[1].ResetsAt != "2026-11-23T13:00:00Z" {
 		t.Fatalf("expected lowest reported Gemini quota and matching reset, got %+v", aq.Buckets[1])
 	}
-
-	// Simulate DeepSeek balance endpoint returning negative balance
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/user/balance" {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"is_available":false,"balance_infos":[{"currency":"CNY","total_balance":"-2.17"}]}`))
-	}))
-	defer srv.Close()
-
-	// Point host check via query param won't match deepseek.com on 127.0.0.1, so verify helper via custom URL rewrite:
-	_ = srv
-	_, handled := queryGatewayBalance(context.Background(), "https://example.invalid/v1", "sk-test", "claude-sonnet")
-	if handled {
-		t.Fatal("expected unknown host to fall through to generic api_key")
-	}
 }
 
 func TestQuotaAgentTimeoutLayering(t *testing.T) {
@@ -271,8 +245,8 @@ func TestQuotaAgentTimeoutLayering(t *testing.T) {
 	if got := quotaAgentTimeout("codex"); got != 35*time.Second {
 		t.Fatalf("codex timeout = %v, want 35s", got)
 	}
-	if got := quotaAgentTimeout("claude"); got != 15*time.Second {
-		t.Fatalf("claude timeout = %v, want 15s", got)
+	if got := quotaAgentTimeout("other"); got != 15*time.Second {
+		t.Fatalf("default timeout = %v, want 15s", got)
 	}
 }
 

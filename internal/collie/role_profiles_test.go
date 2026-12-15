@@ -29,7 +29,7 @@ func TestChatRoleMentions(t *testing.T) {
 	}
 	roles := []RoleProfile{
 		{Name: "前端", Kind: "agy", Machine: "wlc", Model: "example-model", Effort: "high", Note: "页面开发"},
-		{Name: "后端", Kind: "codex"}, {Name: "前端验收", Kind: "pi"}, {Name: "front", Kind: "agy"},
+		{Name: "后端", Kind: "codex"}, {Name: "前端验收", Kind: "codex"}, {Name: "front", Kind: "agy"},
 	}
 	f.post(t, "settings", map[string]any{"settings": map[string]any{"roles": roles}}, 200)
 	const front = `- --role "前端" kind=agy model=example-model effort=high machine=wlc note="页面开发"`
@@ -40,7 +40,7 @@ func TestChatRoleMentions(t *testing.T) {
 	}{
 		{"让@前端把UI改一下", front},
 		{"@后端 @前端 @后端 一起看一下", back + "\n" + front},
-		{"让@前端验收看一下", `- --role "前端验收" kind=pi machine=auto`},
+		{"让@前端验收看一下", `- --role "前端验收" kind=codex machine=auto`},
 		{"请@front看一下", english},
 		{"user@front.com 7@front", ""},
 		{"@frontend @Front @未知", ""},
@@ -152,7 +152,7 @@ func TestRoleSettingsAPI(t *testing.T) {
 	}
 
 	before := f.sp.settings()
-	want := []RoleProfile{{Name: "前端", Note: "页面开发", Machine: "wlc", Kind: "agy", Model: "example-model", Effort: "high"}, {Name: "独立验收", Kind: "pi"}}
+	want := []RoleProfile{{Name: "前端", Note: "页面开发", Machine: "wlc", Kind: "agy", Model: "example-model", Effort: "high"}, {Name: "独立验收", Kind: "codex"}}
 	input := slices.Clone(want)
 	input[0].Name, input[0].Kind = " 前端 ", "antigravity"
 	body := func(roles []RoleProfile) map[string]any {
@@ -167,12 +167,13 @@ func TestRoleSettingsAPI(t *testing.T) {
 		t.Fatal(res)
 	}
 	for _, bad := range [][]RoleProfile{
-		{{Name: " ", Kind: "pi"}},
-		{{Name: "验收", Kind: "pi"}, {Name: " 验收 ", Kind: "codex"}},
+		{{Name: " ", Kind: "codex"}},
+		{{Name: "验收", Kind: "codex"}, {Name: " 验收 ", Kind: "agy"}},
 		{{Name: "验收", Kind: "claude"}},
+		{{Name: "验收", Kind: "pi"}},
 		{{Name: "验收", Kind: ""}},
-		{{Name: "验收", Kind: "pi", Machine: "other"}},
-		{{Name: "验收", Kind: "pi", Model: "invalid model"}},
+		{{Name: "验收", Kind: "codex", Machine: "other"}},
+		{{Name: "验收", Kind: "codex", Model: "invalid model"}},
 	} {
 		req := body(bad)
 		req["policies"] = []Policy{}
@@ -201,7 +202,7 @@ func TestRoleSettingsAPI(t *testing.T) {
 	}()
 	out.Close()
 	list, readErr := os.ReadFile(out.Name())
-	if err != nil || readErr != nil || !strings.Contains(string(list), "roles:\n  \"前端\" kind=agy model=example-model effort=high machine=wlc note=\"页面开发\" --profile-version "+profileVersion(want[0])+"\n  \"独立验收\" kind=pi machine=auto") {
+	if err != nil || readErr != nil || !strings.Contains(string(list), "roles:\n  \"前端\" kind=agy model=example-model effort=high machine=wlc note=\"页面开发\" --profile-version "+profileVersion(want[0])+"\n  \"独立验收\" kind=codex machine=auto") {
 		t.Fatalf("collie list: %v %v\n%s", err, readErr, list)
 	}
 	if _, err := f.sp.db.Exec("CREATE TRIGGER fail_roles BEFORE UPDATE ON kv WHEN NEW.k='settings' BEGIN SELECT RAISE(ABORT,'disk error'); END"); err != nil {

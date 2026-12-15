@@ -472,7 +472,7 @@ type inputParams struct {
 }
 
 func isEngineQuestion(e *InputRequest) bool {
-	if e.Method == codexQuestion || e.Method == acpForm || e.Method == piUI || strings.HasPrefix(e.Method, acpInteractionPrefix) {
+	if e.Method == codexQuestion || e.Method == acpForm || strings.HasPrefix(e.Method, acpInteractionPrefix) {
 		return true
 	}
 	return e.Method == acpPermission && isACPInteractionParams(e.Params)
@@ -486,10 +486,6 @@ func enginePrompt(e *InputRequest) string {
 			return fmt.Sprintf("%s (%s)", p.Message, strings.Join(p.RequestedSchema.Required, ", "))
 		}
 		return firstNonEmpty(firstNonEmpty(p.Question, p.Message), firstNonEmpty(p.ToolCall.Title, "Approve tool call?"))
-	case e.Method == piUI:
-		var ui piDialog
-		json.Unmarshal(e.Params, &ui)
-		return firstNonEmpty(strings.TrimSpace(ui.Title+" "+ui.Message), "Pi requests input")
 	}
 	var p inputParams
 	json.Unmarshal(e.Params, &p)
@@ -538,16 +534,6 @@ func engineOptions(e *InputRequest) []string {
 			}
 		}
 		return append(opts, "decline", "cancel")
-	case e.Method == piUI:
-		var ui piDialog
-		json.Unmarshal(e.Params, &ui)
-		if ui.Method == "confirm" {
-			return []string{"accept", "decline", "cancel"}
-		}
-		if ui.Method == "select" {
-			return ui.Options
-		}
-		return nil
 	}
 	if e.Method == codexApproval {
 		opts := []string{"decline", "cancel"}
@@ -568,28 +554,10 @@ func engineOptions(e *InputRequest) []string {
 }
 func engineChoice(e *InputRequest, choice string) (AnswerSpec, error) {
 	a := AnswerSpec{TurnRef: e.TurnRef, NativeID: e.NativeID}
-	rawChoice := choice
 	choice = strings.TrimSpace(choice)
 	opts := engineOptions(e)
 	if i, err := strconv.Atoi(choice); err == nil && i > 0 && i <= len(opts) && e.Method != acpForm && !contains(opts, choice) {
 		choice = opts[i-1]
-	}
-	if e.Method == piUI {
-		var ui piDialog
-		json.Unmarshal(e.Params, &ui)
-		if ui.Method == "input" || ui.Method == "editor" {
-			choice = rawChoice
-		}
-		if ui.Method == "confirm" || choice == "esc" {
-			a.Decision = choice
-			if choice == "esc" {
-				a.Decision = "cancel"
-			}
-		} else {
-			a.Answers = map[string][]string{"value": {choice}}
-		}
-		_, err := piAnswer(*e, a)
-		return a, err
 	}
 	if e.Method == acpForm {
 		if choice == "decline" || choice == "cancel" {

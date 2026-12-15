@@ -183,10 +183,10 @@ func TestEngineYamuxReconnectReconcilesTruncatedInputs(t *testing.T) {
 		life, stop := context.WithCancel(ctx)
 		done := make(chan error, 1)
 		go func() {
-			done <- nodeSession(life, nodeConfig{Hub: httpHub.URL, Token: "win-fixture"}, "fixture", "test", f.node.home, "collie", handler, engineCapability+" agy:acp:v1 pi:rpc:v1")
+			done <- nodeSession(life, nodeConfig{Hub: httpHub.URL, Token: "win-fixture"}, "fixture", "test", f.node.home, "collie", handler, engineCapability+" agy:acp:v1")
 		}()
 		for {
-			if m, e := relay.fleet.machine("win"); e == nil && contains(m.EngineCaps, engineCapability) && contains(m.EngineCaps, "agy:acp:v1") && contains(m.EngineCaps, "pi:rpc:v1") {
+			if m, e := relay.fleet.machine("win"); e == nil && contains(m.EngineCaps, engineCapability) && contains(m.EngineCaps, "agy:acp:v1") {
 				break
 			}
 			select {
@@ -438,8 +438,8 @@ func TestEngineCompletionOutcomes(t *testing.T) {
 	}
 }
 
-func TestDefaultAgyAndPiWorkerDispatch(t *testing.T) {
-	for _, kind := range []string{"agy", "pi"} {
+func TestDefaultAgyWorkerDispatch(t *testing.T) {
+	for _, kind := range []string{"agy"} {
 		t.Run(kind, func(t *testing.T) {
 			f := engineFixture(t, 128)
 			dir := t.TempDir()
@@ -465,9 +465,6 @@ func TestDefaultAgyAndPiWorkerDispatch(t *testing.T) {
 				t.Fatal(w)
 			}
 			choice := "once"
-			if kind == "pi" {
-				choice = "blue"
-			}
 			f.post(t, "answer", workerAnswer{w.Name, choice, cards[0].ID, 1}, 200)
 			w = waitEngine(t, f, "runner", func(w Worker) bool { return w.FirstTurn == "reported" })
 			assertEngineReport(t, f, w, "result 1", 1)

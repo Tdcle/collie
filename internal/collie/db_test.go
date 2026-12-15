@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -54,6 +55,7 @@ func TestLoadStateRetiresLegacyWorkers(t *testing.T) {
 		{Name: "old-agy", Kind: "agy", Driver: "legacy"},
 		{Name: "old-codex", Kind: "codex", Driver: "legacy"},
 		{Name: "old-pi", Kind: "pi"}, // Older rows omit the driver.
+		{Name: "old-pi-rpc", Kind: "pi", Driver: "rpc"},
 		{Name: "live-claude", Kind: "claude", Driver: "legacy"},
 		{Name: "live-codex", Kind: "codex", Driver: appDriver},
 	}
@@ -84,7 +86,7 @@ func TestLoadStateRetiresLegacyWorkers(t *testing.T) {
 			t.Errorf("%s should remain active: %+v, notebook=%v", name, w, active)
 		}
 	}
-	for _, name := range []string{"old-agy", "old-codex", "old-pi"} {
+	for _, name := range []string{"old-agy", "old-codex", "old-pi", "old-pi-rpc"} {
 		if w := f.sp.st.Workers[name]; w == nil || !w.Ended || w.Status != "gone" || active[name] {
 			t.Errorf("%s should be retired: %+v, notebook=%v", name, w, active)
 		}
@@ -100,6 +102,11 @@ func TestLoadStateRetiresLegacyWorkers(t *testing.T) {
 	var live int
 	if err := f.sp.db.QueryRow(`SELECT count(*) FROM workers WHERE COALESCE(json_extract(data,'$.ended'),0)=0`).Scan(&live); err != nil || live != 2 {
 		t.Fatalf("persisted active workers = %d, want 2 (err=%v)", live, err)
+	}
+	// Attempting to spawn a retired pi worker must return a clear unsupported error.
+	res := f.post(t, "spawn", map[string]string{"name": "try-pi", "kind": "pi", "machine": "win", "task": "test"}, 400)
+	if msg, _ := res["error"].(string); !strings.Contains(msg, "no longer supported") {
+		t.Fatalf("expected unsupported error for pi spawn, got: %v", res)
 	}
 }
 

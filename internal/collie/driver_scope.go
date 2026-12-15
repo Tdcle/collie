@@ -39,8 +39,6 @@ func (s *Server) scopeFor(kind string) driverScope {
 		root := envOr("CLAUDE_CONFIG_DIR", filepath.Join(s.home, ".claude"))
 		files = []string{filepath.Join(root, ".credentials.json"), filepath.Join(root, "settings.json")}
 		env = []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"}
-	case "pi":
-		files = []string{filepath.Join(piAgentDir(s.home), "auth.json")}
 	case "agy":
 		cliDir := filepath.Join(s.home, ".gemini", "antigravity-cli")
 		files = []string{

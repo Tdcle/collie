@@ -19,7 +19,6 @@ import (
 
 const appDriver = "app-server"
 const acpDriver = "acp"
-const piDriver = "rpc"
 const engineCapability = "codex:app-server:v1"
 const enginePath = "/api/node/engine/"
 const engineOpSchema = `CREATE TABLE IF NOT EXISTS engine_ops (
@@ -46,7 +45,6 @@ func (s *Server) initEngines() {
 		panic(err)
 	}
 	m.factories[acpDriver] = func() EngineDriver { return NewAgyAcpDriver(findBin("agy", s.home)) }
-	m.factories[piDriver] = func() EngineDriver { return NewPiRpcDriver(findBin("pi", s.home)) }
 	m.journal = s.receipts
 	s.engines = m
 	_ = expireReplay(s.receipts, time.Now())
@@ -72,8 +70,6 @@ func engineDriverName(kind string) string {
 		return appDriver
 	case "agy":
 		return acpDriver
-	case "pi":
-		return piDriver
 	}
 	return ""
 }
@@ -81,7 +77,7 @@ func (s *Server) engineCapabilities() []string {
 	caps := []string{treeCap, identityCap}
 	if s.engines != nil {
 		caps = append(caps, receiptCap, batchCap, replayCap)
-		for _, kind := range []string{"codex", "agy", "pi"} {
+		for _, kind := range []string{"codex", "agy"} {
 			if findBin(kind, s.home) != "" {
 				caps = append(caps, kind+":"+engineDriverName(kind)+":v1")
 			}
@@ -177,7 +173,7 @@ func (s *Server) engineOp(ctx context.Context, op string, q url.Values, body jso
 	if op == "open" {
 		var spec OpenSpec
 		if err = json.Unmarshal(body, &spec); err == nil && spec.Identity != nil {
-			kind := map[string]string{appDriver: "codex", acpDriver: "agy", piDriver: "pi"}[spec.Driver]
+			kind := map[string]string{appDriver: "codex", acpDriver: "agy"}[spec.Driver]
 			var actualModel, actualEffort string
 			actualModel, actualEffort, err = s.resolveDispatch(ctx, spec.Identity, spec.Cwd, kind, spec.Model, spec.Effort)
 			if err == nil {

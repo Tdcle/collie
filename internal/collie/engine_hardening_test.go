@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -199,37 +198,6 @@ func TestEngineRPCNonJSONToleranceAndEOFExitWait(t *testing.T) {
 	err3 := r3.readLoop(strings.NewReader(""), func(rpcFrame) error { return nil })
 	if !errors.Is(err3, io.EOF) || !strings.Contains(err3.Error(), "exit status 137") {
 		t.Fatalf("expected wrapped EOF with exit status 137, got %v", err3)
-	}
-}
-
-func TestEngineProcessCloseStdinAfterTerm(t *testing.T) {
-	rPipe, wPipe, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rPipe.Close()
-
-	done := make(chan struct{})
-	var events []string
-	p := &engineProcess{
-		stdin:               wPipe,
-		closeStdinAfterTerm: true,
-		done:                done,
-		terminate: func() {
-			events = append(events, "term")
-			close(done)
-		},
-		kill: func() {
-			events = append(events, "kill")
-		},
-	}
-	p.stop()
-	if len(events) != 1 || events[0] != "term" {
-		t.Fatalf("expected terminate called first without kill, got %v", events)
-	}
-	// Stdin must be closed after stop returns.
-	if _, err := wPipe.Write([]byte("x")); err == nil {
-		t.Fatal("expected stdin to be closed")
 	}
 }
 

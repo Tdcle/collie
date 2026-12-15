@@ -35,9 +35,6 @@ func mockEngine(mode string) error {
 	if strings.HasPrefix(mode, "acp-") {
 		return mockACP(mode)
 	}
-	if strings.HasPrefix(mode, "pi-") {
-		return mockPi(mode)
-	}
 	dir := os.Getenv("COLLIE_TEST_ENGINE_DIR")
 	if mode == "descendant" {
 		listener, err := net.Listen("tcp", "127.0.0.1:0")

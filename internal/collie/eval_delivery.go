@@ -76,7 +76,7 @@ func (r *evalReport) engineMetrics(ctx context.Context, tx *sql.Tx, since, now i
  WHEN r.status='completed' THEN (SELECT e.payload_json->>'decision' FROM task_events e
  WHERE e.task_id=r.task_id AND e.attempt_id=r.attempt_id AND e.kind IN ('reviewed','report_result') AND NOT e.audit_only AND e.created_at<=?2
  ORDER BY e.created_at DESC,e.rowid DESC LIMIT 1) END AS outcome
- FROM ranked r WHERE recent=1 AND model_engine IN ('codex','agy','pi')
+ FROM ranked r WHERE recent=1 AND model_engine IN ('codex','agy')
  ) SELECT model_engine,count(*),count(outcome),count(*) FILTER(WHERE outcome='accepted'),
  count(duration),coalesce(sum(duration),0)/1000.0 FROM outcomes GROUP BY model_engine`, since, now)
 	if err != nil {
@@ -102,7 +102,7 @@ func (r *evalReport) engineMetrics(ctx context.Context, tx *sql.Tx, since, now i
 	}
 	var parts []string
 	var engines []engineDelivery
-	for _, name := range []string{"Codex", "Agy", "Pi"} {
+	for _, name := range []string{"Codex", "Agy"} {
 		e := stats[strings.ToLower(name)]
 		e.Engine = strings.ToLower(name)
 		engines = append(engines, e)

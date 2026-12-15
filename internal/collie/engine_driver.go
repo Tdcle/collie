@@ -8,7 +8,9 @@ import (
 )
 
 // An empty driver is the legacy default on older worker rows.
-func structuredDriver(driver string) bool { return driver != "" && driver != "legacy" }
+func structuredDriver(driver string) bool {
+	return driver != "" && driver != "legacy" && driver != "rpc"
+}
 
 func (w *Worker) usesWorkerPane() bool { return false }
 

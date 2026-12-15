@@ -193,7 +193,7 @@ func codexOpenParams(s OpenSpec) (string, map[string]any) {
 }
 
 func (d *CodexAppServerDriver) Open(ctx context.Context, s OpenSpec) (SessionRef, error) {
-	r, err := d.start(ctx, s, d.command(), false, d.onFrame)
+	r, err := d.start(ctx, s, d.command(), d.onFrame)
 	if err != nil {
 		return SessionRef{}, err
 	}

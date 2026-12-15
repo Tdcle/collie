@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -254,7 +253,6 @@ func TestFieldLevelCredentialRedactionAndFailureTaxonomy(t *testing.T) {
 func TestEngineFailureToRouter(t *testing.T) {
 	for _, tc := range []struct{ kind, mode, needle string }{
 		{"codex", "completion-routing", "workspace routing discovery failed"},
-		{"pi", "timeout", "UND_ERR_CONNECT_TIMEOUT"},
 		{"agy", "limit", "ACP stopReason: max_tokens"},
 		{"agy", "crash", "EOF"},
 	} {
@@ -271,25 +269,6 @@ func TestEngineFailureToRouter(t *testing.T) {
 				}
 				return phaseBDriver(tc.kind, tc.mode, dir)
 			}
-			if tc.kind == "pi" {
-				// Commit the real send on the node, lose its reply, then recover
-				// the original ACK only after reading the failed turn.
-				original := f.tunnel.handler
-				drop := true
-				f.tunnel.handler = http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
-					if drop && r.URL.Path == enginePath+"send" {
-						drop = false
-						rec := httptest.NewRecorder()
-						original.ServeHTTP(rec, r)
-						if rec.Code != 200 {
-							t.Errorf("send: %d", rec.Code)
-						}
-						http.Error(out, "lost ACK", 503)
-						return
-					}
-					original.ServeHTTP(out, r)
-				})
-			}
 			f.post(t, "spawn", map[string]string{"name": "runner", "kind": tc.kind, "machine": "win", "thread": "work", "cwd": dir, "task": "fixture"}, 202)
 			w := waitEngine(t, f, "runner", func(w Worker) bool { return w.LastError != "" && (w.Ended || w.FirstTurn == "delivered") })
 			if !strings.Contains(w.LastError, tc.needle) || (!w.Ended && w.Status != "error") || w.LastReport != "" {
@@ -299,12 +278,6 @@ func TestEngineFailureToRouter(t *testing.T) {
 				t.Fatal(w)
 			}
 			checkFailureWake(t, f.sp.ledger, w, "failed", "pending")
-			if tc.kind == "pi" {
-				var audit int
-				if err := f.sp.db.QueryRow(`SELECT audit_only FROM task_events WHERE attempt_id=? AND kind='node_receipt' AND json_extract(payload_json,'$.phase')='deliver'`, w.AttemptID).Scan(&audit); err != nil || audit != 1 {
-					t.Fatal(audit, err)
-				}
-			}
 			if show := f.sp.showEngine(w); !strings.Contains(show, tc.needle) {
 				t.Fatal(show)
 			}
@@ -317,9 +290,6 @@ func TestEngineFailureToRouter(t *testing.T) {
 				wakes++
 				if tr.Source != "worker" || tr.Thread != w.Thread || tr.MemoryTask != w.TaskID || tr.Status != "queued" || tr.OutboxID != engineTerminalKey(w.AttemptID) || !contains(tr.Targets, routerName) || !strings.Contains(tr.Text, tc.needle) {
 					t.Fatal(tr)
-				}
-				if tc.kind == "pi" && !strings.Contains(tr.Text, "tokens=0") {
-					t.Fatal(tr.Text)
 				}
 			}
 			if wakes != 1 {
