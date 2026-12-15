@@ -125,7 +125,7 @@
   const routerModelMachine = (r) => {
     if (r?.machine || r?.alive) return r.machine || "";
     const ms = runnableMachines();
-    const rk = r?.kind === "antigravity" ? "agy" : r?.kind || "claude";
+    const rk = engineKey(r?.kind) || "codex";
     return ms.find((m) => !m.agents || m.agents.includes(rk))?.id || ms[0]?.id || "";
   };
   // Which model Collie itself runs with, next to its status.
@@ -910,7 +910,7 @@
     }
     seenSuperIds = ids;
     if (ids.size) superPrimed = true;
-    $("#router-kind").textContent = KIND_LABEL[r.kind] || r.kind || "claude";
+    $("#router-kind").textContent = KIND_LABEL[r.kind] || r.kind || "codex";
     const whereEl = $("#router-where"), whereSep = $("#router-where-sep");
     const showWhere = r.machine ? machineName(r.machine) : ((state.machines || []).some((m) => !m.local) && !isAgentlessHub((state.machines || [])[0]) ? machineName("") : "");
     if (whereEl && whereSep) {
@@ -1008,7 +1008,7 @@
     if (!allEntries.length) {
       pushChunk("hello", `<div class="hello"><img src="/icon.svg" alt="">
         <h3>一个总控台，调度所有电脑上的 Agent</h3>
-        <p>直接把目标告诉 Collie。它会结合长期记忆理解上下文、拆解子任务，在你的 Mac、Windows 或开发机上并行调度 Claude Code、Codex、Antigravity 与 Pi，只在需要你拍板或验收时汇报。</p>
+        <p>直接把目标告诉 Collie。它会结合长期记忆理解上下文、拆解子任务，在你的 Mac、Windows 或开发机上并行调度 Codex 与 Antigravity，只在需要你拍板或验收时汇报。</p>
         <div class="ideas">
           <button data-idea="看一下最近改动最多的三个项目，各派一个 agent 检查有没有失败的测试，最后给我一句话总结。">并行检查多个仓库的测试与构建状态</button>
           <button data-idea="每天早上 9 点帮我看一下各台电脑上任务的进展，有卡住的就告诉我。">设置工作日常态化巡检与进度汇报</button>
@@ -1694,8 +1694,9 @@
     return { model, effort: levels.includes(effort) ? effort : old?.effort || "" };
   }
   async function modelsFor(kind, machine) {
-    const agy = kind === "agy" || kind === "antigravity";
-    if (agy) kind = "agy";
+    kind = engineKey(kind);
+    if (!ENGINE_KINDS.has(kind)) return { models: [], efforts: [] };
+    const agy = kind === "agy";
     const key = kind + "@" + (machine || "");
     if (!modelInfo[key] || Date.now() >= modelInfo[key].expires) {
       const q = new URLSearchParams({ kind });
@@ -1710,7 +1711,7 @@
     return modelInfo[key].data;
   }
   // Remember last selected model & effort per agent@machine across reloads.
-  const modelMemKey = (kind, machine) => (kind === "antigravity" ? "agy" : kind || "claude") + "@" + (machine || "");
+  const modelMemKey = (kind, machine) => (engineKey(kind) || "codex") + "@" + (machine || "");
   const getSavedModel = (kind, machine) => store.get("lastModel", {})[modelMemKey(kind, machine)] || null;
   const saveLastModel = (kind, machine, model, effort) => {
     const map = { ...(store.get("lastModel", {}) || {}) };
@@ -1738,22 +1739,15 @@
     const showM = ms.length > 1 || (state.machines || []).some((m) => !m.local);
     mWrap.hidden = !showM;
     $(".rp-grid", f)?.classList.toggle("three", !showM);
-    f.router_machine.innerHTML = `<option value="" data-sub="优先选装了对应 agent 的在线电脑" ${!(s.router_machine || "") ? "selected" : ""}>自动选择</option>` +
+    f.router_machine.innerHTML = `<option value="" data-sub="主脑机器和模型仅由你手动切换" ${!(s.router_machine || "") ? "selected" : ""}>Hub（本机）</option>` +
       ms.map((m) => `<option value="${esc(m.id)}" data-os="${osKey(m.os)}" data-sub="${esc(m.local ? "hub" : m.os || "")}" ${m.id === (s.router_machine || "") ? "selected" : ""}>${esc(m.name)}</option>`).join("");
     const fillQuickKinds = () => {
       const selM = f.router_machine.value;
       const have = selM ? ms.find((m) => m.id === selM)?.agents
-        : ms.length ? [...new Set(ms.flatMap((m) => Array.isArray(m.agents) ? m.agents : ["claude", "codex", "agy", "pi"]))] : null;
-      const curK = f.router_kind.dataset.init ? f.router_kind.value : (s.router_kind || "claude");
+        : ms.length ? [...new Set(ms.flatMap((m) => Array.isArray(m.agents) ? m.agents : [...ENGINE_KINDS.keys()]))] : null;
+      const curK = f.router_kind.dataset.init ? f.router_kind.value : (s.router_kind || "codex");
       f.router_kind.dataset.init = "1";
-      f.router_kind.innerHTML = [["claude", "Claude", "claude"], ["codex", "Codex", "codex"], ["antigravity", "Antigravity", "agy"], ["pi", "Pi", "pi"]].map(([k, l, g]) => {
-        const missing = Array.isArray(have) && !have.includes(g);
-        return `<option value="${k}" data-glyph="${g}" ${missing ? 'data-sub="所选电脑未安装"' : ""} ${missing && k !== curK ? "disabled" : ""} ${k === curK ? "selected" : ""}>${l}</option>`;
-      }).join("");
-      if (f.router_kind.selectedOptions[0]?.disabled) {
-        const okOpt = [...f.router_kind.options].find((o) => !o.disabled);
-        if (okOpt) f.router_kind.value = okOpt.value;
-      }
+      f.router_kind.innerHTML = engineOptions(curK, have);
       syncPick(f.router_kind);
     };
     delete f.router_kind.dataset.init;
@@ -1791,6 +1785,7 @@
   $("#router-quick-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const f = e.target, btn = $("#rq-save");
+    if (!ENGINE_KINDS.has(engineKey(f.router_kind.value))) { toast("请先选择可用的主脑引擎", "attn"); return; }
     btn.disabled = true; btn.textContent = "保存中…";
     try {
       const cur = (await api("/api/super/settings")).settings;
@@ -1856,8 +1851,8 @@
     if (!targetDefault || fresh) {
       try {
         const s = (await api("/api/super/settings")).settings;
-        targetDefault = { machine: s.worker_machine || "", kind: s.worker_kind === "antigravity" ? "agy" : s.worker_kind || "claude", model: s.worker_model || "", effort: s.worker_effort || "" };
-      } catch { targetDefault ||= { machine: "", kind: "claude", model: "", effort: "" }; }
+        targetDefault = { machine: s.worker_machine || "", kind: engineKey(s.worker_kind) || "codex", model: s.worker_model || "", effort: s.worker_effort || "" };
+      } catch { targetDefault ||= { machine: "", kind: "codex", model: "", effort: "" }; }
     }
     const autoPill = $("#t-auto-pill"), labelEl = $("#cbar-label"), resetBtn = $("#t-reset");
     const mSel = $("#t-machine"), kSel = $("#t-kind"), modSel = $("#t-model"), effSel = $("#t-effort");
@@ -1895,15 +1890,15 @@
 
     const pickedMObj = mVal ? ms.find((m) => (m.local ? "local" : m.id) === mVal) : null;
     const have = pickedMObj?.agents;
-    let kVal = cur.kind || "";
-    if (kVal && Array.isArray(have) && have.length && !have.includes(kVal)) {
+    let kVal = engineKey(cur.kind);
+    if (kVal && (!ENGINE_KINDS.has(kVal) || (Array.isArray(have) && have.length && !have.includes(kVal)))) {
       kVal = "";
       cur.kind = "";
       cur.model = "";
       cur.effort = "";
     }
     let kHtml = `<option value="" data-short="自动 Agent" data-sub="按项目配置或默认偏好自动选择" ${kVal === "" ? "selected" : ""}>自动选择 Agent</option>`;
-    kHtml += [["codex", "Codex"], ["claude", "Claude"], ["agy", "Antigravity"], ["pi", "Pi"]].map(([k, l]) => {
+    kHtml += [...ENGINE_KINDS].map(([k, l]) => {
       const missing = Array.isArray(have) && !have.includes(k);
       const sub = [missing ? "该电脑未安装" : "", k === targetDefault.kind ? "默认偏好" : ""].filter(Boolean).join(" · ");
       return `<option value="${k}" data-glyph="${k}" data-short="${KIND_LABEL[k]}" ${sub ? `data-sub="${esc(sub)}"` : ""} ${missing ? "disabled" : ""} ${k === kVal ? "selected" : ""}>${l}</option>`;
@@ -2433,7 +2428,6 @@
   });
 
   // ───────────────────────────── @ role mention autocomplete & mirror highlight (main chat composer)
-  const ROLE_MENTION_KIND_LABEL = { codex: "Codex", agy: "Antigravity", antigravity: "Antigravity", pi: "Pi", claude: "Claude" };
   let roleMentionState = { open: false, atIdx: -1, endIdx: -1, query: "", items: [], activeIdx: 0 };
 
   function isASCIIAlphaNum(ch) {
@@ -2540,8 +2534,7 @@
   }
 
   function roleMentionMetaLabel(role) {
-    const k = String(role?.kind || "").trim().toLowerCase();
-    const kindLabel = ROLE_MENTION_KIND_LABEL[k] || (role?.kind ? String(role.kind).trim() : "");
+    const kindLabel = role?.kind ? engineLabel(role.kind) : "";
     const machineLabel = typeof roleMachineLabel === "function"
       ? roleMachineLabel(role?.machine || "")
       : (String(role?.machine || "").trim() || "跟随项目");

@@ -257,7 +257,7 @@
       // Zone 2: Engines breakdown + Nodes health
       const engines = Array.isArray(ch.engines) ? ch.engines : [];
       const engHTML = engines.length ? engines.map((e) => {
-        const name = e.engine === "codex" ? "Codex" : (e.engine === "agy" ? "Antigravity" : "Pi");
+        const name = esc(engineLabel(e.engine));
         const pct = e.success_pct != null ? Math.max(0, Math.min(100, Number(e.success_pct))) : null;
         const cls = pct == null ? "is-nodata" : (pct >= 90 ? "is-ok" : (pct >= 75 ? "is-warn" : "is-err"));
         const rateTxt = pct == null ? "—" : `${pct.toFixed(1)}%`;

@@ -12,10 +12,10 @@ const appJS = '/* Collie — web console + super-agent. No build step, no framew
   + "})();\n";
 
 // Preserve the actual bundle bytes, including CRLF in Windows checkouts.
-function withFixture(source) {
+function withFixture(source, fields = "mdRender, artifactUI, routeReq") {
   const boot = /  boot\(\);\r?\n\}\)\(\);\s*$/;
   assert.match(source, boot, "Missing final boot() call for the browser fixture");
-  return source.replace(boot, "  window.fixture = { mdRender, artifactUI, routeReq };\n$&");
+  return source.replace(boot, `  window.fixture = { ${fields} };\n$&`);
 }
 
 for (const eol of ["\n", "\r\n"]) {
@@ -3266,14 +3266,7 @@ async function runRoleProfilesTests() {
         { id: "gemini-2.5-pro-low", label: "Gemini 2.5 Pro (low)" },
         { id: "gemini-2.5-pro-medium", label: "Gemini 2.5 Pro (medium)" },
         { id: "gemini-2.5-pro-high", label: "Gemini 2.5 Pro (high)" },
-      ],
-    },
-    pi: {
-      default: "pi-fast",
-      default_effort: "",
-      models: [
-        { id: "pi-fast", label: "Pi Fast", efforts: [] },
-        { id: "pi-deep", label: "Pi Deep", efforts: ["low", "high"] },
+        { id: "fixed", label: "Fixed", efforts: [] },
       ],
     },
   };
@@ -3388,8 +3381,8 @@ async function runRoleProfilesTests() {
         json: async () => ({
           ok: true,
           machines: [
-            { id: "", name: "Hub", os: "linux/amd64", home: "/home/ubuntu", local: true, online: true, agents: ["codex", "agy", "pi"] },
-            { id: "wlc", name: "Win", os: "windows", home: "C:\\Users\\26422", local: false, online: true, agents: ["codex", "agy", "pi"] },
+            { id: "", name: "Hub", os: "linux/amd64", home: "/home/ubuntu", local: true, online: true, agents: ["codex", "agy"] },
+            { id: "wlc", name: "Win", os: "windows", home: "C:\\Users\\26422", local: false, online: true, agents: ["codex", "agy"] },
           ],
           agents: [], shells: [], projects: [], sessions: [], hubs: [], results: [], session_meta: {},
         }),
@@ -3403,7 +3396,8 @@ async function runRoleProfilesTests() {
   vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
   vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
   vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
-  vm.runInContext(appJS, ctx, { filename: "web/app.js" });
+  const roleJS = withFixture(appJS, "settingsHTML, modelsFor, engineOptions");
+  vm.runInContext(roleJS, ctx, { filename: "web/app.js" });
   await new Promise((r) => setTimeout(r, 80));
 
   const firePanelClick = async (btnAttrs = {}, dataset = {}) => {
@@ -3430,6 +3424,14 @@ async function runRoleProfilesTests() {
 
   // 11a. Existing role profiles render inside settings page & obsolete watchdog card is removed
   const settingsBodyHtml = getEl("#panel-body").innerHTML;
+  const launcher = fs.readFileSync("web/index.html", "utf8");
+  assert.deepEqual([...launcher.matchAll(/name="kind" value="([^"]+)"/g)].map(m => m[1]), ["codex", "antigravity"]);
+  assert.match(launcher, /name="kind" value="codex" checked/);
+  const optionValues = (html) => [...html.matchAll(/<option value="([^"]*)"/g)].map(m => m[1]);
+  for (const who of ["router", "worker"]) {
+    const opts = settingsBodyHtml.split('name="' + who + '_kind"')[1].split("</select>")[0];
+    assert.deepEqual(optionValues(opts), ["codex", "antigravity"]);
+  }
   assert(!settingsBodyHtml.includes("执行策略与看门狗"), "Settings should not render obsolete 执行策略与看门狗 card");
   assert(!settingsBodyHtml.includes('name="reply_chars"') && !settingsBodyHtml.includes('name="stall_minutes"') && !settingsBodyHtml.includes('name="bypass"') && !settingsBodyHtml.includes('name="paused"'),
     "Settings should not render reply_chars/stall_minutes/bypass/paused controls");
@@ -3491,27 +3493,23 @@ async function runRoleProfilesTests() {
   assert(form.role_effort.innerHTML.includes("high") && !form.role_effort.innerHTML.includes("xhigh"),
     "Effort select should refresh to agy effort levels after switching engine");
 
-  // Switch engine to pi -> default pi-fast has no efforts (disabled), then pick pi-deep -> efforts enable
-  modelFetches.length = 0;
-  form.role_kind.value = "pi";
-  for (const fn of (listeners.get("#role-profile-form:role_kind:change") || [])) fn();
-  await new Promise((r) => setTimeout(r, 40));
-  assert(modelFetches.some((u) => u.includes("kind=pi")), "Switching engine to pi should fetch pi models");
-  assert(form.role_model.innerHTML.includes("pi-fast") && form.role_model.innerHTML.includes("pi-deep"),
-    "Model select should refresh to pi models");
-  assert.equal(form.role_effort.disabled, true, "Effort select should be disabled when pi default model has no effort levels");
-  form.role_model.value = "pi-deep";
-  if (typeof form.role_model.onchange === "function") form.role_model.onchange();
-  assert.equal(form.role_effort.disabled, false, "Selecting pi-deep should re-enable effort select");
-  assert(form.role_effort.innerHTML.includes("high"), "Selecting pi-deep should populate its effort levels");
+  const roleOpts = roleSecHtml.split('name="role_kind"')[1].split("</select>")[0];
+  assert.deepEqual(optionValues(roleOpts), ["codex", "agy"]);
+  form.role_model.value = "fixed";
+  form.role_model.onchange();
+  assert.equal(form.role_effort.disabled, true, "Fixed models disable effort selection");
+  form.role_model.value = "gemini-2.5-pro";
+  form.role_model.onchange();
+  assert.equal(form.role_effort.disabled, false);
+  assert(form.role_effort.innerHTML.includes("high"), "Reasoning models restore their effort levels");
 
   // 11c. Backend 400 validation error displays directly inside inline form
   nextSaveError = 'duplicate role name "前端"';
   form.role_name.value = "前端";
   form.role_note.value = "重复测试";
   form.role_machine.value = "";
-  form.role_kind.value = "pi";
-  form.role_model.value = "pi-deep";
+  form.role_kind.value = "agy";
+  form.role_model.value = "gemini-2.5-pro";
   form.role_effort.value = "high";
   savedPayloads.length = 0;
   await firePanelSubmit(form);
@@ -3524,8 +3522,8 @@ async function runRoleProfilesTests() {
   form.role_name.value = "后端";
   form.role_note.value = "Go 服务与单测";
   form.role_machine.value = "";
-  form.role_kind.value = "pi";
-  form.role_model.value = "pi-deep";
+  form.role_kind.value = "agy";
+  form.role_model.value = "gemini-2.5-pro";
   form.role_effort.value = "high";
   savedPayloads.length = 0;
   await firePanelSubmit(form);
@@ -3534,7 +3532,7 @@ async function runRoleProfilesTests() {
   assert.deepEqual(Object.keys(savedPayloads[0].settings), ["roles"]);
   assert.equal(savedPayloads[0].settings.roles.length, 3);
   assert.deepEqual(savedPayloads[0].settings.roles[2], {
-    name: "后端", note: "Go 服务与单测", machine: "", kind: "pi", model: "pi-deep", effort: "high",
+    name: "后端", note: "Go 服务与单测", machine: "", kind: "agy", model: "gemini-2.5-pro", effort: "high",
   });
   assert(!roleSecHtml.includes('id="role-profile-form"'), "Editor should close after save");
   assert(roleSecHtml.includes("后端") && roleSecHtml.includes("跟随项目") && roleSecHtml.includes("Go 服务与单测"),
@@ -3563,6 +3561,20 @@ async function runRoleProfilesTests() {
   assert.equal(savedPayloads[2].settings.roles.length, 0);
   assert(roleSecHtml.includes("暂无身份卡，新增后可按用途固定引擎、模型与思考强度"),
     "Empty state message should render when all role profiles are deleted");
+
+  // Old or unknown engine IDs stay visible without becoming selectable or triggering model probes.
+  const { settingsHTML, modelsFor, engineOptions } = ctx.fixture;
+  assert.match(engineOptions("agy"), /value="antigravity"[^>]*selected/);
+  for (const kind of ["pi", "claude", "constructor", 'old"><driver>']) {
+    const html = settingsHTML({ settings: { router_kind: kind, worker_kind: "codex", roles: [{ name: "旧身份", kind }] } });
+    const label = kind.startsWith("old") ? "old&quot;&gt;&lt;driver&gt;" : kind;
+    assert(html.includes('disabled selected>' + label + '（不可用）'));
+    assert(html.includes('class="role-spec">' + label + '</span>'));
+    assert(!html.includes("<driver>"));
+    const before = modelFetches.length;
+    await modelsFor(kind, "");
+    assert.equal(modelFetches.length, before);
+  }
 }
 
 await runRoleProfilesTests();
@@ -3618,7 +3630,7 @@ async function runRoleMentionAutocompleteTests() {
   const initialRoles = [
     { name: "前端视觉", note: "前端视觉设计与切图", machine: "wlc", kind: "agy", model: "gemini-2.5-pro", effort: "medium" },
     { name: "前端", note: "负责 UI 与交互实现", machine: "wlc", kind: "codex", model: "gpt-5.4", effort: "high" },
-    { name: "后端", note: "Go 服务与单测", machine: "hub", kind: "pi", model: "pi-deep", effort: "high" },
+    { name: "后端", note: "Go 服务与单测", machine: "hub", kind: "codex", model: "gpt-5.4", effort: "high" },
   ];
 
   const ctx = {
@@ -3696,8 +3708,8 @@ async function runRoleMentionAutocompleteTests() {
         json: async () => ({
           ok: true,
           machines: [
-            { id: "", name: "Hub", os: "linux/amd64", home: "/home/ubuntu", local: true, online: true, agents: ["codex", "agy", "pi"] },
-            { id: "wlc", name: "Win", os: "windows", home: "C:\\Users\\26422", local: false, online: true, agents: ["codex", "agy", "pi"] },
+            { id: "", name: "Hub", os: "linux/amd64", home: "/home/ubuntu", local: true, online: true, agents: ["codex", "agy"] },
+            { id: "wlc", name: "Win", os: "windows", home: "C:\\Users\\26422", local: false, online: true, agents: ["codex", "agy"] },
           ],
           agents: [], shells: [], projects: [], sessions: [], hubs: [], results: [], session_meta: {},
         }),
@@ -3904,7 +3916,7 @@ async function runRoleMentionAutocompleteTests() {
 
 await runRoleMentionAutocompleteTests();
 
-// 13. Sidebar count & list alignment for pane-less structured workers (ACP/Codex/Pi), stopped exclusion,
+// 13. Sidebar count & list alignment for pane-less structured workers (ACP/Codex), stopped exclusion,
 //     stale non-running pane replacement, machine dropdown countFor, and blockedAll deduplication.
 async function runSidebarStructuredWorkerAlignmentTests() {
   const els = new Map();

@@ -16,6 +16,19 @@ import (
 	"testing"
 )
 
+func TestCLISpawnHelpListsSupportedEngines(t *testing.T) {
+	if os.Getenv("COLLIE_TEST_SPAWN_HELP") == "1" {
+		_ = cliSpawn([]string{"-help"}) // flag.ExitOnError exits after printing help
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestCLISpawnHelpListsSupportedEngines$")
+	cmd.Env = append(os.Environ(), "COLLIE_TEST_SPAWN_HELP=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "codex | agy | antigravity (default from settings)") {
+		t.Fatalf("spawn help: %v\n%s", err, out)
+	}
+}
+
 func TestCLIRequestRejectsInvalidJSONBeforeSending(t *testing.T) {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Error("invalid request reached the Hub")

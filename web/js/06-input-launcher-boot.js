@@ -1564,9 +1564,9 @@
     syncLaunchModeUI();
     renderMachinePick(true);
 
-    const wantKind = editingProj?.kind || activeLaunchProj?.kind || store.get("kind", "claude");
+    const wantKind = editingProj?.kind || activeLaunchProj?.kind || store.get("kind", "codex");
     const kindVal = wantKind === "agy" ? "antigravity" : wantKind;
-    const radio = $(`input[name=kind][value="${kindVal}"]`);
+    const radio = $$("input[name=kind]").find((r) => r.value === kindVal);
     if (radio && !radio.disabled) radio.checked = true;
     markKinds(true);
 

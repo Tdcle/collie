@@ -1,17 +1,26 @@
   // ───────────────────────────── settings: grouped by what they are about
-  const ROLE_KINDS = [["codex", "Codex"], ["agy", "Antigravity"], ["pi", "Pi"]];
-  const ROLE_KIND_LABEL = { codex: "Codex", agy: "Antigravity", pi: "Pi" };
+  function engineOptions(value, have, short = false) {
+    const current = engineKey(value) || "codex";
+    // Keep old settings visible until the user explicitly chooses a replacement.
+    const legacy = ENGINE_KINDS.has(current) ? ""
+      : `<option value="${esc(current)}" disabled selected>${esc(current)}（不可用）</option>`;
+    return legacy + [...ENGINE_KINDS].map(([key, label]) => {
+      const missing = Array.isArray(have) && !have.includes(key);
+      const selected = key === current;
+      const kind = short ? key : KIND_LABEL[key];
+      return `<option value="${kind}" data-glyph="${key}" ${missing ? 'data-sub="所选电脑未安装"' : ""} ${missing && !selected ? "disabled" : ""} ${selected ? "selected" : ""}>${label}</option>`;
+    }).join("");
+  }
   let roleProfiles = [];
   let roleEditor = null; // null | { mode: "create" | "edit", index: number, draft: RoleProfile, saving: boolean, error: string }
   let roleDeletingIdx = -1;
 
   function normalizeRoleClient(r = {}) {
-    const k = r.kind === "antigravity" ? "agy" : String(r.kind || "codex").trim();
     return {
       name: String(r.name || "").trim(),
       note: String(r.note || "").trim(),
       machine: String(r.machine || "").trim(),
-      kind: ["codex", "agy", "pi"].includes(k) ? k : "codex",
+      kind: engineKey(r.kind) || "codex",
       model: String(r.model || "").trim(),
       effort: String(r.effort || "").trim(),
     };
@@ -76,7 +85,7 @@
     const effSel = form.role_effort || $('[name="role_effort"]', form);
     if (!kindSel || !modelSel || !effSel) return;
     enhance(modelSel); enhance(effSel);
-    const kShort = kindSel.value === "antigravity" ? "agy" : (kindSel.value || "codex");
+    const kShort = engineKey(kindSel.value);
     const apiMachine = roleApiMachine(machineSel ? machineSel.value : "", kShort);
     const savedModel = modelSel.dataset.value ?? modelSel.value;
     const savedEffort = effSel.dataset.value ?? effSel.value;
@@ -157,7 +166,7 @@
     if (!ed) return "";
     const d = ed.draft || normalizeRoleClient({});
     const mOpts = roleMachineOptions(d.machine);
-    const kOpts = ROLE_KINDS.map(([k, l]) => `<option value="${k}" data-glyph="${k}" ${d.kind === k ? "selected" : ""}>${l}</option>`).join("");
+    const kOpts = engineOptions(d.kind, null, true);
     const mHtml = mOpts.map((o) => `<option value="${esc(o.value)}" ${o.os ? `data-os="${esc(o.os)}"` : ""} ${o.value === d.machine ? "selected" : ""}>${esc(o.label)}</option>`).join("");
     return `<form class="role-editor" id="role-profile-form" novalidate>
       <div class="role-editor-head">
@@ -186,7 +195,7 @@
           const isEditing = roleEditor && roleEditor.mode === "edit" && roleEditor.index === i;
           const isDel = roleDeletingIdx === i;
           const specParts = [
-            ROLE_KIND_LABEL[r.kind] || r.kind,
+            engineLabel(r.kind),
             r.model || "继承默认",
             r.effort ? `思考 ${EFFORT_LABEL[r.effort] || r.effort}` : "默认思考",
           ];
@@ -298,10 +307,6 @@
     roleProfiles = Array.isArray(s?.roles) ? s.roles.map(normalizeRoleClient) : [];
     roleEditor = null;
     roleDeletingIdx = -1;
-    const kindOpts = (v, have) => [["claude", "Claude", "claude"], ["codex", "Codex", "codex"], ["antigravity", "Antigravity", "agy"], ["pi", "Pi", "pi"]].map(([k, l, g]) => {
-      const missing = Array.isArray(have) && !have.includes(g);
-      return `<option value="${k}" data-glyph="${g}" ${missing ? 'data-sub="所选电脑未安装"' : ""} ${missing && v !== k ? "disabled" : ""} ${v === k ? "selected" : ""}>${l}</option>`;
-    }).join("");
     const modelPick = (who, model, effort) => `
           <label>模型<select name="${who}_model" data-title="模型" data-value="${esc(model || "")}"><option value="${esc(model || "")}" selected>${esc(model || "默认")}</option></select></label>
           <label>思考强度<select name="${who}_effort" data-title="思考强度" data-value="${esc(effort || "")}"><option value="${esc(effort || "")}" selected>${esc(EFFORT_LABEL[effort] || effort || "默认")}</option></select></label>`;
@@ -323,7 +328,7 @@
         </header>
         <div class="set-grid ${showRM ? "" : "three"}">
           ${showRM ? `<label>运行电脑<select name="router_machine" data-title="Collie 自己运行在哪台电脑"><option value="" data-sub="主脑机器和模型仅由你手动切换" ${!(s.router_machine || "") ? "selected" : ""}>Hub（本机）</option>${rMachines.map((m) => `<option value="${esc(m.id)}" data-os="${osKey(m.os)}" ${m.id === (s.router_machine || "") ? "selected" : ""}>${esc(m.name)}${m.local ? "（hub）" : m.online ? "" : "（离线）"}</option>`).join("")}</select></label>` : ""}
-          <label>Agent<select name="router_kind" data-title="Collie 自己用的 agent">${kindOpts(s.router_kind)}</select></label>
+          <label>Agent<select name="router_kind" data-title="Collie 自己用的 agent">${engineOptions(s.router_kind)}</select></label>
           ${modelPick("router", s.router_model, s.router_effort)}
         </div>
         <details class="set-adv" ${(s.router_args || []).length ? "open" : ""}><summary>更多启动参数</summary>
@@ -337,7 +342,7 @@
           <div class="set-head-txt"><h4>默认派活偏好（兜底默认）</h4><p>当对话未提及特定电脑上的项目、且输入框处于「自动派活」时优先使用的默认电脑与 Agent；若默认电脑离线会自动切至其他在线电脑。</p></div>
         </header>
         <div class="set-grid three">
-          <label>Agent<select name="worker_kind" data-title="派活默认用">${kindOpts(s.worker_kind)}</select></label>
+          <label>Agent<select name="worker_kind" data-title="派活默认用">${engineOptions(s.worker_kind)}</select></label>
           ${modelPick("worker", s.worker_model, s.worker_effort)}
         </div>
         <div class="set-grid three">
@@ -459,6 +464,7 @@
         const kindEl = f.role_kind || $('[name="role_kind"]', f);
         const modelEl = f.role_model || $('[name="role_model"]', f);
         const effortEl = f.role_effort || $('[name="role_effort"]', f);
+        if (!ENGINE_KINDS.has(engineKey(kindEl?.value))) { toast("请为身份卡选择可用引擎", "attn"); return; }
         const nextRole = {
           name: String(nameEl?.value || "").trim(),
           note: String(noteEl?.value || "").trim(),
@@ -495,6 +501,10 @@
         }
         return;
       } else if (f.id === "settings-form") {
+        if (![f.router_kind, f.worker_kind].every((sel) => ENGINE_KINDS.has(engineKey(sel.value)))) {
+          toast("请为主脑和派活选择可用引擎", "attn");
+          return;
+        }
         const cur = (await api("/api/super/settings")).settings;
         const s = {
           ...cur,
