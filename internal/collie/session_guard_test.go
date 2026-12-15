@@ -19,21 +19,39 @@ func TestSessionGuardWindowsPathNormalizationAndClaims(t *testing.T) {
 		t.Fatalf("normGuardPath extended prefix mismatch: %q vs %q", normGuardPath(p1), normGuardPath(p3))
 	}
 
-	claimed.Lock()
-	prev := claimed.m
-	claimed.m = map[string]string{p1: "w1:p1"}
-	defer func() {
-		claimed.Lock()
-		claimed.m = prev
+	resetClaimedSnapshotTest(t)
+	claimTranscript(p1, "w1:p1")
+	if !takeClaimedSnapshot("w2:p1", nil).isClaimedByOther(p2) {
+		t.Fatal("expected a case/slash variant to be claimed")
+	}
+	if takeClaimedSnapshot("w1:p1", nil).isClaimedByOther(p2) {
+		t.Fatal("owner blocked by its own claim")
+	}
+	claimTranscript(p3, "w1:p1")
+	if got := claimedOwners(); len(got) != 1 || got[p3] != "w1:p1" {
+		t.Fatalf("expected just the latest spelling, got %v", got)
+	}
+}
+
+func TestClaimPredicateRunsUnlockedAndRechecksOwnership(t *testing.T) {
+	resetClaimedSnapshotTest(t)
+	claimTranscript("old", "pane")
+	calls := 0
+	match := func(string) bool {
+		if !claimed.TryLock() {
+			t.Fatal("claimed lock held during path check")
+		}
 		claimed.Unlock()
-	}()
-	if !isPathClaimedByOtherLocked(p2, "w2:p1") {
-		t.Fatalf("expected p2 (case/slash variant of p1) to be claimed by w1:p1")
+		calls++
+		if calls == 1 {
+			claimTranscript("first", "other")
+		}
+		return false
 	}
-	if isPathClaimedByOtherLocked(p2, "w1:p1") {
-		t.Fatalf("expected owner w1:p1 not to be blocked by its own claim")
+	got := claimBestCandidate("pane", match, []string{"first", "second"}, nil)
+	if calls < 2 || got != "second" || claimedOwners()["first"] != "other" {
+		t.Fatalf("stale snapshot committed: calls=%d, got=%q, claims=%v", calls, got, claimedOwners())
 	}
-	claimed.Unlock()
 }
 
 func TestSessionGuardBindingAndCrossNodeExclusion(t *testing.T) {

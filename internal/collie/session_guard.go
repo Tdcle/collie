@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"path/filepath"
 	"sort"
@@ -380,32 +381,33 @@ func (s *Server) collectExcludedSessions(kind, pane string) map[string]bool {
 // lock so transcript scanning and path normalization execute outside claimed.Lock().
 type claimedSnapshot struct {
 	pane       string
-	owned      []string        // paths currently owned by pane matching predicate
-	deadOwned  map[string]bool // owned paths already verified missing on disk
-	otherExact map[string]bool // exact paths owned by other panes
-	otherCanon map[string]bool // lazily computed normGuardPath() of otherExact
+	owned      []string          // paths currently owned by pane matching predicate
+	owners     map[string]string // raw snapshot for atomic validation
+	otherExact map[string]bool   // exact paths owned by other panes
+	otherCanon map[string]bool   // lazily computed normGuardPath() of otherExact
 	canonReady bool
+}
+
+func claimedOwners() map[string]string {
+	claimed.Lock()
+	defer claimed.Unlock()
+	return maps.Clone(claimed.m)
 }
 
 func takeClaimedSnapshot(pane string, matchKind func(string) bool) *claimedSnapshot {
 	snap := &claimedSnapshot{
 		pane:       pane,
+		owners:     claimedOwners(),
 		otherExact: map[string]bool{},
 	}
-	claimed.Lock()
-	for p, owner := range claimed.m {
-		if owner == pane {
-			if matchKind == nil || matchKind(p) {
-				snap.owned = append(snap.owned, p)
-			}
-		} else {
+	for p, owner := range snap.owners {
+		if owner != pane {
 			snap.otherExact[p] = true
+		} else if matchKind == nil || matchKind(p) {
+			snap.owned = append(snap.owned, p)
 		}
 	}
-	claimed.Unlock()
-	if len(snap.owned) > 1 {
-		sort.Strings(snap.owned)
-	}
+	sort.Strings(snap.owned)
 	return snap
 }
 
@@ -414,10 +416,6 @@ func (cs *claimedSnapshot) existingOwnedFile() string {
 		if isFile(p) {
 			return p
 		}
-		if cs.deadOwned == nil {
-			cs.deadOwned = map[string]bool{}
-		}
-		cs.deadOwned[p] = true
 	}
 	return ""
 }
@@ -455,116 +453,50 @@ func (cs *claimedSnapshot) isClaimedByOther(path string) bool {
 	return false
 }
 
-// claimBestCandidate atomically validates and claims the highest-ranked
-// candidate path for pane under a short claimed.Lock() with zero disk I/O
-// inside the lock. If a concurrent goroutine claimed candidates[0] first, it
-// falls through to the next available candidate (or returns an existing valid
-// claim for the same pane).
+// Rank and check paths outside the lock. If the ownership map changed while
+// resolving aliases, re-evaluate the candidates against a fresh snapshot.
 func claimBestCandidate(pane string, matchKind func(string) bool, candidates []string, snap *claimedSnapshot) string {
 	if pane == "" || len(candidates) == 0 {
 		return ""
 	}
-	if snap == nil {
-		snap = &claimedSnapshot{pane: pane, otherExact: map[string]bool{}}
-	}
-	candCanon := make([]string, len(candidates))
-	for i, p := range candidates {
-		candCanon[i] = normGuardPath(p)
-	}
-	if len(snap.otherExact) > 0 {
-		snap.ensureCanon()
-	}
-
 	const maxAttempts = 8
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		var ownedCheck []string
-		var newOthers []string
-
-		claimed.Lock()
-		for p, owner := range claimed.m {
-			if owner == pane {
-				if (matchKind == nil || matchKind(p)) && !snap.deadOwned[p] {
-					ownedCheck = append(ownedCheck, p)
+		if snap == nil || snap.pane != pane {
+			snap = takeClaimedSnapshot(pane, matchKind)
+		}
+		best := snap.existingOwnedFile()
+		if best == "" {
+			for _, p := range candidates {
+				if p != "" && !snap.isClaimedByOther(p) {
+					best = p
+					break
 				}
-			} else if !snap.otherExact[p] {
-				newOthers = append(newOthers, p)
 			}
 		}
-		if len(ownedCheck) == 0 && len(newOthers) == 0 {
-			for i, p := range candidates {
-				if owner, taken := claimed.m[p]; taken && owner != pane {
-					continue
-				}
-				if c := candCanon[i]; c != "" && snap.otherCanon[c] {
-					continue
-				}
-				claimed.m[p] = pane
-				claimed.Unlock()
-				return p
+		claimed.Lock()
+		if maps.Equal(claimed.m, snap.owners) {
+			if best != "" {
+				claimed.m[best] = pane
 			}
 			claimed.Unlock()
-			return ""
+			return best
 		}
 		claimed.Unlock()
-
-		if len(ownedCheck) > 0 {
-			sort.Strings(ownedCheck)
-			for _, p := range ownedCheck {
-				if isFile(p) {
-					return p
-				}
-				if snap.deadOwned == nil {
-					snap.deadOwned = map[string]bool{}
-				}
-				snap.deadOwned[p] = true
-			}
-		}
-		if len(newOthers) > 0 {
-			if snap.otherCanon == nil {
-				snap.otherCanon = make(map[string]bool, len(newOthers))
-			}
-			for _, p := range newOthers {
-				snap.otherExact[p] = true
-				if c := normGuardPath(p); c != "" {
-					snap.otherCanon[c] = true
-				}
-			}
-			snap.canonReady = true
-		}
+		snap = nil
 	}
 	return ""
 }
 
-// isPathClaimedByOtherLocked reports whether path (or its normalized Windows /
-// symlink-resolved equivalent) is already claimed by another pane.
-// Caller must hold claimed.Lock().
-func isPathClaimedByOtherLocked(path, pane string) bool {
-	if owner, taken := claimed.m[path]; taken && owner != pane {
-		return true
-	}
-	canon := normGuardPath(path)
-	for p, owner := range claimed.m {
-		if owner == pane {
-			continue
-		}
-		if p == path || (canon != "" && normGuardPath(p) == canon) {
-			return true
-		}
-	}
-	return false
-}
-
-// claimTranscript binds a transcript path exclusively to pane using normalized
-// path keys so Windows case/separator variants cannot double-claim a file.
+// Explicit bindings supersede the pane's previous path. Keep only the latest
+// spelling for opening the file. Snapshot readers resolve aliases off-lock.
 func claimTranscript(path, pane string) {
 	if path == "" || pane == "" {
 		return
 	}
-	canon := normGuardPath(path)
 	claimed.Lock()
 	defer claimed.Unlock()
 	for p, owner := range claimed.m {
-		if owner == pane && normGuardPath(p) != canon {
+		if owner == pane && p != path {
 			delete(claimed.m, p)
 		}
 	}

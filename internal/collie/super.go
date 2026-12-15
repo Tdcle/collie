@@ -1230,9 +1230,11 @@ func (sp *Super) deliver(ctx context.Context, target, pane string, list []*Trigg
 
 func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*Trigger, expected *Worker, nativeSession ...string) {
 	if slices.ContainsFunc(list, func(t *Trigger) bool { return t.OutboxID != "" }) {
+		// Serialize the pending check with request transitions only. Worker
+		// slots and the router's durable wake claim protect the send itself.
 		sp.requestMu.Lock()
-		defer sp.requestMu.Unlock()
 		list = sp.pendingWakes(list)
+		sp.requestMu.Unlock()
 	}
 	if target == routerName {
 		list = routerBatchForDelivery(list, time.Now(), maxDeliverBatchSize)

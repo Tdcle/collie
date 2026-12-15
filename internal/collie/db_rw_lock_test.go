@@ -71,6 +71,45 @@ func seedEngineTestWorker(t *testing.T, sp *Super, name, handleID, taskID, attem
 	return w
 }
 
+func TestDeliverBoundUnlocksRequestsDuringWakeSend(t *testing.T) {
+	for _, target := range []string{routerName, "worker"} {
+		t.Run(target, func(t *testing.T) {
+			s, sp := newTestServerEnv(t)
+			w := seedEngineTestWorker(t, sp, "worker", "handle", "task", "attempt")
+			w.Machine = "node"
+			ref := w.engineRef()
+			if target == routerName {
+				sp.routerEngine = &routerEngineState{Machine: "node", HandleID: "router", Epoch: 1}
+				ref = sp.routerEngine.ref()
+			}
+			_, err := sp.db.Exec(`INSERT INTO task_outbox VALUES('wake','task','attempt','','','report_progress','{}','pending',1,0)`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sends := 0
+			handler := http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+				if !sp.requestMu.TryLock() {
+					t.Error("requestMu held during " + r.URL.Path)
+				} else {
+					sp.requestMu.Unlock()
+				}
+				if r.URL.Path == enginePath+"send" {
+					sends++
+				}
+				writeJSON(rw, 200, TurnRef{SessionRef: ref, TurnID: "turn"})
+			})
+			s.fleet.attach(&Machine{ID: "node", Online: true, client: &http.Client{Transport: &nodeHTTPTransport{handler: handler}}})
+			tr := &Trigger{ID: "event", OutboxID: "wake", Text: "test", Status: "queued", Targets: []string{target}}
+			for range 2 {
+				sp.deliver(t.Context(), target, "", []*Trigger{tr})
+			}
+			if status, err := sp.wakeStatus("wake"); err != nil || status != "delivered" || sends != 1 || tr.Status != "delivered" {
+				t.Fatalf("sends=%d trigger=%s wake=%s err=%v", sends, tr.Status, status, err)
+			}
+		})
+	}
+}
+
 func TestOpenReadOnlyDBPoolAndMemoryFallback(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "herd.db")
 	rw, err := openDB(path)
