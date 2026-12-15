@@ -56,7 +56,10 @@ func cliRequest(method, path string, body any) (*http.Response, error) {
 	}
 	var rd io.Reader
 	if body != nil {
-		b, _ := json.Marshal(body)
+		b, err := json.Marshal(body)
+		if err != nil {
+			return nil, fmt.Errorf("encode CLI request body: %w", err)
+		}
 		rd = bytes.NewReader(b)
 	}
 	req, err := http.NewRequest(method, base+path, rd)

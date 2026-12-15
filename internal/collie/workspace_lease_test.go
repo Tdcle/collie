@@ -13,6 +13,44 @@ import (
 	"testing"
 )
 
+func TestStopWorktreeSaveFailureCanFlushLater(t *testing.T) {
+	for name, result := range map[string]worktreeRemoveResp{
+		"retained": {Retained: true, Hint: "unmerged"},
+		"removed":  {Removed: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, sp := newTestServerEnv(t)
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				writeJSON(w, 200, result)
+			})
+			s.fleet.attach(&Machine{ID: "node", Online: true, client: &http.Client{Transport: &nodeHTTPTransport{handler: handler}}})
+			sp.st.Workers["wk"] = &Worker{Name: "wk", Machine: "node", WorktreePath: "/work", WorktreeBranch: "branch"}
+			if _, err := sp.db.Exec(`CREATE TRIGGER fail_save BEFORE INSERT ON workers BEGIN SELECT RAISE(ABORT, 'disk failure'); END`); err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			s.superStop(rec, httptest.NewRequest("POST", "/api/super/stop", strings.NewReader(`{"worker":"wk"}`)))
+			var body map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != 500 ||
+				body["ok"] != false || body["stopped"] != true || body["worktree_removed"] != result.Removed ||
+				!strings.Contains(rec.Body.String(), "failed to save worktree") || !sp.dirtyWorkers["wk"] {
+				t.Fatalf("status=%d body=%s dirty=%v", rec.Code, rec.Body, sp.dirtyWorkers)
+			}
+			if _, err := sp.db.Exec("DROP TRIGGER fail_save"); err != nil {
+				t.Fatal(err)
+			}
+			if err := sp.flush(); err != nil {
+				t.Fatal(err)
+			}
+			w, err := readStoredWorker(t.Context(), sp.db, "wk")
+			if err != nil || !w.Stopped || w.WorktreeRetained != result.Retained || w.WorktreeNote != result.Hint ||
+				(w.WorktreePath == "") != result.Removed || (w.WorktreeBranch == "") != result.Removed {
+				t.Fatalf("stored worker=%+v, err=%v", w, err)
+			}
+		})
+	}
+}
+
 func TestWorkspacePathsOverlap(t *testing.T) {
 	// Same directory
 	if !workspacePathsOverlap("/tmp/repo", "/tmp/repo/") {
@@ -347,4 +385,3 @@ func TestNodeWorktreeHTTPEndpoints(t *testing.T) {
 		t.Fatalf("expected worktree path %q deleted, stat err=%v", created.WorktreePath, err)
 	}
 }
-

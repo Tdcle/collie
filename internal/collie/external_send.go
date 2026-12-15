@@ -360,6 +360,13 @@ func (c *codexRPC) call(method string, params, out any) error {
 	ch := make(chan codexReply, 1)
 	c.pending[id] = ch
 	c.mu.Unlock()
+	// The reader may already have taken the buffered channel for a late
+	// reply. Remove our registration without closing a channel it can send to.
+	defer func() {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+	}()
 	if err := c.ws.Write(c.ctx, websocket.MessageText, jsonNoEscape(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})); err != nil {
 		return err
 	}

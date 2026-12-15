@@ -3,6 +3,8 @@ package collie
 import (
 	"context"
 	"crypto/x509"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -13,6 +15,24 @@ import (
 	"strings"
 	"testing"
 )
+
+func TestCLIRequestRejectsInvalidJSONBeforeSending(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("invalid request reached the Hub")
+	}))
+	defer s.Close()
+	t.Setenv("COLLIE_HOME", t.TempDir())
+	for name, value := range map[string]string{"addr": s.URL, "token": "fixture"} {
+		if err := os.WriteFile(filepath.Join(collieDir(), name), []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resp, err := cliRequest("POST", "/api/session", make(chan int))
+	var unsupported *json.UnsupportedTypeError
+	if resp != nil || !errors.As(err, &unsupported) {
+		t.Fatalf("resp=%v err=%v", resp, err)
+	}
+}
 
 func TestCLIHubDirect(t *testing.T) {
 	// ProxyFromEnvironment caches the first environment it sees in each process.

@@ -1255,21 +1255,26 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 	sp.requestMu.Unlock()
 	resp := map[string]any{"ok": true}
 	if wtReq.WorktreePath != "" {
-		if wtRes, wtErr := sp.cleanupWorkerWorktree(wtMachine, wtReq); wtErr == nil {
+		wtRes, wtErr := sp.cleanupWorkerWorktree(wtMachine, wtReq)
+		if wtErr != nil {
+			log.Printf("stop worker %q: worktree cleanup failed: %v", body.Worker, wtErr)
+			resp["worktree_warning"] = "worker stopped but worktree cleanup failed"
+		} else if wtRes.Retained || wtRes.Removed {
+			var saveErr error
 			sp.mu.Lock()
-			if cur := sp.st.Workers[body.Worker]; cur != nil && cur.WorktreePath == wtReq.WorktreePath {
+			if cur := sp.workerMatchesRefLocked(stopAttempt.ref); cur != nil && cur.WorktreePath == wtReq.WorktreePath {
 				if wtRes.Retained {
 					cur.WorktreeRetained = true
 					cur.WorktreeNote = wtRes.Hint
-					sp.markWorkerDirtyLocked(cur.Name)
-					_ = sp.saveLocked()
-				} else if wtRes.Removed {
+				} else {
 					cur.WorktreeRepo, cur.WorktreePath = "", ""
 					cur.WorktreeBranch, cur.WorktreeBaseRef, cur.WorktreeBaseSHA = "", "", ""
 					cur.WorktreeRetained, cur.WorktreeNote = false, ""
-					sp.markWorkerDirtyLocked(cur.Name)
-					_ = sp.saveLocked()
 				}
+				// Cleanup already happened. Keep the dirty state for the next
+				// flush if persistence fails instead of undoing it in memory.
+				sp.markWorkerDirtyLocked(cur.Name)
+				saveErr = sp.saveLocked()
 			}
 			sp.mu.Unlock()
 			if wtRes.Retained {
@@ -1278,6 +1283,13 @@ func (s *Server) superStop(w http.ResponseWriter, r *http.Request) {
 				resp["worktree_path"] = wtRes.Path
 				resp["worktree_reason"] = wtRes.Reason
 				resp["worktree_hint"] = wtRes.Hint
+			}
+			if saveErr != nil {
+				log.Printf("stop worker %q: save worktree cleanup (retained=%t removed=%t): %v", body.Worker, wtRes.Retained, wtRes.Removed, saveErr)
+				resp["ok"], resp["stopped"], resp["worktree_removed"] = false, true, wtRes.Removed
+				resp["error"] = "worker stopped but failed to save worktree cleanup state"
+				writeJSON(w, http.StatusInternalServerError, resp)
+				return
 			}
 		}
 	}
