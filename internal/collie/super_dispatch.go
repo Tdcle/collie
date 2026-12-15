@@ -213,6 +213,7 @@ type spawnIdentity struct {
 	PermissionCeiling                 []string
 	RequestID, TaskID, Hash           string
 	ReviewOfTaskID, PreviousAttemptID string
+	BaseSHA                           string
 	Acceptance                        []AcceptanceCriterion
 }
 
@@ -509,7 +510,13 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		w.WorktreeBranch = wtResp.Branch
 		w.WorktreeBaseRef = wtResp.BaseRef
 		w.WorktreeBaseSHA = wtResp.BaseSHA
+		id.BaseSHA = wtResp.BaseSHA
 		identity.Cwd = dir
+	} else if dir != "" {
+		sp.mu.Unlock()
+		snap := sp.probeGitSnapshot(context.Background(), m.ID, dir)
+		sp.mu.Lock()
+		id.BaseSHA = snap.HeadSHA
 	}
 	if !id.AllowSharedCwd && sandbox != "read-only" {
 		if conflict := findWorkspaceLeaseConflict(sp.st.Workers, m.ID, dir); conflict != nil {

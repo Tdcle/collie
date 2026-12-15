@@ -584,6 +584,7 @@ func cliReview(decision string, args []string) error {
 	revision := fs.Int64("revision", 0, "submitted revision from ledger pending")
 	authorize := fs.Bool("authorize-review", false, "explicitly authorize high-impact review")
 	stale := fs.Bool("stale", false, "batch-accept stopped/gone tasks still in submitted state")
+	resetWorktree := fs.Bool("reset-worktree", false, "reset exclusive worker --worktree back to base_sha before rework")
 	var passed, failed multiFlag
 	fs.Var(&passed, "passed", "passed criterion ID or ID=evidence (repeatable)")
 	fs.Var(&failed, "failed", "failed criterion as ID=evidence (repeatable)")
@@ -627,11 +628,17 @@ func cliReview(decision string, args []string) error {
 		}
 		checks = append(checks, ReportCheck{ID: id, Outcome: "failed", Evidence: evidence})
 	}
+	if *resetWorktree && decision != "rework" && decision != "ledger rework" {
+		return fmt.Errorf("--reset-worktree is only supported for rework")
+	}
 	path := "/api/super/tasks/" + url.PathEscape(fs.Arg(0)) + "/" + strings.TrimPrefix(decision, "ledger ")
 	if decision == "ledger rework" {
 		path = "/api/super/ledger/rework"
 	}
 	body := map[string]any{"attempt_id": *attempt, "task_id": fs.Arg(0), "request_id": *request, "checks": checks, "note": note}
+	if *resetWorktree {
+		body["reset_worktree"] = true
+	}
 	if *revision != 0 || *authorize {
 		if err := requireReviewCap(); err != nil {
 			return err

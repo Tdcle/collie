@@ -26,6 +26,9 @@ CREATE TABLE IF NOT EXISTS task_attempts (
  instance_epoch TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, started_at INTEGER NOT NULL,
  ended_at INTEGER NOT NULL DEFAULT 0,
  ack_state TEXT NOT NULL DEFAULT 'pending' CHECK(ack_state IN ('pending','confirmed','unconfirmed')),
+ base_sha TEXT,
+ head_sha TEXT,
+ diff_hash TEXT,
  UNIQUE(task_id, seq)
 );
 CREATE TABLE IF NOT EXISTS task_events (
@@ -103,6 +106,17 @@ func migrateReviewLedger(db *sql.DB) error {
 		}
 		if !exists {
 			if _, err := tx.Exec("ALTER TABLE " + col.table + " ADD COLUMN " + col.name + " TEXT NOT NULL DEFAULT " + col.initial); err != nil {
+				return err
+			}
+		}
+	}
+	for _, col := range []string{"base_sha", "head_sha", "diff_hash"} {
+		var exists bool
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_attempts') WHERE name=?)", col).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := tx.Exec("ALTER TABLE task_attempts ADD COLUMN " + col + " TEXT"); err != nil {
 				return err
 			}
 		}

@@ -183,6 +183,8 @@ func (s *Server) NodeRoutes() http.Handler {
 	mux.HandleFunc("POST /api/node/pane-context", s.handleNodePaneContext)
 	mux.HandleFunc("POST /node/worktree/create", s.handleNodeWorktreeCreate)
 	mux.HandleFunc("POST /node/worktree/remove", s.handleNodeWorktreeRemove)
+	mux.HandleFunc("POST /node/worktree/reset", s.handleNodeWorktreeReset)
+	mux.HandleFunc("POST /node/git/anchor", s.handleNodeGitAnchor)
 	return mux
 }
 

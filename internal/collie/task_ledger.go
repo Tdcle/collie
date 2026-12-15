@@ -56,6 +56,7 @@ type AttemptSpec struct {
 	ReworkMode        string            `json:"rework_mode,omitempty"`
 	PreviousAttemptID string            `json:"previous_attempt_id,omitempty"`
 	Cwd               string            `json:"cwd,omitempty"`
+	BaseSHA           string            `json:"base_sha,omitempty"`
 	DispatchHash      string            `json:"dispatch_hash,omitempty"`
 	AttemptID         string            `json:"attempt_id"`
 	TaskID            string            `json:"task_id"`
@@ -78,6 +79,8 @@ type TaskAttempt struct {
 	StartedAt       int64  `json:"started_at"`
 	EndedAt         int64  `json:"ended_at"`
 	AckState        string `json:"ack_state"`
+	HeadSHA         string `json:"head_sha,omitempty"`
+	DiffHash        string `json:"diff_hash,omitempty"`
 }
 
 type NodeReceipt struct {

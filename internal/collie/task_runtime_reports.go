@@ -1,6 +1,7 @@
 package collie
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -17,29 +18,33 @@ func (sp *Super) reportWorker(source reportSource, name, text, taskID, attemptID
 	sp.requestMu.Lock()
 	defer sp.requestMu.Unlock()
 	sp.mu.Lock()
-	defer sp.mu.Unlock()
 	var receipt TaskReceipt
 	w := sp.st.Workers[name]
 	if w != nil && w.historicalPTY {
+		sp.mu.Unlock()
 		return receipt, ErrTaskTransition
 	}
 	if attemptID == "" && taskID != "" {
 		t, err := sp.ledger.GetTask(taskID)
 		if err != nil {
+			sp.mu.Unlock()
 			return receipt, err
 		}
 		attemptID = t.LatestAttemptID
 	}
 	if attemptID == "" {
 		if w == nil {
+			sp.mu.Unlock()
 			return receipt, fmt.Errorf("unknown worker %s: %w", name, sql.ErrNoRows)
 		}
 		if source.machine != "" && w.Machine != source.machine {
+			sp.mu.Unlock()
 			return receipt, errNodeScope
 		}
 		if w.AttemptID == "" {
 			key := "legacy/" + hashToken(w.Name+"/"+w.Machine+"/"+w.CreatedAt.UTC().Format(time.RFC3339Nano))
 			if err := sp.bindExistingSessionLocked(w, w.Task, key); err != nil {
+				sp.mu.Unlock()
 				return receipt, err
 			}
 		}
@@ -47,18 +52,30 @@ func (sp *Super) reportWorker(source reportSource, name, text, taskID, attemptID
 	}
 	a, err := sp.ledger.GetAttempt(attemptID)
 	if err != nil {
+		sp.mu.Unlock()
 		return receipt, err
 	}
 	if !structuredDriver(a.Driver) && engineDriverName(a.Engine) != "" {
+		sp.mu.Unlock()
 		return receipt, ErrTaskTransition
 	}
 	if source.machine != "" && (a.Machine != source.machine || (source.pane != "" && a.PaneID != "" && a.PaneID != source.pane)) {
+		sp.mu.Unlock()
 		return receipt, errNodeScope
 	}
 	if (taskID != "" && a.TaskID != taskID) || (name != "" && a.WorkerName != name) {
+		sp.mu.Unlock()
 		return receipt, ErrTaskTransition
 	}
-	return sp.recordReportLocked(a, text, eventID, artifacts...)
+	receipt, err = sp.recordReportLocked(a, text, eventID, artifacts...)
+	sp.mu.Unlock()
+	if err == nil && !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(text)), "BLOCKED:") && a.Cwd != "" {
+		snap := sp.probeGitSnapshot(context.Background(), a.Machine, a.Cwd)
+		if snap.HeadSHA != "" || snap.DiffHash != "" {
+			_ = sp.ledger.RecordAttemptGitAnchor(a.AttemptID, snap.HeadSHA, snap.DiffHash)
+		}
+	}
+	return receipt, err
 }
 
 func (sp *Super) recordReportLocked(a TaskAttempt, text, eventID string, artifacts ...ReportArtifact) (TaskReceipt, error) {
@@ -154,6 +171,7 @@ func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 		Note             string        `json:"note"`
 		AttemptID        string        `json:"attempt_id"`
 		RequestID        string        `json:"request_id"`
+		ResetWorktree    bool          `json:"reset_worktree,omitempty"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -202,6 +220,16 @@ func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 	}
 	sp.requestMu.Lock()
 	defer sp.requestMu.Unlock()
+	if body.ResetWorktree {
+		if decision != ReviewRework {
+			runtimeHTTPError(w, errors.New("--reset-worktree is only allowed for rework"))
+			return
+		}
+		if err := sp.resetExclusiveWorktreeForAttempt(r.Context(), target, body.AttemptID); err != nil {
+			runtimeHTTPError(w, err)
+			return
+		}
+	}
 	id := body.RequestID
 	if id == "" {
 		id = body.AttemptID + "/" + string(decision)
@@ -219,6 +247,16 @@ func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 		runtimeHTTPError(w, err)
 		return
 	}
+	var gitAnchorInfo *GitAnchorStatus
+	if a, aerr := sp.ledger.GetAttempt(body.AttemptID); aerr == nil {
+		if decision == ReviewAccepted && a.HeadSHA == "" && a.Cwd != "" {
+			if snap := sp.probeGitSnapshot(r.Context(), a.Machine, a.Cwd); snap.HeadSHA != "" || snap.DiffHash != "" {
+				_ = sp.ledger.RecordAttemptGitAnchor(a.AttemptID, snap.HeadSHA, snap.DiffHash)
+				a.HeadSHA, a.DiffHash = snap.HeadSHA, snap.DiffHash
+			}
+		}
+		gitAnchorInfo = sp.inspectAttemptGitAnchor(r.Context(), a)
+	}
 	if decision == ReviewRework && len(body.Checks) > 0 {
 		sp.spawnMu.Lock()
 		delivery, e := sp.continueRework(receipt)
@@ -229,8 +267,16 @@ func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, 200, struct {
 			TaskReceipt
-			Delivery reworkDelivery `json:"delivery"`
-		}{receipt, delivery})
+			Delivery  reworkDelivery   `json:"delivery"`
+			GitAnchor *GitAnchorStatus `json:"git_anchor,omitempty"`
+		}{receipt, delivery, gitAnchorInfo})
+		return
+	}
+	if gitAnchorInfo != nil {
+		writeJSON(w, 200, struct {
+			TaskReceipt
+			GitAnchor *GitAnchorStatus `json:"git_anchor,omitempty"`
+		}{receipt, gitAnchorInfo})
 		return
 	}
 	writeJSON(w, 200, receipt)

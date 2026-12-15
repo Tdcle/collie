@@ -1556,6 +1556,28 @@ func (sp *Super) Show(id string) (string, bool) {
 	sp.mu.Unlock()
 
 	fmt.Fprintf(&b, "worker %s (%s)\nstatus: %s  thread: %s  pane: %s  cwd: %s\ncreated: %s by %s\n", wSnap.Name, wSnap.Kind, wSnap.Status, wSnap.Thread, wSnap.PaneID, wSnap.Cwd, wSnap.CreatedAt.Format("01-02 15:04"), wSnap.CreatedBy)
+	if wSnap.AttemptID != "" && sp.ledger != nil {
+		if a, aerr := sp.ledger.GetAttempt(wSnap.AttemptID); aerr == nil {
+			if ga := sp.inspectAttemptGitAnchor(context.Background(), a); ga != nil {
+				var parts []string
+				if ga.BaseSHA != "" {
+					parts = append(parts, "base="+shortGitSHA(ga.BaseSHA))
+				}
+				if ga.HeadSHA != "" {
+					parts = append(parts, "head="+shortGitSHA(ga.HeadSHA))
+				}
+				if ga.DiffHash != "" {
+					parts = append(parts, "diff="+ga.DiffHash)
+				}
+				if ga.Drifted {
+					parts = append(parts, fmt.Sprintf("[DRIFTED: current=%s/%s]", shortGitSHA(ga.CurrentHead), ga.CurrentDiff))
+				}
+				if len(parts) > 0 {
+					fmt.Fprintf(&b, "git: %s\n", strings.Join(parts, "  "))
+				}
+			}
+		}
+	}
 	if wSnap.Identity != nil {
 		raw, _ := json.Marshal(wSnap.Identity)
 		fmt.Fprintf(&b, "identity: %s\n", raw)

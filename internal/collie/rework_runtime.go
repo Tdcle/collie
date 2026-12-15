@@ -1,10 +1,12 @@
 package collie
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -120,6 +122,157 @@ func (sp *Super) continueRework(receipt TaskReceipt) (reworkDelivery, error) {
 	return reworkDelivery{a.ReworkMode, a.AttemptID}, nil
 }
 
+const handoffTailMaxRunes = 1900
+
+func tailTruncate(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if s == "" || maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return "[truncated]\n" + string(runes[len(runes)-maxRunes:])
+}
+
+func extractToolOutputText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var item struct {
+		Status           string          `json:"status"`
+		Error            json.RawMessage `json:"error"`
+		Stderr           string          `json:"stderr"`
+		AggregatedOutput string          `json:"aggregatedOutput"`
+		Output           string          `json:"output"`
+		RawOutput        json.RawMessage `json:"rawOutput"`
+		Content          json.RawMessage `json:"content"`
+	}
+	if json.Unmarshal(raw, &item) != nil {
+		return strings.TrimSpace(string(raw))
+	}
+	var parts []string
+	if s := strings.TrimSpace(item.Stderr); s != "" {
+		parts = append(parts, s)
+	}
+	if s := strings.TrimSpace(item.AggregatedOutput); s != "" {
+		parts = append(parts, s)
+	}
+	if s := strings.TrimSpace(item.Output); s != "" && s != strings.TrimSpace(item.AggregatedOutput) {
+		parts = append(parts, s)
+	}
+	if len(item.RawOutput) > 0 {
+		if s, ok := acpContentText(item.RawOutput); ok && strings.TrimSpace(s) != "" {
+			parts = append(parts, strings.TrimSpace(s))
+		} else if trimmed := string(bytes.TrimSpace(item.RawOutput)); trimmed != "" && trimmed != "null" && trimmed != `""` {
+			var str string
+			if json.Unmarshal(item.RawOutput, &str) == nil && strings.TrimSpace(str) != "" {
+				parts = append(parts, strings.TrimSpace(str))
+			} else if len(parts) == 0 {
+				parts = append(parts, trimmed)
+			}
+		}
+	}
+	if len(item.Content) > 0 && len(parts) == 0 {
+		if s, ok := acpContentText(item.Content); ok && strings.TrimSpace(s) != "" {
+			parts = append(parts, strings.TrimSpace(s))
+		}
+	}
+	if len(item.Error) > 0 {
+		var errStr string
+		if json.Unmarshal(item.Error, &errStr) == nil && strings.TrimSpace(errStr) != "" {
+			parts = append(parts, strings.TrimSpace(errStr))
+		} else if trimmed := string(bytes.TrimSpace(item.Error)); trimmed != "" && trimmed != "null" && trimmed != `""` {
+			parts = append(parts, trimmed)
+		}
+	}
+	if len(parts) == 0 {
+		return strings.TrimSpace(string(raw))
+	}
+	return strings.Join(parts, "\n")
+}
+
+func (l *TaskLedger) latestFailureOutputTail(attemptID string) string {
+	if l == nil || l.db == nil || strings.TrimSpace(attemptID) == "" {
+		return ""
+	}
+	rows, err := l.readDB().Query(`SELECT event FROM engine_events WHERE attempt_id=? ORDER BY cursor DESC, seq DESC LIMIT 40`, attemptID)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var raw string
+			if scanErr := rows.Scan(&raw); scanErr != nil {
+				break
+			}
+			var env engineEnvelope
+			if json.Unmarshal([]byte(raw), &env) != nil {
+				continue
+			}
+			switch env.Kind {
+			case "toolActivity":
+				var ta ToolActivity
+				if json.Unmarshal(env.Payload, &ta) != nil || len(ta.Item) == 0 {
+					continue
+				}
+				var status struct {
+					Status string          `json:"status"`
+					Error  json.RawMessage `json:"error"`
+				}
+				_ = json.Unmarshal(ta.Item, &status)
+				st := strings.ToLower(strings.TrimSpace(status.Status))
+				hasErr := len(bytes.TrimSpace(status.Error)) > 0 && string(bytes.TrimSpace(status.Error)) != "null" && string(bytes.TrimSpace(status.Error)) != `""`
+				if st == "failed" || st == "error" || hasErr || toolOutputIndicatesFailure(ta.Item) {
+					if out := extractToolOutputText(ta.Item); out != "" {
+						return tailTruncate(out, handoffTailMaxRunes)
+					}
+				}
+			case "turnCompleted":
+				var tc TurnCompleted
+				if json.Unmarshal(env.Payload, &tc) != nil {
+					continue
+				}
+				errText := strings.TrimSpace(string(bytes.TrimSpace(tc.Error)))
+				if strings.EqualFold(tc.Status, "failed") || (errText != "" && errText != "null" && errText != `""`) {
+					var parts []string
+					if errText != "" && errText != "null" && errText != `""` {
+						var s string
+						if json.Unmarshal(tc.Error, &s) == nil && strings.TrimSpace(s) != "" {
+							parts = append(parts, strings.TrimSpace(s))
+						} else {
+							parts = append(parts, errText)
+						}
+					}
+					if strings.TrimSpace(tc.FinalText) != "" {
+						parts = append(parts, strings.TrimSpace(tc.FinalText))
+					}
+					if len(parts) > 0 {
+						return tailTruncate(strings.Join(parts, "\n"), handoffTailMaxRunes)
+					}
+				}
+			case "fault":
+				var flt Fault
+				if json.Unmarshal(env.Payload, &flt) != nil {
+					continue
+				}
+				msg := strings.TrimSpace(flt.Message)
+				if flt.Code != "" && msg != "" {
+					return tailTruncate(flt.Code+": "+msg, handoffTailMaxRunes)
+				}
+				if msg != "" {
+					return tailTruncate(msg, handoffTailMaxRunes)
+				}
+			}
+		}
+	}
+	var summary string
+	if err := l.readDB().QueryRow(`SELECT coalesce(json_extract(payload_json,'$.summary'),'') FROM task_events
+ WHERE attempt_id=? AND kind IN ('report_result','report_progress') AND audit_only=0 ORDER BY seq DESC LIMIT 1`, attemptID).Scan(&summary); err == nil && strings.TrimSpace(summary) != "" {
+		return tailTruncate(summary, handoffTailMaxRunes)
+	}
+	return ""
+}
+
 func (l *TaskLedger) handoffBrief(task Task, originalAttempt, instruction string) (string, error) {
 	task.LatestAttemptID = originalAttempt
 	pointers, err := l.artifactPointers(task)
@@ -127,5 +280,17 @@ func (l *TaskLedger) handoffBrief(task Task, originalAttempt, instruction string
 		return "", err
 	}
 	bounds := contractContext(DispatchContractV1{Scope: task.Scope, PermissionCeiling: task.PermissionCeiling}, "")
-	return "Structured handoff\nGoal: " + task.Goal + bounds + "\n" + pointers + "\n" + instruction, nil
+	var b strings.Builder
+	b.WriteString("Structured handoff\nGoal: ")
+	b.WriteString(task.Goal)
+	b.WriteString(bounds)
+	b.WriteString("\n")
+	b.WriteString(pointers)
+	if tail := l.latestFailureOutputTail(originalAttempt); tail != "" {
+		b.WriteString("\nRecent failure output (tail):\n")
+		b.WriteString(tail)
+	}
+	b.WriteString("\n")
+	b.WriteString(instruction)
+	return b.String(), nil
 }

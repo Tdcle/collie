@@ -112,9 +112,9 @@ func (l *TaskLedger) GetTask(id string) (Task, error) { return readTask(l.readDB
 func readAttempt(db ledgerReader, id string) (TaskAttempt, error) {
 	var a TaskAttempt
 	var identity string
-	err := db.QueryRow(`SELECT coalesce(nullif(driver,''),'legacy'),handle_id,CASE WHEN driver NOT IN ('','legacy') THEN cast(instance_epoch AS INTEGER) ELSE 0 END,rework_mode,previous_attempt_id,cwd,attempt_id,task_id,seq,machine,engine,requested_model,actual_model,actual_effort,effort,
+	err := db.QueryRow(`SELECT coalesce(nullif(driver,''),'legacy'),handle_id,CASE WHEN driver NOT IN ('','legacy') THEN cast(instance_epoch AS INTEGER) ELSE 0 END,rework_mode,previous_attempt_id,cwd,coalesce(base_sha,''),coalesce(head_sha,''),coalesce(diff_hash,''),attempt_id,task_id,seq,machine,engine,requested_model,actual_model,actual_effort,effort,
  worker_name,pane_id,native_session_id,instance_epoch,status,started_at,ended_at,ack_state,coalesce((SELECT json_extract(e.payload_json,'$.identity') FROM task_events e WHERE e.attempt_id=task_attempts.attempt_id AND kind='attempt_started' LIMIT 1),'') FROM task_attempts WHERE attempt_id=?`, id).
-		Scan(&a.Driver, &a.HandleID, &a.Epoch, &a.ReworkMode, &a.PreviousAttemptID, &a.Cwd, &a.AttemptID, &a.TaskID, &a.Seq, &a.Machine, &a.Engine, &a.RequestedModel, &a.ActualModel, &a.ActualEffort, &a.Effort, &a.WorkerName,
+		Scan(&a.Driver, &a.HandleID, &a.Epoch, &a.ReworkMode, &a.PreviousAttemptID, &a.Cwd, &a.BaseSHA, &a.HeadSHA, &a.DiffHash, &a.AttemptID, &a.TaskID, &a.Seq, &a.Machine, &a.Engine, &a.RequestedModel, &a.ActualModel, &a.ActualEffort, &a.Effort, &a.WorkerName,
 			&a.PaneID, &a.NativeSessionID, &a.InstanceEpoch, &a.Status, &a.StartedAt, &a.EndedAt, &a.AckState, &identity)
 	if err == nil && identity != "" {
 		err = json.Unmarshal([]byte(identity), &a.Identity)
@@ -122,6 +122,17 @@ func readAttempt(db ledgerReader, id string) (TaskAttempt, error) {
 	return a, err
 }
 func (l *TaskLedger) GetAttempt(id string) (TaskAttempt, error) { return readAttempt(l.readDB(), id) }
+
+func (l *TaskLedger) RecordAttemptGitAnchor(attemptID, headSHA, diffHash string) error {
+	if l == nil || l.db == nil || attemptID == "" || (headSHA == "" && diffHash == "") {
+		return nil
+	}
+	_, err := l.db.Exec(`UPDATE task_attempts
+ SET head_sha=CASE WHEN ?<>'' THEN ? ELSE head_sha END,
+     diff_hash=CASE WHEN ?<>'' THEN ? ELSE diff_hash END
+ WHERE attempt_id=?`, headSHA, headSHA, diffHash, diffHash, attemptID)
+	return err
+}
 
 func (l *TaskLedger) GetRequest(id string) (TaskRequest, error) {
 	var r TaskRequest

@@ -58,9 +58,9 @@ func (l *TaskLedger) StartAttempt(key string, a AttemptSpec) (TaskReceipt, error
 				return err
 			}
 		}
-		_, err := m.tx.Exec(`INSERT INTO task_attempts(driver,handle_id,instance_epoch,rework_mode,previous_attempt_id,cwd,attempt_id,task_id,seq,machine,engine,requested_model,actual_model,actual_effort,effort,worker_name,status,started_at)
- SELECT ?,?,?,?,?,?,?,?,COALESCE(MAX(seq),0)+1,?,?,?,?,?,?,?,'starting',? FROM task_attempts WHERE task_id=?`,
-			firstNonEmpty(a.Driver, "legacy"), a.HandleID, epochText(a.Epoch), a.ReworkMode, a.PreviousAttemptID, a.Cwd, a.AttemptID, a.TaskID, a.Machine, a.Engine, a.RequestedModel, a.ActualModel, a.ActualEffort, a.Effort, a.WorkerName, m.now, a.TaskID)
+		_, err := m.tx.Exec(`INSERT INTO task_attempts(driver,handle_id,instance_epoch,rework_mode,previous_attempt_id,cwd,base_sha,attempt_id,task_id,seq,machine,engine,requested_model,actual_model,actual_effort,effort,worker_name,status,started_at)
+ SELECT ?,?,?,?,?,?,NULLIF(?,''),?,?,COALESCE(MAX(seq),0)+1,?,?,?,?,?,?,?,'starting',? FROM task_attempts WHERE task_id=?`,
+			firstNonEmpty(a.Driver, "legacy"), a.HandleID, epochText(a.Epoch), a.ReworkMode, a.PreviousAttemptID, a.Cwd, a.BaseSHA, a.AttemptID, a.TaskID, a.Machine, a.Engine, a.RequestedModel, a.ActualModel, a.ActualEffort, a.Effort, a.WorkerName, m.now, a.TaskID)
 		if err != nil {
 			return err
 		}

@@ -69,7 +69,7 @@ func (sp *Super) registerDispatch(w *Worker, id spawnIdentity, model, effort str
 		// documents, even when optional memory injection is disabled.
 		w.Task += contractContext(contract, w.Task)
 	}
-	_, err = sp.ledger.StartAttempt("start/"+id.RequestID, AttemptSpec{Identity: w.Identity, Driver: w.Driver, HandleID: w.HandleID, Epoch: w.Epoch, ReworkMode: w.ReworkMode, Cwd: w.Cwd, PreviousAttemptID: id.PreviousAttemptID, DispatchHash: id.Hash, TaskID: w.TaskID, AttemptID: w.AttemptID, Machine: w.Machine, Engine: kinds[w.Kind], RequestedModel: model, ActualModel: w.ActualModel, ActualEffort: w.ActualEffort, Effort: effort, WorkerName: w.Name})
+	_, err = sp.ledger.StartAttempt("start/"+id.RequestID, AttemptSpec{Identity: w.Identity, Driver: w.Driver, HandleID: w.HandleID, Epoch: w.Epoch, ReworkMode: w.ReworkMode, Cwd: w.Cwd, BaseSHA: firstNonEmpty(id.BaseSHA, w.WorktreeBaseSHA), PreviousAttemptID: id.PreviousAttemptID, DispatchHash: id.Hash, TaskID: w.TaskID, AttemptID: w.AttemptID, Machine: w.Machine, Engine: kinds[w.Kind], RequestedModel: model, ActualModel: w.ActualModel, ActualEffort: w.ActualEffort, Effort: effort, WorkerName: w.Name})
 	return err
 }
 
