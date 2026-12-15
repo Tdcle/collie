@@ -341,7 +341,7 @@ func TestEngineFailureRestart(t *testing.T) {
 	// Simulate losing all in-memory updates after the ledger commit.
 	ledgerOK[string](t)(f.sp.ledger.consumeEnginePage(w, failurePage(t, w, 100, "interrupted"), SessionSnapshot{}))
 	for range 2 {
-		sp := ledgerOK[*Super](t)(newSuper(f.hub, f.sp.dir))
+		sp := openTestSuper(t, f.hub, f.sp.dir)
 		cur := sp.st.Workers[w.Name]
 		if cur.LastError != "routing failed" || cur.Status != "error" || cur.ApprovalID != "" {
 			t.Fatal(cur)
@@ -365,7 +365,7 @@ func TestEngineFailureRestart(t *testing.T) {
 		if err := sp.flush(); err != nil {
 			t.Fatal(err)
 		}
-		if err := sp.db.Close(); err != nil {
+		if err := sp.closeDB(); err != nil {
 			t.Fatal(err)
 		}
 	}

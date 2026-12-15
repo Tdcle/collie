@@ -174,12 +174,14 @@ func TestWatchStartupMissingBinding(t *testing.T) {
 	ok(l.Dispatch("dispatch", ledgerContract()))
 	ok(l.StartAttempt("start/original", AttemptSpec{TaskID: "t", AttemptID: "a", Machine: "win", WorkerName: "runner", Engine: "codex"}))
 	for range 2 {
-		sp := ledgerOK[*Super](t)(newSuper(&Server{home: dir}, dir))
+		sp := openTestSuper(t, &Server{home: dir}, dir)
 		assertWatch(t, sp, 1)
 		if len(sp.st.Workers) != 0 || len(sp.st.Entries) != 1 || !strings.Contains(sp.st.Entries[0].Text, "缺少 Worker 绑定") {
 			t.Fatal("unexpected relaunch or missing notice")
 		}
-		sp.db.Close()
+		if err := sp.closeDB(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

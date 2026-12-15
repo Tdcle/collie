@@ -138,11 +138,7 @@ func newRouterEngineTestSuper(t *testing.T, dir string, factory func() EngineDri
 	}
 	t.Cleanup(func() { _ = srv.receipts.Close() })
 
-	sp, err := newSuper(srv, dir)
-	if err != nil {
-		t.Fatalf("newSuper: %v", err)
-	}
-	t.Cleanup(func() { _ = sp.db.Close() })
+	sp := openTestSuper(t, srv, dir)
 	srv.sup = sp
 	return srv, sp
 }

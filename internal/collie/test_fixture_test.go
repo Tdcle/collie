@@ -11,7 +11,38 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 )
+
+// newSuper opens separate read and write pools for an on-disk herd.db.
+// Close both before TempDir cleanup, including on early test failures.
+func openTestSuper(t *testing.T, srv *Server, dir string) *Super {
+	t.Helper()
+	sp, err := newSuper(srv, dir)
+	if err != nil {
+		t.Fatalf("newSuper: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := sp.closeDB(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+	return sp
+}
+
+func TestSuperClosesBothPools(t *testing.T) {
+	dir := t.TempDir()
+	var sp *Super
+	t.Run("open", func(t *testing.T) {
+		sp = openTestSuper(t, &Server{home: dir}, dir)
+		if sp.roDB == nil || sp.roDB == sp.db {
+			t.Fatal("expected separate pools for an on-disk database")
+		}
+	})
+	if sp != nil && (sp.db.Ping() == nil || sp.roDB.Ping() == nil) {
+		t.Fatal("database pool still open after test cleanup")
+	}
+}
 
 func newTestServerEnv(t *testing.T) (*Server, *Super) {
 	t.Helper()
@@ -27,15 +58,11 @@ func newTestServerEnv(t *testing.T) (*Server, *Super) {
 		dispatchQuota:  func(string) (MachineQuota, bool) { return MachineQuota{}, false },
 		dispatchModels: func(context.Context, string, string) (*ModelInfo, error) { return nil, nil },
 	}
-	sp, err := newSuper(srv, dir)
-	if err != nil {
-		t.Fatalf("newSuper: %v", err)
-	}
+	sp := openTestSuper(t, srv, dir)
 	srv.sup = sp
 	t.Cleanup(func() {
 		sp.cancelRouterRetry()
 		sp.cancelAllOfflineQueueWakes()
-		_ = sp.closeDB()
 	})
 	return srv, sp
 }
@@ -72,7 +99,12 @@ func newRuntimeFixture(t *testing.T) *runtimeFixture {
 	hub, sp := newTestServerEnv(t)
 	hubReceiptDir := t.TempDir()
 	hub.initReceipts(hubReceiptDir)
-	t.Cleanup(func() { hub.receipts.Close() })
+	if hub.receipts == nil {
+		t.Fatal("hub receipt storage")
+	}
+	// Local dispatch tests can replace the fixture's storage and engine.
+	receipts := hub.receipts
+	t.Cleanup(func() { receipts.Close() })
 	routerDrv := newStubRouterDriver("fixture-router-session")
 	hubEM, err := NewEngineManager(4, 128, func() EngineDriver { return routerDrv })
 	if err != nil {
@@ -81,7 +113,11 @@ func newRuntimeFixture(t *testing.T) *runtimeFixture {
 	hubEM.factories[acpDriver] = func() EngineDriver { return routerDrv }
 	hubEM.journal = hub.receipts
 	hub.engines = hubEM
-	t.Cleanup(hub.closeEngines)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = hubEM.Close(ctx)
+	})
 	sp.mu.Lock()
 	sp.st.Settings.RouterKind = "codex"
 	sp.mu.Unlock()

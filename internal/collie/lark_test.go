@@ -172,11 +172,7 @@ func TestFeishuBotWebhookAndTestNotifyEndpoint(t *testing.T) {
 	// Verify /api/super/notify/test sends immediately even while Seen is active and auto-saves webhook!
 	dir := t.TempDir()
 	srv := &Server{fleet: newFleet("hub", dir), home: dir, publicURLs: []string{"https://101.200.80.58"}}
-	sp, err := newSuper(srv, dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sp.db.Close()
+	sp := openTestSuper(t, srv, dir)
 	srv.sup = sp
 	sp.Seen("https://101.200.80.58") // user is looking right at Settings page!
 

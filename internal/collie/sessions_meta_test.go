@@ -301,11 +301,7 @@ func TestHostCodexProjectSyncAndDismiss(t *testing.T) {
 func TestSuperReportBlockedTone(t *testing.T) {
 	dir := t.TempDir()
 	srv := &Server{home: dir}
-	sp, err := newSuper(srv, dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sp.db.Close()
+	sp := openTestSuper(t, srv, dir)
 
 	sp.st.Workers["w1"] = &Worker{Name: "w1", Thread: "chat"}
 	sp.st.Workers["w2"] = &Worker{Name: "w2", Thread: "chat"}
@@ -590,12 +586,8 @@ func TestCollieWorkerPersistenceAndBackfill(t *testing.T) {
 		token: "tok",
 		home:  dir,
 	}
-	sup, err := newSuper(srv, dir)
-	if err != nil {
-		t.Fatalf("newSuper: %v", err)
-	}
+	sup := openTestSuper(t, srv, dir)
 	srv.sup = sup
-	defer srv.sup.db.Close()
 
 	// Simulate yesterday's worker (>12h old, ended) and an ended history session spawned earlier.
 	yesterday := time.Now().Add(-36 * time.Hour)

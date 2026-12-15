@@ -11,11 +11,7 @@ import (
 func TestBrowserSayReceiptSurvivesRetry(t *testing.T) {
 	dir := t.TempDir()
 	srv := &Server{fleet: newFleet("hub", dir), home: dir}
-	sp, err := newSuper(srv, dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sp.db.Close()
+	sp := openTestSuper(t, srv, dir)
 	srv.sup = sp
 	send := func(key string) string {
 		t.Helper()
@@ -48,11 +44,7 @@ func TestBrowserSayReceiptSurvivesRetry(t *testing.T) {
 func TestDispatchPriorityAndProjectAwareness(t *testing.T) {
 	dir := t.TempDir()
 	srv := &Server{fleet: newFleet("hub", dir), home: dir}
-	sp, err := newSuper(srv, dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sp.db.Close()
+	sp := openTestSuper(t, srv, dir)
 	srv.sup = sp
 
 	sp.mu.Lock()

@@ -173,12 +173,9 @@ func TestQuotaAwareDispatchAndRouterFailover(t *testing.T) {
 	dir := t.TempDir()
 	home := t.TempDir()
 	hr := newFleet("hub", home)
+	hr.local.Online = false // Only the remote machines participate, independent of installed CLIs.
 	s := &Server{home: home, fleet: hr}
-	sp, err := newSuper(s, dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sp.db.Close()
+	sp := openTestSuper(t, s, dir)
 	s.sup = sp
 
 	// Register two remote computers: Mac (currently offline) and Win (online with claude + codex).
@@ -194,6 +191,8 @@ func TestQuotaAwareDispatchAndRouterFailover(t *testing.T) {
 	// Seed cached quota telemetry: Win's Claude (DeepSeek) is exhausted (-2.17), Win's Codex is 100% healthy!
 	f := false
 	hubQuotaState.Lock()
+	oldAt := hubQuotaState.at
+	oldWin, hadWin := hubQuotaState.lastMap["win"]
 	hubQuotaState.at = time.Now()
 	hubQuotaState.lastMap["win"] = MachineQuota{
 		ID: "win", Name: "Win", Online: true,
@@ -205,7 +204,12 @@ func TestQuotaAwareDispatchAndRouterFailover(t *testing.T) {
 	hubQuotaState.Unlock()
 	defer func() {
 		hubQuotaState.Lock()
-		delete(hubQuotaState.lastMap, "win")
+		hubQuotaState.at = oldAt
+		if hadWin {
+			hubQuotaState.lastMap["win"] = oldWin
+		} else {
+			delete(hubQuotaState.lastMap, "win")
+		}
 		hubQuotaState.Unlock()
 	}()
 

@@ -29,6 +29,8 @@ func initTestGitRepo(t *testing.T) (string, string) {
 		return strings.TrimSpace(string(out))
 	}
 	runGit("init", "-b", "main")
+	// Reset assertions compare the exact bytes written below.
+	runGit("config", "core.autocrlf", "false")
 	if err := os.WriteFile(filepath.Join(dir, "app.txt"), []byte("v1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}

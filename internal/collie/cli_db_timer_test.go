@@ -11,11 +11,7 @@ import (
 
 func TestOneShotOffTimersAutoPrunedAndRecurringKept(t *testing.T) {
 	dir := t.TempDir()
-	sp, err := newSuper(&Server{home: dir}, dir)
-	if err != nil {
-		t.Fatalf("newSuper: %v", err)
-	}
-	defer sp.closeDB()
+	sp := openTestSuper(t, &Server{home: dir}, dir)
 
 	now := time.Now().Truncate(time.Second)
 	oneShot := &Timer{ID: "m1", Spec: "in 5s", Thread: mainThread, Text: "once", NextRun: now.Add(-time.Second), Enabled: true}
@@ -80,11 +76,7 @@ func TestStartupPrunesHistoricalOffOneShotTimers(t *testing.T) {
 	}
 	db.Close()
 
-	sp, err := newSuper(&Server{home: dir}, dir)
-	if err != nil {
-		t.Fatalf("newSuper: %v", err)
-	}
-	defer sp.closeDB()
+	sp := openTestSuper(t, &Server{home: dir}, dir)
 
 	ids := map[string]bool{}
 	for _, tm := range sp.st.Timers {

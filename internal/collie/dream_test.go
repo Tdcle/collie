@@ -11,11 +11,7 @@ import (
 func TestDreamCatchUpBackoffAndOfflineDeferral(t *testing.T) {
 	dir := t.TempDir()
 	srv := &Server{fleet: newFleet("hub", dir), home: dir}
-	sp, err := newSuper(srv, dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sp.db.Close()
+	sp := openTestSuper(t, srv, dir)
 	srv.sup = sp
 
 	loc := time.Local

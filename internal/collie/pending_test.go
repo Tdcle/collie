@@ -13,11 +13,7 @@ import (
 func TestLongReplyOptionsRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	srv := &Server{home: dir}
-	sp, err := newSuper(srv, dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sp.db.Close()
+	sp := openTestSuper(t, srv, dir)
 	srv.sup = sp
 
 	const prefix = "把新方案发给「调研退化场景分割方向」更新协议与实验矩阵，并同步给"
@@ -77,11 +73,7 @@ func TestParseReplyOptionsAndCheck(t *testing.T) {
 func TestRouterActivityNeverLeaksStaleTerminalTitleAndRecordsSidebarDispatch(t *testing.T) {
 	dir := t.TempDir()
 	srv := &Server{home: dir}
-	sp, err := newSuper(srv, dir)
-	if err != nil {
-		t.Fatalf("newSuper: %v", err)
-	}
-	defer sp.db.Close()
+	sp := openTestSuper(t, srv, dir)
 	srv.sup = sp
 
 	// Simulate a user prompt followed by an interim progress ack and a live step:
@@ -112,11 +104,7 @@ func TestRouterActivityNeverLeaksStaleTerminalTitleAndRecordsSidebarDispatch(t *
 func TestPendingResolutionDismissAndPersistence(t *testing.T) {
 	dir := t.TempDir()
 	srv := &Server{home: dir}
-	sp, err := newSuper(srv, dir)
-	if err != nil {
-		t.Fatalf("newSuper: %v", err)
-	}
-	defer sp.db.Close()
+	sp := openTestSuper(t, srv, dir)
 
 	// 1. Reply with --opt creates a pending item.
 	e1, _ := sp.Reply(mainThread, "选择部署环境？", "", []string{"预发环境", "生产环境", "预发环境"}, true)
@@ -148,11 +136,7 @@ func TestPendingResolutionDismissAndPersistence(t *testing.T) {
 
 	// 4. Dismissing e1 persists across reload from SQLite.
 	sp.Dismiss(e1.ID)
-	sp2, err := newSuper(srv, filepath.Clean(dir))
-	if err != nil {
-		t.Fatalf("reload newSuper: %v", err)
-	}
-	defer sp2.db.Close()
+	sp2 := openTestSuper(t, srv, filepath.Clean(dir))
 	sp2.mu.Lock()
 	pend2 := sp2.pendingLocked(time.Now())
 	sp2.mu.Unlock()

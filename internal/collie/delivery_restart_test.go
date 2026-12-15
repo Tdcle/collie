@@ -36,11 +36,7 @@ func TestControlledRestartDrainsAndRestores(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	restored, err := newSuper(srv, sp.dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer restored.db.Close()
+	restored := openTestSuper(t, srv, sp.dir)
 	if len(restored.lastRouter) != 1 || restored.lastRouter[0] != restored.st.trigger(sent.ID) || restored.lastRouter[0].Status != "delivered" || !restored.routerAskedChat || restored.routerAskedAt.IsZero() {
 		t.Fatal("lost submitted turn")
 	}

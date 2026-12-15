@@ -201,11 +201,10 @@ func TestProjectMemoryReviewAndRecovery(t *testing.T) {
 	if err := os.WriteFile(p, []byte("old"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := sp.db.Close(); err != nil {
+	if err := sp.closeDB(); err != nil {
 		t.Fatal(err)
 	}
-	reopened := ledgerOK[*Super](t)(newSuper(&Server{home: sp.dir}, sp.dir))
-	defer reopened.db.Close()
+	reopened := openTestSuper(t, &Server{home: sp.dir}, sp.dir)
 	assertProjection(t, reopened, edit)
 	var revisions int
 	if err := reopened.db.QueryRow("SELECT count(*) FROM project_memory_revisions").Scan(&revisions); err != nil || revisions != 1 {
