@@ -1,0 +1,1006 @@
+  // ───────────────────────────── settings: grouped by what they are about
+  const ROLE_KINDS = [["codex", "Codex"], ["agy", "Antigravity"], ["pi", "Pi"]];
+  const ROLE_KIND_LABEL = { codex: "Codex", agy: "Antigravity", pi: "Pi" };
+  let roleProfiles = [];
+  let roleEditor = null; // null | { mode: "create" | "edit", index: number, draft: RoleProfile, saving: boolean, error: string }
+  let roleDeletingIdx = -1;
+
+  function normalizeRoleClient(r = {}) {
+    const k = r.kind === "antigravity" ? "agy" : String(r.kind || "codex").trim();
+    return {
+      name: String(r.name || "").trim(),
+      note: String(r.note || "").trim(),
+      machine: String(r.machine || "").trim(),
+      kind: ["codex", "agy", "pi"].includes(k) ? k : "codex",
+      model: String(r.model || "").trim(),
+      effort: String(r.effort || "").trim(),
+    };
+  }
+  function roleMachineLabel(machineId) {
+    const id = String(machineId || "").trim();
+    if (!id) return "跟随项目";
+    if (id === "hub") {
+      const localM = (state.machines || []).find((m) => m && m.local && !m.hub);
+      if (localM?.name && localM.name !== "本机") return localM.name;
+      return "Hub";
+    }
+    const found = (state.machines || []).find((m) => m && !m.local && !m.hub && m.id === id);
+    if (found?.name) return found.name + (found.online === false ? "（离线）" : "");
+    if (id === "wlc") return "Win";
+    return id;
+  }
+  function roleMachineOptions(currentMachine = "") {
+    const cur = String(currentMachine || "").trim();
+    const opts = [{ value: "", label: "跟随项目 / 自动", os: "" }];
+    const seen = new Set([""]);
+    let hasLocal = false;
+    for (const m of (state.machines || [])) {
+      if (!m || m.hub) continue;
+      if (m.local) {
+        hasLocal = true;
+        if (!seen.has("hub")) {
+          seen.add("hub");
+          const baseName = m.name && m.name !== "本机" ? m.name : "Hub";
+          const suffix = m.online === false ? "（离线）" : "";
+          opts.push({ value: "hub", label: baseName + suffix, os: osKey(m.os) });
+        }
+      } else if (m.id && !seen.has(m.id)) {
+        seen.add(m.id);
+        const suffix = m.online === false ? "（离线）" : "";
+        opts.push({ value: m.id, label: (m.name || m.id) + suffix, os: osKey(m.os) });
+      }
+    }
+    if (!hasLocal && !seen.has("hub")) {
+      seen.add("hub");
+      opts.push({ value: "hub", label: "Hub", os: "linux" });
+    }
+    if (cur && !seen.has(cur)) {
+      seen.add(cur);
+      opts.push({ value: cur, label: roleMachineLabel(cur), os: "" });
+    }
+    return opts;
+  }
+  function roleApiMachine(machineVal, kindVal) {
+    const m = String(machineVal || "").trim();
+    if (m === "hub") return "";
+    if (m) return m;
+    const ms = runnableMachines();
+    const kShort = kindVal === "antigravity" ? "agy" : kindVal;
+    return ms.find((x) => !x.agents || x.agents.includes(kShort))?.id || ms[0]?.id || "";
+  }
+  async function fillRoleModels(form) {
+    if (!form) return;
+    const kindSel = form.role_kind || $('[name="role_kind"]', form);
+    const machineSel = form.role_machine || $('[name="role_machine"]', form);
+    const modelSel = form.role_model || $('[name="role_model"]', form);
+    const effSel = form.role_effort || $('[name="role_effort"]', form);
+    if (!kindSel || !modelSel || !effSel) return;
+    enhance(modelSel); enhance(effSel);
+    const kShort = kindSel.value === "antigravity" ? "agy" : (kindSel.value || "codex");
+    const apiMachine = roleApiMachine(machineSel ? machineSel.value : "", kShort);
+    const savedModel = modelSel.dataset.value ?? modelSel.value;
+    const savedEffort = effSel.dataset.value ?? effSel.value;
+    const seq = modelSel._loadSeq = (modelSel._loadSeq || 0) + 1;
+    modelSel.innerHTML = `<option value="">读取中…</option>`;
+    syncPick(modelSel);
+    const info = await modelsFor(kShort, apiMachine);
+    if (seq !== modelSel._loadSeq) return;
+    const { model: want, effort: wantEff } = modelChoice(info, savedModel, savedEffort);
+    effSel.dataset.value = wantEff || savedEffort || "";
+    const notice = $('[data-role-probe]', form);
+    const target = (state.machines || []).find(m => apiMachine ? m.id === apiMachine : m.local);
+    const known = (info.models || []).length > 0;
+    const missing = known && want && !info.models.some(m => m.id === want);
+    if (notice) {
+      notice.textContent = machineSel?.value && !target ? "指定机器不可用，保留原选择，请手动核对。"
+        : target?.online === false ? "指定机器离线，保留原选择，派发前请检查连接。"
+        : target?.agents && !target.agents.includes(kShort) ? "当前机器未提供该引擎，保留原选择，请手动核对。"
+        : !known ? "暂未取得模型能力，保留原选择。"
+        : missing || (savedEffort && !wantEff) ? "当前机器未确认支持所选模型或强度，请手动核对。"
+        : machineSel?.value ? "按指定机器和引擎派发。" : "候选模型来自 " + (target?.name || "Hub") + "，派发时以项目所在机器为准。";
+    }
+    const list = [...(info.models || [])];
+    if (want && !list.some((m) => m.id === want)) list.unshift({ id: want });
+    const sub = (m) => [m.label && m.label !== m.id ? m.id : "", m.note && m.note !== m.id && !(m.label && m.note.startsWith(m.label)) ? m.note : ""].filter(Boolean).join(" · ");
+    modelSel.innerHTML = `<option value="" data-sub="${esc(info.default ? "默认 " + info.default : "继承引擎默认设置")}">继承默认${info.default ? "（" + esc(info.default.split("/").pop()) + "）" : ""}</option>`
+      + list.map((m) => `<option value="${esc(m.id)}" data-sub="${esc(sub(m))}" ${m.id === want ? "selected" : ""}>${esc(m.label || m.id)}</option>`).join("");
+    modelSel.value = want || "";
+    delete modelSel.dataset.value;
+    const fillEffort = () => {
+      const effs = [...effortsFor(info, modelSel.value)];
+      const cur = effSel.dataset.value ?? effSel.value;
+      if (cur && !effs.includes(cur) && effSel.dataset.value) effs.unshift(cur);
+      const defE = effs.includes(info.default_effort) ? info.default_effort : "";
+      effSel.innerHTML = `<option value="" data-sub="${esc(defE ? "默认 " + (EFFORT_LABEL[defE] || defE) : "继承引擎默认设置")}">继承默认${defE ? "（" + esc(EFFORT_LABEL[defE] || defE) + "）" : ""}</option>`
+        + effs.map((e) => `<option value="${esc(e)}" data-sub="${esc(e)}" ${e === cur ? "selected" : ""}>${esc(EFFORT_LABEL[e] || e)}</option>`).join("");
+      effSel.value = effs.includes(cur) ? cur : "";
+      delete effSel.dataset.value;
+      effSel.disabled = effs.length === 0;
+      syncPick(effSel);
+    };
+    fillEffort();
+    syncPick(modelSel);
+    modelSel.onchange = () => {
+      if (roleEditor) roleEditor.draft.model = modelSel.value;
+      fillEffort();
+      if (roleEditor) roleEditor.draft.effort = effSel.value;
+      syncPick(modelSel);
+    };
+  }
+  function bindRoleProfileForm(form) {
+    if (!form || form._roleBound) return;
+    form._roleBound = true;
+    const kindSel = form.role_kind || $('[name="role_kind"]', form);
+    const machineSel = form.role_machine || $('[name="role_machine"]', form);
+    const modelSel = form.role_model || $('[name="role_model"]', form);
+    const effSel = form.role_effort || $('[name="role_effort"]', form);
+    fillRoleModels(form);
+    kindSel?.addEventListener("change", () => {
+      if (roleEditor) {
+        roleEditor.draft.kind = kindSel.value;
+        roleEditor.draft.model = "";
+        roleEditor.draft.effort = "";
+      }
+      if (modelSel) modelSel.dataset.value = "";
+      if (effSel) effSel.dataset.value = "";
+      fillRoleModels(form);
+    });
+    machineSel?.addEventListener("change", () => {
+      if (roleEditor) roleEditor.draft.machine = machineSel.value;
+      fillRoleModels(form);
+    });
+    effSel?.addEventListener("change", () => {
+      if (roleEditor) roleEditor.draft.effort = effSel.value;
+    });
+  }
+  function roleProfileEditorHTML(ed) {
+    if (!ed) return "";
+    const d = ed.draft || normalizeRoleClient({});
+    const mOpts = roleMachineOptions(d.machine);
+    const kOpts = ROLE_KINDS.map(([k, l]) => `<option value="${k}" data-glyph="${k}" ${d.kind === k ? "selected" : ""}>${l}</option>`).join("");
+    const mHtml = mOpts.map((o) => `<option value="${esc(o.value)}" ${o.os ? `data-os="${esc(o.os)}"` : ""} ${o.value === d.machine ? "selected" : ""}>${esc(o.label)}</option>`).join("");
+    return `<form class="role-editor" id="role-profile-form" novalidate>
+      <div class="role-editor-head">
+        <b>${ed.mode === "edit" ? "编辑身份卡" : "新增身份卡"}</b>
+      </div>
+      <div class="role-form-grid">
+        <label>名称<input name="role_name" value="${esc(d.name)}" placeholder="例如：前端、后端、独立验收" autocomplete="off" required></label>
+        <label>用途备注<input name="role_note" value="${esc(d.note)}" placeholder="例如：负责前端 UI 交互与样式" autocomplete="off"></label>
+        <label>机器<select name="role_machine" data-title="执行机器">${mHtml}</select></label>
+        <label>引擎<select name="role_kind" data-title="执行引擎">${kOpts}</select></label>
+        <label>模型<select name="role_model" data-title="模型" data-value="${esc(d.model || "")}"><option value="${esc(d.model || "")}" selected>${esc(d.model || "继承默认")}</option></select></label>
+        <label>思考强度<select name="role_effort" data-title="思考强度" data-value="${esc(d.effort || "")}"><option value="${esc(d.effort || "")}" selected>${esc(EFFORT_LABEL[d.effort] || d.effort || "继承默认")}</option></select></label>
+      </div>
+      <p class="muted" data-role-probe aria-live="polite"></p>
+      <p class="role-form-err" id="role-form-err" role="alert" ${ed.error ? "" : "hidden"}>${esc(ed.error || "")}</p>
+      <div class="role-editor-foot">
+        <button type="button" class="btn small ghost" data-role-cancel ${ed.saving ? "disabled" : ""}>取消</button>
+        <button type="submit" class="btn primary small" id="role-save-btn" ${ed.saving ? "disabled" : ""}>${ed.saving ? "保存中…" : "保存"}</button>
+      </div>
+    </form>`;
+  }
+  function roleProfilesInnerHTML() {
+    const roleIco = '<svg viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="9" cy="10.5" r="2"/><path d="M6.2 15.8c.7-1.4 1.7-2.1 2.8-2.1s2.1.7 2.8 2.1M14 9.5h3.5M14 13h3.5"/></svg>';
+    const listHTML = roleProfiles.length
+      ? `<div class="role-list">${roleProfiles.map((r, i) => {
+          const isEditing = roleEditor && roleEditor.mode === "edit" && roleEditor.index === i;
+          const isDel = roleDeletingIdx === i;
+          const specParts = [
+            ROLE_KIND_LABEL[r.kind] || r.kind,
+            r.model || "继承默认",
+            r.effort ? `思考 ${EFFORT_LABEL[r.effort] || r.effort}` : "默认思考",
+          ];
+          return `<div class="role-card${isEditing ? " is-editing" : ""}" data-role-card="${i}">
+            <div class="role-main">
+              <div class="role-top">
+                <b class="role-name">${esc(r.name)}</b>
+                <span class="role-chip">${esc(roleMachineLabel(r.machine))}</span>
+              </div>
+              <div class="role-specs">${specParts.map((p, idx) => `<span class="role-spec${idx === 1 && r.model ? " mono" : ""}">${esc(p)}</span>`).join('<span class="role-sep" aria-hidden="true">·</span>')}</div>
+              ${r.note ? `<p class="role-note">${esc(r.note)}</p>` : ""}
+            </div>
+            <div class="role-acts">
+              <button type="button" class="btn small ghost" data-role-edit="${i}" ${isDel ? "disabled" : ""}>编辑</button>
+              <button type="button" class="btn small ghost role-del-btn" data-role-del="${i}" ${isDel ? "disabled" : ""}>${isDel ? "删除中…" : "删除"}</button>
+            </div>
+          </div>`;
+        }).join("")}</div>`
+      : (!roleEditor ? `<div class="role-empty">暂无身份卡，新增后可按用途固定引擎、模型与思考强度</div>` : "");
+    return `<header class="role-sec-head">
+        <span class="set-ico">${roleIco}</span>
+        <div class="set-head-txt">
+          <h4>身份卡</h4>
+          <p>按用途固定机器、引擎、模型与思考强度，派活时可直接按角色选用。</p>
+        </div>
+        <button type="button" class="btn small" id="role-add-btn" data-role-add>新增身份卡</button>
+      </header>
+      ${roleEditor ? roleProfileEditorHTML(roleEditor) : ""}
+      ${listHTML}`;
+  }
+  function renderRoleProfilesSection() {
+    const sec = $("#role-profiles-sec");
+    if (!sec) return;
+    sec.innerHTML = roleProfilesInnerHTML();
+    enhanceSelects(sec);
+    if (roleEditor) {
+      bindRoleProfileForm($("#role-profile-form", sec) || $("#role-profile-form"));
+    }
+  }
+
+  // Fills a model picker and its effort picker from what that agent offers.
+  async function fillModels(form, who) {
+    const kindSel = form[who + "_kind"], modelSel = form[who + "_model"], effSel = form[who + "_effort"];
+    enhance(modelSel); enhance(effSel);
+    const kShort = kindSel.value === "antigravity" ? "agy" : kindSel.value;
+    let machine = "";
+    if (who === "worker" && form.worker_machine) {
+      machine = form.worker_machine.value;
+    } else if (who === "router") {
+      machine = form.router_machine ? form.router_machine.value : "";
+      if (machine === "hub") machine = "";
+    }
+    const savedModel = modelSel.dataset.value ?? modelSel.value, savedEffort = effSel.dataset.value ?? effSel.value;
+    const seq = modelSel._loadSeq = (modelSel._loadSeq || 0) + 1;
+    modelSel.innerHTML = `<option value="">读取中…</option>`;
+    syncPick(modelSel);
+    const info = await modelsFor(kShort, machine);
+    if (seq !== modelSel._loadSeq) return;
+    const { model: want, effort: wantEff } = modelChoice(info, savedModel, savedEffort);
+    effSel.dataset.value = wantEff;
+    const list = [...(info.models || [])];
+    if (want && !list.some((m) => m.id === want)) list.unshift({ id: want });
+    const sub = (m) => [m.label && m.label !== m.id ? m.id : "", m.note && m.note !== m.id && !(m.label && m.note.startsWith(m.label)) ? m.note : ""].filter(Boolean).join(" · ");
+    modelSel.innerHTML = `<option value="" data-sub="${esc(info.default ? "现在是 " + info.default : "用 agent 自己的设置")}">默认${info.default ? "（" + esc(info.default.split("/").pop()) + "）" : ""}</option>`
+      + list.map((m) => `<option value="${esc(m.id)}" data-sub="${esc(sub(m))}" ${m.id === want ? "selected" : ""}>${esc(m.label || m.id)}</option>`).join("")
+      + `<option value="__custom" data-sub="输入列表里没有的模型名">其他…</option>`;
+    delete modelSel.dataset.value;
+    const fillEffort = () => {
+      const effs = effortsFor(info, modelSel.value);
+      const cur = effSel.dataset.value ?? effSel.value;
+      const defE = effs.includes(info.default_effort) ? info.default_effort : "";
+      effSel.innerHTML = `<option value="" data-sub="${esc(defE ? "现在是 " + (EFFORT_LABEL[defE] || defE) : "用 agent 自己的设置")}">默认${defE ? "（" + esc(EFFORT_LABEL[defE] || defE) + "）" : ""}</option>`
+        + effs.map((e) => `<option value="${esc(e)}" data-sub="${esc(e)}" ${e === cur ? "selected" : ""}>${esc(EFFORT_LABEL[e] || e)}</option>`).join("");
+      delete effSel.dataset.value;
+      effSel.disabled = effs.length === 0;
+      syncPick(effSel);
+    };
+    fillEffort();
+    syncPick(modelSel);
+    modelSel.onchange = () => {
+      if (modelSel.value === "__custom") {
+        const v = (prompt("模型名（照 agent 的 --model 参数写）") || "").trim();
+        if (v) modelSel.add(new Option(v, v, true, true), 1);
+        else modelSel.value = "";
+      }
+      fillEffort();
+      syncPick(modelSel);
+    };
+  }
+  function bindSettings(form) {
+    if (!form || form._bound) return;
+    form._bound = true;
+    for (const who of ["router", "worker"]) {
+      fillModels(form, who);
+      form[who + "_kind"].addEventListener("change", () => {
+        const m = form[who + "_machine"] ? form[who + "_machine"].value : "";
+        const mem = getSavedModel(form[who + "_kind"].value, m);
+        form[who + "_model"].dataset.value = mem?.model || "";
+        form[who + "_effort"].dataset.value = mem?.effort || "";
+        fillModels(form, who);
+      });
+    }
+    form.router_machine?.addEventListener("change", () => fillModels(form, "router"));
+    form.worker_machine?.addEventListener("change", () => fillModels(form, "worker"));
+  }
+
+  function settingsHTML(r) {
+    const s = r.settings;
+    roleProfiles = Array.isArray(s?.roles) ? s.roles.map(normalizeRoleClient) : [];
+    roleEditor = null;
+    roleDeletingIdx = -1;
+    const kindOpts = (v, have) => [["claude", "Claude", "claude"], ["codex", "Codex", "codex"], ["antigravity", "Antigravity", "agy"], ["pi", "Pi", "pi"]].map(([k, l, g]) => {
+      const missing = Array.isArray(have) && !have.includes(g);
+      return `<option value="${k}" data-glyph="${g}" ${missing ? 'data-sub="所选电脑未安装"' : ""} ${missing && v !== k ? "disabled" : ""} ${v === k ? "selected" : ""}>${l}</option>`;
+    }).join("");
+    const modelPick = (who, model, effort) => `
+          <label>模型<select name="${who}_model" data-title="模型" data-value="${esc(model || "")}"><option value="${esc(model || "")}" selected>${esc(model || "默认")}</option></select></label>
+          <label>思考强度<select name="${who}_effort" data-title="思考强度" data-value="${esc(effort || "")}"><option value="${esc(effort || "")}" selected>${esc(EFFORT_LABEL[effort] || effort || "默认")}</option></select></label>`;
+    const rMachines = runnableMachines(s.router_machine || "");
+    const wMachines = runnableMachines(s.worker_machine || "");
+    const showRM = rMachines.length > 1 || (state.machines || []).some((m) => !m.local);
+    const showWM = wMachines.length > 1 || (state.machines || []).some((m) => !m.local);
+    const defWorkerM = s.worker_machine || preferredWorkMachine("");
+    setTimeout(() => bindSettings($("#settings-form")));
+    return `<div class="settings-stack">
+      <section class="card set-sec role-sec" id="role-profiles-sec">
+        ${roleProfilesInnerHTML()}
+      </section>
+      <form class="settings" id="settings-form">
+      <section class="card set-sec">
+        <header>
+          <span class="set-ico"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/></svg></span>
+          <div class="set-head-txt"><h4>Collie 协调大脑</h4><p>负责与你对话、理解意图、跨机拆解任务与汇总回报。手册与记忆保存在 <code>${esc(tilde(r.router_dir))}</code>，运行在其他电脑上时自动双向同步。</p></div>
+        </header>
+        <div class="set-grid ${showRM ? "" : "three"}">
+          ${showRM ? `<label>运行电脑<select name="router_machine" data-title="Collie 自己运行在哪台电脑"><option value="" data-sub="主脑机器和模型仅由你手动切换" ${!(s.router_machine || "") ? "selected" : ""}>Hub（本机）</option>${rMachines.map((m) => `<option value="${esc(m.id)}" data-os="${osKey(m.os)}" ${m.id === (s.router_machine || "") ? "selected" : ""}>${esc(m.name)}${m.local ? "（hub）" : m.online ? "" : "（离线）"}</option>`).join("")}</select></label>` : ""}
+          <label>Agent<select name="router_kind" data-title="Collie 自己用的 agent">${kindOpts(s.router_kind)}</select></label>
+          ${modelPick("router", s.router_model, s.router_effort)}
+        </div>
+        <details class="set-adv" ${(s.router_args || []).length ? "open" : ""}><summary>更多启动参数</summary>
+          <label><input name="router_args" class="mono" value="${esc((s.router_args || []).join(" "))}" placeholder="例如 --permission-mode plan"><small>原样附加在启动命令末尾，一般无需填写</small></label>
+        </details>
+      </section>
+
+      <section class="card set-sec">
+        <header>
+          <span class="set-ico"><svg viewBox="0 0 24 24"><path d="M5 12h13M13 7l5 5-5 5"/><rect x="3" y="4" width="4" height="16" rx="1.5"/></svg></span>
+          <div class="set-head-txt"><h4>默认派活偏好（兜底默认）</h4><p>当对话未提及特定电脑上的项目、且输入框处于「自动派活」时优先使用的默认电脑与 Agent；若默认电脑离线会自动切至其他在线电脑。</p></div>
+        </header>
+        <div class="set-grid three">
+          <label>Agent<select name="worker_kind" data-title="派活默认用">${kindOpts(s.worker_kind)}</select></label>
+          ${modelPick("worker", s.worker_model, s.worker_effort)}
+        </div>
+        <div class="set-grid three">
+          ${showWM ? `<label>执行电脑<select name="worker_machine" data-title="派活默认在哪台电脑">${wMachines.map((m) => `<option value="${esc(m.id)}" data-os="${osKey(m.os)}" ${m.id === defWorkerM ? "selected" : ""}>${esc(m.name)}${m.local ? "（hub）" : m.online ? "" : "（离线）"}</option>`).join("")}</select></label>` : ""}
+          <label class="${showWM ? "span2" : "span3"}">默认工作目录<input name="worker_cwd" class="mono" value="${esc(tilde(s.worker_cwd))}"></label>
+        </div>
+      </section>
+
+      <section class="card set-sec">
+        <header>
+          <span class="set-ico"><svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg></span>
+          <div class="set-head-txt"><h4>记忆轮转与夜间整理</h4><p>对话上下文较长时自动平滑交接至新会话，核心进展写入 <code>memory/</code> 继承；每晚自动回顾对话、去重压缩记忆。</p></div>
+        </header>
+        <div class="set-grid">
+          <label>上下文达到多少时平滑换新会话<select name="rotate_pct" data-title="上下文达到多少时换新会话">${[50, 60, 70, 80, -1].map((p) => `<option value="${p}" ${(s.rotate_pct || 60) === p ? "selected" : ""}>${p < 0 ? "从不自动轮转" : p + "%"}</option>`).join("")}</select><small>按当前 Agent 模型的上下文窗口容量计算</small></label>
+          <label>每晚自动整理记忆时间<select name="dream_at" data-title="每晚整理记忆时间">${["02:00", "04:00", "06:00", "off"].map((t) => `<option value="${t}" ${(s.dream_at || "04:00") === t ? "selected" : ""}>${t === "off" ? "关闭自动整理" : "每天 " + t}</option>`).join("")}</select><small>当天无新对话时自动跳过，不消耗额外 Token</small></label>
+        </div>
+      </section>
+
+      <section class="card set-sec">
+        <header>
+          <span class="set-ico"><svg viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg></span>
+          <div class="set-head-txt"><h4>外部消息通知</h4><p>当你离开网页时，自动通过飞书推送 Collie 总控汇报以及各项目独立会话的任务完成、待确认与异常提醒。</p></div>
+        </header>
+        <div class="set-grid">
+          <label class="check span3"><input type="checkbox" name="notify_lark" ${s.notify_lark ? "checked" : ""}> 使用 Hub 上的 lark-cli 发送飞书私聊提醒<small id="lark-who" class="muted">· 正在检测 Hub 上的 lark-cli 状态…</small></label>
+          <label>群机器人 Webhook<input name="notify_webhook" value="${esc(s.notify_webhook || "")}" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/…"><small>支持飞书 / Lark 群自定义机器人（发送带直达按钮的交互卡片）或 Slack Webhook</small></label>
+          <label>推送触发时机<select name="notify_level" data-title="推送触发时机"><option value="normal" ${(s.notify_level === "normal" || (!s.notify_webhook && !s.notify_lark)) ? "selected" : ""} data-sub="任务跑完、需要确认或报错时均推送飞书卡片">包含任务完成与需介入提醒</option><option value="quiet" ${(s.notify_level === "quiet" && (s.notify_webhook || s.notify_lark)) ? "selected" : ""} data-sub="平时静默，仅在任务阻塞待确认或报错时推送">仅在需要你介入时</option></select><small>当前浏览器前台打开 Collie 页面时自动静音免打扰</small></label>
+        </div>
+        <div class="notify-test-bar">
+          <button type="button" class="btn small" data-act="test-notify">发送测试通知</button>
+          <span class="muted" id="notify-test-msg">填好飞书群机器人 Webhook 后可直接点击测试（成功将自动保存通知配置）</span>
+        </div>
+      </section>
+
+      <div class="set-actions">
+        <button type="button" class="btn small" data-act="router-restart">重启 Collie</button>
+        <span class="set-hint">保存后全局生效</span>
+        <span class="grow"></span>
+        <button class="btn primary small">保存全局设置</button>
+      </div>
+    </form>
+    </div>`;
+  }
+
+  $("#panel-body").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    try {
+      if (f.id === "timer-form") {
+        const r = buildTimerSpec(readScheduleFromContainer(f), { requireFuture: true });
+        if (r.err) { toast(r.err, "attn"); return; }
+        await api("/api/super/timers", { body: { spec: r.spec, text: f.text.value, target: f.target.value, owner: "you" } });
+        toast(`已添加：${describeSpec(r.spec)}`);
+        $("#panel-body")._timerSig = "";
+        loadPanel("timers");
+      } else if (f.id === "mem-new-note-form") {
+        let slug = f.slug.value.trim().replace(/\.md$/i, "");
+        if (!slug) { toast("请填写文件名标识", "attn"); return; }
+        const notePath = "notes/" + slug + ".md";
+        const summary = f.summary.value.trim();
+        const text = f.text.value.trim() || `# ${slug}\n`;
+        await api("/api/super/memory", { body: { path: notePath, text } });
+        invalidateMemoryCache("memory/" + notePath);
+        if (summary && memLastData?.files) {
+          const idxFile = memLastData.files.find((x) => x.name === "notes/index.md");
+          const idxPath = idxFile ? canonicalMemPath(idxFile, "file") : "memory/notes/index.md";
+          if (memLastData.meta_mode && !memFileCache.has(idxPath)) await fetchMemoryFile(idxPath);
+          const idxLoaded = idxFile ? memResolvedFile(idxFile, "file") : null;
+          const existingIdx = String(idxLoaded?.text || "# Notes\n").trimEnd();
+          if (!existingIdx.includes(slug + ".md")) {
+            await api("/api/super/memory", { body: { path: "notes/index.md", text: `${existingIdx}\n${slug}.md — ${summary}\n` } });
+            invalidateMemoryCache("memory/notes/index.md");
+          }
+        }
+        memCreatingNote = false;
+        memSelNote = notePath;
+        $("#panel-body")._memSig = "";
+        toast("已创建笔记并同步目录索引");
+        loadPanel("memory");
+      } else if (f.id === "mem-new-skill-form") {
+        const slug = f.slug.value.trim();
+        const scope = f.scope.value;
+        const desc = f.description.value.trim();
+        const mdBody = f.body.value.trim() || `# ${slug}\n`;
+        const fullText = `---\nname: ${slug}\ndescription: ${desc}\n---\n\n${mdBody}\n`;
+        await api("/api/super/skills", { body: { slug, scope, text: fullText } });
+        invalidateMemoryCache(`skills/${slug}/SKILL.md`, `.agents/skills/${slug}/SKILL.md`);
+        memCreatingSkill = false;
+        memSelSkill = slug;
+        $("#panel-body")._memSig = "";
+        toast(scope === "shared" ? "已保存到 Hub 并同步至在线电脑" : "已保存到 Hub（Collie 中枢自用）");
+        loadPanel("memory");
+      } else if (f.classList.contains("mem-skill-edit")) {
+        const box = f.closest("[data-skill-slug]");
+        const slug = box.dataset.skillSlug;
+        const prevScope = box.dataset.skillScope;
+        const scope = f.scope.value;
+        await api("/api/super/skills", { body: { slug, prev_slug: slug, scope, prev_scope: prevScope, text: f.text.value } });
+        invalidateMemoryCache(`skills/${slug}/SKILL.md`, `.agents/skills/${slug}/SKILL.md`);
+        memEditing = false;
+        $("#panel-body")._memSig = "";
+        toast(scope === "shared" ? "已更新 Skill 并同步至各电脑节点" : "已更新 Skill（中枢自用）");
+        loadPanel("memory");
+      } else if (f.classList.contains("mem-edit")) {
+        const box = f.closest("[data-path]");
+        const rel = box.dataset.path;
+        await api("/api/super/memory", { body: { path: rel, text: f.text.value } });
+        invalidateMemoryCache(box.dataset.memPath, "memory/" + rel, rel);
+        memEditing = false;
+        $("#panel-body")._memSig = "";
+        toast("已保存");
+        loadPanel("memory");
+      } else if (f.id === "role-profile-form") {
+        if (!roleEditor || roleEditor.saving) return;
+        const nameEl = f.role_name || $('[name="role_name"]', f);
+        const noteEl = f.role_note || $('[name="role_note"]', f);
+        const machineEl = f.role_machine || $('[name="role_machine"]', f);
+        const kindEl = f.role_kind || $('[name="role_kind"]', f);
+        const modelEl = f.role_model || $('[name="role_model"]', f);
+        const effortEl = f.role_effort || $('[name="role_effort"]', f);
+        const nextRole = {
+          name: String(nameEl?.value || "").trim(),
+          note: String(noteEl?.value || "").trim(),
+          machine: String(machineEl?.value || "").trim(),
+          kind: String(kindEl?.value || "codex").trim(),
+          model: String(modelEl?.value || "").trim(),
+          effort: String(effortEl?.value || "").trim(),
+        };
+        roleEditor.draft = { ...nextRole };
+        roleEditor.saving = true;
+        roleEditor.error = "";
+        const errEl = $("#role-form-err", f) || $("#role-form-err");
+        const saveBtn = $("#role-save-btn", f) || $("#role-save-btn");
+        if (errEl) { errEl.hidden = true; errEl.textContent = ""; }
+        if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = "保存中…"; }
+        const nextRoles = roleEditor.mode === "edit"
+          ? roleProfiles.map((r, idx) => (idx === roleEditor.index ? nextRole : r))
+          : [...roleProfiles, nextRole];
+        try {
+          const res = await api("/api/super/settings", { body: { settings: { roles: nextRoles } } });
+          roleProfiles = Array.isArray(res?.settings?.roles) ? res.settings.roles.map(normalizeRoleClient) : nextRoles.map(normalizeRoleClient);
+          sup.roles = roleProfiles.map((r) => ({ ...r }));
+          if (typeof syncSuperRoleHighlight === "function") syncSuperRoleHighlight();
+          roleEditor = null;
+          renderRoleProfilesSection();
+          toast("身份卡已保存");
+        } catch (err) {
+          if (roleEditor) {
+            roleEditor.saving = false;
+            roleEditor.error = err.message || "保存失败";
+          }
+          if (errEl) { errEl.hidden = false; errEl.textContent = err.message || "保存失败"; }
+          if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = "保存"; }
+        }
+        return;
+      } else if (f.id === "settings-form") {
+        const cur = (await api("/api/super/settings")).settings;
+        const s = {
+          ...cur,
+          router_machine: f.router_machine ? f.router_machine.value : (cur.router_machine || ""),
+          router_kind: f.router_kind.value, router_args: f.router_args.value.split(/\s+/).filter(Boolean),
+          router_model: f.router_model.value === "__custom" ? "" : f.router_model.value, router_effort: f.router_effort.value,
+          worker_kind: f.worker_kind.value, worker_cwd: f.worker_cwd.value,
+          worker_model: f.worker_model.value === "__custom" ? "" : f.worker_model.value, worker_effort: f.worker_effort.value,
+          worker_machine: f.worker_machine ? f.worker_machine.value : (cur.worker_machine || ""),
+          rotate_pct: +f.rotate_pct.value, dream_at: f.dream_at.value,
+          notify_webhook: f.notify_webhook.value.trim(), notify_lark: f.notify_lark.checked, notify_level: f.notify_level.value,
+        };
+        delete s.router_engine;
+        delete s.reply_chars;
+        delete s.stall_minutes;
+        delete s.ask_permissions;
+        delete s.paused;
+        saveLastModel(s.router_kind, s.router_machine, s.router_model, s.router_effort);
+        saveLastModel(s.worker_kind, s.worker_machine, s.worker_model, s.worker_effort);
+        const relaunch = s.router_machine !== (cur.router_machine || "") || s.router_kind !== cur.router_kind || s.router_model !== (cur.router_model || "") || s.router_effort !== (cur.router_effort || "") || s.router_args.join(" ") !== (cur.router_args || []).join(" ");
+        const shouldRestart = relaunch && !!(sup.router?.alive || sup.router?.status === "failed");
+        const res = await api("/api/super/settings", { body: { settings: s, restart: shouldRestart } });
+        renderTarget(true);
+        toast(res.restarted ? "已保存，Collie 正在用新配置重启" : "已保存");
+      }
+    } catch (err) { toast(err.message, "attn"); }
+  });
+
+  $("#panel-body").addEventListener("toggle", (e) => {
+    if (e.target?.matches?.("details[data-ended-timers]")) {
+      endedTimersOpen = e.target.open;
+      return;
+    }
+    if (e.target?.matches?.("details[data-mem-arch]")) {
+      memArchOpen = e.target.open;
+      store.set("memArchOpen", memArchOpen);
+      const cue = e.target.querySelector(".mem-arch-cue");
+      if (cue) cue.textContent = memArchOpen ? "收起" : "展开";
+      return;
+    }
+    if (e.target?.matches?.("details.mem-fold[data-mem-path]") && e.target.open && memLastData?.meta_mode) {
+      const mp = e.target.dataset.memPath;
+      if (mp) {
+        const request = panelRead;
+        fetchMemoryFile(mp, { request, revalidate: true }).then(() => {
+          if (request?.current() && memLastData) renderMemoryDOM(memLastData, memTab);
+        });
+      }
+    }
+  }, true);
+
+  // Floating hover tooltip for SVG nodes in `#/memory` flowchart & `#/eval` charts
+  function clearMonHover() {
+    const monTip = $("#mon-tip");
+    if (monTip) monTip.hidden = true;
+    const body = $("#panel-body");
+    if (!body) return;
+    body.querySelectorAll?.(".mon-crosshair")?.forEach((el) => { el.setAttribute("hidden", ""); });
+    body.querySelectorAll?.(".mon-pt.is-active")?.forEach((el) => el.classList.remove("is-active"));
+  }
+  $("#panel-body").addEventListener("pointermove", (e) => {
+    const monTip = $("#mon-tip");
+    if (monTip) {
+      const target = e.target?.closest?.("[data-mon-tip-rows]");
+      if (target) {
+        const title = target.dataset.monTipTitle || "";
+        const rows = (target.dataset.monTipRows || "").split(";").filter(Boolean);
+        const sig = title + "\n" + rows.join(";");
+        if (monTip._sig !== sig) {
+          monTip._sig = sig;
+          monTip.innerHTML = `${title ? `<div class="mon-tip-t">${esc(title)}</div>` : ""}<div class="mon-tip-rows">${rows.map((row) => {
+            const [k, v, tone] = row.split("|");
+            return `<div class="mon-tip-row"><span>${tone ? `<i class="mon-leg-dot is-${esc(tone)}"></i>` : ""}${esc(k || "")}</span><b>${esc(v || "")}</b></div>`;
+          }).join("")}</div>`;
+        }
+        monTip.hidden = false;
+        const page = monTip.parentElement;
+        const wrap = page.getBoundingClientRect();
+        const tw = monTip.offsetWidth || 168, th = monTip.offsetHeight || 72;
+        let x = e.clientX - wrap.left + 12;
+        let y = e.clientY - wrap.top - th - 10;
+        if (x + tw > wrap.width - 8) x = Math.max(8, e.clientX - wrap.left - tw - 12);
+        if (y < 6) y = Math.min(wrap.height - th - 6, e.clientY - wrap.top + 14);
+        monTip.style.left = `${Math.round(x)}px`;
+        monTip.style.top = `${Math.round(y)}px`;
+
+        const svg = target.closest?.(".mon-line-svg");
+        if (svg && target.dataset.monIdx != null) {
+          const idx = target.dataset.monIdx;
+          const chLine = svg.querySelector(".mon-crosshair");
+          if (chLine && target.dataset.monX) {
+            chLine.setAttribute("x1", target.dataset.monX);
+            chLine.setAttribute("x2", target.dataset.monX);
+            chLine.removeAttribute("hidden");
+          }
+          svg.querySelectorAll(".mon-pt.is-active").forEach((el) => el.classList.remove("is-active"));
+          svg.querySelectorAll(`.mon-pt[data-mon-pt="${idx}"]`).forEach((el) => el.classList.add("is-active"));
+        } else {
+          page.querySelectorAll?.(".mon-crosshair")?.forEach((el) => el.setAttribute("hidden", ""));
+          page.querySelectorAll?.(".mon-pt.is-active")?.forEach((el) => el.classList.remove("is-active"));
+        }
+        return;
+      }
+      clearMonHover();
+    }
+    const tipEl = $("#mem-flow-tip");
+    if (!tipEl) return;
+    const g = e.target?.closest?.("[data-mf-tip]");
+    if (!g) {
+      if (!tipEl.hidden) tipEl.hidden = true;
+      return;
+    }
+    const title = g.dataset.mfTitle || "";
+    const body = g.dataset.mfTip || "";
+    const sig = title + "\n" + body;
+    if (tipEl._sig !== sig) {
+      tipEl._sig = sig;
+      tipEl.innerHTML = `${title ? `<div class="mft-t">${esc(title)}</div>` : ""}<div class="mft-b">${esc(body)}</div>`;
+    }
+    tipEl.hidden = false;
+    const wrap = tipEl.parentElement.getBoundingClientRect();
+    const tw = tipEl.offsetWidth || 300, th = tipEl.offsetHeight || 90;
+    let x = e.clientX - wrap.left + 14;
+    let y = e.clientY - wrap.top + 14;
+    if (x + tw > wrap.width - 10) x = Math.max(10, e.clientX - wrap.left - tw - 12);
+    if (y + th > wrap.height - 8) y = Math.max(8, e.clientY - wrap.top - th - 12);
+    tipEl.style.left = `${Math.round(x)}px`;
+    tipEl.style.top = `${Math.round(y)}px`;
+  });
+  $("#panel-body").addEventListener("pointerleave", () => {
+    clearMonHover();
+    const tipEl = $("#mem-flow-tip");
+    if (tipEl) tipEl.hidden = true;
+  });
+
+  $("#panel-body").addEventListener("input", (e) => {
+    if (e.target?.matches?.("[data-mem-arch-filter]")) {
+      memArchiveFilter = e.target.value;
+      if (memLastData && view === "memory" && memTab === "archive") {
+        const q = memArchiveFilter.trim().toLowerCase();
+        const done = (memLastData.files || [])
+          .filter((f) => f.name.startsWith("tasks/done/"))
+          .map((f) => memResolvedFile(f, "file"))
+          .sort((a, b) => new Date(b.mod) - new Date(a.mod));
+        const filtered = q ? done.filter((f) => f.name.toLowerCase().includes(q) || String(f.text || "").toLowerCase().includes(q)) : done;
+        const listEl = $("#mem-done-list");
+        if (listEl) {
+          listEl.innerHTML = filtered.length
+            ? filtered.map((f) => {
+                const body = f._loaded
+                  ? md(f.text)
+                  : (f._error
+                    ? `<div class="muted">加载失败：${esc(f._error)} <button type="button" class="btn small" data-mem-reload="${esc(f.path)}">重试</button></div>`
+                    : `<div class="muted">${f._loading ? "加载中…" : "展开后按需加载正文…"}</div>`);
+                return `<details class="mem-fold" data-path="${esc(f.name)}" data-mem-path="${esc(f.path)}"><summary><span class="mono mem-name">${esc(f.name.replace(/^tasks\/done\//, ""))}</span><span class="grow">${esc(String(f.text || "").split("\n").filter((l) => !/^\s*#/.test(l)).map((l) => l.trim()).find(Boolean) || "")}</span><span class="muted mono" style="font-size:11.5px">${kb(f.size)}</span></summary><div class="mem-body msg assistant" data-view>${body}</div><div class="mem-tools"><span class="muted grow">${esc(dayTime(f.mod))} 更新</span><button type="button" class="btn small danger-ghost" data-act="mem-del" data-del-path="${esc(f.name)}">删除</button><button type="button" class="btn small" data-act="mem-edit">编辑</button></div><form class="mem-edit" hidden><textarea name="text" spellcheck="false">${esc(f.text)}</textarea><div class="form-actions"><span class="muted grow">保存至 Hub 主本。</span><button type="button" class="btn small" data-act="mem-cancel">取消</button><button class="btn primary small">保存修改</button></div></form></details>`;
+              }).join("")
+            : `<div class="mem-compact-empty">没有匹配该关键词的归档任务</div>`;
+        }
+      }
+    }
+  });
+
+  $("#panel-body").addEventListener("click", async (e) => {
+    const reloadEl = e.target.closest("[data-mem-reload]");
+    if (reloadEl) {
+      const mp = reloadEl.dataset.memReload;
+      if (mp) {
+        const request = panelRead;
+        await fetchMemoryFile(mp, { request, revalidate: true });
+        if (request?.current() && memLastData) renderMemoryDOM(memLastData, memTab);
+      }
+      return;
+    }
+    const jumpEl = e.target.closest("[data-mem-jump]");
+    if (jumpEl) {
+      const targetTab = jumpEl.dataset.memJump;
+      if (jumpEl.dataset.memNote) memSelNote = jumpEl.dataset.memNote;
+      if (jumpEl.dataset.memSkill) memSelSkill = jumpEl.dataset.memSkill;
+      PANEL_META.memory.set(targetTab);
+      beginPanelRead("memory").loading = false;
+      renderPanelTabs("memory", memLastData);
+      $("#panel-body")._memSig = "";
+      if (memLastData) {
+        renderMemoryDOM(memLastData, memTab);
+        hydrateMemoryTab(memLastData, memTab, { revalidate: true });
+      } else {
+        loadPanel("memory");
+      }
+      return;
+    }
+    const selNoteEl = e.target.closest("[data-sel-note]");
+    if (selNoteEl) {
+      beginPanelRead("memory").loading = false;
+      memSelNote = selNoteEl.dataset.selNote;
+      memEditing = false;
+      $("#panel-body")._memSig = "";
+      if (memLastData) {
+        renderMemoryDOM(memLastData, memTab);
+        hydrateMemoryTab(memLastData, memTab, { revalidate: true });
+      }
+      return;
+    }
+    const selSkillEl = e.target.closest("[data-sel-skill]");
+    if (selSkillEl) {
+      beginPanelRead("memory").loading = false;
+      memSelSkill = selSkillEl.dataset.selSkill;
+      memEditing = false;
+      $("#panel-body")._memSig = "";
+      if (memLastData) {
+        renderMemoryDOM(memLastData, memTab);
+        hydrateMemoryTab(memLastData, memTab, { revalidate: true });
+      }
+      return;
+    }
+    // Eval health panel: window switch, refresh, and CLI hint copy
+    const evalWinBtn = e.target.closest("[data-eval-win]");
+    if (evalWinBtn) {
+      const nextWin = evalWinBtn.dataset.evalWin;
+      if (["24h", "7d", "all"].includes(nextWin) && nextWin !== evalWindow) {
+        evalWindow = nextWin;
+        store.set("evalWindow", nextWin);
+        $("#panel-body")._evalSig = "";
+        loadPanel("eval");
+      }
+      return;
+    }
+    if (e.target.closest("[data-eval-refresh]")) {
+      $("#panel-body")._evalSig = "";
+      loadPanel("eval");
+      return;
+    }
+    const evalCopyBtn = e.target.closest("[data-eval-copy]");
+    if (evalCopyBtn) {
+      const cmd = evalCopyBtn.dataset.evalCopy || "";
+      if (cmd) {
+        try {
+          if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(cmd);
+          toast("已复制排查命令");
+        } catch {
+          toast("复制失败，请手动复制", "attn");
+        }
+      }
+      return;
+    }
+
+    // Local device preferences inside Settings -> 本机界面与通知
+    const prefBtn = e.target.closest(".seg[data-pref] button, button.switch[data-pref]");
+    if (prefBtn) {
+      if (prefBtn.classList.contains("switch")) {
+        const key = prefBtn.dataset.pref, on = prefBtn.getAttribute("aria-checked") !== "true";
+        if (key === "notify" && on && "Notification" in window && Notification.permission !== "granted") {
+          const p = await Notification.requestPermission();
+          if (p !== "granted") { toast("浏览器没有允许通知", "attn"); loadPanel("settings"); return; }
+        }
+        store.set(key, on);
+      } else {
+        const key = prefBtn.closest("[data-pref]").dataset.pref, v = prefBtn.dataset.v;
+        store.set(key, v);
+        if (key === "theme" || key === "text" || key === "mobileScale" || key === "sendKey") applyLook();
+      }
+      loadPanel("settings");
+      return;
+    }
+
+    const t = e.target.closest("button");
+    if (!t) return;
+    if (t.hasAttribute("data-role-add")) {
+      roleEditor = {
+        mode: "create",
+        index: -1,
+        draft: normalizeRoleClient({ name: "", note: "", machine: "", kind: "codex", model: "", effort: "" }),
+        saving: false,
+        error: "",
+      };
+      renderRoleProfilesSection();
+      $('#role-profile-form input[name="role_name"]')?.focus();
+      return;
+    }
+    if (t.hasAttribute("data-role-edit")) {
+      const idx = Number(t.dataset.roleEdit);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= roleProfiles.length) return;
+      roleEditor = {
+        mode: "edit",
+        index: idx,
+        draft: normalizeRoleClient(roleProfiles[idx]),
+        saving: false,
+        error: "",
+      };
+      renderRoleProfilesSection();
+      $('#role-profile-form input[name="role_name"]')?.focus();
+      return;
+    }
+    if (t.hasAttribute("data-role-cancel")) {
+      if (roleEditor?.saving) return;
+      roleEditor = null;
+      renderRoleProfilesSection();
+      return;
+    }
+    if (t.hasAttribute("data-role-del")) {
+      const idx = Number(t.dataset.roleDel);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= roleProfiles.length || roleDeletingIdx >= 0) return;
+      const nextRoles = roleProfiles.filter((_, i) => i !== idx);
+      roleDeletingIdx = idx;
+      renderRoleProfilesSection();
+      try {
+        const res = await api("/api/super/settings", { body: { settings: { roles: nextRoles } } });
+        roleProfiles = Array.isArray(res?.settings?.roles) ? res.settings.roles.map(normalizeRoleClient) : nextRoles.map(normalizeRoleClient);
+        sup.roles = roleProfiles.map((r) => ({ ...r }));
+        if (typeof syncSuperRoleHighlight === "function") syncSuperRoleHighlight();
+        if (roleEditor && roleEditor.mode === "edit") {
+          if (roleEditor.index === idx) roleEditor = null;
+          else if (roleEditor.index > idx) roleEditor.index -= 1;
+        }
+        toast("已删除身份卡");
+      } catch (err) {
+        toast(err.message || "删除失败", "attn");
+      } finally {
+        roleDeletingIdx = -1;
+        renderRoleProfilesSection();
+      }
+      return;
+    }
+    if (t.dataset.act === "mem-edit" || t.dataset.act === "mem-cancel") {
+      const box = t.closest("[data-path]");
+      const mp = box?.dataset?.memPath;
+      if (t.dataset.act === "mem-edit" && memLastData?.meta_mode && mp && !memFileCache.has(mp)) {
+        const request = panelRead;
+        const loaded = await fetchMemoryFile(mp, { request });
+        if (!request?.current()) return;
+        const ta = box.querySelector(".mem-edit textarea");
+        if (ta && loaded) ta.value = loaded.text || "";
+      }
+      memEditing = t.dataset.act === "mem-edit";
+      const formEl = box.querySelector(".mem-edit");
+      const viewEl = box.querySelector("[data-view]");
+      const toolsEl = box.querySelector(".mem-tools");
+      if (formEl) formEl.hidden = !memEditing;
+      if (viewEl) viewEl.hidden = memEditing;
+      if (toolsEl) toolsEl.hidden = memEditing;
+      if (memEditing) formEl?.querySelector("textarea")?.focus();
+      else { $("#panel-body")._memSig = ""; loadPanel("memory"); }
+      return;
+    }
+    if (t.dataset.act === "mem-new-note" || t.dataset.act === "mem-cancel-new-note") {
+      memCreatingNote = t.dataset.act === "mem-new-note";
+      $("#panel-body")._memSig = "";
+      if (memLastData) { $("#panel-body").innerHTML = memoryHTML(memLastData, memTab); enhanceSelects($("#panel-body")); }
+      if (memCreatingNote) $("#mem-new-note-form input[name=slug]")?.focus();
+      return;
+    }
+    if (t.dataset.act === "mem-del") {
+      const p = t.dataset.delPath;
+      if (!p || !confirm(`确认删除记忆文件「${p}」？`)) return;
+      try {
+        await api("/api/super/memory/delete", { body: { path: p } });
+        invalidateMemoryCache("memory/" + p, p);
+        if (p.startsWith("notes/") && memLastData?.files) {
+          const short = p.replace(/^notes\//, "");
+          const idxFile = memLastData.files.find((x) => x.name === "notes/index.md");
+          const idxPath = idxFile ? canonicalMemPath(idxFile, "file") : "memory/notes/index.md";
+          if (memLastData.meta_mode && !memFileCache.has(idxPath)) await fetchMemoryFile(idxPath);
+          const idxLoaded = idxFile ? memResolvedFile(idxFile, "file") : null;
+          if (idxLoaded?.text && idxLoaded.text.includes(short)) {
+            const nextLines = idxLoaded.text.split("\n").filter((l) => !l.includes(short)).join("\n");
+            await api("/api/super/memory", { body: { path: "notes/index.md", text: nextLines } });
+            invalidateMemoryCache("memory/notes/index.md");
+          }
+        }
+        if (memSelNote === p) memSelNote = "";
+        $("#panel-body")._memSig = "";
+        toast("已删除");
+        loadPanel("memory");
+      } catch (err) { toast(err.message, "attn"); }
+      return;
+    }
+    if (t.dataset.act === "skill-new" || t.dataset.act === "skill-cancel-new") {
+      memCreatingSkill = t.dataset.act === "skill-new";
+      $("#panel-body")._memSig = "";
+      if (memLastData) { $("#panel-body").innerHTML = memoryHTML(memLastData, memTab); enhanceSelects($("#panel-body")); }
+      if (memCreatingSkill) $("#mem-new-skill-form input[name=slug]")?.focus();
+      return;
+    }
+    if (t.dataset.act === "skill-edit" || t.dataset.act === "skill-cancel-edit") {
+      const box = t.closest("[data-skill-slug]");
+      const mp = box?.dataset?.memPath;
+      if (t.dataset.act === "skill-edit" && memLastData?.meta_mode && mp && !memFileCache.has(mp)) {
+        const request = panelRead;
+        const loaded = await fetchMemoryFile(mp, { request });
+        if (!request?.current()) return;
+        const ta = box.querySelector(".mem-skill-edit textarea");
+        if (ta && loaded) ta.value = loaded.text || "";
+      }
+      memEditing = t.dataset.act === "skill-edit";
+      const formEl = box?.querySelector(".mem-skill-edit");
+      const viewEl = box?.querySelector("[data-view]");
+      if (formEl) formEl.hidden = !memEditing;
+      if (viewEl) viewEl.hidden = memEditing;
+      if (memEditing) formEl?.querySelector("textarea")?.focus();
+      else { $("#panel-body")._memSig = ""; loadPanel("memory"); }
+      return;
+    }
+    if (t.dataset.act === "skill-toggle-scope") {
+      const slug = t.dataset.slug;
+      const curScope = t.dataset.curScope;
+      const nextScope = curScope === "shared" ? "router" : "shared";
+      const sk = (memLastData?.skills || []).find((x) => x.slug === slug);
+      if (!sk) return;
+      const tip = nextScope === "shared"
+        ? `将「${sk.name || slug}」切换为【全节点共享】？\n切换后，Hub 会自动把它下发同步到所有在线电脑（Mac / Win）供任意会话直接调用。`
+        : `将「${sk.name || slug}」切换为【Collie 中枢自用】？\n切换后，仅 Collie 主脑自己加载该技能，并从各电脑全局目录移除托管副本。`;
+      if (!confirm(tip)) return;
+      try {
+        const skPath = canonicalMemPath(sk, "skill");
+        if (memLastData?.meta_mode && !memFileCache.has(skPath)) await fetchMemoryFile(skPath);
+        const resolvedSk = memResolvedSkill(sk);
+        await api("/api/super/skills", { body: { slug, prev_slug: slug, scope: nextScope, prev_scope: curScope, text: resolvedSk.text } });
+        invalidateMemoryCache(`skills/${slug}/SKILL.md`, `.agents/skills/${slug}/SKILL.md`);
+        $("#panel-body")._memSig = "";
+        toast(nextScope === "shared" ? "已切换为全节点共享并下发同步" : "已切换为 Collie 中枢自用");
+        loadPanel("memory");
+      } catch (err) { toast(err.message, "attn"); }
+      return;
+    }
+    if (t.dataset.act === "skill-del") {
+      const slug = t.dataset.slug;
+      if (!slug || !confirm(`确认从 Hub 删除技能「${slug}」（并清理已同步到各节点的托管副本）？`)) return;
+      try {
+        await api("/api/super/skills/delete", { body: { slug } });
+        invalidateMemoryCache(`skills/${slug}/SKILL.md`, `.agents/skills/${slug}/SKILL.md`);
+        if (memSelSkill === slug) memSelSkill = "";
+        $("#panel-body")._memSig = "";
+        toast("已删除该 Skill");
+        loadPanel("memory");
+      } catch (err) { toast(err.message, "attn"); }
+      return;
+    }
+    if (t.dataset.act === "test-notify") {
+      const f = $("#settings-form");
+      const msgEl = $("#notify-test-msg");
+      const webhook = f?.notify_webhook?.value.trim() || "";
+      const useLark = !!f?.notify_lark?.checked;
+      const level = f?.notify_level?.value || "normal";
+      const orig = t.textContent;
+      t.disabled = true;
+      t.textContent = "发送中…";
+      if (msgEl) { msgEl.textContent = "正在向飞书发送测试卡片…"; msgEl.className = "muted"; }
+      try {
+        const res = await api("/api/super/notify/test", {
+          body: { notify_webhook: webhook, notify_lark: useLark, notify_level: level, url: location.origin },
+        });
+        const okMsg = res.warning ? `测试已部分送达（${res.warning}）` : "✓ 测试通知已送达飞书，通知配置已自动保存";
+        if (msgEl) { msgEl.textContent = okMsg; msgEl.className = res.warning ? "attn-txt" : "ok-txt"; }
+        toast(res.warning ? okMsg : "测试通知已送达飞书");
+      } catch (err) {
+        if (msgEl) { msgEl.textContent = "发送失败：" + err.message; msgEl.className = "err-txt"; }
+        toast(err.message, "attn");
+      } finally {
+        t.disabled = false;
+        t.textContent = orig;
+      }
+      return;
+    }
+    if (t.dataset.act === "dream-now") {
+      t.disabled = true; t.textContent = "开始中…";
+      try { await api("/api/super/dream", { body: {} }); toast("Collie 去做梦了"); }
+      catch (err) { toast(err.message, "attn"); }
+      $("#panel-body")._memSig = "";
+      loadPanel("memory");
+      return;
+    }
+    if (t.dataset.delTimer) {
+      const id = t.dataset.delTimer;
+      const cur = timersData.find((x) => x.id === id);
+      const label = cur ? (describeSpec(cur.spec) || cur.spec || id) : id;
+      if (typeof confirm === "function" && !confirm(`确认删除定时任务「${label}」？`)) return;
+      try {
+        await api(`/api/super/timers/${encodeURIComponent(id)}/delete`, { method: "POST", body: {} });
+        if (timerModalId === id) closeTimerModal(true);
+        toast("已删除定时任务");
+        $("#panel-body")._timerSig = "";
+        loadPanel("timers");
+      } catch (err) { toast(err.message, "attn"); }
+    } else if (t.dataset.copy) {
+      await copy(t.dataset.copy); toast("已复制");
+    } else if (t.dataset.presetSource) {
+      const src = t.dataset.presetSource, act = t.dataset.presetAction || "candidate";
+      const existing = $$(".policy").find((row) => $("[data-f=source]", row)?.value.trim() === src);
+      if (existing) {
+        const sel = $("[data-f=action]", existing);
+        if (sel) { sel.value = act; syncPick(sel); }
+        toast(`已更新 ${src} 的处理策略`);
+      } else {
+        $("#policies")?.insertAdjacentHTML("beforeend", policyRow({ source: src, action: act, allow: [] }));
+        enhanceSelects($("#policies"));
+      }
+    } else if (t.id === "add-policy") {
+      $("#policies").insertAdjacentHTML("beforeend", policyRow());
+      enhanceSelects($("#policies"));
+    } else if (t.hasAttribute("data-del-policy")) {
+      t.closest(".policy").remove();
+    } else if (t.id === "save-policies") {
+      const policies = $$(".policy").map((row) => ({
+        source: $("[data-f=source]", row).value.trim(), action: $("[data-f=action]", row).value,
+        allow: $("[data-f=allow]", row).value.split(",").map((x) => x.trim()).filter(Boolean),
+      })).filter((p) => p.source);
+      try { await api("/api/super/settings", { body: { policies } }); toast("过滤规则已保存"); } catch (err) { toast(err.message, "attn"); }
+    }
+  });
+

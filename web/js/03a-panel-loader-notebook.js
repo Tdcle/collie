@@ -1,0 +1,896 @@
+  // ───────────────────────────── panel views (运行监控 / 长期记忆 / 定时任务 / 外部触发 / 设置)
+  let evalWindow = store.get("evalWindow", "24h"); // "24h" | "7d" | "all"
+  if (!["24h", "7d", "all"].includes(evalWindow)) evalWindow = "24h";
+  let panelSeq = 0, panelRead = null;
+  function cancelPanelRead() {
+    panelRead?.controller.abort();
+    panelRead = null;
+  }
+  function beginPanelRead(which) {
+    cancelPanelRead();
+    const req = {
+      which, route: location.hash, tab: PANEL_META[which]?.cur?.(), window: evalWindow,
+      seq: ++panelSeq, controller: new AbortController(), loading: true,
+    };
+    req.current = () => req.seq === panelSeq && panelRead === req && view === which
+      && location.hash === req.route && req.tab === PANEL_META[which]?.cur?.() && req.window === evalWindow;
+    panelRead = req;
+    return req;
+  }
+  function panelEditing(which) {
+    if (which === "memory") return memEditing || memCreatingNote || memCreatingSkill || document.activeElement?.closest?.(".mem-arch-search");
+    if (which === "timers") {
+      const form = $("#timer-form");
+      return isTimerModalOpen() || document.activeElement?.closest?.("#timer-form")
+        || form?.text?.value?.trim() || (pickOpen && form?.contains(pickOpen));
+    }
+    return false;
+  }
+  let memTab = store.get("memTab", "active");       // "active" | "notes" | "skills" | "archive"
+  if (!["active", "notes", "skills", "archive"].includes(memTab)) memTab = "active";
+  let memArchOpen = store.get("memArchOpen", true);
+  let memSelNote = "";
+  let memSelSkill = "";
+  let memCreatingNote = false;
+  let memCreatingSkill = false;
+  let memArchiveFilter = "";
+  let memLastData = null;
+  const memFileCache = new Map();    // canonicalPath -> { etag, file }
+  const memFileInflight = new Map(); // canonicalPath -> Promise
+  const memFileErrors = new Map();   // canonicalPath -> errMsg
+  let memCacheVersion = 0;
+
+  function canonicalMemPath(row, kind = "file") {
+    if (!row) return "";
+    if (row.path) return row.path;
+    if (kind === "dream") return "dreams/" + (row.name || "");
+    if (kind === "skill") return (row.scope === "router" ? ".agents/skills/" : "skills/") + (row.slug || "") + "/SKILL.md";
+    return row.legacy ? (row.name || "") : "memory/" + (row.name || "");
+  }
+  function parseSkillFrontmatter(raw, fallbackSlug = "") {
+    const s = String(raw || "");
+    const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(s);
+    if (!m) return { name: fallbackSlug, description: "", body: s };
+    let name = fallbackSlug, description = "";
+    for (const line of m[1].split(/\r?\n/)) {
+      const kv = /^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/.exec(line.trim());
+      if (!kv) continue;
+      const val = kv[2].trim().replace(/^["']|["']$/g, "");
+      if (kv[1] === "name" && val) name = val;
+      if (kv[1] === "description" && val) description = val;
+    }
+    return { name, description, body: m[2] || "" };
+  }
+  function invalidateMemoryCache(...paths) {
+    let changed = false;
+    for (const p of paths) {
+      if (!p) continue;
+      if (memFileCache.delete(p)) changed = true;
+      if (memFileErrors.delete(p)) changed = true;
+    }
+    if (changed) memCacheVersion++;
+  }
+  async function fetchMemoryFile(canonicalPath, { revalidate = false, request = null } = {}) {
+    if (!canonicalPath) return null;
+    const cached = memFileCache.get(canonicalPath);
+    if (cached && !revalidate) return cached.file;
+    const key = (request?.seq || 0) + ":" + canonicalPath;
+    if (memFileInflight.has(key)) return memFileInflight.get(key);
+    const p = (async () => {
+      try {
+        const urlPath = `/api/super/memory?file=${encodeURIComponent(canonicalPath)}`;
+        const req = routeReq(urlPath);
+        const headers = {};
+        if (req.hub) headers.Authorization = "Bearer " + req.hub.token;
+        if (cached?.etag) headers["If-None-Match"] = cached.etag;
+        const res = await fetch(req.url, {
+          method: "GET", signal: request?.controller.signal,
+          headers,
+          credentials: req.hub ? "omit" : "same-origin",
+        });
+        if (request && !request.current()) return null;
+        if (!req.hub) noteBuild(res.headers.get("X-Collie-Web"));
+        if (res.status === 304 && cached) {
+          memFileErrors.delete(canonicalPath);
+          return cached.file;
+        }
+        if (res.status === 401) {
+          if (!req.hub) showLogin();
+          throw Object.assign(new Error("请重新登录后查看"), { status: 401 });
+        }
+        let data = {};
+        try { data = await res.json(); } catch {}
+        if (request && !request.current()) return null;
+        if (!res.ok) throw Object.assign(new Error(data?.error || res.statusText || "加载失败"), { status: res.status });
+        const file = data?.file || { path: canonicalPath, text: "" };
+        const etag = res.headers.get("ETag") || res.headers.get("etag") || "";
+        memFileCache.set(canonicalPath, { etag, file });
+        memFileErrors.delete(canonicalPath);
+        memCacheVersion++;
+        return file;
+      } catch (err) {
+        if (request && !request.current()) return null;
+        memFileErrors.set(canonicalPath, err?.message || "加载失败");
+        memCacheVersion++;
+        return cached?.file || null;
+      } finally {
+        memFileInflight.delete(key);
+      }
+    })();
+    memFileInflight.set(key, p);
+    return p;
+  }
+  function memResolvedFile(row, kind = "file") {
+    const path = canonicalMemPath(row, kind);
+    const cached = path ? memFileCache.get(path) : null;
+    if (cached) {
+      return { ...row, path, text: cached.file?.text ?? "", _loaded: true, _err: "" };
+    }
+    if (!memLastData?.meta_mode) {
+      return { ...row, path, text: row?.text ?? "", _loaded: true, _err: "" };
+    }
+    return { ...row, path, text: "", _loaded: false, _err: memFileErrors.get(path) || "" };
+  }
+  function memResolvedSkill(sk) {
+    const base = memResolvedFile(sk, "skill");
+    if (base._loaded && base.text) {
+      const fm = parseSkillFrontmatter(base.text, sk.slug);
+      return {
+        ...base,
+        name: sk.name && sk.name !== sk.slug ? sk.name : (fm.name || sk.slug),
+        description: sk.description || fm.description || "",
+        body: sk.body || fm.body || base.text,
+      };
+    }
+    return base;
+  }
+  function renderMemoryDOM(r, tab = memTab) {
+    const body = $("#panel-body");
+    if (!body || !r || view !== "memory" || memEditing || memCreatingNote || memCreatingSkill) return;
+    const sig = [tab, memArchOpen, memSelNote, memSelSkill, memArchiveFilter, memCacheVersion, JSON.stringify(r), sup.workers.map((w) => w.name + ":" + workerStatus(w)).join()].join("|");
+    if (sig !== body._memSig) {
+      const open = new Set([...body.querySelectorAll("details.mem-fold[open]")].map((d) => d.dataset.memPath || d.dataset.path || d.querySelector("summary")?.textContent));
+      const first = !body._memSig;
+      body._memSig = sig;
+      body.innerHTML = memoryHTML(r, tab);
+      enhanceSelects(body);
+      if (!first) body.querySelectorAll("details.mem-fold").forEach((d) => d.open = open.has(d.dataset.memPath || d.dataset.path || d.querySelector("summary")?.textContent));
+    }
+  }
+  function hydrateMemoryTab(r, tab = memTab, { revalidate = false } = {}) {
+    if (!r || !r.meta_mode) return Promise.resolve();
+    const files = r.files || [];
+    const skills = r.skills || [];
+    const dreams = r.dreams || [];
+    const toFetch = new Map(); // canonicalPath -> { row, forceReval }
+    const want = (row, kind, forceReval = revalidate) => {
+      if (!row) return;
+      const p = canonicalMemPath(row, kind);
+      if (!p) return;
+      const cached = memFileCache.get(p);
+      const stale = cached && ((row.mod && cached.file?.mod && cached.file.mod !== row.mod) || (typeof row.size === "number" && typeof cached.file?.size === "number" && cached.file.size !== row.size));
+      if (!cached || stale || forceReval) {
+        toFetch.set(p, { forceReval: Boolean(forceReval || stale) });
+      }
+    };
+    const body = $("#panel-body");
+    const openPaths = new Set(body ? [...body.querySelectorAll("details.mem-fold[open]")].map((d) => d.dataset?.memPath).filter(Boolean) : []);
+    if (tab === "active") {
+      for (const f of files) {
+        if (f.legacy || f.name === "instructions.md" || f.name === "notes/index.md" || /^tasks\/[^/]+\.md$/.test(f.name) || openPaths.has(canonicalMemPath(f, "file"))) {
+          want(f, "file");
+        }
+      }
+    } else if (tab === "notes") {
+      const idx = files.find((f) => f.name === "notes/index.md");
+      if (idx) want(idx, "file", false);
+      const topicNotes = files.filter((f) => f.name.startsWith("notes/") && f.name !== "notes/index.md").sort((a, b) => a.name.localeCompare(b.name));
+      const allNotes = [...topicNotes, ...(idx ? [idx] : [])];
+      const selName = memSelNote && allNotes.some((f) => f.name === memSelNote) ? memSelNote : ((topicNotes[0] || idx || {}).name || "");
+      const curNote = allNotes.find((f) => f.name === selName);
+      if (curNote) want(curNote, "file", revalidate);
+    } else if (tab === "skills") {
+      const selSlug = memSelSkill && skills.some((s) => s.slug === memSelSkill) ? memSelSkill : (skills[0]?.slug || "");
+      const curSkill = skills.find((s) => s.slug === selSlug);
+      if (curSkill) want(curSkill, "skill", revalidate);
+    } else if (tab === "archive") {
+      if (dreams.length) want(dreams[0], "dream");
+      for (const d of dreams) {
+        if (openPaths.has(canonicalMemPath(d, "dream"))) want(d, "dream");
+      }
+      for (const f of files) {
+        if (f.name.startsWith("tasks/done/") && openPaths.has(canonicalMemPath(f, "file"))) want(f, "file");
+      }
+    }
+    if (!toFetch.size) return Promise.resolve();
+    const request = panelRead;
+    return Promise.all([...toFetch.entries()].map(([p, opts]) => fetchMemoryFile(p, { request, revalidate: opts.forceReval }))).then(() => {
+      if (request?.current() && tab === memTab && memLastData === r) renderMemoryDOM(r, memTab);
+    });
+  }
+  let settingsTab = store.get("settingsTab", "collie"); // "collie" | "local"
+  let timersData = [];
+  let timerModalId = "";
+  let timerModalState = null; // { id, sched, text, enabled, saving, error }
+  let endedTimersOpen = false;
+  let autoTimer;
+
+  function memTabBadges(r) {
+    if (!r) return {};
+    const files = r.files || [];
+    const upFront = typeof r.up_front === "number" ? r.up_front : (r.loaded || 0);
+    const notesN = files.filter((f) => f.name.startsWith("notes/") && f.name !== "notes/index.md").length;
+    const skillsN = (r.skills || []).length;
+    const archN = (r.dreams?.length || 0) + files.filter((f) => f.name.startsWith("tasks/done/")).length;
+    return {
+      active: kb(upFront),
+      notes: notesN ? String(notesN) : "",
+      skills: skillsN ? String(skillsN) : "",
+      archive: archN ? String(archN) : "",
+    };
+  }
+
+  function renderPanelTabs(which = view, memData = memLastData) {
+    const meta = PANEL_META[which];
+    const tabsBar = $("#panel-tabs-bar"), tabsEl = $("#panel-tabs");
+    if (!tabsBar || !tabsEl) return;
+    if (meta?.tabs) {
+      const cur = meta.cur();
+      const badges = which === "memory" ? memTabBadges(memData) : {};
+      tabsBar.hidden = false;
+      tabsEl.innerHTML = meta.tabs().map(([k, l]) => {
+        const b = badges[k] ? `<span class="tab-cnt">${esc(badges[k])}</span>` : "";
+        return `<button type="button" data-tab="${k}" class="${k === cur ? "on" : ""}">${esc(l)}${b}</button>`;
+      }).join("");
+    } else {
+      tabsBar.hidden = true;
+      tabsEl.innerHTML = "";
+    }
+  }
+
+  const PANEL_META = {
+    eval: {
+      name: "运行监控",
+      sub: "调度闭环健康与底层运行水位",
+      tabs: null,
+    },
+    memory: {
+      name: "长期记忆",
+      sub: "Hub 权威托管 · 跨电脑自动同步的长期指令、按需经验库、自建 Skill 与做梦记录",
+      tabs: () => [["active", "核心预载"], ["notes", "经验笔记"], ["skills", "自建技能"], ["archive", "做梦与归档"]],
+      cur: () => memTab,
+      set: (t) => { memTab = t; store.set("memTab", t); memEditing = false; memCreatingNote = false; memCreatingSkill = false; },
+    },
+    timers: {
+      name: "定时任务",
+      sub: "周期巡检、每日提醒与延后跟进调度",
+      tabs: null,
+    },
+    hooks: {
+      name: "外部触发",
+      sub: "接入 GitHub、飞书等外部 Webhook，并配置免唤醒过滤规则",
+      tabs: null,
+    },
+    settings: {
+      name: "设置",
+      sub: "统一管理 Collie 全局中枢调度与当前设备的界面习惯",
+      tabs: () => [["collie", "Collie 全局配置"], ["local", "本机界面与通知"]],
+      cur: () => settingsTab,
+      set: (t) => { settingsTab = t; store.set("settingsTab", t); },
+    },
+  };
+
+  $("#panel-tabs").addEventListener("click", (e) => {
+    const t = e.target.closest("button")?.dataset.tab;
+    const meta = PANEL_META[view];
+    if (!t || !meta?.tabs || meta.cur() === t) return;
+    meta.set(t);
+    openPanel(view);
+  });
+
+  function openPanel(which = view) {
+    const meta = PANEL_META[which];
+    if (!meta) return;
+    memEditing = false;
+    memCreatingNote = false;
+    memCreatingSkill = false;
+    const panelEl = $("#panel");
+    if (panelEl) panelEl.dataset.panelView = which;
+    const body = $("#panel-body");
+    body.innerHTML = readStateHTML("loading");
+    body._loadedPanel = "";
+    body._memSig = "";
+    body._evalSig = "";
+    body._timerSig = "";
+    $("#panel-name").textContent = meta.name;
+    $("#panel-sub").textContent = meta.sub;
+    renderPanelTabs(which);
+    clearInterval(autoTimer);
+    loadPanel(which);
+    const interval = { eval: 15000, memory: 5000, timers: 8000 }[which];
+    if (interval) autoTimer = setInterval(() => {
+      if (!panelRead?.loading && !panelEditing(which)) loadPanel(which);
+    }, interval);
+  }
+
+  const evalPanelCache = new Map();
+  $("#panel-body")?.addEventListener("click", ev => {
+    if (ev.target.closest("[data-panel-retry]")) loadPanel();
+  });
+  async function loadPanel(which = view) {
+    const body = $("#panel-body");
+    if (!body || view !== which) return;
+    const req = beginPanelRead(which);
+    const scope = JSON.stringify([which, req.window, req.tab, req.route]);
+    if (which === "eval" && evalPanelCache.has(req.window)) {
+      const cached = evalPanelCache.get(req.window);
+      const cachedSig = req.window + "|" + JSON.stringify(cached);
+      if (cachedSig !== body._evalSig || body._loadedPanel !== scope) {
+        body._evalSig = cachedSig;
+        body.innerHTML = evalHTML(cached);
+        body._loadedPanel = scope;
+      }
+    } else if (body._loadedPanel !== scope) {
+      body.innerHTML = readStateHTML("loading");
+    }
+    const read = (path) => api(path, { signal: req.controller.signal });
+    const canRender = () => req.current() && !panelEditing(which);
+    try {
+      if (which === "eval") {
+        const reqWin = req.window;
+        const r = await read(`/api/super/eval?window=${encodeURIComponent(reqWin)}`);
+        if (!canRender()) return;
+        evalPanelCache.set(reqWin, r);
+        const sig = reqWin + "|" + JSON.stringify(r);
+        if (sig !== body._evalSig) {
+          body._evalSig = sig;
+          body.innerHTML = evalHTML(r);
+        }
+      } else if (which === "memory") {
+        const r = await read("/api/super/memory?meta=1");
+        if (!canRender()) return;
+        memLastData = r;
+        renderPanelTabs("memory", r);
+        renderMemoryDOM(r, memTab);
+        hydrateMemoryTab(r, memTab, { revalidate: false });
+      } else if (which === "timers") {
+        const r = await read("/api/super/timers");
+        if (!canRender()) return;
+        const ts = r.timers || [];
+        timersData = ts;
+        sup.timers = ts.filter((t) => t.enabled).length;
+        renderSide();
+        if (isTimerModalOpen()) return;
+        const sig = timersSig(ts);
+        if (sig !== body._timerSig) {
+          body._timerSig = sig;
+          body.innerHTML = timersHTML(ts);
+          enhanceSelects(body);
+        }
+      } else if (which === "hooks") {
+        const r = await read("/api/super/settings");
+        if (!canRender()) return;
+        body.innerHTML = hooksHTML(r);
+        enhanceSelects(body);
+      } else if (which === "settings") {
+        if (settingsTab === "local") {
+          body.innerHTML = prefsHTML();
+        } else {
+          const r = await read("/api/super/settings");
+          if (!canRender()) return;
+          body.innerHTML = settingsHTML(r);
+          enhanceSelects(body);
+          read("/api/super/lark?fresh").then((l) => {
+            if (!req.current()) return;
+            const el = $("#lark-who");
+            if (el) el.textContent = l.ready ? `发给 ${l.who || "lark-cli 登录的人"}（以机器人身份）` : `${l.problem}，所以不会发`;
+          }).catch(() => {});
+        }
+      }
+      if (canRender()) {
+        body._loadedPanel = scope;
+        body.querySelector?.("[data-read-state=stale]")?.remove?.();
+      }
+    } catch (err) {
+      if (!canRender()) return;
+      body._memSig = body._evalSig = body._timerSig = "";
+      if (body._loadedPanel === scope) {
+        if (!body.querySelector?.("[data-panel-retry]")) body.insertAdjacentHTML("afterbegin", readStateHTML("stale", "刷新失败，显示上次内容", "panel-retry"));
+      } else body.innerHTML = readStateHTML("error", err.message, "panel-retry");
+    } finally {
+      if (req.current()) req.loading = false;
+    }
+  }
+
+  // ───────────────────────────── notebook (主对话右上角轻量小本本浮卡)
+  let nbOpen = false;
+  let nbLoading = false;
+  let nbLoaded = false;
+  let nbDate = "";
+  let nbActive = { tasks: [], workers: [], pending: [] };
+  let nbToday = [];
+  let nbOlder = [];
+  let nbOlderTotal = 0;
+  let nbOlderOpen = false;
+  let nbMachine = "__all"; // "__all" | "" (Hub) | "<machine_id>"
+  let nbQuery = "";
+  const nbKnownMachines = new Set();
+  let nbRequest = null, nbError = "";
+  let nbTodayOffset = 0, nbOlderOffset = 0, nbTodayTotal = 0, nbOlderMatches = 0;
+  let nbSearchTimer = null;
+
+  const NB_SOURCE_LABEL = { artifact: "产物", report: "汇报", chat: "对话" };
+  const NB_PENDING_LABEL = { opt: "待拍板", check: "待确认", approval: "待审批" };
+  const NB_WORKER_LABEL = {
+    working: "执行中",
+    starting: "启动中",
+    waiting: "等待中",
+    retrying: "重试中",
+    blocked: "卡住",
+    error: "异常",
+    failed: "失败",
+    unknown: "待确认",
+    unconfirmed: "待确认",
+  };
+  const NB_ATTN_WORKER = new Set(["blocked", "error", "failed"]);
+  const NB_LIVE_WORKER = new Set(["working", "starting", "waiting", "blocked", "retrying", "error", "failed", "unknown", "unconfirmed"]);
+  const NB_ICO_EYE = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.8"/></svg>`;
+  const NB_ICO_DL = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0l-4-4m4 4l4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>`;
+  const NB_ICO_X = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>`;
+  const NB_ICO_SEARCH = `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M19.5 19.5l-3.6-3.6"/></svg>`;
+  const NB_ICO_CHEV = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>`;
+
+  function nbMachineLabel(machineId) {
+    const id = String(machineId || "").trim();
+    if (!id) return "Hub";
+    const m = deliverableMachineObj(id);
+    return m?.name || id;
+  }
+  function nbCanPreview(path) {
+    const ext = delivExtOf(path);
+    const isVid = Boolean(window.CollieArtifacts?.isVideoPath?.(path));
+    return !isVid && !DELIV_DL_ONLY_EXTS.has(ext);
+  }
+  function nbFileName(p, fallback = "") {
+    const s = String(fallback || "").trim();
+    if (s && s !== p) return s;
+    const clean = String(p || "").replace(/[\\/]+$/, "");
+    return clean.split(/[\\/]/).pop() || clean;
+  }
+  function nbShortPath(p, machine) {
+    const mObj = deliverableMachineObj(machine);
+    return tilde(p, mObj?.home);
+  }
+  function notebookURL(machine = nbMachine, q = nbQuery) {
+    const params = new URLSearchParams();
+    if (machine === "") params.set("machine", "hub");
+    else if (machine && machine !== "__all") params.set("machine", machine);
+    if (nbTodayOffset) params.set("today_offset", nbTodayOffset);
+    if (nbOlderOffset) params.set("offset", nbOlderOffset);
+    const trimmed = String(q || "").trim();
+    if (trimmed) params.set("q", trimmed);
+    const qs = params.toString();
+    return qs ? `/api/super/notebook?${qs}` : "/api/super/notebook";
+  }
+  function notebookBadgeLevel() {
+    const supPending = Array.isArray(sup?.pending) ? sup.pending : [];
+    const supWorkers = (Array.isArray(sup?.workers) ? sup.workers : []).filter((w) => w && !w.ended && !w.stopped && NB_LIVE_WORKER.has(w.status));
+    if ((nbActive.pending?.length || 0) > 0 || supPending.length > 0) return "attn";
+    const workers = [...(nbActive.workers || []), ...supWorkers];
+    if (workers.some((w) => NB_ATTN_WORKER.has(w.status))) return "attn";
+    if ((nbActive.tasks?.length || 0) > 0 || workers.length > 0) return "active";
+    return "";
+  }
+  function syncNotebookBadge() {
+    const dot = $("#notebook-dot");
+    if (!dot) return;
+    const level = notebookBadgeLevel();
+    dot.hidden = !level;
+    dot.className = "nb-dot" + (level ? ` is-${level}` : "");
+  }
+  function nbMachineOptions() {
+    const opts = [{ id: "__all", label: "全部" }, { id: "", label: "Hub" }];
+    const seen = new Set(["__all", ""]);
+    for (const m of (state.machines || [])) {
+      if (m.local || !m.id || seen.has(m.id)) continue;
+      seen.add(m.id);
+      opts.push({ id: m.id, label: m.name || m.id });
+    }
+    for (const id of nbKnownMachines) {
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      opts.push({ id, label: nbMachineLabel(id) });
+    }
+    return opts;
+  }
+  function notebookPillsHTML() {
+    return nbMachineOptions().map((o) => `<button type="button" class="nb-pill${nbMachine === o.id ? " on" : ""}" data-nb-machine-filter="${esc(o.id)}">${esc(o.label)}</button>`).join("");
+  }
+  function notebookActiveHTML() {
+    const pending = nbActive.pending || [];
+    const workers = nbActive.workers || [];
+    const tasks = nbActive.tasks || [];
+    if (!pending.length && !workers.length && !tasks.length) {
+      return `<div class="nb-empty-inline">暂无进行中事项</div>`;
+    }
+    const parts = [];
+    for (const p of pending) {
+      const kind = String(p.kind || "opt");
+      const kLabel = NB_PENDING_LABEL[kind] || "待处理";
+      const canJump = (kind === "opt" || kind === "check") && Boolean(p.entry_id);
+      const tag = canJump ? "button" : "div";
+      const attrs = canJump
+        ? `type="button" data-nb-jump="${esc(p.entry_id)}" data-nb-pending-kind="${esc(kind)}" title="定位到主对话消息"`
+        : `data-nb-pending-kind="${esc(kind)}"`;
+      parts.push(`<${tag} class="nb-card-item nb-pending-item${canJump ? " is-clickable" : ""}" ${attrs}>
+        <span class="nb-badge is-attn">${esc(kLabel)}</span>
+        <span class="nb-item-title">${esc(p.title || p.entry_id || "待处理")}</span>
+      </${tag}>`);
+    }
+    for (const w of workers) {
+      const attn = NB_ATTN_WORKER.has(w.status);
+      const sLabel = NB_WORKER_LABEL[w.status] || w.status || "执行中";
+      const mLabel = nbMachineLabel(w.machine);
+      const detail = attn && w.last_error ? w.last_error : (w.task || "");
+      parts.push(`<div class="nb-card-item nb-worker-item${attn ? " is-attn" : ""}" data-nb-worker="${esc(w.name || "")}">
+        <div class="nb-item-top">
+          <span class="nb-item-title">${esc(w.name || "助手")}</span>
+          <span class="nb-tag">${esc(mLabel)}</span>
+          <span class="nb-badge${attn ? " is-attn" : ""}">${esc(sLabel)}</span>
+        </div>
+        ${detail ? `<div class="nb-item-sub${attn && w.last_error ? " is-err" : ""}">${esc(detail)}</div>` : ""}
+      </div>`);
+    }
+    for (const t of tasks) {
+      const steps = Array.isArray(t.steps) ? t.steps.slice(0, 4) : [];
+      const prog = t.total > 0 ? `<span class="nb-prog mono">${t.done}/${t.total}</span>` : "";
+      const stepsHTML = steps.length
+        ? `<div class="nb-steps">${steps.map((s) => {
+            const st = s.status === "done" ? "done" : s.status === "active" ? "active" : "todo";
+            const ico = st === "done" ? "✓" : st === "active" ? "●" : "○";
+            return `<div class="nb-step is-${st}"><span class="nb-step-ico" aria-hidden="true">${ico}</span><span class="nb-step-txt">${esc(s.text || "")}</span></div>`;
+          }).join("")}</div>`
+        : (t.summary ? `<div class="nb-item-sub">${esc(t.summary)}</div>` : "");
+      parts.push(`<button type="button" class="nb-card-item nb-task-item is-clickable" data-nb-task-path="${esc(t.path || "")}" data-nb-task-title="${esc(t.title || "")}" title="预览任务记忆">
+        <div class="nb-item-top">
+          <span class="nb-item-title">${esc(t.title || nbFileName(t.path))}</span>
+          ${prog}
+        </div>
+        ${stepsHTML}
+      </button>`);
+    }
+    return `<div class="nb-active-list">${parts.join("")}</div>`;
+  }
+  function notebookDelivRowsHTML(list, emptyText) {
+    if (!list.length) {
+      return `<div class="nb-empty-inline">${esc(emptyText)}</div>`;
+    }
+    return `<div class="nb-deliv-list">${list.map((d) => {
+      const mId = String(d.machine || "").trim();
+      const mLabel = nbMachineLabel(mId);
+      const fname = nbFileName(d.path, d.name);
+      const spath = nbShortPath(d.path, mId);
+      const srcLabel = NB_SOURCE_LABEL[d.source] || "";
+      const canPrev = nbCanPreview(d.path);
+      return `<div class="nb-deliv-row" title="${esc(mLabel + " · " + spath)}">
+        <span class="nb-deliv-main">
+          <span class="nb-deliv-name">${esc(fname)}</span>
+          <span class="nb-deliv-meta">
+            <span class="nb-tag">${esc(mLabel)}</span>
+            ${srcLabel ? `<span class="nb-tag nb-tag-src">${esc(srcLabel)}</span>` : ""}
+          </span>
+        </span>
+        <span class="nb-acts">
+          ${canPrev ? `<button type="button" class="nb-act-btn" data-nb-preview="${esc(d.path)}" data-nb-machine="${esc(mId)}" title="预览" aria-label="预览">${NB_ICO_EYE}</button>` : ""}
+          <button type="button" class="nb-act-btn" data-nb-dl="${esc(d.path)}" data-nb-machine="${esc(mId)}" title="下载" aria-label="下载">${NB_ICO_DL}</button>
+        </span>
+      </div>`;
+    }).join("")}</div>`;
+  }
+  function notebookPages(kind, offset, total) {
+    if (total <= 20 && !offset) return "";
+    const remaining = Math.max(0, total - offset - 20);
+    return `<div class="nb-pills">
+      ${offset ? `<button class="nb-pill" data-nb-page="${kind}" data-offset="${Math.max(0, offset - 20)}">上一页</button>` : ""}
+      <span class="muted">共 ${total} 条</span>
+      ${remaining ? `<button class="nb-pill" data-nb-page="${kind}" data-offset="${offset + 20}">还有 ${remaining} 条 · 下一页</button>` : ""}
+    </div>`;
+  }
+  function notebookHistoryHTML() {
+    return notebookDelivRowsHTML(nbOlder, "没有匹配的更早文件") + notebookPages("older", nbOlderOffset, nbOlderMatches);
+  }
+  function notebookOlderHTML() {
+    const showOlder = nbOlderOffset > 0 || nbOlderTotal > 0 || nbOlderOpen || nbMachine !== "__all" || Boolean(nbQuery.trim());
+    if (!showOlder) return "";
+    return `<details class="nb-older" id="nb-older-details"${nbOlderOpen ? " open" : ""}>
+      <summary class="nb-older-sum" id="nb-older-summary">
+        <span>查看更早 (${nbOlderTotal})</span>
+        ${NB_ICO_CHEV}
+      </summary>
+      <div class="nb-older-body">
+        <div class="nb-toolbar">
+          <div class="nb-search-wrap">
+            ${NB_ICO_SEARCH}
+            <input type="search" id="nb-search" class="nb-search" value="${esc(nbQuery)}" placeholder="搜索更早文件…" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="nb-pills" id="nb-pills" role="group" aria-label="按机器筛选">${notebookPillsHTML()}</div>
+        </div>
+        <div id="nb-older-list">${notebookHistoryHTML()}</div>
+      </div>
+    </details>`;
+  }
+  function notebookPopHTML() {
+    const activeCount = (nbActive.pending?.length || 0) + (nbActive.workers?.length || 0) + (nbActive.tasks?.length || 0);
+    const datePart = nbDate ? `<span class="nb-head-date">· ${esc(nbDate)}</span>` : "";
+    const status = nbError ? readStateHTML(nbLoaded ? "stale" : "error", nbError, "nb-retry")
+      : nbLoading ? readStateHTML("loading")
+      : nbLoaded && !activeCount && !nbToday.length && !nbOlder.length ? readStateHTML("empty", "暂无进行中的任务或产物") : "";
+    const bodyInner = !nbLoaded
+      ? ""
+      : `<section class="nb-sec" id="nb-active-sec">
+          <div class="nb-sec-head"><span>进行中</span>${activeCount ? `<span class="nb-cnt" id="nb-active-cnt">${activeCount}</span>` : ""}</div>
+          <div id="nb-active-body">${notebookActiveHTML()}</div>
+        </section>
+        <section class="nb-sec" id="nb-deliv-sec">
+          <div class="nb-sec-head"><span>今日产物</span>${nbToday.length ? `<span class="nb-cnt" id="nb-today-cnt">${nbToday.length}</span>` : ""}</div>
+          <div id="nb-today-body">${notebookDelivRowsHTML(nbToday, "今日暂无生成文件")}</div>
+          ${notebookPages("today", nbTodayOffset, nbTodayTotal)}
+          ${notebookOlderHTML()}
+        </section>`;
+    return `<header class="nb-head">
+      <div class="nb-head-title"><span>小本本</span>${datePart}</div>
+      <button type="button" class="icon-btn nb-close" id="nb-close" title="关闭" aria-label="关闭">${NB_ICO_X}</button>
+    </header>
+    <div class="nb-body">${status}${bodyInner}</div>`;
+  }
+  function positionNotebookPop() {
+    const btn = $("#notebook-btn"), pop = $("#notebook-pop");
+    if (!pop || pop.hidden) return;
+    if (innerWidth <= 760) {
+      pop.style.left = "";
+      pop.style.top = "";
+      pop.style.maxHeight = "";
+      return;
+    }
+    const r = btn?.getBoundingClientRect?.() || { right: innerWidth - 16, bottom: 56 };
+    const popW = Math.min(340, innerWidth - 20);
+    const left = Math.max(10, Math.min(innerWidth - popW - 10, r.right - popW));
+    const top = Math.min(innerHeight - 160, Math.max(8, r.bottom + 8));
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+    pop.style.maxHeight = "calc(100vh - 96px)";
+  }
+  function renderNotebookPop({ keepSearchFocus = false } = {}) {
+    const pop = $("#notebook-pop");
+    if (!pop || !nbOpen) return;
+    const search = keepSearchFocus && document.activeElement?.id === "nb-search" ? document.activeElement : null;
+    const pos = search?.selectionStart;
+    const top = pop.querySelector(".nb-body")?.scrollTop || 0;
+    const hadFocus = pop.contains?.(document.activeElement);
+    pop.innerHTML = notebookPopHTML();
+    if (hadFocus && !search) $("#nb-close")?.focus?.({ preventScroll: true });
+    if (search) {
+      const next = $("#nb-search");
+      next?.focus({ preventScroll: true });
+      if (pos != null) next?.setSelectionRange?.(pos, pos);
+      const body = pop.querySelector(".nb-body");
+      if (body) body.scrollTop = top;
+    }
+    positionNotebookPop();
+  }
+  function applyNotebookResponse(r) {
+    nbDate = typeof r?.date === "string" ? r.date : nbDate;
+    const act = r?.active || {};
+    const partial = new Set(r?.partial || []);
+    nbError = partial.size ? "部分内容未更新" : "";
+    if (partial.has("tasks")) act.tasks = nbActive.tasks;
+    if (partial.has("approvals")) {
+      act.pending = [...(act.pending || []).filter((p) => p.kind !== "approval"), ...nbActive.pending.filter((p) => p.kind === "approval")];
+    }
+    nbActive = {
+      tasks: Array.isArray(act.tasks) ? act.tasks : [],
+      workers: Array.isArray(act.workers) ? act.workers : [],
+      pending: Array.isArray(act.pending) ? act.pending : [],
+    };
+    nbToday = Array.isArray(r?.today_deliverables) ? r.today_deliverables : [];
+    nbOlder = Array.isArray(r?.older_deliverables) ? r.older_deliverables : [];
+    nbOlderTotal = typeof r?.older_total === "number" ? r.older_total : nbOlder.length;
+    nbTodayTotal = r.today_total ?? nbToday.length;
+    nbOlderMatches = r.older_matches ?? nbOlder.length;
+    nbLoaded = true;
+    for (const d of [...nbToday, ...nbOlder]) {
+      if (d?.machine) nbKnownMachines.add(String(d.machine).trim());
+    }
+    for (const w of nbActive.workers) {
+      if (w?.machine) nbKnownMachines.add(String(w.machine).trim());
+    }
+    syncNotebookBadge();
+  }
+  function loadNotebook({ keepSearchFocus = false } = {}) {
+    const url = notebookURL();
+    if (nbRequest?.url === url) return nbRequest.promise;
+    nbRequest?.controller.abort();
+    const req = nbRequest = { url, controller: new AbortController() };
+    nbLoading = true;
+    nbError = "";
+    if (nbOpen && !nbLoaded) renderNotebookPop();
+    req.promise = api(url, { signal: req.controller.signal }).then((data) => {
+      if (nbRequest === req && url === notebookURL()) applyNotebookResponse(data);
+    }).catch(() => {
+      if (nbRequest !== req || url !== notebookURL()) return;
+      nbError = nbLoaded ? "刷新失败，部分内容可能已过期" : "小本本加载失败";
+    }).finally(() => {
+      if (nbRequest !== req) return;
+      nbRequest = null;
+      nbLoading = false;
+      if (url === notebookURL()) renderNotebookPop({ keepSearchFocus });
+    });
+    return req.promise;
+  }
+  function prefetchNotebook() {
+    if (nbOpen) return;
+    loadNotebook().catch(() => {});
+  }
+  function toggleNotebookPop(open) {
+    const btn = $("#notebook-btn"), pop = $("#notebook-pop"), backdrop = $("#notebook-backdrop");
+    if (!pop) return;
+    const next = open === undefined ? !nbOpen : Boolean(open);
+    if (next === nbOpen && pop.hidden === !next) return;
+    if (next) pop._return = document.activeElement === document.body ? btn : document.activeElement;
+    nbOpen = next;
+    btn?.classList.toggle("active", next);
+    btn?.setAttribute("aria-expanded", next ? "true" : "false");
+    pop.hidden = !next;
+    if (backdrop) backdrop.hidden = !next;
+    if (next) {
+      const cmdkDlg = $("#cmdk");
+      if (cmdkDlg?.open) { try { cmdkDlg.close(); } catch {} }
+      const rp = $("#router-pop");
+      if (rp && !rp.hidden) toggleRouterPop(false);
+      if (typeof toggleQuotaPop === "function") toggleQuotaPop(false);
+      renderNotebookPop();
+      $("#nb-close")?.focus?.({ preventScroll: true });
+      loadNotebook();
+    } else {
+      clearTimeout(nbSearchTimer);
+      restoreFocus(pop._return || btn);
+      pop._return = null;
+    }
+  }
+  async function openMemoryTaskPreview(path, title = "") {
+    if (!path) return;
+    toggleNotebookPop(false);
+    const body = $("#fv-body");
+    if (!body) return;
+    const seq = ++fileSeq;
+    const signal = beginFile("pane");
+    const request = { seq: "preview-" + seq, controller: transfers.pane, current: () => seq === fileSeq && !signal.aborted };
+    if (body.dataset) body.dataset.fileMachine = "";
+    body.classList.remove("is-code", "is-flush");
+    currentOpenFile = null;
+    setFileHead("", "", false);
+    $("#fv-name").textContent = title || nbFileName(path);
+    $("#fv-path").textContent = path;
+    body.innerHTML = readStateHTML("loading");
+    showFilePane();
+    try {
+      const file = await fetchMemoryFile(path, { revalidate: true, request });
+      if (!request.current()) return;
+      if (!file) throw new Error(memFileErrors.get(path) || "读取失败");
+      const text = String(file?.text || "");
+      setFileHead("Markdown", text, true);
+      const dlBtn = $("#fv-dl"), wideBtn = $("#fv-wide");
+      if (dlBtn) dlBtn.hidden = true;
+      if (wideBtn) wideBtn.hidden = true;
+      body.innerHTML = (memFileErrors.has(path) ? readStateHTML("stale", "刷新失败，显示上次内容", "memory-retry") : "")
+        + (text ? `<div class="msg assistant fv-md">${mdRender(text)}</div>` : readStateHTML("empty"));
+    } catch (err) {
+      if (seq !== fileSeq) return;
+      body.innerHTML = readStateHTML("error", err?.message, "memory-retry");
+    }
+    body.querySelector?.("[data-memory-retry]")?.addEventListener("click", () => openMemoryTaskPreview(path, title));
+  }
+
+  $("#notebook-btn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleNotebookPop();
+  });
+  $("#notebook-backdrop")?.addEventListener("click", () => toggleNotebookPop(false));
+  $("#notebook-pop")?.addEventListener("input", (e) => {
+    if (e.target?.id === "nb-search" || e.target?.matches?.("#nb-search")) {
+      nbQuery = e.target.value || "";
+      nbOlderOffset = 0;
+      clearTimeout(nbSearchTimer);
+      nbSearchTimer = setTimeout(() => {
+        if (nbOpen) loadNotebook({ keepSearchFocus: true }).catch((err) => toast(err.message, "attn"));
+      }, 220);
+    }
+  });
+  $("#notebook-pop")?.addEventListener("toggle", (e) => {
+    const det = e.target?.id === "nb-older-details" ? e.target : null;
+    if (det) nbOlderOpen = Boolean(det.open);
+  }, true);
+  $("#notebook-pop")?.addEventListener("click", async (e) => {
+    if (e.target.closest("#nb-close")) {
+      e.preventDefault();
+      toggleNotebookPop(false);
+      return;
+    }
+    if (e.target.closest("[data-nb-retry]")) {
+      await loadNotebook();
+      return;
+    }
+    const page = e.target.closest("[data-nb-page]");
+    if (page) {
+      if (page.dataset.nbPage === "today") nbTodayOffset = Number(page.dataset.offset);
+      else { nbOlderOffset = Number(page.dataset.offset); nbOlderOpen = true; }
+      await loadNotebook();
+      return;
+    }
+    const sumEl = e.target.closest("#nb-older-summary");
+    if (sumEl) {
+      const det = sumEl.closest("#nb-older-details") || $("#nb-older-details");
+      if (det) setTimeout(() => { nbOlderOpen = Boolean(det.open); }, 0);
+      return;
+    }
+    const nbMachineBtn = e.target.closest("[data-nb-machine-filter]");
+    if (nbMachineBtn) {
+      const nextM = nbMachineBtn.dataset.nbMachineFilter ?? "__all";
+      if (nbMachine !== nextM) {
+        nbMachine = nextM;
+        nbOlderOffset = 0;
+        nbOlderOpen = true;
+        renderNotebookPop();
+        loadNotebook().catch((err) => toast(err.message, "attn"));
+      }
+      return;
+    }
+    const nbJumpBtn = e.target.closest("[data-nb-jump]");
+    if (nbJumpBtn) {
+      const eid = nbJumpBtn.dataset.nbJump;
+      toggleNotebookPop(false);
+      if (eid) {
+        if (view === "collie" && typeof jumpToEntry === "function") jumpToEntry(eid);
+        else location.hash = `#/collie?entry=${encodeURIComponent(eid)}`;
+      }
+      return;
+    }
+    const nbTaskBtn = e.target.closest("[data-nb-task-path]");
+    if (nbTaskBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      openMemoryTaskPreview(nbTaskBtn.dataset.nbTaskPath, nbTaskBtn.dataset.nbTaskTitle || "");
+      return;
+    }
+    const nbPrevBtn = e.target.closest("[data-nb-preview]");
+    if (nbPrevBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleNotebookPop(false);
+      openDeliverable(nbPrevBtn.dataset.nbPreview, nbPrevBtn.dataset.nbMachine || "", nbPrevBtn, false);
+      return;
+    }
+    const nbDlBtn = e.target.closest("[data-nb-dl]");
+    if (nbDlBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (artifactUI?.downloadArtifact) {
+        artifactUI.downloadArtifact(nbDlBtn.dataset.nbDl, nbDlBtn.dataset.nbMachine || "", nbDlBtn);
+      }
+      return;
+    }
+  });
+  document.addEventListener("click", (e) => {
+    if (!nbOpen) return;
+    // Retry and filters can replace the clicked button before this event bubbles.
+    if (e.composedPath?.().includes($("#notebook-pop")) || e.target.closest?.("#notebook-pop") || e.target.closest?.("#notebook-btn")) return;
+    toggleNotebookPop(false);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && nbOpen) {
+      e.preventDefault();
+      toggleNotebookPop(false);
+    }
+  });
+  window.addEventListener("resize", positionNotebookPop);
+
