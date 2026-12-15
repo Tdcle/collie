@@ -2,11 +2,56 @@ package collie
 
 import (
 	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
+
+func TestCollectAllExternalMixedMachines(t *testing.T) {
+	externalCache.Lock()
+	oldList, oldAt := externalCache.list, externalCache.at
+	externalCache.list, externalCache.at = []*External{{ID: "local"}}, time.Now()
+	externalCache.Unlock()
+	oldRemote := remoteExternal
+	offline := &External{ID: "saved@c", Live: true, CanSend: true}
+	remoteExternal = &remoteLists{m: map[string]*remoteList{
+		"b": {at: time.Now(), list: []*External{{ID: "cached@b"}}},
+		"c": {list: []*External{offline}},
+	}}
+	t.Cleanup(func() {
+		remoteExternal = oldRemote
+		externalCache.Lock()
+		externalCache.list, externalCache.at = oldList, oldAt
+		externalCache.Unlock()
+	})
+
+	s := &Server{fleet: newFleet("hub", t.TempDir())}
+	for _, id := range []string{"a", "b", "c", "d"} {
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, 200, map[string]any{"sessions": []*External{{ID: "fresh"}}})
+		})
+		s.fleet.attach(&Machine{ID: id, Name: id, Online: id != "c",
+			client: &http.Client{Transport: &nodeHTTPTransport{handler: handler}}})
+	}
+	// Equal timestamps keep machine order even when network results arrive last.
+	for _, fresh := range []bool{false, true} {
+		want := []string{"local", "fresh@a", "cached@b", "saved@c", "fresh@d"}
+		if fresh {
+			want[2] = "fresh@b"
+		}
+		got := s.collectAllExternal(fresh)
+		var ids []string
+		for _, e := range got {
+			ids = append(ids, e.ID)
+		}
+		if !slices.Equal(ids, want) || got[3].CanSend || !offline.CanSend || !offline.Live {
+			t.Fatalf("fresh=%v: sessions %v, want %v with a read-only offline copy", fresh, ids, want)
+		}
+	}
+}
 
 func TestParseEtime(t *testing.T) {
 	for in, want := range map[string]time.Duration{

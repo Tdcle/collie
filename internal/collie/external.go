@@ -733,35 +733,32 @@ func (s *Server) collectAllExternal(forceFresh bool) []*External {
 	if s.node {
 		return all
 	}
-	var mu sync.Mutex
+	machines := s.allMachines()
+	byMachine := make([][]*External, len(machines))
 	var wg sync.WaitGroup
-	for _, m := range s.allMachines() {
+	for i, m := range machines {
 		if m.Local {
 			continue
 		}
 		if !m.Online {
-			all = append(all, s.offlineExternalSnapshot(m.ID)...)
+			byMachine[i] = s.offlineExternalSnapshot(m.ID)
 			continue
 		}
 		if !forceFresh {
 			if cached, fresh := remoteExternal.get(m.ID); cached != nil {
-				all = append(all, cached...)
+				byMachine[i] = cached
 				if !fresh {
 					go s.refreshRemoteExternal(m)
 				}
 				continue
 			}
 		}
-		wg.Add(1)
-		go func(m Machine) {
-			defer wg.Done()
-			got := s.refreshRemoteExternal(m)
-			mu.Lock()
-			all = append(all, got...)
-			mu.Unlock()
-		}(m)
+		wg.Go(func() { byMachine[i] = s.refreshRemoteExternal(m) })
 	}
 	wg.Wait()
+	for _, sessions := range byMachine {
+		all = append(all, sessions...)
+	}
 	if s.sup != nil {
 		all = s.sup.engineSessions(all)
 	}
