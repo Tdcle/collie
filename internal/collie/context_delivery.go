@@ -4,10 +4,52 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"time"
 )
+
+const quietProjectMemoryReminderTurns = 8
+
+func (sp *Super) resetQuietProjectTurns(projectID string) {
+	if sp == nil || projectID == "" {
+		return
+	}
+	sp.quietProjectMu.Lock()
+	delete(sp.quietProjectTurns, projectID)
+	sp.quietProjectMu.Unlock()
+}
+
+func (sp *Super) recordQuietProjectTurn(projectID string) bool {
+	if sp == nil || projectID == "" {
+		return false
+	}
+	sp.quietProjectMu.Lock()
+	defer sp.quietProjectMu.Unlock()
+	if sp.quietProjectTurns == nil {
+		sp.quietProjectTurns = map[string]int{}
+	}
+	sp.quietProjectTurns[projectID]++
+	if sp.quietProjectTurns[projectID] >= quietProjectMemoryReminderTurns {
+		sp.quietProjectTurns[projectID] = 0
+		return true
+	}
+	return false
+}
+
+func (sp *Super) quietProjectTurnCount(projectID string) int {
+	if sp == nil || projectID == "" {
+		return 0
+	}
+	sp.quietProjectMu.Lock()
+	defer sp.quietProjectMu.Unlock()
+	return sp.quietProjectTurns[projectID]
+}
+
+func quietProjectMemoryReminder(projectID string) string {
+	return fmt.Sprintf("\n[Project Memory Reminder] 项目 %s 已连续 %d 轮未更新项目记忆；如有新结论/约定/进展，请用 `collie project-memory write --project-id %s --section \"<章节>\" --append \"<要点>\"` 原子补记。\n", projectID, quietProjectMemoryReminderTurns, projectID)
+}
 
 func (sp *Super) workerMemoryBinding(w *Worker) (ProjectBinding, error) {
 	if sp.s == nil || sp.s.sup == nil || sp.s.sup.db == nil {
@@ -168,6 +210,9 @@ func (sp *Super) prepareMemory(d memoryDelivery) (ContextPacket, error) {
 	}
 	p := BuildContext(d.ContextRequest)
 	p.ProjectIntent = d.projectIntent || d.Binding.ProjectID != "" || d.Router && d.Binding.Ambiguous
+	if project != "" && !d.Disabled && sp.recordQuietProjectTurn(project) {
+		p.Text += quietProjectMemoryReminder(project)
+	}
 	versions := map[string]int64{}
 	for k, v := range d.Previous {
 		versions[k] = v

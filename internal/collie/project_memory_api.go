@@ -55,6 +55,9 @@ type memoryCommand struct {
 	Force    bool     `json:"force"`
 	All      bool     `json:"all,omitempty"`
 	AutoBase bool     `json:"auto_base,omitempty"`
+	Section  string   `json:"section,omitempty"`
+	Append   string   `json:"append,omitempty"`
+	Remove   string   `json:"remove,omitempty"`
 }
 
 func memoryAPIError(w http.ResponseWriter, err error) {
@@ -146,7 +149,16 @@ func (s *Server) memoryAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor, reviewer := s.memoryReviewer(r)
-	edit := ProjectMemoryEdit{ProjectMemoryKey: ProjectMemoryKey{c.Project, c.Layer, c.Slug}, Content: c.Content, BaseRev: c.Base, SourceTaskID: c.Task, SourceAttemptID: c.Attempt}
+	edit := ProjectMemoryEdit{
+		ProjectMemoryKey: ProjectMemoryKey{c.Project, c.Layer, c.Slug},
+		Content:          c.Content,
+		BaseRev:          c.Base,
+		SourceTaskID:     c.Task,
+		SourceAttemptID:  c.Attempt,
+		Section:          c.Section,
+		Append:           c.Append,
+		Remove:           c.Remove,
+	}
 	review := ProjectMemoryReview{Reason: c.Reason, Force: c.Force, Project: c.Project}
 	var id string
 	var err error

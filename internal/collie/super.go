@@ -35,8 +35,10 @@ type Super struct {
 	restoredWorkerRetries []string
 	recoverySeq int
 	routerRetryPane string
-	memoryMu   sync.Mutex // serialize project memory commits through projection publication
-	spawnMu    sync.Mutex
+	memoryMu          sync.Mutex // serialize project memory commits through projection publication
+	quietProjectMu    sync.Mutex
+	quietProjectTurns map[string]int
+	spawnMu           sync.Mutex
 	requestMu  sync.Mutex
 	offlineWakeMu        sync.Mutex
 	offlineWakeTimers    map[string]*time.Timer

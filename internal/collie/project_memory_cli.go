@@ -25,13 +25,16 @@ func cliProjectMemory(args []string) error {
 	var status, query string
 	var limit int
 	var baseRev int64
+	var autoBase bool
 	switch action {
 	case "write", "propose", "commit":
 		fs.StringVar(&c.Layer, "layer", "current", "current, conventions, decisions, tasks, archive")
 		fs.StringVar(&c.Slug, "slug", "current", "document slug")
+		fs.StringVar(&c.Content, "content", "", "full document content (mutually exclusive with --section)")
 		defaultBase := int64(0)
 		if action == "write" {
 			defaultBase = -1
+			fs.BoolVar(&autoBase, "auto-base", false, "automatically resolve current base_rev")
 		}
 		fs.Int64Var(&baseRev, "base-rev", defaultBase, "expected current revision (0 for a new document; write auto-resolves if omitted)")
 		if action == "propose" {
@@ -39,6 +42,9 @@ func cliProjectMemory(args []string) error {
 		}
 		if action == "propose" || action == "write" {
 			fs.StringVar(&c.Worker, "worker", os.Getenv("COLLIE_WORKER"), "source worker name")
+			fs.StringVar(&c.Section, "section", "", "target H2 section title for atomic section edit")
+			fs.StringVar(&c.Append, "append", "", "line(s) to append into --section (deduplicated)")
+			fs.StringVar(&c.Remove, "remove", "", "line(s) to remove from --section")
 		}
 		fs.StringVar(&c.Task, "task-id", "", "source task")
 	case "approve", "reject":
@@ -79,7 +85,10 @@ func cliProjectMemory(args []string) error {
 		return err
 	}
 	if action == "write" {
-		if baseRev < 0 {
+		if autoBase && baseRev >= 0 {
+			return fmt.Errorf("cannot combine --base-rev with --auto-base")
+		}
+		if autoBase || baseRev < 0 {
 			c.AutoBase = true
 			c.Base = 0
 		} else {
@@ -104,11 +113,22 @@ func cliProjectMemory(args []string) error {
 		c.Task = firstNonEmpty(c.Task, os.Getenv("COLLIE_TASK_ID"))
 	}
 	if action == "write" || action == "propose" || action == "commit" {
-		content, err := textArg(fs)
-		if err != nil {
-			return err
+		isSection := c.Section != "" || c.Append != "" || c.Remove != ""
+		if isSection {
+			if c.Content != "" || fs.NArg() > 0 {
+				return fmt.Errorf("cannot combine --section with full content")
+			}
+		} else if c.Content != "" {
+			if fs.NArg() > 0 {
+				return fmt.Errorf("cannot combine --content with positional content")
+			}
+		} else {
+			content, err := textArg(fs)
+			if err != nil {
+				return err
+			}
+			c.Content = content
 		}
-		c.Content = content
 		c.Evidence = evidence
 	} else if fs.NArg() != 0 {
 		return fmt.Errorf("unexpected argument %q", fs.Arg(0))

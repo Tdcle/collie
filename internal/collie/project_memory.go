@@ -64,16 +64,233 @@ type ProjectMemoryEdit struct {
 	ProjectMemoryKey
 	BaseRev                                int64
 	Content, SourceTaskID, SourceAttemptID string
+	Section, Append, Remove                string
+}
+
+func (e ProjectMemoryEdit) isSectionEdit() bool {
+	return e.Section != "" || e.Append != "" || e.Remove != ""
 }
 
 func (e ProjectMemoryEdit) validate() error {
-	if len(e.Content) > 64<<10 || !utf8.ValidString(e.Content) {
-		return errors.New("project memory must be UTF-8 and at most 64 KiB")
+	if e.isSectionEdit() {
+		if e.Content != "" {
+			return errors.New("cannot combine --section with full content")
+		}
+		sec := normalizeSectionTitle(e.Section)
+		if sec == "" || strings.ContainsAny(sec, "\r\n") || !utf8.ValidString(sec) {
+			return errors.New("invalid --section title")
+		}
+		if strings.TrimSpace(e.Append) == "" && strings.TrimSpace(e.Remove) == "" {
+			return errors.New("--section requires --append or --remove")
+		}
+		if len(e.Append) > 64<<10 || !utf8.ValidString(e.Append) || len(e.Remove) > 64<<10 || !utf8.ValidString(e.Remove) {
+			return errors.New("project memory section edit must be UTF-8 and at most 64 KiB")
+		}
+	} else {
+		if len(e.Content) > 64<<10 || !utf8.ValidString(e.Content) {
+			return errors.New("project memory must be UTF-8 and at most 64 KiB")
+		}
 	}
 	if e.BaseRev < 0 {
 		return errors.New("negative project memory base revision")
 	}
 	return e.ProjectMemoryKey.validate()
+}
+
+func normalizeSectionTitle(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "## ") {
+		s = strings.TrimSpace(s[3:])
+	}
+	return s
+}
+
+func normalizeSectionLine(line string) string {
+	fields := strings.Fields(strings.TrimSpace(line))
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.Join(fields, " ")
+}
+
+// parseMarkdownFence detects CommonMark fenced code block delimiters (``` or ~~~)
+// with up to 3 leading spaces.
+func parseMarkdownFence(line string) (byte, int, string, bool) {
+	i := 0
+	for i < len(line) && i < 3 && line[i] == ' ' {
+		i++
+	}
+	if i >= len(line) {
+		return 0, 0, "", false
+	}
+	ch := line[i]
+	if ch != '`' && ch != '~' {
+		return 0, 0, "", false
+	}
+	j := i
+	for j < len(line) && line[j] == ch {
+		j++
+	}
+	n := j - i
+	if n < 3 {
+		return 0, 0, "", false
+	}
+	return ch, n, line[j:], true
+}
+
+type mdSection struct {
+	heading string
+	title   string
+	lines   []string
+}
+
+// applyMarkdownSectionEdit performs a fenced-code-block-aware H2 (`## `) section
+// merge: optional line removal in the target section followed by optional
+// line-level normalized deduplicated append (creating `## <section>` at EOF if
+// absent).
+func applyMarkdownSectionEdit(doc, section, appendText, removeText string) (string, error) {
+	target := normalizeSectionTitle(section)
+	if target == "" || strings.ContainsAny(target, "\r\n") {
+		return "", errors.New("invalid --section title")
+	}
+	doc = strings.ReplaceAll(doc, "\r\n", "\n")
+
+	var preamble []string
+	var sections []mdSection
+	if doc != "" {
+		rawLines := strings.Split(strings.TrimRight(doc, "\n"), "\n")
+		var fenceChar byte
+		var fenceLen int
+		for _, line := range rawLines {
+			if fenceChar != 0 {
+				if ch, n, rest, ok := parseMarkdownFence(line); ok && ch == fenceChar && n >= fenceLen && strings.TrimSpace(rest) == "" {
+					fenceChar, fenceLen = 0, 0
+				}
+				if len(sections) == 0 {
+					preamble = append(preamble, line)
+				} else {
+					sections[len(sections)-1].lines = append(sections[len(sections)-1].lines, line)
+				}
+				continue
+			}
+			if ch, n, rest, ok := parseMarkdownFence(line); ok {
+				if ch != '`' || !strings.ContainsRune(rest, '`') {
+					fenceChar, fenceLen = ch, n
+				}
+			} else if strings.HasPrefix(line, "## ") {
+				sections = append(sections, mdSection{
+					heading: line,
+					title:   strings.TrimSpace(line[3:]),
+				})
+				continue
+			}
+			if len(sections) == 0 {
+				preamble = append(preamble, line)
+			} else {
+				sections[len(sections)-1].lines = append(sections[len(sections)-1].lines, line)
+			}
+		}
+	}
+
+	idx := -1
+	for i := range sections {
+		if sections[i].title == target {
+			idx = i
+			break
+		}
+	}
+
+	if strings.TrimSpace(removeText) != "" {
+		if idx < 0 {
+			if strings.TrimSpace(appendText) == "" {
+				return "", fmt.Errorf("section %q not found", target)
+			}
+		} else {
+			rmSet := map[string]bool{}
+			for _, rl := range strings.Split(strings.ReplaceAll(removeText, "\r\n", "\n"), "\n") {
+				if norm := normalizeSectionLine(rl); norm != "" {
+					rmSet[norm] = true
+				}
+			}
+			filtered := make([]string, 0, len(sections[idx].lines))
+			for _, l := range sections[idx].lines {
+				if norm := normalizeSectionLine(l); norm != "" && rmSet[norm] {
+					continue
+				}
+				filtered = append(filtered, l)
+			}
+			sections[idx].lines = filtered
+		}
+	}
+
+	if strings.TrimSpace(appendText) != "" {
+		if idx < 0 {
+			sections = append(sections, mdSection{
+				heading: "## " + target,
+				title:   target,
+			})
+			idx = len(sections) - 1
+		}
+		seen := map[string]bool{}
+		for _, l := range sections[idx].lines {
+			if norm := normalizeSectionLine(l); norm != "" {
+				seen[norm] = true
+			}
+		}
+		appLines := strings.Split(strings.ReplaceAll(appendText, "\r\n", "\n"), "\n")
+		for len(appLines) > 0 && strings.TrimSpace(appLines[0]) == "" {
+			appLines = appLines[1:]
+		}
+		for len(appLines) > 0 && strings.TrimSpace(appLines[len(appLines)-1]) == "" {
+			appLines = appLines[:len(appLines)-1]
+		}
+		var toAdd []string
+		for _, al := range appLines {
+			norm := normalizeSectionLine(al)
+			if norm == "" {
+				if len(toAdd) > 0 && strings.TrimSpace(toAdd[len(toAdd)-1]) != "" {
+					toAdd = append(toAdd, "")
+				}
+				continue
+			}
+			if !seen[norm] {
+				seen[norm] = true
+				toAdd = append(toAdd, al)
+			}
+		}
+		for len(toAdd) > 0 && strings.TrimSpace(toAdd[len(toAdd)-1]) == "" {
+			toAdd = toAdd[:len(toAdd)-1]
+		}
+		if len(toAdd) > 0 {
+			sections[idx].lines = trimTrailingBlankLines(sections[idx].lines)
+			sections[idx].lines = append(sections[idx].lines, toAdd...)
+		}
+	}
+
+	var blocks []string
+	preamble = trimTrailingBlankLines(preamble)
+	if len(preamble) > 0 {
+		blocks = append(blocks, strings.Join(preamble, "\n"))
+	}
+	for _, sec := range sections {
+		lines := trimTrailingBlankLines(sec.lines)
+		if len(lines) == 0 {
+			blocks = append(blocks, sec.heading)
+		} else {
+			blocks = append(blocks, sec.heading+"\n"+strings.Join(lines, "\n"))
+		}
+	}
+	if len(blocks) == 0 {
+		return "", nil
+	}
+	return strings.Join(blocks, "\n\n") + "\n", nil
+}
+
+func trimTrailingBlankLines(lines []string) []string {
+	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return lines
 }
 
 type ProjectMemoryReview struct {
@@ -186,6 +403,25 @@ func (sp *Super) SubmitProposal(worker ProjectMemoryActor, edit ProjectMemoryEdi
 func insertMemoryProposal(tx *sql.Tx, worker ProjectMemoryActor, edit ProjectMemoryEdit, evidence []string) (string, error) {
 	if err := validateMemorySource(tx, edit, worker.Name); err != nil {
 		return "", err
+	}
+	if edit.isSectionEdit() {
+		var rev int64
+		var before string
+		err := tx.QueryRow("SELECT rev,content FROM project_memory_docs WHERE project_id=? AND layer=? AND slug=?", edit.ProjectID, edit.Layer, edit.Slug).Scan(&rev, &before)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
+		if rev != edit.BaseRev {
+			return "", ErrProjectMemoryConflict
+		}
+		merged, err := applyMarkdownSectionEdit(before, edit.Section, edit.Append, edit.Remove)
+		if err != nil {
+			return "", err
+		}
+		if len(merged) > 64<<10 || !utf8.ValidString(merged) {
+			return "", errors.New("project memory must be UTF-8 and at most 64 KiB")
+		}
+		edit.Content = merged
 	}
 	refs, err := json.Marshal(evidence)
 	if err != nil {
@@ -321,6 +557,9 @@ func (sp *Super) reviewProjectMemory(actor ProjectMemoryActor, review ProjectMem
 	if err = tx.Commit(); err != nil {
 		return "", err
 	}
+	if c.revertsID == "" && c.ProjectID != "" {
+		sp.resetQuietProjectTurns(c.ProjectID)
+	}
 	if err = publishMemoryTemp(tmp, dst); err != nil {
 		return id, fmt.Errorf("project memory revision %s committed; projection pending: %w", id, err)
 	}
@@ -356,6 +595,16 @@ func applyMemoryChange(tx *sql.Tx, actor ProjectMemoryActor, review ProjectMemor
 	}
 	if rev != c.BaseRev {
 		return "", ErrProjectMemoryConflict
+	}
+	if c.isSectionEdit() {
+		merged, err := applyMarkdownSectionEdit(before, c.Section, c.Append, c.Remove)
+		if err != nil {
+			return "", err
+		}
+		if len(merged) > 64<<10 || !utf8.ValidString(merged) {
+			return "", errors.New("project memory must be UTF-8 and at most 64 KiB")
+		}
+		c.Content = merged
 	}
 	if c.Layer == "decisions" && !review.Force && !strings.HasPrefix(c.Content, before) {
 		return "", errors.New("decisions are append-only unless the reviewer explicitly forces replacement")
