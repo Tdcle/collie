@@ -187,8 +187,14 @@ func (sp *Super) prepareMemory(d memoryDelivery) (ContextPacket, error) {
 		return ContextPacket{}, err
 	}
 	project := d.Binding.ProjectID
-	if project != "" && !d.Disabled {
-		d.Documents, err = sp.ProjectMemoryDocs(project, false)
+	if !d.Disabled {
+		if project != "" {
+			d.Documents, err = sp.ProjectMemoryDocs(project, false)
+			if err != nil {
+				return ContextPacket{}, err
+			}
+		}
+		d.Pitfalls, err = sp.ActivePitfallsForProject(project)
 		if err != nil {
 			return ContextPacket{}, err
 		}
@@ -210,6 +216,9 @@ func (sp *Super) prepareMemory(d memoryDelivery) (ContextPacket, error) {
 	}
 	p := BuildContext(d.ContextRequest)
 	p.ProjectIntent = d.projectIntent || d.Binding.ProjectID != "" || d.Router && d.Binding.Ambiguous
+	if len(p.PitfallIDs) > 0 {
+		sp.RecordPitfallHits(p.PitfallIDs)
+	}
 	if project != "" && !d.Disabled && sp.recordQuietProjectTurn(project) {
 		p.Text += quietProjectMemoryReminder(project)
 	}

@@ -22,6 +22,7 @@ type ContextSource struct {
 type ContextRequest struct {
 	Binding        ProjectBinding
 	Documents      []ProjectMemoryDoc
+	Pitfalls       []Pitfall
 	Previous       map[string]int64 // nil on a first turn, otherwise the last acknowledged snapshot
 	ReviewOfTaskID string
 	Router         bool
@@ -37,6 +38,7 @@ type ContextRequest struct {
 type ContextPacket struct {
 	Text                    string
 	Sources                 []ContextSource
+	PitfallIDs              []string `json:"pitfall_ids,omitempty"`
 	Tokens, Bytes, Budget   int // worker cost includes its mandatory brief when memory is added
 	AddedTokens, AddedBytes int // literal suffix only
 	Reasons                 []string
@@ -191,17 +193,20 @@ func BuildContext(req ContextRequest) ContextPacket {
 	}
 	id := req.Binding.ProjectID
 	if id == "" {
-		return applyRoleOnly()
-	}
-	p.Match = "exact"
-	if len(req.Documents) == 0 {
-		return applyRoleOnly()
-	}
-	for _, d := range req.Documents {
-		if d.ProjectID != id || d.Rev < 1 {
-			p.Conflict = true
-			p.Match = "conflict"
+		if len(req.Pitfalls) == 0 {
 			return applyRoleOnly()
+		}
+	} else {
+		p.Match = "exact"
+		if len(req.Documents) == 0 && len(req.Pitfalls) == 0 {
+			return applyRoleOnly()
+		}
+		for _, d := range req.Documents {
+			if d.ProjectID != id || d.Rev < 1 {
+				p.Conflict = true
+				p.Match = "conflict"
+				return applyRoleOnly()
+			}
 		}
 	}
 	base := ""
@@ -247,7 +252,8 @@ func BuildContext(req ContextRequest) ContextPacket {
 		body            string
 	}
 	var items []candidate
-	for _, d := range req.Documents {
+	if id != "" {
+		for _, d := range req.Documents {
 		if req.ReviewOfTaskID != "" && d.Layer != "conventions" {
 			continue
 		}
@@ -279,6 +285,7 @@ func BuildContext(req ContextRequest) ContextPacket {
 			content = "(empty)"
 		}
 		items = append(items, candidate{d, priority, score, content})
+	}
 	}
 	sort.SliceStable(items, func(i, j int) bool {
 		a, b := items[i], items[j]
@@ -353,6 +360,36 @@ func BuildContext(req ContextRequest) ContextPacket {
 			memText += ref
 		} else {
 			p.Reasons = append(p.Reasons, "budget: evidence")
+		}
+	}
+	if len(req.Pitfalls) > 0 {
+		pitQuery := req.Query
+		if pitQuery == "" {
+			pitQuery = req.Brief
+		}
+		if matched := selectTopPitfalls(req.Pitfalls, pitQuery, maxPitfallRecalls); len(matched) > 0 {
+			pitHeader := "\n\n## 避坑提醒\n"
+			if memText == "" {
+				pitHeader = "\n\n## 避坑提醒\n"
+			}
+			addedPitfalls := 0
+			for _, pf := range matched {
+				line := formatPitfallLine(pf)
+				chunk := line
+				if addedPitfalls == 0 {
+					chunk = pitHeader + line
+				} else {
+					chunk = "\n" + line
+				}
+				if memCost(chunk) <= memBudget {
+					memText += chunk
+					p.PitfallIDs = append(p.PitfallIDs, pf.ID)
+					addedPitfalls++
+				} else {
+					p.Reasons = append(p.Reasons, "budget: pitfalls")
+					break
+				}
+			}
 		}
 	}
 	p.Text = roleText + contractText + memText

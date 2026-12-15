@@ -48,6 +48,19 @@ CREATE TABLE IF NOT EXISTS notebook_pins (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS notebook_entry_pin ON notebook_pins(entry_id) WHERE kind='entry';
 CREATE UNIQUE INDEX IF NOT EXISTS notebook_file_pin ON notebook_pins(machine,path_key) WHERE kind='file';
+CREATE TABLE IF NOT EXISTS pitfalls (
+ id TEXT PRIMARY KEY,
+ project_id TEXT NOT NULL DEFAULT '',
+ scene TEXT NOT NULL,
+ avoid TEXT NOT NULL,
+ want TEXT NOT NULL,
+ recall_terms TEXT NOT NULL DEFAULT '',
+ hits INTEGER NOT NULL DEFAULT 0,
+ enabled INTEGER NOT NULL DEFAULT 1,
+ created_at TEXT NOT NULL,
+ updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pitfalls_project_enabled ON pitfalls(project_id, enabled);
 `
 
 const projectMemorySchema = `

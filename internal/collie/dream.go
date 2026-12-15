@@ -870,6 +870,8 @@ Write saved skills, notes, tasks, and rules in positive, self-contained form so 
    - An existing skill the logs show agents working around, failing with, or correcting by hand needs fixing: list it on a line starting "可改进 skill：" as "name（what to fix, a few words）", separated by 、.
    Both lines go right under the journal's first line; the human gets them as messages from Collie. Leave a line out when it has nothing; a skill that already exists belongs on the second line or nowhere.
 6. Keep every explicit instruction from the human unless a later one overrides it, or unless it is a recurring routine already backed by an active timer and a notes/ file (rule 2; shortening wording is fine). memory/messages.md is the hub's to write; read it as input.
+7. Pitfalls: if today's logs show repeated ` + "`rework`" + ` cycles or explicit human corrections, distill reusable pitfalls and record them via ` + "`{{BIN}} pitfall add [--project-id ID] --scene \"...\" --avoid \"...\" --want \"...\" [--terms \"...\"]`" + ` so future turns recall them automatically.
+   Keep each pitfall concise and actionable (one concrete scene, what to avoid, and what to do instead); skip one-off incidents.
 
 Then write a new file dreams/{{DATE}}.md. Its first line: one sentence in Chinese saying what you changed; the human sees it. Then the skill lines, if any. Then, in under 30 lines: what you changed and why, and patterns you noticed but didn't act on.
 
