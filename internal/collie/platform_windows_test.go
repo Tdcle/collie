@@ -4,7 +4,9 @@ package collie
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestWindowsLiveRuntime(t *testing.T) {
@@ -26,7 +28,7 @@ func TestWindowsLiveRuntime(t *testing.T) {
 		t.Fatalf("cwdOf(self) = %q, want %q", cwds[pid], wantCwd)
 	}
 
-	// 3. Drive enumeration and birthTime.
+	// Drive enumeration and birthTime.
 	if drives := windowsDrives(); len(drives) == 0 {
 		t.Fatalf("windowsDrives returned empty")
 	}
@@ -34,8 +36,12 @@ func TestWindowsLiveRuntime(t *testing.T) {
 	if err := os.WriteFile(tmpFile, []byte("hi"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if fi, err := os.Stat(tmpFile); err != nil || birthTime(fi).IsZero() {
-		t.Fatalf("birthTime = %v, err = %v", birthTime(fi), err)
+	fi, err := os.Stat(tmpFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if birthTime(fi).IsZero() {
+		t.Fatal("empty file creation time")
 	}
 }
 
