@@ -2,7 +2,6 @@ package collie
 
 import (
 	"bufio"
-	"context"
 	"database/sql"
 	"encoding/json"
 	"net/http"
@@ -11,46 +10,18 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 )
-
-// Each agent names its own session: claude puts the topic in the terminal
-// title, codex keeps thread names in session_index.jsonl, antigravity keeps
-// titles in conversation_summaries.db. Those beat names like "agy-1".
-// The files live on the agent's machine, so every machine reads its own and
-// the hub collects them from the nodes.
 
 var genericTitles = map[string]bool{
 	"": true, "claude": true, "claude code": true, "codex": true, "agy": true, "antigravity": true,
 	"bash": true, "zsh": true, "powershell": true, "pwsh": true, "cmd": true, "cmd.exe": true, "powershell.exe": true, "pwsh.exe": true,
 }
 
-// cleanTitle drops the spinner/status glyphs claude puts in front of the topic.
-func cleanTitle(t string) string {
-	t = strings.TrimLeftFunc(t, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) })
-	t = strings.TrimSpace(t)
-	if genericTitles[strings.ToLower(t)] {
-		return ""
-	}
-	return clip(t, 60)
-}
-
 var codexNames struct {
 	sync.Mutex
+	path   string
 	mod    time.Time
-	m      map[string]string
 	byName map[string]string
-}
-
-func (s *Server) codexThreadName(id string) string {
-	s.loadCodexNames()
-	codexNames.Lock()
-	defer codexNames.Unlock()
-	return codexNames.m[id]
-}
-
-func (s *Server) codexIDByName(name string) string {
-	return s.codexIDByNameAndCwd(name, "")
 }
 
 func (s *Server) codexIDByNameAndCwd(name, cwd string) string {
@@ -58,11 +29,7 @@ func (s *Server) codexIDByNameAndCwd(name, cwd string) string {
 	if name == "" {
 		return ""
 	}
-	s.loadCodexNames()
-	codexNames.Lock()
-	id := codexNames.byName[name]
-	codexNames.Unlock()
-	if id != "" {
+	if id := s.indexedCodexID(name); id != "" {
 		return id
 	}
 	path := s.codexStateDB()
@@ -93,7 +60,7 @@ func (s *Server) codexIDByNameAndCwd(name, cwd string) string {
 	return ""
 }
 
-func (s *Server) resolveCodexPaneSession(localPane, terminalTitle, cwd string) string {
+func (s *Server) resolveCodexPaneSession(terminalTitle, cwd string) string {
 	tt := terminalTitle
 	if i := strings.LastIndex(tt, " | "); i > 0 {
 		tt = tt[:i]
@@ -122,154 +89,48 @@ func (s *Server) resolveCodexPaneSession(localPane, terminalTitle, cwd string) s
 	return ""
 }
 
-func (s *Server) loadCodexNames() {
-	path := filepath.Join(envOr("CODEX_HOME", filepath.Join(s.home, ".codex")), "session_index.jsonl")
+// Read the index without holding the cache lock. Each reader uses its own
+// snapshot even if another server refreshes a different CODEX_HOME.
+func (s *Server) indexedCodexID(name string) string {
+	path := filepath.Join(s.codexHome(), "session_index.jsonl")
 	fi, err := os.Stat(path)
 	if err != nil {
-		return
+		return ""
 	}
 	codexNames.Lock()
-	defer codexNames.Unlock()
-	if !fi.ModTime().Equal(codexNames.mod) {
-		m, byName := map[string]string{}, map[string]string{}
-		if f, err := os.Open(path); err == nil {
-			sc := bufio.NewScanner(f)
-			sc.Buffer(make([]byte, 64<<10), 1<<20)
-			for sc.Scan() {
-				var e struct {
-					ID   string `json:"id"`
-					Name string `json:"thread_name"`
-				}
-				if json.Unmarshal(sc.Bytes(), &e) == nil && e.ID != "" {
-					m[e.ID] = e.Name // later lines are renames
-					byName[e.Name] = e.ID
-				}
-			}
-			f.Close()
+	if codexNames.path == path && fi.ModTime().Equal(codexNames.mod) {
+		id := codexNames.byName[name]
+		codexNames.Unlock()
+		return id
+	}
+	codexNames.Unlock()
+
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	byName := map[string]string{}
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	for sc.Scan() {
+		var e struct {
+			ID   string `json:"id"`
+			Name string `json:"thread_name"`
 		}
-		codexNames.mod, codexNames.m, codexNames.byName = fi.ModTime(), m, byName
-	}
-}
-
-var agyTitles struct {
-	sync.Mutex
-	at time.Time
-	m  map[string]string
-}
-
-func (s *Server) agyTitle(id string) string {
-	agyTitles.Lock()
-	defer agyTitles.Unlock()
-	if time.Since(agyTitles.at) > 5*time.Second {
-		agyTitles.at = time.Now()
-		m := map[string]string{}
-		path := filepath.Join(s.agyCLIHome(), "conversation_summaries.db")
-		if isFile(path) {
-			if db, err := sql.Open("sqlite", sqliteURI(path, "mode=ro&_pragma=busy_timeout(2000)")); err == nil {
-				if rows, err := db.Query(`SELECT conversation_id, title FROM conversation_summaries WHERE last_modified_time > ?`,
-					time.Now().Add(-7*24*time.Hour).UTC().Format("2006-01-02 15:04:05")); err == nil {
-					for rows.Next() {
-						var cid, t string
-						if rows.Scan(&cid, &t) == nil {
-							m[cid] = t
-						}
-					}
-					rows.Close()
-				}
-				db.Close()
-			}
+		if json.Unmarshal(sc.Bytes(), &e) == nil && e.ID != "" {
+			byName[e.Name] = e.ID
 		}
-		agyTitles.m = m
 	}
-	return agyTitles.m[id]
+	if sc.Err() == nil {
+		codexNames.Lock()
+		codexNames.path, codexNames.mod, codexNames.byName = path, fi.ModTime(), byName
+		codexNames.Unlock()
+	}
+	return byName[name]
 }
 
-// paneSession is what a machine knows about one of its agents' sessions.
-type paneSession struct {
-	Title   string     `json:"title,omitempty"`
-	Session string     `json:"session,omitempty"` // id to resume it by
-	Run     *[2]string `json:"run,omitempty"`     // model, effort it was started with
-}
-
-// localSessions maps this machine's sessions.
-func (s *Server) localSessions(_ context.Context) map[string]paneSession {
-	return map[string]paneSession{}
-}
-
-func (s *Server) getTitles(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"sessions": s.titlesFor("", r.Context())})
-}
-
-// titlesFor returns the cached titles of one machine ("" = this one) and
-// refreshes them in the background, so building the state never waits.
-type titleCache struct {
-	at      time.Time
-	m       map[string]paneSession
-	loading bool
-}
-
-var titles = struct {
-	sync.Mutex
-	by map[string]*titleCache
-}{by: map[string]*titleCache{}}
-
-func (s *Server) titlesFor(machine string, ctx context.Context) map[string]paneSession {
-	titles.Lock()
-	c := titles.by[machine]
-	if c == nil {
-		c = &titleCache{}
-		titles.by[machine] = c
-	}
-	stale := time.Since(c.at) > 4*time.Second && !c.loading
-	if stale {
-		c.loading = true
-	}
-	m := c.m
-	titles.Unlock()
-	if !stale {
-		return m
-	}
-	load := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-		defer cancel()
-		var got map[string]paneSession
-		if machine == "" {
-			got = s.localSessions(ctx)
-		} else if client, err := s.fleet.Client(machine); err == nil {
-			req, _ := http.NewRequestWithContext(ctx, "GET", "http://node/api/titles", nil)
-			if resp, err := client.Do(req); err == nil {
-				var body struct {
-					Sessions map[string]paneSession `json:"sessions"`
-				}
-				if json.NewDecoder(resp.Body).Decode(&body) == nil && body.Sessions != nil {
-					got = body.Sessions
-				}
-				resp.Body.Close()
-			}
-		}
-		titles.Lock()
-		c.loading, c.at = false, time.Now()
-		if got != nil {
-			c.m = got
-		}
-		titles.Unlock()
-	}
-	if m == nil {
-		load() // first time: worth the wait
-		titles.Lock()
-		m = c.m
-		titles.Unlock()
-		return m
-	}
-	go load()
-	return m
-}
-
-// freeName picks an unused handle like "codex-2".
-func (s *Server) freeName(_ context.Context, kind string) string {
-	base := kind
-	if base == "antigravity" {
-		base = "agy"
-	}
-	return base + "-1"
+// Keep the legacy endpoint for older clients. Native workers have no pane titles.
+func (s *Server) getTitles(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, 200, map[string]any{"sessions": map[string]any{}})
 }

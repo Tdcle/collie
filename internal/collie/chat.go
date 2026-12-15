@@ -1074,9 +1074,8 @@ func (s *Server) transcriptFor(key, pane string, a agentDetail, cache map[string
 		sessKind, value = a.Session.Kind, a.Session.Value
 	}
 	cwd := deref(a.Cwd)
-	local, _ := split(pane)
 	if value == "" && kind == "codex" {
-		if resolved := s.resolveCodexPaneSession(local, a.TerminalTitle, cwd); resolved != "" {
+		if resolved := s.resolveCodexPaneSession(a.TerminalTitle, cwd); resolved != "" {
 			sessKind, value = "id", resolved
 		}
 	}
@@ -1144,27 +1143,7 @@ func (s *Server) findTranscript(kind, sessKind, value, pane, cwd string) (path, 
 			return newestRegularFile(m), "claude"
 		}
 	case "codex":
-		if value == "" {
-			return "", ""
-		}
-		root := envOr("CODEX_HOME", filepath.Join(s.home, ".codex"))
-		// Codex names resumed or desktop-app rollouts either `rollout-*-<session>.jsonl`
-		// or `rollout-*-<session>_<segment>.jsonl`; match both and pick the newest segment.
-		var matches []string
-		for _, pat := range []string{
-			filepath.Join(root, "sessions", "*", "*", "*", "rollout-*"+value+".jsonl"),
-			filepath.Join(root, "sessions", "*", "*", "*", "rollout-*"+value+"_*.jsonl"),
-		} {
-			if m, _ := filepath.Glob(pat); len(m) > 0 {
-				matches = append(matches, m...)
-			}
-		}
-		if best := newestRegularFile(matches); best != "" {
-			return best, "codex"
-		}
-		if dbPath := s.codexRolloutFromStateDB(value); dbPath != "" {
-			return dbPath, "codex"
-		}
+		return s.findCodexRolloutSingle(value)
 	case "agy":
 		brain := filepath.Join(s.agyCLIHome(), "brain")
 		if value != "" {

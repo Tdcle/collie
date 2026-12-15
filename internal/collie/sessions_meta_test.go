@@ -100,10 +100,46 @@ func TestDeviceRenameAndSessionLifecycle(t *testing.T) {
 	}
 }
 
+func TestCodexTitleIndexScopedToHome(t *testing.T) {
+	t.Setenv("CODEX_HOME", "")
+	stamp := time.Unix(1700000000, 0)
+	for _, id := range []string{"first", "second"} {
+		s := &Server{home: t.TempDir()}
+		if err := os.MkdirAll(s.codexHome(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(s.codexHome(), "session_index.jsonl")
+		row := `{"id":"` + id + `","thread_name":"Shared"}`
+		if err := os.WriteFile(path, []byte(row), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if got := s.resolveCodexPaneSession("Shared | project", ""); got != id {
+				t.Fatalf("resolved %q, want %q", got, id)
+			}
+		}
+	}
+}
+
+func TestLegacyTitlesReturnsEmptyObject(t *testing.T) {
+	routes := (&Server{}).NodeRoutes()
+	for range 2 {
+		rec := httptest.NewRecorder()
+		routes.ServeHTTP(rec, httptest.NewRequest("GET", "/api/titles", nil))
+		if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"sessions":{}}` {
+			t.Fatalf("GET /api/titles = %d %s", rec.Code, rec.Body.String())
+		}
+	}
+}
+
 func TestCodexSegmentedRolloutAndGeminiTranscript(t *testing.T) {
 	home := t.TempDir()
 	srv := &Server{home: home}
 
+	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
 	// Codex segmented rollout: rollout-*-<session>_<segment>.jsonl
 	sessID := "01a15378-6cc5-78d0-8d61-b0c7e4f8b367"
 	oldDir := filepath.Join(home, ".codex", "sessions", "2026", "11", "18")
@@ -120,6 +156,14 @@ func TestCodexSegmentedRolloutAndGeminiTranscript(t *testing.T) {
 	gotPath, gotFmt := srv.findTranscript("codex", "id", sessID, "", "")
 	if gotPath != newFile || gotFmt != "codex" {
 		t.Fatalf("findTranscript codex segmented = (%q, %q), want (%q, codex)", gotPath, gotFmt, newFile)
+	}
+
+	srv.rememberPaneSession("bound", "codex", sessID)
+	if path, format := srv.findTranscript("codex", "", "", "bound", ""); path != newFile || format != "codex" {
+		t.Fatalf("bound segmented rollout = (%q, %q)", path, format)
+	}
+	if path, format := srv.findTranscript("codex", "id", "*", "", ""); path != "" || format != "" {
+		t.Fatalf("unexpected wildcard match = (%q, %q)", path, format)
 	}
 
 	// Gemini CLI transcript parsing & lookup

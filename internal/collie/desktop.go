@@ -393,29 +393,6 @@ func (s *Server) codexRolloutFromStateDB(session string) string {
 	return ""
 }
 
-func (s *Server) codexThreadRun(session string) *[2]string {
-	if session == "" {
-		return nil
-	}
-	path := s.codexStateDB()
-	if path == "" {
-		return nil
-	}
-	db, err := sql.Open("sqlite", sqliteURI(path, "mode=ro&_pragma=busy_timeout(2000)"))
-	if err != nil {
-		return nil
-	}
-	defer db.Close()
-	var model, effort string
-	if db.QueryRow(`SELECT COALESCE(model,''), COALESCE(reasoning_effort,'') FROM threads WHERE id = ? LIMIT 1`, session).Scan(&model, &effort) != nil {
-		return nil
-	}
-	if model == "" && effort == "" {
-		return nil
-	}
-	return &[2]string{model, effort}
-}
-
 // codexLatestFork checks whether an interactive Codex TUI pane forked `session`
 // into a newer child thread on disk (written as `"forked_from_id":"<session>"`
 // on the first line of the rollout file). Returns the newest child session ID
@@ -519,6 +496,7 @@ func (s *Server) codexRolloutChain(leafPath string) []string {
 	return chain
 }
 
+// Prefer the newest plain or segmented rollout, then consult the state DB.
 func (s *Server) findCodexRolloutSingle(value string) (string, string) {
 	if value == "" || strings.ContainsAny(value, `/\*?[`) {
 		return "", ""
