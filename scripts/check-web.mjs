@@ -6,6 +6,23 @@ import fs from "node:fs";
 import vm from "node:vm";
 import assert from "node:assert/strict";
 
+const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
+const appJS = '/* Collie — web console + super-agent. No build step, no framework. */\n(() => {\n  "use strict";\n'
+  + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
+  + "})();\n";
+
+// Preserve the actual bundle bytes, including CRLF in Windows checkouts.
+function withFixture(source) {
+  const boot = /  boot\(\);\r?\n\}\)\(\);\s*$/;
+  assert.match(source, boot, "Missing final boot() call for the browser fixture");
+  return source.replace(boot, "  window.fixture = { mdRender, artifactUI, routeReq };\n$&");
+}
+
+for (const eol of ["\n", "\r\n"]) {
+  const tail = '  boot();' + eol + '})();\n';
+  assert.equal(withFixture(tail), "  window.fixture = { mdRender, artifactUI, routeReq };\n" + tail);
+}
+
 // The browser owns the original transfer. Stub only metadata and native
 // navigation so an accidental fetch/blob path fails this check.
 {
@@ -292,11 +309,7 @@ function runScenario(authed, initHash = "#/collie?quotas=1") {
   vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
   vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
   vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
-  const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
-  const appJS = '/* Collie — web console + super-agent. No build step, no framework. */\n(() => {\n  "use strict";\n'
-    + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
-    + "})();\n";
-  vm.runInContext(appJS.replace("  boot();\n})();", "  window.fixture = { mdRender, artifactUI, routeReq }; boot();\n})();"), ctx, { filename: "web/app.js" });
+  vm.runInContext(withFixture(appJS), ctx, { filename: "web/app.js" });
   return { fixture: ctx.fixture, getEl, listeners, updateRouter: router => onSuper({ data: JSON.stringify({ router, workers: [], entries: [] }) }) };
 }
 
@@ -786,10 +799,6 @@ async function runSSERecoveryTests() {
   vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
   vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
   vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
-  const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
-  const appJS = '/* Collie — web console + super-agent. No build step, no framework. */\n(() => {\n  "use strict";\n'
-    + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
-    + "})();\n";
   vm.runInContext(appJS, ctx, { filename: "web/app.js" });
   await new Promise((r) => setTimeout(r, 20));
   assert(hubsStarted && superFetchCount && stateFetchCount, "Boot must start all independent reads");
@@ -1069,10 +1078,6 @@ async function runPlainTextCopyTests() {
   vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
   vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
   vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
-  const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
-  const appJS = '/* Collie */\n(() => {\n  "use strict";\n'
-    + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
-    + "})();\n";
   vm.runInContext(appJS, ctx, { filename: "web/app.js" });
   await new Promise((r) => setTimeout(r, 40));
 
@@ -1200,7 +1205,7 @@ async function runScrollAndWrapTests() {
 
   // 6b. Zero-build bundle module list check against web/bundle.go + assembled app.js syntax check.
   const bundleGo = fs.readFileSync("web/bundle.go", "utf8");
-  for (const f of fs.readdirSync("web/js").filter((x) => x.endsWith(".js")).sort()) {
+  for (const f of jsFiles) {
     assert(bundleGo.includes(`"js/${f}"`), `web/bundle.go missing js/${f}`);
   }
   for (const f of fs.readdirSync("web/css").filter((x) => x.endsWith(".css")).sort()) {
@@ -1387,10 +1392,6 @@ async function runScrollAndWrapTests() {
   vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
   vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
   vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
-  const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
-  const appJS = '/* Collie */\n(() => {\n  "use strict";\n'
-    + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
-    + "})();\n";
   new vm.Script(appJS, { filename: "web/app.js" });
   vm.runInContext(appJS, ctx, { filename: "web/app.js" });
   await new Promise((r) => setTimeout(r, 40));
@@ -1734,10 +1735,6 @@ async function runTimerEditTests() {
   vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
   vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
   vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
-  const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
-  const appJS = '/* Collie */\n(() => {\n  "use strict";\n'
-    + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
-    + "})();\n";
   vm.runInContext(appJS, ctx, { filename: "web/app.js" });
   await new Promise((r) => setTimeout(r, 50));
 
@@ -2037,10 +2034,6 @@ async function runMobileFullscreenScaleTests() {
     vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
     vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
     vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
-    const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
-    const appJS = '/* Collie */\n(() => {\n  "use strict";\n'
-      + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
-      + "})();\n";
     vm.runInContext(appJS, ctx, { filename: "web/app.js" });
     return {
       ls, doc, docEl, getEl, scaleBtns, elListeners, docListeners, toasts,
@@ -2395,8 +2388,6 @@ async function runP2FrontendTests() {
   vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
   vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
   vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
-  const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
-  const appJS = '/* Collie */\n(() => {\n  "use strict";\n' + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("") + "})();\n";
   vm.runInContext(appJS, ctx, { filename: "web/app.js" });
   await new Promise((r) => setTimeout(r, 40));
 
@@ -2649,10 +2640,6 @@ async function runNoDeliverablesStripTests() {
   vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
   vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
   vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
-  const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
-  const appJS = '/* Collie */\n(() => {\n  "use strict";\n'
-    + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
-    + "})();\n";
   vm.runInContext(appJS, ctx, { filename: "web/app.js" });
   await new Promise((r) => setTimeout(r, 50));
 
@@ -2929,10 +2916,6 @@ async function runNotebookTests() {
   vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
   vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
   vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
-  const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
-  const appJS = '/* Collie */\n(() => {\n  "use strict";\n'
-    + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
-    + "})();\n";
   vm.runInContext(appJS, ctx, { filename: "web/app.js" });
   await new Promise((r) => setTimeout(r, 60));
 
@@ -3420,10 +3403,6 @@ async function runRoleProfilesTests() {
   vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
   vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
   vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
-  const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
-  const appJS = '/* Collie */\n(() => {\n  "use strict";\n'
-    + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
-    + "})();\n";
   vm.runInContext(appJS, ctx, { filename: "web/app.js" });
   await new Promise((r) => setTimeout(r, 80));
 
@@ -3732,10 +3711,6 @@ async function runRoleMentionAutocompleteTests() {
   vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
   vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
   vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
-  const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
-  const appJS = '/* Collie */\n(() => {\n  "use strict";\n'
-    + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
-    + "})();\n";
   vm.runInContext(appJS, ctx, { filename: "web/app.js" });
   await new Promise((r) => setTimeout(r, 80));
 
@@ -4094,10 +4069,6 @@ async function runSidebarStructuredWorkerAlignmentTests() {
   vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
   vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
   vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
-  const jsFiles = fs.readdirSync("web/js").filter((f) => f.endsWith(".js")).sort();
-  const appJS = '/* Collie */\n(() => {\n  "use strict";\n'
-    + jsFiles.map((f) => fs.readFileSync("web/js/" + f, "utf8")).join("")
-    + "})();\n";
   vm.runInContext(appJS, ctx, { filename: "web/app.js" });
   await new Promise((r) => setTimeout(r, 80));
 
