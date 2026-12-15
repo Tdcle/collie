@@ -535,6 +535,15 @@
       if (cue) cue.textContent = memArchOpen ? "收起" : "展开";
       return;
     }
+    if (e.target?.matches?.("details[data-mem-archive-group]")) {
+      const k = e.target.dataset.memArchiveGroup;
+      if (k && Object.prototype.hasOwnProperty.call(memArchiveGroupsOpen, k)) {
+        memArchiveGroupsOpen[k] = e.target.open;
+      }
+      const cue = e.target.querySelector(".mem-archive-cue");
+      if (cue) cue.textContent = e.target.open ? "收起" : "展开";
+      return;
+    }
     if (e.target?.matches?.("details.mem-fold[data-mem-path]") && e.target.open && memLastData?.meta_mode) {
       const mp = e.target.dataset.memPath;
       if (mp) {

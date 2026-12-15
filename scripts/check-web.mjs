@@ -219,6 +219,8 @@ function runScenario(authed, initHash = "#/collie?quotas=1") {
               { name: "notes/index.md", size: 500, mod: now, text: "sfd-net.md — Windows 论文返修原会话与实验口径" },
               { name: "notes/sfd-net.md", size: 2048, mod: now, text: "# SFD-Net 项目笔记\n\n**详细数据与入口**。" },
               { name: "messages.md", size: 430, mod: now, text: "# Recent replies\n\n- 11-24 17:10 [chat:main] **已修复 `main`！ ```metrics 事件日 ...\n- 11-24 17:11 [chat:main] <保留> [日报](https://example.org/trunc…" },
+              { name: "tasks/done/old-task.md", size: 320, mod: now, text: "# 旧结项任务\n\n已完成验证。" },
+              { name: "archive/audit-2026-12.md", size: 640, mod: now, text: "# 历史审计归档\n\n已归档摘要。" },
             ],
           }),
         };
@@ -448,6 +450,22 @@ if (skillsHTML.includes("mem-bento") || skillsHTML.includes("mem-flow-svg")) {
 }
 if (!skillsHTML.includes("collie-resume-sidebar") || !skillsHTML.includes("Collie 中枢自用 Skill") || !skillsHTML.includes("续派到原侧栏会话")) {
   throw new Error("Expected #/memory skills tab to render Hub-managed collie-resume-sidebar skill details");
+}
+for (const fn of (memView.listeners.get("#panel-body:click") || [])) {
+  await fn({ target: { closest: (s) => s === "[data-mem-jump]" ? { dataset: { memJump: "archive" } } : null } });
+}
+const archiveHTML = memView.getEl("#panel-body").innerHTML;
+if (archiveHTML.includes("mem-bento") || archiveHTML.includes("mem-flow-svg")) {
+  throw new Error("Expected #/memory archive tab NOT to repeat top mem-bento or flowchart");
+}
+if (!archiveHTML.includes('data-mem-archive-group="dreams"') || !archiveHTML.includes('data-mem-archive-group="done"') || !archiveHTML.includes('data-mem-archive-group="docs"')) {
+  throw new Error("Expected #/memory archive tab to render collapsible groups for dreams, tasks/done, and archive docs");
+}
+if (!archiveHTML.includes("已归档 · 1 篇") || !archiveHTML.includes("已归档 · 1 项")) {
+  throw new Error("Expected #/memory archive groups to display concise Chinese count badges");
+}
+if (/data-mem-archive-group="[^"]+"\s+open/.test(archiveHTML) || /<details class="mem-fold"\s+open/.test(archiveHTML)) {
+  throw new Error("Expected #/memory archive groups and items to be collapsed by default");
 }
 const inlineBtn = { dataset: { toggleInline: "e2" } };
 for (const fn of (auth.listeners.get("#super-thread:click") || [])) {

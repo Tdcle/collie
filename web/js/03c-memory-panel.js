@@ -32,6 +32,7 @@
     const topicNotes = by((f) => f.name.startsWith("notes/") && f.name !== "notes/index.md").sort((a, b) => a.name.localeCompare(b.name));
     const indexFile = files.find((f) => f.name === "notes/index.md");
     const done = by((f) => f.name.startsWith("tasks/done/")).sort((a, b) => new Date(b.mod) - new Date(a.mod));
+    const archivedDocs = by((f) => f.name.startsWith("archive/")).sort((a, b) => new Date(b.mod) - new Date(a.mod));
     const msgs = by((f) => f.name === "messages.md");
     const legacy = by((f) => f.legacy);
     const sharedSkillsN = skills.filter((s) => s.scope === "shared").length;
@@ -317,7 +318,7 @@
       };
 
       return `${overviewHTML}
-        ${legacy.length ? `<div class="mem-sec"><div class="mem-sec-hd"><h4>旧版单文件记忆</h4><span class="mem-load-pill must">待下次做梦自动迁移</span></div><div class="card">${legacy.map((f) => card(f, { open: true })).join("")}</div></div>` : ""}
+        ${legacy.length ? `<div class="mem-sec"><div class="mem-sec-hd"><h4>旧版单文件记忆</h4><span class="mem-load-pill must">待下次做梦自动迁移</span></div><div class="card">${legacy.map((f) => card(f, { open: !/archive/i.test(f.name) })).join("")}</div></div>` : ""}
 
         <div class="mem-sec">
           <div class="mem-sec-hd">
@@ -584,33 +585,57 @@
       return chips.join("") + md(rest.join("\n"));
     };
 
+    const dreamsOpen = Boolean(memArchiveGroupsOpen.dreams);
+    const doneOpen = Boolean(memArchiveGroupsOpen.done);
+    const docsOpen = Boolean(memArchiveGroupsOpen.docs);
+
+    const dreamsInner = dreams.length
+      ? dreams.map((d) => `<details class="mem-fold" data-path="dreams/${esc(d.name)}" data-mem-path="${esc(d.path)}"><summary><span class="mono mem-name">${esc(d.name.replace(/\.md$/, ""))}</span><span class="grow">${esc(d._loaded === false ? "展开后按需加载正文" : firstLine(d.text, d.name))}</span><span class="muted mono" style="font-size:11.5px">${kb(d.size || d.text?.length || 0)}</span></summary><div class="mem-body msg assistant">${d._loaded === false
+          ? (d._err
+            ? `<div class="mem-seed-empty"><span>加载失败：${esc(d._err)}</span><button type="button" class="btn small" data-mem-reload="${esc(d.path)}">重试</button></div>`
+            : `<div class="mem-seed-empty"><span>正在按需加载正文…</span></div>`)
+          : renderDreamBody(d.text)}</div></details>`).join("")
+      : `<div class="mem-compact-empty mem-archive-empty">暂无做梦整理记录</div>`;
+
+    const doneInner = `${done.length > 4 ? `<div class="mem-archive-toolbar"><input type="search" class="mem-arch-search" data-mem-arch-filter placeholder="搜索已归档任务…" value="${esc(memArchiveFilter)}"></div>` : ""}
+      <div id="mem-done-list">${filteredDone.length
+        ? filteredDone.map((f) => card(f, { label: f.name.replace(/^tasks\/done\//, ""), crew: true, deletable: true })).join("")
+        : `<div class="mem-compact-empty mem-archive-empty">${q ? "没有匹配该关键词的归档任务" : "暂无已归档的历史任务"}</div>`}</div>`;
+
+    const docsGroupHTML = archivedDocs.length ? `
+      <details class="mem-archive-group" data-mem-archive-group="docs" ${docsOpen ? "open" : ""}>
+        <summary class="mem-archive-head">
+          <span class="mem-archive-title">历史归档文档</span>
+          <span class="mem-archive-badge">已归档 · ${archivedDocs.length} 项</span>
+          <span class="mem-archive-cue">${docsOpen ? "收起" : "展开"}</span>
+        </summary>
+        <div class="mem-archive-body">${archivedDocs.map((f) => card(f, { label: f.name.replace(/^archive\//, ""), deletable: true })).join("")}</div>
+      </details>` : "";
+
     return `<div class="mem-sec first">
-        <div class="mem-sec-hd">
-          <h4>夜间做梦整理日记</h4>
-          <span class="mem-load-pill cold">冷归档 · 不注入新会话</span>
-          <span class="mem-src-pill">${r.last_dream ? `上次整理：${dayTime(r.last_dream)}` : "记录每次做梦精简了哪些规则与发现的模式"}</span>
-          <span class="grow"></span>
+        <div class="mem-archive-bar">
+          <span class="muted">${r.last_dream ? `上次整理：${dayTime(r.last_dream)}` : "冷归档不注入新会话"}</span>
           <button type="button" class="btn small" data-act="dream-now" ${r.dreaming ? "disabled" : ""}>${r.dreaming ? "整理中…" : "立即整理记忆"}</button>
         </div>
-        <div class="card">${dreams.length
-          ? dreams.map((d, i) => `<details class="mem-fold" ${i === 0 ? "open" : ""} data-path="dreams/${esc(d.name)}" data-mem-path="${esc(d.path)}"><summary><span class="mono mem-name">${esc(d.name.replace(/\.md$/, ""))}</span><span class="grow">${esc(d._loaded === false ? "展开后按需加载正文" : firstLine(d.text, d.name))}</span><span class="muted mono" style="font-size:11.5px">${kb(d.size || d.text?.length || 0)}</span></summary><div class="mem-body msg assistant">${d._loaded === false
-            ? (d._err
-              ? `<div class="mem-seed-empty"><span>加载失败：${esc(d._err)}</span><button type="button" class="btn small" data-mem-reload="${esc(d.path)}">重试</button></div>`
-              : `<div class="mem-seed-empty"><span>正在按需加载正文…</span></div>`)
-            : renderDreamBody(d.text)}</div></details>`).join("")
-          : `<div class="empty-state"><span class="es-ico"><svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg></span><b>还没有做梦整理记录</b><span>当天有新对话时，Collie 会在凌晨自动回顾对话并精简长期记忆，也可点击上方「立即整理记忆」手动触发。</span></div>`}</div>
-      </div>
-
-      <div class="mem-sec">
-        <div class="mem-sec-hd">
-          <h4>已结项任务归档（${done.length}）</h4>
-          <span class="mem-load-pill cold">冷归档 · 不占任何会话预算</span>
-          <span class="grow"></span>
-          ${done.length > 4 ? `<input type="search" class="mem-arch-search" data-mem-arch-filter placeholder="搜索历史归档任务…" value="${esc(memArchiveFilter)}">` : ""}
+        <div class="mem-archive-stack">
+          <details class="mem-archive-group" data-mem-archive-group="dreams" ${dreamsOpen ? "open" : ""}>
+            <summary class="mem-archive-head">
+              <span class="mem-archive-title">夜间做梦日记</span>
+              <span class="mem-archive-badge">已归档 · ${dreams.length} 篇</span>
+              <span class="mem-archive-cue">${dreamsOpen ? "收起" : "展开"}</span>
+            </summary>
+            <div class="mem-archive-body">${dreamsInner}</div>
+          </details>
+          <details class="mem-archive-group" data-mem-archive-group="done" ${doneOpen ? "open" : ""}>
+            <summary class="mem-archive-head">
+              <span class="mem-archive-title">已结项任务</span>
+              <span class="mem-archive-badge">已归档 · ${done.length} 项</span>
+              <span class="mem-archive-cue">${doneOpen ? "收起" : "展开"}</span>
+            </summary>
+            <div class="mem-archive-body">${doneInner}</div>
+          </details>
+          ${docsGroupHTML}
         </div>
-        <div class="card" id="mem-done-list">${filteredDone.length
-          ? filteredDone.map((f) => card(f, { label: f.name.replace(/^tasks\/done\//, ""), crew: true, deletable: true })).join("")
-          : `<div class="mem-compact-empty">${q ? "没有匹配该关键词的归档任务" : "暂无已归档的历史任务"}</div>`}</div>
       </div>`;
   }
 

@@ -34,6 +34,7 @@
   let memCreatingNote = false;
   let memCreatingSkill = false;
   let memArchiveFilter = "";
+  let memArchiveGroupsOpen = { dreams: false, done: false, docs: false };
   let memLastData = null;
   const memFileCache = new Map();    // canonicalPath -> { etag, file }
   const memFileInflight = new Map(); // canonicalPath -> Promise
@@ -147,7 +148,7 @@
   function renderMemoryDOM(r, tab = memTab) {
     const body = $("#panel-body");
     if (!body || !r || view !== "memory" || memEditing || memCreatingNote || memCreatingSkill) return;
-    const sig = [tab, memArchOpen, memSelNote, memSelSkill, memArchiveFilter, memCacheVersion, JSON.stringify(r), sup.workers.map((w) => w.name + ":" + workerStatus(w)).join()].join("|");
+    const sig = [tab, memArchOpen, memArchiveGroupsOpen.dreams, memArchiveGroupsOpen.done, memArchiveGroupsOpen.docs, memSelNote, memSelSkill, memArchiveFilter, memCacheVersion, JSON.stringify(r), sup.workers.map((w) => w.name + ":" + workerStatus(w)).join()].join("|");
     if (sig !== body._memSig) {
       const open = new Set([...body.querySelectorAll("details.mem-fold[open]")].map((d) => d.dataset.memPath || d.dataset.path || d.querySelector("summary")?.textContent));
       const first = !body._memSig;
@@ -194,12 +195,11 @@
       const curSkill = skills.find((s) => s.slug === selSlug);
       if (curSkill) want(curSkill, "skill", revalidate);
     } else if (tab === "archive") {
-      if (dreams.length) want(dreams[0], "dream");
       for (const d of dreams) {
         if (openPaths.has(canonicalMemPath(d, "dream"))) want(d, "dream");
       }
       for (const f of files) {
-        if (f.name.startsWith("tasks/done/") && openPaths.has(canonicalMemPath(f, "file"))) want(f, "file");
+        if ((f.name.startsWith("tasks/done/") || f.name.startsWith("archive/")) && openPaths.has(canonicalMemPath(f, "file"))) want(f, "file");
       }
     }
     if (!toFetch.size) return Promise.resolve();
@@ -221,7 +221,7 @@
     const upFront = typeof r.up_front === "number" ? r.up_front : (r.loaded || 0);
     const notesN = files.filter((f) => f.name.startsWith("notes/") && f.name !== "notes/index.md").length;
     const skillsN = (r.skills || []).length;
-    const archN = (r.dreams?.length || 0) + files.filter((f) => f.name.startsWith("tasks/done/")).length;
+    const archN = (r.dreams?.length || 0) + files.filter((f) => f.name.startsWith("tasks/done/") || f.name.startsWith("archive/")).length;
     return {
       active: kb(upFront),
       notes: notesN ? String(notesN) : "",
@@ -294,6 +294,7 @@
     memEditing = false;
     memCreatingNote = false;
     memCreatingSkill = false;
+    memArchiveGroupsOpen = { dreams: false, done: false, docs: false };
     const panelEl = $("#panel");
     if (panelEl) panelEl.dataset.panelView = which;
     const body = $("#panel-body");
