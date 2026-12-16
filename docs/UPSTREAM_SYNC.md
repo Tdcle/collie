@@ -11,10 +11,23 @@
 | :--- | :--- |
 | **上游仓库** | `upstream` = `https://github.com/lihuanyu0w0/collie.git` |
 | **自研主分支** | `origin/main` = `https://github.com/Tdcle/collie.git` (`main`) |
-| **当前基线 Tag** | `v0.4.2`（标签提交 `b3a5e28`） |
-| **日报巡检截止提交** | `4833056` |
-| **上次巡检日期** | `2026-12-12`（`v0.4.10` 批次） |
+| **当前基线 Tag** | `v0.4.13`（标签提交 `c3657df`） |
+| **日报巡检截止提交** | `e3fade9` |
+| **上次巡检日期** | `2026-12-15`（`v0.4.13` 批次） |
 | **独立上游 PR 分支（勿动）** | `fix/new-task-agent-selectors`、`fix/web-terminal-wrapped-links` |
+
+### 2026-12-15 精选采纳（上游 `v0.4.13`，截止 `e3fade9`）
+
+本批次单点精准移植 **2 项 P1** 可靠性/可观测性能力：
+
+| 优先级 | 能力 | 上游参考 | 采纳方式 | 自研适配范围（零 `herdr` 纯结构化原生引擎） |
+| :---: | :--- | :--- | :---: | :--- |
+| **P1** | **主脑动态事件批次头冷数字仪表盘（按有效交接上限折算）** | `0e0bc6e`、`fce6672` | 已采纳 | `internal/collie/handover.go` 抽取共享 `effectiveRouterRotateTokens` / `shouldRotateForSize` 确保自动交接与仪表盘折算使用同一事实源（自动交接关闭时回落至原始窗口）；`internal/collie/super.go`、`router_engine.go`、`super_router.go` 在动态 `[collie] N new event(s)` 批次头附加极简冷数字遥测（`ctx pct% (used/cap)`、在途各状态 `workers` 计数、当前会话 `turn N` 且在持久化会话中续传轮次、未知轮次省略），静态系统前缀保持原样保护 Prompt Cache；补齐 `router_meter_test.go`。 |
+| **P1** | **`agy` `ERROR_MESSAGE.error` 兜底与 `NOT_FOUND (code 404)` 精准分类/单次短退避重试** | `0429a65`（仅原生驱动通用修复） | 局部采纳 | `internal/collie/chat.go`（及 `sidebar_observe.go`）在 `agy` `ERROR_MESSAGE` 解析中补齐 `e.Error` 兜底并显式置 `Error: true`；`internal/collie/worker_error.go` 与 `super_router.go` 精准识别结构化 `NOT_FOUND (code 404)` 与 `Agent execution terminated due to error`（避免误伤正文裸 `404`），常规 404 直归不可重试，对 Google/Antigravity 瞬态短语 `NOT_FOUND (code 404): Requested entity was not found.` 支持单次短退避重试（`MaxRetries: 1` 与 `workerRetryWaitsFor` 上限生效）；**严格跳过** `0429a65` 中所有 `herdr` PTY、`paneHasLocalWork`、`worker_gc` 休眠相关改动；补齐 `agy_transcript_test.go` 与 `worker_stability_test.go`。 |
+
+**同批及前期巡检跳过 / 暂缓记录**：
+- **2026-12-13 ~ 2026-12-14 跳过批次**（PR #35~#38 及相关提交：`5d5e2c5`、`eedde2d`、`be0fa90`、`1eded8e`、`2731eeb`、`d2282e5`、`04e9eae`、`372cde8`、`fb19c22`、`876ddfe`、`354f97a`、`5b39276`、`11665e4`、`f0ed570`、`827d0c4`、`62f5a09`、`acbcbcc`、`031b97c`、`fb54eaf`、`fe0691a`）：含本地插件消息操作槽位与自更新、飞书双向/反馈群与卡片图、前端 `#` 行内引用胶囊/外部引用条/Grounding 徽章/iOS PWA 视口/Notebook 主题分组 Cmd+K、多 Hub 快速切换器及 `herdr` 专属 Worker 状态机修复，均按防膨胀红线或去 `herdr` 架构跳过。
+- **2026-12-15 其余 7 组暂缓 / 跳过**：(1) PR #40 插件消息动作悬停预览（`f53f2eb`、`03dc23e`、`e3fade9`，跳过插件生态）；(2) `v0.4.13` 发行说明（`c3657df`，上游文档）；(3) 线程抽屉主题闪烁修复（`359d76f`，无上游抽屉）；(4) 多 Hub 触发器与滚动到底部样式（`524e2df`，Alpine Slate 独立样式）；(5) iPad 搜索列表与软键盘视口补丁（`5f20c50`，缺本地复现且属上游搜索 UI）；(6) `.super-jump` 居中样式（`bd80520`，上游专有样式）；(7) `0429a65` 其余 `herdr` PTY / `interim` 静默结算 / `worker_gc` 休眠提醒部分（自研已彻底去 `herdr`）。
 
 ### 2026-12-13 精选采纳（上游 2026-12-12 `v0.4.10` 批次）
 
