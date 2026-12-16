@@ -1,7 +1,9 @@
 package collie
 
 import (
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestWorkerErrorClassificationAndFalsePositives(t *testing.T) {
@@ -114,5 +116,78 @@ func TestQuotaRemainingNoticeVsTrueExhaustion(t *testing.T) {
 		if got := classifyRouterTurnError(line); got != routerErrPermanent {
 			t.Errorf("classifyRouterTurnError(%q) = %v, want routerErrPermanent", line, got)
 		}
+	}
+}
+
+func TestNotFound404ClassificationAndSingleRetryCap(t *testing.T) {
+	t.Parallel()
+
+	// Structured general 404s are detected and classified as permanent (non-retryable).
+	general404s := []string{
+		"HTTP 404 Not Found",
+		"status 404: endpoint does not exist",
+		"API Error: 404 Not Found",
+		"NOT_FOUND (code 404): Session missing",
+	}
+	for _, msg := range general404s {
+		if got := workerSummaryError(msg); got == "" {
+			t.Errorf("workerSummaryError(%q) = empty, want structured 404 match", msg)
+		}
+		got := classifyWorkerAPIError(msg)
+		if got.Message == "" || got.Retryable || got.MaxRetries != 0 {
+			t.Errorf("classifyWorkerAPIError(%q) = %+v, want Retryable=false MaxRetries=0", msg, got)
+		}
+		if rc := classifyRouterTurnError(msg); rc != routerErrPermanent {
+			t.Errorf("classifyRouterTurnError(%q) = %v, want routerErrPermanent", msg, rc)
+		}
+	}
+
+	// Bare 404 / prose must NOT false-positive as worker API errors.
+	prose404s := []string{
+		"Checked route /missing and got 404 as expected.",
+		"The test verified that missing records return not found.",
+		"Updated 404 handler in internal/web/router.go.",
+	}
+	for _, prose := range prose404s {
+		if got := workerSummaryError(prose); got != "" {
+			t.Errorf("workerSummaryError(%q) = %q, want empty (no bare 404 false positive)", prose, got)
+		}
+		screen := "● " + prose + "\r\n❯ "
+		if got := agentStopLine(screen, prose); got != "" {
+			t.Errorf("agentStopLine(%q) = %q, want empty", prose, got)
+		}
+	}
+
+	// Exact Google/Antigravity transient phrase gets Retryable=true with MaxRetries=1.
+	transient := "NOT_FOUND (code 404): Requested entity was not found."
+	classified := classifyWorkerAPIError(transient)
+	if !classified.Retryable || classified.MaxRetries != 1 || classified.Message != transient {
+		t.Fatalf("classifyWorkerAPIError(%q) = %+v, want Retryable=true MaxRetries=1", transient, classified)
+	}
+	if rc := classifyRouterTurnError(transient); rc != routerErrQuickTransient {
+		t.Fatalf("classifyRouterTurnError(%q) = %v, want routerErrQuickTransient", transient, rc)
+	}
+
+	// Multi-line agy error preserves the transient NOT_FOUND phrase over the generic banner.
+	multiSummary := "⚠ Agent execution terminated due to error\n" + transient
+	if got := workerSummaryError(multiSummary); !strings.Contains(got, transient) {
+		t.Fatalf("workerSummaryError(multiSummary) = %q, want to preserve %q", got, transient)
+	}
+	screen := "● Working...\n⚠ Agent execution terminated due to error\n⚠ " + transient + "\n❯ "
+	if got := agentStopLine(screen, "Working..."); got != transient {
+		t.Fatalf("agentStopLine(agy transient) = %q, want %q", got, transient)
+	}
+
+	// workerRetryWaitsFor caps backoff slice to MaxRetries (1) for transient 404,
+	// while keeping the full schedule for normal retryable errors (e.g. 503).
+	sp := &Super{
+		workerRetryWaits: []time.Duration{5 * time.Second, 20 * time.Second, 60 * time.Second},
+	}
+	if waits := sp.workerRetryWaitsFor(classified); len(waits) != 1 || waits[0] != 5*time.Second {
+		t.Fatalf("workerRetryWaitsFor(transient 404) = %v, want [5s]", waits)
+	}
+	normal503 := classifyWorkerAPIError("API Error: 503 Service Unavailable")
+	if waits := sp.workerRetryWaitsFor(normal503); len(waits) != 3 {
+		t.Fatalf("workerRetryWaitsFor(503) = %v, want len 3", waits)
 	}
 }

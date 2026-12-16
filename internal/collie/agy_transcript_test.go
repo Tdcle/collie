@@ -103,3 +103,41 @@ func TestAgyPagingUsesOneFilePerCursor(t *testing.T) {
 		t.Fatalf("first %d messages missing", want)
 	}
 }
+
+func TestAgyErrorMessageFallbackAndFlag(t *testing.T) {
+	t.Parallel()
+
+	tr := transcriptAtPath("", "agy")
+
+	// Empty content + empty error -> ignored.
+	if tr.agyLine([]byte(`{"type":"ERROR_MESSAGE","content":"  ","error":""}`)) {
+		t.Fatalf("empty ERROR_MESSAGE should be ignored")
+	}
+
+	// Empty content falls back to error field and marks Error=true.
+	lineErrOnly := []byte(`{"type":"ERROR_MESSAGE","content":"","error":"NOT_FOUND (code 404): Requested entity was not found."}`)
+	if !tr.agyLine(lineErrOnly) {
+		t.Fatalf("ERROR_MESSAGE with error fallback should be parsed")
+	}
+	if len(tr.msgs) != 1 {
+		t.Fatalf("msgs = %d, want 1", len(tr.msgs))
+	}
+	if !tr.msgs[0].Error || tr.msgs[0].Text != "⚠ NOT_FOUND (code 404): Requested entity was not found." {
+		t.Fatalf("got msg %+v, want Error=true with fallback text", tr.msgs[0])
+	}
+
+	// Non-empty content wins over error and still marks Error=true.
+	lineContent := []byte(`{"type":"ERROR_MESSAGE","content":"Agent execution terminated due to error","error":"secondary"}`)
+	if !tr.agyLine(lineContent) {
+		t.Fatalf("ERROR_MESSAGE with content should be parsed")
+	}
+	if len(tr.msgs) != 2 || !tr.msgs[1].Error || tr.msgs[1].Text != "⚠ Agent execution terminated due to error" {
+		t.Fatalf("got msg[1] %+v, want Error=true with content text", tr.msgs[1])
+	}
+
+	// Sidebar observer also falls back to e.Error when e.Content is empty.
+	recs := sidebarRecords("agy", lineErrOnly)
+	if len(recs) != 1 || recs[0].Kind != "error" || !strings.Contains(recs[0].Value, "NOT_FOUND (code 404)") {
+		t.Fatalf("sidebarRecords error fallback = %+v, want error record", recs)
+	}
+}

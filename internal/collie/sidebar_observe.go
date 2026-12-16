@@ -153,8 +153,8 @@ func (s *Server) sidebarStatus(ctx context.Context, target string, a *sidebarAnc
 // decoders normalize Claude peer envelopes and Antigravity USER_REQUESTs.
 func sidebarRecords(kind string, line []byte) []sidebarRecord {
 	var e struct {
-		Type, Status, Content string
-		ToolCalls             []json.RawMessage `json:"tool_calls"`
+		Type, Status, Content, Error string
+		ToolCalls                    []json.RawMessage `json:"tool_calls"`
 		Payload               struct {
 			Type, Role, Phase string
 			Turn              string `json:"turn_id"`
@@ -183,7 +183,10 @@ func sidebarRecords(kind string, line []byte) []sidebarRecord {
 	}
 	if kind == "agy" {
 		if e.Type == "ERROR_MESSAGE" {
-			return record("error", clip(e.Content, 1200), "")
+			if msg := orStr(strings.TrimSpace(e.Content), strings.TrimSpace(e.Error)); msg != "" {
+				return record("error", clip(msg, 1200), "")
+			}
+			return nil
 		}
 		if e.Type == "PLANNER_RESPONSE" {
 			if len(e.ToolCalls) > 0 || slices.Contains([]string{"RUNNING", "IN_PROGRESS", "PENDING"}, strings.ToUpper(e.Status)) {

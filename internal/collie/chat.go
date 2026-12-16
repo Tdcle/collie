@@ -885,6 +885,7 @@ func (t *transcript) agyLine(line []byte) bool {
 		Type      string `json:"type"`
 		Source    string `json:"source"`
 		Content   string `json:"content"`
+		Error     string `json:"error"`
 		ToolCalls []struct {
 			Name string          `json:"name"`
 			Args json.RawMessage `json:"args"`
@@ -929,10 +930,11 @@ func (t *transcript) agyLine(line []byte) bool {
 		m.Error = strings.Contains(e.Content, "exited with code") && !strings.Contains(e.Content, "exited with code 0")
 		return true
 	case "ERROR_MESSAGE":
-		if strings.TrimSpace(e.Content) == "" {
+		msg := orStr(strings.TrimSpace(e.Content), strings.TrimSpace(e.Error))
+		if msg == "" {
 			return false
 		}
-		t.add(&Message{Kind: "assistant", Text: "⚠ " + e.Content})
+		t.add(&Message{Kind: "assistant", Text: "⚠ " + msg, Error: true})
 		return true
 	}
 	return false

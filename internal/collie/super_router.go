@@ -462,6 +462,7 @@ var (
 		`api error:\s*(?:400|401|403|404|422)\b|` +
 		`unexpected status\s*(?:400|401|403|404|422)\b|` +
 		`(?:http(?:\s+error)?\s+|status(?:\s+code)?[\s:=]+)(?:400|401|403|404|422)\b|` +
+		`\bnot_found\s*\(\s*code\s+404\s*\)|` +
 		`\b(?:401\s+unauthorized|403\s+forbidden)\b|` +
 		`invalid api key|no api key|missing api key|api key is invalid|credentials or api key are invalid|` +
 		`please run /login|not logged in|not signed in|not authenticated|authentication (?:required|failed)|` +
@@ -511,6 +512,9 @@ func classifyRouterTurnError(msg string) routerErrorClass {
 	s := strings.TrimSpace(msg)
 	if s == "" {
 		return routerErrServerTransient
+	}
+	if isTransientNotFoundError(s) {
+		return routerErrQuickTransient
 	}
 	if routerPermanentErrRe.MatchString(s) {
 		return routerErrPermanent
@@ -637,6 +641,9 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 		sp.mu.Lock()
 		if class != routerErrPermanent {
 			waits := sp.routerRetryScheduleLocked(class)
+			if isTransientNotFoundError(msg) && len(waits) > 1 {
+				waits = waits[:1]
+			}
 			if n := sp.routerRetries; n < len(waits) {
 				sp.routerRetries++
 				wait := waits[n]
