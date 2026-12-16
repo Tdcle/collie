@@ -155,6 +155,28 @@ math {
 .codeblock .code-copy.copied { color: var(--ok); }
 .codeblock .code-copy svg { width: 13.5px; height: 13.5px; }
 .codeblock pre { margin: 0; border: 0; border-radius: 0; background: transparent; padding: 12px 15px; }
+.codeblock .code-body { position: relative; }
+.codeblock .code-tail:not([hidden]) { display: block; }
+.codeblock.is-collapsed .code-body::after {
+  content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 34px;
+  background: linear-gradient(to bottom, transparent, var(--code-bg));
+  pointer-events: none;
+}
+.codeblock .code-fold-btn {
+  display: flex; align-items: center; justify-content: center; gap: 5px;
+  width: 100%; height: 30px; border: 0; border-top: 1px solid var(--line);
+  background: color-mix(in srgb, var(--bg-3) 35%, var(--code-bg));
+  color: var(--fg-2); font: 500 11.5px/1 var(--sans); cursor: pointer;
+  transition: background .12s, color .12s;
+}
+.codeblock .code-fold-btn:hover { background: var(--bg-2); color: var(--fg); }
+.codeblock .code-fold-btn:focus-visible { outline: 2px solid var(--signal); outline-offset: -2px; }
+.codeblock .code-fold-ico {
+  width: 13px; height: 13px; fill: none; stroke: currentColor;
+  stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round;
+  transition: transform .16s ease;
+}
+.codeblock:not(.is-collapsed) .code-fold-ico { transform: rotate(180deg); }
 
 .msg.assistant blockquote {
   margin: 0 0 .8em; padding: 2px 0 2px 13px;

@@ -1586,6 +1586,35 @@
   let thumbSerial = 0;
   // Under each Collie message, on hover: copy, quote, and when it was said.
   const ICON_COPY = `<svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>`;
+  const CODE_FOLD_THRESHOLD = 18;
+  const CODE_FOLD_HEAD = 14;
+  const ICON_CODE_CHEV = `<svg class="code-fold-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>`;
+  function splitHighlightedLines(html, keepLines) {
+    let lineCount = 0;
+    const openTags = [];
+    for (let i = 0; i < html.length; ) {
+      const ch = html[i];
+      if (ch === "<") {
+        const end = html.indexOf(">", i);
+        if (end < 0) break;
+        const tag = html.slice(i, end + 1);
+        if (tag.startsWith("</")) openTags.pop();
+        else if (!tag.endsWith("/>")) openTags.push(tag);
+        i = end + 1;
+        continue;
+      }
+      if (ch === "\n") {
+        lineCount++;
+        if (lineCount === keepLines) {
+          const closeAll = openTags.length ? "</span>".repeat(openTags.length) : "";
+          const reopenAll = openTags.join("");
+          return { head: html.slice(0, i) + closeAll, tail: reopenAll + html.slice(i + 1) };
+        }
+      }
+      i++;
+    }
+    return { head: html, tail: "" };
+  }
   const ICON_QUOTE = `<svg viewBox="0 0 24 24"><path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/><path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/></svg>`;
   const msgActs = (e, at) => e.id ? `<div class="msg-acts">
       <button type="button" data-copy="${esc(e.id)}" title="复制">${ICON_COPY}</button>
@@ -2083,9 +2112,42 @@
       }
       return;
     }
+    const cf = ev.target.closest("[data-code-fold]");
+    if (cf) {
+      const cb = cf.closest(".codeblock[data-foldable]");
+      if (cb) {
+        const expanded = cb.classList.contains("is-collapsed");
+        const pre = cb.querySelector("pre");
+        const savedScrollLeft = pre ? pre.scrollLeft : 0;
+        const tail = cb.querySelector(".code-tail");
+        const lbl = cf.querySelector("[data-fold-label]");
+        const total = Number(cb.dataset?.totalLines) || 0;
+        const head = Number(cb.dataset?.headLines) || CODE_FOLD_HEAD;
+        const remain = Math.max(0, total - head);
+        cb.classList.toggle("is-collapsed", !expanded);
+        cf.setAttribute("aria-expanded", String(expanded));
+        if (tail) {
+          if (expanded) {
+            tail.removeAttribute?.("hidden");
+            tail.hidden = false;
+          } else {
+            tail.setAttribute?.("hidden", "");
+            tail.hidden = true;
+          }
+        }
+        if (lbl) lbl.textContent = expanded ? "收起代码" : `展开剩余 ${remain} 行`;
+        if (pre && savedScrollLeft) pre.scrollLeft = savedScrollLeft;
+      }
+      return;
+    }
     const cc = ev.target.closest("[data-copy-code]");
     if (cc) {
-      const raw = cc.closest(".codeblock")?.querySelector("code")?.textContent || "";
+      const codeEl = cc.closest(".codeblock")?.querySelector("code");
+      const headPart = codeEl?.querySelector?.(".code-head-part");
+      const tailPart = codeEl?.querySelector?.(".code-tail");
+      const raw = (headPart && tailPart)
+        ? (headPart.textContent || "") + "\n" + (tailPart.textContent || "")
+        : (codeEl?.textContent || "");
       if (await copyText(raw)) {
         const sp = cc.querySelector("span");
         cc.classList.add("copied");
@@ -2482,7 +2544,20 @@
       const detected = HL.detectCodeLang(lang, false);
       const label = detected ? detected.label : (tag || "code");
       const rendered = detected ? HL.highlightCode(raw, detected.id) : esc(raw);
-      blocks.push(`<div class="codeblock"><div class="code-bar"><span class="code-lang">${esc(label)}</span><button type="button" class="code-copy" data-copy-code>${ICON_COPY}<span>复制</span></button></div><pre><code${detected ? ` data-lang="${esc(detected.id)}"` : ""}>${rendered}</code></pre></div>`);
+      const totalLines = raw.split("\n").length;
+      const collapsible = totalLines > CODE_FOLD_THRESHOLD;
+      let codeBody = rendered;
+      let foldBtn = "";
+      if (collapsible) {
+        const { head, tail } = splitHighlightedLines(rendered, CODE_FOLD_HEAD);
+        if (tail) {
+          const remain = totalLines - CODE_FOLD_HEAD;
+          codeBody = `<span class="code-head-part">${head}</span><span class="code-tail" hidden>${tail}</span>`;
+          foldBtn = `<button type="button" class="code-fold-btn" data-code-fold aria-expanded="false">${ICON_CODE_CHEV}<span data-fold-label>展开剩余 ${remain} 行</span></button>`;
+        }
+      }
+      const isFoldable = !!foldBtn;
+      blocks.push(`<div class="codeblock${isFoldable ? " is-collapsed" : ""}"${isFoldable ? ` data-foldable="1" data-total-lines="${totalLines}" data-head-lines="${CODE_FOLD_HEAD}"` : ""}><div class="code-bar"><span class="code-lang">${esc(label)}</span><button type="button" class="code-copy" data-copy-code>${ICON_COPY}<span>复制</span></button></div><div class="code-body"><pre><code${detected ? ` data-lang="${esc(detected.id)}"` : ""}>${codeBody}</code></pre></div>${foldBtn}</div>`);
       return `\u0000${blocks.length - 1}\u0000`;
     });
     text = MATH.extractMathSegments(

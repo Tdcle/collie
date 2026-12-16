@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Super is Collie's super-agent: one resident Router session (named "collie")
@@ -576,6 +577,11 @@ func (sp *Super) ReplyWithInterim(thread, text, reID string, options []string, c
 	return sp.replyWithQuote(thread, text, reID, "", options, check, interim)
 }
 
+const (
+	replyInterimSoftMaxRunes = 200
+	replyFinalSoftMaxRunes   = 1200
+)
+
 func (sp *Super) replyWithQuote(thread, text, reID, excerpt string, options []string, check, interim bool) (*Entry, string) {
 	text = strings.TrimSpace(text)
 	if thread == "" {
@@ -599,11 +605,17 @@ func (sp *Super) replyWithQuote(thread, text, reID, excerpt string, options []st
 	sp.routerRetries = 0
 	sp.cancelRouterRetryLocked()
 	sp.mu.Unlock()
-	var warn string
+	var warns []string
 	if strings.TrimSpace(reID) != "" && re == nil {
-		warn = "--re " + reID + " is not an event or message I know; the reply went out without it"
+		warns = append(warns, "--re "+reID+" is not an event or message I know; the reply went out without it")
 	}
-	return e, warn
+	runes := utf8.RuneCountInString(text)
+	if e.Interim && runes > replyInterimSoftMaxRunes {
+		warns = append(warns, fmt.Sprintf("interim reply is %d runes (>%d); keep --interim acks to 1–2 sentences (sent untruncated)", runes, replyInterimSoftMaxRunes))
+	} else if !e.Interim && runes > replyFinalSoftMaxRunes {
+		warns = append(warns, fmt.Sprintf("reply is %d runes (>%d); consider leading with the takeaway and folding details into <details> or file paths (sent untruncated)", runes, replyFinalSoftMaxRunes))
+	}
+	return e, strings.Join(warns, "; ")
 }
 
 func (sp *Super) threadLocked(id string) *Thread {
@@ -1345,7 +1357,7 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 			sp.writeMessages()
 			_, _ = sp.pushRouterToNode(ctx, m)
 		}
-		b.WriteString("\nReply via `collie reply` (`--interim` for brief dispatch/progress acks). IMPORTANT: For any substantive answer, explanation, or result report, DO NOT output flat plain-text walls — pass rich Markdown via `collie reply - <<'EOF'`: highlight core conclusions & key numbers with `**bold**`, separate sections with `###` headings or `- ` bullet points, and ALWAYS format multi-row comparisons as standard GFM tables (`| 列1 | 列2 |` + `|---|---|`, using ASCII `|`, never bare `｜`).")
+		b.WriteString("\nReply via `collie reply` (`--interim` for 1–2 sentence progress acks; keep replies concise, lead with the takeaway).")
 	} else {
 		// Deliver clean, untruncated instructions to workers without internal `#tXXX` trigger headers!
 		for i, t := range list {

@@ -872,7 +872,8 @@ You are the single always-on router between one human and coding-agent workers a
 2. Talk to the human via ` + "`{{BIN}} reply`" + `.
 
 ## Talking to the human
-- Use clean **Markdown** (bold takeaway/metrics, bullets, GFM tables with ` + "`|---|`" + `, code blocks, LaTeX, clickable full file paths).
+- Keep routine replies concise: **default <=200–300 chars, lead with the takeaway, expand on demand**; never pad prose just to fill headings or tables.
+- Use clean **Markdown** (bold takeaway/metrics, bullets, code blocks, LaTeX, clickable full file paths). Use GFM tables (` + "`|---|`" + `) only for genuine multi-row comparisons; tuck long lists/details into ` + "`<details>`" + ` or link file paths.
 - Pass ` + "`--interim`" + ` for 1–2 sentence progress acks (auto-folds on final reply).
 - Default to single-quoted heredoc (` + "`{{BIN}} reply - <<'EOF'`" + `) whenever the body has backticks/` + "`$`" + `/multi-line Markdown.
 - Be self-contained (target / change / result). For external, async, delayed, topic-switch, or timer updates, anchor who/where/why in sentence 1 and weave worker names naturally into the body.

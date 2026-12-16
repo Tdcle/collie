@@ -4311,4 +4311,55 @@ async function runAgyModelCatalogTests() {
 
 await runAgyModelCatalogTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache).");
+// 15. Auto-fold long Markdown codeblocks (>18 lines -> show head 14 + toggle button) & copy full text.
+async function runCodeBlockFoldTests() {
+  const { mdRender } = auth.fixture;
+  const lines18 = Array.from({ length: 18 }, (_, i) => `const v${i + 1} = ${i + 1};`).join("\n");
+  const html18 = mdRender("```js\n" + lines18 + "\n```");
+  assert(!html18.includes('data-foldable="1"'), "Expected 18-line codeblock NOT to fold");
+  assert(!html18.includes("data-code-fold"), "Expected no fold button for 18-line codeblock");
+
+  const lines22 = Array.from({ length: 22 }, (_, i) => `func f${i + 1}() int { return ${i + 1} }`).join("\n");
+  const html22 = mdRender("```go\n" + lines22 + "\n```");
+  assert(html22.includes('class="codeblock is-collapsed"'), "Expected 22-line codeblock to start collapsed");
+  assert(html22.includes('data-foldable="1" data-total-lines="22" data-head-lines="14"'), "Expected foldable metadata attributes");
+  assert(html22.includes('<span class="code-head-part">') && html22.includes('<span class="code-tail" hidden>'), "Expected head/tail spans");
+  assert(html22.includes('data-code-fold aria-expanded="false"') && html22.includes("展开剩余 8 行"), "Expected fold button showing remaining 8 lines");
+
+  // Simulate click expand -> collapse on [data-code-fold] using auth's document click listeners.
+  const cls = new Set(["codeblock", "is-collapsed"]);
+  const tailEl = { hidden: true, attrs: { hidden: "" }, removeAttribute(k) { delete this.attrs[k]; }, setAttribute(k, v) { this.attrs[k] = v; } };
+  const lblEl = { textContent: "展开剩余 8 行" };
+  const btnAttrs = { "aria-expanded": "false" };
+  const preEl = { scrollLeft: 12 };
+  const foldBtn = {
+    setAttribute(k, v) { btnAttrs[k] = v; },
+    querySelector: (s) => (s === "[data-fold-label]" ? lblEl : null),
+    closest: (s) => (s === ".codeblock[data-foldable]" ? cbEl : null),
+  };
+  const cbEl = {
+    dataset: { totalLines: "22", headLines: "14" },
+    classList: {
+      contains: (c) => cls.has(c),
+      toggle: (c, force) => (force ? cls.add(c) : cls.delete(c)),
+    },
+    querySelector: (s) => (s === ".code-tail" ? tailEl : s === "pre" ? preEl : null),
+  };
+  const docClicks = auth.docListeners?.get("click") || [];
+  if (docClicks.length > 0) {
+    for (const fn of docClicks) await fn({ target: { closest: (s) => (s === "[data-code-fold]" ? foldBtn : null) } });
+    assert(!cls.has("is-collapsed") && btnAttrs["aria-expanded"] === "true" && tailEl.hidden === false && lblEl.textContent === "收起代码",
+      "Expected first click on [data-code-fold] to expand codeblock");
+    for (const fn of docClicks) await fn({ target: { closest: (s) => (s === "[data-code-fold]" ? foldBtn : null) } });
+    assert(cls.has("is-collapsed") && btnAttrs["aria-expanded"] === "false" && tailEl.hidden === true && lblEl.textContent === "展开剩余 8 行",
+      "Expected second click on [data-code-fold] to re-collapse codeblock");
+  }
+
+  const css01 = fs.readFileSync("web/css/01-conversation-composer.css", "utf8");
+  assert(css01.includes(".codeblock .code-fold-btn") && css01.includes(".codeblock.is-collapsed .code-body::after"),
+    "Expected Alpine Slate code-fold CSS rules in 01-conversation-composer.css");
+}
+
+await runCodeBlockFoldTests();
+
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold).");
