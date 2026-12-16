@@ -33,6 +33,17 @@ import (
 
 // ---------------------------------------------------------------- forwarding to nodes
 
+// normalizeRoutedMachine maps Hub aliases ("hub", "local", empty/whitespace)
+// to "" so routed() handles them locally on the Hub instead of looking up a
+// remote fleet node.
+func normalizeRoutedMachine(machine string) string {
+	m := strings.TrimSpace(machine)
+	if m == "" || strings.EqualFold(m, "hub") || strings.EqualFold(m, "local") {
+		return ""
+	}
+	return m
+}
+
 // routed sends a request about a pane, workspace or agent on another machine
 // to that machine's node; everything about this machine is handled here.
 func (s *Server) routed(h http.HandlerFunc) http.HandlerFunc {
@@ -75,7 +86,7 @@ func (s *Server) routed(h http.HandlerFunc) http.HandlerFunc {
 		}
 		switch {
 		case r.URL.Path == "/api/dirs", r.URL.Path == "/api/file", r.URL.Path == "/api/uploads", r.URL.Path == "/api/transcript", r.URL.Path == "/api/models", r.URL.Path == "/api/quota", r.URL.Path == "/api/trust", r.URL.Path == "/api/update", r.URL.Path == "/api/router-sync", r.URL.Path == "/api/skills-sync", r.URL.Path == "/api/exec", r.URL.Path == "/api/codex/lock":
-			machine = r.URL.Query().Get("machine")
+			machine = normalizeRoutedMachine(r.URL.Query().Get("machine"))
 		case (r.URL.Path == "/api/agents" || r.URL.Path == "/api/codex/send" || r.URL.Path == "/api/codex/interrupt" || r.URL.Path == "/api/codex/read") && r.Method == "POST":
 			body, _ = io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 			var b struct {
@@ -85,7 +96,7 @@ func (s *Server) routed(h http.HandlerFunc) http.HandlerFunc {
 				Thread    string `json:"thread"`
 			}
 			json.Unmarshal(body, &b)
-			machine = b.Machine
+			machine = normalizeRoutedMachine(b.Machine)
 			if r.URL.Path == "/api/agents" && b.Kind != "shell" && kinds[b.Kind] == "" {
 				writeJSON(w, 400, map[string]any{"error": "unsupported agent kind"})
 				return
@@ -103,6 +114,7 @@ func (s *Server) routed(h http.HandlerFunc) http.HandlerFunc {
 		case r.URL.Path == "/api/state":
 			machine = ""
 		}
+		machine = normalizeRoutedMachine(machine)
 		if machine == "" {
 			if extSentID != "" && s.sup != nil {
 				s.sup.noteExternalSent(extSentID)

@@ -4525,9 +4525,11 @@ async function runRoleUnionAndImageMachineTests() {
   ctx.URL = Object.assign(URL, { createObjectURL: () => "blob:mock-thumb", revokeObjectURL() {} });
   const instrumented = withFixture(
     appJS,
-    "state, fillRoleModels, roleAutoProbeTargets, mergeRoleModelInfos, resolveUploadedFileMachine, inferMachineByPath, loadThumb, sendSuper, pendingSays"
+    "state, fillRoleModels, roleAutoProbeTargets, mergeRoleModelInfos, resolveUploadedFileMachine, inferMachineByPath, resolveFileMachine, artifactsIn, fileMeta, loadThumb, sendSuper, pendingSays"
   );
-  vm.runInNewContext(instrumented, ctx);
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+  vm.runInContext(instrumented, ctx);
   await new Promise((r) => setTimeout(r, 0));
 
   const fx = ctx.window.fixture;
@@ -4585,15 +4587,36 @@ async function runRoleUnionAndImageMachineTests() {
   assert.equal(sayBodies[0].file_machine, "wlc", "Expected independent file_machine in /api/super/say body");
   assert.equal(sayBodies[0].machine, "", "file_machine must not populate dispatch override field machine");
 
-  // D. inferMachineByPath deterministic rules (m.home prefix, Windows drive, POSIX) & boundary checks
+  // D. inferMachineByPath deterministic rules (m.home prefix, Windows drive, Windows ~\ tilde, POSIX) & boundary checks
   assert.equal(fx.inferMachineByPath("C:\\Users\\26422\\.collie\\uploads\\20261216\\c25c67-图片.png"), "wlc");
   assert.equal(fx.inferMachineByPath("c:/users/26422/.collie/uploads/shot.png"), "wlc");
   assert.equal(fx.inferMachineByPath("D:\\work\\pic.png"), "wlc");
+  assert.equal(fx.inferMachineByPath("D:\\DeskBox\\文件夹\\大论文\\图3-1.png"), "wlc");
+  assert.equal(fx.inferMachineByPath("~\\DeskBox\\b.png"), "wlc", "Windows backslash tilde path must infer single Windows machine");
   assert.equal(fx.inferMachineByPath("/root/.collie/uploads/shot.png"), "", "Hub local path must infer '' (not 'hub') for /api/file");
   assert.equal(fx.inferMachineByPath("/tmp/shot.png"), "", "Unique POSIX machine must infer '' for Hub");
-  assert.equal(fx.inferMachineByPath("~/uploads/ambiguous.png"), undefined, "Ambiguous tilde path across multi-machine must return undefined");
+  assert.equal(fx.inferMachineByPath("~/uploads/ambiguous.png"), undefined, "Ambiguous forward-slash tilde path across multi-machine must return undefined");
 
-  // Multi-Windows boundary test: C:\Users\264220 must not match C:\Users\26422
+  // D2. resolveFileMachine prioritizes deterministic path inference over container data-file-machine="" (Collie Hub reply)
+  const hubMsgEl = { closest: (s) => (s === "[data-file-machine]" ? { dataset: { fileMachine: "" } } : s === "#super-thread" ? {} : null) };
+  const hubAliasMsgEl = { closest: (s) => (s === "[data-file-machine]" ? { dataset: { fileMachine: "hub" } } : s === "#super-thread" ? {} : null) };
+  assert.equal(fx.resolveFileMachine("D:\\DeskBox\\文件夹\\大论文\\图3-1.png", hubMsgEl), "wlc", "Collie Hub reply referencing D:\\ image must route to wlc");
+  assert.equal(fx.resolveFileMachine("C:\\Users\\26422\\a.png", hubMsgEl), "wlc", "Collie Hub reply referencing C:\\ image must route to wlc");
+  assert.equal(fx.resolveFileMachine("~\\DeskBox\\b.png", hubMsgEl), "wlc", "Collie Hub reply referencing ~\\ image must route to wlc");
+  assert.equal(fx.resolveFileMachine("D:\\DeskBox\\大论文\\论文.docx", hubMsgEl), "wlc", "Collie Hub reply referencing .docx on Win must route to wlc");
+  assert.equal(fx.resolveFileMachine("D:\\DeskBox\\大论文\\论文.pdf", hubMsgEl), "wlc", "Collie Hub reply referencing .pdf on Win must route to wlc");
+  assert.equal(fx.resolveFileMachine("/root/hub-report.png", hubMsgEl), "", "Same Collie reply referencing Hub /root/... must stay on Hub");
+  assert.equal(fx.resolveFileMachine("~/uploads/ambiguous.png", hubMsgEl), "", "Ambiguous path must fall back to data-file-machine=''");
+  assert.equal(fx.resolveFileMachine("~/uploads/ambiguous.png", hubAliasMsgEl), "", "Ambiguous path must normalize data-file-machine='hub' to ''");
+
+  // D3. artifactsIn labels mixed Hub + Win artifacts in a Hub Collie reply with each artifact's resolved machine
+  const mixedText = "论文终稿：\nD:\\DeskBox\\大论文\\论文.docx\nD:\\DeskBox\\大论文\\论文.pdf\nHub 日志：\n/root/hub-report.pdf";
+  const mixedArtHtml = fx.artifactsIn(mixedText, "", "");
+  assert(mixedArtHtml.includes("Win · D:\\DeskBox\\大论文\\论文.docx"), "Win .docx artifact card must show Win machine label");
+  assert(mixedArtHtml.includes("Win · D:\\DeskBox\\大论文\\论文.pdf"), "Win .pdf artifact card must show Win machine label");
+  assert(mixedArtHtml.includes("Hub · ~/hub-report.pdf") || mixedArtHtml.includes("Hub · /root/hub-report.pdf"), "Hub .pdf artifact card must show Hub machine label");
+
+  // Multi-Windows boundary test: C:\Users\264220 must not match C:\Users\26422, and ambiguous D:\ / ~\ falls back to data-file-machine
   testMachines.splice(0, testMachines.length,
     { id: "", name: "Hub", os: "linux/amd64", home: "/root", local: true, online: true },
     { id: "wlc", name: "Win1", os: "windows/amd64", home: "C:\\Users\\26422", local: false, online: true },
@@ -4602,12 +4625,24 @@ async function runRoleUnionAndImageMachineTests() {
   assert.equal(fx.inferMachineByPath("C:\\Users\\26422\\a.png"), "wlc");
   assert.equal(fx.inferMachineByPath("C:\\Users\\264220\\a.png"), undefined, "Directory boundary check must reject partial home prefix");
   assert.equal(fx.inferMachineByPath("D:\\shared\\a.png"), undefined, "Multiple Windows machines must not guess by drive letter");
+  assert.equal(fx.inferMachineByPath("~\\shared\\b.png"), undefined, "Multiple Windows machines must not guess by backslash tilde");
+  const win2MsgEl = { closest: (s) => (s === "[data-file-machine]" ? { dataset: { fileMachine: "win2" } } : null) };
+  assert.equal(fx.resolveFileMachine("D:\\shared\\a.png", win2MsgEl), "win2", "Ambiguous multi-Win path must fall back to data-file-machine");
 
-  // E. loadThumb: historical Windows path loads directly; ambiguous multi-machine path adds .needs-machine without probing /api/file
+  // E. loadThumb: Collie reply with data-file-machine="" referencing D:\...\图3-1.png routes to wlc; historical Win path loads; ambiguous path adds .needs-machine
   testMachines.splice(0, testMachines.length,
     { id: "", name: "Hub", os: "linux/amd64", home: "/root", local: true, online: true },
     { id: "wlc", name: "Win", os: "windows/amd64", home: "C:\\Users\\26422", local: false, online: true },
   );
+  fileUrls.length = 0;
+  const collieWinBtn = makeEl("thumb-collie-win");
+  collieWinBtn.dataset.img = "D:\\DeskBox\\文件夹\\大论文\\图3-1.png";
+  const collieWinImg = { parentElement: collieWinBtn, isConnected: true, alt: "", src: "", closest: hubMsgEl.closest };
+  await fx.loadThumb(collieWinImg);
+  assert(!collieWinBtn.classList.contains("broken"), "Collie Hub reply Win image must not mark .broken");
+  assert(fileUrls.some((u) => u.includes("machine=wlc") && u.includes("meta=1")), "Collie Hub reply Win image must route to machine=wlc");
+  assert.equal(collieWinImg.src, "blob:mock-thumb", "Collie Hub reply Win image must render thumbnail");
+
   fileUrls.length = 0;
   const winBtn = makeEl("thumb-win");
   winBtn.dataset.img = "C:\\Users\\26422\\.collie\\uploads\\20261216\\c25c67-图片.png";
@@ -4616,6 +4651,12 @@ async function runRoleUnionAndImageMachineTests() {
   assert(!winBtn.classList.contains("needs-machine"), "Inferred Win historical image must not show needs-machine");
   assert(fileUrls.some((u) => u.includes("machine=wlc") && u.includes("meta=1")), "Inferred Win historical image must fetch /api/file with machine=wlc");
   assert.equal(winImg.src, "blob:mock-thumb", "Inferred Win historical image must render thumbnail");
+
+  // fileMeta also corrects an explicit Hub fallback "" when path deterministically belongs to wlc
+  fileUrls.length = 0;
+  const metaWin = await fx.fileMeta("D:\\DeskBox\\大论文\\论文.docx", "");
+  assert.equal(metaWin.machine, "wlc", "fileMeta must override fallback '' with deterministic path machine 'wlc'");
+  assert(fileUrls.some((u) => u.includes("machine=wlc") && u.includes("meta=1")), "fileMeta must query machine=wlc");
 
   fileUrls.length = 0;
   const ambBtn = makeEl("thumb-amb");

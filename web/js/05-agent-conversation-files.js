@@ -1157,8 +1157,8 @@
     }
     if (homeHits.length === 1) return apiId(homeHits[0]);
 
-    // 2) Windows drive path uniquely matches a single Windows machine.
-    if (/^[A-Za-z]:[\\/]/.test(raw)) {
+    // 2) Windows drive path or Windows backslash tilde (~\) uniquely matches a single Windows machine.
+    if (/^[A-Za-z]:[\\/]/.test(raw) || /^~\\/.test(raw)) {
       const winMs = ms.filter(isWinMachine);
       return winMs.length === 1 ? apiId(winMs[0]) : undefined;
     }
@@ -1172,8 +1172,11 @@
   }
   function resolveFileMachine(path, el) {
     const m = fileContextMachine(el);
+    if (typeof m === "string" && m.includes("!")) return m;
+    const inferred = inferMachineByPath(path);
+    if (inferred !== undefined) return inferred;
     if (m !== undefined) return m === "hub" ? "" : m;
-    return inferMachineByPath(path);
+    return undefined;
   }
   function fileContextMachine(el) {
     const bound = el?.closest?.("[data-file-machine]")?.dataset.fileMachine;
@@ -1231,7 +1234,10 @@
 
   async function fileMeta(path, machine, signal, automatic = false) {
     if (machine === "hub") machine = "";
-    machine ??= inferMachineByPath(path);
+    if (typeof machine !== "string" || !machine.includes("!")) {
+      const inferred = inferMachineByPath(path);
+      if (inferred !== undefined) machine = inferred;
+    }
     machine ??= await chooseFileMachine(path, signal);
     if (machine === null || signal?.aborted) return null;
     if (machine === "hub") machine = "";
@@ -1358,10 +1364,13 @@
     note.hidden = false;
     if (!dlg.open) dlg.showModal();
     try {
-      const meta = await fileMeta(path, lbMachine ?? inferMachineByPath(path), signal);
+      const itemMachine = (typeof lbMachine === "string" && lbMachine.includes("!"))
+        ? lbMachine
+        : (inferMachineByPath(path) ?? lbMachine);
+      const meta = await fileMeta(path, itemMachine, signal);
       if (seq !== lbSeq) return;
       if (!meta) { closeImageModal(); return; }
-      lbMachine = meta.machine;
+      if (lbMachine === undefined) lbMachine = meta.machine;
       if (meta.kind !== "image") throw new Error("这个文件无法作为图片预览");
       const f = await readPreview(path, meta);
       if (seq !== lbSeq || !f) return;
@@ -1376,8 +1385,10 @@
       note.hidden = false;
     }
   }
-  async function openImageModal(path, triggerEl = null, machine = resolveFileMachine(path, triggerEl)) {
-    lbMachine = machine;
+  async function openImageModal(path, triggerEl = null, machine) {
+    const fallback = fileContextMachine(triggerEl);
+    const normFallback = fallback === "hub" ? "" : fallback;
+    lbMachine = machine !== undefined ? (machine === "hub" ? "" : machine) : normFallback;
     const g = collectImageGallery(triggerEl, path);
     lbItems = g.items;
     return showLbAt(g.index);
@@ -1466,9 +1477,10 @@
     }
   }
 
-  function openFile(path, triggerEl = null, machine = resolveFileMachine(path, triggerEl)) {
+  function openFile(path, triggerEl = null, machine) {
     if (IMG_EXT.test(path)) return openImageModal(path, triggerEl, machine);
-    return previewFile(path, machine, false);
+    const resolved = machine !== undefined ? (machine === "hub" ? "" : machine) : resolveFileMachine(path, triggerEl);
+    return previewFile(path, resolved, false);
   }
   function openWideFile(path, machine) {
     return previewFile(path, machine, true);
@@ -1500,6 +1512,11 @@
     body.innerHTML = path ? readStateHTML("loading") : readStateHTML("empty", "未指定文件");
     if (!path) return;
     try {
+      if (machine === "hub") machine = "";
+      if (typeof machine !== "string" || !machine.includes("!")) {
+        const inferred = inferMachineByPath(path);
+        if (inferred !== undefined) machine = inferred;
+      }
       machine ??= await chooseFileMachine(path, signal);
       if (!current()) return;
       if (machine === null) { body.innerHTML = readStateHTML("empty", "未选择电脑"); return; }
@@ -1564,6 +1581,12 @@
   const artifactUI = window.CollieArtifacts
     ? window.CollieArtifacts.initArtifacts({
         $, esc, tilde, fmtSize, toast, routeReq, findFile: (p, m, el) => fileMeta(p, m ?? resolveFileMachine(p, el)),
+        resolveMachine: (p, fallback) => {
+          if (typeof fallback === "string" && fallback.includes("!")) return fallback;
+          const inferred = inferMachineByPath(p);
+          if (inferred !== undefined) return inferred;
+          return fallback === "hub" ? "" : fallback;
+        },
         machineName, getMachinesCount: () => (state.machines || []).length,
         mdRender: (s) => mdRender(s), showFilePane: () => showFilePane(),
         openFile, setFileHead, HL,
@@ -2244,7 +2267,7 @@
     e.preventDefault();
     const p = a.dataset.path;
     if (view === "file" && !IMG_EXT.test((p || "").split(/[?#]/)[0])) {
-      location.hash = wideFileHash(p, wideOpenFile?.machine || "");
+      location.hash = wideFileHash(p, resolveFileMachine(p, a) ?? wideOpenFile?.machine ?? "");
       return;
     }
     openFile(p, a);

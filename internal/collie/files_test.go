@@ -240,3 +240,52 @@ func TestFileTargetAndSlice(t *testing.T) {
 		}
 	}
 }
+
+func TestRoutedNormalizesHubAndLocalMachine(t *testing.T) {
+	home := t.TempDir()
+	sample := filepath.Join(home, "note.txt")
+	if err := os.WriteFile(sample, []byte("hello-hub"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	hub := &Server{home: home, token: "test-only", web: fstest.MapFS{}}
+	hub.fleet = newFleet("hub", hub.home)
+	hs := httptest.NewServer(hub.Routes())
+	defer hs.Close()
+
+	for _, raw := range []string{"", "hub", "HUB", " hub ", "local", "Local", "  LOCAL  "} {
+		u := hs.URL + "/api/file?meta=1&path=" + url.QueryEscape(sample) + "&machine=" + url.QueryEscape(raw)
+		req, err := http.NewRequest("GET", u, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.AddCookie(&http.Cookie{Name: cookieName, Value: hub.token})
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("machine=%q expected 200 from local Hub, got %d: %s", raw, resp.StatusCode, string(body))
+		}
+		if !strings.Contains(string(body), `"size":9`) {
+			t.Fatalf("machine=%q unexpected meta body: %s", raw, string(body))
+		}
+	}
+
+	// Unknown remote machine must still attempt fleet forwarding and return 503.
+	u := hs.URL + "/api/file?meta=1&path=" + url.QueryEscape(sample) + "&machine=offline-node"
+	req, err := http.NewRequest("GET", u, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.AddCookie(&http.Cookie{Name: cookieName, Value: hub.token})
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 503 {
+		t.Fatalf("expected 503 for offline remote machine, got %d", resp.StatusCode)
+	}
+}

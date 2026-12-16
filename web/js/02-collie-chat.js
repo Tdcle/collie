@@ -51,7 +51,10 @@
     const ext = artifactUI?.extOf ? artifactUI.extOf(path) : delivExtOf(path);
     const isVid = Boolean(window.CollieArtifacts?.isVideoPath?.(path));
     const canPreview = !isVid && !DELIV_DL_ONLY_EXTS.has(ext);
-    const knownMachine = machine === undefined || machine === null ? undefined : String(machine);
+    const rawMachine = machine === undefined || machine === null ? undefined : (String(machine) === "hub" ? "" : String(machine));
+    const knownMachine = (typeof rawMachine === "string" && rawMachine.includes("!"))
+      ? rawMachine
+      : (inferMachineByPath(path) ?? rawMachine);
     if (forceDownload || !canPreview) {
       if (artifactUI?.downloadArtifact) {
         artifactUI.downloadArtifact(path, knownMachine, triggerEl);
@@ -983,11 +986,12 @@
     const chunks = [];
     const nextRows = new Map();
     const day = new Date().toDateString(), roleVersion = roleNamesSig();
+    const machinesSig = (state.machines || []).filter((m) => m && !m.hub).map((m) => `${m.id || ""}:${m.name || ""}:${m.os || ""}:${m.home || ""}`).join("|");
     const sourceAttr = e => e.machine ? ` data-file-machine="${esc(e.machine === "hub" ? "" : e.machine)}"` : "";
     const row = (e, context, build) => {
       if (!e.id) return build();
       const old = superRows.get(e.id);
-      const version = JSON.stringify([day, e.role, e.at, e.machine, e.machine && machineName(e.machine), context]);
+      const version = JSON.stringify([day, e.role, e.at, e.machine, machinesSig, context]);
       const item = old && old.version === version && old.text === e.text
         ? old : { version, text: e.text, html: build() };
       nextRows.set(e.id, item);

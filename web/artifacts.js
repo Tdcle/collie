@@ -135,7 +135,8 @@
       const eyeIco = `<svg viewBox="0 0 24 24"><path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.8"/></svg>`;
       return `<div class="artifact-cards">${list.map((it) => {
         const fname = it.path.split(/[\\/]/).pop() || it.path;
-        const source = machine == null ? "选择电脑" : machineName(machine);
+        const resolved = deps.resolveMachine ? deps.resolveMachine(it.path, machine) : machine;
+        const source = resolved == null ? "选择电脑" : machineName(resolved);
         const shortDir = source + " · " + tilde(it.path);
         return `<div class="art-card" data-art-open="${esc(it.path)}" title="${esc(shortDir)}">
           <span class="art-badge ${esc(it.meta.tone)}">${esc(it.meta.badge)}</span>
