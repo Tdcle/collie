@@ -88,8 +88,10 @@ type Super struct {
 	routerTurnKnown     bool // true when routerTurns is exact (fresh or restored with Turns > 0)
 	// The model and effort the running router was launched with (unknown after a hub restart).
 	routerRun     *[2]string
-	routerStep    string               // live semantic step while Router is working ("正在查看设备列表…")
-	routerStepAt  time.Time
+	routerStep          string               // live semantic step while Router is working ("正在查看设备列表…")
+	routerStepAt        time.Time
+	routerPlan          []PlanStep           // live structured plan steps for the active Router turn
+	routerTurnStartedAt int64                // unix ms when the active Router turn started
 	routerDelivering []*Trigger // visible during the Router prompt RPC
 	lastRouter    []*Trigger           // triggers delivered in the latest Router batch (re-queued if Router exits before replying)
 	handover      *handover            // set while the router writes its memory before a fresh session
@@ -1492,6 +1494,8 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 			routerSessionToSave = &sCopy
 		}
 		sp.routerStep = ""
+		sp.routerPlan = nil
+		sp.routerTurnStartedAt = time.Now().UnixMilli()
 		sp.cancelRouterRetryLocked()
 		if sp.routerAskedAt.IsZero() {
 			sp.routerAskedAt = time.Now()

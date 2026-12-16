@@ -363,7 +363,7 @@ func (m *EngineManager) publish(h *EngineHandle, e EngineEvent) {
 	switch ev := e.(type) {
 	case Ready:
 		m.setHandleStateIf(h, "starting", "idle")
-	case Delta, ToolActivity:
+	case Delta, ToolActivity, PlanUpdate:
 		m.setHandleState(h, "running")
 	case InputRequest:
 		if ev.Phase == "requested" {

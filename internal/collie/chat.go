@@ -50,6 +50,9 @@ type transcript struct {
 
 	workerBrief string // most recent dispatch header, even after older messages are trimmed
 	compactProgress, fullProgress agyLogProgress
+
+	turnPlan      []PlanStep
+	turnStartedAt int64
 }
 
 const (
@@ -71,6 +74,53 @@ func newTranscript(path, format string) *transcript {
 
 func (t *transcript) isCompactAgy() bool {
 	return t.format == "agy" && filepath.Base(t.path) == "transcript.jsonl"
+}
+
+func parseLogTimestampMs(raw string) int64 {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if ts, err := time.Parse(layout, s); err == nil {
+			return ts.UnixMilli()
+		}
+	}
+	return 0
+}
+
+func (t *transcript) resetTurnPlan(ts int64) {
+	t.turnPlan = nil
+	if ts <= 0 {
+		ts = time.Now().UnixMilli()
+	}
+	t.turnStartedAt = ts
+}
+
+func (t *transcript) clearTurnPlan() {
+	t.turnPlan = nil
+	t.turnStartedAt = 0
+}
+
+func (t *transcript) setTurnPlan(steps []PlanStep, ts int64) {
+	cloned := clonePlanSteps(steps)
+	if len(cloned) == 0 {
+		return
+	}
+	t.turnPlan = cloned
+	if t.turnStartedAt == 0 {
+		if ts <= 0 {
+			ts = time.Now().UnixMilli()
+		}
+		t.turnStartedAt = ts
+	}
+}
+
+func (t *transcript) livePlan() ([]PlanStep, int64) {
+	if len(t.turnPlan) == 0 {
+		return nil, t.turnStartedAt
+	}
+	return clonePlanSteps(t.turnPlan), t.turnStartedAt
 }
 
 // A byte window is meaningful only within the file it was calculated for.
@@ -551,6 +601,7 @@ func textAndImagesOf(raw json.RawMessage) (string, []string) {
 func (t *transcript) claudeLine(line []byte) bool {
 	var e struct {
 		Type      string `json:"type"`
+		Timestamp string `json:"timestamp"`
 		IsMeta    bool   `json:"isMeta"`
 		Sidechain bool   `json:"isSidechain"`
 		Message   struct {
@@ -619,6 +670,7 @@ func (t *transcript) claudeLine(line []byte) bool {
 				return false
 			}
 			t.add(&Message{Kind: "user", Text: s})
+			t.resetTurnPlan(parseLogTimestampMs(e.Timestamp))
 			t.lastID = ""
 			return true
 		}
@@ -651,6 +703,7 @@ func (t *transcript) claudeLine(line []byte) bool {
 		}
 		if len(text) > 0 {
 			t.add(&Message{Kind: "user", Text: strings.Join(text, "\n")})
+			t.resetTurnPlan(parseLogTimestampMs(e.Timestamp))
 			t.lastID = ""
 			changed = true
 		}
@@ -679,6 +732,11 @@ func (t *transcript) claudeLine(line []byte) bool {
 				}
 				changed = true
 			case "tool_use":
+				if isPlanToolName(b.Name) {
+					if steps, _ := parsePlanPayload(b.Input); len(steps) > 0 {
+						t.setTurnPlan(steps, parseLogTimestampMs(e.Timestamp))
+					}
+				}
 				if m := askOf(b.Name, b.Input); m != nil {
 					if m.Name == "AskUserQuestion" {
 						t.tools[b.ID] = m // its result is the answer
@@ -701,24 +759,66 @@ func (t *transcript) claudeLine(line []byte) bool {
 
 func (t *transcript) codexLine(line []byte) bool {
 	var e struct {
-		Type    string `json:"type"`
-		Payload struct {
-			Type      string          `json:"type"`
-			Role      string          `json:"role"`
-			Phase     string          `json:"phase"`
-			Summary   json.RawMessage `json:"summary"`
-			Content   json.RawMessage `json:"content"`
-			Name      string          `json:"name"`
-			Arguments json.RawMessage `json:"arguments"`
-			Input     json.RawMessage `json:"input"`
-			CallID    string          `json:"call_id"`
-			Output    json.RawMessage `json:"output"`
-		} `json:"payload"`
+		Type      string          `json:"type"`
+		Timestamp string          `json:"timestamp"`
+		Method    string          `json:"method"`
+		Params    json.RawMessage `json:"params"`
+		Payload   json.RawMessage `json:"payload"`
 	}
-	if json.Unmarshal(line, &e) != nil || e.Type != "response_item" {
+	if json.Unmarshal(line, &e) != nil {
 		return false
 	}
-	p := e.Payload
+	ts := parseLogTimestampMs(e.Timestamp)
+	if e.Type == "turn/plan/updated" || e.Method == "turn/plan/updated" {
+		if steps, _ := parsePlanPayload(e.Params); len(steps) > 0 {
+			t.setTurnPlan(steps, ts)
+		} else if steps, _ := parsePlanPayload(line); len(steps) > 0 {
+			t.setTurnPlan(steps, ts)
+		}
+		return false
+	}
+	if e.Type == "event_msg" {
+		var ev struct {
+			Type  string          `json:"type"`
+			Plan  json.RawMessage `json:"plan"`
+			Steps json.RawMessage `json:"steps"`
+		}
+		if json.Unmarshal(e.Payload, &ev) == nil {
+			switch strings.ToLower(strings.TrimSpace(ev.Type)) {
+			case "plan_update", "turn/plan/updated", "plan":
+				if steps := parsePlanStepList(ev.Plan); len(steps) > 0 {
+					t.setTurnPlan(steps, ts)
+				} else if steps := parsePlanStepList(ev.Steps); len(steps) > 0 {
+					t.setTurnPlan(steps, ts)
+				} else if steps, _ := parsePlanPayload(e.Payload); len(steps) > 0 {
+					t.setTurnPlan(steps, ts)
+				}
+			case "task_started", "turn_started", "user_message":
+				t.resetTurnPlan(ts)
+			case "task_complete", "turn_complete", "turn_completed", "turn_aborted":
+				t.clearTurnPlan()
+			}
+		}
+		return false
+	}
+	if e.Type != "response_item" {
+		return false
+	}
+	var p struct {
+		Type      string          `json:"type"`
+		Role      string          `json:"role"`
+		Phase     string          `json:"phase"`
+		Summary   json.RawMessage `json:"summary"`
+		Content   json.RawMessage `json:"content"`
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+		Input     json.RawMessage `json:"input"`
+		CallID    string          `json:"call_id"`
+		Output    json.RawMessage `json:"output"`
+	}
+	if json.Unmarshal(e.Payload, &p) != nil {
+		return false
+	}
 	switch p.Type {
 	case "reasoning":
 		var summaries []struct {
@@ -802,6 +902,9 @@ func (t *transcript) codexLine(line []byte) bool {
 			}
 		}
 		msg := &Message{Kind: p.Role, Text: joined}
+		if p.Role == "user" {
+			t.resetTurnPlan(ts)
+		}
 		if p.Role == "assistant" && (p.Phase == "commentary" || p.Phase == "final_answer") {
 			msg.Phase = p.Phase
 		}
@@ -829,6 +932,11 @@ func (t *transcript) codexLine(line []byte) bool {
 		args := p.Arguments
 		if len(args) == 0 {
 			args = p.Input
+		}
+		if isPlanToolName(p.Name) {
+			if steps, _ := parsePlanPayload(args); len(steps) > 0 {
+				t.setTurnPlan(steps, ts)
+			}
 		}
 		if p.Name == "send_message_to_user_async" || p.Name == "send_message_to_user" {
 			if msg := parseCodexUserFacingMessage(args); msg != "" {
@@ -883,6 +991,7 @@ var agyRequestRe = regexp.MustCompile(`(?s)<USER_REQUEST>\s*(.*?)\s*</USER_REQUE
 func (t *transcript) agyLine(line []byte) bool {
 	var e struct {
 		Type      string `json:"type"`
+		Timestamp string `json:"timestamp"`
 		Source    string `json:"source"`
 		Content   string `json:"content"`
 		Error     string `json:"error"`
@@ -894,6 +1003,7 @@ func (t *transcript) agyLine(line []byte) bool {
 	if json.Unmarshal(line, &e) != nil {
 		return false
 	}
+	ts := parseLogTimestampMs(e.Timestamp)
 	switch e.Type {
 	case "USER_INPUT":
 		text := e.Content
@@ -905,6 +1015,7 @@ func (t *transcript) agyLine(line []byte) bool {
 		if strings.TrimSpace(text) == "" {
 			return false
 		}
+		t.resetTurnPlan(ts)
 		t.add(&Message{Kind: "user", Text: text})
 		return true
 	case "PLANNER_RESPONSE":
@@ -914,6 +1025,11 @@ func (t *transcript) agyLine(line []byte) bool {
 			changed = true
 		}
 		for _, c := range e.ToolCalls {
+			if isPlanToolName(c.Name) {
+				if steps, _ := parsePlanPayload(c.Args); len(steps) > 0 {
+					t.setTurnPlan(steps, ts)
+				}
+			}
 			m := &Message{Kind: "tool", Name: c.Name, Input: agyToolSummary(c.Args)}
 			t.add(m)
 			t.pending = append(t.pending, m)

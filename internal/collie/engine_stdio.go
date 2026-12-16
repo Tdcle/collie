@@ -117,6 +117,11 @@ func (d *stdioEngine) emit(e EngineEvent) {
 		size += len(v.FinalText) + len(v.Error)
 	case ToolActivity:
 		size += len(v.Item)
+	case PlanUpdate:
+		size += len(v.Summary)
+		for _, st := range v.Steps {
+			size += len(st.Title) + len(st.Status) + 16
+		}
 	case InputRequest:
 		size += len(v.Params)
 	case Fault:

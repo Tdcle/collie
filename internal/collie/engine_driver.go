@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // An empty driver is the legacy default on older worker rows.
@@ -133,6 +134,55 @@ type ToolActivity struct {
 	Item        json.RawMessage `json:"item"`
 }
 
+type PlanStep struct {
+	Title  string `json:"title"`
+	Status string `json:"status"`
+}
+
+type PlanUpdate struct {
+	EventHeader `json:"-"`
+	Steps       []PlanStep `json:"steps"`
+	Summary     string     `json:"summary,omitempty"`
+}
+
+// NormalizePlanStatus maps engine-native step statuses to the canonical set:
+// pending | in_progress | completed | failed | skipped.
+func NormalizePlanStatus(status string) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "completed", "complete", "done", "finished", "success", "succeeded":
+		return "completed"
+	case "in_progress", "in-progress", "inprogress", "active", "running", "working", "started":
+		return "in_progress"
+	case "failed", "fail", "error", "errored", "cancelled", "canceled":
+		return "failed"
+	case "skipped", "skip", "omitted":
+		return "skipped"
+	default:
+		return "pending"
+	}
+}
+
+func clonePlanSteps(steps []PlanStep) []PlanStep {
+	if len(steps) == 0 {
+		return nil
+	}
+	out := make([]PlanStep, 0, len(steps))
+	for _, st := range steps {
+		title := strings.TrimSpace(st.Title)
+		if title == "" {
+			continue
+		}
+		out = append(out, PlanStep{
+			Title:  title,
+			Status: NormalizePlanStatus(st.Status),
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 type InputRequest struct {
 	EventHeader `json:"-"`
 	InputDetails
@@ -171,6 +221,7 @@ type Fault struct {
 func (Ready) engineKind() string         { return "ready" }
 func (Delta) engineKind() string         { return "delta" }
 func (ToolActivity) engineKind() string  { return "toolActivity" }
+func (PlanUpdate) engineKind() string    { return "planUpdate" }
 func (InputRequest) engineKind() string  { return "inputRequest" }
 func (TurnCompleted) engineKind() string { return "turnCompleted" }
 func (Fault) engineKind() string         { return "fault" }
@@ -213,6 +264,8 @@ func UnmarshalEngineEvent(data []byte) (EngineEvent, error) {
 		v = &Delta{EventHeader: *e.Header}
 	case "toolActivity":
 		v = &ToolActivity{EventHeader: *e.Header}
+	case "planUpdate":
+		v = &PlanUpdate{EventHeader: *e.Header}
 	case "inputRequest":
 		v = &InputRequest{EventHeader: *e.Header}
 	case "turnCompleted":
@@ -229,4 +282,120 @@ func UnmarshalEngineEvent(data []byte) (EngineEvent, error) {
 		return nil, errors.New("invalid native request ID")
 	}
 	return v, nil
+}
+
+func isPlanToolName(name string) bool {
+	s := strings.ToLower(strings.TrimSpace(name))
+	if idx := strings.LastIndexAny(s, ":/ ."); idx >= 0 {
+		s = s[idx+1:]
+	}
+	switch s {
+	case "update_steps", "update_plan", "todowrite", "todo_write", "todo_list", "todolist", "plan":
+		return true
+	}
+	return false
+}
+
+func parsePlanStepList(raw json.RawMessage) []PlanStep {
+	raw = json.RawMessage(strings.TrimSpace(string(raw)))
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	// Handle JSON-encoded string arrays (e.g. agy compact log args or tool arguments).
+	if raw[0] == '"' {
+		var s string
+		if json.Unmarshal(raw, &s) != nil {
+			return nil
+		}
+		raw = json.RawMessage(strings.TrimSpace(s))
+		if len(raw) == 0 {
+			return nil
+		}
+	}
+	if raw[0] != '[' {
+		return nil
+	}
+	var entries []struct {
+		Title       string `json:"title"`
+		Content     string `json:"content"`
+		Step        string `json:"step"`
+		Description string `json:"description"`
+		Text        string `json:"text"`
+		Status      string `json:"status"`
+	}
+	if json.Unmarshal(raw, &entries) != nil {
+		return nil
+	}
+	steps := make([]PlanStep, 0, len(entries))
+	for _, item := range entries {
+		title := ""
+		for _, candidate := range []string{item.Title, item.Content, item.Step, item.Description, item.Text} {
+			if s := strings.TrimSpace(candidate); s != "" {
+				title = s
+				break
+			}
+		}
+		if title == "" {
+			continue
+		}
+		steps = append(steps, PlanStep{
+			Title:  title,
+			Status: NormalizePlanStatus(item.Status),
+		})
+	}
+	if len(steps) == 0 {
+		return nil
+	}
+	return steps
+}
+
+func parsePlanPayload(raw json.RawMessage) ([]PlanStep, string) {
+	raw = json.RawMessage(strings.TrimSpace(string(raw)))
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, ""
+	}
+	if raw[0] == '"' {
+		var s string
+		if json.Unmarshal(raw, &s) != nil {
+			return nil, ""
+		}
+		raw = json.RawMessage(strings.TrimSpace(s))
+		if len(raw) == 0 {
+			return nil, ""
+		}
+	}
+	if raw[0] == '[' {
+		return parsePlanStepList(raw), ""
+	}
+	if raw[0] != '{' {
+		return nil, ""
+	}
+	var obj struct {
+		Steps       json.RawMessage `json:"steps"`
+		Plan        json.RawMessage `json:"plan"`
+		Entries     json.RawMessage `json:"entries"`
+		Todos       json.RawMessage `json:"todos"`
+		Items       json.RawMessage `json:"items"`
+		Summary     string          `json:"summary"`
+		Explanation string          `json:"explanation"`
+		RawInput    json.RawMessage `json:"rawInput"`
+		Args        json.RawMessage `json:"args"`
+		Arguments   json.RawMessage `json:"arguments"`
+		Input       json.RawMessage `json:"input"`
+	}
+	if json.Unmarshal(raw, &obj) != nil {
+		return nil, ""
+	}
+	summary := firstNonEmpty(strings.TrimSpace(obj.Summary), strings.TrimSpace(obj.Explanation))
+	for _, list := range []json.RawMessage{obj.Steps, obj.Plan, obj.Entries, obj.Todos, obj.Items} {
+		if steps := parsePlanStepList(list); len(steps) > 0 {
+			return steps, summary
+		}
+	}
+	for _, nested := range []json.RawMessage{obj.RawInput, obj.Args, obj.Arguments, obj.Input} {
+		if steps, nestedSummary := parsePlanPayload(nested); len(steps) > 0 {
+			return steps, firstNonEmpty(summary, nestedSummary)
+		}
+	}
+	return nil, ""
 }

@@ -73,6 +73,86 @@
   const collieDot = (s) => (s === "done" || s === "unknown" ? "idle" : s === "dreaming" ? "starting" : s || "asleep");
   const glyph = (v) => v.name === ROUTER ? GLYPHS.collie : !v.is_agent ? GLYPHS.shell : (GLYPHS[v.kind] || GLYPHS.agent);
 
+  // ───────────────────────────── live plan card (shared across main chat, external sidebar, agent detail)
+  function normalizePlanStatus(st) {
+    switch (String(st || "").trim().toLowerCase()) {
+      case "completed": case "complete": case "done": case "finished": case "success": case "succeeded":
+        return "completed";
+      case "in_progress": case "in-progress": case "inprogress": case "active": case "running": case "working": case "started":
+        return "in_progress";
+      case "failed": case "fail": case "error": case "errored": case "cancelled": case "canceled":
+        return "failed";
+      case "skipped": case "skip": case "omitted":
+        return "skipped";
+      default:
+        return "pending";
+    }
+  }
+  function formatPlanElapsed(startedAt, now = Date.now()) {
+    const start = Number(startedAt);
+    if (!Number.isFinite(start) || start <= 0) return "";
+    const sec = Math.max(0, Math.floor((now - start) / 1000));
+    if (sec < 60) return `${sec}s`;
+    if (sec < 3600) return `${Math.floor(sec / 60)}m ${sec % 60}s`;
+    return `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m`;
+  }
+  function planStepIcon(status) {
+    switch (status) {
+      case "completed":
+        return '<svg class="live-plan-svg" viewBox="0 0 16 16"><path d="M3.5 8.5 6.5 11.5 12.5 4.8"/></svg>';
+      case "in_progress":
+        return '<span class="live-plan-dot"></span>';
+      case "failed":
+        return '<svg class="live-plan-svg" viewBox="0 0 16 16"><path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5"/></svg>';
+      case "skipped":
+        return '<svg class="live-plan-svg" viewBox="0 0 16 16"><path d="M4 8h8"/></svg>';
+      default:
+        return '<span class="live-plan-ring"></span>';
+    }
+  }
+  function renderLivePlanCard(plan, summary, startedAt, now = Date.now()) {
+    if (!Array.isArray(plan) || !plan.length) return "";
+    const steps = [];
+    for (const raw of plan) {
+      if (!raw || typeof raw !== "object") continue;
+      const title = String(raw.title ?? raw.content ?? raw.step ?? "").trim();
+      if (!title) continue;
+      steps.push({ title, status: normalizePlanStatus(raw.status) });
+    }
+    if (!steps.length) return "";
+    const rows = steps.map((s) =>
+      `<li class="live-plan-step is-${s.status}"><span class="live-plan-ico" aria-hidden="true">${planStepIcon(s.status)}</span><span class="live-plan-title">${esc(s.title)}</span></li>`
+    ).join("");
+    const startNum = Number(startedAt);
+    const hasStart = Number.isFinite(startNum) && startNum > 0;
+    const elapsed = hasStart ? formatPlanElapsed(startNum, now) : "";
+    const footText = String(summary || "").trim() || "正在处理…";
+    return `<div class="live-plan-wrap"><div class="live-plan-card" role="status" aria-live="polite"><ol class="live-plan-list">${rows}</ol></div><div class="live-plan-foot"><span class="live-plan-summary">${esc(footText)}</span>${hasStart ? `<span class="live-plan-elapsed" data-plan-started="${Math.floor(startNum)}">${esc(elapsed)}</span>` : ""}</div></div>`;
+  }
+  let livePlanTick = null;
+  function syncLivePlanElapsed(root) {
+    const scope = root && typeof root.querySelectorAll === "function" ? root : (typeof document !== "undefined" ? document : null);
+    if (!scope) return;
+    const nodes = scope.querySelectorAll("[data-plan-started]");
+    const now = Date.now();
+    for (const el of nodes) {
+      const next = formatPlanElapsed(Number(el.dataset?.planStarted || el.getAttribute?.("data-plan-started")), now);
+      if (el.textContent !== next) el.textContent = next;
+    }
+    if (nodes.length > 0 && !livePlanTick && typeof setInterval === "function") {
+      livePlanTick = setInterval(() => {
+        if (typeof document === "undefined") { clearInterval(livePlanTick); livePlanTick = null; return; }
+        const all = document.querySelectorAll("[data-plan-started]");
+        if (!all.length) { clearInterval(livePlanTick); livePlanTick = null; return; }
+        const t = Date.now();
+        for (const el of all) {
+          const next = formatPlanElapsed(Number(el.dataset?.planStarted || el.getAttribute?.("data-plan-started")), t);
+          if (el.textContent !== next) el.textContent = next;
+        }
+      }, 1000);
+    }
+  }
+
   // ───────────────────────────── api
   // A page left open keeps its old code after the hub is updated: when the
   // hub reports a different web app, offer a reload (once).

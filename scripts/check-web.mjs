@@ -4674,4 +4674,187 @@ async function runRoleUnionAndImageMachineTests() {
 
 await runRoleUnionAndImageMachineTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback).");
+async function runLivePlanCardTests() {
+  const makeEl = (tag = "div") => {
+    const attrs = {};
+    const cls = new Set();
+    const el = {
+      tagName: tag.toUpperCase(),
+      innerHTML: "", textContent: "", value: "", hidden: false, disabled: false, className: "",
+      dataset: {}, style: { setProperty() {} },
+      classList: {
+        add(c) { cls.add(c); },
+        remove(c) { cls.delete(c); },
+        toggle(c, f) { if (f === undefined) cls.has(c) ? cls.delete(c) : cls.add(c); else f ? cls.add(c) : cls.delete(c); },
+        contains(c) { return cls.has(c); },
+      },
+      children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 0, clientHeight: 600, offsetWidth: 260,
+      addEventListener() {}, removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return attrs[k]; },
+      removeAttribute(k) { delete attrs[k]; },
+      focus() {}, select() {}, click() {}, scrollTo() {},
+      getBoundingClientRect() { return { left: 0, top: 0, right: 900, bottom: 40, width: 80, height: 32 }; },
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      closest: () => null,
+    };
+    el.parentElement = el;
+    el.parentNode = el;
+    return el;
+  };
+  const els = new Map();
+  const getEl = (s) => { if (!els.has(s)) els.set(s, makeEl(s)); return els.get(s); };
+  const ctx = {
+    console,
+    setTimeout: () => 1, clearTimeout() {},
+    setInterval: () => 1, clearInterval() {},
+    requestAnimationFrame: (fn) => { fn(); return 1; }, cancelAnimationFrame() {},
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
+    innerWidth: 1280, innerHeight: 800, isSecureContext: true,
+    navigator: { platform: "Linux", clipboard: { writeText: async () => {} } },
+    localStorage: { getItem: () => null, setItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    location: { href: "https://hub.example/#/collie", origin: "https://hub.example", pathname: "/", search: "", hash: "#/collie", hostname: "hub.example", protocol: "https:", replace() {}, reload() {} },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    MutationObserver: class { observe() {} },
+    EventSource: class { static OPEN = 1; constructor() { this.readyState = 1; } addEventListener() {} close() {} },
+    Event: class { constructor(t) { this.type = t; } },
+    dispatchEvent() {}, addEventListener() {},
+    document: {
+      hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null,
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      getElementById: (id) => getEl("#" + id),
+      createElement: (t) => makeEl(t),
+      addEventListener() {}, removeEventListener() {},
+    },
+    fetch: async () => ({ ok: true, status: 200, headers: new Headers(), json: async () => ({}), text: async () => "{}" }),
+  };
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+
+  const instrumented = appJS.replace(
+    /boot\(\);\s*\}\)\(\);\s*$/,
+    `globalThis.__planFx = {
+      renderLivePlanCard,
+      formatPlanElapsed,
+      normalizePlanStatus,
+      renderSuper,
+      extWorking,
+      drawLive,
+      setSuper(v) { liveEv = { readyState: EventSource.OPEN }; sup = v; },
+      setExt(list, cur) { ext = list; extCur = cur; },
+      getEl: (s) => $(s),
+    };
+  })();\n`,
+  );
+  vm.runInNewContext(instrumented, ctx, { filename: "app-live-plan-test.js" });
+  const fx = ctx.__planFx;
+  assert(fx && typeof fx.renderLivePlanCard === "function", "Expected renderLivePlanCard helper");
+
+  // 1. formatPlanElapsed
+  const baseNow = 1_700_000_000_000;
+  assert.equal(fx.formatPlanElapsed(0, baseNow), "", "Invalid startedAt must return empty string");
+  assert.equal(fx.formatPlanElapsed(baseNow - 45_000, baseNow), "45s");
+  assert.equal(fx.formatPlanElapsed(baseNow - 192_000, baseNow), "3m 12s");
+  assert.equal(fx.formatPlanElapsed(baseNow - 3900_000, baseNow), "1h 5m");
+
+  // 2. renderLivePlanCard with empty / invalid plan falls back to ""
+  assert.equal(fx.renderLivePlanCard([], "summary", baseNow - 5000, baseNow), "");
+  assert.equal(fx.renderLivePlanCard(null, "summary", baseNow - 5000, baseNow), "");
+
+  // 3. renderLivePlanCard renders all 5 normalized statuses + summary + elapsed
+  const samplePlan = [
+    { title: "Inspect repo", status: "done" },
+    { title: "Implement live card", status: "in-progress" },
+    { title: "Write tests", status: "pending" },
+    { title: "Broken check", status: "error" },
+    { title: "Optional step", status: "skipped" },
+  ];
+  const cardHtml = fx.renderLivePlanCard(samplePlan, "Running go test…", baseNow - 45_000, baseNow);
+  assert(cardHtml.includes('class="live-plan-card"'), "Card root class missing");
+  assert(cardHtml.includes('class="live-plan-step is-completed"'), "Completed step class missing");
+  assert(cardHtml.includes('class="live-plan-step is-in_progress"'), "In-progress step class missing");
+  assert(cardHtml.includes('class="live-plan-step is-pending"'), "Pending step class missing");
+  assert(cardHtml.includes('class="live-plan-step is-failed"'), "Failed step class missing");
+  assert(cardHtml.includes('class="live-plan-step is-skipped"'), "Skipped step class missing");
+  assert(cardHtml.includes('class="live-plan-dot"'), "In-progress dot missing");
+  assert(cardHtml.includes('class="live-plan-ring"'), "Pending ring missing");
+  assert(cardHtml.includes('class="live-plan-svg"'), "Isolated plan SVG class missing");
+  assert(cardHtml.includes("Running go test…"), "Summary text missing");
+  assert(cardHtml.includes(">45s<"), "Elapsed text missing");
+
+  // 4. Main chat (.collie-live): with plan vs without plan
+  fx.setSuper({
+    router: {
+      alive: true, status: "working", kind: "codex", activity: "正在执行测试…",
+      plan: [{ title: "Step 1", status: "completed" }, { title: "Step 2", status: "in_progress" }],
+      started_at: Date.now() - 12_000,
+    },
+    entries: [{ id: "u1", role: "user", text: "帮我跑测试", at: new Date().toISOString() }],
+    pending: [], workers: [],
+  });
+  fx.renderSuper(true);
+  const superBox = fx.getEl("#super-thread");
+  assert(superBox.innerHTML.includes("collie-live has-plan") && superBox.innerHTML.includes("live-plan-card"), "Main chat must render Live Plan Card when router.plan is present");
+  assert(superBox.innerHTML.includes("正在执行测试…"), "Main chat Live Plan Card must preserve router.activity summary");
+
+  fx.setSuper({
+    router: { alive: true, status: "working", kind: "codex", activity: "正在思考…" },
+    entries: [{ id: "u1", role: "user", text: "帮我跑测试", at: new Date().toISOString() }],
+    pending: [], workers: [],
+  });
+  fx.renderSuper(true);
+  assert(superBox.innerHTML.includes("collie-live-pill") && !superBox.innerHTML.includes("live-plan-card"), "Main chat must fall back to .collie-live-pill when router.plan is empty");
+
+  // 5. External sidebar session (extWorking): with plan vs without plan
+  fx.setExt([{
+    id: "cx-1", live: true, status: "working", kind: "codex",
+    plan: [{ title: "Parse logs", status: "in_progress" }],
+    tail: "读取日志中…",
+    started_at: Date.now() - 8_000,
+  }], "cx-1");
+  fx.extWorking(false);
+  const xWorking = fx.getEl("#x-working");
+  assert(!xWorking.hidden && xWorking.className.includes("has-plan") && xWorking.innerHTML.includes("live-plan-card"), "External session must render Live Plan Card when plan is present");
+  assert(xWorking.innerHTML.includes("读取日志中…"), "External session Live Plan Card must show tail/summary");
+
+  fx.setExt([{ id: "cx-1", live: true, status: "working", kind: "codex" }], "cx-1");
+  fx.extWorking(false);
+  assert(!xWorking.hidden && !xWorking.className.includes("has-plan") && !xWorking.innerHTML.includes("live-plan-card") && xWorking.innerHTML.includes("正在生成回复…"), "External session must fall back to single-line working row when plan is empty");
+
+  // 6. Agent detail view (drawLive): with plan vs without plan
+  fx.drawLive({
+    status: "working",
+    plan: [{ title: "Compile binary", status: "completed" }, { title: "Verify hash", status: "in_progress" }],
+    tail: "go build ./...",
+    started_at: Date.now() - 25_000,
+  });
+  const liveBox = fx.getEl("#live");
+  assert(!liveBox.hidden && liveBox.innerHTML.includes("live-plan-card") && liveBox.innerHTML.includes("go build ./..."), "Agent detail drawLive must render Live Plan Card when plan is present");
+
+  fx.drawLive({ status: "working", tail: "running tests", meta: "12s" });
+  assert(!liveBox.hidden && liveBox.innerHTML.includes("live-working") && !liveBox.innerHTML.includes("live-plan-card"), "Agent detail drawLive must fall back to .live-working when plan is empty");
+
+  // 7. CSS classes & SVG isolation check
+  const css01 = fs.readFileSync("web/css/01-conversation-composer.css", "utf8");
+  for (const cls of [
+    ".live-plan-wrap",
+    ".live-plan-card",
+    ".live-plan-step.is-completed",
+    ".live-plan-step.is-in_progress",
+    ".live-plan-step.is-pending",
+    ".live-plan-step.is-failed",
+    ".live-plan-step.is-skipped",
+    ".live-plan-ico svg.live-plan-svg",
+    ".working-row.has-plan",
+  ]) {
+    assert(css01.includes(cls), `Missing Live Plan Card CSS rule: ${cls}`);
+  }
+}
+
+await runLivePlanCardTests();
+
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card).");

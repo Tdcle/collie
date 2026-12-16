@@ -79,6 +79,9 @@ type engineChat struct {
 	run        RunInfo
 	usage      *Usage
 	status     string
+	plan       []PlanStep
+	startedAt  int64
+	activity   string
 	incomplete bool
 	gapAt      uint64
 }
@@ -117,6 +120,9 @@ func (c *engineChat) load(db *sql.DB, w Worker) error {
 			c.items = map[string]*Message{}
 			c.status = "working"
 			c.usage = nil
+			c.plan = nil
+			c.activity = ""
+			c.startedAt = time.Now().UnixMilli()
 			if prompt != "" {
 				c.tr.msgs = append(c.tr.msgs, &Message{Kind: "user", Text: prompt})
 			}
@@ -148,10 +154,24 @@ func (c *engineChat) load(db *sql.DB, w Worker) error {
 				m.Error = v.Phase == "failed" || toolOutputIndicatesFailure(v.Item)
 				m.Output = firstNonEmpty(tool.AggregatedOutput, v.Phase)
 			}
+			if step := routerStepFromToolActivity(v); step != "" {
+				c.activity = step
+			}
+		case *PlanUpdate:
+			c.plan = clonePlanSteps(v.Steps)
+			if c.startedAt == 0 {
+				c.startedAt = time.Now().UnixMilli()
+			}
+			if v.Summary != "" && c.activity == "" {
+				c.activity = clip(v.Summary, 140)
+			}
 		case *TurnCompleted:
 			c.run = v.RunInfo
 			c.usage = v.Usage
 			c.status = v.Status
+			c.plan = nil
+			c.startedAt = 0
+			c.activity = ""
 			if v.FinalText != "" && c.incomplete {
 				var last *Message
 				for i := len(c.tr.msgs) - 1; i >= 0; i-- {
@@ -281,11 +301,29 @@ func (s *Server) streamEngineChat(out http.ResponseWriter, r *http.Request, w Wo
 		cur := s.sup.st.Workers[w.Name]
 		ended := cur == nil || cur.HandleID != w.HandleID || cur.Ended
 		status := "gone"
+		var askedAt time.Time
 		if !ended {
 			status = cur.Status
+			askedAt = s.sup.workerAskedAt[w.Name]
 		}
 		s.sup.mu.Unlock()
 		live := map[string]any{"status": status, "kind": kinds[w.Kind], "structured": true, "runInfo": c.run, "usage": c.usage, "turn_status": c.status, "truncated": c.incomplete, "can_send": !ended, "live": !ended}
+		turnActive := !ended && (status == "working" || c.status == "working") && c.status != "completed" && c.status != "failed" && c.status != "interrupted"
+		if turnActive {
+			if len(c.plan) > 0 {
+				live["plan"] = clonePlanSteps(c.plan)
+			}
+			startedAt := c.startedAt
+			if !askedAt.IsZero() {
+				startedAt = askedAt.UnixMilli()
+			}
+			if startedAt > 0 {
+				live["started_at"] = startedAt
+			}
+			if c.activity != "" {
+				live["tail"] = c.activity
+			}
+		}
 		if len(cards) > 0 {
 			card := cards[0]
 			a := Approval{Title: kinds[w.Kind], Question: enginePrompt(card.Input)}

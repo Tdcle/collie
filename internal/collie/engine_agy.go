@@ -464,10 +464,23 @@ func (d *AgyAcpDriver) sessionUpdate(raw json.RawMessage) {
 		}
 		d.text.WriteString(text)
 		d.emit(Delta{d.header(id), d.itemID, text})
+	case "plan":
+		if steps, summary := parsePlanPayload(raw); len(steps) > 0 {
+			d.emit(PlanUpdate{EventHeader: d.header(id), Steps: steps, Summary: summary})
+		}
 	case "tool_call", "tool_call_update":
 		// Keep content, rawInput, rawOutput, locations and extensions in
 		// the original ToolActivity.Item, regardless of their JSON shape.
-		var tool struct{ ToolCallID, Status, Kind string }
+		var tool struct {
+			ToolCallID string          `json:"toolCallId"`
+			Status     string          `json:"status"`
+			Kind       string          `json:"kind"`
+			Title      string          `json:"title"`
+			Name       string          `json:"name"`
+			ToolName   string          `json:"toolName"`
+			RawInput   json.RawMessage `json:"rawInput"`
+			Args       json.RawMessage `json:"args"`
+		}
 		if json.Unmarshal(raw, &tool) != nil || tool.ToolCallID == "" {
 			return
 		}
@@ -490,12 +503,24 @@ func (d *AgyAcpDriver) sessionUpdate(raw json.RawMessage) {
 			phase = "failed"
 		}
 		d.emit(ToolActivity{d.header(id), tool.ToolCallID, firstNonEmpty(tool.Kind, "tool"), phase, raw})
+		if isPlanToolName(tool.ToolName) || isPlanToolName(tool.Name) || isPlanToolName(tool.Title) {
+			if steps, summary := extractACPPlanSteps(tool.RawInput, tool.Args); len(steps) > 0 {
+				d.emit(PlanUpdate{EventHeader: d.header(id), Steps: steps, Summary: summary})
+			}
+		}
 	case "usage_update":
 		var usage struct{ Used, Size *int64 }
 		if json.Unmarshal(raw, &usage) == nil && (usage.Used != nil || usage.Size != nil) {
 			d.turn.usage = &Usage{ContextUsedTokens: usage.Used, ModelContextWindow: usage.Size}
 		}
 	}
+}
+
+func extractACPPlanSteps(rawInput, args json.RawMessage) ([]PlanStep, string) {
+	if steps, summary := parsePlanPayload(rawInput); len(steps) > 0 {
+		return steps, summary
+	}
+	return parsePlanPayload(args)
 }
 
 var toolOutputFailureRe = regexp.MustCompile(`(?i)\bexited with code [1-9]\d*\b|CommandNotFoundException`)

@@ -1099,11 +1099,85 @@ a.event:hover, .event.expandable:hover { background: var(--bg-2); border-color: 
   display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: 13px; align-items: center;
   margin-top: 18px; animation: rise .18s ease-out;
 }
+.collie-live.has-plan { align-items: flex-start; }
 .collie-live-pill {
   display: inline-flex; align-items: center; gap: 9px; justify-self: start;
   padding: 7px 14px; border-radius: 999px;
   background: var(--bg-2); border: 1px solid var(--line);
   font-size: 12.5px; font-weight: 500; color: var(--fg-2);
+}
+
+/* Shared Live Plan Card (Alpine Slate minimal checklist) */
+.live-plan-wrap {
+  display: flex; flex-direction: column; gap: 6px;
+  width: 100%; min-width: 0; max-width: 100%;
+}
+.live-plan-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 10px 13px;
+  min-width: 0; max-width: 100%;
+}
+.live-plan-list {
+  list-style: none; margin: 0; padding: 0;
+  display: flex; flex-direction: column; gap: 6px;
+  min-width: 0;
+}
+.live-plan-step {
+  display: flex; align-items: flex-start; gap: 9px;
+  font-size: 13px; line-height: 1.48;
+  min-width: 0; max-width: 100%;
+}
+.live-plan-ico {
+  width: 15px; height: 15px; margin-top: 2px; flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.live-plan-ico svg.live-plan-svg {
+  width: 13px; height: 13px; flex: none;
+  fill: none; stroke: currentColor; stroke-width: 1.9;
+  stroke-linecap: round; stroke-linejoin: round;
+}
+.live-plan-dot {
+  width: 7px; height: 7px; border-radius: 50%; flex: none;
+  background: var(--signal);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--signal) 18%, transparent);
+  animation: live-plan-pulse 1.8s ease-in-out infinite;
+}
+.live-plan-ring {
+  width: 9px; height: 9px; border-radius: 50%; flex: none;
+  border: 1.5px solid color-mix(in srgb, var(--fg-3) 68%, transparent);
+  background: transparent;
+}
+.live-plan-title {
+  flex: 1 1 auto; min-width: 0;
+  white-space: normal; overflow-wrap: anywhere; word-break: break-word;
+}
+.live-plan-step.is-completed { color: var(--fg-3); }
+.live-plan-step.is-in_progress { color: var(--fg); font-weight: 500; }
+.live-plan-step.is-pending { color: var(--fg-2); }
+.live-plan-step.is-failed { color: color-mix(in srgb, var(--err) 72%, var(--fg-2)); }
+.live-plan-step.is-skipped { color: var(--fg-3); opacity: .82; }
+.live-plan-foot {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+  padding: 0 2px; font-size: 12px; line-height: 1.45; color: var(--fg-3);
+  min-width: 0; max-width: 100%;
+}
+.live-plan-summary {
+  flex: 1 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.live-plan-elapsed {
+  flex: none; font: 11.5px/1.4 var(--mono); color: var(--fg-3);
+  font-variant-numeric: tabular-nums;
+}
+.working-row.has-plan { animation: none; display: block; margin-top: -6px; }
+@keyframes live-plan-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: .55; transform: scale(.88); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .live-plan-dot { animation: none !important; }
 }
 
 /* Tool step runs inside agent conversations */

@@ -1427,8 +1427,23 @@
           : r.status === "dreaming"
             ? "Collie 正在整理记忆，完成后自动醒来…"
             : (stepTxt || "Collie 正在思考与编排…");
-        const dotSt = collieDot(r.status);
-        pushChunk("live", `<div class="collie-live"><span class="avatar"><img src="/icon.svg" alt=""></span><div class="collie-live-pill"><span class="dot ${esc(dotSt)}"></span><span>${esc(liveLabel)}</span></div></div>`);
+        const hasPlan = Array.isArray(r.plan) && r.plan.length > 0;
+        if (hasPlan) {
+          const planKey = JSON.stringify([r.plan, liveLabel, r.started_at || 0]);
+          if (box._livePlanKey !== planKey || !box._livePlanHtml) {
+            box._livePlanKey = planKey;
+            box._livePlanHtml = `<div class="collie-live has-plan"><span class="avatar"><img src="/icon.svg" alt=""></span>${renderLivePlanCard(r.plan, liveLabel, r.started_at)}</div>`;
+          }
+          pushChunk("live", box._livePlanHtml);
+        } else {
+          box._livePlanKey = "";
+          box._livePlanHtml = "";
+          const dotSt = collieDot(r.status);
+          pushChunk("live", `<div class="collie-live"><span class="avatar"><img src="/icon.svg" alt=""></span><div class="collie-live-pill"><span class="dot ${esc(dotSt)}"></span><span>${esc(liveLabel)}</span></div></div>`);
+        }
+      } else {
+        box._livePlanKey = "";
+        box._livePlanHtml = "";
       }
     }
     // Everything waiting on the human, in one place, answerable right here.
@@ -1478,6 +1493,7 @@
       if (flashEntry.until > Date.now() && flashEntry.id) {
         box.querySelector(`.msg[data-id="${CSS.escape(flashEntry.id)}"]`)?.classList.add("flash");
       }
+      if (box._livePlanKey) syncLivePlanElapsed(box);
     } else if (!crewChanged && !onRouteEnter && !scrollBottom) {
       syncJumpBtn(scroller, $("#super-jump"));
       return;

@@ -999,11 +999,25 @@
     const box = $("#live");
     const was = nearBottom(th);
     let html = "";
-    if (l.status === "working" && (l.tail || (!nextText && l.meta))) {
+    const hasPlan = l.status === "working" && Array.isArray(l.plan) && l.plan.length > 0;
+    if (hasPlan) {
+      const summary = (l.tail || "").trim() || "正在生成回复…";
+      const planKey = JSON.stringify([l.plan, summary, l.started_at || 0]);
+      if (box._planKey === planKey && box._html) {
+        html = box._html;
+      } else {
+        box._planKey = planKey;
+        html = renderLivePlanCard(l.plan, summary, l.started_at);
+      }
+    } else if (l.status === "working" && (l.tail || (!nextText && l.meta))) {
+      box._planKey = "";
       html = `<div class="live-working"><span class="dot working"></span><pre>${esc(l.tail || "正在生成回复…")}</pre>${l.meta ? `<span class="meta">${esc(l.meta)}</span>` : ""}</div>`;
     } else if (l.status === "blocked" && l.approval) {
+      box._planKey = "";
       const v = find(current);
       html = askHTML(l.approval, v ? title(v) : "agent");
+    } else {
+      box._planKey = "";
     }
     // Live updates arrive every second (the agent's clock ticks); redrawing
     // an unchanged card would replay its entrance and make it jump.
@@ -1011,6 +1025,9 @@
     if (liveCardChanged) {
       box._html = html;
       box.innerHTML = html;
+    }
+    if (hasPlan) {
+      syncLivePlanElapsed(box);
     }
     // The counters tick every second: only their text changes.
     const meta = box.querySelector(".live-working .meta");

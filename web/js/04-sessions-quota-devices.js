@@ -612,8 +612,27 @@
     const e = !gone && !extCur?.startsWith("h:") && ext.find((x) => x.id === extCur);
     const st = e && e.live ? e.status : "";
     const text = { working: "正在生成回复…", blocked: "正在等待确认…" }[st];
-    if (!text) { box.hidden = true; return; }
+    if (!text) {
+      box.hidden = true;
+      box._planKey = "";
+      return;
+    }
     const was = nearBottom($("#x-thread"));
+    const hasPlan = Array.isArray(e.plan) && e.plan.length > 0;
+    if (hasPlan) {
+      const summary = (e.tail || "").trim() || text;
+      const planKey = JSON.stringify([st, e.plan, summary, e.started_at || 0]);
+      box.className = "working-row has-plan " + st;
+      if (box._planKey !== planKey) {
+        box._planKey = planKey;
+        box.innerHTML = renderLivePlanCard(e.plan, summary, e.started_at);
+      }
+      box.hidden = false;
+      syncLivePlanElapsed(box);
+      stick($("#x-thread"), was);
+      return;
+    }
+    box._planKey = "";
     box.className = "working-row " + st;
     box.innerHTML = `<span class="dot ${st}"></span>${esc(text)}`;
     box.hidden = false;
@@ -804,6 +823,15 @@
           cur.live = !!st.live;
           cur.status = st.status || "";
           if (typeof st.can_send === "boolean") cur.can_send = st.can_send;
+          if (st.live && (st.status === "working" || st.status === "blocked") && Array.isArray(st.plan) && st.plan.length) {
+            cur.plan = st.plan;
+            cur.started_at = st.started_at || cur.started_at || 0;
+            cur.tail = st.tail || "";
+          } else {
+            cur.plan = null;
+            cur.started_at = 0;
+            cur.tail = "";
+          }
           renderExt();
           renderExtHead();
           scheduleThreadDraw(el, () => { if (mine() && el._redraw) el._redraw(); });

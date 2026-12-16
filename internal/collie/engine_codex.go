@@ -423,6 +423,33 @@ func codexToolItem(kind string) bool {
 	return false
 }
 
+func extractCodexItemPlan(itemType string, raw json.RawMessage) ([]PlanStep, string) {
+	if isPlanToolName(itemType) {
+		return parsePlanPayload(raw)
+	}
+	var meta struct {
+		Name     string          `json:"name"`
+		ToolName string          `json:"toolName"`
+		Tool     string          `json:"tool"`
+		Title    string          `json:"title"`
+		Args     json.RawMessage `json:"arguments"`
+		Input    json.RawMessage `json:"input"`
+	}
+	if json.Unmarshal(raw, &meta) != nil {
+		return nil, ""
+	}
+	if !isPlanToolName(meta.Name) && !isPlanToolName(meta.ToolName) && !isPlanToolName(meta.Tool) && !isPlanToolName(meta.Title) {
+		return nil, ""
+	}
+	if steps, summary := parsePlanPayload(meta.Args); len(steps) > 0 {
+		return steps, summary
+	}
+	if steps, summary := parsePlanPayload(meta.Input); len(steps) > 0 {
+		return steps, summary
+	}
+	return parsePlanPayload(raw)
+}
+
 func (d *CodexAppServerDriver) onFrame(m rpcFrame) error {
 	var p struct {
 		ThreadID string          `json:"threadId"`
@@ -445,7 +472,7 @@ func (d *CodexAppServerDriver) onFrame(m rpcFrame) error {
 		return d.rpc.respondLater(rpcFrame{ID: m.ID, Error: &engineRPCError{-32601, "unsupported server request"}})
 	}
 	switch m.Method {
-	case codexApproval, codexQuestion, "serverRequest/resolved", "turn/started", "turn/completed", "thread/tokenUsage/updated", "item/agentMessage/delta", "item/started", "item/completed":
+	case codexApproval, codexQuestion, "serverRequest/resolved", "turn/started", "turn/completed", "turn/plan/updated", "thread/tokenUsage/updated", "item/agentMessage/delta", "item/started", "item/completed":
 	default:
 		return nil
 	}
@@ -503,6 +530,10 @@ func (d *CodexAppServerDriver) onFrame(m rpcFrame) error {
 		d.scheduleInterrupt(t)
 	case "item/agentMessage/delta":
 		d.emit(Delta{d.header(id), p.ItemID, p.Delta})
+	case "turn/plan/updated":
+		if steps, summary := parsePlanPayload(m.Params); len(steps) > 0 {
+			d.emit(PlanUpdate{EventHeader: d.header(id), Steps: steps, Summary: summary})
+		}
 	case "item/started", "item/completed":
 		var item codexTurnItem
 		if err := json.Unmarshal(p.Item, &item); err != nil {
@@ -513,6 +544,9 @@ func (d *CodexAppServerDriver) onFrame(m rpcFrame) error {
 		}
 		if codexToolItem(item.Type) {
 			d.emit(ToolActivity{d.header(id), item.ID, item.Type, strings.TrimPrefix(m.Method, "item/"), p.Item})
+		}
+		if steps, summary := extractCodexItemPlan(item.Type, p.Item); len(steps) > 0 {
+			d.emit(PlanUpdate{EventHeader: d.header(id), Steps: steps, Summary: summary})
 		}
 	case "thread/tokenUsage/updated":
 		t.usage = d.normalizeTokenUsage(p.TokenUsage)

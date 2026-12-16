@@ -949,8 +949,8 @@ func (s *Server) streamExternal(w http.ResponseWriter, r *http.Request) {
 	first, beat := true, time.Now()
 	checked := time.Now()
 	lastExtSt := ""
+	lastStatusJSON := ""
 	lastStreamSig := ""
-	lastCanSend := e.CanSend
 	codexLiveState := func(p string) (live bool, st string, canSend bool) {
 		running := codexTurnRunning(p)
 		asking := codexHasOpenQuestion(p)
@@ -972,17 +972,53 @@ func (s *Server) streamExternal(w http.ResponseWriter, r *http.Request) {
 		}
 		return live, st, canSend
 	}
+	sendExtStatus := func(live bool, st string, cs bool) bool {
+		payload := map[string]any{"live": live, "status": st, "can_send": cs}
+		if live && (st == "working" || st == "blocked") && tr != nil {
+			if plan, startedAt := tr.livePlan(); len(plan) > 0 {
+				payload["plan"] = plan
+				if startedAt > 0 {
+					payload["started_at"] = startedAt
+				}
+			}
+		}
+		raw, _ := json.Marshal(payload)
+		if string(raw) == lastStatusJSON {
+			return true
+		}
+		prevSt := lastExtSt
+		lastExtSt = st
+		lastStatusJSON = string(raw)
+		if !send("status", payload) {
+			return false
+		}
+		beat = time.Now()
+		if prevSt == "working" && st != "working" && e.Kind == "codex" && e.Session != "" {
+			go s.codexMarkThreadRead(context.Background(), e.Session)
+		}
+		return true
+	}
 	if e.Kind == "codex" && e.Session != "" && (e.path == "" || !codexTurnRunning(e.path)) {
 		go s.codexMarkThreadRead(context.Background(), e.Session)
 	}
 	if e.desktop && e.Kind == "codex" && e.path != "" {
-		if live, st, cs := codexLiveState(e.path); live || cs != lastCanSend {
-			lastExtSt, lastCanSend = st, cs
-			_ = send("status", map[string]any{"live": live, "status": st, "can_send": cs})
+		live, st, cs := codexLiveState(e.path)
+		if live || cs != e.CanSend {
+			if !sendExtStatus(live, st, cs) {
+				return
+			}
+		}
+	} else if e.Live && (e.Status == "working" || e.Status == "blocked") && tr != nil {
+		if plan, _ := tr.livePlan(); len(plan) > 0 {
+			if !sendExtStatus(e.Live, e.Status, e.CanSend) {
+				return
+			}
 		}
 	}
 	for {
+		updated := false
 		if tr != nil && (tr.update() || first) {
+			updated = true
 			if p := ms.patch(tr); p != nil {
 				if !send("patch", p) {
 					return
@@ -991,6 +1027,20 @@ func (s *Server) streamExternal(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		first = false
+		if updated && tr != nil {
+			if e.desktop && e.Kind == "codex" && e.path != "" {
+				live, st, cs := codexLiveState(e.path)
+				if live || lastStatusJSON != "" {
+					if !sendExtStatus(live, st, cs) {
+						return
+					}
+				}
+			} else if e.Live && (e.Status == "working" || e.Status == "blocked" || lastStatusJSON != "") {
+				if !sendExtStatus(e.Live, e.Status, e.CanSend) {
+					return
+				}
+			}
+		}
 		if e.Kind == "codex" && e.Session != "" {
 			stxt, sphase := getCodexStreamSnapshot(e.Session)
 			if stxt != "" && tr != nil {
@@ -1026,13 +1076,14 @@ func (s *Server) streamExternal(w http.ResponseWriter, r *http.Request) {
 			}
 			if e.desktop && e.Kind == "codex" && e.path != "" {
 				live, st, cs := codexLiveState(e.path)
-				if st != lastExtSt || cs != lastCanSend {
-					prevSt := lastExtSt
-					lastExtSt, lastCanSend = st, cs
-					_ = send("status", map[string]any{"live": live, "status": st, "can_send": cs})
-					beat = time.Now()
-					if prevSt == "working" && st != "working" && e.Session != "" {
-						go s.codexMarkThreadRead(context.Background(), e.Session)
+				if !sendExtStatus(live, st, cs) {
+					return
+				}
+			} else if lastStatusJSON != "" {
+				if cur := s.viewableByID(e.ID); cur != nil {
+					e.Live, e.Status, e.CanSend = cur.Live, cur.Status, cur.CanSend
+					if !sendExtStatus(cur.Live, cur.Status, cur.CanSend) {
+						return
 					}
 				}
 			}

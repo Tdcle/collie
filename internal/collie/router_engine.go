@@ -364,6 +364,8 @@ func (sp *Super) sendRouterEngine(ctx context.Context, text string, list []*Trig
 			sp.routerEngine.ActiveTurnID = turn.TurnID
 			sp.routerEngine.LastError = ""
 			sp.routerEngine.UserInterrupted = false
+			sp.routerPlan = nil
+			sp.routerTurnStartedAt = time.Now().UnixMilli()
 			if turn.ThreadID != "" && turn.ThreadID != sp.routerEngine.SessionID {
 				sp.routerEngine.SessionID = turn.ThreadID
 				saved := routerEngineSession{
@@ -441,6 +443,8 @@ func (sp *Super) closeRouterEngine(ctx context.Context, clearSession bool) {
 	sp.mu.Lock()
 	re := sp.routerEngine
 	sp.routerEngine = nil
+	sp.routerPlan = nil
+	sp.routerTurnStartedAt = 0
 	sp.routerEngineSeq++
 	opSeq := sp.routerEngineSeq
 	sp.mu.Unlock()
@@ -493,6 +497,8 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 				if sp.routerEngine.MissedPolls >= 3 {
 					log.Printf("router engine handle %s missing (404 x3); releasing for resume", handleID)
 					sp.routerEngine = nil
+					sp.routerPlan = nil
+					sp.routerTurnStartedAt = 0
 				}
 			}
 			sp.mu.Unlock()
@@ -545,6 +551,16 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 				sp.routerStepAt = time.Now()
 				sp.wakeSubscribersLocked()
 			}
+		case *PlanUpdate:
+			sp.routerPlan = clonePlanSteps(v.Steps)
+			if sp.routerTurnStartedAt == 0 {
+				sp.routerTurnStartedAt = time.Now().UnixMilli()
+			}
+			if v.Summary != "" && sp.routerStep == "" {
+				sp.routerStep = clip(v.Summary, 140)
+				sp.routerStepAt = time.Now()
+			}
+			sp.wakeSubscribersLocked()
 		case *InputRequest:
 			if v.Phase == "requested" && len(v.NativeID) > 0 {
 				approvals = append(approvals, AnswerSpec{
@@ -558,6 +574,8 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 			cur.ActiveTurnID = ""
 			cur.Status = "idle"
 			sp.routerStep = ""
+			sp.routerPlan = nil
+			sp.routerTurnStartedAt = 0
 			if u := routerUsageFromEngine(v.Usage); u.Window > 0 {
 				cur.LastUsage = u
 				sp.routerUsage = u
@@ -620,6 +638,8 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 		}
 		sp.routerEngine = nil
 		sp.routerStep = ""
+		sp.routerPlan = nil
+		sp.routerTurnStartedAt = 0
 	}
 	sp.mu.Unlock()
 

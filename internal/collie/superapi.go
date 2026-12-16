@@ -105,9 +105,11 @@ type routerView struct {
 	Handover bool `json:"handover,omitempty"`
 	Dreaming bool `json:"dreaming,omitempty"`
 	// It has already replied this turn, and is only wrapping up (memory…).
-	ChatEntries []string `json:"chat_entries"` // human entries delivered in the active main-chat turn
-	Replied     bool     `json:"replied,omitempty"`
-	Activity    string   `json:"activity,omitempty"`
+	ChatEntries []string   `json:"chat_entries"` // human entries delivered in the active main-chat turn
+	Replied     bool       `json:"replied,omitempty"`
+	Activity    string     `json:"activity,omitempty"`
+	Plan        []PlanStep `json:"plan,omitempty"`
+	StartedAt   int64      `json:"started_at,omitempty"`
 	// The model and effort it runs with ("" = the agent's own default), and
 	// whether the settings have changed since it started.
 	Model   string `json:"model,omitempty"`
@@ -182,6 +184,14 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 			// NOT the current turn's live action! Only surface genuine current-turn `routerStep`s.
 			if sp.routerStep != "" && (sp.routerAskedAt.IsZero() || !sp.routerStepAt.Before(sp.routerAskedAt)) && time.Since(sp.routerStepAt) < 2*time.Minute {
 				v.Router.Activity = sp.routerStep
+			}
+			if len(sp.routerPlan) > 0 {
+				v.Router.Plan = clonePlanSteps(sp.routerPlan)
+			}
+			if sp.routerTurnStartedAt > 0 {
+				v.Router.StartedAt = sp.routerTurnStartedAt
+			} else if !sp.routerAskedAt.IsZero() {
+				v.Router.StartedAt = sp.routerAskedAt.UnixMilli()
 			}
 		}
 	} else if sp.routerLaunching {
