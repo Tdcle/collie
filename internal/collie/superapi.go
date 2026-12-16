@@ -364,6 +364,17 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "不支持的 Agent 类型，请刷新后重新选择"})
 		return
 	}
+	if fm := strings.TrimSpace(body.FileMachine); fm != "" {
+		if fm == "local" || fm == "hub" {
+			body.FileMachine = "hub"
+		} else if resolved := s.machineByName(fm); resolved != "" {
+			body.FileMachine = resolved
+		} else {
+			body.FileMachine = fm
+		}
+	} else {
+		body.FileMachine = ""
+	}
 	matchedProjs := s.matchProjectsInText(body.Text)
 	machines := s.allMachines()
 	mByID := map[string]*Machine{}

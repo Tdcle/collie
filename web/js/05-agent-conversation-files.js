@@ -1134,6 +1134,47 @@
     q.set("machine", machine);
     return "#/file?" + q.toString();
   };
+  function inferMachineByPath(path) {
+    const raw = String(path || "").trim();
+    if (!raw) return undefined;
+    const ms = (state.machines || []).filter((m) => m && !m.hub);
+    if (!ms.length) return undefined;
+    const apiId = (m) => (m.local || !m.id || m.id === "hub") ? "" : m.id;
+    const isWinMachine = (m) => osKey(m.os) === "win" || /^[A-Za-z]:[\\/]/.test(String(m.home || ""));
+    const slashPath = raw.replace(/\\/g, "/");
+
+    // 1) Exact unique m.home directory-boundary prefix match.
+    const homeHits = [];
+    for (const m of ms) {
+      const normHome = String(m.home || "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+      if (!normHome) continue;
+      const ci = isWinMachine(m);
+      const pCmp = ci ? slashPath.toLowerCase() : slashPath;
+      const hCmp = ci ? normHome.toLowerCase() : normHome;
+      if (pCmp === hCmp || pCmp.startsWith(hCmp + "/")) {
+        homeHits.push(m);
+      }
+    }
+    if (homeHits.length === 1) return apiId(homeHits[0]);
+
+    // 2) Windows drive path uniquely matches a single Windows machine.
+    if (/^[A-Za-z]:[\\/]/.test(raw)) {
+      const winMs = ms.filter(isWinMachine);
+      return winMs.length === 1 ? apiId(winMs[0]) : undefined;
+    }
+
+    // 3) POSIX absolute path uniquely matches a single non-Windows machine.
+    if (raw.startsWith("/")) {
+      const posixMs = ms.filter((m) => !isWinMachine(m) && Boolean(m.os || m.home || m.local));
+      return posixMs.length === 1 ? apiId(posixMs[0]) : undefined;
+    }
+    return undefined;
+  }
+  function resolveFileMachine(path, el) {
+    const m = fileContextMachine(el);
+    if (m !== undefined) return m === "hub" ? "" : m;
+    return inferMachineByPath(path);
+  }
   function fileContextMachine(el) {
     const bound = el?.closest?.("[data-file-machine]")?.dataset.fileMachine;
     if (bound !== undefined) return bound;
@@ -1189,8 +1230,11 @@
   }
 
   async function fileMeta(path, machine, signal, automatic = false) {
+    if (machine === "hub") machine = "";
+    machine ??= inferMachineByPath(path);
     machine ??= await chooseFileMachine(path, signal);
     if (machine === null || signal?.aborted) return null;
+    if (machine === "hub") machine = "";
     let direct = false;
     let res;
     try { res = await fileResponse(path, machine, { meta: 1 }, signal); }
@@ -1314,7 +1358,7 @@
     note.hidden = false;
     if (!dlg.open) dlg.showModal();
     try {
-      const meta = await fileMeta(path, lbMachine, signal);
+      const meta = await fileMeta(path, lbMachine ?? inferMachineByPath(path), signal);
       if (seq !== lbSeq) return;
       if (!meta) { closeImageModal(); return; }
       lbMachine = meta.machine;
@@ -1332,7 +1376,7 @@
       note.hidden = false;
     }
   }
-  async function openImageModal(path, triggerEl = null, machine = fileContextMachine(triggerEl)) {
+  async function openImageModal(path, triggerEl = null, machine = resolveFileMachine(path, triggerEl)) {
     lbMachine = machine;
     const g = collectImageGallery(triggerEl, path);
     lbItems = g.items;
@@ -1422,7 +1466,7 @@
     }
   }
 
-  function openFile(path, triggerEl = null, machine = fileContextMachine(triggerEl)) {
+  function openFile(path, triggerEl = null, machine = resolveFileMachine(path, triggerEl)) {
     if (IMG_EXT.test(path)) return openImageModal(path, triggerEl, machine);
     return previewFile(path, machine, false);
   }
@@ -1519,7 +1563,7 @@
 
   const artifactUI = window.CollieArtifacts
     ? window.CollieArtifacts.initArtifacts({
-        $, esc, tilde, fmtSize, toast, routeReq, findFile: (p, m, el) => fileMeta(p, m ?? fileContextMachine(el)),
+        $, esc, tilde, fmtSize, toast, routeReq, findFile: (p, m, el) => fileMeta(p, m ?? resolveFileMachine(p, el)),
         machineName, getMachinesCount: () => (state.machines || []).length,
         mdRender: (s) => mdRender(s), showFilePane: () => showFilePane(),
         openFile, setFileHead, HL,
@@ -1544,13 +1588,17 @@
   const thumbBtn = (p, cls = "") => `<button type="button" class="thumb${cls ? " " + cls : ""}" data-img="${esc(p)}" aria-label="点击查看大图"><img alt=""></button>`;
   const withImages = (html, cls = "") => html.includes("[image:") ? html.replace(IMG_RUN, (run) => `<span class="thumbs${cls ? " " + cls : ""}">${run.replace(IMG_TOKEN, (_, p) => thumbBtn(p, cls))}</span>`) : html;
   async function loadThumb(img) {
-    const path = img.parentElement.dataset.img;
-    const machine = fileContextMachine(img);
+    const btn = img.parentElement;
+    const path = btn.dataset.img;
+    const machine = resolveFileMachine(path, img);
     // Do not issue speculative cross-machine probes for ambiguous chat paths.
-    if (machine == null && state.machines?.length > 1) {
-      img.alt = "选择电脑查看";
+    if (machine == null && (state.machines?.length || 0) > 1) {
+      btn.classList.add("needs-machine");
+      btn.setAttribute("aria-label", "点击选择电脑查看");
+      img.alt = "点击选择电脑查看";
       return;
     }
+    btn.classList.remove("needs-machine");
     thumbJobs.get(img)?.abort();
     const job = new AbortController();
     thumbJobs.set(img, job);

@@ -86,3 +86,52 @@ func TestChatInboxLegacyReceipt(t *testing.T) {
 		t.Fatal("legacy persistence", err)
 	}
 }
+
+func TestChatInboxFileMachinePersistence(t *testing.T) {
+	f := newRuntimeFixture(t)
+
+	// 1. Remote file_machine persists on user Entry.Machine without bleeding into dispatch override.
+	f.post(t, "say", chatRequest{
+		Text:        "看看这张图\n\n附件：\nC:\\Users\\26422\\.collie\\uploads\\shot.png",
+		FileMachine: "wlc",
+	}, 200)
+	// 2. Local Hub file_machine ("local") normalizes to "hub" without bleeding into dispatch override.
+	f.post(t, "say", chatRequest{
+		Text:        "本地截图\n\n附件：\n/root/.collie/uploads/shot.png",
+		FileMachine: "local",
+	}, 200)
+	// 3. Independent file_machine vs dispatch machine override.
+	f.post(t, "say", chatRequest{
+		Text:        "在 Hub 处理 Win 的图\n\n附件：\nC:\\Users\\26422\\.collie\\uploads\\shot2.png",
+		Machine:     "hub",
+		FileMachine: "wlc",
+		Override:    true,
+	}, 200)
+	// 4. Empty file_machine leaves Entry.Machine empty.
+	f.post(t, "say", chatRequest{
+		Text: "纯文本或混传多机",
+	}, 200)
+
+	st, err := loadState(f.sp.db, f.hub.home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Entries) != 4 || len(st.Triggers) != 4 {
+		t.Fatalf("expected 4 entries and 4 triggers, got %d/%d", len(st.Entries), len(st.Triggers))
+	}
+	wantMachines := []string{"wlc", "hub", "wlc", ""}
+	for i, want := range wantMachines {
+		if got := st.Entries[i].Machine; got != want {
+			t.Errorf("entry[%d].Machine = %q, want %q", i, got, want)
+		}
+	}
+	if strings.Contains(st.Triggers[0].Text, "--machine wlc") {
+		t.Errorf("file_machine leaked into dispatch override hint: %q", st.Triggers[0].Text)
+	}
+	if strings.Contains(st.Triggers[1].Text, "--machine hub") {
+		t.Errorf("local file_machine leaked into dispatch override hint: %q", st.Triggers[1].Text)
+	}
+	if !strings.Contains(st.Triggers[2].Text, "--machine hub") {
+		t.Errorf("expected explicit dispatch override --machine hub in trigger[2], got %q", st.Triggers[2].Text)
+	}
+}

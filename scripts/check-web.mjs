@@ -4362,4 +4362,275 @@ async function runCodeBlockFoldTests() {
 
 await runCodeBlockFoldTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold).");
+// 16. Role models multi-machine union + __custom input, and main-chat file_machine + inferMachineByPath + .needs-machine fallback.
+async function runRoleUnionAndImageMachineTests() {
+  const probedUrls = [];
+  const fileUrls = [];
+  const sayBodies = [];
+  let promptReply = "custom-model-x";
+  const testMachines = [
+    { id: "", name: "Hub", os: "linux/amd64", home: "/root", local: true, online: true, agents: ["codex"] },
+    { id: "wlc", name: "Win", os: "windows/amd64", home: "C:\\Users\\26422", local: false, online: true, agents: ["codex", "agy"] },
+  ];
+  const makeSelect = (name, val = "") => {
+    const opts = [];
+    const sel = {
+      name,
+      value: val,
+      dataset: val ? { value: val } : {},
+      disabled: false,
+      _html: "",
+      options: opts,
+      get innerHTML() { return this._html; },
+      set innerHTML(h) {
+        this._html = String(h || "");
+        opts.length = 0;
+        const re = /<option\b([^>]*)>([\s\S]*?)<\/option>/gi;
+        let m;
+        while ((m = re.exec(this._html)) !== null) {
+          const attrs = m[1] || "";
+          const vmMatch = attrs.match(/\bvalue="([^"]*)"/i);
+          const subMatch = attrs.match(/\bdata-sub="([^"]*)"/i);
+          opts.push({ value: vmMatch ? vmMatch[1] : "", sub: subMatch ? subMatch[1] : "", text: m[2] || "", selected: /\bselected\b/i.test(attrs) });
+        }
+      },
+      add(opt, idx) {
+        const item = { value: opt.value, text: opt.text, selected: !!opt.selected, sub: "" };
+        if (typeof idx === "number" && idx >= 0 && idx <= opts.length) opts.splice(idx, 0, item);
+        else opts.push(item);
+        if (opt.selected) this.value = opt.value;
+      },
+      addEventListener() {},
+      removeEventListener() {},
+      after() {},
+      selectedOptions: [],
+      setAttribute() {},
+      removeAttribute() {},
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      closest: () => null,
+      parentElement: { querySelector: () => null, append() {} },
+    };
+    return sel;
+  };
+  const makeEl = (id = "") => {
+    const cls = new Set();
+    const attrs = {};
+    const el = {
+      id, hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false,
+      dataset: {}, style: { setProperty() {} },
+      classList: {
+        add(c) { cls.add(c); },
+        remove(c) { cls.delete(c); },
+        toggle(c, f) { if (f === undefined) cls.has(c) ? cls.delete(c) : cls.add(c); else f ? cls.add(c) : cls.delete(c); },
+        contains(c) { return cls.has(c); },
+      },
+      children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 0, clientHeight: 600, offsetWidth: 260,
+      selectedOptions: [],
+      addEventListener() {}, removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return attrs[k]; },
+      removeAttribute(k) { delete attrs[k]; },
+      focus() {}, select() {}, click() {}, scrollTo() {},
+      getBoundingClientRect() { return { left: 0, top: 0, right: 900, bottom: 40, width: 80, height: 32 }; },
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      closest: () => null,
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+    };
+    el.parentElement = el;
+    el.parentNode = el;
+    return el;
+  };
+  const els = new Map();
+  const getEl = (s) => { if (!els.has(s)) els.set(s, makeEl(s)); return els.get(s); };
+  const ctx = {
+    console,
+    setTimeout: (fn) => { Promise.resolve().then(fn); return 1; },
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    cancelAnimationFrame() {},
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
+    Option: class { constructor(text, value, defSel, sel) { this.text = text; this.value = value; this.defaultSelected = defSel; this.selected = sel; } },
+    prompt: () => promptReply,
+    innerWidth: 1280, innerHeight: 800, isSecureContext: true,
+    navigator: { platform: "Linux", clipboard: { writeText: async () => {} } },
+    localStorage: { getItem: () => null, setItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    location: { href: "https://hub.example/#/collie", origin: "https://hub.example", pathname: "/", search: "", hash: "#/collie", hostname: "hub.example", protocol: "https:", replace() {}, reload() {} },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    MutationObserver: class { observe() {} },
+    EventSource: class { static OPEN = 1; constructor() { this.readyState = 1; } addEventListener() {} close() {} },
+    Event: class { constructor(t) { this.type = t; } },
+    dispatchEvent() {}, addEventListener() {},
+    document: {
+      hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null,
+      hasFocus: () => true,
+      getElementById: (id) => getEl("#" + id),
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      createElement: (t) => makeEl(t),
+      addEventListener() {},
+    },
+    fetch: async (u, opts = {}) => {
+      const urlStr = String(u);
+      if (urlStr.includes("/api/models")) {
+        probedUrls.push(urlStr);
+        const q = new URL(urlStr, "https://hub.example").searchParams;
+        const m = q.get("machine") || "";
+        if (m === "wlc") {
+          return {
+            ok: true, status: 200, headers: { get: () => "" },
+            json: async () => ({
+              kind: "codex", default: "gpt-6.3-codex", default_effort: "high",
+              models: [
+                { id: "gpt-6.3-codex", label: "GPT-6.3 Codex", efforts: ["medium", "high"] },
+                { id: "gpt-6.3-astra", label: "GPT-6.3 Astra", efforts: ["high", "xhigh"] },
+              ],
+            }),
+          };
+        }
+        return {
+          ok: true, status: 200, headers: { get: () => "" },
+          json: async () => ({
+            kind: "codex", default: "gpt-6.3-codex", default_effort: "medium",
+            models: [
+              { id: "gpt-6.3-codex", label: "GPT-6.3 Codex", efforts: ["low", "medium"] },
+            ],
+          }),
+        };
+      }
+      if (urlStr.includes("/api/file")) {
+        fileUrls.push(urlStr);
+        const q = new URL(urlStr, "https://hub.example").searchParams;
+        if (q.get("meta") === "1") {
+          return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ kind: "image", size: 4, version: "v1", path: q.get("path") }) };
+        }
+        return { ok: true, status: 200, headers: { get: () => "image" }, blob: async () => new Blob([new Uint8Array([1, 2, 3, 4])]) };
+      }
+      if (urlStr.includes("/api/super/say")) {
+        sayBodies.push(JSON.parse(opts.body || "{}"));
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ entry: "e_new", trigger: "t_new" }) };
+      }
+      if (urlStr.includes("/api/state")) return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ agents: [], machines: testMachines, workspaces: [], projects: [] }) };
+      if (urlStr.includes("/api/super")) return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ router: {}, entries: [], workers: [], roles: [], pending: [] }) };
+      return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true }) };
+    },
+  };
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+  ctx.URL = Object.assign(URL, { createObjectURL: () => "blob:mock-thumb", revokeObjectURL() {} });
+  const instrumented = withFixture(
+    appJS,
+    "state, fillRoleModels, roleAutoProbeTargets, mergeRoleModelInfos, resolveUploadedFileMachine, inferMachineByPath, loadThumb, sendSuper, pendingSays"
+  );
+  vm.runInNewContext(instrumented, ctx);
+  await new Promise((r) => setTimeout(r, 0));
+
+  const fx = ctx.window.fixture;
+  probedUrls.length = 0;
+
+  // A. Role models: auto machine ("") aggregates Hub + Win union, merges efforts, annotates Win-only model, adds __custom.
+  const noticeEl = makeEl("notice");
+  const form = {
+    role_kind: makeSelect("role_kind", "codex"),
+    role_machine: makeSelect("role_machine", ""),
+    role_model: makeSelect("role_model", ""),
+    role_effort: makeSelect("role_effort", ""),
+    querySelector: (s) => (s === "[data-role-probe]" ? noticeEl : null),
+  };
+  await fx.fillRoleModels(form);
+  assert(probedUrls.some((u) => !u.includes("machine=")), "Expected auto role model probe to query Hub");
+  assert(probedUrls.some((u) => u.includes("machine=wlc")), "Expected auto role model probe to query Win (wlc)");
+  const optCodex = form.role_model.options.find((o) => o.value === "gpt-6.3-codex");
+  const optAstra = form.role_model.options.find((o) => o.value === "gpt-6.3-astra");
+  const optCustom = form.role_model.options.find((o) => o.value === "__custom");
+  assert(optCodex && !optCodex.sub.includes("仅"), "Shared model should not show single-machine tag");
+  assert(optAstra && optAstra.sub.includes("仅 Win"), "Win-only model gpt-6.3-astra must be visible with '仅 Win' subtitle");
+  assert(optCustom, "Role model dropdown must include '__custom' (其他…) option");
+  // Merged efforts for gpt-6.3-codex should include low, medium, high
+  form.role_model.value = "gpt-6.3-codex";
+  form.role_model.onchange();
+  const codexEffVals = form.role_effort.options.map((o) => o.value).filter(Boolean);
+  assert.deepEqual(codexEffVals, ["low", "medium", "high"], "Expected merged deduplicated efforts across Hub and Win");
+
+  // Trigger __custom prompt input
+  promptReply = "my-custom-codex";
+  form.role_model.value = "__custom";
+  form.role_model.onchange();
+  assert.equal(form.role_model.value, "my-custom-codex", "Selecting __custom should add and select user-entered model");
+  assert(form.role_model.options.some((o) => o.value === "my-custom-codex"), "Custom model option should be added to select");
+
+  // Specific machine ("hub") only probes Hub and excludes Win-only gpt-6.3-astra
+  probedUrls.length = 0;
+  form.role_machine.value = "hub";
+  form.role_model.dataset.value = "";
+  form.role_model.value = "";
+  await fx.fillRoleModels(form);
+  assert(!form.role_model.options.some((o) => o.value === "gpt-6.3-astra"), "Explicit Hub machine must not include Win-only model");
+
+  // B. resolveUploadedFileMachine normalization & multi-machine guard
+  assert.equal(fx.resolveUploadedFileMachine([]), "");
+  assert.equal(fx.resolveUploadedFileMachine([{ machine: "" }]), "hub");
+  assert.equal(fx.resolveUploadedFileMachine([{ machine: "local" }]), "hub");
+  assert.equal(fx.resolveUploadedFileMachine([{ machine: "wlc" }, { machine: "wlc" }]), "wlc");
+  assert.equal(fx.resolveUploadedFileMachine([{ machine: "" }, { machine: "wlc" }]), "", "Mixed upload machines must not mis-assign a single machine");
+
+  // C. sendSuper sends file_machine independently of dispatch machine override and sets optimistic mine.machine
+  await fx.sendSuper("看图\n\n附件：\nC:\\Users\\26422\\.collie\\uploads\\a.png", null, null, "", "wlc");
+  assert.equal(sayBodies.length, 1);
+  assert.equal(sayBodies[0].file_machine, "wlc", "Expected independent file_machine in /api/super/say body");
+  assert.equal(sayBodies[0].machine, "", "file_machine must not populate dispatch override field machine");
+
+  // D. inferMachineByPath deterministic rules (m.home prefix, Windows drive, POSIX) & boundary checks
+  assert.equal(fx.inferMachineByPath("C:\\Users\\26422\\.collie\\uploads\\20261216\\c25c67-图片.png"), "wlc");
+  assert.equal(fx.inferMachineByPath("c:/users/26422/.collie/uploads/shot.png"), "wlc");
+  assert.equal(fx.inferMachineByPath("D:\\work\\pic.png"), "wlc");
+  assert.equal(fx.inferMachineByPath("/root/.collie/uploads/shot.png"), "", "Hub local path must infer '' (not 'hub') for /api/file");
+  assert.equal(fx.inferMachineByPath("/tmp/shot.png"), "", "Unique POSIX machine must infer '' for Hub");
+  assert.equal(fx.inferMachineByPath("~/uploads/ambiguous.png"), undefined, "Ambiguous tilde path across multi-machine must return undefined");
+
+  // Multi-Windows boundary test: C:\Users\264220 must not match C:\Users\26422
+  testMachines.splice(0, testMachines.length,
+    { id: "", name: "Hub", os: "linux/amd64", home: "/root", local: true, online: true },
+    { id: "wlc", name: "Win1", os: "windows/amd64", home: "C:\\Users\\26422", local: false, online: true },
+    { id: "win2", name: "Win2", os: "windows/amd64", home: "C:\\Users\\alice", local: false, online: true },
+  );
+  assert.equal(fx.inferMachineByPath("C:\\Users\\26422\\a.png"), "wlc");
+  assert.equal(fx.inferMachineByPath("C:\\Users\\264220\\a.png"), undefined, "Directory boundary check must reject partial home prefix");
+  assert.equal(fx.inferMachineByPath("D:\\shared\\a.png"), undefined, "Multiple Windows machines must not guess by drive letter");
+
+  // E. loadThumb: historical Windows path loads directly; ambiguous multi-machine path adds .needs-machine without probing /api/file
+  testMachines.splice(0, testMachines.length,
+    { id: "", name: "Hub", os: "linux/amd64", home: "/root", local: true, online: true },
+    { id: "wlc", name: "Win", os: "windows/amd64", home: "C:\\Users\\26422", local: false, online: true },
+  );
+  fileUrls.length = 0;
+  const winBtn = makeEl("thumb-win");
+  winBtn.dataset.img = "C:\\Users\\26422\\.collie\\uploads\\20261216\\c25c67-图片.png";
+  const winImg = { parentElement: winBtn, isConnected: true, alt: "", src: "", closest: (s) => (s === "#super-thread" ? {} : null) };
+  await fx.loadThumb(winImg);
+  assert(!winBtn.classList.contains("needs-machine"), "Inferred Win historical image must not show needs-machine");
+  assert(fileUrls.some((u) => u.includes("machine=wlc") && u.includes("meta=1")), "Inferred Win historical image must fetch /api/file with machine=wlc");
+  assert.equal(winImg.src, "blob:mock-thumb", "Inferred Win historical image must render thumbnail");
+
+  fileUrls.length = 0;
+  const ambBtn = makeEl("thumb-amb");
+  ambBtn.dataset.img = "~/uploads/ambiguous.png";
+  const ambImg = { parentElement: ambBtn, isConnected: true, alt: "", src: "", closest: (s) => (s === "#super-thread" ? {} : null) };
+  await fx.loadThumb(ambImg);
+  assert(ambBtn.classList.contains("needs-machine"), "Ambiguous multi-machine image must add .needs-machine");
+  assert.equal(ambBtn.getAttribute("aria-label"), "点击选择电脑查看");
+  assert.equal(fileUrls.length, 0, "Ambiguous multi-machine image must not probe /api/file");
+
+  const css02 = fs.readFileSync("web/css/02-panels-overlays.css", "utf8");
+  assert(css02.includes(":not(.needs-machine)"), "Expected thumb loading animation to stop when .needs-machine is set");
+  assert(css02.includes(".thumb.needs-machine::after") && css02.includes("点击选择电脑查看"), "Expected Alpine Slate .thumb.needs-machine fallback CSS");
+}
+
+await runRoleUnionAndImageMachineTests();
+
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback).");

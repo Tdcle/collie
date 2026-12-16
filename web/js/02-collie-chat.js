@@ -2221,12 +2221,13 @@
   $("#super-thread")?.parentElement?.addEventListener("scroll", () => { if (pendingSelQuote) hideSelectionQuote(); }, { passive: true });
   document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && pendingSelQuote) hideSelectionQuote(); });
 
-  async function sendSuper(text, re, ov, decision = "") {
+  async function sendSuper(text, re, ov, decision = "", fileMachine = "") {
     const sendMachine = ov?.machine || "";
     const sendKind = ov?.kind || "";
     const sendModel = sendKind ? (ov?.model || "") : "";
     const sendEffort = sendKind ? (ov?.effort || "") : "";
     const hasOverride = Boolean(sendMachine || sendKind || sendModel || sendEffort);
+    const normFileMachine = String(fileMachine || "").trim();
     const clientID = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
     const excerptText = re?.excerpt ? cleanSelectionQuoteText(re.text || "") : "";
     const normRe = re?.entry ? {
@@ -2239,8 +2240,12 @@
       client_id: clientID, text, re: normRe?.entry || "",
       ...(normRe?.excerpt && normRe.text ? { quote_text: normRe.text } : {}),
       machine: sendMachine, kind: sendKind, model: sendModel, effort: sendEffort, override: hasOverride,
+      ...(normFileMachine ? { file_machine: normFileMachine } : {}),
     };
-    const mine = { id: "", role: "user", text, at: new Date().toISOString(), re: normRe, body, decision };
+    const mine = {
+      id: "", role: "user", text, at: new Date().toISOString(), re: normRe, body, decision,
+      ...(normFileMachine ? { machine: normFileMachine } : {}),
+    };
     pendingSays.push(mine);
     await postSay(mine);
     // Each picker change creates a new target. Only consume the submitted one.
@@ -2731,8 +2736,8 @@
     if (roleMentionState.open && !e.target?.closest?.("#super-composer")) closeRoleMention();
   });
 
-  bindComposer($("#super-composer"), $("#super-input"), async (text, draft) => {
-    const receipt = sendSuper(text, draft.re, draft.override);
+  bindComposer($("#super-composer"), $("#super-input"), async (text, draft, meta = {}) => {
+    const receipt = sendSuper(text, draft.re, draft.override, "", meta?.fileMachine || "");
     // postSay has written the outbox synchronously. Reload can retry by ID.
     if (!storageWarned && draftUntouched(draft)) {
       try { sessionStorage.removeItem(SUPER_DRAFT_KEY); } catch { storageWarning(); }

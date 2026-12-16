@@ -281,6 +281,15 @@
     });
     form._drawFiles = draw;
   }
+  function resolveUploadedFileMachine(files) {
+    if (!Array.isArray(files) || !files.length) return "";
+    const norm = (m) => {
+      const v = String(m ?? "").trim();
+      return (!v || v === "local" || v === "hub") ? "hub" : v;
+    };
+    const machines = new Set(files.map((f) => norm(f.machine)));
+    return machines.size === 1 ? [...machines][0] : "";
+  }
   async function withFiles(files, links, text, desiredM) {
     let out = text.trim();
     if (links.length) {
@@ -596,8 +605,9 @@
       if (preparing) preparing.hidden = false;
       try {
         const text = await withFiles(files, links, rawDraft, desiredM);
+        const fileMachine = resolveUploadedFileMachine(files);
         if (preparing) preparing.hidden = true;
-        await send(text, draft);
+        await send(text, draft, { fileMachine });
         for (const f of files) if (f.thumb) URL.revokeObjectURL(f.thumb);
         if (form._abortRequested && form.id === "x-composer" && extCur && !extCur.startsWith("h:")) {
           api(`/api/external/${encodeURIComponent(extCur)}/interrupt`, { body: {} }).catch(() => {});

@@ -9,19 +9,21 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 )
 
 type chatRequest struct {
-	ProjectID string `json:"project_id"`
-	ClientID  string `json:"client_id"`
-	Text      string `json:"text"`
-	Machine   string `json:"machine"`  // one-off dispatch computer override; "" = auto
-	Kind      string `json:"kind"`     // one-off dispatch agent override; "" = auto
-	Model     string `json:"model"`    // one-off dispatch model override; "" = auto
-	Effort    string `json:"effort"`   // one-off dispatch effort override; "" = auto
-	Override  bool   `json:"override"` // true when selected via one-off composer bar
-	Re        string `json:"re"`       // original chat entry ID
-	QuoteText string `json:"quote_text"`
+	ProjectID   string `json:"project_id"`
+	ClientID    string `json:"client_id"`
+	Text        string `json:"text"`
+	Machine     string `json:"machine"`                // one-off dispatch computer override; "" = auto
+	FileMachine string `json:"file_machine,omitempty"` // machine holding uploaded attachments ("hub" or remote machine ID)
+	Kind        string `json:"kind"`                   // one-off dispatch agent override; "" = auto
+	Model       string `json:"model"`                  // one-off dispatch model override; "" = auto
+	Effort      string `json:"effort"`                 // one-off dispatch effort override; "" = auto
+	Override    bool   `json:"override"`               // true when selected via one-off composer bar
+	Re          string `json:"re"`                     // original chat entry ID
+	QuoteText   string `json:"quote_text"`
 }
 
 var errChatConflict = errors.New("发送标识已用于其他消息")
@@ -91,6 +93,12 @@ func (sp *Super) commitChatLocked(b chatRequest, re *Quote, text string, project
 	}
 	e := draft.addEntryReLocked("user", mainThread, b.Text, "", "", re)
 	e.ProjectID, e.ClientID = b.ProjectID, b.ClientID
+	if fm := strings.TrimSpace(b.FileMachine); fm != "" {
+		if fm == "local" {
+			fm = "hub"
+		}
+		e.Machine = fm
+	}
 	decisions := draft.resolvePendingOnUserMessageLocked(e)
 	for _, id := range decisions {
 		draft.markEntryDirtyLocked(id)

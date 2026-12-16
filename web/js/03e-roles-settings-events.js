@@ -69,13 +69,79 @@
     }
     return opts;
   }
-  function roleApiMachine(machineVal, kindVal) {
-    const m = String(machineVal || "").trim();
-    if (m === "hub") return "";
-    if (m) return m;
-    const ms = runnableMachines();
-    const kShort = kindVal === "antigravity" ? "agy" : kindVal;
-    return ms.find((x) => !x.agents || x.agents.includes(kShort))?.id || ms[0]?.id || "";
+  function roleProbeMachineLabel(m) {
+    if (!m) return "Hub";
+    if (m.local) return m.name && m.name !== "本机" ? m.name : "Hub";
+    return m.name || (m.id === "wlc" ? "Win" : m.id) || "Hub";
+  }
+  function roleAutoProbeTargets(kindShort) {
+    const seen = new Set();
+    const targets = [];
+    for (const m of runnableMachines()) {
+      if (!m || m.online === false) continue;
+      if (Array.isArray(m.agents) && !m.agents.includes(kindShort)) continue;
+      const id = m.local ? "" : (m.id || "");
+      if (seen.has(id)) continue;
+      seen.add(id);
+      targets.push({ id, label: roleProbeMachineLabel(m), machine: m });
+    }
+    if (!targets.length) {
+      const localM = (state.machines || []).find((m) => m && m.local && !m.hub) || null;
+      targets.push({ id: "", label: roleProbeMachineLabel(localM), machine: localM });
+    }
+    return targets;
+  }
+  function mergeRoleModelInfos(entries) {
+    const models = [];
+    const byId = new Map();
+    const aliases = new Map();
+    let defModel = "";
+    let defEffort = "";
+    const defEfforts = [];
+    for (const { target, info } of entries) {
+      if (!info) continue;
+      if (!defModel && info.default) defModel = info.default;
+      if (!defEffort && info.default_effort) defEffort = info.default_effort;
+      if (Array.isArray(info.default_efforts)) {
+        for (const e of info.default_efforts) {
+          if (e && !defEfforts.includes(e)) defEfforts.push(e);
+        }
+      }
+      if (info.aliases instanceof Map) {
+        for (const [k, v] of info.aliases) {
+          if (!aliases.has(k)) aliases.set(k, v);
+        }
+      }
+      for (const m of (info.models || [])) {
+        if (!m || !m.id) continue;
+        const existing = byId.get(m.id);
+        if (existing) {
+          if (Array.isArray(m.efforts)) {
+            for (const e of m.efforts) {
+              if (e && !existing.efforts.includes(e)) existing.efforts.push(e);
+            }
+          }
+          if ((!existing.label || existing.label === existing.id) && m.label && m.label !== m.id) existing.label = m.label;
+          if (!existing.note && m.note) existing.note = m.note;
+          if (target?.label && !existing._machines.includes(target.label)) existing._machines.push(target.label);
+        } else {
+          const item = {
+            ...m,
+            efforts: Array.isArray(m.efforts) ? [...new Set(m.efforts.filter(Boolean))] : [],
+            _machines: target?.label ? [target.label] : [],
+          };
+          byId.set(m.id, item);
+          models.push(item);
+        }
+      }
+    }
+    return {
+      models,
+      default: defModel,
+      default_effort: defEffort,
+      ...(defEfforts.length ? { default_efforts: defEfforts } : {}),
+      ...(aliases.size ? { aliases } : {}),
+    };
   }
   async function fillRoleModels(form) {
     if (!form) return;
@@ -86,33 +152,64 @@
     if (!kindSel || !modelSel || !effSel) return;
     enhance(modelSel); enhance(effSel);
     const kShort = engineKey(kindSel.value);
-    const apiMachine = roleApiMachine(machineSel ? machineSel.value : "", kShort);
+    const machineVal = String(machineSel ? machineSel.value : "").trim();
+    const isAutoMachine = machineVal === "";
+    const apiMachine = machineVal === "hub" ? "" : machineVal;
     const savedModel = modelSel.dataset.value ?? modelSel.value;
     const savedEffort = effSel.dataset.value ?? effSel.value;
     const seq = modelSel._loadSeq = (modelSel._loadSeq || 0) + 1;
     modelSel.innerHTML = `<option value="">读取中…</option>`;
     syncPick(modelSel);
-    const info = await modelsFor(kShort, apiMachine);
-    if (seq !== modelSel._loadSeq) return;
+    let info;
+    let probeTargets = [];
+    if (isAutoMachine) {
+      probeTargets = roleAutoProbeTargets(kShort);
+      const probed = await Promise.all(probeTargets.map(async (target) => ({
+        target,
+        info: await modelsFor(kShort, target.id).catch(() => ({ models: [], efforts: [] })),
+      })));
+      if (seq !== modelSel._loadSeq) return;
+      info = mergeRoleModelInfos(probed);
+    } else {
+      info = await modelsFor(kShort, apiMachine);
+      if (seq !== modelSel._loadSeq) return;
+    }
     const { model: want, effort: wantEff } = modelChoice(info, savedModel, savedEffort);
     effSel.dataset.value = wantEff || savedEffort || "";
     const notice = $('[data-role-probe]', form);
-    const target = (state.machines || []).find(m => apiMachine ? m.id === apiMachine : m.local);
+    const target = isAutoMachine ? probeTargets[0]?.machine : (state.machines || []).find(m => apiMachine ? m.id === apiMachine : m.local);
     const known = (info.models || []).length > 0;
     const missing = known && want && !info.models.some(m => m.id === want);
     if (notice) {
-      notice.textContent = machineSel?.value && !target ? "指定机器不可用，保留原选择，请手动核对。"
-        : target?.online === false ? "指定机器离线，保留原选择，派发前请检查连接。"
-        : target?.agents && !target.agents.includes(kShort) ? "当前机器未提供该引擎，保留原选择，请手动核对。"
-        : !known ? "暂未取得模型能力，保留原选择。"
-        : missing || (savedEffort && !wantEff) ? "当前机器未确认支持所选模型或强度，请手动核对。"
-        : machineSel?.value ? "按指定机器和引擎派发。" : "候选模型来自 " + (target?.name || "Hub") + "，派发时以项目所在机器为准。";
+      if (isAutoMachine) {
+        const probeNames = probeTargets.map((t) => t.label).filter(Boolean);
+        notice.textContent = !known ? "暂未取得模型能力，保留原选择。"
+          : missing || (savedEffort && !wantEff) ? "当前在线机器未确认支持所选模型或强度，请手动核对。"
+          : probeTargets.length > 1
+            ? `候选模型已汇总 ${probeNames.join(" / ")}，派发时以项目所在机器为准。`
+            : `候选模型来自 ${probeNames[0] || "Hub"}，派发时以项目所在机器为准。`;
+      } else {
+        notice.textContent = !target ? "指定机器不可用，保留原选择，请手动核对。"
+          : target?.online === false ? "指定机器离线，保留原选择，派发前请检查连接。"
+          : target?.agents && !target.agents.includes(kShort) ? "当前机器未提供该引擎，保留原选择，请手动核对。"
+          : !known ? "暂未取得模型能力，保留原选择。"
+          : missing || (savedEffort && !wantEff) ? "当前机器未确认支持所选模型或强度，请手动核对。"
+          : "按指定机器和引擎派发。";
+      }
     }
     const list = [...(info.models || [])];
     if (want && !list.some((m) => m.id === want)) list.unshift({ id: want });
-    const sub = (m) => [m.label && m.label !== m.id ? m.id : "", m.note && m.note !== m.id && !(m.label && m.note.startsWith(m.label)) ? m.note : ""].filter(Boolean).join(" · ");
+    const availSub = (m) => (isAutoMachine && probeTargets.length > 1 && Array.isArray(m._machines) && m._machines.length > 0 && m._machines.length < probeTargets.length)
+      ? "仅 " + m._machines.join(" / ")
+      : "";
+    const sub = (m) => [
+      m.label && m.label !== m.id ? m.id : "",
+      availSub(m),
+      m.note && m.note !== m.id && !(m.label && m.note.startsWith(m.label)) ? m.note : "",
+    ].filter(Boolean).join(" · ");
     modelSel.innerHTML = `<option value="" data-sub="${esc(info.default ? "默认 " + info.default : "继承引擎默认设置")}">继承默认${info.default ? "（" + esc(info.default.split("/").pop()) + "）" : ""}</option>`
-      + list.map((m) => `<option value="${esc(m.id)}" data-sub="${esc(sub(m))}" ${m.id === want ? "selected" : ""}>${esc(m.label || m.id)}</option>`).join("");
+      + list.map((m) => `<option value="${esc(m.id)}" data-sub="${esc(sub(m))}" ${m.id === want ? "selected" : ""}>${esc(m.label || m.id)}</option>`).join("")
+      + `<option value="__custom" data-sub="输入列表里没有的模型名">其他…</option>`;
     modelSel.value = want || "";
     delete modelSel.dataset.value;
     const fillEffort = () => {
@@ -130,7 +227,19 @@
     fillEffort();
     syncPick(modelSel);
     modelSel.onchange = () => {
-      if (roleEditor) roleEditor.draft.model = modelSel.value;
+      if (modelSel.value === "__custom") {
+        const prev = roleEditor?.draft?.model || "";
+        const v = (prompt("模型名（照 agent 的 --model 参数写）", prev) || "").trim();
+        if (v) {
+          if (![...(modelSel.options || [])].some((o) => o.value === v)) {
+            modelSel.add(new Option(v, v, true, true), 1);
+          }
+          modelSel.value = v;
+        } else {
+          modelSel.value = [...(modelSel.options || [])].some((o) => o.value === prev) ? prev : "";
+        }
+      }
+      if (roleEditor) roleEditor.draft.model = modelSel.value === "__custom" ? "" : modelSel.value;
       fillEffort();
       if (roleEditor) roleEditor.draft.effort = effSel.value;
       syncPick(modelSel);
@@ -470,7 +579,7 @@
           note: String(noteEl?.value || "").trim(),
           machine: String(machineEl?.value || "").trim(),
           kind: String(kindEl?.value || "codex").trim(),
-          model: String(modelEl?.value || "").trim(),
+          model: String(modelEl?.value === "__custom" ? "" : (modelEl?.value || "")).trim(),
           effort: String(effortEl?.value || "").trim(),
         };
         roleEditor.draft = { ...nextRole };
