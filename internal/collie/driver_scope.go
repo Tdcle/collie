@@ -302,7 +302,7 @@ func (s *Server) backfillACPModels(machineID string, models []ModelOpt, defaultM
 		key := firstNonEmpty(machineID, "hub") + "\x00agy"
 		s.cacheMachineModels(key, info)
 		if machineID == "" || machineID == "hub" || (s.fleet != nil && func() bool { m, e := s.fleet.machine(machineID); return e == nil && m.Local }()) {
-			cacheLiveACPModelOpts(s.home, models, defaultModel)
+			cacheLiveACPModelOpts(s.home, models, defaultModel, "")
 		}
 	}
 }

@@ -85,6 +85,24 @@ func (s *acpSession) hasConfigOption(category string) bool {
 	return false
 }
 
+func (s *acpSession) currentConfigValue(category string) string {
+	if s == nil {
+		return ""
+	}
+	for _, c := range s.ConfigOptions {
+		if c.Category != category && c.ID != category {
+			continue
+		}
+		var v string
+		if json.Unmarshal(c.CurrentValue, &v) == nil {
+			if v = strings.TrimSpace(v); v != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
 func (s *acpSession) hasAvailableModel(id string) bool {
 	for _, m := range s.Models.AvailableModels {
 		if m.ModelID == id {

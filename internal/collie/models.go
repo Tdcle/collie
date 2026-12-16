@@ -82,14 +82,30 @@ func withBypass(args []string, kind string) []string {
 
 func strconvQuote(s string) string { b, _ := json.Marshal(s); return string(b) }
 
+const (
+	modelCacheTTL           = 10 * time.Minute
+	modelCacheRetryCooldown = 60 * time.Second
+	modelCacheMaxStale      = time.Hour
+	agyModelProbeTimeout    = 25 * time.Second
+	defaultModelProbeTimeout = 10 * time.Second
+)
+
 var modelCache = struct {
 	sync.Mutex
 	m map[string]modelMark
 }{m: map[string]modelMark{}}
 
 type modelMark struct {
-	at   time.Time
-	info *ModelInfo
+	at      time.Time
+	expires time.Time
+	info    *ModelInfo
+}
+
+func (m modelMark) expired(now time.Time) bool {
+	if !m.expires.IsZero() {
+		return !now.Before(m.expires)
+	}
+	return now.Sub(m.at) > modelCacheTTL
 }
 
 func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
@@ -109,16 +125,69 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, info)
 }
+
+// liveAgyModels returns model info from an active local agy ACP session when
+// available, avoiding a slow `agy models` subprocess probe.
+func (s *Server) liveAgyModels() (models []ModelOpt, defaultModel, defaultEffort string) {
+	if s == nil || s.engines == nil {
+		return nil, "", ""
+	}
+	s.engines.mu.Lock()
+	handles := make([]*EngineHandle, 0, len(s.engines.active))
+	for _, h := range s.engines.active {
+		if h != nil {
+			handles = append(handles, h)
+		}
+	}
+	s.engines.mu.Unlock()
+	for _, h := range handles {
+		d, ok := h.driver.(*AgyAcpDriver)
+		if !ok || d == nil {
+			continue
+		}
+		d.mu.Lock()
+		closed := d.closed || d.closing
+		avail := d.availableModels
+		run := d.run
+		d.mu.Unlock()
+		if closed || len(avail) == 0 {
+			continue
+		}
+		cp := make([]ModelOpt, len(avail))
+		copy(cp, avail)
+		return cp, run.Model, run.ReasoningEffort
+	}
+	return nil, "", ""
+}
+
 func (s *Server) probeModels(parent context.Context, kind string, refresh bool) *ModelInfo {
 	scope := s.scopeFor(kind)
 	key := scope.key(s.home)
+	now := time.Now()
 	modelCache.Lock()
-	mk := modelCache.m[key]
+	prev := modelCache.m[key]
 	modelCache.Unlock()
-	if scope.Account == "" || mk.info == nil || time.Since(mk.at) > 10*time.Minute || refresh {
-		ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	if scope.Account != "" && prev.info != nil && !prev.expired(now) && !refresh {
+		return prev.info
+	}
+
+	info := &ModelInfo{Kind: kind, Efforts: []string{}}
+	reusedLive := false
+	if kind == "agy" && !refresh {
+		if models, defModel, defEffort := s.liveAgyModels(); len(models) > 0 {
+			info.Models = models
+			info.Default = defModel
+			info.DefaultEffort = defEffort
+			reusedLive = true
+		}
+	}
+	if !reusedLive {
+		timeout := defaultModelProbeTimeout
+		if kind == "agy" {
+			timeout = agyModelProbeTimeout
+		}
+		ctx, cancel := context.WithTimeout(parent, timeout)
 		defer cancel()
-		info := &ModelInfo{Kind: kind, Efforts: []string{}}
 		switch kind {
 		case "claude":
 			s.claudeModels(ctx, info)
@@ -127,23 +196,43 @@ func (s *Server) probeModels(parent context.Context, kind string, refresh bool) 
 		case "agy":
 			s.agyModels(ctx, info)
 		}
-		if info.Models == nil {
-			info.Models = []ModelOpt{}
-		}
-		info.Scope = &scope
-		info.ProbedAt = time.Now().UnixMilli()
-		mk = modelMark{at: time.Now(), info: info}
-		modelCache.Lock()
-		for k, v := range modelCache.m {
-			if time.Since(v.at) > 10*time.Minute {
-				delete(modelCache.m, k)
+		if kind == "agy" && len(info.Models) == 0 {
+			if models, defModel, defEffort := s.liveAgyModels(); len(models) > 0 {
+				info.Models = models
+				info.Default = defModel
+				info.DefaultEffort = defEffort
 			}
 		}
-		if scope.Account != "" && len(info.Models) > 0 {
-			modelCache.m[key] = mk
-		}
-		modelCache.Unlock()
 	}
+	if info.Models == nil {
+		info.Models = []ModelOpt{}
+	}
+	now = time.Now()
+	info.Scope = &scope
+	info.ProbedAt = now.UnixMilli()
+
+	// Fallback to the previous non-empty cached catalog if the live probe failed
+	// or returned empty, with a short retry cooldown to avoid hammering `agy models`.
+	if len(info.Models) == 0 && prev.info != nil && len(prev.info.Models) > 0 {
+		if scope.Account != "" {
+			modelCache.Lock()
+			modelCache.m[key] = modelMark{at: now, expires: now.Add(modelCacheRetryCooldown), info: prev.info}
+			modelCache.Unlock()
+		}
+		return prev.info
+	}
+
+	mk := modelMark{at: now, expires: now.Add(modelCacheTTL), info: info}
+	modelCache.Lock()
+	for k, v := range modelCache.m {
+		if k != key && v.expired(now) && now.Sub(v.at) > modelCacheMaxStale {
+			delete(modelCache.m, k)
+		}
+	}
+	if scope.Account != "" && len(info.Models) > 0 {
+		modelCache.m[key] = mk
+	}
+	modelCache.Unlock()
 	return mk.info
 }
 
@@ -154,10 +243,15 @@ func cacheLiveACPModels(home string, sess *acpSession) {
 	if sess == nil {
 		return
 	}
-	cacheLiveACPModelOpts(home, sess.availableModelOpts(), sess.Models.CurrentModelID)
+	defaultModel := sess.currentConfigValue("model")
+	if defaultModel == "" {
+		defaultModel = strings.TrimSpace(sess.Models.CurrentModelID)
+	}
+	defaultEffort := sess.currentConfigValue("thought_level")
+	cacheLiveACPModelOpts(home, sess.availableModelOpts(), defaultModel, defaultEffort)
 }
 
-func cacheLiveACPModelOpts(home string, models []ModelOpt, defaultModel string) {
+func cacheLiveACPModelOpts(home string, models []ModelOpt, defaultModel, defaultEffort string) {
 	if len(models) == 0 {
 		return
 	}
@@ -170,16 +264,18 @@ func cacheLiveACPModelOpts(home string, models []ModelOpt, defaultModel string) 
 	srv := &Server{home: home}
 	scope := srv.scopeFor("agy")
 	key := scope.key(home)
+	now := time.Now()
 	info := &ModelInfo{
-		Scope:    &scope,
-		ProbedAt: time.Now().UnixMilli(),
-		Kind:     "agy",
-		Models:   models,
-		Efforts:  []string{},
-		Default:  defaultModel,
+		Scope:         &scope,
+		ProbedAt:      now.UnixMilli(),
+		Kind:          "agy",
+		Models:        models,
+		Efforts:       []string{},
+		Default:       defaultModel,
+		DefaultEffort: defaultEffort,
 	}
 	modelCache.Lock()
-	modelCache.m[key] = modelMark{at: time.Now(), info: info}
+	modelCache.m[key] = modelMark{at: now, expires: now.Add(modelCacheTTL), info: info}
 	modelCache.Unlock()
 }
 

@@ -1681,7 +1681,15 @@
       const label = m.label?.replace(/ \([^()]+\)$/, "") || base;
       models.push({ id: base, label, efforts: Object.keys(EFFORT_LABEL).filter(e => variants.has(e)) });
     }
-    return { ...info, models, efforts: [], aliases };
+    const defAlias = aliases.get(info.default);
+    return {
+      ...info,
+      models,
+      efforts: [],
+      aliases,
+      default: defAlias?.model || info.default,
+      default_effort: info.default_effort || defAlias?.effort || "",
+    };
   }
   function effortsFor(info, model) {
     if (!model && info.default_efforts) return info.default_efforts;
@@ -1702,7 +1710,11 @@
       const q = new URLSearchParams({ kind });
       if (machine) q.set("machine", machine);
       const entry = { expires: Date.now() + 600000 };
-      entry.data = api("/api/models?" + q).then(info => agy ? agyCatalog(info) : info).catch(() => {
+      entry.data = api("/api/models?" + q).then(info => {
+        const res = agy ? agyCatalog(info) : info;
+        if (!(res && res.models && res.models.length)) entry.expires = Date.now() + 10000;
+        return res;
+      }).catch(() => {
         entry.expires = Date.now() + 10000;
         return { models: [], efforts: [] };
       });

@@ -4184,4 +4184,131 @@ async function runSidebarStructuredWorkerAlignmentTests() {
 
 await runSidebarStructuredWorkerAlignmentTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip).");
+// 14. agyCatalog default/default_effort normalization & modelsFor empty-list short cache (10s)
+async function runAgyModelCatalogTests() {
+  const RealDate = Date;
+  let nowMs = 1_800_000_000_000;
+  class FakeDate extends RealDate {
+    constructor(...args) { super(...(args.length ? args : [nowMs])); }
+    static now() { return nowMs; }
+  }
+  const els = new Map();
+  const makeEl = (id = "") => {
+    const el = {
+      id, hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false,
+      dataset: {}, style: { setProperty() {} },
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 0, clientHeight: 600, offsetWidth: 260,
+      selectedOptions: [],
+      addEventListener() {}, removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+      setAttribute() {}, removeAttribute() {}, focus() {}, select() {}, click() {}, scrollTo() {},
+      getBoundingClientRect() { return { left: 0, top: 0, right: 900, bottom: 40, width: 80, height: 32 }; },
+      querySelector: (s) => getEl(s), querySelectorAll: () => [], closest: () => null,
+      showModal() { this.open = true; }, close() { this.open = false; },
+    };
+    el.parentElement = el;
+    el.parentNode = el;
+    return el;
+  };
+  const getEl = (s) => { if (!els.has(s)) els.set(s, makeEl(s)); return els.get(s); };
+  let agyFetchCount = 0;
+  let agyPayload = { kind: "agy", models: [], efforts: [] };
+  const ctx = {
+    console, Date: FakeDate,
+    setTimeout: (fn) => { Promise.resolve().then(fn); return 1; }, clearTimeout() {},
+    setInterval: () => 1, clearInterval() {},
+    requestAnimationFrame: (fn) => { fn(); return 1; }, cancelAnimationFrame() {},
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
+    innerWidth: 1280, innerHeight: 800, isSecureContext: true,
+    navigator: { platform: "MacIntel", clipboard: { writeText: async () => {} } },
+    localStorage: { getItem: () => null, setItem() {} },
+    location: {
+      href: "https://101.200.80.58/#/collie", origin: "https://101.200.80.58", pathname: "/", search: "", hash: "#/collie",
+      hostname: "101.200.80.58", protocol: "https:", replace(h) { this.hash = h; }, reload() {},
+    },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    MutationObserver: class { observe() {} },
+    EventSource: class { constructor() { this.readyState = 1; } addEventListener() {} close() {} },
+    Event: class { constructor(t) { this.type = t; } },
+    dispatchEvent() {}, addEventListener() {},
+    document: {
+      hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null,
+      hasFocus: () => true, getElementById: (id) => getEl("#" + id), querySelector: (s) => getEl(s),
+      querySelectorAll: () => [], createElement: (t) => makeEl(t), addEventListener() {},
+    },
+    fetch: async (u) => {
+      if (String(u).includes("/api/models")) {
+        if (String(u).includes("kind=agy")) {
+          agyFetchCount++;
+          return { ok: true, status: 200, headers: { get: () => "" }, json: async () => agyPayload };
+        }
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ kind: "codex", models: [], efforts: [] }) };
+      }
+      if (String(u).includes("/api/super")) {
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ router: { alive: true, status: "idle", kind: "codex" }, entries: [], workers: [], pending: [] }) };
+      }
+      return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true, machines: [], agents: [], shells: [], projects: [], sessions: [], hubs: [], results: [] }) };
+    },
+  };
+  ctx.window = ctx;
+  ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+  vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+  vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+  vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+  vm.runInContext(withFixture(appJS, "agyCatalog, effortsFor, modelsFor"), ctx, { filename: "web/app.js" });
+  await new Promise((r) => setTimeout(r, 30));
+
+  const { agyCatalog, effortsFor, modelsFor } = ctx.fixture;
+
+  // 14a. agyCatalog normalizes variant default ID to base model ID and default_effort so effortsFor(info, "") works
+  const normalized = agyCatalog({
+    kind: "agy",
+    default: "gemini-4-neon-medium",
+    models: [
+      { id: "gemini-4-neon-low", label: "Gemini 4 Neon (Low)" },
+      { id: "gemini-4-neon-medium", label: "Gemini 4 Neon (Medium)" },
+      { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
+    ],
+    efforts: [],
+  });
+  assert.equal(normalized.default, "gemini-4-neon", "agyCatalog should normalize variant default to base model ID");
+  assert.equal(normalized.default_effort, "medium", "agyCatalog should derive default_effort from variant alias");
+  assert.deepEqual([...effortsFor(normalized, "")], ["low", "medium", "high"], "effortsFor(info, '') must return efforts for normalized default model");
+
+  // 14b. modelsFor must only short-cache empty model lists for 10s, NOT 10 minutes
+  agyFetchCount = 0;
+  agyPayload = { kind: "agy", models: [], efforts: [] };
+  const emptyRes = await modelsFor("agy", "hub-test");
+  assert.equal(emptyRes.models.length, 0);
+  assert.equal(agyFetchCount, 1);
+
+  // Within 10s (e.g. +5s): still served from short cache
+  nowMs += 5000;
+  await modelsFor("agy", "hub-test");
+  assert.equal(agyFetchCount, 1, "Empty models response should be short-cached for 10s");
+
+  // After 10s (e.g. +6s, total 11s): re-fetches and recovers full catalog
+  nowMs += 6000;
+  agyPayload = {
+    kind: "agy",
+    default: "gemini-4-neon-high",
+    models: [
+      { id: "gemini-4-neon-low", label: "Gemini 4 Neon (Low)" },
+      { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
+    ],
+    efforts: [],
+  };
+  const recovered = await modelsFor("agy", "hub-test");
+  assert.equal(agyFetchCount, 2, "Empty models response must expire after 10s and re-fetch");
+  assert.equal(recovered.models.length, 1);
+  assert.equal(recovered.default, "gemini-4-neon");
+  assert.equal(recovered.default_effort, "high");
+  assert.deepEqual([...effortsFor(recovered, "")], ["low", "high"]);
+}
+
+await runAgyModelCatalogTests();
+
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache).");
