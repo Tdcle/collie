@@ -37,6 +37,7 @@ type routerEngineSession struct {
 	SessionID string `json:"session_id,omitempty"`
 	Model     string `json:"model,omitempty"`
 	Effort    string `json:"effort,omitempty"`
+	Turns     int    `json:"turns,omitempty"`
 }
 
 // routerEngineState tracks the active structured EngineDriver session for the
@@ -287,6 +288,17 @@ func (sp *Super) openRouterEngine(ctx context.Context, target *Machine, kind, cw
 		return false, errors.New("router settings changed while opening")
 	}
 	sp.routerEngine = re
+	if resumed {
+		sp.routerTurns = saved.Turns
+		sp.routerTurnKnown = saved.Turns > 0
+	} else {
+		sp.routerTurns = 0
+		sp.routerTurnKnown = true
+	}
+	turnsToSave := 0
+	if sp.routerTurnKnown {
+		turnsToSave = sp.routerTurns
+	}
 	sp.mu.Unlock()
 
 	if re.SessionID != "" {
@@ -297,6 +309,7 @@ func (sp *Super) openRouterEngine(ctx context.Context, target *Machine, kind, cw
 			SessionID: re.SessionID,
 			Model:     re.Model,
 			Effort:    re.Effort,
+			Turns:     turnsToSave,
 		})
 	}
 	return resumed, nil
@@ -360,6 +373,7 @@ func (sp *Super) sendRouterEngine(ctx context.Context, text string, list []*Trig
 					SessionID: sp.routerEngine.SessionID,
 					Model:     sp.routerEngine.Model,
 					Effort:    sp.routerEngine.Effort,
+					Turns:     sp.routerTurns,
 				}
 				sp.mu.Unlock()
 				sp.saveRouterEngineSession(saved)
@@ -585,6 +599,7 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 					SessionID: cur.SessionID,
 					Model:     cur.Model,
 					Effort:    cur.Effort,
+					Turns:     sp.routerTurns,
 				}
 				sessionToSave = &sCopy
 			}

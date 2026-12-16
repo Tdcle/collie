@@ -83,6 +83,8 @@ type Super struct {
 	routerRetryWaits      []time.Duration // optional test override for router API retry waits
 	routerQuickRetryWaits []time.Duration // optional test override for router quick-retry waits
 	routerUsage         ctxUsage
+	routerTurns         int  // delivered turns in the current Router session
+	routerTurnKnown     bool // true when routerTurns is exact (fresh or restored with Turns > 0)
 	// The model and effort the running router was launched with (unknown after a hub restart).
 	routerRun     *[2]string
 	routerStep    string               // live semantic step while Router is working ("正在查看设备列表…")
@@ -1252,6 +1254,10 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 	}
 	sp.mu.Lock()
 	fresh := target == routerName && sp.routerFresh
+	var meter routerMeter
+	if target == routerName {
+		meter = sp.snapshotRouterMeterLocked(fresh)
+	}
 	var firstBrief bool
 	var contextWorker Worker
 	if expected != nil {
@@ -1313,11 +1319,8 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 			b.WriteString(sp.sessionStart())
 			b.WriteString("\n")
 		}
-		if len(list) == 1 {
-			b.WriteString("[collie] 1 new event\n")
-		} else {
-			fmt.Fprintf(&b, "[collie] %d new events (batched)\n", len(list))
-		}
+		b.WriteString(formatRouterEventHeader(len(list), meter))
+		b.WriteString("\n")
 		for _, t := range list {
 			fmt.Fprintf(&b, "\n[%s · %s · %s", t.At.Format("15:04"), t.Thread, t.Source)
 			if t.From != "" {
@@ -1448,7 +1451,7 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 		return
 	}
 	sp.mu.Lock()
-	defer sp.mu.Unlock()
+	var routerSessionToSave *routerEngineSession
 	if packetKey != "" && !firstAttempt {
 		if e := sp.acknowledgeMemory(packetKey, workerMemorySession(contextWorker)); e != nil {
 			log.Printf("acknowledge prompt memory: %v", e)
@@ -1458,6 +1461,24 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 		sp.routerFresh = false
 	}
 	if target == routerName {
+		if fresh {
+			sp.routerTurns = 1
+			sp.routerTurnKnown = true
+		} else if sp.routerTurnKnown {
+			sp.routerTurns++
+		}
+		if sp.routerTurnKnown && sp.routerEngine != nil && sp.routerEngine.SessionID != "" {
+			sCopy := routerEngineSession{
+				Machine:   sp.routerEngine.Machine,
+				Kind:      sp.routerEngine.Kind,
+				Driver:    sp.routerEngine.Driver,
+				SessionID: sp.routerEngine.SessionID,
+				Model:     sp.routerEngine.Model,
+				Effort:    sp.routerEngine.Effort,
+				Turns:     sp.routerTurns,
+			}
+			routerSessionToSave = &sCopy
+		}
 		sp.routerStep = ""
 		sp.cancelRouterRetryLocked()
 		if sp.routerAskedAt.IsZero() {
@@ -1498,6 +1519,138 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 		sp.markTriggerDirtyLocked(t.ID)
 	}
 	sp.wakeSubscribersLocked()
+	sp.mu.Unlock()
+	if routerSessionToSave != nil {
+		sp.saveRouterEngineSession(*routerSessionToSave)
+	}
+}
+
+type routerWorkerCounts struct {
+	Known   bool
+	Working int
+	Idle    int
+	Blocked int
+	Errored int
+	Unknown int
+}
+
+// routerMeter holds live per-turn telemetry attached as cold numbers to the
+// Router's dynamic "[collie] ..." event batch header (never the static prompt
+// prefix, so prompt caching stays intact). Missing or unsampled fields are
+// omitted rather than fabricated.
+type routerMeter struct {
+	Usage     ctxUsage
+	RotateCap int // effective automatic-handover token cap; 0 = disabled/fallback to Usage.Window
+	Workers   routerWorkerCounts
+	Turn      int // 1-based turn in the current router session; 0 = unknown/omitted
+}
+
+func (sp *Super) snapshotRouterMeterLocked(fresh bool) routerMeter {
+	if sp == nil {
+		return routerMeter{}
+	}
+	var m routerMeter
+	if !fresh {
+		m.Usage = sp.routerUsage
+		if m.Usage.Used > 0 && sp.st != nil {
+			m.RotateCap = effectiveRouterRotateTokens(m.Usage, sp.rotateAtLocked())
+		}
+	}
+	if sp.st != nil {
+		m.Workers.Known = true
+		for _, w := range sp.st.Workers {
+			if w == nil || w.Name == routerName || w.Ended || w.Stopped || w.Hibernating {
+				continue
+			}
+			switch w.Status {
+			case "gone", "failed":
+				continue
+			case "working", "starting", "waiting", "retrying":
+				m.Workers.Working++
+			case "idle", "done":
+				m.Workers.Idle++
+			case "blocked":
+				m.Workers.Blocked++
+			case "error":
+				m.Workers.Errored++
+			default:
+				if (w.Status == "" || w.Status == "shell") && kinds[w.Kind] != "" {
+					m.Workers.Working++
+				} else {
+					m.Workers.Unknown++
+				}
+			}
+		}
+	}
+	if fresh {
+		m.Turn = 1
+	} else if sp.routerTurnKnown {
+		m.Turn = sp.routerTurns + 1
+	}
+	return m
+}
+
+func formatMeterTokens(n int) string {
+	if n >= 1000 {
+		return fmt.Sprintf("%dk", (n+500)/1000)
+	}
+	return fmt.Sprintf("%d", n)
+}
+
+func formatRouterMeter(m routerMeter) string {
+	var parts []string
+	if m.Usage.Used > 0 {
+		denom := m.RotateCap
+		if denom <= 0 {
+			denom = m.Usage.Window
+		}
+		if denom > 0 {
+			pct := int(int64(m.Usage.Used) * 100 / int64(denom))
+			parts = append(parts, fmt.Sprintf("ctx %d%% (%s/%s)", pct, formatMeterTokens(m.Usage.Used), formatMeterTokens(denom)))
+		} else {
+			parts = append(parts, fmt.Sprintf("ctx %s", formatMeterTokens(m.Usage.Used)))
+		}
+	}
+	if m.Workers.Known {
+		var ws []string
+		if m.Workers.Working > 0 {
+			ws = append(ws, fmt.Sprintf("%d working", m.Workers.Working))
+		}
+		if m.Workers.Idle > 0 {
+			ws = append(ws, fmt.Sprintf("%d idle", m.Workers.Idle))
+		}
+		if m.Workers.Blocked > 0 {
+			ws = append(ws, fmt.Sprintf("%d blocked", m.Workers.Blocked))
+		}
+		if m.Workers.Errored > 0 {
+			ws = append(ws, fmt.Sprintf("%d errored", m.Workers.Errored))
+		}
+		if m.Workers.Unknown > 0 {
+			ws = append(ws, fmt.Sprintf("%d unknown", m.Workers.Unknown))
+		}
+		if len(ws) == 0 {
+			parts = append(parts, "workers 0")
+		} else {
+			parts = append(parts, "workers "+strings.Join(ws, ", "))
+		}
+	}
+	if m.Turn > 0 {
+		parts = append(parts, fmt.Sprintf("turn %d", m.Turn))
+	}
+	return strings.Join(parts, " · ")
+}
+
+func formatRouterEventHeader(count int, meter routerMeter) string {
+	var head string
+	if count == 1 {
+		head = "[collie] 1 new event"
+	} else {
+		head = fmt.Sprintf("[collie] %d new events (batched)", count)
+	}
+	if line := formatRouterMeter(meter); line != "" {
+		return head + " · " + line
+	}
+	return head
 }
 
 func remove(list []string, v string) []string {

@@ -147,6 +147,9 @@ func (sp *Super) RestartRouter(ctx context.Context) error {
 	sp.routerAskedAt = time.Time{}
 	sp.routerAskedChat = false
 	sp.routerFresh = false
+	sp.routerTurns = 0
+	sp.routerTurnKnown = false
+	sp.routerUsage = ctxUsage{}
 	sp.routerRetries = 0
 	sp.cancelRouterRetryLocked()
 	sp.mu.Unlock()

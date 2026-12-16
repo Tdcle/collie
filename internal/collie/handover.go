@@ -51,6 +51,25 @@ func (sp *Super) rotateAtLocked() int {
 	}
 }
 
+// effectiveRouterRotateTokens returns the exact minimum u.Used token count at
+// which automatic handover triggers for the current rotatePct, or 0 when
+// automatic rotation is disabled (rotatePct <= 0) or the window is unknown.
+func effectiveRouterRotateTokens(u ctxUsage, rotatePct int) int {
+	if rotatePct <= 0 || u.Window <= 0 {
+		return 0
+	}
+	// Smallest integer used such that used*100/u.Window >= rotatePct,
+	// matching ctxUsage.Pct() integer-division semantics.
+	return int((int64(u.Window)*int64(rotatePct) + 99) / 100)
+}
+
+// shouldRotateForSize reports whether a router context usage warrants automatic
+// handover under effectiveRouterRotateTokens.
+func shouldRotateForSize(u ctxUsage, rotatePct int) bool {
+	capTokens := effectiveRouterRotateTokens(u, rotatePct)
+	return capTokens > 0 && u.Used > 0 && u.Used >= capTokens
+}
+
 // claudeWindow is the context window Claude Code compacts against. Its logs
 // don't record it: a setup can say so (CLAUDE_CODE_AUTO_COMPACT_WINDOW, or
 // CLAUDE_CODE_MAX_CONTEXT_TOKENS, in settings.json's env); otherwise 1M for a
@@ -126,7 +145,7 @@ func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, q
 	}
 	// Only between conversations: nothing queued, the last batch answered, and
 	// not right after a (re)start.
-	if at <= 0 || !idle || queued || !asked.IsZero() || u.Pct() < at || time.Since(launched) < 5*time.Minute || a.Session == "" {
+	if !shouldRotateForSize(u, at) || !idle || queued || !asked.IsZero() || time.Since(launched) < 5*time.Minute || a.Session == "" {
 		return
 	}
 	prompt := fmt.Sprintf(`[collie] Handover. Your context window is %d%% full, so Collie will restart you in a fresh session as soon as you finish this. Nothing from this conversation carries over except memory/ (layout in ROUTER.md), so bring it up to date now:
