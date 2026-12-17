@@ -11,10 +11,24 @@
 | :--- | :--- |
 | **上游仓库** | `upstream` = `https://github.com/lihuanyu0w0/collie.git` |
 | **自研主分支** | `origin/main` = `https://github.com/Tdcle/collie.git` (`main`) |
-| **当前基线 Tag** | `v0.4.13`（标签提交 `c3657df`） |
-| **日报巡检截止提交** | `e3fade9` |
-| **上次巡检日期** | `2026-12-15`（`v0.4.13` 批次） |
+| **当前基线 Tag** | `v0.4.14`（标签提交 `11a5b5c`） |
+| **日报巡检截止提交** | `11a5b5c` |
+| **上次巡检日期** | `2026-12-16`（`v0.4.14` 批次） |
 | **独立上游 PR 分支（勿动）** | `fix/new-task-agent-selectors`、`fix/web-terminal-wrapped-links` |
+
+### 2026-12-16 精选采纳（上游 `v0.4.14`，截止 `11a5b5c`）
+
+本批次单点精准移植 **3 项（1 项 P1 + 2 项 P2）** 可靠性与体验加固，另 **2 组暂缓**、**7 组按自研红线跳过**：
+
+| 优先级 | 能力 | 上游参考 | 采纳方式 | 本地 Commit | 自研适配范围（零 `herdr` 纯结构化原生引擎 + Alpine Slate） |
+| :---: | :--- | :--- | :---: | :---: | :--- |
+| **P1** | **缩略图点击抗浏览器扩展劫持加固** | `c846703` | 已采纳 | `d75f6fb` | `web/css/02-panels-overlays.css` 给 `.thumb img` 补 `pointer-events: none; user-select: none; -webkit-user-select: none; -webkit-user-drag: none;`（全尺寸灯箱 `#ilb-img` 保持可右键保存/复制）；`web/js/05-agent-conversation-files.js` 给 `thumbBtn` 与 Markdown 远程图缩略图 `<img>` 补 `draggable="false"`，并将 `.thumb[data-img]` 打开 Lightbox 的点击委托移至 `document` 捕获阶段（不 `stopPropagation`，保持外部菜单关闭与既有交互完全兼容）。 |
+| **P2** | **夜间 Dream 重启单次自动补跑** | `f4dbdf9`（仅后端重试思路） | 局部采纳 | `932df89` | `internal/collie/dream.go` 与 `super.go` 结合自研原生 `EngineDriver` 和 `dream_dispatched_slot`，新增持久化 `dream_recovery_retry` KV 与启动恢复 `recoverInterruptedDream()`：夜间 Dream 在触发窗口内发出后若因 Hub 重启中断且未推进 `last_dream`，窗口内最多自动补跑 1 次；补跑再次中断或超窗时止损推进 `last_dream` 防死循环；正常完成、静默日或跨周期自动清理重试计数；**严格跳过**上游 `herdr` 孤儿工作区清理与 `f4dbdf9` 全部前端补丁；补齐 `dream_test.go` `-race` 单测。 |
+| **P2** | **`ROUTER.md` 主脑回复指引微调** | `a6aa1bd`、`904304b` | 局部采纳 | `e682809` | `internal/collie/cli.go` `routerDoc` 在不膨胀字数（~6.6 KB 内）的前提下，于「Talking to the human」及 `reply` 工具说明补齐两点：① 紧邻连续对话轮次跳过前情复述、直接给结论；② `--opt` 除决策外也适用于明确的可执行下一步（推荐项放首位），纯 FYI 不用 `--opt`/`--check`；**严格跳过**上游 `[label](#eID)` 行内引用胶囊规则；同步 `cli_reply_heredoc_test.go` 契约断言。 |
+
+**2026-12-16 同批暂缓（2 组）与跳过（7 组）记录**：
+- **暂缓（2 组）**：(1) iOS PWA `theme-color` 同步 / 竖屏单缩略图适配 / iOS 选段引用防误触（`e5669f0`，缺本地 iOS 复现环境，按需观察）；(2) 正文与堆叠回执外松内紧间距微调（`21101a3`，自研 Alpine Slate 已有独立间距体系，按需观察）。
+- **跳过（7 组）**：(1) `v0.4.14` 发行日志、静态 Demo、Retina 资产与 README/llms 翻新（`11a5b5c`、`5226a84`、`dacdfed`、`dcba2a8`、`f215eca`、`d363823`，上游文档/演示站点）；(2) PR #41 自定义助手昵称在侧栏/抽屉/搜索/引用中的透出（`30e5619`、`6224ddb`、`50c8319`，依赖上游自定义身份、线程抽屉与搜索模块）；(3) Pals 跨用户聊天卡片重设计与窄容器行堆叠（`8d7401d`、`2091c6c`、`3395edd`，按红线跳过 Pals 社交模块）；(4) 飞书无效 Token 缓存驱逐重试（`6b43f17`、`37fcd23`，自研仅用轻量 `lark-cli` 单向推送，不引入飞书长连接/API 客户端）；(5) 搜索空态总览与个人时间线拆分（`bc36d5a`、`fd43e4b`、`dcb5b21`，不引入上游重型搜索 UI）；(6) `f4dbdf9` 其余部分（上游线程抽屉/搜索/iPad/PWA 前端补丁与 `herdr` 孤儿工作区清理，零 `herdr` 且不引入上游抽屉/搜索）；(7) `a6aa1bd` 行内 `[label](#eID)` 引用胶囊规则（按红线不引入行内引用胶囊）。
 
 ### 2026-12-15 精选采纳（上游 `v0.4.13`，截止 `e3fade9`）
 
