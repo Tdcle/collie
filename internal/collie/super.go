@@ -99,6 +99,7 @@ type Super struct {
 	dreamFailSlot time.Time            // scheduled dream slot of the latest failed nightly attempt
 	dreamFailAt   time.Time            // when the latest dream attempt failed
 	dreamFailures int                  // consecutive failures for dreamFailSlot
+	nowFn         func() time.Time     // optional test clock override
 	lastTrust     map[string]time.Time // pane → when its trust dialog was last answered
 	lastAnswer    map[string]time.Time // pane → when an approval dialog was last answered
 	transcripts   map[string]*transcript
@@ -194,6 +195,7 @@ func newSuper(s *Server, dir string) (*Super, error) {
 		_ = sp.closeDB()
 		return nil, err
 	}
+	sp.recoverInterruptedDream()
 	return sp, nil
 }
 

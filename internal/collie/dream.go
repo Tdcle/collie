@@ -23,9 +23,18 @@ import (
 // up in a fresh session.
 
 const (
-	dreamName  = "collie-dream"
-	dreamLabel = "collie · dream"
+	dreamName                      = "collie-dream"
+	dreamLabel                     = "collie · dream"
+	dreamDispatchedSlotKVKey       = "dream_dispatched_slot"
+	dreamRecoveryRetryKVKey        = "dream_recovery_retry"
+	dreamCatchUpWindow             = 18 * time.Hour
+	dreamNightlyMaxRecoveryRetries = 1
 )
+
+type dreamRecoveryRetry struct {
+	Slot  string `json:"slot"`
+	Count int    `json:"count"`
+}
 
 type dreamRun struct {
 	at        time.Time
@@ -159,6 +168,13 @@ func (sp *Super) dreaming() bool {
 	return sp.dream != nil
 }
 
+func (sp *Super) now() time.Time {
+	if sp != nil && sp.nowFn != nil {
+		return sp.nowFn()
+	}
+	return time.Now()
+}
+
 func (sp *Super) lastDream() time.Time {
 	var raw string
 	if sp.db.QueryRow(`SELECT v FROM kv WHERE k='last_dream'`).Scan(&raw) == nil {
@@ -171,6 +187,107 @@ func (sp *Super) lastDream() time.Time {
 
 func (sp *Super) setLastDream(t time.Time) {
 	sp.db.Exec(`INSERT INTO kv(k,v) VALUES('last_dream',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, t.Format(time.RFC3339))
+}
+
+func (sp *Super) loadDreamDispatchedSlot() string {
+	if sp.db == nil {
+		return ""
+	}
+	var raw string
+	_ = sp.db.QueryRow(`SELECT v FROM kv WHERE k=?`, dreamDispatchedSlotKVKey).Scan(&raw)
+	return strings.TrimSpace(raw)
+}
+
+func (sp *Super) clearDreamDispatchedSlot() {
+	if sp.db == nil {
+		return
+	}
+	_, _ = sp.db.Exec(`DELETE FROM kv WHERE k=?`, dreamDispatchedSlotKVKey)
+}
+
+func (sp *Super) loadDreamRecoveryRetries(slot string) int {
+	if sp.db == nil || slot == "" {
+		return 0
+	}
+	var raw string
+	if sp.db.QueryRow(`SELECT v FROM kv WHERE k=?`, dreamRecoveryRetryKVKey).Scan(&raw) != nil || strings.TrimSpace(raw) == "" {
+		return 0
+	}
+	var rec dreamRecoveryRetry
+	if err := json.Unmarshal([]byte(raw), &rec); err != nil || rec.Slot != slot || rec.Count < 0 {
+		return 0
+	}
+	return rec.Count
+}
+
+func (sp *Super) saveDreamRecoveryRetries(slot string, count int) {
+	if sp.db == nil || slot == "" {
+		return
+	}
+	b, err := json.Marshal(dreamRecoveryRetry{Slot: slot, Count: count})
+	if err != nil {
+		return
+	}
+	_, _ = sp.db.Exec(`INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, dreamRecoveryRetryKVKey, string(b))
+}
+
+func (sp *Super) clearDreamRecoveryRetries() {
+	if sp.db == nil {
+		return
+	}
+	_, _ = sp.db.Exec(`DELETE FROM kv WHERE k=?`, dreamRecoveryRetryKVKey)
+}
+
+// recoverInterruptedDream reconciles a nightly dream_dispatched_slot left behind
+// after a Hub restart. When the interrupted slot is still inside its trigger
+// window and has not advanced last_dream, it allows at most one persisted
+// automatic retry before stop-loss advancing last_dream to prevent crash loops.
+func (sp *Super) recoverInterruptedDream() bool {
+	if sp.db == nil {
+		return false
+	}
+	dispatched := sp.loadDreamDispatchedSlot()
+	if dispatched == "" {
+		return false
+	}
+	dispatchedSlot, err := time.Parse(time.RFC3339, dispatched)
+	if err != nil || !sp.lastDream().Before(dispatchedSlot) {
+		sp.clearDreamDispatchedSlot()
+		sp.clearDreamRecoveryRetries()
+		return false
+	}
+
+	now := sp.now()
+	sp.clearDreamDispatchedSlot()
+
+	sp.mu.Lock()
+	_, _, enabled := sp.dreamAtLocked()
+	curSlot := sp.dueDreamSlotForLocked(now)
+	sp.mu.Unlock()
+
+	inWindow := enabled && !curSlot.IsZero() && curSlot.Equal(dispatchedSlot) &&
+		!now.Before(dispatchedSlot) && !now.After(dispatchedSlot.Add(dreamCatchUpWindow))
+
+	if inWindow {
+		if retries := sp.loadDreamRecoveryRetries(dispatched); retries < dreamNightlyMaxRecoveryRetries {
+			sp.saveDreamRecoveryRetries(dispatched, retries+1)
+			log.Printf("dream: recovered interrupted nightly dream for slot %s; allowing automatic retry (%d/%d)",
+				dispatched, retries+1, dreamNightlyMaxRecoveryRetries)
+			return true
+		}
+	}
+
+	wm := now
+	if now.After(dispatchedSlot.Add(dreamCatchUpWindow)) {
+		wm = dispatchedSlot
+	}
+	if sp.lastDream().Before(wm) {
+		sp.setLastDream(wm)
+	}
+	sp.clearDreamRecoveryRetries()
+	log.Printf("dream: stop-loss advanced last_dream to %s after interrupted nightly dream for slot %s (inWindow=%v)",
+		wm.Format(time.RFC3339), dispatched, inWindow)
+	return false
 }
 
 // dreamAtLocked parses the nightly time ("04:00" by default; "off" disables).
@@ -200,7 +317,7 @@ func (sp *Super) nextDream(now time.Time) time.Time {
 	if !now.Before(t) && !sp.lastDream().Before(t) {
 		return t.AddDate(0, 0, 1)
 	}
-	if now.After(t.Add(18 * time.Hour)) {
+	if now.After(t.Add(dreamCatchUpWindow)) {
 		return t.AddDate(0, 0, 1)
 	}
 	if !now.Before(t) {
@@ -231,13 +348,13 @@ func (sp *Super) dueDreamSlot(now time.Time) time.Time {
 	if now.Before(slot) {
 		slot = slot.AddDate(0, 0, -1)
 	}
-	if now.After(slot.Add(18 * time.Hour)) {
+	if now.After(slot.Add(dreamCatchUpWindow)) {
 		return time.Time{}
 	}
 	// A submitted or ambiguously acknowledged dream must not run twice,
-	// including after a Hub restart. Pre-submission failures can still retry.
-	var dispatched string
-	_ = sp.db.QueryRow(`SELECT v FROM kv WHERE k='dream_dispatched_slot'`).Scan(&dispatched)
+	// except when recoverInterruptedDream explicitly clears the slot for its
+	// single in-window retry after a Hub restart.
+	dispatched := sp.loadDreamDispatchedSlot()
 	if dispatched == slot.Format(time.RFC3339) || !sp.lastDream().Before(slot) {
 		return time.Time{}
 	}
@@ -307,7 +424,7 @@ func (sp *Super) checkDream(ctx context.Context, live map[string]liveAgent, queu
 		sp.driveDream(ctx, d, live)
 		return
 	}
-	now := time.Now()
+	now := sp.now()
 	slot := sp.dueDreamSlot(now)
 	if slot.IsZero() {
 		return
@@ -332,6 +449,8 @@ func (sp *Super) checkDream(ctx context.Context, live map[string]liveAgent, queu
 	}
 	if !happened {
 		sp.setLastDream(now) // a quiet day: nothing to dream about
+		sp.clearDreamDispatchedSlot()
+		sp.clearDreamRecoveryRetries()
 		return
 	}
 	// If Collie's configured Brain lives on a specific computer (e.g. Mac) that is
@@ -356,9 +475,14 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 		sp.dreamFailures = 0
 		sp.dreamFailAt = time.Time{}
 	}
-	sp.dream = &dreamRun{at: time.Now(), reason: reason}
+	sp.dream = &dreamRun{at: sp.now(), reason: reason}
 	at := sp.dream.at
-	slot := sp.dueDreamSlotForLocked(at).Format(time.RFC3339)
+	slot := ""
+	if reason == "nightly" {
+		if s := sp.dueDreamSlotForLocked(at); !s.IsZero() {
+			slot = s.Format(time.RFC3339)
+		}
+	}
 	st := sp.st.Settings
 	entry := sp.addEntryLocked("event", mainThread, "Collie 睡一会儿，回顾最近的对话、整理记忆（做梦）", "", "info")
 	sp.mu.Unlock()
@@ -501,15 +625,19 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 		}
 		prompt = strings.ReplaceAll(prompt, "{{MIGRATE}}", migrate)
 		// Claim this scheduled slot before the first write to the target.
-		if _, err := sp.db.Exec(`INSERT INTO kv(k,v) VALUES('dream_dispatched_slot',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, slot); err != nil {
-			sp.closeDreamEngine(context.Background(), de)
-			fail(err)
-			return
+		if slot != "" {
+			if _, err := sp.db.Exec(`INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, dreamDispatchedSlotKVKey, slot); err != nil {
+				sp.closeDreamEngine(context.Background(), de)
+				fail(err)
+				return
+			}
 		}
 		var turn TurnRef
 		sendRef := SessionRef{WorkerID: dreamName, HandleID: de.HandleID, Epoch: de.Epoch, ThreadID: de.SessionID}
 		if err := sp.s.engineCall(bg, Worker{Name: dreamName, Kind: de.Kind, Machine: de.Machine, Cwd: de.Cwd, Driver: de.Driver, HandleID: de.HandleID, Epoch: de.Epoch, Session: de.SessionID}, "send", fmt.Sprintf("dream-send/%s/%d", de.HandleID, de.Epoch), SendSpec{SessionRef: sendRef, Text: prompt}, &turn, nil); err != nil {
-			_, _ = sp.db.Exec(`DELETE FROM kv WHERE k='dream_dispatched_slot' AND v=?`, slot)
+			if slot != "" {
+				_, _ = sp.db.Exec(`DELETE FROM kv WHERE k=? AND v=?`, dreamDispatchedSlotKVKey, slot)
+			}
 			sp.closeDreamEngine(context.Background(), de)
 			fail(err)
 			return
@@ -662,7 +790,9 @@ func (sp *Super) finishDream(ctx context.Context, d *dreamRun) {
 			log.Printf("dream: project archive: %v", err)
 			summary += "（项目归档未完成，见 Hub 日志）"
 		}
-		sp.setLastDream(time.Now())
+		sp.setLastDream(sp.now())
+		sp.clearDreamDispatchedSlot()
+		sp.clearDreamRecoveryRetries()
 		skills, fixes = dreamLine(journal, dreamSkillsPrefix), dreamLine(journal, dreamFixPrefix)
 	}
 	sp.mu.Lock()
