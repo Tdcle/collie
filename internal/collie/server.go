@@ -212,8 +212,7 @@ func (s *Server) machineAllowed(r *http.Request, d *Device) bool {
 	case "GET /api/super/ledger/pending", "POST /api/super/ledger/accept-stale", "POST /api/super/spawn", "POST /api/super/reply", "POST /api/super/send", "OPTIONS /api/super/send",
 		"PUT /api/super/sends/{id}", "GET /api/super/sends/{id}", "POST /api/super/subscribe",
 		"POST /api/super/stop", "POST /api/super/answer", "GET /api/super/show/{id}",
-		"GET /api/super/timers", "POST /api/super/timers", "POST /api/super/timers/{id}/delete", "POST /api/super/exec",
-		"GET /api/super/pitfalls", "POST /api/super/pitfalls", "DELETE /api/super/pitfalls/{id}", "POST /api/super/pitfalls/{id}/delete":
+		"GET /api/super/timers", "POST /api/super/timers", "POST /api/super/timers/{id}/delete", "POST /api/super/exec":
 		return s.activeRouterGrant(d.ID, "router/cli/", r.Header.Get("X-Collie-Router-CLI"))
 	}
 	return false

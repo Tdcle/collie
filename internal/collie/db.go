@@ -49,20 +49,6 @@ CREATE TABLE IF NOT EXISTS notebook_pins (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS notebook_entry_pin ON notebook_pins(entry_id) WHERE kind='entry';
 CREATE UNIQUE INDEX IF NOT EXISTS notebook_file_pin ON notebook_pins(machine,path_key) WHERE kind='file';
-CREATE TABLE IF NOT EXISTS pitfalls (
- id TEXT PRIMARY KEY,
- project_id TEXT NOT NULL DEFAULT '',
- scene TEXT NOT NULL,
- avoid TEXT NOT NULL,
- want TEXT NOT NULL,
- recall_terms TEXT NOT NULL DEFAULT '',
- hits INTEGER NOT NULL DEFAULT 0,
- last_hit_at TEXT NOT NULL DEFAULT '',
- enabled INTEGER NOT NULL DEFAULT 1,
- created_at TEXT NOT NULL,
- updated_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS pitfalls_project_enabled ON pitfalls(project_id, enabled);
 `
 
 const projectMemorySchema = `
@@ -134,10 +120,6 @@ func openDB(path string) (*sql.DB, error) {
 		db.Close()
 		return nil, err
 	}
-	if err := migratePitfalls(db); err != nil {
-		db.Close()
-		return nil, err
-	}
 	if err := migrateEngineTurnWatch(db); err != nil {
 		db.Close()
 		return nil, err
@@ -196,46 +178,6 @@ func migrateEngineTurnWatch(db *sql.DB) error {
 		if _, err := tx.Exec(`ALTER TABLE engine_turn_watch ADD COLUMN tool_err_streak INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return err
 		}
-	}
-	return tx.Commit()
-}
-
-func migratePitfalls(db *sql.DB) error {
-	rows, err := db.Query(`PRAGMA table_info(pitfalls)`)
-	if err != nil {
-		return err
-	}
-	hasLastHitAt := false
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull int
-		var dflt sql.NullString
-		var pk int
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			rows.Close()
-			return err
-		}
-		if name == "last_hit_at" {
-			hasLastHitAt = true
-		}
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if hasLastHitAt {
-		return nil
-	}
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`ALTER TABLE pitfalls ADD COLUMN last_hit_at TEXT NOT NULL DEFAULT ''`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`UPDATE pitfalls SET last_hit_at = updated_at WHERE last_hit_at = '' AND hits > 0`); err != nil {
-		return err
 	}
 	return tx.Commit()
 }

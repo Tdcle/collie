@@ -127,4 +127,20 @@ func TestRouterDocSizeAndSingleEntryPerKind(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "AGENTS.md")); !os.IsNotExist(err) {
 		t.Fatalf("expected stale AGENTS.md to be removed for claude router, got err=%v", err)
 	}
+
+	// Long Windows binary path + long WorkerCwd must still stay well under the 8 KB budget.
+	sp.bin = `C:\Users\Administrator\AppData\Local\Temp\go-build3847291023456789\b001\collie.test.exe`
+	sp.mu.Lock()
+	sp.st.Settings.WorkerCwd = `C:\Users\Administrator\Documents\ChatGPT\Collie\workspace`
+	sp.mu.Unlock()
+	if err := sp.writeRouterFilesFor(local); err != nil {
+		t.Fatalf("writeRouterFilesFor(long windows paths): %v", err)
+	}
+	rawWin, err := os.ReadFile(filepath.Join(dir, "ROUTER.md"))
+	if err != nil {
+		t.Fatalf("read ROUTER.md (long windows paths): %v", err)
+	}
+	if len(rawWin) > 8<<10 {
+		t.Fatalf("rendered ROUTER.md (long windows paths) = %d bytes, want <= 8192 bytes", len(rawWin))
+	}
 }

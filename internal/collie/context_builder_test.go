@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -268,23 +269,17 @@ func TestBatchMemoryQueryConcatenatesAndTruncates(t *testing.T) {
 		t.Fatalf("expected all non-empty triggers in d.Query, got %q", d.Query)
 	}
 
-	// Verify second/third trigger keywords trigger both project memory and pitfalls.
+	// Verify later triggers in a batch still recall relevant project memory.
 	p := BuildContext(ContextRequest{
 		Router:  true,
 		Binding: ProjectBinding{ProjectID: "proj"},
 		Documents: []ProjectMemoryDoc{
 			{ProjectMemoryKey: ProjectMemoryKey{"proj", "decisions", "sqlite-rw"}, Content: "SQLite 读写分离采用只读连接池 MaxOpenConns=4", Rev: 1},
 		},
-		Pitfalls: []Pitfall{
-			{ID: "pf-node", ProjectID: "proj", Scene: "跨机发布前核验节点版本", Avoid: "沿用旧备忘", Want: "先运行 collie list 实时核验", RecallTerms: "跨机 发布 节点 版本", Enabled: true},
-		},
 		Query: d.Query,
 	})
 	if len(p.Sources) != 1 || p.Sources[0].Slug != "sqlite-rw" {
 		t.Fatalf("expected later trigger in batch to recall sqlite-rw, got %+v", p.Sources)
-	}
-	if len(p.PitfallIDs) != 1 || p.PitfallIDs[0] != "pf-node" {
-		t.Fatalf("expected later trigger in batch to recall pitfall pf-node, got %+v", p.PitfallIDs)
 	}
 
 	// Verify rune cap (maxBatchQueryRunes = 2000).
@@ -304,40 +299,86 @@ func TestBatchMemoryQueryConcatenatesAndTruncates(t *testing.T) {
 	}
 }
 
-func TestBuildContextPitfallProtectedBudget(t *testing.T) {
-	doc := func(layer, slug, content string) ProjectMemoryDoc {
-		return ProjectMemoryDoc{ProjectMemoryKey: ProjectMemoryKey{"proj", layer, slug}, Content: content, Rev: 1}
+func TestOpenDBWithLegacyPitfallsTableStartsCleanly(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-herd.db")
+	rawDB, err := openObservedSQLite(sqliteURI(dbPath, "_pragma=busy_timeout(5000)"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	oversizedCurrent := doc("current", "current", strings.Repeat("系统当前状态说明与运行上下文填充内容。", 500))
-	oversizedConv := doc("conventions", "deploy-rules", "部署发布规范："+strings.Repeat("详细规范条目内容。", 400))
-	oversizedConv.Evidence = []string{"docs/deploy.md#L1-L200"}
-	pf := Pitfall{
-		ID:          "pf-release",
-		ProjectID:   "proj",
-		Scene:       "部署发布前",
-		Avoid:       "直接重启服务",
-		Want:        "先预装二进制并核验版本",
-		RecallTerms: "部署 发布 重启",
-		Enabled:     true,
+	_, err = rawDB.Exec(`
+CREATE TABLE pitfalls (
+	id TEXT PRIMARY KEY,
+	project_id TEXT NOT NULL DEFAULT '',
+	scene TEXT NOT NULL,
+	avoid TEXT NOT NULL,
+	want TEXT NOT NULL,
+	recall_terms TEXT NOT NULL DEFAULT '',
+	hits INTEGER NOT NULL DEFAULT 0,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+INSERT INTO pitfalls(id,project_id,scene,avoid,want,recall_terms,hits,enabled,created_at,updated_at)
+VALUES('pf-legacy','proj','部署发布前','直接重启服务','先预装二进制并核验版本','部署 发布 重启',5,1,'2026-01-01T00:00:00Z','2026-01-10T00:00:00Z');
+`)
+	rawDB.Close()
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	for _, isRouter := range []bool{false, true} {
-		p := BuildContext(ContextRequest{
-			Router:    isRouter,
-			Binding:   ProjectBinding{ProjectID: "proj"},
-			Documents: []ProjectMemoryDoc{oversizedCurrent, oversizedConv},
-			Pitfalls:  []Pitfall{pf},
-			Brief:     "执行部署发布任务",
-			Query:     "部署发布重启服务检查",
+	db, err := openDB(dbPath)
+	if err != nil {
+		t.Fatalf("openDB with legacy pitfalls table failed: %v", err)
+	}
+	defer db.Close()
+
+	// Seed a legacy context_packets row containing the retired pitfall_ids field.
+	if _, err := db.Exec(`INSERT INTO context_packets(packet_key,session_key,project_id,first_turn,packet,versions,delivered_at)
+		VALUES('legacy-pkt','router/p1/s1','proj',1,'{"Text":"ok","pitfall_ids":["pf-legacy"],"Match":"exact"}','{}',1)`); err != nil {
+		t.Fatal(err)
+	}
+
+	sp := &Super{db: db}
+	for _, tc := range []struct {
+		name   string
+		router bool
+	}{
+		{"router", true},
+		{"worker", false},
+	} {
+		pkt, err := sp.prepareMemory(memoryDelivery{
+			key:     "no-pitfall-" + tc.name,
+			session: tc.name + "/s1",
+			first:   true,
+			ContextRequest: ContextRequest{
+				Router:  tc.router,
+				Binding: ProjectBinding{ProjectID: "proj"},
+				Brief:   "部署发布重启服务检查",
+				Query:   "部署发布重启服务检查",
+			},
 		})
-		if len(p.PitfallIDs) != 1 || p.PitfallIDs[0] != "pf-release" {
-			t.Fatalf("router=%v: expected pitfall pf-release to survive oversized docs, got pitfallIDs=%v reasons=%v", isRouter, p.PitfallIDs, p.Reasons)
+		if err != nil {
+			t.Fatalf("%s prepareMemory: %v", tc.name, err)
 		}
-		if !strings.Contains(p.Text, "先预装二进制并核验版本") {
-			t.Fatalf("router=%v: expected pitfall text in packet, got %q", isRouter, p.Text)
+		if strings.Contains(pkt.Text, "避坑提醒") || strings.Contains(pkt.Text, "先预装二进制并核验版本") {
+			t.Fatalf("%s unexpectedly injected legacy pitfall: %q", tc.name, pkt.Text)
 		}
-		if p.Tokens > p.Budget {
-			t.Fatalf("router=%v: packet exceeded budget: tokens=%d budget=%d", isRouter, p.Tokens, p.Budget)
-		}
+	}
+
+	// Reading back the legacy packet key with pitfall_ids JSON must also succeed.
+	legacyPkt, err := sp.prepareMemory(memoryDelivery{
+		key:     "legacy-pkt",
+		session: "router/p1/s1",
+		first:   true,
+		ContextRequest: ContextRequest{
+			Router:  true,
+			Binding: ProjectBinding{ProjectID: "proj"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("prepareMemory reading legacy pitfall_ids packet failed: %v", err)
+	}
+	if legacyPkt.Text != "ok" {
+		t.Fatalf("legacy packet text = %q, want %q", legacyPkt.Text, "ok")
 	}
 }
