@@ -69,8 +69,10 @@ func TestRouterAndDreamSelfContainedGuidance(t *testing.T) {
 		"- <<'EOF'",
 		"backticks/`$`/multi-line Markdown",
 		"self-contained",
+		"Adjacent turns: skip recap and lead with the conclusion",
 		"anchor who/where/why in sentence 1",
 		"weave worker",
+		"decisions or clear actionable next steps",
 		`"self-contained text"`,
 	} {
 		if !strings.Contains(routerDoc, want) {
