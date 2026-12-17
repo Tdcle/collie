@@ -444,7 +444,7 @@ func (sp *Super) saveSidebarObservation(j sidebarJob, state string) error {
 	trig, _ := json.Marshal(t)
 	thread := st.Threads[j.Thread]
 	threadJSON, _ := json.Marshal(thread)
-	if _, err = tx.Exec("INSERT INTO triggers(id,n,at,status,source,thread,data) VALUES(?,?,?,?,?,?,?)", t.ID, idNum(t.ID), t.At.Unix(), t.Status, t.Source, t.Thread, string(trig)); err != nil {
+	if _, err = tx.Exec("INSERT INTO triggers(id,n,at,status,source,thread,key,data) VALUES(?,?,?,?,?,?,?,?)", t.ID, idNum(t.ID), t.At.Unix(), t.Status, t.Source, t.Thread, t.Key, string(trig)); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(`INSERT INTO threads(id,last_at,data) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET last_at=excluded.last_at,data=excluded.data`, thread.ID, thread.LastAt.Unix(), string(threadJSON)); err != nil {

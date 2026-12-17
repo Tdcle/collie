@@ -711,16 +711,16 @@
         <div class="policy-cols"><span>事件来源（Source）</span><span>网关处理策略</span><span>发送人白名单（可选）</span><span></span></div>
         <div id="policies">${(r.policies || []).map(policyRow).join("")}</div>
         <div class="card-foot">
-          <p><b>直接忽略</b> 在网关层直接丢弃（0 Token）；<b>按需判断</b> 仅在命中你的长期指令时才行动；<b>直接响应</b> 每次必唤醒 Collie 处理。</p>
+          <p><b>直接忽略</b> 在网关层直接丢弃（0 Token）；<b>试跑审计</b> 仅落库标记 observed 不唤醒主脑；<b>按需判断</b> 仅在命中你的长期指令时才行动；<b>直接响应</b> 每次必唤醒 Collie 处理。</p>
           <button type="button" class="btn primary small" id="save-policies">保存过滤规则</button>
         </div>
       </div>`;
   }
 
   function policyRow(p = { source: "webhook:", action: "candidate", allow: [] }) {
-    return `<div class="policy">
+    return `<div class="policy" data-secret="${esc(p.secret || "")}">
       <input data-f="source" class="mono" value="${esc(p.source)}" placeholder="webhook:github">
-      <select data-f="action" data-title="网关处理策略">${["respond", "candidate", "ignore"].map((a) => `<option value="${a}" ${p.action === a ? "selected" : ""}>${{ respond: "直接响应（必唤醒）", candidate: "按需判断（省打扰）", ignore: "直接忽略（0 Token）" }[a]}</option>`).join("")}</select>
+      <select data-f="action" data-title="网关处理策略">${["respond", "candidate", "observe", "ignore"].map((a) => `<option value="${a}" ${p.action === a ? "selected" : ""}>${{ respond: "直接响应（必唤醒）", candidate: "按需判断（省打扰）", observe: "试跑审计（仅落库）", ignore: "直接忽略（0 Token）" }[a]}</option>`).join("")}</select>
       <input data-f="allow" value="${esc((p.allow || []).join(", "))}" placeholder="白名单账号（逗号分隔，留空不限）">
       <button type="button" class="icon-btn" data-del-policy title="删除此规则"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>`;
   }

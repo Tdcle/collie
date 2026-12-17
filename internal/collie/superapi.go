@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
@@ -1993,7 +1994,8 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	if body.Policies != nil {
 		valid := []Policy{}
 		for _, p := range body.Policies {
-			if p.Source != "" && (p.Action == "respond" || p.Action == "candidate" || p.Action == "ignore") {
+			if p.Source != "" && (p.Action == "respond" || p.Action == "candidate" || p.Action == "observe" || p.Action == "ignore") {
+				p.Secret = strings.TrimSpace(p.Secret)
 				valid = append(valid, p)
 			}
 		}
@@ -2074,22 +2076,57 @@ func (s *Server) superInterruptRouter(w http.ResponseWriter, r *http.Request) {
 
 // ---------------------------------------------------------------- webhooks
 
+func verifyWebhookHMAC256(secret string, body []byte, sigHeader string) bool {
+	if secret == "" {
+		return false
+	}
+	sigHeader = strings.TrimSpace(sigHeader)
+	if !strings.HasPrefix(sigHeader, "sha256=") {
+		return false
+	}
+	got, err := hex.DecodeString(strings.TrimPrefix(sigHeader, "sha256="))
+	if err != nil || len(got) != sha256.Size {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	return hmac.Equal(got, mac.Sum(nil))
+}
+
 // webhook ingests external events (GitHub, Feishu/Lark, anything that can
 // POST JSON). It acknowledges immediately; filtering and routing happen in
 // the inbox, never in the request path.
 func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
-	key := r.URL.Query().Get("key")
-	want := s.hookKey()
-	if subtle.ConstantTimeCompare([]byte(key), []byte(want)) != 1 && !ownerIdentity(s.identity(r)) {
-		writeJSON(w, 401, map[string]any{"error": "bad hook key"})
-		return
-	}
 	src := strings.ToLower(r.PathValue("source"))
 	if !nameRe.MatchString(src) {
 		writeJSON(w, 400, map[string]any{"error": "bad source name"})
 		return
 	}
-	raw, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
+	s.sup.mu.Lock()
+	pol := s.sup.st.policyFor("webhook:" + src)
+	s.sup.mu.Unlock()
+	secret := strings.TrimSpace(pol.Secret)
+
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
+	if err != nil {
+		writeJSON(w, 413, map[string]any{"error": "request body too large"})
+		return
+	}
+
+	if secret != "" {
+		if !verifyWebhookHMAC256(secret, raw, r.Header.Get("X-Hub-Signature-256")) {
+			writeJSON(w, 401, map[string]any{"error": "invalid webhook signature"})
+			return
+		}
+	} else {
+		key := r.URL.Query().Get("key")
+		want := s.hookKey()
+		if subtle.ConstantTimeCompare([]byte(key), []byte(want)) != 1 && !ownerIdentity(s.identity(r)) {
+			writeJSON(w, 401, map[string]any{"error": "bad hook key"})
+			return
+		}
+	}
+
 	var payload map[string]any
 	json.Unmarshal(raw, &payload)
 
@@ -2114,7 +2151,10 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 	t := s.sup.Ingest("webhook:"+src, thread, from, text, idem, "", "")
 	res := map[string]any{"ok": true}
 	if t != nil {
-		res["trigger"], res["action"] = t.ID, t.Action
+		s.sup.mu.Lock()
+		_ = s.sup.saveLocked()
+		s.sup.mu.Unlock()
+		res["trigger"], res["action"], res["status"] = t.ID, t.Action, t.Status
 	} else {
 		res["duplicate"] = true
 	}

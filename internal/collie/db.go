@@ -24,7 +24,8 @@ PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
 CREATE TABLE IF NOT EXISTS kv       (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS triggers (id TEXT PRIMARY KEY, n INTEGER NOT NULL, at INTEGER NOT NULL,
-                                     status TEXT NOT NULL, source TEXT NOT NULL, thread TEXT NOT NULL, data TEXT NOT NULL);
+                                     status TEXT NOT NULL, source TEXT NOT NULL, thread TEXT NOT NULL,
+                                     key TEXT NOT NULL DEFAULT '', data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS triggers_status ON triggers(status);
 CREATE INDEX IF NOT EXISTS triggers_thread ON triggers(thread, n);
 CREATE INDEX IF NOT EXISTS triggers_n ON triggers(n);
@@ -128,6 +129,10 @@ func openDB(path string) (*sql.DB, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := migrateTriggerKeys(db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if err := migrateReviewLedger(db); err != nil {
 		db.Close()
 		return nil, err
@@ -137,6 +142,67 @@ func openDB(path string) (*sql.DB, error) {
 		return nil, err
 	}
 	return db, nil
+}
+
+func migrateTriggerKeys(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(triggers)`)
+	if err != nil {
+		return err
+	}
+	hasKeyCol := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == "key" {
+			hasKeyCol = true
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	var idxName string
+	hasUniqueIdx := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='index' AND name='triggers_key_unique'`).Scan(&idxName) == nil
+	if hasKeyCol && hasUniqueIdx {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if !hasKeyCol {
+		if _, err := tx.Exec(`ALTER TABLE triggers ADD COLUMN key TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`UPDATE triggers SET key = COALESCE(json_extract(data, '$.key'), '') WHERE key = '' AND COALESCE(json_extract(data, '$.key'), '') <> ''`); err != nil {
+		return err
+	}
+	// Clean up any historical duplicate non-empty keys before creating the
+	// partial unique index, keeping the earliest trigger (lowest n, at, rowid).
+	if _, err := tx.Exec(`UPDATE triggers
+		SET key = '', data = json_remove(data, '$.key')
+		WHERE key <> ''
+		  AND rowid NOT IN (
+			SELECT rowid FROM (
+				SELECT rowid, ROW_NUMBER() OVER (PARTITION BY key ORDER BY n ASC, at ASC, rowid ASC) AS rn
+				FROM triggers
+				WHERE key <> ''
+			) WHERE rn = 1
+		  )`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS triggers_key_unique ON triggers(key) WHERE key <> ''`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func sqliteAutoVacuumMode(mode int) string {
@@ -509,8 +575,8 @@ func saveStateDelta(db *sql.DB, st *State, delta *stateDelta) error {
 	}
 
 	if delta.full || len(delta.triggers) > 0 {
-		stmt, err := tx.Prepare(`INSERT INTO triggers(id,n,at,status,source,thread,data) VALUES(?,?,?,?,?,?,?)
-		     ON CONFLICT(id) DO UPDATE SET status=excluded.status, data=excluded.data`)
+		stmt, err := tx.Prepare(`INSERT INTO triggers(id,n,at,status,source,thread,key,data) VALUES(?,?,?,?,?,?,?,?)
+		     ON CONFLICT(id) DO UPDATE SET status=excluded.status, key=excluded.key, data=excluded.data`)
 		if err != nil {
 			return err
 		}
@@ -518,7 +584,7 @@ func saveStateDelta(db *sql.DB, st *State, delta *stateDelta) error {
 			if !delta.full && !delta.triggers[t.ID] {
 				continue
 			}
-			if _, err := stmt.Exec(t.ID, idNum(t.ID), t.At.Unix(), t.Status, t.Source, t.Thread, js(t)); err != nil {
+			if _, err := stmt.Exec(t.ID, idNum(t.ID), t.At.Unix(), t.Status, t.Source, t.Thread, t.Key, js(t)); err != nil {
 				stmt.Close()
 				return err
 			}

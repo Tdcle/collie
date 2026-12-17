@@ -1127,6 +1127,7 @@
       const policies = $$(".policy").map((row) => ({
         source: $("[data-f=source]", row).value.trim(), action: $("[data-f=action]", row).value,
         allow: $("[data-f=allow]", row).value.split(",").map((x) => x.trim()).filter(Boolean),
+        ...(row.dataset.secret ? { secret: row.dataset.secret } : {}),
       })).filter((p) => p.source);
       try { await api("/api/super/settings", { body: { policies } }); toast("过滤规则已保存"); } catch (err) { toast(err.message, "attn"); }
     }

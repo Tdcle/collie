@@ -28,7 +28,7 @@ type Trigger struct {
 	Text      string    `json:"text"`
 	At        time.Time `json:"at"`
 	Action    string    `json:"action"` // respond | candidate | ignore (fast-path decision)
-	Status    string    `json:"status"` // queued | delivered | ignored
+	Status    string    `json:"status"` // queued | delivered | ignored | observed
 	Targets   []string  `json:"targets,omitempty"`
 	Key       string    `json:"key,omitempty"` // idempotency key
 	Ref       string    `json:"ref,omitempty"` // related object id (worker, timer…)
@@ -185,9 +185,10 @@ type Timer struct {
 
 // Policy is the deterministic fast-path filter for one trigger source.
 type Policy struct {
-	Source string   `json:"source"` // e.g. webhook:github, webhook:feishu, webhook:*
-	Action string   `json:"action"` // respond | candidate | ignore
+	Source string   `json:"source"`           // e.g. webhook:github, webhook:feishu, webhook:*
+	Action string   `json:"action"`           // respond | candidate | observe | ignore
 	Allow  []string `json:"allow,omitempty"`
+	Secret string   `json:"secret,omitempty"` // optional HMAC-SHA256 secret for X-Hub-Signature-256
 }
 
 type RoleProfile struct {

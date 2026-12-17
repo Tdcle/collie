@@ -640,13 +640,27 @@ func (sp *Super) Ingest(source, thread, from, text, key, target, ref string) *Tr
 	return sp.ingestLocked(source, thread, from, text, key, target, ref)
 }
 
-func (sp *Super) ingestLocked(source, thread, from, text, key, target, ref string) *Trigger {
-	if key != "" {
-		for i := len(sp.st.Triggers) - 1; i >= 0 && i > len(sp.st.Triggers)-400; i-- {
-			if sp.st.Triggers[i].Key == key {
-				return nil
-			}
+func (sp *Super) hasTriggerKeyLocked(key string) bool {
+	if key == "" {
+		return false
+	}
+	for i := len(sp.st.Triggers) - 1; i >= 0; i-- {
+		if sp.st.Triggers[i].Key == key {
+			return true
 		}
+	}
+	if sp.db != nil {
+		var exists int
+		if err := sp.db.QueryRow(`SELECT 1 FROM triggers WHERE key=? LIMIT 1`, key).Scan(&exists); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (sp *Super) ingestLocked(source, thread, from, text, key, target, ref string) *Trigger {
+	if sp.hasTriggerKeyLocked(key) {
+		return nil
 	}
 	if thread == "" {
 		thread = mainThread
@@ -662,10 +676,14 @@ func (sp *Super) ingestLocked(source, thread, from, text, key, target, ref strin
 	}
 	if action == "ignore" {
 		t.Status = "ignored"
+	} else if action == "observe" {
+		t.Status = "observed"
 	} else if target != "" {
 		t.Targets = []string{target}
 	}
-	sp.wakeEngineLocked(target)
+	if t.Status == "queued" {
+		sp.wakeEngineLocked(target)
+	}
 	sp.st.Triggers = append(sp.st.Triggers, t)
 	th := sp.threadLocked(thread)
 	th.LastAt = t.At
