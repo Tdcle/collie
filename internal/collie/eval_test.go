@@ -426,6 +426,29 @@ func TestLedgerAcceptCLI(t *testing.T) {
 	assertMetric(t, getEval(t, f.hub, ""), "delivery_first_pass_pct", "ok", 100)
 }
 
+func TestEvalChartsPendingAndOverdueProposals(t *testing.T) {
+	s, sp := newTestServerEnv(t)
+	exec := ledgerOK[sql.Result](t)
+	now := time.Now()
+	exec(sp.db.Exec(`INSERT INTO project_memory_proposals
+		(proposal_id,project_id,layer,slug,base_rev,proposed_content,evidence_refs,status,author,source_task_id,source_attempt_id)
+		VALUES
+		('p-fresh','proj','decisions','fresh',0,'body','[]','pending','w','t1','a1'),
+		('p-overdue','proj','decisions','overdue',0,'body','[]','pending','w','t2','a2'),
+		('p-approved','proj','decisions','done',0,'body','[]','approved','w','t3','a3')`))
+	exec(sp.db.Exec(`UPDATE proposal_clock SET observed_at=? WHERE proposal_id='p-fresh'`, now.Add(-2*time.Hour).UnixMilli()))
+	exec(sp.db.Exec(`UPDATE proposal_clock SET observed_at=? WHERE proposal_id='p-overdue'`, now.Add(-8*24*time.Hour).UnixMilli()))
+	exec(sp.db.Exec(`UPDATE proposal_clock SET observed_at=? WHERE proposal_id='p-approved'`, now.Add(-10*24*time.Hour).UnixMilli()))
+
+	r := getEval(t, s, "")
+	if r.Charts == nil {
+		t.Fatalf("expected non-nil eval charts")
+	}
+	if r.Charts.Memory.PendingProposals != 2 || r.Charts.Memory.OverdueProposals != 1 {
+		t.Fatalf("pending/overdue proposals = %d/%d, want 2/1", r.Charts.Memory.PendingProposals, r.Charts.Memory.OverdueProposals)
+	}
+}
+
 func Example_commandGroupHelp() {
 	for _, cmd := range []string{"project-memory", "ledger"} {
 		for _, flag := range []string{"-h", "--help"} {

@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	storageGCBatchLimit         = 500
+	storageGCBatchLimit         = 200
 	storageGCMaxBatchesPerCycle = 10
 	storageDeltaRetention       = 7 * 24 * time.Hour
 	storageToolCompactRetention = 48 * time.Hour
@@ -22,8 +22,9 @@ const (
 )
 
 var (
-	storageGCInitialDelay = 5 * time.Minute
-	storageGCInterval     = time.Hour
+	storageGCInitialDelay         = 5 * time.Minute
+	storageGCInterval             = time.Hour
+	storageWALCheckpointThreshold = int64(16 << 20)
 )
 
 const storageSchema = `
@@ -452,7 +453,40 @@ func runStorageGC(ctx context.Context, db *sql.DB, now time.Time, batchLimit, ma
 			break
 		}
 	}
+	if ctx.Err() == nil {
+		if triggered, busy, logFrames, checkpointed, err := maybeCheckpointWAL(ctx, db); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("storage gc wal checkpoint: %v", err)
+		} else if triggered {
+			log.Printf("storage gc wal checkpoint(PASSIVE): busy=%d log=%d checkpointed=%d", busy, logFrames, checkpointed)
+		}
+	}
 	return total, nil
+}
+
+// maybeCheckpointWAL triggers a non-blocking PASSIVE checkpoint when the main
+// database's WAL file exceeds storageWALCheckpointThreshold.
+func maybeCheckpointWAL(ctx context.Context, db *sql.DB) (triggered bool, busy, logFrames, checkpointed int, err error) {
+	if db == nil || storageWALCheckpointThreshold <= 0 {
+		return false, 0, 0, 0, nil
+	}
+	var path string
+	if err := db.QueryRowContext(ctx, "SELECT file FROM pragma_database_list WHERE name='main'").Scan(&path); err != nil || path == "" {
+		return false, 0, 0, 0, err
+	}
+	fi, statErr := os.Stat(path + "-wal")
+	if statErr != nil {
+		if os.IsNotExist(statErr) {
+			return false, 0, 0, 0, nil
+		}
+		return false, 0, 0, 0, statErr
+	}
+	if fi.Size() < storageWALCheckpointThreshold {
+		return false, 0, 0, 0, nil
+	}
+	if err := db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)").Scan(&busy, &logFrames, &checkpointed); err != nil {
+		return true, 0, 0, 0, err
+	}
+	return true, busy, logFrames, checkpointed, nil
 }
 
 func (sp *Super) autoStorageGC(ctx context.Context) {

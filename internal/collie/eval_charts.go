@@ -307,8 +307,9 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 
 		// Pending & overdue (>7d) memory proposals + pending outbox count.
 		overdueCut := nowMS - (7 * 24 * time.Hour).Milliseconds()
-		_ = roDB.QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (WHERE created_at <= ?)
-			FROM project_memory_proposals WHERE status='pending'`, overdueCut).Scan(&c.Memory.PendingProposals, &c.Memory.OverdueProposals)
+		_ = roDB.QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (WHERE pc.observed_at <= ?)
+			FROM project_memory_proposals p LEFT JOIN proposal_clock pc ON pc.proposal_id = p.proposal_id
+			WHERE p.status='pending'`, overdueCut).Scan(&c.Memory.PendingProposals, &c.Memory.OverdueProposals)
 		_ = roDB.QueryRowContext(ctx, `SELECT count(*) FROM task_outbox WHERE status='pending'`).Scan(&c.Brain.PendingOutbox)
 
 		if sizes, wal, ok := s.cachedStorageSizes(ctx); ok {

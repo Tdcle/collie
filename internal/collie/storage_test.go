@@ -463,3 +463,42 @@ func TestRetentionPreviewReportsAutoVacuumWarning(t *testing.T) {
 		t.Fatalf("expected warning for auto_vacuum=0, got %+v", plan)
 	}
 }
+
+func TestOpenDBJournalSizeLimitAndPassiveWALCheckpoint(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal-limit.db")
+	db, err := openDB(path)
+	if err != nil {
+		t.Fatalf("openDB: %v", err)
+	}
+	defer db.Close()
+
+	var limit int64
+	if err := db.QueryRow("PRAGMA journal_size_limit").Scan(&limit); err != nil || limit != 16777216 {
+		t.Fatalf("PRAGMA journal_size_limit = %d (err=%v), want 16777216", limit, err)
+	}
+
+	// Write enough data to grow the WAL file past a small test threshold.
+	blob := strings.Repeat("w", 4096)
+	for i := 0; i < 32; i++ {
+		if _, err := db.Exec("INSERT INTO kv(k,v) VALUES(?,?)", "wal-test-"+string(rune('a'+i%26))+string(rune('0'+i/26)), blob); err != nil {
+			t.Fatalf("insert %d: %v", i, err)
+		}
+	}
+
+	prevThreshold := storageWALCheckpointThreshold
+	defer func() { storageWALCheckpointThreshold = prevThreshold }()
+
+	// Above WAL size -> should not trigger.
+	storageWALCheckpointThreshold = 64 << 20
+	triggered, _, _, _, err := maybeCheckpointWAL(t.Context(), db)
+	if err != nil || triggered {
+		t.Fatalf("high threshold: triggered=%v err=%v, want false/nil", triggered, err)
+	}
+
+	// Below WAL size -> should trigger PASSIVE checkpoint and checkpoint frames.
+	storageWALCheckpointThreshold = 1024
+	triggered, busy, logFrames, checkpointed, err := maybeCheckpointWAL(t.Context(), db)
+	if err != nil || !triggered || busy != 0 || logFrames <= 0 || checkpointed != logFrames {
+		t.Fatalf("low threshold: triggered=%v busy=%d log=%d checkpointed=%d err=%v", triggered, busy, logFrames, checkpointed, err)
+	}
+}

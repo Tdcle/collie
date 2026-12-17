@@ -22,6 +22,7 @@ const schema = `
 PRAGMA auto_vacuum=INCREMENTAL;
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
+PRAGMA journal_size_limit=16777216;
 CREATE TABLE IF NOT EXISTS kv       (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS triggers (id TEXT PRIMARY KEY, n INTEGER NOT NULL, at INTEGER NOT NULL,
                                      status TEXT NOT NULL, source TEXT NOT NULL, thread TEXT NOT NULL,
@@ -107,7 +108,7 @@ COMMIT;
 `
 
 func openDB(path string) (*sql.DB, error) {
-	db, err := openObservedSQLite(sqliteURI(path, "_pragma=busy_timeout(5000)"))
+	db, err := openObservedSQLite(sqliteURI(path, "_pragma=busy_timeout(5000)&_pragma=journal_size_limit(16777216)"))
 	if err != nil {
 		return nil, err
 	}
