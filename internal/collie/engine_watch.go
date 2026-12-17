@@ -18,7 +18,10 @@ CREATE TABLE IF NOT EXISTS engine_turn_watch(
  started_at INTEGER NOT NULL, event_at INTEGER NOT NULL DEFAULT 0, probe_at INTEGER NOT NULL DEFAULT 0,
  report_at INTEGER NOT NULL DEFAULT 0, checked_at INTEGER NOT NULL DEFAULT 0,
  phase TEXT NOT NULL DEFAULT 'active', tool INTEGER NOT NULL DEFAULT 0,
- fresh INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(attempt_id,turn_id)
+ fresh INTEGER NOT NULL DEFAULT 0,
+ tool_err_type TEXT NOT NULL DEFAULT '',
+ tool_err_streak INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(attempt_id,turn_id)
 );
 CREATE TRIGGER IF NOT EXISTS watch_end_attempt AFTER UPDATE OF ended_at ON task_attempts
  WHEN NEW.ended_at>0 BEGIN
@@ -32,9 +35,15 @@ CREATE TRIGGER IF NOT EXISTS watch_formal_report AFTER INSERT ON task_events
 END;
 `
 
+type toolOutcome struct {
+	kind   string
+	failed bool
+}
+
 type turnActivity struct {
-	seq  uint64
-	tool *bool
+	seq      uint64
+	tool     *bool
+	outcomes []toolOutcome
 }
 
 // Collapse high-volume delta pages before writing the per-turn watermarks.
@@ -46,6 +55,28 @@ func (m *ledgerMutation) recordActivity(w Worker, turns map[string]turnActivity)
  tool=coalesce(?5,tool),report_at=max(report_at,excluded.report_at)
  WHERE excluded.seq>=seq`, w.AttemptID, id, a.seq, m.now, a.tool)
 		if err != nil {
+			return err
+		}
+		if len(a.outcomes) == 0 {
+			continue
+		}
+		var errType string
+		var errStreak int
+		if err := m.tx.QueryRow(`SELECT tool_err_type, tool_err_streak FROM engine_turn_watch WHERE attempt_id=? AND turn_id=?`, w.AttemptID, id).Scan(&errType, &errStreak); err != nil {
+			return err
+		}
+		for _, oc := range a.outcomes {
+			if !oc.failed {
+				errType, errStreak = "", 0
+				continue
+			}
+			if errType == oc.kind {
+				errStreak++
+			} else {
+				errType, errStreak = oc.kind, 1
+			}
+		}
+		if _, err := m.tx.Exec(`UPDATE engine_turn_watch SET tool_err_type=?, tool_err_streak=? WHERE attempt_id=? AND turn_id=?`, errType, errStreak, w.AttemptID, id); err != nil {
 			return err
 		}
 	}
@@ -67,6 +98,8 @@ type turnWatch struct {
 	started, event, probe, report, checked int64
 	tool, blocked, result, progress        bool
 	fresh                                  int
+	toolErrType                            string
+	toolErrStreak                          int
 }
 
 type engineAttention struct {
@@ -78,8 +111,10 @@ type engineAttention struct {
 }
 
 const (
-	watchSleepJumpThreshold = 30 * time.Second
-	watchStallAbortTimeout  = 15 * time.Minute
+	watchSleepJumpThreshold       = 30 * time.Second
+	watchStallAbortTimeout        = 15 * time.Minute
+	watchToolErrorStreakThreshold = 5
+	watchMaxTurnDuration          = 45 * time.Minute
 )
 
 // checkWatchSleepJump detects host suspend/hibernate gaps between consecutive
@@ -103,20 +138,21 @@ func (sp *Super) checkWatchSleepJump(now time.Time) bool {
 	if wallDelta <= watchSleepJumpThreshold && monoDelta <= watchSleepJumpThreshold {
 		return false
 	}
-	if err := sp.resetTurnWatchSilence(now); err != nil {
+	if err := sp.resetTurnWatchSilence(now, max(wallDelta, monoDelta)); err != nil {
 		log.Printf("engine watch sleep reset: %v", err)
 	}
 	return true
 }
 
-func (sp *Super) resetTurnWatchSilence(now time.Time) error {
+func (sp *Super) resetTurnWatchSilence(now time.Time, sleepDelta time.Duration) error {
 	if sp == nil || sp.db == nil {
 		return nil
 	}
 	ms := now.UnixMilli()
+	shiftMs := max(int64(0), sleepDelta.Milliseconds())
 	_, err := sp.db.Exec(`UPDATE engine_turn_watch
- SET event_at=max(event_at,?), probe_at=max(probe_at,?), checked_at=max(checked_at,?)
- WHERE phase='active'`, ms, ms, ms)
+ SET started_at=min(?, started_at+?), event_at=max(event_at,?), probe_at=max(probe_at,?), checked_at=max(checked_at,?)
+ WHERE phase='active'`, ms, shiftMs, ms, ms, ms)
 	return err
 }
 
@@ -155,14 +191,14 @@ func (sp *Super) watchEngineDB(w Worker, snap *SessionSnapshot, now time.Time) (
 		}
 	}
 	var a turnWatch
-	err := sp.db.QueryRow(`SELECT turn_id,phase,seq,started_at,event_at,probe_at,report_at,checked_at,tool,fresh,
+	err := sp.db.QueryRow(`SELECT turn_id,phase,seq,started_at,event_at,probe_at,report_at,checked_at,tool,fresh,tool_err_type,tool_err_streak,
  EXISTS(SELECT 1 FROM task_requests WHERE attempt_id=?1 AND status='open'),
  EXISTS(SELECT 1 FROM task_events WHERE attempt_id=?1 AND audit_only=0 AND kind='report_result'),
  EXISTS(SELECT 1 FROM task_events WHERE attempt_id=?1 AND audit_only=0 AND kind='report_progress'
  AND seq>coalesce((SELECT report_seq FROM engine_deliveries WHERE attempt_id=?1 AND after_seq<watch.seq ORDER BY after_seq DESC,rowid DESC LIMIT 1),0))
  FROM engine_turn_watch watch JOIN tasks t ON t.latest_attempt_id=watch.attempt_id
  WHERE watch.attempt_id=?1 AND t.schedule_state NOT IN ('terminal','queued')
- ORDER BY seq DESC,watch.rowid DESC LIMIT 1`, w.AttemptID).Scan(&a.turn, &a.phase, &a.seq, &a.started, &a.event, &a.probe, &a.report, &a.checked, &a.tool, &a.fresh, &a.blocked, &a.result, &a.progress)
+ ORDER BY seq DESC,watch.rowid DESC LIMIT 1`, w.AttemptID).Scan(&a.turn, &a.phase, &a.seq, &a.started, &a.event, &a.probe, &a.report, &a.checked, &a.tool, &a.fresh, &a.toolErrType, &a.toolErrStreak, &a.blocked, &a.result, &a.progress)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -211,6 +247,40 @@ func (sp *Super) watchEngineDB(w Worker, snap *SessionSnapshot, now time.Time) (
 		}
 		return &engineAttention{turn: a.turn, code: "empty", reason: reason + "，请核对结果"}, nil
 	}
+	silentMs := ms - max(last, a.report)
+	// If silent for >= 15 minutes with no active approval request and no active
+	// tool call, auto-abort the wedged turn and wake Router with turn_stalled.
+	if silentMs >= watchStallAbortTimeout.Milliseconds() && snap != nil && snap.ActiveTurn != nil && !a.blocked && !a.tool {
+		active := *snap.ActiveTurn
+		return &engineAttention{
+			turn:   a.turn,
+			code:   "turn_stalled",
+			reason: "活动轮静默超过 15 分钟且无活跃工具或审批，已自动中止（turn_stalled）",
+			abort:  true,
+			active: &active,
+		}, nil
+	}
+	// Hard wall-clock duration guard for active non-blocked turns (covers live
+	// tool/edit loops where events keep arriving and reset silence timers).
+	if a.started > 0 && ms-a.started >= watchMaxTurnDuration.Milliseconds() && snap != nil && snap.ActiveTurn != nil && !a.blocked {
+		return &engineAttention{
+			turn:   a.turn,
+			code:   "turn_timeout",
+			reason: fmt.Sprintf("活动轮已持续运行超过 %d 分钟（非等待审批），请核查是否陷入死循环（turn_timeout）", int(watchMaxTurnDuration/time.Minute)),
+		}, nil
+	}
+	// Consecutive same-type tool error guard (resets to 0 on any tool success).
+	if !a.blocked && a.toolErrStreak >= watchToolErrorStreakThreshold {
+		toolKind := a.toolErrType
+		if toolKind == "" {
+			toolKind = "tool"
+		}
+		return &engineAttention{
+			turn:   a.turn,
+			code:   "tool_error_loop",
+			reason: fmt.Sprintf("同类工具（%s）连续失败 %d 次，疑似陷入死循环，请介入核查（tool_error_loop）", toolKind, a.toolErrStreak),
+		}, nil
+	}
 	if ms-last < 120000 {
 		return nil, nil
 	}
@@ -224,21 +294,8 @@ func (sp *Super) watchEngineDB(w Worker, snap *SessionSnapshot, now time.Time) (
 			return nil, nil
 		}
 	}
-	silentMs := ms - max(last, a.report)
 	if silentMs < 600000 {
 		return nil, nil
-	}
-	// If silent for >= 15 minutes with no active approval request and no active
-	// tool call, auto-abort the wedged turn and wake Router with turn_stalled.
-	if silentMs >= watchStallAbortTimeout.Milliseconds() && snap != nil && snap.ActiveTurn != nil && !a.blocked && !a.tool {
-		active := *snap.ActiveTurn
-		return &engineAttention{
-			turn:   a.turn,
-			code:   "turn_stalled",
-			reason: "活动轮静默超过 15 分钟且无活跃工具或审批，已自动中止（turn_stalled）",
-			abort:  true,
-			active: &active,
-		}, nil
 	}
 	reason := "活动轮无新事件"
 	switch {

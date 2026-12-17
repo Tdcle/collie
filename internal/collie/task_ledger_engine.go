@@ -195,6 +195,14 @@ func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap Sess
 			if tool, ok := e.(*ToolActivity); ok {
 				running := tool.Phase != "completed" && tool.Phase != "failed"
 				a.tool = &running
+				if !running {
+					kind := strings.ToLower(strings.TrimSpace(tool.Type))
+					if kind == "" {
+						kind = "tool"
+					}
+					failed := tool.Phase == "failed" || toolOutputIndicatesFailure(tool.Item)
+					a.outcomes = append(a.outcomes, toolOutcome{kind: kind, failed: failed})
+				}
 			}
 			turns[h.TurnID] = a
 		}

@@ -138,6 +138,10 @@ func openDB(path string) (*sql.DB, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := migrateEngineTurnWatch(db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if err := migrateReviewLedger(db); err != nil {
 		db.Close()
 		return nil, err
@@ -147,6 +151,53 @@ func openDB(path string) (*sql.DB, error) {
 		return nil, err
 	}
 	return db, nil
+}
+
+func migrateEngineTurnWatch(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(engine_turn_watch)`)
+	if err != nil {
+		return err
+	}
+	hasType, hasStreak := false, false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		switch name {
+		case "tool_err_type":
+			hasType = true
+		case "tool_err_streak":
+			hasStreak = true
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if hasType && hasStreak {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if !hasType {
+		if _, err := tx.Exec(`ALTER TABLE engine_turn_watch ADD COLUMN tool_err_type TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if !hasStreak {
+		if _, err := tx.Exec(`ALTER TABLE engine_turn_watch ADD COLUMN tool_err_streak INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func migratePitfalls(db *sql.DB) error {

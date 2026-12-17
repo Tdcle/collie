@@ -381,3 +381,115 @@ func TestWorkerNonRetryableOverloadErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestWatchConsecutiveToolErrorStreakAndReset(t *testing.T) {
+	sp, w, s := watchFixture(t)
+	h := emptyEvent(w, 1).EventHeader
+	s.ActiveTurn = &h.TurnRef
+
+	seq := uint64(0)
+	emitTool := func(kind, phase, item string) {
+		seq++
+		ev := ToolActivity{
+			EventHeader: EventHeader{TurnRef: h.TurnRef, Sequence: seq},
+			ItemID:      "it",
+			Type:        kind,
+			Phase:       phase,
+			Item:        json.RawMessage(item),
+		}
+		watchEvent(t, sp, w, ev)
+		s.Sequence = seq
+	}
+
+	now := time.Now()
+	// 4 consecutive failures (mix of phase=failed and exitCode!=0) must NOT alert yet.
+	for i := 0; i < 4; i++ {
+		if i%2 == 0 {
+			emitTool("commandExecution", "failed", `{"error":"build failed"}`)
+		} else {
+			emitTool("commandExecution", "completed", `{"rawOutput":{"exitCode":1,"output":"err"}}`)
+		}
+	}
+	checkWatch(t, sp, w, &s, now.Add(2*time.Second))
+	assertWatch(t, sp, 0)
+
+	// A single successful tool completion resets the streak to 0.
+	emitTool("commandExecution", "completed", `{"rawOutput":{"exitCode":0,"output":"ok"}}`)
+	var errType string
+	var errStreak int
+	if err := sp.db.QueryRow("SELECT tool_err_type, tool_err_streak FROM engine_turn_watch WHERE attempt_id=? AND turn_id=?", w.AttemptID, h.TurnID).Scan(&errType, &errStreak); err != nil {
+		t.Fatal(err)
+	}
+	if errType != "" || errStreak != 0 {
+		t.Fatalf("expected streak reset after success, got type=%q streak=%d", errType, errStreak)
+	}
+
+	// Switching tool types restarts the streak at 1 instead of mixing unrelated tools.
+	for i := 0; i < 3; i++ {
+		emitTool("commandExecution", "failed", `{}`)
+	}
+	for i := 0; i < 2; i++ {
+		emitTool("fileChange", "failed", `{}`)
+	}
+	checkWatch(t, sp, w, &s, now.Add(4*time.Second))
+	assertWatch(t, sp, 0)
+
+	// 5 consecutive failures of the same tool type triggers tool_error_loop immediately
+	// even while events are fresh (< 120s silence).
+	for i := 0; i < 5; i++ {
+		emitTool("commandExecution", "failed", `{}`)
+	}
+	checkWatch(t, sp, w, &s, now.Add(5*time.Second))
+	checkWatch(t, sp, w, &s, now.Add(6*time.Second)) // deduped
+	assertWatch(t, sp, 1)
+	if !strings.Contains(sp.st.Entries[0].Text, "tool_error_loop") || !strings.Contains(sp.st.Entries[0].Text, "commandexecution") {
+		t.Fatalf("expected tool_error_loop notice for commandexecution, got %q", sp.st.Entries[0].Text)
+	}
+}
+
+func TestWatchHardTurnDurationGuard(t *testing.T) {
+	sp, w, s := watchFixture(t)
+	h := emptyEvent(w, 1).EventHeader
+	s.ActiveTurn = &h.TurnRef
+
+	// Active tool with very recent event_at (5s ago) but started 46m ago.
+	watchEvent(t, sp, w, ToolActivity{EventHeader: h, Phase: "started", ItemID: "t1", Type: "commandExecution"})
+	now := time.Now().Round(0)
+	started := now.Add(-46 * time.Minute)
+	recent := now.Add(-5 * time.Second)
+	if _, err := sp.db.Exec("UPDATE engine_turn_watch SET started_at=?, event_at=? WHERE attempt_id=? AND turn_id=?", started.UnixMilli(), recent.UnixMilli(), w.AttemptID, h.TurnID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Waiting for approval (blocked) must NOT trigger turn_timeout.
+	blockedSnap := s
+	blockedSnap.Pending = []PendingInput{{EventHeader: h}}
+	attnBlocked, err := sp.watchEngineDB(*w, &blockedSnap, now)
+	if err != nil || attnBlocked != nil {
+		t.Fatalf("blocked turn at 46m with recent event must not trigger turn_timeout, got attn=%+v err=%v", attnBlocked, err)
+	}
+
+	// Non-blocked active turn at 46m triggers turn_timeout even though tool=1 and event was 5s ago.
+	checkWatch(t, sp, w, &s, now)
+	checkWatch(t, sp, w, &s, now.Add(2*time.Second)) // deduped
+	assertWatch(t, sp, 1)
+	if !strings.Contains(sp.st.Entries[0].Text, "turn_timeout") {
+		t.Fatalf("expected turn_timeout notice, got %q", sp.st.Entries[0].Text)
+	}
+
+	// Host sleep jump shifts started_at forward so waking after a 60m sleep does not false-alarm.
+	sp2, w2, s2 := watchFixture(t)
+	h2 := emptyEvent(w2, 1).EventHeader
+	s2.ActiveTurn = &h2.TurnRef
+	t0 := time.Now().Round(0)
+	checkWatch(t, sp2, w2, &s2, t0)
+	sp2.checkWatchSleepJump(t0)
+	wake := t0.Add(60 * time.Minute)
+	if !sp2.checkWatchSleepJump(wake) {
+		t.Fatal("expected 60m jump to trigger sleep reset")
+	}
+	attnAfterWake, err := sp2.watchEngineDB(*w2, &s2, wake.Add(1*time.Minute))
+	if err != nil || attnAfterWake != nil {
+		t.Fatalf("expected no turn_timeout right after 60m sleep wake, got attn=%+v err=%v", attnAfterWake, err)
+	}
+}
