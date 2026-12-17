@@ -68,12 +68,6 @@ func TestWindowsHelpers(t *testing.T) {
 	if got := progName([]string{`C:\Users\Alice\.local\bin\claude.exe`}); got != "claude" {
 		t.Errorf("progName exe = %q", got)
 	}
-	if !trustDialogFor("Do you trust the files in this folder?\n\n  C:\\Users\\Alice\\repo\n", `C:\Users\Alice\repo`, `~\repo`) {
-		t.Errorf("trustDialogFor should match Windows folder")
-	}
-	if !trustDialogFor("Do you trust the files in this folder?\n\n  D:\\real\\repo\n", `C:\Users\Alice\repo`, `~\repo`) {
-		t.Errorf("trustDialogFor should match Windows folder basename after backslash")
-	}
 	if got := shellBin(`C:\Program Files\Collie\collie.exe`); got != `"C:/Program Files/Collie/collie.exe"` {
 		t.Errorf("shellBin = %q", got)
 	}

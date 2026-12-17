@@ -164,9 +164,6 @@ func TestParseApprovalCursorNumberedAndTrustChoice(t *testing.T) {
 	if len(a.Choices[0].Keys) != 2 || a.Choices[0].Keys[0] != "up" || a.Choices[0].Keys[1] != "enter" {
 		t.Fatalf("unexpected choice[0] keys: %#v", a.Choices[0].Keys)
 	}
-	if !isTrustChoice(a.Choices[1].Label) {
-		t.Fatalf("expected %q to match isTrustChoice", a.Choices[1].Label)
-	}
 }
 
 func TestSortedTimersOrder(t *testing.T) {

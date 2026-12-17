@@ -59,20 +59,6 @@ func TestRouterDocChanged(t *testing.T) {
 	}
 }
 
-func TestAgentStopLine(t *testing.T) {
-	cases := []struct{ screen, summary, want string }{
-		{"⏺ 正在读文件\n\n  ⎿  You've hit your usage limit · resets 5am\n\n> ", "正在读文件", "You've hit your usage limit · resets 5am"},
-		{"■ stream error: unexpected status 429 Too Many Requests\n", "", "stream error: unexpected status 429 Too Many Requests"},
-		{"⏺ 加了 rate limit 中间件，测试通过\n> ", "加了 rate limit 中间件，测试通过", ""}, // the work talking
-		{"  ⎿  Error: ENOENT no such file\n⏺ 改好了\n> ", "改好了", ""},      // a tool's error, not the agent's
-	}
-	for _, c := range cases {
-		if got := agentStopLine(c.screen, c.summary); got != c.want {
-			t.Errorf("%q: got %q, want %q", c.screen, got, c.want)
-		}
-	}
-}
-
 func TestDreamSkills(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "d.md")
 	os.WriteFile(p, []byte("归档了两个任务。\n可做成 skill：Dorado 只读查表、Spark 草稿读 HDFS。\n\n# 记录\n"), 0o600)

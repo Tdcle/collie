@@ -79,12 +79,6 @@ func TestIsHTTPSReqForwardedProto(t *testing.T) {
 }
 
 func TestWorkerFastFailureDetection(t *testing.T) {
-	claudeScreen := "❯ [collie] 1 new event\n\n● API Error: 402 Insufficient Balance (request_id: e5212276)\n\n✻ Crunched for 0s\n❯ "
-	gotStop := agentStopLine(claudeScreen, "(no output captured)")
-	if gotStop != "API Error: 402 Insufficient Balance (request_id: e5212276)" {
-		t.Fatalf("agentStopLine 402 = %q", gotStop)
-	}
-
 	res, err := runLocalShellCommand(t.Context(), t.TempDir(), "", "echo hello-exec", 10)
 	if err != nil || res.ExitCode != 0 || res.Output == "" {
 		t.Fatalf("runLocalShellCommand = %+v, err=%v", res, err)

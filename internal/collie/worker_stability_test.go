@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"strings"
 	"testing"
 	"time"
 )
@@ -37,12 +36,6 @@ func TestWorkerErrorClassificationAndFalsePositives(t *testing.T) {
 			t.Errorf("classifyWorkerAPIError(%q) = %+v, want Retryable=false", msg, got)
 		}
 	}
-
-	// Tool JSON and narrative prose must NOT trigger false positives.
-	toolScreen := "• Ran curl -s api.example.com\r\n  └ {\"error\": \"API Error: 502 Bad Gateway\"}\r\n● Checked the endpoint; it returned 502 once but recovered.\r\n❯ "
-	if got := agentStopLine(toolScreen, "Checked the endpoint; it returned 502 once but recovered."); got != "" {
-		t.Fatalf("tool JSON/prose false positive: %q", got)
-	}
 }
 
 func TestQuotaRemainingNoticeVsTrueExhaustion(t *testing.T) {
@@ -63,20 +56,6 @@ func TestQuotaRemainingNoticeVsTrueExhaustion(t *testing.T) {
 		}
 		if got := classifyWorkerAPIError(line); got.Message != "" {
 			t.Errorf("classifyWorkerAPIError(%q) = %+v, want empty", line, got)
-		}
-		if got := workerSummaryError(line); got != "" {
-			t.Errorf("workerSummaryError(%q) = %q, want empty", line, got)
-		}
-		screen := "● Done refactoring.\r\n" + line + "\r\n› "
-		if got := agentStopLine(screen, "Done refactoring."); got != "" {
-			t.Errorf("agentStopLine(%q) = %q, want empty", line, got)
-		}
-		if isAgentErrLine(line) {
-			t.Errorf("isAgentErrLine(%q) = true, want false", line)
-		}
-		routerScreen := "> [collie] check status\n" + line + "\n› "
-		if got := routerScreenError(routerScreen); got != "" {
-			t.Errorf("routerScreenError(%q) = %q, want empty", line, got)
 		}
 	}
 
@@ -99,20 +78,6 @@ func TestQuotaRemainingNoticeVsTrueExhaustion(t *testing.T) {
 		if got := classifyWorkerAPIError(line); got.Message == "" || got.Retryable {
 			t.Errorf("classifyWorkerAPIError(%q) = %+v, want non-empty Retryable=false", line, got)
 		}
-		if got := workerSummaryError(line); got == "" {
-			t.Errorf("workerSummaryError(%q) = empty, want match", line)
-		}
-		screen := "● Working...\r\n" + line + "\r\n› "
-		if got := agentStopLine(screen, "Working..."); got == "" {
-			t.Errorf("agentStopLine(%q) = empty, want match", line)
-		}
-		if !isAgentErrLine(line) {
-			t.Errorf("isAgentErrLine(%q) = false, want true", line)
-		}
-		routerScreen := "> [collie] check status\n" + line + "\n› "
-		if got := routerScreenError(routerScreen); got == "" {
-			t.Errorf("routerScreenError(%q) = empty, want match", line)
-		}
 		if got := classifyRouterTurnError(line); got != routerErrPermanent {
 			t.Errorf("classifyRouterTurnError(%q) = %v, want routerErrPermanent", line, got)
 		}
@@ -130,31 +95,12 @@ func TestNotFound404ClassificationAndSingleRetryCap(t *testing.T) {
 		"NOT_FOUND (code 404): Session missing",
 	}
 	for _, msg := range general404s {
-		if got := workerSummaryError(msg); got == "" {
-			t.Errorf("workerSummaryError(%q) = empty, want structured 404 match", msg)
-		}
 		got := classifyWorkerAPIError(msg)
 		if got.Message == "" || got.Retryable || got.MaxRetries != 0 {
 			t.Errorf("classifyWorkerAPIError(%q) = %+v, want Retryable=false MaxRetries=0", msg, got)
 		}
 		if rc := classifyRouterTurnError(msg); rc != routerErrPermanent {
 			t.Errorf("classifyRouterTurnError(%q) = %v, want routerErrPermanent", msg, rc)
-		}
-	}
-
-	// Bare 404 / prose must NOT false-positive as worker API errors.
-	prose404s := []string{
-		"Checked route /missing and got 404 as expected.",
-		"The test verified that missing records return not found.",
-		"Updated 404 handler in internal/web/router.go.",
-	}
-	for _, prose := range prose404s {
-		if got := workerSummaryError(prose); got != "" {
-			t.Errorf("workerSummaryError(%q) = %q, want empty (no bare 404 false positive)", prose, got)
-		}
-		screen := "● " + prose + "\r\n❯ "
-		if got := agentStopLine(screen, prose); got != "" {
-			t.Errorf("agentStopLine(%q) = %q, want empty", prose, got)
 		}
 	}
 
@@ -166,16 +112,6 @@ func TestNotFound404ClassificationAndSingleRetryCap(t *testing.T) {
 	}
 	if rc := classifyRouterTurnError(transient); rc != routerErrQuickTransient {
 		t.Fatalf("classifyRouterTurnError(%q) = %v, want routerErrQuickTransient", transient, rc)
-	}
-
-	// Multi-line agy error preserves the transient NOT_FOUND phrase over the generic banner.
-	multiSummary := "⚠ Agent execution terminated due to error\n" + transient
-	if got := workerSummaryError(multiSummary); !strings.Contains(got, transient) {
-		t.Fatalf("workerSummaryError(multiSummary) = %q, want to preserve %q", got, transient)
-	}
-	screen := "● Working...\n⚠ Agent execution terminated due to error\n⚠ " + transient + "\n❯ "
-	if got := agentStopLine(screen, "Working..."); got != transient {
-		t.Fatalf("agentStopLine(agy transient) = %q, want %q", got, transient)
 	}
 
 	// workerRetryWaitsFor caps backoff slice to MaxRetries (1) for transient 404,

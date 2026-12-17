@@ -3,7 +3,7 @@
 <h1 align="center">Collie</h1>
 
 <p align="center"><b>跨设备的多机编码 Agent 编排与协作总控台</b><br>
-Claude Code · Codex · Antigravity — 一个云端/内网 Hub，串联你的 Mac、Windows 与 Linux，一个会自主推进与记忆的 Super-Agent</p>
+Codex · Antigravity 原生结构化驱动（兼支持 Claude Code 侧栏只读观察）— 一个云端/内网 Hub，串联你的 Mac、Windows 与 Linux，一个会自主推进与记忆的 Super-Agent</p>
 
 <p align="center">
 <a href="#安装"><b>快速安装</b></a> ·
@@ -14,11 +14,11 @@ Claude Code · Codex · Antigravity — 一个云端/内网 Hub，串联你的 M
 
 <p align="center"><img src="docs/img/demo.gif" alt="给 Collie 发一句话：它派出 worker，worker 回报，Collie 汇总；决策卡片一点就回" width="900"></p>
 
-电脑上开着的 **Codex App / CLI**、**Claude Code** 或 **Antigravity** 会话，在手机或任意浏览器里打开就能直接接着聊：实时看结构化对话、中途插话（Steer）、一键中止、回答提问卡片、在线预览或下载跨机生成的 PDF / CSV / Office 产物。
+电脑上开着的 **Codex App / CLI** 与 **Antigravity** 会话，在手机或任意浏览器里打开就能直接接着聊：实时看结构化对话、中途插话（Steer）、一键中止、回答提问卡片、在线预览或下载跨机生成的 PDF / CSV / Office 产物；**Claude Code** 会话也在侧栏提供只读观察与历史检索。
 
 活多了就直接交给 **Collie** 主脑：它理解全局项目地图与各电脑模型剩余额度，把任务拆给合适的电脑并行执行，盯进度、处理卡点，并在任务完成、待确认提问或额度预警时通过飞书交互卡片第一时间通知你。
 
-> Collie 是一只边牧（Border Collie）：把分散在多台电脑上的 Agent（Codex / Antigravity / Pi）通过原生结构化协议聚成一支井然有序的协作团队。
+> Collie 是一只边牧（Border Collie）：把分散在多台电脑上的 Agent（Codex / Antigravity）通过原生结构化协议聚成一支井然有序的协作团队。
 
 ---
 
@@ -26,11 +26,11 @@ Claude Code · Codex · Antigravity — 一个云端/内网 Hub，串联你的 M
 
 - **全平台多机互联（macOS · Windows · Linux）** — 云端服务器跑一个轻量 **Hub**（甚至无需安装任何 Agent，纯做路由中枢），家里的 Windows 台式机、随身的 MacBook、实验室 Linux 机器运行 `collie node` 主动加密外连（yamux 多路复用长连接）。无需公网 IP、无需端口转发、无需配 SSH，合盖休眠唤醒后自动重连，离线期间项目与历史会话快照依然完整保留。
 - **项目工作区（Project Mode）与双向同步** — 侧边栏原生支持「项目 → 会话」层级管理，内置交互式远程目录树浏览器，支持与宿主机桌面端（如 Codex App）双向同步常用项目目录。
-- **四级智能派活 + 配额感知调度 + 休眠自动容灾** — 底部输入框默认**「自动派活」**（也可点击单次指定本次执行的电脑与模型，发送后自动复位）：
+- **四级智能派活 + 配额感知调度** — 底部输入框默认**「自动派活」**（也可点击单次指定本次执行的电脑与模型，发送后自动复位）：
   1. 显式指定（单次手动指定或你在消息中点名电脑）
   2. 项目绑定（提及已绑定的项目时自动路由至其所在电脑与目录）
   3. 实时在线与**配额健康度**（自动避开离线电脑、欠费网关如负余额 API、或配额耗尽的 Agent，同机自动改派给额度充裕的 Agent）
-  4. 全局默认偏好兜底；当承载 Collie 主脑的笔记本合盖休眠时，自动漂移至其他在线电脑接管对话，唤醒归来后平滑回切并同步记忆。
+  4. 全局默认偏好兜底；Collie 主脑固定运行在手动配置的电脑与引擎（`codex` / `agy`）上，**不自动静默漂移或降级切换**，节点离线期间消息安全排队，上线或手动切换后继续处理。
 - **原生级桌面端无锁共聊体验** — 与 macOS / Windows 上的 Codex App 等桌面端共享同一对话线程，**不复制会话、不触发文件锁冲突**：支持运行中实时**插话（`turn/steer`）**、原地**发送/中止合一按钮**、**推理与工具过程自动折叠抽屉**（执行中实时展开、完成后自动收起只留清爽结论），并在网页端读完后自动清除桌面端未读完成角标。
 - **跨机模型剩余用量总览与飞书低额预警** — 右上角「**用量**」面板按电脑和 Agent 实时展示剩余配额百分比、重置倒计时、免费重置次数及第三方网关（DeepSeek / Moonshot / SiliconFlow / OpenRouter）账户余额；当某台电脑配额低于 `15%` 或欠费时，飞书主动推送预警卡片。
 - **跨机产物卡片预览与下载 + `⌘K` 全文检索** — 消息中提到的本地图表、`.pdf`、`.csv`/`.tsv`、`.docx`/`.xlsx`/`.pptx`、`.zip`、`.md` 自动渲染为产物卡片，支持图片居中放大灯箱、PDF 内嵌阅读、CSV 数据表渲染及一键跨机下载；按 `⌘K` / `Ctrl+K` 不仅搜标题，还能跨所有在线电脑毫秒级检索历史对话正文并高亮命中片段。
@@ -46,7 +46,7 @@ Claude Code · Codex · Antigravity — 一个云端/内网 Hub，串联你的 M
 ```
           ┌──────── 你（Web 控制台 / 手机 PWA / 飞书卡片直达 / GitHub Webhook / 定时器）
           ▼
-   Trigger 收件箱 ── 快路径：来源策略过滤（respond / candidate / ignore）
+   Trigger 收件箱 ── 快路径：来源策略过滤（respond / candidate / observe / ignore）
           │
           ├── 已订阅该线程的 Worker ◀── 直达投递，免唤醒 Router
           ▼
@@ -162,7 +162,7 @@ collie daemon <start|stop|restart|status> <hub|node> # 后台守护进程生命�
 | `herd.db` | SQLite（WAL）：收件箱事件、线程、Worker、主对话、项目与会话元数据、定时器、设备令牌哈希、配额预警去重状态 |
 | `node.json` | Node 专属：已绑定的 Hub 地址、节点设备令牌与名称 |
 | `releases/` | Hub 可选本地发布镜像目录（供 `/dl/<asset>` 与 `/dl/latest` 分发跨平台二进制） |
-| `router/` | Collie 主脑工作目录：自动生成 `ROUTER.md`（同步写入 `CLAUDE.md` / `AGENTS.md`）与 `memory/` 长期记忆库 |
+| `router/` | Collie 主脑工作目录：自动生成 `ROUTER.md`（同步写入 `AGENTS.md`）与 `memory/` 长期记忆库 |
 
 ---
 
@@ -192,13 +192,13 @@ internal/collie/
   server.go / hub.go / node.go  HTTP/SSE 路由、设备配对、yamux 加密隧道与跨机转发
   fleet.go                      多机节点注册与隧道聚合
   super.go                      Super-Agent 核心状态机、事件循环与 `collie list` 全局视图
-  super_router.go               Collie 主脑生命周期、唤醒/重启、休眠自动容灾漂移与无感回切
+  super_router.go               Collie 主脑生命周期、唤醒/重启、错误分类与退避重试
   super_dispatch.go             四级派活路由、配额健康度校验、Worker 启动与汇报接收
   super_notify.go / lark.go     Watchdog 巡检、独立会话监控与飞书交互卡片（含深链）推送
   quotas.go                     多机多 Agent（Codex / Claude / Agy / API 网关）剩余用量采集与低额预警
   search.go                     跨电脑历史对话正文毫秒级全文检索（GET /api/search）
   files.go                      跨机文件安全读取、图片/PDF/CSV/Markdown 预览与大文件下载
-  external.go / external_send.go 外部终端与 Codex/Claude 桌面端会话发现、ETag 增量轮询、无锁直发与打断
+  external.go / external_send.go 外部桌面端/终端会话发现（Codex 无锁直发与打断、Claude 侧栏只读观察）与 ETag 增量轮询
   desktop.go / projects.go      宿主机桌面端会话索引解析、项目双向同步与已读状态同步
   chat.go / agy.go              多格式 JSONL 会话增量解析、提问卡片提取与推理过程分组
   memory.go / dream.go          长期记忆管理、上下文交接（Handover）与夜间做梦（含休眠补梦与退避）

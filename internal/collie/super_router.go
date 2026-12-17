@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -270,174 +269,6 @@ func (sp *Super) writeRouterFilesFor(m *Machine) error {
 	return nil
 }
 
-func isTrustChoice(label string) bool {
-	l := strings.ToLower(strings.TrimSpace(label))
-	if strings.HasPrefix(l, "yes") && strings.Contains(l, "trust") {
-		return true
-	}
-	return strings.HasPrefix(l, "trust and continue") || l == "trust"
-}
-
-func (sp *Super) noteAnsweredLocked(pane string) {
-	if pane == "" {
-		return
-	}
-	if sp.lastAnswer == nil {
-		sp.lastAnswer = map[string]time.Time{}
-	}
-	sp.lastAnswer[pane] = time.Now()
-}
-
-func pickChoice(a Approval, want string) (Choice, bool) {
-	want = strings.TrimSpace(want)
-	for _, c := range a.Choices {
-		if c.Text != "" && c.Text == want {
-			return c, true
-		}
-	}
-	if n, err := strconv.Atoi(want); err == nil && n >= 1 && n <= len(a.Choices) {
-		return a.Choices[n-1], true
-	}
-	var hit []Choice
-	for _, c := range a.Choices {
-		if want != "" && strings.Contains(strings.ToLower(c.Label), strings.ToLower(want)) {
-			hit = append(hit, c)
-		}
-	}
-	if len(hit) == 1 {
-		return hit[0], true
-	}
-	return Choice{}, false
-}
-
-func trustDialogFor(screen, dir, tilde string) bool {
-	low := strings.ToLower(screen)
-	if !strings.Contains(low, "trust") || dir == "" {
-		return false
-	}
-	if strings.Contains(screen, dir) || (tilde != "" && strings.Contains(screen, tilde)) {
-		return true
-	}
-	if isWindowsPath(dir) && (strings.Contains(low, strings.ToLower(dir)) || (tilde != "" && strings.Contains(low, strings.ToLower(tilde)))) {
-		return true
-	}
-	base := baseOfPath(dir)
-	if base == "" {
-		return false
-	}
-	return regexp.MustCompile(`(?m)[\\/]` + regexp.QuoteMeta(base) + `[\\/]?\s*$`).MatchString(screen)
-}
-
-const agentFatalErrPattern = `\bapi error:\s*\d{3}\b|^[\W]*(?:⚠|■|⎿)?\s*api error\s*[:：]|please run /login|invalid api key|quota\s+(?:reached|exceeded|exhausted)\b|exceeded\s+your(?:\s+\w+){0,2}\s+quota|\binsufficient[_\s-]+quota\b|` + quotaLimitExhaustedPattern + `|rate.?limit(ed)?\b|overloaded|unauthori[sz]ed|credit\s+balance|insufficient\s+(?:balance|credits?)|out\s+of\s+credits?|unexpected status \d{3}|额度已?(?:用完|耗尽|满|不足|达到上限)|配额(?:不足|已?用完|已?耗尽|已?满)|余额不足`
-
-var (
-	agentFatalErrRe       = regexp.MustCompile(`(?i)(` + agentFatalErrPattern + `)`)
-	agentErrRe            = regexp.MustCompile(`(?i)(` + agentFatalErrPattern + `|^[\W]*(⚠|■|error\b|error:|agent\s+executor\s+error\b|rpc\s+error\b|grpc\s+error\b))`)
-	agentWarnRe           = regexp.MustCompile(`(?i)^[\W]*⚠(?:[\s:：\-—–·•|│\[\(【（]*(?:warn(?:ing)?\b|警告)|.*(?:is no longer available\.?\s+using\b|falling back to\b))`)
-	workerToolJSONFieldRe = regexp.MustCompile(`^"[a-zA-Z0-9_.-]+"\s*:`)
-)
-
-func stripToolOutputPrefix(s string) string {
-	t := strings.TrimSpace(s)
-	for {
-		trimmed := t
-		for _, p := range []string{"└", "├", "╰", "│", "┃", "⎿"} {
-			if strings.HasPrefix(trimmed, p) {
-				trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, p))
-			}
-		}
-		if trimmed == t {
-			return t
-		}
-		t = trimmed
-	}
-}
-
-func looksLikeToolJSONLine(s string) bool {
-	t := strings.TrimSpace(s)
-	if t == "" {
-		return false
-	}
-	if strings.HasPrefix(t, "{") || strings.HasPrefix(t, "[") {
-		return true
-	}
-	return workerToolJSONFieldRe.MatchString(t)
-}
-
-func isAgentErrLine(line string) bool {
-	l := strings.TrimSpace(line)
-	if l == "" {
-		return false
-	}
-	if looksLikeToolJSONLine(stripToolOutputPrefix(l)) {
-		return false
-	}
-	if isQuotaRemainingNotice(l) {
-		return false
-	}
-	if agentFatalErrRe.MatchString(l) {
-		return true
-	}
-	if agentWarnRe.MatchString(l) {
-		return false
-	}
-	return agentErrRe.MatchString(l)
-}
-
-func isWarnContinuation(s string) bool {
-	for _, p := range []string{"└", "├", "│", "⎿", "╰", "┃"} {
-		if strings.HasPrefix(s, p) {
-			return true
-		}
-	}
-	return false
-}
-
-// routerScreenError scans the router's recent screen output after our last
-// prompt and returns the first fatal agent/API error block, skipping non-fatal
-// CLI warnings and their tree-indented continuation lines.
-func routerScreenError(screen string) string {
-	lines := diagnosticLines(screen)
-	start := 0
-	for i, l := range lines {
-		if strings.Contains(l, "collie reply") || strings.Contains(l, " reply`") || strings.Contains(l, "only when the human needs a response") || strings.Contains(l, "yourself.") || strings.Contains(l, routerRetryMark) || strings.HasPrefix(strings.TrimSpace(l), "> [collie]") {
-			start = i + 1
-		}
-	}
-	for i := start; i < len(lines); i++ {
-		l := strings.TrimSpace(lines[i])
-		if l == "" {
-			continue
-		}
-		if isQuotaRemainingNotice(l) || (agentWarnRe.MatchString(l) && !agentFatalErrRe.MatchString(l)) {
-			for i+1 < len(lines) {
-				next := strings.TrimSpace(lines[i+1])
-				if !isWarnContinuation(next) || (agentFatalErrRe.MatchString(next) && !isQuotaRemainingNotice(next)) {
-					break
-				}
-				i++
-			}
-			continue
-		}
-		if !isAgentErrLine(l) {
-			continue
-		}
-		msg := l
-		for j := i + 1; j < len(lines) && j <= i+3; j++ {
-			next := strings.TrimSpace(lines[j])
-			if next == "" || strings.HasPrefix(next, "─") || strings.HasPrefix(next, "✻") || strings.HasPrefix(next, "Error ID") {
-				break
-			}
-			msg += " " + next
-		}
-		if r := []rune(msg); len(r) > 240 {
-			msg = string(r[:240]) + "…"
-		}
-		return msg
-	}
-	return ""
-}
-
 type routerErrorClass int
 
 const (
@@ -683,9 +514,7 @@ var routerRetryWait = []time.Duration{20 * time.Second, time.Minute, 3 * time.Mi
 // executor state glitches that are not upstream rate-limits or outages.
 var routerQuickRetryWait = []time.Duration{2 * time.Second, 5 * time.Second}
 
-// routerRetryMark starts the retry prompt; the error scan reads from there.
-// The prompt deliberately omits raw error text so wrapped terminal lines never
-// self-trigger routerScreenError.
+// routerRetryMark starts the retry prompt delivered after a transient turn interruption.
 const (
 	routerRetryMark   = "[collie] Your last turn stopped"
 	routerRetryPrompt = routerRetryMark + " after a temporary interruption. Carry on with what you were doing; the events you had are still yours to handle."

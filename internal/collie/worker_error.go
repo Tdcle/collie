@@ -1,9 +1,7 @@
 package collie
 
 import (
-	"context"
 	"fmt"
-	"log"
 	"regexp"
 	"strings"
 	"time"
@@ -13,16 +11,6 @@ import (
 // retry of a worker turn that stopped on a transient model API error (max 2
 // automatic retries). Tests can override Super.workerRetryWaits per instance.
 var workerRetryWait = []time.Duration{15 * time.Second, 45 * time.Second}
-
-const (
-	defaultWorkerBgRecheckInterval = 5 * time.Second
-	// workerRetryMark starts every automatic worker retry prompt. It intentionally
-	// contains no API error keywords or bracketed control prefix so wrapped prompt
-	// lines on the terminal never self-trigger error detection or safety filters,
-	// and serves as the screen-scan anchor.
-	workerRetryMark   = "Retrying after a temporary model interruption"
-	workerRetryPrompt = workerRetryMark + " — please continue your previous task from where you left off."
-)
 
 type workerAPIError struct {
 	Message    string
@@ -66,15 +54,6 @@ func isQuotaRemainingNotice(s string) bool {
 	return quotaRemainingNoticeRe.MatchString(s)
 }
 
-// workerQuotaRe matches explicit model API, auth, quota, network, and HTTP
-// status errors emitted by agent CLIs.
-var workerQuotaRe = regexp.MustCompile(`(?i)(` + quotaLimitExhaustedPattern + `|free trial|quota\s+(?:exceeded|reached|exhausted)\b|exceeded your( current)? quota|insufficient[_\s-]+quota|resource.?exhausted|rate.?limit(?:ed|_error)?\b|too many requests|credit balance|insufficient (?:balance|credits?)|out of credits?|please run /login|not logged in|not authenticated|authentication required|authentication failed|unauthori[sz]ed|\bunauthenticated\b|\bpermission_denied\b|invalid api key|no api key|missing api key|api key is invalid|credentials or api key are invalid|failed to initialize session services|invalid model|unsupported model|unknown model|model not found|no models? (?:available|configured)|(?:\bapi error:\s*\d{3}\b|^api error\s*[:：])|upstream stream error|stream error:\s*(?:unexpected status|.+)|failed_precondition|service[\s_-]+unavailable|bad[\s_-]+gateway|gateway[\s_-]+timeout|temporarily unavailable|overloaded(?:_error)?\b|connection reset(?:\s+by\s+peer)?|\beconnreset\b|unexpected status \d{3}|(?:http(?:\s+error)?\s+|status(?:\s+code)?[\s:=]+)(?:401|403|404|429|500|502|503|504|529)\b|\bnot_found\s*\(\s*code\s+404\s*\)|\bagent\s+execution\s+terminated\s+due\s+to\s+error\b|\b(?:401\s+unauthorized|403\s+forbidden|429\s+too many requests|500\s+internal server error|502\s+bad gateway|503\s+service unavailable|504\s+gateway timeout|529\s+overloaded)\b|try again (?:at|in) |auth_unavailable|登录已?失效|未登录|请重新登录|账号被禁用|账号异常|触发风控|内容审核|额度已?(?:用完|耗尽|满)|配额(?:不足|已?用完|已?耗尽|已?满)|余额不足|登录二维码已过期|请求频率过高|触发限流)`)
-
-// workerSummaryLeadRe identifies lines in a worker's assistant transcript or
-// terminal stop area that are structured CLI/API error outputs rather than
-// normal prose or tool stdout discussing status codes or rate limits.
-var workerSummaryLeadRe = regexp.MustCompile(`(?i)^(?:api error\b|error(?:\s+from\b|\s*[:：])|fatal\s*[:：]|rpc error\b|grpc error\b|request failed\b|api request failed\b|an error occurred\b|upstream stream error\b|stream error\b|failed_precondition\b|resource_exhausted\b|unauthenticated\b|permission_denied\b|unavailable\b|service[\s_-]+unavailable\b|bad[\s_-]+gateway\b|gateway[\s_-]+timeout\b|too many requests\b|rate.?limit(?:ed|_error|\s+exceeded|\s+reached)?\b|overloaded(?:_error)?\b|connection reset\b|unexpected status\s+\d{3}\b|http(?:\s+error)?\s+(?:400|401|403|404|422|429|500|502|503|504|529)\b|status(?:\s+code)?[\s:=]+(?:400|401|403|404|422|429|500|502|503|504|529)\b|not_found\s*\(\s*code\s+404\s*\)|agent\s+execution\s+terminated\s+due\s+to\s+error\b|(?:401|403|429|500|502|503|504|529)\s+(?:unauthorized|forbidden|too many requests|internal server error|bad gateway|service unavailable|gateway timeout|overloaded)\b|invalid api key\b|no api key\b|missing api key\b|invalid model\b|unsupported model\b|unknown model\b|model not found\b|authentication (?:failed|required)\b|not authenticated\b|not logged in\b|unauthori[sz]ed\b|(?:third[\s-]*party\s+)?quota\s+(?:exceeded|reached|exhausted)\b|insufficient[_\s-]+quota\b|exceeded your\b|` + quotaLimitExhaustedPattern + `|rate\s*/\s*usage\s+limit\s+(?:reached|exceeded|exhausted|hit)\b|you'?ve hit your\b|you have reached your\b|credit balance\b|insufficient (?:balance|credits?)\b|out of credits?\b|please run /login\b|auth_unavailable\b|failed to (?:call|connect|initialize|stream|send|complete)\b|登录已?失效|未登录|请重新登录|账号被禁用|账号异常|触发风控|内容审核|额度已?(?:用完|耗尽|满)|配额(?:不足|已?用完|已?耗尽|已?满)|余额不足|登录二维码已过期|请求频率过高|触发限流)`)
-
 // workerNonRetryableRe matches permanent auth, permission, model, precondition,
 // or quota errors that should fail immediately without backoff retries.
 var workerNonRetryableRe = regexp.MustCompile(`(?i)(api error:\s*(?:400|401|403|404|413|422)\b|unexpected status\s*(?:400|401|403|404|413|422)\b|(?:http(?:\s+error)?\s+|status(?:\s+code)?[\s:=]+)(?:400|401|403|404|413|422)\b|\bnot_found\s*\(\s*code\s+404\s*\)|\b(?:401\s+unauthorized|403\s+forbidden|413\s+(?:payload|request entity)\s+too\s+large)\b|\bpayload[_\s-]+too[_\s-]+large\b|\boom[_\s-]+killed\b|\bcontext[_\s-]+overflow\b|\brequest entity too large\b|invalid api key|no api key|missing api key|api key is invalid|credentials or api key are invalid|please run /login|not logged in|not authenticated|authentication required|authentication failed|\bunauthori[sz]ed\b|\bunauthenticated\b|\bpermission_denied\b|token(?: has)? expired|auth_unavailable|invalid model|unsupported model|unknown model|model not found|no models? (?:available|configured)|invalid_request_error|` + quotaLimitExhaustedPattern + `|free trial|quota\s+(?:exceeded|reached|exhausted)\b|exceeded your( current)? quota|insufficient[_\s-]+quota|credit balance|insufficient (?:balance|credits?)|out of credits?|failed to initialize session services|登录已?失效|未登录|请重新登录|账号被禁用|账号异常|触发风控|内容审核|额度已?(?:用完|耗尽|满)|配额(?:不足|已?用完|已?耗尽|已?满)|余额不足|登录二维码已过期)`)
@@ -83,143 +62,12 @@ var workerNonRetryableRe = regexp.MustCompile(`(?i)(api error:\s*(?:400|401|403|
 // transport errors eligible for bounded exponential-backoff retry.
 var workerRetryableRe = regexp.MustCompile(`(?i)(api error:\s*(?:429|500|502|503|504|529)\b|unexpected status\s*(?:429|500|502|503|504|529)\b|(?:http(?:\s+error)?\s+|status(?:\s+code)?[\s:=]+)(?:429|500|502|503|504|529)\b|\b(?:429|500|502|503|504|529)\b(?:\s*(?:too many requests|internal server error|bad gateway|service unavailable|gateway timeout|overloaded))?|upstream stream error|stream error|overloaded(?:_error)?\b|rate.?limit(?:ed|_error|\s+exceeded|\s+reached)?\b|too many requests|service[\s_-]+unavailable|\btemporarily unavailable\b|bad[\s_-]+gateway|gateway[\s_-]+timeout|connection reset(?:\s+by\s+peer)?|\beconnreset\b|broken pipe|unexpected eof|tls handshake timeout|deadline_exceeded|context deadline exceeded|request timed out|请求频率过高|触发限流)`)
 
-var workerToolCallHeaderRe = regexp.MustCompile(`^(?:[•●⏺]\s+[A-Za-z][A-Za-z0-9_.-]*\(|•\s+(?:Ran|Called|Explored|Edited|Created|Deleted|Wrote|Read|Searched|Listed)\b)`)
+var nativeLoginTimeout = regexp.MustCompile(`(?i)^(?:(?:error|fatal)[:：] *)?(?:login reached its time limit|(?:login|authentication|oauth) (?:timed out|expired)|(?:your )?(?:login session|session|oauth token|access token|refresh token) (?:has )?expired|登录(?:已)?(?:超时|过期)|登录会话已过期)(?:[ .。·,:：-]+(?:please (?:run /login|log in again|sign in again)|请重新登录))?[.!。！]?$`)
 
 const workerLineTrimCutset = "⎿⏺●•✗✘⚠■>❯ "
 
 func trimWorkerErrorLine(s string) string {
 	return strings.TrimSpace(strings.Trim(strings.TrimSpace(s), workerLineTrimCutset))
-}
-
-func isToolOutputLine(line string) bool {
-	t := strings.TrimSpace(line)
-	for _, p := range []string{"└", "├", "╰", "│", "┃"} {
-		if strings.HasPrefix(t, p) {
-			return true
-		}
-	}
-	return false
-}
-
-func isToolCallHeaderLine(line string) bool {
-	return workerToolCallHeaderRe.MatchString(strings.TrimSpace(line))
-}
-
-func hasExplicitErrorPrefix(line string) bool {
-	t := strings.TrimSpace(line)
-	for _, p := range []string{"⚠", "■", "✗", "✘"} {
-		if strings.HasPrefix(t, p) {
-			return true
-		}
-	}
-	return false
-}
-
-type screenLineInfo struct {
-	raw     string
-	trimmed string
-	isTool  bool
-}
-
-func parseCodeFenceLine(s string) (marker byte, length int, info string, ok bool) {
-	t := strings.TrimSpace(s)
-	if len(t) < 3 {
-		return 0, 0, "", false
-	}
-	ch := t[0]
-	if ch != '`' && ch != '~' {
-		return 0, 0, "", false
-	}
-	n := 0
-	for n < len(t) && t[n] == ch {
-		n++
-	}
-	if n < 3 {
-		return 0, 0, "", false
-	}
-	return ch, n, strings.TrimSpace(t[n:]), true
-}
-
-// Remove examples before scanning a bounded terminal tail. A footer inside a
-// fence is sample text too, even if the opening delimiter is far upscreen.
-func diagnosticLines(screen string) []string {
-	lines := strings.Split(screen, "\n")
-	var fence byte
-	var width int
-	prose := false
-	for i, raw := range lines {
-		line := strings.TrimSpace(raw)
-		bullet := strings.HasPrefix(line, "⏺ ") || strings.HasPrefix(line, "● ") || strings.HasPrefix(line, "• ")
-		content := line
-		if bullet {
-			_, content, _ = strings.Cut(line, " ")
-		}
-		marker, n, rest, delimiter := parseCodeFenceLine(content)
-		if fence != 0 {
-			if delimiter && marker == fence && n >= width && rest == "" {
-				fence = 0
-			}
-			lines[i] = ""
-			continue
-		}
-		if delimiter && (marker == '~' || !strings.ContainsRune(rest, 0x60)) {
-			fence, width = marker, n
-			lines[i] = ""
-			continue
-		}
-		if hasExplicitErrorPrefix(line) || strings.HasPrefix(line, "›") || strings.HasPrefix(line, "❯") || strings.HasPrefix(line, "⎿") || idleFooterLineRe.MatchString(line) {
-			prose = false
-		} else if bullet {
-			prose = !workerSummaryLeadRe.MatchString(content) && !nativeLoginTimeout.MatchString(content)
-		}
-		if prose && loginVocabulary.MatchString(line) {
-			lines[i] = ""
-		}
-	}
-	return lines
-}
-
-var nativeLoginTimeout = regexp.MustCompile(`(?i)^(?:(?:error|fatal)[:：] *)?(?:login reached its time limit|(?:login|authentication|oauth) (?:timed out|expired)|(?:your )?(?:login session|session|oauth token|access token|refresh token) (?:has )?expired|登录(?:已)?(?:超时|过期)|登录会话已过期)(?:[ .。·,:：-]+(?:please (?:run /login|log in again|sign in again)|请重新登录))?[.!。！]?$`)
-var idleFooterLineRe = regexp.MustCompile(`(?i)\?\s*for shortcuts\b|\bshift\+tab to cycle\b|⏎\s*send\b|\bbypass permissions on\b|\baccept edits on\b|\bplan mode on\b|\bauto mode on\b`)
-var loginVocabulary = regexp.MustCompile(`(?i)login|log(?:ged)? in|sign(?:ed|ing)? in|oauth|authenticat|session (?:has )?expired|登录|授权`)
-
-// scanWorkerScreenLines classifies non-empty terminal/transcript lines and
-// marks tool-call headers and their indented/tree-connected stdout/stderr lines
-// so autonomous tool errors during debugging never masquerade as worker crashes.
-func scanWorkerScreenLines(rawLines []string) []screenLineInfo {
-	var out []screenLineInfo
-	inToolBlock := false
-	sawClaudeResult := false
-	for _, raw := range rawLines {
-		t := strings.TrimSpace(raw)
-		if t == "" {
-			continue
-		}
-		if isToolCallHeaderLine(t) {
-			inToolBlock = true
-			sawClaudeResult = false
-			out = append(out, screenLineInfo{raw: raw, trimmed: t, isTool: true})
-			continue
-		}
-		if inToolBlock {
-			isPrompt := strings.HasPrefix(t, "❯") || strings.HasPrefix(t, ">") || strings.HasPrefix(t, "›")
-			isAssistantBullet := strings.HasPrefix(t, "⏺") || strings.HasPrefix(t, "●")
-			isIndented := raw != strings.TrimLeft(raw, " \t")
-			isSecondClaudeSub := sawClaudeResult && strings.HasPrefix(t, "⎿")
-			if hasExplicitErrorPrefix(t) || isPrompt || isAssistantBullet || isSecondClaudeSub || (!isIndented && !isToolOutputLine(t) && !strings.HasPrefix(t, "⎿")) {
-				inToolBlock = false
-				sawClaudeResult = false
-			} else {
-				if strings.HasPrefix(t, "⎿") {
-					sawClaudeResult = true
-				}
-				out = append(out, screenLineInfo{raw: raw, trimmed: t, isTool: true})
-				continue
-			}
-		}
-		out = append(out, screenLineInfo{raw: raw, trimmed: t, isTool: isToolOutputLine(t)})
-	}
-	return out
 }
 
 // classifyWorkerAPIError classifies a raw detected API error line as retryable
@@ -245,176 +93,6 @@ func classifyWorkerAPIError(msg string) workerAPIError {
 	return workerAPIError{Message: clean, Retryable: false}
 }
 
-// workerSummaryError checks whether a worker's last assistant transcript output
-// itself represents a model API error. Normal work prose discussing error codes
-// or rate limits returns "".
-func workerSummaryError(summary string) string {
-	raw := strings.TrimSpace(summary)
-	if raw == "" || raw == "(no output captured)" || raw == "(no new output captured for this turn)" {
-		return ""
-	}
-	rawLines := diagnosticLines(raw)
-	anchor := 0
-	for i, l := range rawLines {
-		if strings.Contains(l, workerRetryMark) {
-			anchor = i + 1
-		}
-	}
-	nonEmpty := scanWorkerScreenLines(rawLines[anchor:])
-	if len(nonEmpty) == 0 {
-		return ""
-	}
-	scanStart := 0
-	for i := len(nonEmpty) - 1; i >= 0; i-- {
-		line := nonEmpty[i]
-		if line.isTool {
-			continue
-		}
-		if (strings.HasPrefix(line.trimmed, "⏺") || strings.HasPrefix(line.trimmed, "●")) && (!workerQuotaRe.MatchString(trimWorkerErrorLine(line.trimmed)) || isQuotaRemainingNotice(trimWorkerErrorLine(line.trimmed))) {
-			scanStart = i + 1
-			break
-		}
-	}
-	tail := nonEmpty[scanStart:]
-	if len(tail) == 0 {
-		return ""
-	}
-	if !tail[0].isTool && hasExplicitErrorPrefix(tail[0].trimmed) {
-		headTrim := trimWorkerErrorLine(tail[0].trimmed)
-		if !looksLikeToolJSONLine(headTrim) && !isQuotaRemainingNotice(headTrim) {
-			parts := make([]string, 0, len(tail))
-			for _, it := range tail {
-				if !it.isTool {
-					parts = append(parts, it.trimmed)
-				}
-			}
-			joined := trimWorkerErrorLine(strings.Join(parts, " "))
-			if !isQuotaRemainingNotice(joined) && workerQuotaRe.MatchString(joined) {
-				if !workerQuotaRe.MatchString(headTrim) || (isTransientNotFoundError(joined) && !isTransientNotFoundError(headTrim)) {
-					return clip(joined, 200)
-				}
-				return clip(headTrim, 200)
-			}
-		}
-	}
-	start := 0
-	if len(tail) > 4 {
-		start = len(tail) - 4
-	}
-	for i := start; i < len(tail); i++ {
-		line := tail[i]
-		if line.isTool || isToolOutputLine(line.trimmed) {
-			continue
-		}
-		trimmed := trimWorkerErrorLine(line.trimmed)
-		if trimmed == "" || looksLikeToolJSONLine(trimmed) || isQuotaRemainingNotice(trimmed) || !workerQuotaRe.MatchString(trimmed) {
-			continue
-		}
-		if hasExplicitErrorPrefix(line.trimmed) || workerSummaryLeadRe.MatchString(trimmed) {
-			return clip(trimmed, 200)
-		}
-	}
-	return ""
-}
-
-// agentStopLine scans the bottom of a worker's terminal after a turn for an
-// agent/API stop error, anchoring after any retry prompt and ignoring tool-call
-// output lines, JSON tool payloads, and lines belonging to a normal assistant
-// response.
-func agentStopLine(screen, summary string) string {
-	rawLines := diagnosticLines(screen)
-	anchor := 0
-	for i, l := range rawLines {
-		if strings.Contains(l, workerRetryMark) {
-			anchor = i + 1
-		}
-	}
-	tail := scanWorkerScreenLines(rawLines[anchor:])
-	if len(tail) > 12 {
-		tail = tail[len(tail)-12:]
-	}
-	summaryIsErr := workerSummaryError(summary) != ""
-	scanStart := 0
-	if !summaryIsErr {
-		if normSum := lastNonEmptyLine(summary); len([]rune(normSum)) >= 4 {
-			cleanSum := trimWorkerErrorLine(normSum)
-			for i := len(tail) - 1; i >= 0; i-- {
-				cleanLine := trimWorkerErrorLine(tail[i].trimmed)
-				if cleanLine != "" && (cleanLine == cleanSum || strings.Contains(cleanLine, cleanSum) || (len([]rune(cleanLine)) >= 8 && strings.Contains(summary, cleanLine))) {
-					scanStart = i + 1
-					break
-				}
-			}
-		}
-	}
-	fallback := ""
-	for _, l := range tail[scanStart:] {
-		if l.isTool || isToolOutputLine(l.trimmed) {
-			continue
-		}
-		clean := trimWorkerErrorLine(l.trimmed)
-		if clean == "" || looksLikeToolJSONLine(clean) || isQuotaRemainingNotice(clean) || !workerQuotaRe.MatchString(clean) {
-			continue
-		}
-		if !hasExplicitErrorPrefix(l.trimmed) && !workerSummaryLeadRe.MatchString(clean) {
-			continue
-		}
-		if !summaryIsErr && strings.Contains(summary, clean) {
-			continue
-		}
-		clipped := clip(clean, 200)
-		if fallback == "" {
-			fallback = clipped
-		}
-		if isTransientNotFoundError(clean) || !strings.EqualFold(strings.TrimRight(clean, ".。:： "), "agent execution terminated due to error") {
-			return clipped
-		}
-	}
-	return fallback
-}
-
-func lastNonEmptyLine(s string) string {
-	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		if t := strings.TrimSpace(lines[i]); t != "" {
-			return t
-		}
-	}
-	return ""
-}
-
-func (sp *Super) workerAgentError(_ context.Context, _ *Worker, _ string) string {
-	return ""
-}
-
-// detectWorkerAPIError inspects both the worker's last assistant transcript
-// output and the bottom of its terminal screen to catch model API errors and
-// classify whether exponential-backoff retry is appropriate. Integrates with
-// Collie's quota-health tracker: if the worker's (machine, kind) is already
-// known to be hard-exhausted / in arrears / unauthenticated, Retryable is
-// downgraded to false so we fail fast instead of wasting backoff retries.
-func (sp *Super) detectWorkerAPIError(ctx context.Context, w *Worker, summary string) workerAPIError {
-	if w == nil {
-		return workerAPIError{}
-	}
-	var apiErr workerAPIError
-	if msg := workerSummaryError(summary); msg != "" {
-		apiErr = classifyWorkerAPIError(msg)
-	} else if msg := sp.workerAgentError(ctx, w, summary); msg != "" {
-		apiErr = classifyWorkerAPIError(msg)
-	}
-	if apiErr.Message != "" && apiErr.Retryable && w != nil && sp != nil && sp.s != nil {
-		canon := canonicalSessionKind(w.Kind)
-		if canon != "" {
-			if bad, why := sp.s.isAgentUnusableForDispatch(workerMachineID(w), canon); bad {
-				log.Printf("worker %s: suppressing auto-retry due to hard quota health (%s): %s", w.Name, why, apiErr.Message)
-				apiErr.Retryable = false
-			}
-		}
-	}
-	return apiErr
-}
-
 func (sp *Super) retryWaits() []time.Duration {
 	if sp != nil && len(sp.workerRetryWaits) > 0 {
 		return sp.workerRetryWaits
@@ -430,25 +108,12 @@ func (sp *Super) workerRetryWaitsFor(errInfo workerAPIError) []time.Duration {
 	return waits
 }
 
-func (sp *Super) bgRecheckInterval() time.Duration {
-	if sp != nil && sp.workerBgRecheckInterval > 0 {
-		return sp.workerBgRecheckInterval
-	}
-	return defaultWorkerBgRecheckInterval
-}
-
 func (sp *Super) initWorkerRetryMapsLocked() {
 	if sp.workerRetryGen == nil {
 		sp.workerRetryGen = map[string]uint64{}
 	}
 	if sp.workerRetryTimers == nil {
 		sp.workerRetryTimers = map[string]*time.Timer{}
-	}
-	if sp.workerRetrySentAt == nil {
-		sp.workerRetrySentAt = map[string]time.Time{}
-	}
-	if sp.workerBgCheckAt == nil {
-		sp.workerBgCheckAt = map[string]time.Time{}
 	}
 }
 
@@ -462,7 +127,6 @@ func (sp *Super) cancelWorkerRetryLocked(name string) {
 		t.Stop()
 		delete(sp.workerRetryTimers, name)
 	}
-	delete(sp.workerRetrySentAt, name)
 }
 
 func (sp *Super) cancelAllWorkerRetries() {
@@ -478,7 +142,6 @@ func (sp *Super) cancelAllWorkerRetries() {
 		}
 		delete(sp.workerRetryTimers, name)
 	}
-	clear(sp.workerRetrySentAt)
 }
 
 func (sp *Super) scheduleWorkerRetryLocked(name string, wait time.Duration, errMsg string) {
@@ -488,7 +151,6 @@ func (sp *Super) scheduleWorkerRetryLocked(name string, wait time.Duration, errM
 	if prev := sp.workerRetryTimers[name]; prev != nil {
 		prev.Stop()
 	}
-	delete(sp.workerRetrySentAt, name)
 	ref := workerRef{Name: name}
 	if sp.st != nil {
 		if w := sp.st.Workers[name]; w != nil {

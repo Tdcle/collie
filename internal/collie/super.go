@@ -101,19 +101,14 @@ type Super struct {
 	dreamFailAt   time.Time            // when the latest dream attempt failed
 	dreamFailures int                  // consecutive failures for dreamFailSlot
 	nowFn         func() time.Time     // optional test clock override
-	lastTrust     map[string]time.Time // pane → when its trust dialog was last answered
-	lastAnswer    map[string]time.Time // pane → when an approval dialog was last answered
 	transcripts   map[string]*transcript
 	noAgent                 map[string]time.Time       // worker → since when its pane has had no agent in it
 	workerAskedAt           map[string]time.Time       // worker → when its latest prompt was delivered
 	workerGenSeq            uint64                     // monotonic worker generation counter
 	workerStops             map[string]*workerStopAttempt // worker → in-flight Stop awaiting close confirmation
 	workerRetryWaits        []time.Duration            // optional test override for worker API error retry backoff
-	workerBgRecheckInterval time.Duration              // optional test override for waiting-worker background recheck interval
 	workerRetryGen          map[string]uint64          // worker → monotonic retry generation token
 	workerRetryTimers       map[string]*time.Timer     // worker → active backoff retry timer
-	workerRetrySentAt       map[string]time.Time       // worker → when the latest retry prompt was delivered
-	workerBgCheckAt         map[string]time.Time       // worker → last background footer check while waiting
 	gc                      workerGCState              // managed-worker lossless hibernation GC state
 	notifyBuf     []notice
 	notifyAt      time.Time
