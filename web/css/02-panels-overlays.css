@@ -290,7 +290,11 @@ body.dragging { cursor: col-resize; user-select: none; }
 .msg .thumbs:not(:first-child) { margin: 8px 0 2px; }
 .thumb { display: block; padding: 0; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--bg-2); cursor: zoom-in; transition: border-color .15s, box-shadow .15s, transform .12s; }
 .thumb:hover { border-color: color-mix(in srgb, var(--signal) 45%, var(--line-2)); box-shadow: var(--shadow-sm); transform: translateY(-1px); }
-.thumb img { display: block; max-width: min(260px, 65vw); max-height: 185px; width: auto; height: auto; min-width: 64px; min-height: 48px; object-fit: contain; background: var(--surface); }
+.thumb img {
+  display: block; max-width: min(260px, 65vw); max-height: 185px; width: auto; height: auto;
+  min-width: 64px; min-height: 48px; object-fit: contain; background: var(--surface);
+  pointer-events: none; user-select: none; -webkit-user-select: none; -webkit-user-drag: none;
+}
 .thumb:has(img:not([src])):not(.broken):not(.needs-machine) { width: 168px; height: 112px; animation: thumb-wait 1.4s ease-in-out infinite; }
 .thumb img:not([src]) { display: none; }
 @keyframes thumb-wait { 50% { opacity: .55; } }

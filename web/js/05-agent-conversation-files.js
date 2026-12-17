@@ -1625,7 +1625,7 @@
   let thumbBytes = 0;
   const thumbBudget = 12 << 20;
   const IMG_RUN = /(?:\[image:(?:~[\\/]|\/|[A-Za-z]:[\\/])[^\]\r\n]+\.(?:png|jpe?g|gif|webp|svg|bmp)\]\n?)+/gi;
-  const thumbBtn = (p, cls = "") => `<button type="button" class="thumb${cls ? " " + cls : ""}" data-img="${esc(p)}" aria-label="点击查看大图"><img alt=""></button>`;
+  const thumbBtn = (p, cls = "") => `<button type="button" class="thumb${cls ? " " + cls : ""}" data-img="${esc(p)}" aria-label="点击查看大图"><img alt="" draggable="false"></button>`;
   const withImages = (html, cls = "") => html.includes("[image:") ? html.replace(IMG_RUN, (run) => `<span class="thumbs${cls ? " " + cls : ""}">${run.replace(IMG_TOKEN, (_, p) => thumbBtn(p, cls))}</span>`) : html;
   async function loadThumb(img) {
     const btn = img.parentElement;
@@ -2274,9 +2274,17 @@
     for (const img of document.querySelectorAll(".thumb img:not([src])")) if (!img.dataset.asked) { img.dataset.asked = 1; loadThumb(img); }
   }).observe(document.body, { childList: true, subtree: true });
 
+  // Open Lightbox on the capture phase for inline thumbnail buttons so third-party
+  // browser extensions calling stopPropagation()/preventDefault() on child <img>
+  // nodes or ancestors during bubbling cannot swallow thumbnail clicks.
   document.addEventListener("click", (e) => {
-    const t = e.target.closest(".thumb[data-img]");
-    if (t) { e.preventDefault(); openImageModal(t.dataset.img, t); return; }
+    if (typeof e.button === "number" && e.button !== 0) return;
+    const t = e.target?.closest?.(".thumb[data-img]");
+    if (t) { e.preventDefault(); openImageModal(t.dataset.img, t); }
+  }, true);
+
+  document.addEventListener("click", (e) => {
+    if (e.target?.closest?.(".thumb[data-img]")) return;
     const wideImg = e.target.closest(".rv-img img[data-wide-img]");
     if (wideImg) { e.preventDefault(); openImageModal(wideImg.dataset.wideImg, wideImg); return; }
     const a = e.target.closest("a.fpath");
@@ -2579,7 +2587,7 @@
           const raw = p.replace(/&amp;/g, "&");
           return hold(`<span class="thumbs">${thumbBtn(raw)}</span>`);
         })
-        .replace(/!\[([^\]\n]*)\]\((https?:\/\/[^)\s"]+)\)/g, (_, alt, u) => hold(`<span class="thumbs"><button type="button" class="thumb" data-img="${u}" aria-label="点击查看原图"><img src="${u}" alt="${alt}"></button></span>`))
+        .replace(/!\[([^\]\n]*)\]\((https?:\/\/[^)\s"]+)\)/g, (_, alt, u) => hold(`<span class="thumbs"><button type="button" class="thumb" data-img="${u}" aria-label="点击查看原图"><img src="${u}" alt="${alt}" draggable="false"></button></span>`))
         .replace(/!\[([^\]\n]*)\]\(&lt;(?:file:\/\/\/?)?((?:\/|~[\\/]|[A-Za-z]:[\\/])[^&#\r\n]*?(?:&amp;[^&#\r\n]*?)*\.(?:png|jpe?g|gif|webp|svg|bmp))(?:#[^&\r\n]*)?&gt;\)/gi, (_, alt, p) => {
           let raw = p.replace(/&amp;/g, "&");
           try { raw = decodeURI(raw); } catch {}
