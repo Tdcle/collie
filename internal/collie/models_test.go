@@ -5,9 +5,28 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
+
+func writeFailingAgyStub(t *testing.T, dir, markerFile string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		stubBin := filepath.Join(dir, "agy.cmd")
+		script := "@echo off\r\necho x>>\"" + markerFile + "\"\r\nexit /b 1\r\n"
+		if err := os.WriteFile(stubBin, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return stubBin
+	}
+	stubBin := filepath.Join(dir, "agy")
+	script := "#!/bin/sh\necho x >> \"" + markerFile + "\"\nexit 1\n"
+	if err := os.WriteFile(stubBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return stubBin
+}
 
 func setupAgyModelTestHome(t *testing.T) (string, *Server, string) {
 	t.Helper()
@@ -38,11 +57,7 @@ func TestProbeModelsFallbackToStaleCacheOnEmptyProbe(t *testing.T) {
 	// scope.Binary matches during probeModels().
 	stubDir := t.TempDir()
 	countFile := filepath.Join(stubDir, "calls.txt")
-	stubBin := filepath.Join(stubDir, "agy")
-	script := "#!/bin/sh\necho x >> " + countFile + "\nexit 1\n"
-	if err := os.WriteFile(stubBin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	stubBin := writeFailingAgyStub(t, stubDir, countFile)
 	prevBin, hadPrevBin := binCache.Load("agy")
 	binCache.Store("agy", stubBin)
 	t.Cleanup(func() {
@@ -111,10 +126,7 @@ func TestProbeModelsReusesLiveAgyACPSession(t *testing.T) {
 	// Point binCache("agy") to a stub that fails the test if invoked.
 	stubDir := t.TempDir()
 	calledFile := filepath.Join(stubDir, "called")
-	stubBin := filepath.Join(stubDir, "agy")
-	if err := os.WriteFile(stubBin, []byte("#!/bin/sh\ntouch "+calledFile+"\nexit 1\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	stubBin := writeFailingAgyStub(t, stubDir, calledFile)
 	prevBin, hadPrevBin := binCache.Load("agy")
 	binCache.Store("agy", stubBin)
 	t.Cleanup(func() {
