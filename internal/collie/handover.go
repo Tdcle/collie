@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -22,15 +23,18 @@ import (
 const (
 	upFrontBudget = 6 << 10
 	memoryBudget  = upFrontBudget + 2<<10
+	hardRotatePct = 78
 )
 
 type handover struct {
-	at      time.Time
-	kind    string
-	machine string
-	session string
-	pct     int
-	worked  bool // the router picked up the flush prompt
+	at       time.Time
+	kind     string
+	machine  string
+	session  string
+	pct      int
+	worked   bool // the router picked up the flush prompt
+	hard     bool // triggered by the 78% hard watermark ahead of queued events
+	memMtime time.Time
 }
 
 func (sp *Super) handingOver() bool {
@@ -49,6 +53,64 @@ func (sp *Super) rotateAtLocked() int {
 	default:
 		return p
 	}
+}
+
+// hardRotateAt returns the hard watermark percent that preempts queued events
+// as soon as the current turn finishes, or 0 when automatic rotation is off.
+func hardRotateAt(softPct int) int {
+	if softPct <= 0 {
+		return 0
+	}
+	if softPct > hardRotatePct {
+		return softPct
+	}
+	return hardRotatePct
+}
+
+// shouldPreemptForHardHandoverLocked reports whether the router is idle at or
+// above the hard watermark and should hold queued deliveries so checkHandover
+// can rotate the session immediately after the current turn finishes.
+func (sp *Super) shouldPreemptForHardHandoverLocked(a liveAgent, u ctxUsage) bool {
+	if sp.handover != nil || sp.dream != nil {
+		return false
+	}
+	if a.Session == "" || (a.Status != "idle" && a.Status != "done") {
+		return false
+	}
+	if sp.now().Sub(sp.routerLaunchAt) < 5*time.Minute {
+		return false
+	}
+	if u.Window == 0 {
+		u = sp.routerUsage
+	}
+	return shouldRotateForSize(u, hardRotateAt(sp.rotateAtLocked()))
+}
+
+// latestMemoryModTime returns the newest modification time among router-written
+// files in memDir (excluding hub-maintained messages.md).
+func latestMemoryModTime(memDir string) time.Time {
+	if strings.TrimSpace(memDir) == "" {
+		return time.Time{}
+	}
+	var latest time.Time
+	_ = filepath.WalkDir(memDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(memDir, p)
+		if err != nil || filepath.ToSlash(rel) == "messages.md" {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		if mt := info.ModTime(); mt.After(latest) {
+			latest = mt
+		}
+		return nil
+	})
+	return latest
 }
 
 // effectiveRouterRotateTokens returns the exact minimum u.Used token count at
@@ -129,6 +191,7 @@ func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, q
 	sp.routerUsage = u
 	sp.mu.Unlock()
 
+	now := sp.now()
 	idle := a.Status == "idle" || a.Status == "done"
 	if h != nil {
 		sp.mu.Lock()
@@ -137,15 +200,20 @@ func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, q
 		}
 		worked := h.worked
 		sp.mu.Unlock()
-		wait := time.Since(h.at)
-		if (worked && idle && wait > 5*time.Second) || (!worked && idle && wait > 90*time.Second) || wait > 5*time.Minute {
-			sp.finishHandover(ctx, h)
+		wait := now.Sub(h.at)
+		normalDone := worked && idle && wait > 5*time.Second
+		timedOut := !normalDone && ((!worked && idle && wait > 90*time.Second) || wait > 5*time.Minute)
+		if normalDone || timedOut {
+			sp.finishHandover(ctx, h, timedOut)
 		}
 		return
 	}
-	// Only between conversations: nothing queued, the last batch answered, and
-	// not right after a (re)start.
-	if !shouldRotateForSize(u, at) || !idle || queued || !asked.IsZero() || time.Since(launched) < 5*time.Minute || a.Session == "" {
+	// Soft threshold (default 60%) waits until between conversations (!queued).
+	// Hard threshold (78%) preempts queued events right after the current turn
+	// finishes so busy traffic cannot push the router into context overflow.
+	softDue := shouldRotateForSize(u, at)
+	hardDue := shouldRotateForSize(u, hardRotateAt(at))
+	if (!softDue && !hardDue) || !idle || (!hardDue && queued) || !asked.IsZero() || now.Sub(launched) < 5*time.Minute || a.Session == "" {
 		return
 	}
 	prompt := fmt.Sprintf(`[collie] Handover. Your context window is %d%% full, so Collie will restart you in a fresh session as soon as you finish this. Nothing from this conversation carries over except memory/ (layout in ROUTER.md), so bring it up to date now:
@@ -165,18 +233,23 @@ This turn is for the files alone: edit them, then stop. Your next session handle
 	if machine != "" {
 		_, _ = sp.pushRouterToNode(ctx, machine)
 	}
+	memBefore := latestMemoryModTime(filepath.Join(sp.routerDir(), "memory"))
 	promptErr := sp.sendRouterEngine(ctx, prompt, nil, false)
 	if promptErr != nil {
 		log.Printf("handover prompt: %v", promptErr)
 		return
 	}
 	sp.mu.Lock()
-	sp.handover = &handover{at: time.Now(), kind: kind, machine: machine, session: a.Session, pct: u.Pct()}
-	sp.addEntryLocked("event", mainThread, fmt.Sprintf("Collie 的上下文用了 %d%%，正在把要记住的事写进记忆，马上换一个新会话", u.Pct()), "", "info")
+	sp.handover = &handover{at: now, kind: kind, machine: machine, session: a.Session, pct: u.Pct(), hard: hardDue, memMtime: memBefore}
+	notice := fmt.Sprintf("Collie 的上下文用了 %d%%，正在把要记住的事写进记忆，马上换一个新会话", u.Pct())
+	if hardDue && queued {
+		notice = fmt.Sprintf("Collie 的上下文已达 %d%%（硬水位），先插队把要记住的事写进记忆，马上换一个新会话", u.Pct())
+	}
+	sp.addEntryLocked("event", mainThread, notice, "", "info")
 	sp.mu.Unlock()
 }
 
-func (sp *Super) finishHandover(ctx context.Context, h *handover) {
+func (sp *Super) finishHandover(ctx context.Context, h *handover, timedOut bool) {
 	cwd := sp.routerDir()
 	if h.machine != "" && sp.s != nil && sp.s.fleet != nil {
 		_, _ = sp.pullRouterFromNode(ctx, h.machine, "", "", "", 0)
@@ -184,17 +257,30 @@ func (sp *Super) finishHandover(ctx context.Context, h *handover) {
 			cwd = sp.routerDirOn(mc)
 		}
 	}
+	afterMtime := latestMemoryModTime(filepath.Join(sp.routerDir(), "memory"))
+	memUpdated := !afterMtime.IsZero() && afterMtime.After(h.memMtime)
+	unflushedTimeout := timedOut && !memUpdated
+	if unflushedTimeout {
+		log.Printf("handover warning: timed out after %s without memory/ update (pct=%d%%, worked=%v); forcing session switch",
+			sp.now().Sub(h.at).Round(time.Second), h.pct, h.worked)
+	}
 	e := &Ended{
-		Kind: h.kind, Machine: h.machine, Cwd: cwd, Name: routerName, Session: h.session, Ended: time.Now(),
+		Kind: h.kind, Machine: h.machine, Cwd: cwd, Name: routerName, Session: h.session, Ended: sp.now(),
 		Title: "Collie · 交接前的会话（" + h.at.Format("01-02 15:04") + "）",
 	}
-	sp.s.remember(e)
+	if sp.s != nil {
+		sp.s.remember(e)
+	}
 	if err := sp.RestartRouter(ctx); err != nil {
 		log.Printf("handover restart: %v", err)
 	}
 	sp.mu.Lock()
 	sp.handover = nil
 	sp.routerUsage = ctxUsage{}
-	sp.addEntryLocked("event", mainThread, "Collie 换了一个新会话，记忆已交接，点此翻看之前的对话", "h:"+e.ID, "info")
+	if unflushedTimeout {
+		sp.addEntryLocked("event", mainThread, "Collie 交接超时且未检测到 memory/ 落盘更新，已强制切换新会话，点此翻看之前的对话核对尾段上下文", "h:"+e.ID, "error")
+	} else {
+		sp.addEntryLocked("event", mainThread, "Collie 换了一个新会话，记忆已交接，点此翻看之前的对话", "h:"+e.ID, "info")
+	}
 	sp.mu.Unlock()
 }

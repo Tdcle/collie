@@ -1084,8 +1084,19 @@ func (sp *Super) tick(parent context.Context) {
 			continue
 		}
 		list := sp.recoveryBatch(deliveries[target])
-		if target == routerName && (routerLaunching || sp.handingOver() || sp.dreaming()) {
-			continue
+		if target == routerName {
+			if routerLaunching || sp.handingOver() || sp.dreaming() {
+				continue
+			}
+			if a, alive := live[routerName]; alive {
+				u := sp.routerEngineUsage()
+				sp.mu.Lock()
+				preempt := sp.shouldPreemptForHardHandoverLocked(a, u)
+				sp.mu.Unlock()
+				if preempt {
+					continue
+				}
+			}
 		}
 		a, alive := live[target]
 		if !alive || target != routerName {
