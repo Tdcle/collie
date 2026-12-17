@@ -110,30 +110,46 @@ func TestPitfallsCRUDAndCLI(t *testing.T) {
 func TestPitfallsEvictionAt200Cap(t *testing.T) {
 	sp := testProjectMemory(t)
 
-	// Insert 200 pitfalls with deterministic timestamps so ordering is unambiguous.
+	// Insert 200 pitfalls with deterministic timestamps so ordering is unambiguous:
+	// - pf-000: stale noisy entry with high hits (77) and oldest last_hit_at -> must be evicted first!
+	// - pf-001: old entry that WAS recently hit -> must survive!
+	// - pf-002: oldest never-hit entry -> evicted second!
 	for i := 0; i < maxPitfallsCount; i++ {
 		id := fmt.Sprintf("pf-%03d", i)
 		ts := fmt.Sprintf("2026-01-01T00:%02d:%02dZ", i/60, i%60)
 		hits := 0
-		if i == 0 {
-			// Make pf-000 hot so pf-001 (hits=0, oldest remaining) is evicted instead.
-			hits = 5
+		lastHitAt := ""
+		switch i {
+		case 0:
+			hits = 77
+			lastHitAt = "2026-01-01T00:00:00Z"
+		case 1:
+			hits = 3
+			lastHitAt = "2026-02-01T00:00:00Z"
 		}
-		_, err := sp.db.Exec(`INSERT INTO pitfalls(id,project_id,scene,avoid,want,recall_terms,hits,enabled,created_at,updated_at)
-			VALUES(?,?,?,?,?,?,?,1,?,?)`,
-			id, "", fmt.Sprintf("scene %d", i), "avoid", "want", "", hits, ts, ts)
+		_, err := sp.db.Exec(`INSERT INTO pitfalls(id,project_id,scene,avoid,want,recall_terms,hits,last_hit_at,enabled,created_at,updated_at)
+			VALUES(?,?,?,?,?,?,?,?,1,?,?)`,
+			id, "", fmt.Sprintf("scene %d", i), "avoid", "want", "", hits, lastHitAt, ts, ts)
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	added, err := sp.AddPitfall(Pitfall{
-		Scene: "brand new pitfall",
+	added1, err := sp.AddPitfall(Pitfall{
+		Scene: "brand new pitfall 1",
 		Avoid: "old mistake",
 		Want:  "new habit",
 	})
 	if err != nil {
 		t.Fatalf("add 201st pitfall: %v", err)
+	}
+	added2, err := sp.AddPitfall(Pitfall{
+		Scene: "brand new pitfall 2",
+		Avoid: "old mistake 2",
+		Want:  "new habit 2",
+	})
+	if err != nil {
+		t.Fatalf("add 202nd pitfall: %v", err)
 	}
 
 	var count int
@@ -151,14 +167,17 @@ func TestPitfallsEvictionAt200Cap(t *testing.T) {
 		}
 		return n == 1
 	}
-	if !exists("pf-000") {
-		t.Fatal("expected hot pitfall pf-000 to survive eviction")
+	if exists("pf-000") {
+		t.Fatal("expected stale high-hit noisy pitfall pf-000 to be evicted (no hits-immortality)")
 	}
-	if exists("pf-001") {
-		t.Fatal("expected coldest oldest pitfall pf-001 to be evicted")
+	if !exists("pf-001") {
+		t.Fatal("expected recently-hit pitfall pf-001 to survive eviction")
 	}
-	if !exists(added.ID) {
-		t.Fatalf("expected newly added pitfall %s to survive", added.ID)
+	if exists("pf-002") {
+		t.Fatal("expected oldest cold pitfall pf-002 to be evicted second")
+	}
+	if !exists(added1.ID) || !exists(added2.ID) {
+		t.Fatalf("expected newly added pitfalls %s and %s to survive", added1.ID, added2.ID)
 	}
 }
 
@@ -249,8 +268,154 @@ func TestPitfallsRecallTop3InBuildContextAndHitsUpdate(t *testing.T) {
 		t.Fatalf("unrelated pitfall hits = %d, want 0", got)
 	}
 
-	// Verify Dream prompt includes pitfall guidance.
-	if !strings.Contains(dreamPrompt, "pitfall add") {
-		t.Fatal("dreamPrompt missing pitfall add guidance")
+	// Verify Dream prompt includes pitfall add and rm audit guidance.
+	if !strings.Contains(dreamPrompt, "pitfall add") || !strings.Contains(dreamPrompt, "pitfall rm") {
+		t.Fatal("dreamPrompt missing pitfall add/rm guidance")
+	}
+}
+
+func TestPitfallsScoreThresholdAndExactRecallTerms(t *testing.T) {
+	nodePitfall := Pitfall{
+		ID:          "pf-node-live",
+		Scene:       "汇报节点在线状态或安排跨机发布前",
+		Avoid:       "沿用旧备忘或数小时前的记忆断言节点离线",
+		Want:        "先运行 collie list 实时核验节点在线状态与版本后再下结论",
+		RecallTerms: "节点 状态 版本, collie list, 跨机发布",
+		Enabled:     true,
+	}
+
+	// Single Han 2-gram collisions must NOT trigger false recall.
+	for _, q := range []string{
+		"帮我看下当前版本是多少",
+		"检查一下任务状态",
+		"这个节点叫什么",
+		"顺手核验下配置",
+	} {
+		got := selectTopPitfalls([]Pitfall{nodePitfall}, q, 3)
+		if len(got) != 0 {
+			t.Fatalf("query %q falsely recalled pitfall on single bigram collision: %+v", q, got)
+		}
+	}
+
+	// >=2 distinct terms recall normally.
+	for _, q := range []string{
+		"汇报节点在线状态",
+		"先检查节点和版本",
+	} {
+		got := selectTopPitfalls([]Pitfall{nodePitfall}, q, 3)
+		if len(got) != 1 || got[0].ID != nodePitfall.ID {
+			t.Fatalf("query %q failed to recall pitfall with >=2 terms: %+v", q, got)
+		}
+	}
+
+	// Explicit exact phrase in recall_terms recalls normally.
+	for _, q := range []string{
+		"请先运行 collie list 看看",
+		"准备做一次跨机发布",
+	} {
+		got := selectTopPitfalls([]Pitfall{nodePitfall}, q, 3)
+		if len(got) != 1 || got[0].ID != nodePitfall.ID {
+			t.Fatalf("query %q failed exact recall_terms match: %+v", q, got)
+		}
+	}
+
+	// Bare 2-char Han word in comma-separated recall_terms must still not bypass the 2-term threshold.
+	broadTerms := Pitfall{
+		ID:          "pf-broad",
+		Scene:       "发布检查清单",
+		Avoid:       "漏查",
+		Want:        "全查",
+		RecallTerms: "版本, 状态",
+		Enabled:     true,
+	}
+	if got := selectTopPitfalls([]Pitfall{broadTerms}, "看下版本", 3); len(got) != 0 {
+		t.Fatalf("bare 2-char Han recall_term should not bypass 2-term threshold: %+v", got)
+	}
+
+	// Single-term entry (min(2, len(entryTerms)) == 1) still recalls on its 1 term.
+	tiny := Pitfall{
+		ID:      "pf-tiny",
+		Scene:   "socat",
+		Avoid:   "socat",
+		Want:    "socat",
+		Enabled: true,
+	}
+	if got := selectTopPitfalls([]Pitfall{tiny}, "用 socat 转发", 3); len(got) != 1 || got[0].ID != tiny.ID {
+		t.Fatalf("single-term entry failed recall: %+v", got)
+	}
+}
+
+func TestPitfallsLegacyMigrationAddsLastHitAt(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	rawDB, err := openObservedSQLite(sqliteURI(dbPath, "_pragma=busy_timeout(5000)"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Create a legacy pitfalls table WITHOUT last_hit_at column.
+	_, err = rawDB.Exec(`CREATE TABLE pitfalls (
+		id TEXT PRIMARY KEY,
+		project_id TEXT NOT NULL DEFAULT '',
+		scene TEXT NOT NULL,
+		avoid TEXT NOT NULL,
+		want TEXT NOT NULL,
+		recall_terms TEXT NOT NULL DEFAULT '',
+		hits INTEGER NOT NULL DEFAULT 0,
+		enabled INTEGER NOT NULL DEFAULT 1,
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL
+	)`)
+	if err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	_, err = rawDB.Exec(`INSERT INTO pitfalls(id,project_id,scene,avoid,want,recall_terms,hits,enabled,created_at,updated_at) VALUES
+		('pf-hit','','s1','a1','w1','',12,1,'2026-01-01T00:00:00Z','2026-01-10T00:00:00Z'),
+		('pf-cold','','s2','a2','w2','',0,1,'2026-01-02T00:00:00Z','2026-01-02T00:00:00Z')`)
+	rawDB.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-open with openDB to run automatic migration.
+	db, err := openDB(dbPath)
+	if err != nil {
+		t.Fatalf("openDB legacy migration: %v", err)
+	}
+	defer db.Close()
+
+	sp := &Super{db: db}
+	items, err := sp.ListPitfalls("", true)
+	if err != nil {
+		t.Fatalf("ListPitfalls after migration: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("expected 2 migrated pitfalls, got %d", len(items))
+	}
+	byID := map[string]Pitfall{}
+	for _, it := range items {
+		byID[it.ID] = it
+	}
+	if byID["pf-hit"].LastHitAt != "2026-01-10T00:00:00Z" {
+		t.Fatalf("expected pf-hit last_hit_at backfilled to updated_at, got %q", byID["pf-hit"].LastHitAt)
+	}
+	if byID["pf-cold"].LastHitAt != "" {
+		t.Fatalf("expected pf-cold last_hit_at empty, got %q", byID["pf-cold"].LastHitAt)
+	}
+
+	// Recording a hit updates last_hit_at without overwriting updated_at.
+	sp.RecordPitfallHits([]string{"pf-cold"})
+	items, err = sp.ListPitfalls("", true)
+	if err != nil {
+		t.Fatalf("ListPitfalls after hit: %v", err)
+	}
+	for _, it := range items {
+		if it.ID == "pf-cold" {
+			if it.Hits != 1 || it.LastHitAt == "" {
+				t.Fatalf("expected pf-cold hits=1 and non-empty last_hit_at, got %+v", it)
+			}
+			if it.UpdatedAt != "2026-01-02T00:00:00Z" {
+				t.Fatalf("expected pf-cold updated_at preserved, got %q", it.UpdatedAt)
+			}
+		}
 	}
 }

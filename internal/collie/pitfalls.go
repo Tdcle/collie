@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -26,6 +27,7 @@ type Pitfall struct {
 	Want        string `json:"want"`
 	RecallTerms string `json:"recall_terms,omitempty"`
 	Hits        int64  `json:"hits"`
+	LastHitAt   string `json:"last_hit_at,omitempty"`
 	Enabled     bool   `json:"enabled"`
 	CreatedAt   string `json:"created_at"`
 	UpdatedAt   string `json:"updated_at"`
@@ -75,13 +77,15 @@ func (sp *Super) AddPitfall(p Pitfall) (Pitfall, error) {
 	if count >= maxPitfallsCount {
 		evict := count - maxPitfallsCount + 1
 		if _, err := tx.Exec(`DELETE FROM pitfalls WHERE id IN (
-			SELECT id FROM pitfalls ORDER BY hits ASC, updated_at ASC, id ASC LIMIT ?
+			SELECT id FROM pitfalls
+			ORDER BY enabled ASC, CASE WHEN last_hit_at <> '' THEN last_hit_at ELSE updated_at END ASC, hits ASC, id ASC
+			LIMIT ?
 		)`, evict); err != nil {
 			return Pitfall{}, err
 		}
 	}
-	_, err = tx.Exec(`INSERT INTO pitfalls(id,project_id,scene,avoid,want,recall_terms,hits,enabled,created_at,updated_at)
-		VALUES(?,?,?,?,?,?,0,1,?,?)`,
+	_, err = tx.Exec(`INSERT INTO pitfalls(id,project_id,scene,avoid,want,recall_terms,hits,last_hit_at,enabled,created_at,updated_at)
+		VALUES(?,?,?,?,?,?,0,'',1,?,?)`,
 		p.ID, p.ProjectID, p.Scene, p.Avoid, p.Want, p.RecallTerms, p.CreatedAt, p.UpdatedAt)
 	if err != nil {
 		return Pitfall{}, err
@@ -104,19 +108,19 @@ func (sp *Super) ListPitfalls(projectID string, includeAll bool) ([]Pitfall, err
 	db := sp.readDB()
 	if projectID != "" {
 		if includeAll {
-			rows, err = db.Query(`SELECT id,project_id,scene,avoid,want,recall_terms,hits,enabled,created_at,updated_at
-				FROM pitfalls WHERE project_id IN ('',?) ORDER BY hits DESC, updated_at DESC, id ASC`, projectID)
+			rows, err = db.Query(`SELECT id,project_id,scene,avoid,want,recall_terms,hits,last_hit_at,enabled,created_at,updated_at
+				FROM pitfalls WHERE project_id IN ('',?) ORDER BY CASE WHEN last_hit_at <> '' THEN last_hit_at ELSE updated_at END DESC, hits DESC, id ASC`, projectID)
 		} else {
-			rows, err = db.Query(`SELECT id,project_id,scene,avoid,want,recall_terms,hits,enabled,created_at,updated_at
-				FROM pitfalls WHERE enabled=1 AND project_id IN ('',?) ORDER BY hits DESC, updated_at DESC, id ASC`, projectID)
+			rows, err = db.Query(`SELECT id,project_id,scene,avoid,want,recall_terms,hits,last_hit_at,enabled,created_at,updated_at
+				FROM pitfalls WHERE enabled=1 AND project_id IN ('',?) ORDER BY CASE WHEN last_hit_at <> '' THEN last_hit_at ELSE updated_at END DESC, hits DESC, id ASC`, projectID)
 		}
 	} else {
 		if includeAll {
-			rows, err = db.Query(`SELECT id,project_id,scene,avoid,want,recall_terms,hits,enabled,created_at,updated_at
-				FROM pitfalls ORDER BY hits DESC, updated_at DESC, id ASC`)
+			rows, err = db.Query(`SELECT id,project_id,scene,avoid,want,recall_terms,hits,last_hit_at,enabled,created_at,updated_at
+				FROM pitfalls ORDER BY CASE WHEN last_hit_at <> '' THEN last_hit_at ELSE updated_at END DESC, hits DESC, id ASC`)
 		} else {
-			rows, err = db.Query(`SELECT id,project_id,scene,avoid,want,recall_terms,hits,enabled,created_at,updated_at
-				FROM pitfalls WHERE enabled=1 ORDER BY hits DESC, updated_at DESC, id ASC`)
+			rows, err = db.Query(`SELECT id,project_id,scene,avoid,want,recall_terms,hits,last_hit_at,enabled,created_at,updated_at
+				FROM pitfalls WHERE enabled=1 ORDER BY CASE WHEN last_hit_at <> '' THEN last_hit_at ELSE updated_at END DESC, hits DESC, id ASC`)
 		}
 	}
 	if err != nil {
@@ -127,7 +131,7 @@ func (sp *Super) ListPitfalls(projectID string, includeAll bool) ([]Pitfall, err
 	for rows.Next() {
 		var p Pitfall
 		var enabled int
-		if err := rows.Scan(&p.ID, &p.ProjectID, &p.Scene, &p.Avoid, &p.Want, &p.RecallTerms, &p.Hits, &enabled, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		if err := rows.Scan(&p.ID, &p.ProjectID, &p.Scene, &p.Avoid, &p.Want, &p.RecallTerms, &p.Hits, &p.LastHitAt, &enabled, &p.CreatedAt, &p.UpdatedAt); err != nil {
 			return nil, err
 		}
 		p.Enabled = enabled != 0
@@ -141,9 +145,9 @@ func (sp *Super) ActivePitfallsForProject(projectID string) ([]Pitfall, error) {
 		return nil, nil
 	}
 	projectID = strings.TrimSpace(projectID)
-	rows, err := sp.readDB().Query(`SELECT id,project_id,scene,avoid,want,recall_terms,hits,enabled,created_at,updated_at
+	rows, err := sp.readDB().Query(`SELECT id,project_id,scene,avoid,want,recall_terms,hits,last_hit_at,enabled,created_at,updated_at
 		FROM pitfalls WHERE enabled=1 AND (project_id='' OR project_id=?)
-		ORDER BY hits DESC, updated_at DESC, id ASC`, projectID)
+		ORDER BY CASE WHEN last_hit_at <> '' THEN last_hit_at ELSE updated_at END DESC, hits DESC, id ASC`, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -152,7 +156,7 @@ func (sp *Super) ActivePitfallsForProject(projectID string) ([]Pitfall, error) {
 	for rows.Next() {
 		var p Pitfall
 		var enabled int
-		if err := rows.Scan(&p.ID, &p.ProjectID, &p.Scene, &p.Avoid, &p.Want, &p.RecallTerms, &p.Hits, &enabled, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		if err := rows.Scan(&p.ID, &p.ProjectID, &p.Scene, &p.Avoid, &p.Want, &p.RecallTerms, &p.Hits, &p.LastHitAt, &enabled, &p.CreatedAt, &p.UpdatedAt); err != nil {
 			return nil, err
 		}
 		p.Enabled = enabled != 0
@@ -197,38 +201,108 @@ func (sp *Super) RecordPitfallHits(ids []string) {
 		if id == "" {
 			continue
 		}
-		if _, err := tx.Exec("UPDATE pitfalls SET hits=hits+1, updated_at=? WHERE id=?", now, id); err != nil {
+		if _, err := tx.Exec("UPDATE pitfalls SET hits=hits+1, last_hit_at=? WHERE id=?", now, id); err != nil {
 			return
 		}
 	}
 	_ = tx.Commit()
 }
 
+func pitfallHasHan(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
+// exactRecallPhraseHit reports whether query explicitly matches a standalone
+// phrase in recall_terms (comma/semicolon/pipe/newline delimited, or the entire
+// recall_terms string). Bare 1-2 char Han phrases are excluded so single Han
+// 2-gram collisions cannot bypass the multi-term recall threshold.
+func exactRecallPhraseHit(recallText string, queryTerms map[string]bool, queryLower string) bool {
+	recallText = strings.TrimSpace(recallText)
+	if recallText == "" {
+		return false
+	}
+	phrases := strings.FieldsFunc(recallText, func(r rune) bool {
+		return r == ',' || r == '，' || r == ';' || r == '；' || r == '|' || r == '\n' || r == '\r'
+	})
+	for _, raw := range phrases {
+		ph := strings.ToLower(strings.TrimSpace(raw))
+		if ph == "" {
+			continue
+		}
+		phTerms := searchTerms(ph, false)
+		if len(phTerms) == 0 {
+			continue
+		}
+		if len(phTerms) == 1 && utf8.RuneCountInString(ph) <= 2 && pitfallHasHan(ph) {
+			continue
+		}
+		if !strings.Contains(queryLower, ph) {
+			continue
+		}
+		allInQuery := true
+		for t := range phTerms {
+			if !queryTerms[t] {
+				allInQuery = false
+				break
+			}
+		}
+		if allInQuery {
+			return true
+		}
+	}
+	return false
+}
+
 func scorePitfall(p Pitfall, queryTerms map[string]bool, queryLower string) int {
 	if !p.Enabled || len(queryTerms) == 0 {
 		return 0
 	}
-	score := 0
 	recallText := strings.TrimSpace(p.RecallTerms)
-	recallLower := strings.ToLower(recallText)
-	recallTerms := searchTerms(recallText, true)
-	sceneLower := strings.ToLower(p.Scene)
-	sceneTerms := searchTerms(p.Scene, true)
-	bodyText := p.Avoid + " " + p.Want
-	bodyLower := strings.ToLower(bodyText)
-	bodyTerms := searchTerms(bodyText, true)
+	recallTerms := searchTerms(recallText, false)
+	sceneTerms := searchTerms(p.Scene, false)
+	bodyTerms := searchTerms(p.Avoid+" "+p.Want, false)
+
+	entryTerms := make(map[string]bool, len(recallTerms)+len(sceneTerms)+len(bodyTerms))
+	for t := range recallTerms {
+		entryTerms[t] = true
+	}
+	for t := range sceneTerms {
+		entryTerms[t] = true
+	}
+	for t := range bodyTerms {
+		entryTerms[t] = true
+	}
+	if len(entryTerms) == 0 {
+		return 0
+	}
+
+	score := 0
+	matched := 0
 	for term := range queryTerms {
 		switch {
-		case recallText != "" && (recallTerms[term] || strings.Contains(recallLower, term)):
+		case recallTerms[term]:
 			score += 3
-		case sceneTerms[term] || strings.Contains(sceneLower, term):
+			matched++
+		case sceneTerms[term]:
 			score += 2
-		case bodyTerms[term] || strings.Contains(bodyLower, term):
+			matched++
+		case bodyTerms[term]:
 			score++
+			matched++
 		}
 	}
-	if recallLower != "" && strings.Contains(queryLower, recallLower) {
+	exactRecall := exactRecallPhraseHit(recallText, queryTerms, queryLower)
+	if exactRecall {
 		score += 3
+	}
+	minHits := min(2, len(entryTerms))
+	if !exactRecall && matched < minHits {
+		return 0
 	}
 	return score
 }

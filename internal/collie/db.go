@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS pitfalls (
  want TEXT NOT NULL,
  recall_terms TEXT NOT NULL DEFAULT '',
  hits INTEGER NOT NULL DEFAULT 0,
+ last_hit_at TEXT NOT NULL DEFAULT '',
  enabled INTEGER NOT NULL DEFAULT 1,
  created_at TEXT NOT NULL,
  updated_at TEXT NOT NULL
@@ -133,6 +134,10 @@ func openDB(path string) (*sql.DB, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := migratePitfalls(db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if err := migrateReviewLedger(db); err != nil {
 		db.Close()
 		return nil, err
@@ -142,6 +147,46 @@ func openDB(path string) (*sql.DB, error) {
 		return nil, err
 	}
 	return db, nil
+}
+
+func migratePitfalls(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(pitfalls)`)
+	if err != nil {
+		return err
+	}
+	hasLastHitAt := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == "last_hit_at" {
+			hasLastHitAt = true
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if hasLastHitAt {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`ALTER TABLE pitfalls ADD COLUMN last_hit_at TEXT NOT NULL DEFAULT ''`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE pitfalls SET last_hit_at = updated_at WHERE last_hit_at = '' AND hits > 0`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func migrateTriggerKeys(db *sql.DB) error {
