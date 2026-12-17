@@ -276,3 +276,110 @@ func TestQuietProjectMemoryReminderAndReset(t *testing.T) {
 		t.Fatalf("quiet turns after approve = %d, want 0", got)
 	}
 }
+
+func TestQuietProjectTurnsPersistsAcrossRestartAndWorkerReminder(t *testing.T) {
+	f := newRuntimeFixture(t)
+	memoryCatalog(t, f)
+	if _, err := f.sp.WriteProjectMemory(testReviewer, ProjectMemoryEdit{
+		ProjectMemoryKey: ProjectMemoryKey{"project", "current", "current"},
+		Content:          "# Current\n\n## Overview\n- Initial\n",
+	}, ProjectMemoryReview{Reason: "seed"}, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate 5 router turns before Hub restart.
+	for i := 1; i <= 5; i++ {
+		d := memoryDelivery{
+			key:     fmt.Sprintf("pre-restart-%d", i),
+			session: "router/p1/s1",
+			first:   i == 1,
+			ContextRequest: ContextRequest{
+				Router:  true,
+				Binding: ProjectBinding{ProjectID: "project"},
+				Query:   "status",
+			},
+		}
+		p := ledgerOK[ContextPacket](t)(f.sp.prepareMemory(d))
+		if strings.Contains(p.Text, "Project Memory Reminder") {
+			t.Fatalf("unexpected reminder on turn %d", i)
+		}
+	}
+	if got := f.sp.quietProjectTurnCount("project"); got != 5 {
+		t.Fatalf("pre-restart quiet turns = %d, want 5", got)
+	}
+
+	// Simulate Hub restart: fresh Super instance sharing the same SQLite DB.
+	restarted := &Super{db: f.sp.db}
+	if got := restarted.quietProjectTurnCount("project"); got != 5 {
+		t.Fatalf("post-restart quiet turns = %d, want 5", got)
+	}
+
+	// Review worker turn should NOT advance counter or inject reminder.
+	reviewDelivery := memoryDelivery{
+		key:     "review-turn",
+		session: "worker/att-rev",
+		first:   true,
+		ContextRequest: ContextRequest{
+			Router:         false,
+			ReviewOfTaskID: "task-1",
+			AttemptID:      "att-rev",
+			Binding:        ProjectBinding{ProjectID: "project"},
+			Query:          "review",
+		},
+	}
+	pRev := ledgerOK[ContextPacket](t)(restarted.prepareMemory(reviewDelivery))
+	if strings.Contains(pRev.Text, "Project Memory Reminder") {
+		t.Fatalf("review worker should not receive memory reminder: %q", pRev.Text)
+	}
+	if got := restarted.quietProjectTurnCount("project"); got != 5 {
+		t.Fatalf("review worker should not advance quiet turns, got %d want 5", got)
+	}
+
+	// 2 more router turns -> 7, then 8th turn on a regular worker with AttemptID.
+	for i := 6; i <= 7; i++ {
+		d := memoryDelivery{
+			key:     fmt.Sprintf("post-restart-%d", i),
+			session: "router/p1/s1",
+			ContextRequest: ContextRequest{
+				Router:  true,
+				Binding: ProjectBinding{ProjectID: "project"},
+				Query:   "status",
+			},
+		}
+		p := ledgerOK[ContextPacket](t)(restarted.prepareMemory(d))
+		if strings.Contains(p.Text, "Project Memory Reminder") {
+			t.Fatalf("unexpected reminder on turn %d", i)
+		}
+	}
+
+	workerDelivery := memoryDelivery{
+		key:     "worker-turn-8",
+		session: "worker/att-42",
+		first:   true,
+		ContextRequest: ContextRequest{
+			Router:    false,
+			AttemptID: "att-42",
+			Binding:   ProjectBinding{ProjectID: "project"},
+			Brief:     "implement feature",
+			Query:     "implement feature",
+		},
+	}
+	p8 := ledgerOK[ContextPacket](t)(restarted.prepareMemory(workerDelivery))
+	if !strings.Contains(p8.Text, "Project Memory Reminder") {
+		t.Fatalf("expected worker reminder on turn 8, got %q", p8.Text)
+	}
+	if !strings.Contains(p8.Text, "collie project-memory propose --project-id project --attempt-id att-42") {
+		t.Fatalf("expected worker reminder to use propose with --attempt-id, got %q", p8.Text)
+	}
+	if strings.Contains(p8.Text, "collie project-memory write") {
+		t.Fatalf("worker reminder must not instruct write without --attempt-id: %q", p8.Text)
+	}
+	if got := restarted.quietProjectTurnCount("project"); got != 0 {
+		t.Fatalf("quiet turns after turn 8 = %d, want 0", got)
+	}
+	// Verify reset persisted to kv.
+	restarted2 := &Super{db: f.sp.db}
+	if got := restarted2.quietProjectTurnCount("project"); got != 0 {
+		t.Fatalf("quiet turns after second restart = %d, want 0", got)
+	}
+}

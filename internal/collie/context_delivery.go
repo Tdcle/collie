@@ -10,15 +10,63 @@ import (
 	"time"
 )
 
-const quietProjectMemoryReminderTurns = 8
+const (
+	quietProjectMemoryReminderTurns = 8
+	quietProjectTurnsKVKey          = "quiet_project_turns"
+	maxBatchQueryRunes              = 2000
+)
+
+func (sp *Super) loadQuietProjectTurnsLocked() {
+	if sp.quietProjectLoaded {
+		return
+	}
+	sp.quietProjectLoaded = true
+	if sp.quietProjectTurns == nil {
+		sp.quietProjectTurns = map[string]int{}
+	}
+	if sp.db == nil {
+		return
+	}
+	var raw string
+	if err := sp.db.QueryRow(`SELECT v FROM kv WHERE k=?`, quietProjectTurnsKVKey).Scan(&raw); err != nil || strings.TrimSpace(raw) == "" {
+		return
+	}
+	var saved map[string]int
+	if err := json.Unmarshal([]byte(raw), &saved); err == nil && saved != nil {
+		for k, v := range saved {
+			if k != "" && v > 0 {
+				sp.quietProjectTurns[k] = v
+			}
+		}
+	}
+}
+
+func (sp *Super) saveQuietProjectTurnsLocked() {
+	if sp.db == nil {
+		return
+	}
+	if len(sp.quietProjectTurns) == 0 {
+		_, _ = sp.db.Exec(`DELETE FROM kv WHERE k=?`, quietProjectTurnsKVKey)
+		return
+	}
+	b, err := json.Marshal(sp.quietProjectTurns)
+	if err != nil {
+		return
+	}
+	_, _ = sp.db.Exec(`INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, quietProjectTurnsKVKey, string(b))
+}
 
 func (sp *Super) resetQuietProjectTurns(projectID string) {
 	if sp == nil || projectID == "" {
 		return
 	}
 	sp.quietProjectMu.Lock()
-	delete(sp.quietProjectTurns, projectID)
-	sp.quietProjectMu.Unlock()
+	defer sp.quietProjectMu.Unlock()
+	sp.loadQuietProjectTurnsLocked()
+	if _, ok := sp.quietProjectTurns[projectID]; ok {
+		delete(sp.quietProjectTurns, projectID)
+		sp.saveQuietProjectTurnsLocked()
+	}
 }
 
 func (sp *Super) recordQuietProjectTurn(projectID string) bool {
@@ -27,15 +75,15 @@ func (sp *Super) recordQuietProjectTurn(projectID string) bool {
 	}
 	sp.quietProjectMu.Lock()
 	defer sp.quietProjectMu.Unlock()
-	if sp.quietProjectTurns == nil {
-		sp.quietProjectTurns = map[string]int{}
-	}
+	sp.loadQuietProjectTurnsLocked()
 	sp.quietProjectTurns[projectID]++
+	triggered := false
 	if sp.quietProjectTurns[projectID] >= quietProjectMemoryReminderTurns {
-		sp.quietProjectTurns[projectID] = 0
-		return true
+		delete(sp.quietProjectTurns, projectID)
+		triggered = true
 	}
-	return false
+	sp.saveQuietProjectTurnsLocked()
+	return triggered
 }
 
 func (sp *Super) quietProjectTurnCount(projectID string) int {
@@ -44,11 +92,48 @@ func (sp *Super) quietProjectTurnCount(projectID string) int {
 	}
 	sp.quietProjectMu.Lock()
 	defer sp.quietProjectMu.Unlock()
+	sp.loadQuietProjectTurnsLocked()
 	return sp.quietProjectTurns[projectID]
 }
 
-func quietProjectMemoryReminder(projectID string) string {
-	return fmt.Sprintf("\n[Project Memory Reminder] 项目 %s 已连续 %d 轮未更新项目记忆；如有新结论/约定/进展，请用 `collie project-memory write --project-id %s --section \"<章节>\" --append \"<要点>\"` 原子补记。\n", projectID, quietProjectMemoryReminderTurns, projectID)
+func quietProjectMemoryReminder(projectID string, isRouter bool, attemptID string) string {
+	if isRouter {
+		return fmt.Sprintf("\n[Project Memory Reminder] 项目 %s 已连续 %d 轮未更新项目记忆；如有新结论/约定/进展，请用 `collie project-memory write --project-id %s --section \"<章节>\" --append \"<要点>\"` 原子补记。\n", projectID, quietProjectMemoryReminderTurns, projectID)
+	}
+	if strings.TrimSpace(attemptID) == "" {
+		return ""
+	}
+	return fmt.Sprintf("\n[Project Memory Reminder] 项目 %s 已连续 %d 轮未更新项目记忆；如有新结论/约定/进展，请用 `collie project-memory propose --project-id %s --attempt-id %s --base-rev <当前rev> --section \"<章节>\" --append \"<要点>\" --evidence \"<证据>\"` 提交提案。\n", projectID, quietProjectMemoryReminderTurns, projectID, attemptID)
+}
+
+func batchMemoryQuery(list []*Trigger) string {
+	var parts []string
+	totalRunes := 0
+	for _, t := range list {
+		if t == nil {
+			continue
+		}
+		text := strings.TrimSpace(t.Text)
+		if text == "" {
+			continue
+		}
+		sepRunes := 0
+		if len(parts) > 0 {
+			sepRunes = 1
+		}
+		remaining := maxBatchQueryRunes - totalRunes - sepRunes
+		if remaining <= 0 {
+			break
+		}
+		runes := []rune(text)
+		if len(runes) > remaining {
+			parts = append(parts, string(runes[:remaining]))
+			break
+		}
+		parts = append(parts, text)
+		totalRunes += sepRunes + len(runes)
+	}
+	return strings.Join(parts, "\n")
 }
 
 func (sp *Super) workerMemoryBinding(w *Worker) (ProjectBinding, error) {
@@ -109,7 +194,7 @@ func (sp *Super) memoryDelivery(target, pane, session string, list []*Trigger, w
 	for _, t := range list {
 		ids = append(ids, t.ID)
 	}
-	d.Query = list[0].Text
+	d.Query = batchMemoryQuery(list)
 	var err error
 	if d.Router {
 		d.session = "router/" + pane + "/" + session
@@ -131,10 +216,16 @@ func (sp *Super) memoryDelivery(target, pane, session string, list []*Trigger, w
 			}
 		}
 		d.ReviewOfTaskID = w.ReviewOfTaskID
-		if w.ReworkMode != "" && first || strings.HasPrefix(list[0].Key, "rework/") {
+		if w.ReworkMode != "" && first || (len(list) > 0 && strings.HasPrefix(list[0].Key, "rework/")) {
 			d.Disabled = true
 		}
-		d.Query = w.Task
+		if w.Task != "" {
+			if !first && d.Query != "" && d.Query != strings.TrimSpace(w.Task) {
+				d.Query = batchMemoryQuery([]*Trigger{{Text: w.Task}, {Text: d.Query}})
+			} else {
+				d.Query = w.Task
+			}
+		}
 		d.Binding, err = sp.workerMemoryBinding(&w)
 		var machine Machine
 		if sp.s != nil {
@@ -219,8 +310,10 @@ func (sp *Super) prepareMemory(d memoryDelivery) (ContextPacket, error) {
 	if len(p.PitfallIDs) > 0 {
 		sp.RecordPitfallHits(p.PitfallIDs)
 	}
-	if project != "" && !d.Disabled && sp.recordQuietProjectTurn(project) {
-		p.Text += quietProjectMemoryReminder(project)
+	if project != "" && !d.Disabled && (d.Router || (d.ReviewOfTaskID == "" && d.AttemptID != "")) {
+		if sp.recordQuietProjectTurn(project) {
+			p.Text += quietProjectMemoryReminder(project, d.Router, d.AttemptID)
+		}
 	}
 	versions := map[string]int64{}
 	for k, v := range d.Previous {

@@ -11,6 +11,7 @@ import (
 const workerContextBudget = 1600
 const workerMemoryBudget = 1400
 const routerContextBudget = 2400
+const pitfallReservedBudget = 200
 
 type ContextSource struct {
 	ProjectID string `json:"project_id"`
@@ -222,6 +223,37 @@ func BuildContext(req ContextRequest) ContextPacket {
 		p.Budget = contextTokens(base+roleText+contractText) + memBudget
 		p.Reasons = nil
 	}
+	var matchedPitfalls []Pitfall
+	pitfallReserve := 0
+	if len(req.Pitfalls) > 0 {
+		pitQuery := req.Query
+		if pitQuery == "" {
+			pitQuery = req.Brief
+		}
+		matchedPitfalls = selectTopPitfalls(req.Pitfalls, pitQuery, maxPitfallRecalls)
+		if len(matchedPitfalls) > 0 {
+			const pitHeader = "\n\n## 避坑提醒\n"
+			pitBuf := ""
+			for i, pf := range matchedPitfalls {
+				chunk := formatPitfallLine(pf)
+				if i == 0 {
+					chunk = pitHeader + chunk
+				} else {
+					chunk = "\n" + chunk
+				}
+				if contextTokens(pitBuf+chunk) <= pitfallReservedBudget {
+					pitBuf += chunk
+				} else {
+					break
+				}
+			}
+			pitfallReserve = contextTokens(pitBuf)
+			if pitfallReserve > memBudget {
+				pitfallReserve = memBudget
+			}
+		}
+	}
+	docBudget := memBudget - pitfallReserve
 	memText := ""
 	memCost := func(extra string) int { return contextTokens(memText + extra) }
 
@@ -319,19 +351,19 @@ func BuildContext(req ContextRequest) ContextPacket {
 			header = intro + header
 		}
 		body := item.body
-		if memCost(header+body) > memBudget {
+		if memCost(header+body) > docBudget {
 			p.Reasons = append(p.Reasons, "budget: "+d.Layer+"/"+d.Slug)
 			switch d.Layer {
 			case "current":
 				runes := []rune(body)
-				n := sort.Search(len(runes), func(i int) bool { return memCost(header+string(runes[:i+1])+"…") > memBudget })
+				n := sort.Search(len(runes), func(i int) bool { return memCost(header+string(runes[:i+1])+"…") > docBudget })
 				if n == 0 {
 					continue
 				}
 				body = string(runes[:n]) + "…"
 			case "conventions", "decisions":
 				pruned, ok := pruneMarkdownSections(body, queryTerms, func(cand string) bool {
-					return memCost(header+cand) <= memBudget
+					return memCost(header+cand) <= docBudget
 				})
 				if !ok {
 					continue
@@ -356,39 +388,30 @@ func BuildContext(req ContextRequest) ContextPacket {
 		}
 	}
 	for _, ref := range refs {
-		if memCost(ref) <= memBudget {
+		if memCost(ref) <= docBudget {
 			memText += ref
 		} else {
 			p.Reasons = append(p.Reasons, "budget: evidence")
 		}
 	}
-	if len(req.Pitfalls) > 0 {
-		pitQuery := req.Query
-		if pitQuery == "" {
-			pitQuery = req.Brief
-		}
-		if matched := selectTopPitfalls(req.Pitfalls, pitQuery, maxPitfallRecalls); len(matched) > 0 {
-			pitHeader := "\n\n## 避坑提醒\n"
-			if memText == "" {
-				pitHeader = "\n\n## 避坑提醒\n"
+	if len(matchedPitfalls) > 0 {
+		const pitHeader = "\n\n## 避坑提醒\n"
+		addedPitfalls := 0
+		for _, pf := range matchedPitfalls {
+			line := formatPitfallLine(pf)
+			chunk := line
+			if addedPitfalls == 0 {
+				chunk = pitHeader + line
+			} else {
+				chunk = "\n" + line
 			}
-			addedPitfalls := 0
-			for _, pf := range matched {
-				line := formatPitfallLine(pf)
-				chunk := line
-				if addedPitfalls == 0 {
-					chunk = pitHeader + line
-				} else {
-					chunk = "\n" + line
-				}
-				if memCost(chunk) <= memBudget {
-					memText += chunk
-					p.PitfallIDs = append(p.PitfallIDs, pf.ID)
-					addedPitfalls++
-				} else {
-					p.Reasons = append(p.Reasons, "budget: pitfalls")
-					break
-				}
+			if memCost(chunk) <= memBudget {
+				memText += chunk
+				p.PitfallIDs = append(p.PitfallIDs, pf.ID)
+				addedPitfalls++
+			} else {
+				p.Reasons = append(p.Reasons, "budget: pitfalls")
+				break
 			}
 		}
 	}

@@ -251,3 +251,93 @@ func TestBuildContextPrunesDecisionsSections(t *testing.T) {
 		t.Fatalf("pruned decisions packet exceeded budget: tokens=%d budget=%d", p.Tokens, p.Budget)
 	}
 }
+
+func TestBatchMemoryQueryConcatenatesAndTruncates(t *testing.T) {
+	_, sp := newTestServerEnv(t)
+	list := []*Trigger{
+		{ID: "t1", Text: "你好，看下状态"},
+		{ID: "t2", Text: "   "},
+		{ID: "t3", Text: "排查 SQLite 读写分离连接池问题"},
+		{ID: "t4", Text: "跨机发布前先核验节点版本"},
+	}
+	d, err := sp.memoryDelivery(routerName, "p1", "s1", list, Worker{}, true, "")
+	if err != nil {
+		t.Fatalf("memoryDelivery: %v", err)
+	}
+	if !strings.Contains(d.Query, "你好，看下状态") || !strings.Contains(d.Query, "SQLite 读写分离连接池") || !strings.Contains(d.Query, "核验节点版本") {
+		t.Fatalf("expected all non-empty triggers in d.Query, got %q", d.Query)
+	}
+
+	// Verify second/third trigger keywords trigger both project memory and pitfalls.
+	p := BuildContext(ContextRequest{
+		Router:  true,
+		Binding: ProjectBinding{ProjectID: "proj"},
+		Documents: []ProjectMemoryDoc{
+			{ProjectMemoryKey: ProjectMemoryKey{"proj", "decisions", "sqlite-rw"}, Content: "SQLite 读写分离采用只读连接池 MaxOpenConns=4", Rev: 1},
+		},
+		Pitfalls: []Pitfall{
+			{ID: "pf-node", ProjectID: "proj", Scene: "跨机发布前核验节点版本", Avoid: "沿用旧备忘", Want: "先运行 collie list 实时核验", RecallTerms: "跨机 发布 节点 版本", Enabled: true},
+		},
+		Query: d.Query,
+	})
+	if len(p.Sources) != 1 || p.Sources[0].Slug != "sqlite-rw" {
+		t.Fatalf("expected later trigger in batch to recall sqlite-rw, got %+v", p.Sources)
+	}
+	if len(p.PitfallIDs) != 1 || p.PitfallIDs[0] != "pf-node" {
+		t.Fatalf("expected later trigger in batch to recall pitfall pf-node, got %+v", p.PitfallIDs)
+	}
+
+	// Verify rune cap (maxBatchQueryRunes = 2000).
+	longList := []*Trigger{
+		{ID: "a", Text: strings.Repeat("甲", 1200)},
+		{ID: "b", Text: strings.Repeat("乙", 1200)},
+	}
+	q := batchMemoryQuery(longList)
+	if !utf8.ValidString(q) {
+		t.Fatalf("truncated query is not valid UTF-8")
+	}
+	if got := utf8.RuneCountInString(q); got != maxBatchQueryRunes {
+		t.Fatalf("rune count = %d, want %d", got, maxBatchQueryRunes)
+	}
+	if !strings.Contains(q, "甲") || !strings.Contains(q, "乙") {
+		t.Fatalf("expected truncated query to include both first and second trigger portions")
+	}
+}
+
+func TestBuildContextPitfallProtectedBudget(t *testing.T) {
+	doc := func(layer, slug, content string) ProjectMemoryDoc {
+		return ProjectMemoryDoc{ProjectMemoryKey: ProjectMemoryKey{"proj", layer, slug}, Content: content, Rev: 1}
+	}
+	oversizedCurrent := doc("current", "current", strings.Repeat("系统当前状态说明与运行上下文填充内容。", 500))
+	oversizedConv := doc("conventions", "deploy-rules", "部署发布规范："+strings.Repeat("详细规范条目内容。", 400))
+	oversizedConv.Evidence = []string{"docs/deploy.md#L1-L200"}
+	pf := Pitfall{
+		ID:          "pf-release",
+		ProjectID:   "proj",
+		Scene:       "部署发布前",
+		Avoid:       "直接重启服务",
+		Want:        "先预装二进制并核验版本",
+		RecallTerms: "部署 发布 重启",
+		Enabled:     true,
+	}
+
+	for _, isRouter := range []bool{false, true} {
+		p := BuildContext(ContextRequest{
+			Router:    isRouter,
+			Binding:   ProjectBinding{ProjectID: "proj"},
+			Documents: []ProjectMemoryDoc{oversizedCurrent, oversizedConv},
+			Pitfalls:  []Pitfall{pf},
+			Brief:     "执行部署发布任务",
+			Query:     "部署发布重启服务检查",
+		})
+		if len(p.PitfallIDs) != 1 || p.PitfallIDs[0] != "pf-release" {
+			t.Fatalf("router=%v: expected pitfall pf-release to survive oversized docs, got pitfallIDs=%v reasons=%v", isRouter, p.PitfallIDs, p.Reasons)
+		}
+		if !strings.Contains(p.Text, "先预装二进制并核验版本") {
+			t.Fatalf("router=%v: expected pitfall text in packet, got %q", isRouter, p.Text)
+		}
+		if p.Tokens > p.Budget {
+			t.Fatalf("router=%v: packet exceeded budget: tokens=%d budget=%d", isRouter, p.Tokens, p.Budget)
+		}
+	}
+}
