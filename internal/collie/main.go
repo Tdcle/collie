@@ -63,7 +63,7 @@ func serve() {
 	token := flag.String("token", "", "access token (default: generated and stored in ~/.collie/token)")
 	publicURL := flag.String("url", os.Getenv("COLLIE_URL"), "address phones and computers should use, e.g. http://10.0.0.5:7788 (default: detected LAN addresses)")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: collie [serve] [flags]          run the hub\n       collie node --hub <addr> --code <c>   join this computer to a hub\n       collie pair [--computer]              new pairing code\n       collie reply|say|spawn|send|receipt|report|subscribe|stop|show|list|timer|hook …\n\n")
+		fmt.Fprintf(os.Stderr, "usage: collie [serve] [flags]          run the hub\n       collie node --hub <addr> --code <c>   join this computer to a hub\n       collie pair [--computer]              new pairing code\n       collie queue list [--target <name>] [--limit <n>] [--before <id>]\n       collie reply|say|spawn|send|receipt|report|subscribe|stop|show|list|timer|hook …\n\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()

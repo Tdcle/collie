@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -1469,6 +1470,12 @@ func (s *Server) superList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) superTriggers(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	switch strings.ToLower(strings.TrimSpace(q.Get("queued"))) {
+	case "1", "true", "yes":
+		s.superQueuedTriggers(w, q)
+		return
+	}
 	sp := s.sup
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
@@ -1491,6 +1498,78 @@ func (s *Server) superTriggers(w http.ResponseWriter, r *http.Request) {
 		ths = ths[:40]
 	}
 	writeJSON(w, 200, map[string]any{"triggers": out, "threads": ths})
+}
+
+const (
+	queueDefaultLimit = 50
+	queueMaxLimit     = 240
+)
+
+// Keep queue diagnostics separate from message bodies, keys and thread data.
+type queuedTrigger struct {
+	ID          string    `json:"id"`
+	At          time.Time `json:"at"`
+	WaitSeconds int64     `json:"wait_seconds"`
+	Targets     []string  `json:"targets"`
+	Status      string    `json:"status"`
+}
+
+type queuePage struct {
+	Triggers   []queuedTrigger `json:"triggers"`
+	NextBefore string          `json:"next_before,omitempty"`
+}
+
+func (s *Server) superQueuedTriggers(w http.ResponseWriter, q url.Values) {
+	var before int64
+	if cursor := q.Get("before"); q.Has("before") {
+		before = idNum(cursor)
+		if before <= 0 || cursor != fmt.Sprintf("t%d", before) {
+			writeJSON(w, 400, map[string]string{"error": "invalid trigger cursor"})
+			return
+		}
+	}
+	limit := queueDefaultLimit
+	if q.Has("limit") {
+		n, err := strconv.Atoi(q.Get("limit"))
+		if err != nil || n < 1 || n > queueMaxLimit {
+			writeJSON(w, 400, map[string]string{"error": fmt.Sprintf("limit must be 1..%d", queueMaxLimit)})
+			return
+		}
+		limit = n
+	}
+
+	target := q.Get("target")
+	items := make([]queuedTrigger, 0, limit)
+	sp := s.sup
+	sp.mu.Lock()
+	now := time.Now()
+	for _, t := range sp.st.Triggers {
+		if t == nil || t.Status != "queued" || (before > 0 && idNum(t.ID) >= before) {
+			continue
+		}
+		targets := t.Targets
+		if len(targets) == 0 {
+			// Match the router queue count in superSnapshot.
+			targets = []string{routerName}
+		}
+		if target != "" && !slices.Contains(targets, target) {
+			continue
+		}
+		items = append(items, queuedTrigger{
+			ID: t.ID, At: t.At, WaitSeconds: max(0, int64(now.Sub(t.At)/time.Second)),
+			Targets: slices.Clone(targets), Status: t.Status,
+		})
+	}
+	sp.mu.Unlock()
+
+	// Restart recovery and router retries can append older IDs at the tail.
+	slices.SortFunc(items, func(a, b queuedTrigger) int { return idNumCmp(b.ID, a.ID) })
+	page := queuePage{Triggers: items}
+	if len(items) > limit {
+		page.Triggers = items[:limit]
+		page.NextBefore = items[limit-1].ID
+	}
+	writeJSON(w, 200, page)
 }
 
 // ---------------------------------------------------------------- timers

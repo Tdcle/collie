@@ -20,7 +20,7 @@ import (
 // `collie reply|spawn|send|report|show|list|timer|…` talk to the local server.
 
 var cliCommands = map[string]func([]string) error{
-	"reply": cliReply, "spawn": cliSpawn, "send": cliSend, "receipt": cliReceipt, "report": cliReport,
+	"reply": cliReply, "spawn": cliSpawn, "send": cliSend, "receipt": cliReceipt, "queue": cliQueue, "report": cliReport,
 	"accept": func(args []string) error { return cliReview("accept", args) }, "rework": func(args []string) error { return cliReview("rework", args) },
 	"subscribe": cliSubscribe, "stop": cliStop, "answer": cliAnswer, "show": cliShow, "list": cliList,
 	"timer": cliTimer, "say": cliSay, "hook": cliHook, "pair": cliPair, "exec": cliExec,
@@ -552,6 +552,52 @@ func cliReceipt(args []string) error {
 	}
 	printResult(b)
 	return nil
+}
+
+func cliQueue(args []string) error {
+	const usage = "usage: collie queue list [--target <name>] [--limit <n>] [--before <id>]"
+	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
+		fmt.Fprintln(os.Stderr, usage)
+		return nil
+	}
+	if len(args) == 0 || args[0] != "list" {
+		return errors.New(usage)
+	}
+	fs := flag.NewFlagSet("collie queue list", flag.ContinueOnError)
+	target := fs.String("target", "", "filter by worker name or collie (router)")
+	limit := fs.Int("limit", queueDefaultLimit, fmt.Sprintf("page size (1..%d)", queueMaxLimit))
+	before := fs.String("before", "", "show older triggers using next_before from the previous page")
+	if err := fs.Parse(args[1:]); err == flag.ErrHelp {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New(usage)
+	}
+	if *limit < 1 || *limit > queueMaxLimit {
+		return fmt.Errorf("limit must be 1..%d", queueMaxLimit)
+	}
+	q := url.Values{"queued": {"1"}, "limit": {fmt.Sprint(*limit)}}
+	if *target != "" {
+		q.Set("target", *target)
+	}
+	if *before != "" {
+		q.Set("before", *before)
+	}
+	b, err := cliCall("GET", "/api/super/triggers?"+q.Encode(), nil)
+	if err != nil {
+		return err
+	}
+	// Older Hubs ignore queued=1 and return the inbox, including message text.
+	var result struct {
+		queuePage
+		Threads json.RawMessage `json:"threads"`
+	}
+	if err := json.Unmarshal(b, &result); err != nil || result.Threads != nil || result.Triggers == nil {
+		return errors.New("expected a queue page (check Hub version)")
+	}
+	return json.NewEncoder(os.Stdout).Encode(result.queuePage)
 }
 
 func cliReport(args []string) error {
