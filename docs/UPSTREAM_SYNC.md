@@ -12,9 +12,17 @@
 | **上游仓库** | `upstream` = `https://github.com/lihuanyu0w0/collie.git` |
 | **自研主分支** | `origin/main` = `https://github.com/Tdcle/collie.git` (`main`) |
 | **当前基线 Tag** | `v0.4.14`（标签提交 `11a5b5c`） |
-| **日报巡检截止提交** | `14a6ea7d`（`14a6ea7d2f0bf90a3278055f775cc4822a7f28f2`） |
-| **上次巡检日期** | `2026-12-17`（统计窗新增 15 commits / 3 PR / 0 Release，正式发布基线维持 `v0.4.14`） |
+| **日报巡检截止提交** | `c3ecbbf2`（`c3ecbbf2d4309fa4a4744197f7920f3a47c4fc0d`） |
+| **上次巡检日期** | `2026-12-18`（北京时间，统计窗新增 1 PR / 1 commit / 0 Release，正式发布基线维持 `v0.4.14`） |
 | **独立上游 PR 分支（勿动）** | `fix/new-task-agent-selectors`、`fix/web-terminal-wrapped-links` |
+
+### 2026-12-18 精选采纳（上游 PR #44，截止 `c3ecbbf2`）
+
+从 [PR #44 的提交 `c3ecbbf2`](https://github.com/lihuanyu0w0/collie/commit/c3ecbbf2d4309fa4a4744197f7920f3a47c4fc0d) 仅采纳**待投递队列查询**（本地提交 `44e425a0`）。忙碌感知发送、队列被动超时检测和 `queue cancel` 三项暂缓。
+
+- `GET /api/super/triggers?queued=1` 和 `collie queue list` 只读现有触发器队列，包含最近 120 条以外仍待投递的记录。默认收件箱接口保持原样，前端和数据库结构不变。
+- 按触发器数字 ID 降序返回，默认每页 50 条，`limit` 可取 1–240。用 `target` 精确匹配目标，尚未指定目标的记录按现有队列计数规则归入 `collie`。有下一页时，将 `next_before` 作为下一次的 `before`，例如 `collie queue list --target collie --limit 20 --before t123`。
+- 每条仅含 `id`、`at`、`wait_seconds`（自触发器创建起算）、`targets` 和 `status`。CLI 遇到旧 Hub 返回的收件箱会报错，避免输出消息正文。
 
 ### 2026-12-17 精选采纳（上游 `v0.4.14` 后日常增量，截止 `14a6ea7d`）
 
