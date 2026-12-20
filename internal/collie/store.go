@@ -362,6 +362,9 @@ func (st *State) trim() {
 				return ended[i].Name < ended[j].Name
 			})
 			for _, w := range ended[:len(ended)-keepEndedWorkers] {
+				if w.WorktreeRetained && w.WorktreePath != "" {
+					continue
+				}
 				delete(st.Workers, w.Name)
 			}
 		}

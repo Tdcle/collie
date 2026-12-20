@@ -478,20 +478,12 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 				item := evalQuotaItem{Machine: mName, Engine: ag.Kind, Status: "unknown", Label: "未知", Detail: ag.Note}
 				switch ag.Status {
 				case "ok":
-					var minPct *float64
-					for _, b := range ag.Buckets {
-						p := b.RemainingPct
-						if minPct == nil || p < *minPct {
-							v := p
-							minPct = &v
-						}
-					}
-					if minPct != nil {
-						item.Pct = minPct
-						item.Label = fmtPct(*minPct)
-						if *minPct <= 10 {
+					if pct := evalQuotaPct(ag); pct != nil {
+						item.Pct = pct
+						item.Label = fmtPct(*pct)
+						if *pct <= 10 {
 							item.Status = "crit"
-						} else if *minPct <= 25 {
+						} else if *pct <= 25 {
 							item.Status = "warn"
 						} else {
 							item.Status = "ok"
@@ -552,6 +544,23 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 	// Cached local infra checks (proxy 127.0.0.1:18793 + local HTTPS cert if listening on :443).
 	c.Infra = s.cachedEvalInfra()
 	return c
+}
+
+func evalQuotaPct(ag AgentQuota) *float64 {
+	model := ag.Model
+	if ag.Kind == "agy" && model == "" {
+		model = "gemini"
+	}
+	if b := quotaSummaryBucket(ag, model); b != nil {
+		return &b.RemainingPct
+	}
+	var lowest *float64
+	for i := range ag.Buckets {
+		if pct := &ag.Buckets[i].RemainingPct; lowest == nil || *pct < *lowest {
+			lowest = pct
+		}
+	}
+	return lowest
 }
 
 func (s *Server) cachedStorageSizes(ctx context.Context) (map[string]int64, int64, bool) {

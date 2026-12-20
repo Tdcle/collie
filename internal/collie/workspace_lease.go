@@ -276,16 +276,17 @@ func createGitWorktree(ctx context.Context, req worktreeCreateReq) (worktreeCrea
 // inspectWorktreeRetention checks whether worktreePath has uncommitted changes
 // or unmerged commits ahead of baseSHA.
 func inspectWorktreeRetention(ctx context.Context, worktreePath, baseSHA string) (retain bool, reason string) {
-	if _, err := os.Stat(worktreePath); os.IsNotExist(err) {
-		return false, ""
-	}
 	statusCmd := exec.CommandContext(ctx, "git", "-C", worktreePath, "status", "--porcelain")
-	if out, err := statusCmd.Output(); err == nil && strings.TrimSpace(string(out)) != "" {
+	if out, err := statusCmd.Output(); err != nil {
+		return true, "could not verify worktree status"
+	} else if strings.TrimSpace(string(out)) != "" {
 		return true, "uncommitted changes"
 	}
 	if strings.TrimSpace(baseSHA) != "" {
 		logCmd := exec.CommandContext(ctx, "git", "-C", worktreePath, "log", "--oneline", strings.TrimSpace(baseSHA)+"..HEAD")
-		if out, err := logCmd.Output(); err == nil {
+		if out, err := logCmd.Output(); err != nil {
+			return true, "could not verify worktree commits"
+		} else {
 			trimmed := strings.TrimSpace(string(out))
 			if trimmed != "" {
 				n := len(strings.Split(trimmed, "\n"))
@@ -308,6 +309,14 @@ func removeGitWorktree(ctx context.Context, req worktreeRemoveReq) (worktreeRemo
 		return worktreeRemoveResp{Removed: true}, nil
 	}
 	if !req.Force {
+		if _, err := os.Stat(req.WorktreePath); os.IsNotExist(err) {
+			return worktreeRemoveResp{Removed: true, Branch: req.Branch, Path: req.WorktreePath}, nil
+		} else if err != nil {
+			return worktreeRemoveResp{}, err
+		}
+		if strings.TrimSpace(req.RepoRoot) == "" {
+			return worktreeRemoveResp{}, fmt.Errorf("cannot verify worktree without repository root")
+		}
 		if retain, reason := inspectWorktreeRetention(ctx, req.WorktreePath, req.BaseSHA); retain {
 			return worktreeRemoveResp{
 				Removed:  false,
@@ -329,6 +338,9 @@ func removeGitWorktree(ctx context.Context, req worktreeRemoveReq) (worktreeRemo
 		rmCmd := exec.CommandContext(ctx, "git", args...)
 		if out, err := rmCmd.CombinedOutput(); err != nil {
 			firstErr = fmt.Errorf("git worktree remove: %v (%s)", err, strings.TrimSpace(string(out)))
+			if !req.Force {
+				return worktreeRemoveResp{}, firstErr
+			}
 		}
 		pruneCmd := exec.CommandContext(ctx, "git", "-C", req.RepoRoot, "worktree", "prune")
 		_ = pruneCmd.Run()
@@ -513,8 +525,13 @@ func (sp *Super) sweepEndedWorktrees() {
 	var pending []target
 	sp.mu.Lock()
 	if sp.st != nil {
+		now := sp.now()
+		checkRetained := !now.Before(sp.nextRetainedCheck)
 		for _, w := range sp.st.Workers {
-			if w != nil && (w.Ended || w.Stopped) && w.WorktreePath != "" && !w.WorktreeRetained {
+			if w != nil && (w.Ended || w.Stopped) && w.WorktreePath != "" && (!w.WorktreeRetained || checkRetained) {
+				if w.WorktreeRetained {
+					sp.nextRetainedCheck = now.Add(time.Minute)
+				}
 				pending = append(pending, target{
 					name:    w.Name,
 					machine: w.Machine,
@@ -537,8 +554,8 @@ func (sp *Super) sweepEndedWorktrees() {
 		}
 		sp.mu.Lock()
 		if sp.st != nil {
-			if w := sp.st.Workers[item.name]; w != nil && w.WorktreePath == item.req.WorktreePath {
-				if res.Retained {
+			if w := sp.st.Workers[item.name]; w != nil && (w.Ended || w.Stopped) && w.Machine == item.machine && w.WorktreePath == item.req.WorktreePath {
+				if res.Retained && !w.WorktreeRetained {
 					w.WorktreeRetained = true
 					w.WorktreeNote = res.Hint
 					sp.markWorkerDirtyLocked(w.Name)

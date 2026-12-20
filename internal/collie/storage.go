@@ -288,12 +288,8 @@ func retention(ctx context.Context, db *sql.DB, now time.Time, digest string) (r
 // of incremental storage GC:
 // 1. Delete terminal delta rows older than 7 days (preserving turnCompleted/ready/fault).
 // 2. Compact terminal toolActivity rows older than 48 hours.
-// 3. Run lightweight PRAGMA incremental_vacuum(64) when space was reclaimed.
-func runStorageGCBatch(ctx context.Context, db *sql.DB, now time.Time, batchLimit int) (retentionPlan, error) {
+func (sp *Super) runStorageGCBatch(ctx context.Context, now time.Time, batchLimit int) (retentionPlan, error) {
 	var plan retentionPlan
-	if db == nil {
-		return plan, nil
-	}
 	if batchLimit <= 0 || batchLimit > storageGCBatchLimit {
 		batchLimit = storageGCBatchLimit
 	}
@@ -302,7 +298,7 @@ func runStorageGCBatch(ctx context.Context, db *sql.DB, now time.Time, batchLimi
 	deltaCutoff := now.Add(-storageDeltaRetention).UnixMilli()
 	var deltaIDs []int64
 	var deltaBytes int
-	rows, err := db.QueryContext(ctx, deleteOldDeltasSQL, deltaCutoff, batchLimit)
+	rows, err := sp.readDB().QueryContext(ctx, deleteOldDeltasSQL, deltaCutoff, batchLimit)
 	if err != nil {
 		return plan, err
 	}
@@ -323,7 +319,7 @@ func runStorageGCBatch(ctx context.Context, db *sql.DB, now time.Time, batchLimi
 	rows.Close()
 
 	if len(deltaIDs) > 0 {
-		tx, err := db.BeginTx(ctx, nil)
+		tx, err := sp.db.BeginTx(ctx, nil)
 		if err != nil {
 			return plan, err
 		}
@@ -361,7 +357,7 @@ func runStorageGCBatch(ctx context.Context, db *sql.DB, now time.Time, batchLimi
 	}
 	var edits []patch
 	var scanned int
-	tRows, err := db.QueryContext(ctx, compactOldToolsSQL, toolCutoff, batchLimit)
+	tRows, err := sp.readDB().QueryContext(ctx, compactOldToolsSQL, toolCutoff, batchLimit)
 	if err != nil {
 		return plan, err
 	}
@@ -393,7 +389,7 @@ func runStorageGCBatch(ctx context.Context, db *sql.DB, now time.Time, batchLimi
 	tRows.Close()
 
 	if len(edits) > 0 {
-		tx, err := db.BeginTx(ctx, nil)
+		tx, err := sp.db.BeginTx(ctx, nil)
 		if err != nil {
 			return plan, err
 		}
@@ -421,16 +417,34 @@ func runStorageGCBatch(ctx context.Context, db *sql.DB, now time.Time, batchLimi
 		plan.Rows += plan.CompactedRows
 	}
 
-	if plan.Rows > 0 {
-		plan.Applied = true
-		_, _ = db.ExecContext(ctx, fmt.Sprintf("PRAGMA incremental_vacuum(%d)", storageIncrementalVacPages))
-	}
+	plan.Applied = plan.Rows > 0
 	return plan, nil
 }
 
+// Reclaim one batch of free pages, including pages left by earlier cycles.
+func vacuumStorageGC(ctx context.Context, db *sql.DB) error {
+	const pages = 256
+	var free int
+	if err := db.QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&free); err != nil || free <= pages {
+		return err
+	}
+	// SQLite yields once per page. ExecContext would stop after the first step.
+	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA incremental_vacuum(%d)", pages))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+	}
+	return rows.Err()
+}
+
 // runStorageGC runs bounded incremental GC batches up to maxBatches per cycle.
-func runStorageGC(ctx context.Context, db *sql.DB, now time.Time, batchLimit, maxBatches int) (retentionPlan, error) {
+func (sp *Super) runStorageGC(ctx context.Context, now time.Time, batchLimit, maxBatches int) (retentionPlan, error) {
 	var total retentionPlan
+	if sp == nil || sp.db == nil {
+		return total, nil
+	}
 	if maxBatches <= 0 {
 		maxBatches = storageGCMaxBatchesPerCycle
 	}
@@ -438,7 +452,7 @@ func runStorageGC(ctx context.Context, db *sql.DB, now time.Time, batchLimit, ma
 		if ctx.Err() != nil {
 			return total, ctx.Err()
 		}
-		batch, err := runStorageGCBatch(ctx, db, now, batchLimit)
+		batch, err := sp.runStorageGCBatch(ctx, now, batchLimit)
 		if err != nil {
 			return total, err
 		}
@@ -454,7 +468,10 @@ func runStorageGC(ctx context.Context, db *sql.DB, now time.Time, batchLimit, ma
 		}
 	}
 	if ctx.Err() == nil {
-		if triggered, busy, logFrames, checkpointed, err := maybeCheckpointWAL(ctx, db); err != nil && !errors.Is(err, context.Canceled) {
+		if err := vacuumStorageGC(ctx, sp.db); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("storage gc incremental vacuum: %v", err)
+		}
+		if triggered, busy, logFrames, checkpointed, err := maybeCheckpointWAL(ctx, sp.db); err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("storage gc wal checkpoint: %v", err)
 		} else if triggered {
 			log.Printf("storage gc wal checkpoint(PASSIVE): busy=%d log=%d checkpointed=%d", busy, logFrames, checkpointed)
@@ -480,7 +497,7 @@ func maybeCheckpointWAL(ctx context.Context, db *sql.DB) (triggered bool, busy, 
 		}
 		return false, 0, 0, 0, statErr
 	}
-	if fi.Size() < storageWALCheckpointThreshold {
+	if fi.Size() <= storageWALCheckpointThreshold {
 		return false, 0, 0, 0, nil
 	}
 	if err := db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)").Scan(&busy, &logFrames, &checkpointed); err != nil {
@@ -506,7 +523,7 @@ func (sp *Super) autoStorageGC(ctx context.Context) {
 	}
 
 	runOnce := func() {
-		plan, err := runStorageGC(ctx, sp.db, time.Now(), storageGCBatchLimit, storageGCMaxBatchesPerCycle)
+		plan, err := sp.runStorageGC(ctx, time.Now(), storageGCBatchLimit, storageGCMaxBatchesPerCycle)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("storage auto-gc: %v", err)
 		} else if plan.Rows > 0 {
@@ -550,7 +567,7 @@ func (s *Server) ledgerStorage(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if body.Digest == "" {
-			plan, err := runStorageGC(ctx, s.sup.db, now, storageGCBatchLimit, storageGCMaxBatchesPerCycle)
+			plan, err := s.sup.runStorageGC(ctx, now, storageGCBatchLimit, storageGCMaxBatchesPerCycle)
 			if err != nil {
 				writeJSON(w, 409, map[string]string{"error": err.Error()})
 				return

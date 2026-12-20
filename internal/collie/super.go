@@ -106,6 +106,7 @@ type Super struct {
 	workerAskedAt           map[string]time.Time       // worker → when its latest prompt was delivered
 	workerGenSeq            uint64                     // monotonic worker generation counter
 	workerStops             map[string]*workerStopAttempt // worker → in-flight Stop awaiting close confirmation
+	nextRetainedCheck       time.Time // throttle Git and node calls for previously retained worktrees
 	workerRetryWaits        []time.Duration            // optional test override for worker API error retry backoff
 	workerRetryGen          map[string]uint64          // worker → monotonic retry generation token
 	workerRetryTimers       map[string]*time.Timer     // worker → active backoff retry timer

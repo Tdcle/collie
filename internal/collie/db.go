@@ -476,7 +476,10 @@ func loadState(db *sql.DB, home string) (*State, error) {
 	if err != nil {
 		return nil, err
 	}
-	err = loadRows(db, `SELECT data FROM workers WHERE COALESCE(json_extract(data,'$.ended'), 0) = 0 ORDER BY created_at DESC`, loadWorker)
+	// Retained worktrees still need sweeping even beyond the recent history window.
+	err = loadRows(db, `SELECT data FROM workers WHERE COALESCE(json_extract(data,'$.ended'), 0) = 0
+		OR (json_extract(data,'$.worktree_retained') = 1 AND json_extract(data,'$.worktree_path') <> '')
+		ORDER BY created_at DESC`, loadWorker)
 	if err != nil {
 		return nil, err
 	}

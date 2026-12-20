@@ -349,6 +349,27 @@ func explicitProjectPath(cwd, home string) bool {
 	if path == "" || path == "/root" || (len(path) == 2 && path[1] == ':') {
 		return false
 	}
+	// Match whole directories in the node's namespace, including older
+	// attempts for which only the working directory is available.
+	dir := path + "/"
+	if strings.Contains(dir, "/.collie/router/") {
+		return false
+	}
+	tempRoots := []string{"/tmp/", "/var/tmp/", "/private/tmp/", "/private/var/tmp/"}
+	if win {
+		if strings.Contains(dir, "/appdata/local/temp/") {
+			return false
+		}
+		if len(dir) > 2 && dir[1] == ':' {
+			dir = dir[2:]
+		}
+		tempRoots = []string{"/tmp/", "/temp/", "/windows/temp/"}
+	}
+	for _, root := range tempRoots {
+		if strings.HasPrefix(dir, root) {
+			return false
+		}
+	}
 	parts := strings.Split(strings.Trim(path, "/"), "/")
 	if strings.HasPrefix(path, "//") && len(parts) <= 2 {
 		return false

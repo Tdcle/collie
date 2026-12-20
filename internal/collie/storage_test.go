@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -232,9 +233,46 @@ func TestToolActivityPreWriteTruncation(t *testing.T) {
 	}
 }
 
+func TestStorageGCCandidateScansLeaveWriterFree(t *testing.T) {
+	_, sp := newTestServerEnv(t)
+	writer := ledgerOK[*sql.Conn](t)(sp.db.Conn(t.Context()))
+	defer writer.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	// With no candidates, both scans must finish while the sole writer is held.
+	if _, err := sp.runStorageGCBatch(ctx, time.Now(), 1); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStorageGCReclaimsIdleFreelist(t *testing.T) {
+	_, sp := newTestServerEnv(t)
+	pragma := func(name string) int {
+		t.Helper()
+		var n int
+		if err := sp.db.QueryRow("PRAGMA " + name).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	// Each overflow page uses four bytes for the next page number.
+	ledgerOK[sql.Result](t)(sp.db.Exec("INSERT INTO kv VALUES('old',zeroblob(?))", 512*(pragma("page_size")-4)))
+	ledgerOK[sql.Result](t)(sp.db.Exec("DELETE FROM kv WHERE k='old'"))
+	if n := pragma("freelist_count"); n != 512 {
+		t.Fatalf("fixture has %d free pages, want 512", n)
+	}
+	for i := 0; i < 2; i++ {
+		plan := ledgerOK[retentionPlan](t)(sp.runStorageGC(t.Context(), time.Now(), 1, 5))
+		if n := pragma("freelist_count"); n != 256 || plan.Rows != 0 || plan.Applied {
+			t.Fatalf("idle cycle %d: free=%d, plan=%+v", i, n, plan)
+		}
+	}
+}
+
 func TestStorageAutoGCCompacts48hToolAndDeletes7dDelta(t *testing.T) {
 	l, w := failureWorker(t)
 	db := l.db
+	sp := &Super{db: db}
 
 	// Verify new DB has PRAGMA auto_vacuum=INCREMENTAL (2).
 	var autoVac int
@@ -266,7 +304,7 @@ func TestStorageAutoGCCompacts48hToolAndDeletes7dDelta(t *testing.T) {
 
 	// At 50h old (>48h, <7d): toolActivity compacted, deltas preserved.
 	setAge(50 * time.Hour)
-	plan1 := ledgerOK[retentionPlan](t)(runStorageGC(t.Context(), db, now, 500, 5))
+	plan1 := ledgerOK[retentionPlan](t)(sp.runStorageGC(t.Context(), now, 500, 5))
 	if plan1.DeletedDeltas != 0 || plan1.CompactedRows != 1 || !plan1.Applied {
 		t.Fatalf("at 50h: expected 0 deleted deltas, 1 compacted toolActivity, got %+v", plan1)
 	}
@@ -277,7 +315,7 @@ func TestStorageAutoGCCompacts48hToolAndDeletes7dDelta(t *testing.T) {
 
 	// At 8d old (>7d): both delta rows deleted; ready, compacted toolActivity, fault, turnCompleted preserved.
 	setAge(8 * 24 * time.Hour)
-	plan2 := ledgerOK[retentionPlan](t)(runStorageGC(t.Context(), db, now, 1, 5))
+	plan2 := ledgerOK[retentionPlan](t)(sp.runStorageGC(t.Context(), now, 1, 5))
 	if plan2.DeletedDeltas != 2 || !plan2.Applied {
 		t.Fatalf("at 8d: expected 2 deleted deltas across batches, got %+v", plan2)
 	}
@@ -493,6 +531,11 @@ func TestOpenDBJournalSizeLimitAndPassiveWALCheckpoint(t *testing.T) {
 	triggered, _, _, _, err := maybeCheckpointWAL(t.Context(), db)
 	if err != nil || triggered {
 		t.Fatalf("high threshold: triggered=%v err=%v, want false/nil", triggered, err)
+	}
+
+	storageWALCheckpointThreshold = ledgerOK[os.FileInfo](t)(os.Stat(path + "-wal")).Size()
+	if triggered, _, _, _, err := maybeCheckpointWAL(t.Context(), db); err != nil || triggered {
+		t.Fatalf("equal threshold: triggered=%v err=%v, want false/nil", triggered, err)
 	}
 
 	// Below WAL size -> should trigger PASSIVE checkpoint and checkpoint frames.

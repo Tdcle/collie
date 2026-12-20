@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,7 +12,78 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestSweepRetainedWorktreeBeyondHistory(t *testing.T) {
+	_, sp := newTestServerEnv(t)
+	base := time.Now()
+	old := &Worker{Name: "old", Ended: true, CreatedAt: base, WorktreeRetained: true,
+		WorktreePath: filepath.Join(t.TempDir(), "deleted"), WorktreeBranch: "collie/old", WorktreeNote: "old hint"}
+	sp.st.Workers[old.Name] = old
+	for i := 1; i <= keepEndedWorkers; i++ {
+		name := fmt.Sprintf("recent-%d", i)
+		sp.st.Workers[name] = &Worker{Name: name, Ended: true, CreatedAt: base.Add(time.Duration(i) * time.Second)}
+	}
+	if err := saveState(sp.db, sp.st, nil); err != nil {
+		t.Fatal(err)
+	}
+	sp.st = ledgerOK[*State](t)(loadState(sp.db, sp.dir))
+	sp.st.trim()
+	if sp.st.Workers[old.Name] == nil {
+		t.Fatal("retained worker lost before sweep")
+	}
+	sp.sweepEndedWorktrees()
+	if err := sp.flush(); err != nil {
+		t.Fatal(err)
+	}
+	got := ledgerOK[*Worker](t)(readStoredWorker(t.Context(), sp.db, old.Name))
+	if got.WorktreeRetained || got.WorktreePath != "" || got.WorktreeNote != "" || got.WorktreeBranch != "" {
+		t.Fatalf("stale retention after flush: %+v", got)
+	}
+	if list := ledgerOK[string](t)(sp.listWork(listOptions{})); strings.Contains(list, "old hint") {
+		t.Fatalf("ghost remains in list: %s", list)
+	}
+}
+
+func TestSweepRetainedWorktreeRemote(t *testing.T) {
+	s, sp := newTestServerEnv(t)
+	now := time.Now()
+	sp.nowFn = func() time.Time { return now }
+	w := &Worker{Name: "wk", Machine: "node", Stopped: true, WorktreeRetained: true,
+		WorktreePath: "/work", WorktreeNote: "original"}
+	sp.st.Workers[w.Name] = w
+	calls := 0
+	handler := http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		calls++
+		var req worktreeRemoveReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Force || req.WorktreePath != "/work" {
+			t.Fatalf("unexpected request %+v, err=%v", req, err)
+		}
+		switch calls {
+		case 1:
+			writeJSON(rw, 200, worktreeRemoveResp{Retained: true, Hint: "still dirty"})
+		case 2:
+			http.Error(rw, "offline", 503)
+		default:
+			writeJSON(rw, 200, worktreeRemoveResp{Removed: true})
+		}
+	})
+	s.fleet.attach(&Machine{ID: "node", Online: true, client: &http.Client{Transport: &nodeHTTPTransport{handler: handler}}})
+	before := len(sp.st.Entries)
+	for i := 1; i <= 2; i++ {
+		sp.sweepEndedWorktrees()
+		sp.sweepEndedWorktrees()
+		if calls != i || !w.WorktreeRetained || w.WorktreeNote != "original" || sp.dirtyWorkers[w.Name] || len(sp.st.Entries) != before {
+			t.Fatalf("unexpected repeat or mutation: calls=%d worker=%+v", calls, w)
+		}
+		now = now.Add(time.Minute)
+	}
+	sp.sweepEndedWorktrees()
+	if calls != 3 || w.WorktreeRetained || w.WorktreePath != "" || w.WorktreeNote != "" || !sp.dirtyWorkers[w.Name] {
+		t.Fatalf("removal not recorded: calls=%d worker=%+v", calls, w)
+	}
+}
 
 func TestStopWorktreeSaveFailureCanFlushLater(t *testing.T) {
 	for name, result := range map[string]worktreeRemoveResp{
@@ -223,6 +295,15 @@ func TestSpawnWorkspaceLeaseAndWorktree(t *testing.T) {
 	}
 	if !resUnmerged.Retained || resUnmerged.Removed || !strings.Contains(resUnmerged.Reason, "unmerged") {
 		t.Fatalf("expected unmerged commit worktree to be retained, got %+v", resUnmerged)
+	}
+	_, sp := newTestServerEnv(t)
+	w := &Worker{Name: "w-1", Ended: true, WorktreeRetained: true, WorktreeNote: resUnmerged.Hint,
+		WorktreePath: wtDir, WorktreeRepo: created.RepoRoot, WorktreeBranch: created.Branch, WorktreeBaseSHA: created.BaseSHA}
+	sp.st.Workers[w.Name] = w
+	before := len(sp.st.Entries)
+	sp.sweepEndedWorktrees()
+	if !w.WorktreeRetained || w.WorktreeNote != resUnmerged.Hint || len(sp.st.Entries) != before || sp.dirtyWorkers[w.Name] {
+		t.Fatalf("unmerged worktree should be retained silently: %+v", w)
 	}
 
 	// Make a read-only file inside worktree and remove with Force=true (--discard-worktree).

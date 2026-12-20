@@ -96,6 +96,23 @@ func TestDeliveryLatencyThresholds(t *testing.T) {
 	}
 }
 
+func TestEvalQuotaPctPrefersModelBucket(t *testing.T) {
+	ag := AgentQuota{Kind: "agy", Status: "ok", Buckets: []QuotaBucket{
+		{ID: "3p-weekly", Label: "Claude / GPT · weekly", RemainingPct: 0},
+		{ID: "gemini-5h", Label: "Gemini · 5h", RemainingPct: 90},
+		{ID: "gemini-weekly", Label: "Gemini · weekly", RemainingPct: 65},
+	}}
+	for model, want := range map[string]float64{"": 65, "gemini-3": 65, "claude": 0, "unknown": 0} {
+		ag.Model = model
+		if got := evalQuotaPct(ag); got == nil || *got != want {
+			t.Errorf("model %q: got %v, want %v", model, got, want)
+		}
+	}
+	if evalQuotaPct(AgentQuota{}) != nil {
+		t.Fatal("empty quota should have no percentage")
+	}
+}
+
 func TestProjectIntentDenominator(t *testing.T) {
 	f := newRuntimeFixture(t)
 	memoryCatalog(t, f)
@@ -105,6 +122,11 @@ func TestProjectIntentDenominator(t *testing.T) {
 	}{
 		{"/root", "", false}, {"/", "", false}, {"~", "/root", false}, {"/home/alice", "", false}, {"C:/Users/Alice", "", false},
 		{"D:/custom", "D:/custom", false}, {"C:/", "", false}, {"C:/repo", "", true}, {"/root/checkout", "", true},
+		{"/tmp", "", false}, {"/tmp/clone", "", false}, {"/var/tmp/build", "", false}, {"/private/tmp/repo", "", false},
+		{"~/.collie/router", "", false}, {"/root/.collie/router/check", "/root", false},
+		{`C:\Users\Alice\AppData\Local\Temp\clone`, "", false}, {`D:\Temp\work`, "", false},
+		{`C:\Users\Alice\.Collie\Router\check`, "", false}, {"/tmp-project", "", true},
+		{"/srv/tmp/repo", "", true}, {"/root/.collie/router-tools", "", true},
 	} {
 		if got := explicitProjectPath(tc.cwd, tc.home); got != tc.intent {
 			t.Errorf("%q home %q: %v", tc.cwd, tc.home, got)
@@ -113,6 +135,7 @@ func TestProjectIntentDenominator(t *testing.T) {
 	now := time.Now().UnixMilli()
 	for i, test := range []struct{ cwd, project string }{
 		{"/root", ""}, {"/srv/unregistered", ""}, {"C:/repo", "project"},
+		{"/tmp/clone", ""}, {"/root/.collie/router", ""},
 	} {
 		id := fmt.Sprint(i)
 		contract := ledgerContract()

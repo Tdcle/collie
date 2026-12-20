@@ -36,6 +36,7 @@ func TestDreamCatchUpBackoffAndOfflineDeferral(t *testing.T) {
 	//    dueDreamSlot still returns today's 04:00 slot, while nextDream for UI
 	//    cleanly points to tomorrow 04:00.
 	morning := time.Date(2026, 11, 23, 9, 30, 0, 0, loc)
+	sp.nowFn = func() time.Time { return morning }
 	wantSlot := time.Date(2026, 11, 23, 4, 0, 0, 0, loc)
 	if got := sp.dueDreamSlot(morning); !got.Equal(wantSlot) {
 		t.Fatalf("expected morning catch-up slot %v, got %v", wantSlot, got)
@@ -59,10 +60,10 @@ func TestDreamCatchUpBackoffAndOfflineDeferral(t *testing.T) {
 	// 3. Failure backoff & journal verification:
 	//    A hung/crashed dream without a journal file must NOT advance lastDream
 	//    and must engage retry backoff (preventing 3ms crash-loop retries).
-	dAt := time.Now()
+	dAt := morning
 	sp.finishDream(context.Background(), &dreamRun{at: dAt, reason: "nightly"})
-	if !sp.lastDream().Before(wantSlot) && dAt.Year() == 2026 {
-		// Verify lastDream was not updated to now
+	if got := sp.lastDream(); !got.Before(wantSlot) {
+		t.Fatalf("failed dream advanced lastDream to %v", got)
 	}
 	sp.mu.Lock()
 	if sp.dreamFailures != 1 || sp.dreamFailAt.IsZero() {
