@@ -295,7 +295,8 @@ func (s *Server) superWorkerDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sp.mu.Unlock()
-	worker, err := readStoredWorker(r.Context(), sp.db, name)
+	db := sp.readDB()
+	worker, err := readStoredWorker(r.Context(), db, name)
 	if errors.Is(err, sql.ErrNoRows) {
 		http.NotFound(w, r)
 		return
@@ -304,7 +305,7 @@ func (s *Server) superWorkerDetail(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	if err := worker.loadReports(sp.db); err != nil {
+	if err := worker.loadReports(db); err != nil {
 		fail(w, err)
 		return
 	}
@@ -1935,6 +1936,7 @@ func (s *Server) superEarlier(w http.ResponseWriter, r *http.Request) {
 	}
 	sp := s.sup
 	sp.flush()
+	db := sp.readDB()
 	const page = 120
 	limit := page
 	if mode == "around" {
@@ -1943,7 +1945,7 @@ func (s *Server) superEarlier(w http.ResponseWriter, r *http.Request) {
 	var entries []*Entry
 	var more, newer bool
 	if mode != "after" {
-		entries = entryHistory(sp.db, mainThread, n, limit+1)
+		entries = entryHistory(db, mainThread, n, limit+1)
 		more = len(entries) > limit
 		if more {
 			entries = entries[:limit]
@@ -1957,7 +1959,7 @@ func (s *Server) superEarlier(w http.ResponseWriter, r *http.Request) {
 			start--
 		}
 		var next []*Entry
-		err := loadRows(sp.db, `SELECT data FROM entries WHERE thread = ? AND n > ? ORDER BY n ASC LIMIT ?`,
+		err := loadRows(db, `SELECT data FROM entries WHERE thread = ? AND n > ? ORDER BY n ASC LIMIT ?`,
 			func(e *Entry) { next = append(next, e) }, mainThread, start, limit+1)
 		if err != nil {
 			fail(w, err)

@@ -540,10 +540,7 @@ func codexModelList(ctx context.Context, bin string, info *ModelInfo) {
 var agyModelRe = regexp.MustCompile(`^(\S+)\t(.+)$`)
 
 func agyModelsCommand(ctx context.Context, bin string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, bin, "models")
-	// A background model poll must not start agy's detached updater.
-	cmd.Env = append(os.Environ(), "AGY_CLI_DISABLE_AUTO_UPDATE=true")
-	hideCmd(cmd)
+	cmd := agyQuotaCommand(ctx, bin, "models")
 	applySystemProxyEnv(cmd)
 	return cmd
 }
@@ -553,8 +550,7 @@ func (s *Server) agyModels(ctx context.Context, info *ModelInfo) {
 	if bin == "" {
 		return
 	}
-	cmd := agyModelsCommand(ctx, bin)
-	out, err := cmd.Output()
+	out, err := s.runAgyProbe(ctx, bin, "models")
 	if err != nil {
 		return
 	}

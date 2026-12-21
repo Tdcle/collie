@@ -22,12 +22,13 @@ func (sp *Super) listWork(opts listOptions) (string, error) {
 	// ledger is authoritative for pending cards, including detached attempts.
 	workers := map[string]*Worker{}
 	tasks := map[string]*listTask{}
-	if sp.db != nil {
-		err := loadRows(sp.db, "SELECT data FROM workers", func(row *storedWorker) { w := row.historyView(); workers[w.Name] = w })
+	db := sp.readDB()
+	if db != nil {
+		err := loadRows(db, "SELECT data FROM workers", func(row *storedWorker) { w := row.historyView(); workers[w.Name] = w })
 		if err != nil {
 			return "", err
 		}
-		rows, e := sp.db.Query(`SELECT t.task_id,t.project_id,coalesce(a.worker_name,''),t.latest_attempt_id,t.schedule_state,t.review_state,coalesce(a.ack_state,''),coalesce(a.actual_model,''),coalesce(a.actual_effort,''),coalesce(r.request_id,''),coalesce(r.version,0),coalesce(r.prompt,'')
+		rows, e := db.Query(`SELECT t.task_id,t.project_id,coalesce(a.worker_name,''),t.latest_attempt_id,t.schedule_state,t.review_state,coalesce(a.ack_state,''),coalesce(a.actual_model,''),coalesce(a.actual_effort,''),coalesce(r.request_id,''),coalesce(r.version,0),coalesce(r.prompt,'')
  FROM tasks t LEFT JOIN task_attempts a ON a.attempt_id=t.latest_attempt_id
  LEFT JOIN task_requests r ON r.task_id=t.task_id AND r.status='open'
  ORDER BY t.updated_at DESC,r.created_at,r.request_id`)
@@ -173,8 +174,8 @@ func (sp *Super) listWork(opts listOptions) (string, error) {
 		}
 	}
 	var pendingProposals int
-	if sp.db != nil && !opts.history && opts.status == "" {
-		_ = sp.db.QueryRow("SELECT count(*) FROM project_memory_proposals WHERE status='pending' AND (?1='' OR project_id=?1)", opts.project).Scan(&pendingProposals)
+	if db != nil && !opts.history && opts.status == "" {
+		_ = db.QueryRow("SELECT count(*) FROM project_memory_proposals WHERE status='pending' AND (?1='' OR project_id=?1)", opts.project).Scan(&pendingProposals)
 	}
 	var b strings.Builder
 	if pendingProposals > 0 {

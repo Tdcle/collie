@@ -32,6 +32,13 @@ func TestMain(m *testing.M) {
 }
 
 func mockEngine(mode string) error {
+	switch mode {
+	case "cli-main":
+		Main("test-version")
+		return nil
+	case "agy-probe":
+		return mockAgyProbe()
+	}
 	if strings.HasPrefix(mode, "acp-") {
 		return mockACP(mode)
 	}

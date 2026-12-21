@@ -40,16 +40,13 @@ func (s *Server) scopeFor(kind string) driverScope {
 		files = []string{filepath.Join(root, ".credentials.json"), filepath.Join(root, "settings.json")}
 		env = []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"}
 	case "agy":
+		// Configuration can change the catalog, but cannot authorize a probe.
 		cliDir := filepath.Join(s.home, ".gemini", "antigravity-cli")
 		files = []string{
-			filepath.Join(cliDir, "oauth_creds.json"),
-			filepath.Join(cliDir, "auth.json"),
-			filepath.Join(cliDir, "credentials.json"),
 			filepath.Join(cliDir, "settings.json"),
 			filepath.Join(cliDir, "config.json"),
 			filepath.Join(s.home, ".gemini", "oauth_creds.json"),
 		}
-		env = []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTIGRAVITY_API_KEY"}
 	}
 	mac := hmac.New(sha256.New, probeSalt)
 	known := false
@@ -59,14 +56,19 @@ func (s *Server) scopeFor(kind string) driverScope {
 			known = true
 		}
 	}
-	if kind == "agy" && !known {
-		cliDir := filepath.Join(s.home, ".gemini", "antigravity-cli")
-		if entries, e := os.ReadDir(cliDir); e == nil && len(entries) > 0 {
-			mac.Write([]byte("dir:" + cliDir))
-			for _, ent := range entries {
-				mac.Write([]byte(ent.Name()))
-			}
+	if kind == "agy" {
+		if key := agyCredentialKey(s.home); key != "" {
+			mac.Write([]byte(key))
 			known = true
+		} else if !known {
+			cliDir := filepath.Join(s.home, ".gemini", "antigravity-cli")
+			if entries, e := os.ReadDir(cliDir); e == nil && len(entries) > 0 {
+				mac.Write([]byte("dir:" + cliDir))
+				for _, ent := range entries {
+					mac.Write([]byte(ent.Name()))
+				}
+				known = true
+			}
 		}
 	}
 	for _, k := range env {

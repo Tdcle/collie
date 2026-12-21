@@ -51,6 +51,9 @@ func Main(v string) {
 		}
 		if os.Args[1] == "serve" {
 			os.Args = append(os.Args[:1], os.Args[2:]...)
+		} else if !strings.HasPrefix(os.Args[1], "-") {
+			fmt.Fprintf(os.Stderr, "collie: unknown command %q\nrun `collie --help` for usage\n", os.Args[1])
+			os.Exit(1)
 		}
 	}
 	serve()

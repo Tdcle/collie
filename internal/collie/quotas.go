@@ -1399,8 +1399,7 @@ type agyModelConfig struct {
 
 func agyQuotaCommand(ctx context.Context, bin string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, bin, args...)
-	// A background quota poll must not start agy's detached updater.
-	cmd.Env = append(os.Environ(), "AGY_CLI_DISABLE_AUTO_UPDATE=true")
+	cmd.Env = agyProbeEnv()
 	hideCmd(cmd)
 	cmd.WaitDelay = 500 * time.Millisecond
 	return cmd
@@ -1408,29 +1407,23 @@ func agyQuotaCommand(ctx context.Context, bin string, args ...string) *exec.Cmd 
 
 func (s *Server) collectAgyQuota(ctx context.Context) AgentQuota {
 	if bin := findBin("agy", s.home); bin != "" {
-		cmd := agyQuotaCommand(ctx, bin, "usage", "--json")
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout, cmd.Stderr = &stdout, &stderr
-		err := cmd.Run()
-		if ctx.Err() != nil {
-			return AgentQuota{Kind: "agy", Status: "error", Note: "读取 Antigravity CLI 额度超时", UpdatedAt: time.Now()}
+		stdout, err := s.runAgyProbe(ctx, bin, "usage", "--json")
+		legacy := err == errAgyLegacy
+		if legacy {
+			// Older CLIs expose /usage only in print mode.
+			stdout, err = s.runAgyProbe(ctx, bin, "-p", "/usage", "--output-format", "json")
 		}
-		if err == nil {
-			return parseAgyCLIQuota(stdout.Bytes())
-		}
-		diag := strings.ToLower(stderr.String() + "\n" + stdout.String())
 		q := AgentQuota{Kind: "agy", Provider: "Google", Source: "cli", Status: "error", Note: "读取 Antigravity CLI 额度失败", UpdatedAt: time.Now()}
 		switch {
-		case strings.Contains(diag, "api key"), strings.Contains(diag, "api_key"):
-			q.Status, q.Note = "api_key", "API Key 计费，无订阅额度窗口"
-		case strings.Contains(diag, "not logged in"), strings.Contains(diag, "unauthenticated"):
+		case err == errAgyLogin:
 			q.Status, q.Note = "unauthed", "此电脑的 Antigravity CLI 尚未登录"
-		case strings.Contains(diag, "unknown command"), strings.Contains(diag, "unknown subcommand"), strings.Contains(diag, "flag provided but not defined"):
-			// Older CLIs expose /usage only in print mode.
-			legacy := agyQuotaCommand(ctx, bin, "-p", "/usage", "--output-format", "json")
-			if data, err := legacy.Output(); err == nil {
-				return parseAgyCLIQuota(data)
-			}
+		case err == context.DeadlineExceeded || ctx.Err() != nil:
+			q.Note = "读取 Antigravity CLI 额度超时"
+		case err == nil:
+			return parseAgyCLIQuota(stdout)
+		case err == errAgyAPIKey:
+			q.Status, q.Note = "api_key", "API Key 计费，无订阅额度窗口"
+		case legacy:
 			return s.collectAgyDesktopQuota(ctx)
 		}
 		return q

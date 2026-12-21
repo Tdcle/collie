@@ -35,6 +35,7 @@ type Server struct {
 
 	modelCacheMu sync.Mutex
 	modelCache   map[string]modelMark
+	agyProbes    agyProbeState
 
 	engines *EngineManager
 	seen    seenPanes // panes you have opened here since they finished

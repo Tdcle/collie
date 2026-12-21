@@ -1721,29 +1721,35 @@ func firstNonEmpty(a, b string) string {
 // ---------------------------------------------------------------- recall
 
 func (sp *Super) Show(id string) (string, bool) {
-	sp.mu.Lock()
 	var b strings.Builder
-	if t := sp.st.trigger(id); t != nil {
+	sp.mu.Lock()
+	if live := sp.st.trigger(id); live != nil {
+		t := *live
+		sp.mu.Unlock()
 		fmt.Fprintf(&b, "trigger %s\nsource: %s  thread: %s  from: %s  at: %s  status: %s  action: %s\n", t.ID, t.Source, t.Thread, t.From, t.At.Format(time.RFC3339), t.Status, t.Action)
 		if t.Ref != "" {
 			fmt.Fprintf(&b, "ref: %s\n", t.Ref)
 		}
 		fmt.Fprintf(&b, "\n%s\n", t.Text)
-		sp.mu.Unlock()
 		return b.String(), true
 	}
 	if th := sp.st.Threads[id]; th != nil {
-		fmt.Fprintf(&b, "thread %s\nsubscribers: %s\nrecent triggers:\n", th.ID, strings.Join(th.Subscribers, ", "))
+		thread, subscribers := th.ID, slices.Clone(th.Subscribers)
 		ids := th.Triggers
 		if len(ids) > 15 {
 			ids = ids[len(ids)-15:]
 		}
+		recent := make([]Trigger, 0, len(ids))
 		for _, tid := range ids {
 			if t := sp.st.trigger(tid); t != nil {
-				fmt.Fprintf(&b, "  %s %s: %s\n", t.At.Format("01-02 15:04"), t.Source, clip(firstLine(t.Text), 100))
+				recent = append(recent, *t)
 			}
 		}
 		sp.mu.Unlock()
+		fmt.Fprintf(&b, "thread %s\nsubscribers: %s\nrecent triggers:\n", thread, strings.Join(subscribers, ", "))
+		for _, t := range recent {
+			fmt.Fprintf(&b, "  %s %s: %s\n", t.At.Format("01-02 15:04"), t.Source, clip(firstLine(t.Text), 100))
+		}
 		return b.String(), true
 	}
 	w, err := sp.lookupWorkerLocked(id)

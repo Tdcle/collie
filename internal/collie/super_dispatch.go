@@ -35,12 +35,19 @@ func (sp *Super) resumeFrom(name string) (*Worker, error) {
 	return &c, nil
 }
 
-// Consult SQLite for names outside the bounded in-memory history.
+// Called and returned with sp.mu held. A miss drops the lock for the entire
+// SQLite read. A worker installed meanwhile takes precedence over history.
 func (sp *Super) lookupWorkerLocked(name string) (*Worker, error) {
-	if w := sp.st.Workers[name]; w != nil || sp.db == nil {
+	db := sp.readDB()
+	if w := sp.st.Workers[name]; w != nil || db == nil {
 		return w, nil
 	}
-	w, err := readStoredWorker(context.Background(), sp.db, name)
+	sp.mu.Unlock()
+	w, err := readStoredWorker(context.Background(), db, name)
+	sp.mu.Lock()
+	if current := sp.st.Workers[name]; current != nil {
+		return current, nil
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -221,9 +228,11 @@ func (id spawnIdentity) attempt() string { return "a-" + hashToken(id.RequestID)
 func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort string, extraArgs []string, subscribe bool, resume string, isExplicit bool, id spawnIdentity) (*Worker, <-chan error, error) {
 	// A pre-issued review contract has the same isolation boundary as --review-of.
 	var contractCeiling []string
+	var projectID string
 	if id.TaskID != "" && sp.ledger != nil {
 		existing, e := sp.ledger.GetTask(id.TaskID)
 		if e == nil {
+			projectID = existing.ProjectID
 			contractCeiling = append([]string(nil), existing.PermissionCeiling...)
 			if existing.ReviewOfTaskID != "" {
 				if id.ReviewOfTaskID != "" && existing.ReviewOfTaskID != id.ReviewOfTaskID {
@@ -381,10 +390,8 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 			}
 		}
 	}
-	if id.Identity.ProjectID == "" && id.TaskID != "" {
-		if task, e := sp.ledger.GetTask(id.TaskID); e == nil {
-			identity.ProjectID = task.ProjectID
-		}
+	if identity.ProjectID == "" {
+		identity.ProjectID = projectID
 	}
 	w.Identity = identity
 	var wire *dispatchIdentity
@@ -418,10 +425,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 			return nil, nil, perr
 		}
 		actualModel, actualEffort = rm, re
-		if prevNow, lerr := sp.lookupWorkerLocked(name); lerr != nil {
-			sp.mu.Unlock()
-			return nil, nil, lerr
-		} else if prevNow != nil && !prevNow.Ended {
+		if prevNow := sp.st.Workers[name]; prevNow != nil && !prevNow.Ended {
 			sp.mu.Unlock()
 			return nil, nil, fmt.Errorf("worker %s already exists", name)
 		}
@@ -520,6 +524,12 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		snap := sp.probeGitSnapshot(context.Background(), m.ID, dir)
 		sp.mu.Lock()
 		id.BaseSHA = snap.HeadSHA
+	}
+	// Active workers cannot be trimmed. Recheck after the unlocked Git work.
+	if current := sp.st.Workers[name]; current != nil && !current.Ended {
+		sp.mu.Unlock()
+		rollbackWorktree()
+		return nil, nil, fmt.Errorf("worker %s already exists", name)
 	}
 	if !id.AllowSharedCwd && sandbox != "read-only" {
 		if conflict := findWorkspaceLeaseConflict(sp.st.Workers, m.ID, dir); conflict != nil {

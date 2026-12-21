@@ -324,6 +324,79 @@ func TestApplyEnginePageConcurrentStateAccess(t *testing.T) {
 	wg.Wait()
 }
 
+func TestWorkerHistoryBypassesBusyWriter(t *testing.T) {
+	s, sp := newTestServerEnv(t)
+	sp.st.Workers["old"] = &Worker{Name: "old", Task: "archived task", Ended: true, Session: "saved"}
+	if err := saveState(sp.db, sp.st, nil); err != nil {
+		t.Fatal(err)
+	}
+	delete(sp.st.Workers, "old")
+	writer, err := sp.db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if out, ok := sp.Show("old"); !ok || !strings.Contains(out, "archived task") {
+			t.Errorf("Show = %q, %v", out, ok)
+		}
+		if w, err := sp.resumeFrom("old"); err != nil || w.Session != "saved" {
+			t.Errorf("resume = %+v, %v", w, err)
+		}
+		req := httptest.NewRequest("GET", "/", nil)
+		req.SetPathValue("name", "old")
+		rec := httptest.NewRecorder()
+		s.superWorkerDetail(rec, req)
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "archived task") {
+			t.Errorf("worker detail = %d %s", rec.Code, rec.Body.String())
+		}
+		if out, err := sp.listWork(listOptions{history: true}); err != nil || !strings.Contains(out, "old") {
+			t.Errorf("list = %q, %v", out, err)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		writer.Close()
+		<-done
+		t.Fatal("worker history waited for the single writer")
+	}
+}
+
+func TestShowBlockedReaderRechecksWorkerWithoutHoldingMutex(t *testing.T) {
+	_, sp := newTestServerEnv(t)
+	sp.roDB.SetMaxOpenConns(1)
+	reader, err := sp.roDB.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	before := sp.roDB.Stats().WaitCount
+	done := make(chan string, 1)
+	go func() {
+		out, _ := sp.Show("reused")
+		done <- out
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for sp.roDB.Stats().WaitCount == before {
+		if time.Now().After(deadline) {
+			t.Fatal("Show never reached the read pool")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !sp.mu.TryLock() {
+		t.Fatal("Show held sp.mu while waiting for SQLite")
+	}
+	sp.st.Workers["reused"] = &Worker{Name: "reused", Task: "new generation"}
+	sp.mu.Unlock()
+	reader.Close()
+	if out := <-done; !strings.Contains(out, "new generation") {
+		t.Fatalf("Show missed concurrently installed worker: %q", out)
+	}
+}
+
 func TestEngineUnavailableAndShowUnlockedConcurrency(t *testing.T) {
 	_, sp := newTestServerEnv(t)
 	w := seedEngineTestWorker(t, sp, "w-unavail", "h-unavail", "t-unavail", "a-unavail")
