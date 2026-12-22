@@ -1678,6 +1678,14 @@ func parseCodexUserFacingMessage(raw json.RawMessage) string {
 	return strings.TrimSpace(in.Text)
 }
 
+func isCodexAsyncAsk(name string) bool {
+	return name == "request_user_input_async" || name == "message_user:request_user_input_async"
+}
+
+func isCodexAsk(name string) bool {
+	return name == "request_user_input" || name == "message_user:request_user_input" || isCodexAsyncAsk(name)
+}
+
 func formatCodexAskOutput(toolName, txt string) string {
 	txt = strings.TrimSpace(txt)
 	if txt == "" {
@@ -1691,7 +1699,7 @@ func formatCodexAskOutput(toolName, txt string) string {
 		// card is displayed; the real user reply arrives as a subsequent user message.
 		return ""
 	}
-	if toolName == "request_user_input_async" {
+	if isCodexAsyncAsk(toolName) {
 		return ""
 	}
 	var syncAns struct {
@@ -1754,7 +1762,7 @@ func parseCodexQuestionReply(s string) (string, bool) {
 func askOf(name string, raw json.RawMessage) *Message {
 	raw = unwrapJSONRaw(raw)
 	switch {
-	case name == "AskUserQuestion" || name == "request_user_input" || name == "request_user_input_async":
+	case name == "AskUserQuestion" || isCodexAsk(name):
 		var in struct {
 			Questions []struct {
 				Question string            `json:"question"`

@@ -139,3 +139,38 @@ func joinLines(ls []string) string {
 	}
 	return out
 }
+
+func TestCodexNamespacedQuestionHistory(t *testing.T) {
+	for _, name := range []string{"message_user:request_user_input", "message_user:request_user_input_async"} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "rollout.jsonl")
+			ask := `{"type":"response_item","payload":{"type":"function_call","name":"` + name + `","arguments":"{\"questions\":[{\"question\":\"Pick?\",\"options\":[\"A\",{\"label\":\"B\"}]}]}","call_id":"q"}}`
+			ack := `{"type":"response_item","payload":{"type":"function_call_output","call_id":"q","output":"{\"accepted\":true}"}}`
+			reply := `{"type":"response_item","payload":{"type":"function_call_output","call_id":"q","output":"{\"answers\":{\"q\":{\"answers\":[\"B\"]}}}"}}`
+			async := name == "message_user:request_user_input_async"
+			if async {
+				ask += "\n" + ack
+				reply = `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"B"}]}}`
+			}
+			history := func(lines string) []*Message {
+				if err := os.WriteFile(path, []byte(lines+"\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				tr := newTranscript(path, "codex")
+				tr.openTail()
+				return tr.view()
+			}
+			m := history(ask)
+			if len(m) != 1 || m[0].Kind != "ask" || m[0].Name != name || m[0].Output != "" || m[0].Text != "Pick?" || len(m[0].Options) != 2 || !codexHasOpenQuestion(path) {
+				t.Fatalf("open: %+v", m)
+			}
+			m = history(ask + "\n" + reply)
+			if codexHasOpenQuestion(path) || (!async && m[0].Output != "B") || (async && (len(m) != 2 || m[1].Text != "B")) {
+				t.Fatalf("answered: %+v", m)
+			}
+		})
+	}
+	if isCodexAsk("other:request_user_input") {
+		t.Fatal("foreign namespace")
+	}
+}

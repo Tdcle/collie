@@ -26,11 +26,14 @@ type sqliteConnector struct{ pool *observedSQLite }
 
 func (c *sqliteConnector) Driver() driver.Driver { return c.pool }
 func (c *sqliteConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	raw, err := c.pool.Open(c.pool.dsn)
 	if err != nil {
 		return nil, c.pool.observe(err)
 	}
-	return &observedConn{raw.(sqliteConn), c.pool}, nil
+	return &observedConn{raw.(sqliteConn), c.pool, sqliteConnID.Add(1)}, nil
 }
 func (p *observedSQLite) observe(err error) error {
 	var e *sqlite.Error
@@ -50,9 +53,13 @@ type sqliteConn interface {
 	driver.SessionResetter
 	driver.Validator
 }
+
+var sqliteConnID atomic.Uint64
+
 type observedConn struct {
 	sqliteConn
 	pool *observedSQLite
+	id   uint64
 }
 
 func (c *observedConn) ExecContext(ctx context.Context, q string, a []driver.NamedValue) (driver.Result, error) {
@@ -60,8 +67,11 @@ func (c *observedConn) ExecContext(ctx context.Context, q string, a []driver.Nam
 	return r, c.pool.observe(e)
 }
 func (c *observedConn) QueryContext(ctx context.Context, q string, a []driver.NamedValue) (driver.Rows, error) {
-	r, e := c.sqliteConn.QueryContext(ctx, q, a)
-	return c.pool.rows(r, e)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r, e := c.sqliteConn.QueryContext(context.Background(), q, a)
+	return c.pool.rows(ctx, r, e)
 }
 func (c *observedConn) PrepareContext(ctx context.Context, q string) (driver.Stmt, error) {
 	stmt, e := c.sqliteConn.PrepareContext(ctx, q)
@@ -81,8 +91,11 @@ func (s *observedStmt) ExecContext(ctx context.Context, a []driver.NamedValue) (
 	return r, s.pool.observe(e)
 }
 func (s *observedStmt) QueryContext(ctx context.Context, a []driver.NamedValue) (driver.Rows, error) {
-	r, e := s.Stmt.(driver.StmtQueryContext).QueryContext(ctx, a)
-	return s.pool.rows(r, e)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r, e := s.Stmt.(driver.StmtQueryContext).QueryContext(context.Background(), a)
+	return s.pool.rows(ctx, r, e)
 }
 
 type observedRows struct {
@@ -90,9 +103,16 @@ type observedRows struct {
 	pool *observedSQLite
 }
 
-func (p *observedSQLite) rows(r driver.Rows, e error) (driver.Rows, error) {
+// modernc v1.34.5 can drop an already-stepped statement on cancellation.
+// Keep its interrupt goroutine out of both query paths. Until database/sql
+// takes ownership we must finalize rows ourselves if the caller went away.
+func (p *observedSQLite) rows(ctx context.Context, r driver.Rows, e error) (driver.Rows, error) {
 	if e != nil {
 		return nil, p.observe(e)
+	}
+	if err := ctx.Err(); err != nil {
+		p.observe(r.Close())
+		return nil, err
 	}
 	return &observedRows{r, p}, nil
 }

@@ -229,7 +229,11 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 		es = es[len(es)-200:]
 		v.Earlier = true
 	}
-	v.Entries = append([]*Entry{}, es...)
+	v.Entries = make([]*Entry, 0, len(es))
+	for _, e := range es {
+		cp := *e
+		v.Entries = append(v.Entries, &cp)
+	}
 	v.Pending = sp.pendingLocked(time.Now())
 	if v.Pending == nil {
 		v.Pending = []PendingItem{}
@@ -321,7 +325,24 @@ func (s *Server) snapshotForRequest(r *http.Request) superView {
 }
 
 func (s *Server) superSnapshot(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, s.snapshotForRequest(r))
+	snap, err := s.requestSnapshot(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	w.Header().Set("ETag", snap.etag)
+	w.Header().Set("Cache-Control", "private, no-cache")
+	for _, tag := range strings.Split(r.Header.Get("If-None-Match"), ",") {
+		tag = strings.TrimSpace(tag)
+		if tag == "*" || strings.TrimPrefix(tag, "W/") == snap.etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(snap.data)
+	}
 }
 
 func (s *Server) superEvents(w http.ResponseWriter, r *http.Request) {
@@ -393,17 +414,16 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sp := s.sup
-	sp.mu.Lock()
+	sp.chatMu.Lock()
+	defer sp.chatMu.Unlock()
 	if body.ClientID != "" {
 		key, err := hex.DecodeString(body.ClientID)
 		if err != nil || len(key) != 16 {
-			sp.mu.Unlock()
 			writeJSON(w, 400, map[string]any{"error": "发送标识无效"})
 			return
 		}
-		receipt, err := sp.chatReceiptLocked(r.Context(), body)
+		receipt, err := sp.chatReceipt(r.Context(), body)
 		if err != nil || receipt != nil {
-			sp.mu.Unlock()
 			switch {
 			case errors.Is(err, errChatConflict):
 				writeJSON(w, 409, map[string]string{"error": err.Error()})
@@ -415,7 +435,7 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	re := sp.collieQuoteLocked(body.Re)
+	re := sp.chatQuote(r.Context(), body.Re)
 	re.selectExcerpt(body.QuoteText)
 	text := body.Text
 	if re != nil { // which of your messages they mean: Collie need not guess
@@ -486,6 +506,7 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 	if len(hint) > 0 {
 		text += "\n\n[One-off dispatch target selected in composer for this message (Tier 2): spawn with " + strings.Join(hint, " ") + " — unless the human's message text above explicitly targets a different computer or a project located on another computer (Tier 1), in which case follow that project/computer.]"
 	}
+	sp.mu.Lock()
 	text += roleMentionHint(body.Text, sp.st.Settings.Roles)
 	receipt, err := sp.commitChatLocked(body, re, text, matchedProjs)
 	sp.mu.Unlock()

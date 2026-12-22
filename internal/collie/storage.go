@@ -44,7 +44,7 @@ func storageSizes(ctx context.Context, db *sql.DB) (map[string]int64, int64, err
 	if path == "" {
 		return nil, 0, errors.New("storage requires a file database")
 	}
-	reader, err := sql.Open("sqlite", sqliteURI(path, "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(1000)"))
+	reader, err := openObservedSQLite(sqliteURI(path, "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(1000)"))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -79,8 +79,8 @@ func (sp *Super) sampleStorage(ctx context.Context) {
 		now := time.Now()
 		day := now.Format(time.DateOnly)
 		var exists bool
-		if err := sp.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM storage_samples WHERE day=?)", day).Scan(&exists); err == nil && !exists {
-			if sizes, _, err := storageSizes(ctx, sp.db); err == nil {
+		if err := sp.readDB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM storage_samples WHERE day=?)", day).Scan(&exists); err == nil && !exists {
+			if sizes, _, err := storageSizes(ctx, sp.readDB()); err == nil {
 				raw, _ := json.Marshal(sizes)
 				if _, err = sp.db.ExecContext(ctx, "INSERT OR IGNORE INTO storage_samples VALUES(?,?)", day, string(raw)); err == nil {
 					_, _ = sp.db.ExecContext(ctx, "DELETE FROM storage_samples WHERE day<?", now.AddDate(0, 0, -31).Format(time.DateOnly))

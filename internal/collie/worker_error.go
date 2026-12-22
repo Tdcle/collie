@@ -70,6 +70,25 @@ func trimWorkerErrorLine(s string) string {
 	return strings.TrimSpace(strings.Trim(strings.TrimSpace(s), workerLineTrimCutset))
 }
 
+// Only inspect native failure diagnostics, never prompts or tool output.
+// RESOURCE_EXHAUSTED and 429 alone also describe short rate bursts.
+var (
+	startupQuotaRe   = regexp.MustCompile(`(?i)\b(?:insufficient[_ -]quota|quota[_ -](?:exceeded|exhausted|reached)|exceeded your (?:current )?quota|credit balance (?:is )?(?:too low|exhausted)|insufficient (?:balance|credits?)|out of credits?|credits? exhausted)\b|(?:额度|配额)已?(?:不足|用完|耗尽|超限)|余额不足`)
+	limitExhaustedRe = regexp.MustCompile(`(?i)` + quotaLimitExhaustedPattern)
+	startupLimitRe   = regexp.MustCompile(`(?i)\b(?:daily|weekly|monthly|usage|spending|billing|5[ -]?hour|quota)[ _-]limit\b`)
+	rateBurstRe      = regexp.MustCompile(`(?i)\b(?:[rt]pm|[rt]ps|per[ _-](?:minute|second)|rate[ _-]?limit(?:ed|_exceeded)?|too many requests|retry[- ]after)\b|每(?:分钟|秒)|触发限流|请求频率过高`)
+)
+
+func startupQuotaExhausted(msg string) bool {
+	if strings.Contains(strings.ToLower(msg), "insufficient_quota") {
+		return true
+	}
+	if rateBurstRe.MatchString(msg) {
+		return false
+	}
+	return startupQuotaRe.MatchString(msg) || startupLimitRe.MatchString(msg) && limitExhaustedRe.MatchString(msg)
+}
+
 // classifyWorkerAPIError classifies a raw detected API error line as retryable
 // (transient 5xx/429/overload/stream/connection reset) or non-retryable
 // (401/403/auth/invalid model/quota/FAILED_PRECONDITION).
@@ -83,6 +102,12 @@ func classifyWorkerAPIError(msg string) workerAPIError {
 	// other 404 errors fall through to workerNonRetryableRe.
 	if isTransientNotFoundError(clean) {
 		return workerAPIError{Message: clean, Retryable: true, MaxRetries: 1}
+	}
+	if startupQuotaExhausted(msg) {
+		return workerAPIError{Message: clean}
+	}
+	if rateBurstRe.MatchString(clean) && (workerRetryableRe.MatchString(clean) || startupQuotaRe.MatchString(clean)) {
+		return workerAPIError{Message: clean, Retryable: true}
 	}
 	if workerNonRetryableRe.MatchString(clean) {
 		return workerAPIError{Message: clean, Retryable: false}

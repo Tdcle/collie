@@ -1,6 +1,7 @@
 package collie
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -38,7 +39,7 @@ type pendingReview struct {
 
 func (s *Server) ledgerPending(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UnixMilli()
-	tx, err := s.sup.db.BeginTx(r.Context(), nil)
+	tx, err := s.sup.readDB().BeginTx(r.Context(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		runtimeHTTPError(w, err)
 		return

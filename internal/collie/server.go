@@ -410,13 +410,61 @@ type stateBroadcaster struct {
 	s    *Server
 	tick time.Duration
 
-	mu        sync.Mutex
-	clients   map[*sseClient]bool
-	running   bool
-	cancel    context.CancelFunc
-	lastIndex []byte
-	lastSuper []byte
-	lastState []byte
+	mu                          sync.Mutex
+	clients                     map[*sseClient]bool
+	running                     bool
+	cancel                      context.CancelFunc
+	lastIndex                   []byte
+	lastSuper                   []byte
+	lastState                   []byte
+	fullSnapshot, indexSnapshot superSnapshotCache
+}
+
+type superSnapshotCache struct {
+	data []byte
+	etag string
+	at   time.Time
+	rev  uint64
+}
+
+func (b *stateBroadcaster) snapshotLocked(index bool) *superSnapshotCache {
+	if index {
+		return &b.indexSnapshot
+	}
+	return &b.fullSnapshot
+}
+
+// The revision is captured before sampling. Never stamp an in-flight
+// response with a newer revision or let it replace a newer sample.
+func (b *stateBroadcaster) cacheSnapshot(index bool, data []byte, rev uint64, at time.Time) superSnapshotCache {
+	snap := superSnapshotCache{data: data, etag: fmt.Sprintf(`"%t-%x"`, index, sha256.Sum256(data)), rev: rev, at: at}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	dst := b.snapshotLocked(index)
+	if b.s.sup.snapshotRev.Load() == rev && !dst.at.After(at) {
+		*dst = snap
+	}
+	return snap
+}
+
+func (s *Server) requestSnapshot(r *http.Request) (superSnapshotCache, error) {
+	b := s.stateHub()
+	index := r.URL.Query().Get("workers") == "index"
+	b.mu.Lock()
+	cached := *b.snapshotLocked(index)
+	b.mu.Unlock()
+	rev, at := s.sup.snapshotRev.Load(), time.Now()
+	if cached.data != nil && cached.rev == rev && at.Sub(cached.at) <= 2*time.Second {
+		return cached, nil
+	}
+	raw, err := json.Marshal(s.snapshotForRequest(r))
+	if err != nil {
+		return superSnapshotCache{}, err
+	}
+	if err = r.Context().Err(); err != nil {
+		return superSnapshotCache{}, err
+	}
+	return b.cacheSnapshot(index, raw, rev, at), nil
 }
 
 func (s *Server) stateHub() *stateBroadcaster {
@@ -510,6 +558,7 @@ func (b *stateBroadcaster) sample(ctx context.Context) {
 	// Collie's chat first: it is quick, and a message just sent should
 	// show before the slower look across every computer's sessions.
 	if b.s.sup != nil {
+		rev, at := b.s.sup.snapshotRev.Load(), time.Now()
 		live, _ := b.s.sup.liveAgents(sampleCtx)
 		view := b.s.superStateWithLive(live)
 		b.mu.Lock()
@@ -530,12 +579,18 @@ func (b *stateBroadcaster) sample(ctx context.Context) {
 		b.mu.Unlock()
 		if full {
 			if raw, err := json.Marshal(view); err == nil {
+				if sampleCtx.Err() == nil {
+					b.cacheSnapshot(false, raw, rev, at)
+				}
 				b.broadcast(ctx, "super", raw)
 			}
 		}
 		if index {
 			view.indexEndedWorkers()
 			if raw, err := json.Marshal(view); err == nil {
+				if sampleCtx.Err() == nil {
+					b.cacheSnapshot(true, raw, rev, at)
+				}
 				b.broadcast(ctx, "super-index", raw)
 			}
 		}

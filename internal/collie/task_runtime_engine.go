@@ -47,7 +47,8 @@ func (sp *Super) launchReserved(ctx context.Context, w Worker) error {
 	}
 	if err != nil {
 		var he *engineHTTPError
-		if errors.As(err, &he) && he.status < 500 {
+		hardQuota := startupQuotaExhausted(err.Error())
+		if hardQuota || (errors.As(err, &he) && he.status < 500) {
 			sp.mu.Lock()
 			cur := sp.workerMatchesRefLocked(refSnap)
 			if cur == nil || cur.Ended || cur.Stopped || sp.workerStoppingLocked(cur) {
@@ -56,6 +57,11 @@ func (sp *Super) launchReserved(ctx context.Context, w Worker) error {
 			}
 			owner := *cur
 			sp.mu.Unlock()
+			if hardQuota {
+				err = fmt.Errorf("启动额度耗尽（quota_exceeded）: %w", err)
+			} else if he.status == 429 {
+				err = fmt.Errorf("HTTP 429: %w", err)
+			}
 			failSnap, e := sp.failEngineOperationUnlocked(owner, "open_rejected", err)
 			if e != nil {
 				return e

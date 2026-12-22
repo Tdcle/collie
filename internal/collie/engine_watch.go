@@ -247,10 +247,18 @@ func (sp *Super) watchEngineDB(w Worker, snap *SessionSnapshot, now time.Time) (
 		}
 		return &engineAttention{turn: a.turn, code: "empty", reason: reason + "，请核对结果"}, nil
 	}
+	// Snapshots can carry native progress with no persisted event (e.g.
+	// command output), or a sibling tool still running after another ended.
+	if snap != nil {
+		a.tool = a.tool || snap.ActiveTools > 0
+		if snap.RecentProgress && a.toolErrStreak < watchToolErrorStreakThreshold {
+			return nil, nil
+		}
+	}
 	silentMs := ms - max(last, a.report)
 	// If silent for >= 15 minutes with no active approval request and no active
 	// tool call, auto-abort the wedged turn and wake Router with turn_stalled.
-	if silentMs >= watchStallAbortTimeout.Milliseconds() && snap != nil && snap.ActiveTurn != nil && !a.blocked && !a.tool {
+	if silentMs >= watchStallAbortTimeout.Milliseconds() && snap != nil && snap.ActiveTurn != nil && !a.blocked && !a.tool && !snap.RecentProgress {
 		active := *snap.ActiveTurn
 		return &engineAttention{
 			turn:   a.turn,

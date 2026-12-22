@@ -205,7 +205,7 @@ func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 		// Nodes may review their own attempt or a task expressly assigned
 		// to a reviewer on this node. Check before consuming a review receipt.
 		var allowed bool
-		err := sp.db.QueryRowContext(r.Context(), `SELECT EXISTS (
+		err := sp.readDB().QueryRowContext(r.Context(), `SELECT EXISTS (
  SELECT 1 FROM task_attempts a WHERE a.attempt_id=?1 AND a.task_id=?2 AND
  (a.machine=?3 OR EXISTS (SELECT 1 FROM tasks t JOIN task_attempts reviewer ON reviewer.attempt_id=t.latest_attempt_id
  WHERE t.review_of_task_id=a.task_id AND reviewer.machine=?3 AND reviewer.ended_at=0)))`, body.AttemptID, target, d.ID).Scan(&allowed)

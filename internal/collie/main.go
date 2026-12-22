@@ -77,6 +77,11 @@ func serve() {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		log.Fatal(err)
 	}
+	hubLock, err := acquireHubDirLock(dir)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer hubLock.Close()
 	if *token == "" {
 		*token = loadOrCreateToken(filepath.Join(dir, "token"), filepath.Join(home, ".config/collie/token"))
 	} else {

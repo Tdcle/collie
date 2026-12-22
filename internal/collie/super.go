@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -34,22 +35,24 @@ type Super struct {
 	ledger                *TaskLedger
 	deliveryGate          sync.RWMutex // tick and retry RPCs drain before a controlled restart
 	restoredWorkerRetries []string
-	recoverySeq int
-	routerRetryPane string
-	memoryMu          sync.Mutex // serialize project memory commits through projection publication
-	quietProjectMu     sync.Mutex
-	quietProjectLoaded bool
-	quietProjectTurns  map[string]int
-	spawnMu           sync.Mutex
-	requestMu  sync.Mutex
-	offlineWakeMu        sync.Mutex
-	offlineWakeTimers    map[string]*time.Timer
-	offlineDrainLocks    sync.Map // machineID -> *sync.Mutex
-	offlineQueueDebounce time.Duration
-	watchTickMu          sync.Mutex
-	watchLastTick        time.Time
-	bin        string
-	dir        string // ~/.config/collie
+	recoverySeq           int
+	routerRetryPane       string
+	memoryMu              sync.Mutex // serialize project memory commits through projection publication
+	quietProjectMu        sync.Mutex
+	quietProjectLoaded    bool
+	quietProjectTurns     map[string]int
+	spawnMu               sync.Mutex
+	requestMu             sync.Mutex
+	chatMu                sync.Mutex // serialize receipt lookup through durable publication
+	snapshotRev           atomic.Uint64
+	offlineWakeMu         sync.Mutex
+	offlineWakeTimers     map[string]*time.Timer
+	offlineDrainLocks     sync.Map // machineID -> *sync.Mutex
+	offlineQueueDebounce  time.Duration
+	watchTickMu           sync.Mutex
+	watchLastTick         time.Time
+	bin                   string
+	dir                   string // ~/.config/collie
 
 	mu            sync.Mutex
 	st            *State
@@ -239,6 +242,7 @@ func (sp *Super) markTriggerDirtyLocked(id string) {
 		sp.dirtyTriggers = map[string]bool{}
 	}
 	sp.dirtyTriggers[id] = true
+	sp.snapshotRev.Add(1)
 	sp.dirty = true
 }
 
@@ -250,6 +254,7 @@ func (sp *Super) markEntryDirtyLocked(id string) {
 		sp.dirtyEntries = map[string]bool{}
 	}
 	sp.dirtyEntries[id] = true
+	sp.snapshotRev.Add(1)
 	sp.dirty = true
 }
 
@@ -261,6 +266,7 @@ func (sp *Super) markWorkerDirtyLocked(name string) {
 		sp.dirtyWorkers = map[string]bool{}
 	}
 	sp.dirtyWorkers[name] = true
+	sp.snapshotRev.Add(1)
 	sp.dirty = true
 }
 
@@ -272,6 +278,7 @@ func (sp *Super) markThreadDirtyLocked(id string) {
 		sp.dirtyThreads = map[string]bool{}
 	}
 	sp.dirtyThreads[id] = true
+	sp.snapshotRev.Add(1)
 	sp.dirty = true
 }
 
@@ -283,6 +290,7 @@ func (sp *Super) markTimerDirtyLocked(id string) {
 		sp.dirtyTimers = map[string]bool{}
 	}
 	sp.dirtyTimers[id] = true
+	sp.snapshotRev.Add(1)
 	sp.dirty = true
 }
 
@@ -298,6 +306,7 @@ func (sp *Super) markKVDirtyLocked(keys ...string) {
 			sp.dirtyKV[k] = true
 		}
 	}
+	sp.snapshotRev.Add(1)
 	sp.dirty = true
 }
 
@@ -331,6 +340,7 @@ func (sp *Super) clearDirtyLocked() {
 }
 
 func (sp *Super) wakeSubscribersLocked() {
+	sp.snapshotRev.Add(1)
 	for ch := range sp.subs {
 		select {
 		case ch <- struct{}{}:
@@ -513,6 +523,7 @@ func (sp *Super) saveLocked() error {
 	}
 	sp.flushTimes.record(time.Now(), time.Since(start))
 	sp.st.trim() // history beyond the working set stays in SQLite
+	sp.snapshotRev.Add(1)
 	sp.clearDirtyLocked()
 	return nil
 }

@@ -11,10 +11,23 @@
 | :--- | :--- |
 | **上游仓库** | `upstream` = `https://github.com/lihuanyu0w0/collie.git` |
 | **自研主分支** | `origin/main` = `https://github.com/Tdcle/collie.git` (`main`) |
-| **当前基线 Tag** | `v0.4.15`（标签提交 c77a7ea3） |
-| **日报巡检截止提交** | `c77a7ea3`（`c77a7ea31c2ac585b408979cbedc20b42a8afb3f`） |
-| **上次巡检日期** | `2026-12-20`（北京时间，93 个提交，含 10 个合并提交） |
+| **当前基线 Tag** | `v0.4.16`（标签提交 41ccbc4b） |
+| **日报巡检截止提交** | `41ccbc4b`（`41ccbc4bcfbf960b43cf0f8062b6009b6204fa6e`） |
+| **上次巡检日期** | `2026-12-21`（北京时间，18 个提交，含 2 个合并提交） |
 | **独立上游 PR 分支（勿动）** | `fix/new-task-agent-selectors`、`fix/web-terminal-wrapped-links` |
+
+### 2026-12-21 精选采纳（上游 `v0.4.16`，`c77a7ea3...41ccbc4b`）
+
+只读巡检共 18 个提交（排除合并后 16 个），按本地架构移植 1 项 P0、3 项 P1。
+
+| 优先级 | 上游参考 | 本地适配 |
+| :--- | :--- | :--- |
+| P0 | `798b6d97` | SQLite 观察器保护普通与预编译查询的取消边界，请求读走只读池。写连接重建恢复 PRAGMA，事务即时取锁。Hub 启动前独占 `hub.lock`，保留 16 MiB PASSIVE 检查点，跳过紧急 TRUNCATE。 |
+| P1 | `aeaca7aa` | Codex 历史与待答检测支持 `message_user:request_user_input` 及 `_async`，区分异步确认和真实答案。 |
+| P1 | `73d5def4` | `/api/super` 复用 2 秒内广播快照，状态变化失效，完整视图与 `workers=index` 独立校验 ETag、返回 304。 |
+| P1 | `36d9a05a` | 原生引擎启动区分限流与额度耗尽。看门狗跟踪并行工具和近期原生进度，主脑节点与模型仍由用户手动选择。 |
+
+P2 暂缓审批租约与批量 CLI、会话启动窗口及计时器预筛。跳过终端识别与跳转、Worker Drawer、话题增量协议、前端拆包和样式、飞书入站、插件、自动降级及放宽上下文与交付限制。
 
 ### 2026-12-20 精选采纳（上游 `v0.4.15`，`c3ecbbf2...c77a7ea3`）
 

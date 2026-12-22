@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const acpPermission = "session/request_permission"
@@ -443,6 +444,13 @@ func (d *AgyAcpDriver) sessionUpdate(raw json.RawMessage) {
 	}
 	id := d.turn.id
 	switch u.SessionUpdate {
+	case "agent_thought_chunk":
+		var thought struct{ Content json.RawMessage }
+		if json.Unmarshal(raw, &thought) == nil {
+			if text, ok := acpContentText(thought.Content); ok && text != "" {
+				d.turn.lastProgress = time.Now()
+			}
+		}
 	case "agent_message_chunk":
 		var chunk struct {
 			MessageID string

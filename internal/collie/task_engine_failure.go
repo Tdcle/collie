@@ -13,6 +13,7 @@ import (
 const (
 	FailureModelUnavailable = "model_unavailable"
 	FailureAuthExpired      = "auth_expired"
+	FailureRateLimited      = "rate_limited"
 	FailureQuotaExceeded    = "quota_exceeded"
 	FailureContextOverflow  = "context_overflow"
 	FailureOOMKilled        = "oom_killed"
@@ -50,11 +51,14 @@ func classifyEngineFailure(code, message string) string {
 		(strings.Contains(m, "authentication") && (strings.Contains(m, "failed") || strings.Contains(m, "expired") || strings.Contains(m, "required"))) ||
 		strings.Contains(m, "http 401") || strings.Contains(m, "status 401"):
 		return FailureAuthExpired
-	case c == FailureQuotaExceeded ||
-		strings.Contains(m, "quota") || strings.Contains(m, "rate limit") || strings.Contains(m, "rate_limit") ||
+	case c == "open_rejected" && startupQuotaExhausted(m):
+		return FailureQuotaExceeded
+	case c == "open_rejected" && (rateBurstRe.MatchString(m) || strings.Contains(m, "429")):
+		return FailureRateLimited
+	case c == FailureQuotaExceeded || c != "open_rejected" && (strings.Contains(m, "quota") || strings.Contains(m, "rate limit") || strings.Contains(m, "rate_limit") ||
 		strings.Contains(m, "too many requests") || strings.Contains(m, "http 429") || strings.Contains(m, "status 429") ||
 		strings.Contains(m, "insufficient_quota") || strings.Contains(m, "exceeded retry limit") ||
-		(strings.Contains(m, "credit") && strings.Contains(m, "exhausted")):
+		(strings.Contains(m, "credit") && strings.Contains(m, "exhausted"))):
 		return FailureQuotaExceeded
 	case c == FailureOOMKilled ||
 		strings.Contains(m, "oom_killed") || strings.Contains(m, "oom-killed") ||

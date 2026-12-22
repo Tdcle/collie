@@ -39,9 +39,9 @@ func (b chatRequest) digest() string {
 }
 
 // The database is the sole receipt authority, even inside the live window.
-func (sp *Super) chatReceiptLocked(ctx context.Context, b chatRequest) (*chatReceipt, error) {
+func (sp *Super) chatReceipt(ctx context.Context, b chatRequest) (*chatReceipt, error) {
 	c := &chatReceipt{clientID: b.ClientID}
-	err := sp.db.QueryRowContext(ctx, `SELECT digest,entry_id,trigger_id FROM chat_receipts WHERE client_id=?`, b.ClientID).Scan(&c.digest, &c.entry, &c.trigger)
+	err := sp.readDB().QueryRowContext(ctx, `SELECT digest,entry_id,trigger_id FROM chat_receipts WHERE client_id=?`, b.ClientID).Scan(&c.digest, &c.entry, &c.trigger)
 	if err == nil {
 		if c.digest != b.digest() {
 			return nil, errChatConflict
@@ -53,7 +53,7 @@ func (sp *Super) chatReceiptLocked(ctx context.Context, b chatRequest) (*chatRec
 	}
 	// Pre-migration entries have no dispatch fingerprint. Compare the stored fields.
 	var raw []byte
-	err = sp.db.QueryRowContext(ctx, `SELECT data FROM entries WHERE json_extract(data,'$.client_id')=? LIMIT 1`, b.ClientID).Scan(&raw)
+	err = sp.readDB().QueryRowContext(ctx, `SELECT data FROM entries WHERE json_extract(data,'$.client_id')=? LIMIT 1`, b.ClientID).Scan(&raw)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -70,11 +70,34 @@ func (sp *Super) chatReceiptLocked(ctx context.Context, b chatRequest) (*chatRec
 		return nil, errChatConflict
 	}
 	c.entry = e.ID
-	err = sp.db.QueryRowContext(ctx, `SELECT id FROM triggers WHERE source='chat' AND json_extract(data,'$.ref')=? LIMIT 1`, e.ID).Scan(&c.trigger)
+	err = sp.readDB().QueryRowContext(ctx, `SELECT id FROM triggers WHERE source='chat' AND json_extract(data,'$.ref')=? LIMIT 1`, e.ID).Scan(&c.trigger)
 	if err != nil && err != sql.ErrNoRows {
 		return nil, err
 	}
 	return c, nil
+}
+
+func (sp *Super) chatQuote(ctx context.Context, id string) *Quote {
+	if id == "" {
+		return nil
+	}
+	var e Entry
+	sp.mu.Lock()
+	i := sp.entryIndexLocked(id)
+	if i >= 0 {
+		e = *sp.st.Entries[i]
+	}
+	sp.mu.Unlock()
+	if i < 0 {
+		var raw []byte
+		if sp.readDB().QueryRowContext(ctx, "SELECT data FROM entries WHERE id=?", id).Scan(&raw) != nil || json.Unmarshal(raw, &e) != nil {
+			return nil
+		}
+	}
+	if e.Role != "collie" {
+		return nil
+	}
+	return &Quote{Entry: id, Who: "Collie", Text: clip(e.Text, 600)}
 }
 
 // Stage just the mutable chat projection. No subscribers, shared dirty sets or
@@ -84,6 +107,7 @@ func (sp *Super) commitChatLocked(b chatRequest, re *Quote, text string, project
 	draft := &Super{st: &State{Seq: st.Seq, Dismissed: maps.Clone(st.Dismissed), Threads: map[string]*Thread{}}}
 	if th := st.Threads[mainThread]; th != nil {
 		cp := *th
+		cp.Subscribers = slices.Clone(th.Subscribers)
 		cp.Triggers = slices.Clone(th.Triggers)
 		draft.st.Threads[mainThread] = &cp
 	}
@@ -113,18 +137,57 @@ func (sp *Super) commitChatLocked(b chatRequest, re *Quote, text string, project
 	delta := draft.buildDeltaLocked()
 	delta.full = false // resolvePending calls changed; only touched entries belong here.
 	delta.chat = c
-	if err := saveStateDelta(sp.db, draft.st, delta); err != nil {
+	// Reserve IDs while the detached draft commits. Other producers may
+	// append entries, flush or trim the live working set in the meantime.
+	before, rev := st.Seq, sp.snapshotRev.Load()
+	st.Seq = draft.st.Seq
+	sp.mu.Unlock()
+	err := saveStateDelta(sp.db, draft.st, delta)
+	sp.mu.Lock()
+	if err != nil {
+		if st.Seq == draft.st.Seq {
+			st.Seq = before
+		}
 		return nil, err
 	}
-	for i, old := range st.Entries {
-		if delta.entries[old.ID] {
-			old.Pick = draft.st.Entries[i].Pick
+	for _, id := range decisions {
+		if i := sp.entryIndexLocked(id); i >= 0 {
+			old := st.Entries[i]
+			if old.Pick == nil || old.Pick.State == PickStateReceded {
+				old.Pick = draft.st.Entries[draft.entryIndexLocked(id)].Pick
+				if st.Dismissed == nil {
+					st.Dismissed = map[string]bool{}
+				}
+				st.Dismissed[id] = true
+			}
 		}
 	}
-	st.Seq, st.Dismissed = draft.st.Seq, draft.st.Dismissed
-	st.Entries = append(st.Entries, e)
-	st.Triggers = append(st.Triggers, t)
-	st.Threads[mainThread] = draft.st.Threads[mainThread]
+	ei, ti := len(st.Entries), len(st.Triggers)
+	for ei > 0 && idNum(st.Entries[ei-1].ID) > int64(before) {
+		ei--
+	}
+	for ti > 0 && idNum(st.Triggers[ti-1].ID) > int64(before) {
+		ti--
+	}
+	st.Entries = slices.Insert(st.Entries, ei, e)
+	st.Triggers = slices.Insert(st.Triggers, ti, t)
+	th := sp.threadLocked(mainThread)
+	if th.LastAt.Before(t.At) {
+		th.LastAt = t.At
+	}
+	pos := len(th.Triggers)
+	for pos > 0 && idNum(th.Triggers[pos-1]) > int64(before) {
+		pos--
+	}
+	th.Triggers = slices.Insert(th.Triggers, pos, t.ID)
+	if rev != sp.snapshotRev.Load() || st.Seq != draft.st.Seq {
+		// A concurrent flush may have serialized the old projection.
+		sp.markThreadDirtyLocked(mainThread)
+		sp.markKVDirtyLocked("seq", "dismissed")
+		for _, id := range decisions {
+			sp.markEntryDirtyLocked(id)
+		}
+	}
 	if !sp.dirty {
 		st.trim()
 	}

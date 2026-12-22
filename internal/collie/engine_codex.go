@@ -472,7 +472,7 @@ func (d *CodexAppServerDriver) onFrame(m rpcFrame) error {
 		return d.rpc.respondLater(rpcFrame{ID: m.ID, Error: &engineRPCError{-32601, "unsupported server request"}})
 	}
 	switch m.Method {
-	case codexApproval, codexQuestion, "serverRequest/resolved", "turn/started", "turn/completed", "turn/plan/updated", "thread/tokenUsage/updated", "item/agentMessage/delta", "item/started", "item/completed":
+	case codexApproval, codexQuestion, "serverRequest/resolved", "turn/started", "turn/completed", "turn/plan/updated", "thread/tokenUsage/updated", "item/commandExecution/outputDelta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta", "item/agentMessage/delta", "item/started", "item/completed":
 	default:
 		return nil
 	}
@@ -528,6 +528,11 @@ func (d *CodexAppServerDriver) onFrame(m rpcFrame) error {
 	case "turn/started":
 		t.started = true
 		d.scheduleInterrupt(t)
+	case "item/commandExecution/outputDelta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta":
+		// Only a local timestamp. Keep high-volume output out of the ledger.
+		if p.Delta != "" {
+			t.lastProgress = time.Now()
+		}
 	case "item/agentMessage/delta":
 		d.emit(Delta{d.header(id), p.ItemID, p.Delta})
 	case "turn/plan/updated":

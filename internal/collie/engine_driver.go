@@ -73,10 +73,13 @@ type AnswerSpec struct {
 type SessionSnapshot struct {
 	Sequence uint64 `json:"sequence,omitempty"` // Last native event at the time of the snapshot.
 	SessionRef
-	ActiveTurn *TurnRef       `json:"activeTurn,omitempty"`
-	Pending    []PendingInput `json:"pending,omitempty"`
-	RunInfo    RunInfo        `json:"runInfo"`
-	Closed     bool           `json:"closed"`
+	// Driver-local activity, independent of Hub/Node clock skew.
+	ActiveTools    int            `json:"activeTools,omitempty"`
+	RecentProgress bool           `json:"recentProgress,omitempty"`
+	ActiveTurn     *TurnRef       `json:"activeTurn,omitempty"`
+	Pending        []PendingInput `json:"pending,omitempty"`
+	RunInfo        RunInfo        `json:"runInfo"`
+	Closed         bool           `json:"closed"`
 }
 
 type RunInfo struct {

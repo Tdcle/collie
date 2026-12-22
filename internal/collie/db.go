@@ -107,8 +107,14 @@ CREATE TRIGGER IF NOT EXISTS memory_proposal_rejected AFTER UPDATE OF status ON 
 COMMIT;
 `
 
+const writerOptions = "_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=auto_vacuum(INCREMENTAL)" +
+	"&_pragma=journal_mode(WAL)&_pragma=journal_size_limit(16777216)&_pragma=wal_autocheckpoint(1000)"
+
 func openDB(path string) (*sql.DB, error) {
-	db, err := openObservedSQLite(sqliteURI(path, "_pragma=busy_timeout(5000)&_pragma=journal_size_limit(16777216)"))
+	// Initialize every physical writer, including database/sql replacements.
+	// auto_vacuum must precede WAL on a new file. Immediate transactions
+	// acquire the writer before reading a snapshot that could go stale.
+	db, err := openObservedSQLite(sqliteURI(path, writerOptions+"&_pragma=synchronous(NORMAL)"))
 	if err != nil {
 		return nil, err
 	}
@@ -555,7 +561,8 @@ func saveStateDelta(db *sql.DB, st *State, delta *stateDelta) error {
 	js := func(v any) string { b, _ := json.Marshal(v); return string(b) }
 
 	if delta.full || len(delta.kv) > 0 {
-		stmt, err := tx.Prepare(`INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`)
+		stmt, err := tx.Prepare(`INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v
+ WHERE excluded.k!='seq' OR CAST(excluded.v AS INTEGER)>=CAST(kv.v AS INTEGER)`)
 		if err != nil {
 			return err
 		}

@@ -96,7 +96,7 @@ func (s *Server) memoryWorker(r *http.Request, c memoryCommand) (TaskAttempt, er
 		if pane == "" && c.Worker == "" && c.Task == "" {
 			return TaskAttempt{}, errors.New("cannot identify worker attempt; pass --attempt-id or --worker")
 		}
-		err := s.sup.db.QueryRowContext(r.Context(), `SELECT a.attempt_id FROM task_attempts a
+		err := s.sup.readDB().QueryRowContext(r.Context(), `SELECT a.attempt_id FROM task_attempts a
  JOIN tasks t ON t.task_id=a.task_id AND t.latest_attempt_id=a.attempt_id
  WHERE a.machine=?1 AND a.ended_at=0 AND (?2='' OR a.pane_id=?2)
  AND (?3='' OR a.worker_name=?3) AND (?4='' OR a.task_id=?4)
@@ -260,7 +260,7 @@ func (s *Server) memoryAction(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) approveAllProposals(w http.ResponseWriter, r *http.Request, actor ProjectMemoryActor, c memoryCommand) {
-	rows, err := s.sup.db.QueryContext(r.Context(), `SELECT proposal_id,project_id FROM project_memory_proposals WHERE status='pending' AND (?1='' OR project_id=?1) ORDER BY rowid ASC`, c.Project)
+	rows, err := s.sup.readDB().QueryContext(r.Context(), `SELECT proposal_id,project_id FROM project_memory_proposals WHERE status='pending' AND (?1='' OR project_id=?1) ORDER BY rowid ASC`, c.Project)
 	if err != nil {
 		memoryAPIError(w, err)
 		return

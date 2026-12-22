@@ -13,6 +13,8 @@ import (
 )
 
 type engineTurn struct {
+	activeTools                                map[string]bool
+	lastProgress                               time.Time
 	id                                         string
 	started, interruptWanted, interruptRunning bool
 	finalText, unphasedText                    string
@@ -117,6 +119,18 @@ func (d *stdioEngine) emit(e EngineEvent) {
 		size += len(v.FinalText) + len(v.Error)
 	case ToolActivity:
 		size += len(v.Item)
+		// Parallel tools finish independently. The last completion alone
+		// cannot tell the Hub that the entire turn has gone idle.
+		if t := d.turn; t != nil && v.TurnID == t.id && v.ItemID != "" {
+			if v.Phase == "completed" || v.Phase == "failed" {
+				delete(t.activeTools, v.ItemID)
+			} else {
+				if t.activeTools == nil {
+					t.activeTools = map[string]bool{}
+				}
+				t.activeTools[v.ItemID] = true
+			}
+		}
 	case PlanUpdate:
 		size += len(v.Summary)
 		for _, st := range v.Steps {
@@ -207,6 +221,8 @@ func (d *stdioEngine) Snapshot(ctx context.Context) (SessionSnapshot, error) {
 	s := SessionSnapshot{Sequence: d.seq, SessionRef: d.session, RunInfo: d.run, Closed: d.closing}
 	if d.turn != nil {
 		s.ActiveTurn = &TurnRef{d.session, d.turn.id}
+		s.ActiveTools = len(d.turn.activeTools)
+		s.RecentProgress = time.Since(d.turn.lastProgress) < watchStallAbortTimeout
 	}
 	for _, p := range d.pending {
 		if !p.answered {

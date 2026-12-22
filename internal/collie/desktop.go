@@ -617,7 +617,7 @@ func codexHasOpenQuestion(path string) bool {
 		async bool
 	}
 	openByCall := map[string]openAsk{}
-	lastAskSeq := -1
+	anonymousAskSeq := -1
 	lastUserSeq := -1
 	for i := startIdx; i < len(lines); i++ {
 		l := bytes.TrimSpace(lines[i])
@@ -627,7 +627,7 @@ func codexHasOpenQuestion(path string) bool {
 			}
 			continue
 		}
-		if bytes.Contains(l, []byte(`"function_call"`)) && bytes.Contains(l, []byte(`"request_user_input`)) {
+		if bytes.Contains(l, []byte(`"function_call"`)) && bytes.Contains(l, []byte("request_user_input")) {
 			var ev struct {
 				Type    string `json:"type"`
 				Payload struct {
@@ -637,12 +637,13 @@ func codexHasOpenQuestion(path string) bool {
 				} `json:"payload"`
 			}
 			if json.Unmarshal(l, &ev) == nil && ev.Type == "response_item" && ev.Payload.Type == "function_call" &&
-				(ev.Payload.Name == "request_user_input" || ev.Payload.Name == "request_user_input_async") {
-				isAsync := ev.Payload.Name == "request_user_input_async"
+				isCodexAsk(ev.Payload.Name) {
+				isAsync := isCodexAsyncAsk(ev.Payload.Name)
 				if ev.Payload.CallID != "" {
 					openByCall[ev.Payload.CallID] = openAsk{seq: i, async: isAsync}
+				} else {
+					anonymousAskSeq = i
 				}
-				lastAskSeq = i
 			}
 			continue
 		}
@@ -682,15 +683,15 @@ func codexHasOpenQuestion(path string) bool {
 			}
 		}
 	}
-	if lastAskSeq < 0 || lastUserSeq > lastAskSeq {
-		return false
+	if anonymousAskSeq > lastUserSeq {
+		return true
 	}
 	for _, oa := range openByCall {
 		if oa.seq > lastUserSeq {
 			return true
 		}
 	}
-	return len(openByCall) == 0 && lastAskSeq > lastUserSeq
+	return false
 }
 
 func lastTurnOpen(r io.ReaderAt, size int64) bool {
