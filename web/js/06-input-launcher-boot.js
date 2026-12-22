@@ -160,7 +160,6 @@
     const box = $(".files", form), picker = $('input[type="file"]', form);
     form._files = [];
     form._links = [];
-    form._machine = machine;
     const ta = $("textarea", form);
     const origPlaceholder = ta?.placeholder || "";
     const draw = () => {
@@ -199,11 +198,9 @@
       return added;
     };
     const add = (list) => {
-      const taVal = ta?.value || "";
+      const m = machine();
       for (const file of list) {
-        const f = { name: file.name || "粘贴的图片.png", size: file.size, rawFile: file, thumb: file.type.startsWith("image/") ? URL.createObjectURL(file) : "" };
-        const m = machine(taVal);
-        f.machine = m;
+        const f = { name: file.name || "粘贴的图片.png", size: file.size, machine: m, rawFile: file, thumb: file.type.startsWith("image/") ? URL.createObjectURL(file) : "" };
         f.done = uploadFileToMachine(file, f.name, m).then((p) => { f.path = p; })
           .catch((err) => { f.err = err.message; toast(`${f.name}：${err.message}`, "attn"); }).finally(draw);
         form._files.push(f);
@@ -594,7 +591,8 @@
       form._abortRequested = false;
       const files = form._files?.splice(0) || [];
       const links = form._links?.splice(0) || [];
-      const desiredM = files.length ? form._machine?.(rawDraft) : undefined;
+      // Only the sidebar composer can switch conversations with a pending draft.
+      const desiredM = files.length && input !== superInputEl ? machine?.() : undefined;
       input.value = "";
       const draft = input === superInputEl ? takeSuperDraft() : null;
       form._drawFiles?.();

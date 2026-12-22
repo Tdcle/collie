@@ -36,7 +36,7 @@ func TestEngineUncertainClaim(t *testing.T) {
 	if err := json.Unmarshal(call("open", spec, 200), &ref); err != nil || ref.Epoch != 1 {
 		t.Fatal(ref, err)
 	}
-	send := SendSpec{ref, "hello"}
+	send := SendSpec{SessionRef: ref, Text: "hello"}
 	exec("CREATE TRIGGER lose_ack BEFORE UPDATE ON engine_ops WHEN NEW.status=200 BEGIN SELECT raise(ABORT,'disk full'); END")
 	call("send", send, 503)
 	exec("DROP TRIGGER lose_ack")
@@ -56,7 +56,7 @@ func TestEngineUncertainClaim(t *testing.T) {
 			t.Fatal(age, n, err)
 		}
 	}
-	call("send", SendSpec{ref, "changed"}, 409)
+	call("send", SendSpec{SessionRef: ref, Text: "changed"}, 409)
 	// Even when the old handle still exists, a different native ID or boot invalidates it.
 	exec("UPDATE engine_ops SET session_ref=json_set(session_ref,'$.threadId','other') WHERE op_id='open'")
 	call("open", spec, 410)

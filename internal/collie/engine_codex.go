@@ -261,8 +261,20 @@ func (d *CodexAppServerDriver) Send(ctx context.Context, s SendSpec) (TurnRef, e
 			ID string `json:"id"`
 		} `json:"turn"`
 	}
-	params := map[string]any{"threadId": s.ThreadID, "input": []map[string]any{{"type": "text", "text": s.Text, "text_elements": []any{}}}}
+	input := s.appendImages([]map[string]any{{"type": "text", "text": s.Text, "text_elements": []any{}}}, false)
+	params := map[string]any{"threadId": s.ThreadID, "input": input}
 	err := d.callWithWatchdog(ctx, d.rpc, "turn/start", params, &result)
+	// Older servers may reject localImage. Only retry an explicit pre-start rejection.
+	var rejected *engineRPCError
+	if len(input) > 1 && errors.As(err, &rejected) && rejected.Code == -32602 {
+		d.mu.Lock()
+		retry := d.turn == t && !t.started && !d.closing && !t.interruptWanted
+		d.mu.Unlock()
+		if retry {
+			params["input"] = input[:1]
+			err = d.callWithWatchdog(ctx, d.rpc, "turn/start", params, &result)
+		}
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if err == nil && (result.Turn.ID == "" || t.id != "" && t.id != result.Turn.ID) {

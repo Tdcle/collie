@@ -25,6 +25,7 @@ type AgyAcpDriver struct {
 	text             strings.Builder
 	itemID           string
 	sessionCorrupted bool
+	promptImages     bool
 }
 
 func NewAgyAcpDriver(executable string) *AgyAcpDriver {
@@ -262,6 +263,7 @@ func (d *AgyAcpDriver) Open(ctx context.Context, s OpenSpec) (SessionRef, error)
 		ProtocolVersion   json.RawMessage `json:"protocolVersion"`
 		AgentInfo         struct{ Version string }
 		AgentCapabilities struct {
+			PromptCapabilities  struct{ Image bool }
 			LoadSession         bool
 			LegacyLoad          bool                             `json:"load_session"`
 			LegacySessions      struct{ Resume, Load *struct{} } `json:"session_capabilities"`
@@ -277,6 +279,9 @@ func (d *AgyAcpDriver) Open(ctx context.Context, s OpenSpec) (SessionRef, error)
 	if err != nil {
 		return d.opened(s, "", RunInfo{}, fmt.Errorf("agy acp --stdio initialize (ACP v1): %w", err))
 	}
+	d.mu.Lock()
+	d.promptImages = init.AgentCapabilities.PromptCapabilities.Image
+	d.mu.Unlock()
 	method := "session/new"
 	p := map[string]any{"cwd": cwd, "mcpServers": []any{}}
 	if s.ThreadID != "" {
@@ -339,12 +344,16 @@ func (d *AgyAcpDriver) Open(ctx context.Context, s OpenSpec) (SessionRef, error)
 
 func (d *AgyAcpDriver) Send(ctx context.Context, s SendSpec) (TurnRef, error) {
 	d.mu.Lock()
-	corrupted := d.sessionCorrupted
+	corrupted, images := d.sessionCorrupted, d.promptImages
 	d.mu.Unlock()
 	if corrupted {
 		return TurnRef{}, errors.New("ACP session corrupted; cannot resume")
 	}
-	params := map[string]any{"sessionId": s.ThreadID, "prompt": []map[string]string{{"type": "text", "text": s.Text}}}
+	prompt := []map[string]any{{"type": "text", "text": s.Text}}
+	if images {
+		prompt = s.appendImages(prompt, true)
+	}
+	params := map[string]any{"sessionId": s.ThreadID, "prompt": prompt}
 	return d.sendPrompt(ctx, s, "session/prompt", params, func() { d.text.Reset(); d.itemID = "" }, d.finishPrompt)
 }
 func (d *AgyAcpDriver) finishPrompt(reply rpcReply) {

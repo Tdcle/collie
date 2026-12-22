@@ -1841,7 +1841,7 @@
       saveLastModel(f.router_kind.value, f.router_machine.value, rModel, rEffort);
       const shouldRestart = !!(sup.router?.alive || sup.router?.status === "failed");
       const res = await api("/api/super/settings", { body: { settings: next, restart: shouldRestart } });
-      sup.router = { ...sup.router, kind: next.router_kind, machine: next.router_machine || sup.router?.machine || "", model: next.router_model, effort: next.router_effort, pending: false };
+      sup.router = { ...sup.router, kind: next.router_kind, machine: next.router_machine, model: next.router_model, effort: next.router_effort, pending: false };
       quotaUI.syncTarget();
       $("#router-model")._key = "";
       renderSuper();
@@ -1861,22 +1861,9 @@
   let overrideOpen = false, target = null, targetDefault = null;
   let chipSeq = 0;
 
-  function resolveSuperUploadMachine(draftText = "") {
-    if (overrideOpen && target?.machine) {
-      return target.machine === "local" ? "" : target.machine;
-    }
-    const low = String(draftText || "").trim().toLowerCase();
-    if (low) {
-      const hit = (state.projects || []).find((p) => {
-        const nm = String(p.name || "").trim();
-        if (!nm || nm === "主目录" || nm.length < 2) return false;
-        if (!low.includes(nm.toLowerCase())) return false;
-        const mObj = (state.machines || []).find((m) => m.id === (p.machine || ""));
-        return !p.machine || mObj?.online;
-      });
-      if (hit) return hit.machine || "";
-    }
-    return sup.router?.machine || targetDefault?.machine || preferredWorkMachine("") || "";
+  function resolveSuperUploadMachine() {
+    const m = sup.router?.machine || "";
+    return m === "hub" || m === "local" ? "" : m;
   }
 
   async function renderTarget(fresh) {
@@ -2764,5 +2751,5 @@
     }
     await receipt;
     if (storageWarned && draftUntouched(draft) && !pendingSays.some((m) => !m.id)) saveSuperDraft();
-  }, (draftText) => resolveSuperUploadMachine(draftText));
+  }, resolveSuperUploadMachine);
 

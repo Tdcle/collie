@@ -4365,6 +4365,8 @@ await runCodeBlockFoldTests();
 // 16. Role models multi-machine union + __custom input, and main-chat file_machine + inferMachineByPath + .needs-machine fallback.
 async function runRoleUnionAndImageMachineTests() {
   const probedUrls = [];
+  const uploadUrls = [];
+  const hubPath = "/root/.collie/uploads/20261222/abc123-shot.png";
   const fileUrls = [];
   const sayBodies = [];
   let promptReply = "custom-model-x";
@@ -4426,7 +4428,8 @@ async function runRoleUnionAndImageMachineTests() {
       },
       children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 0, clientHeight: 600, offsetWidth: 260,
       selectedOptions: [],
-      addEventListener() {}, removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+      addEventListener(type, fn) { if (type === "drop") this.drop = fn; },
+      removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
       setAttribute(k, v) { attrs[k] = String(v); },
       getAttribute(k) { return attrs[k]; },
       removeAttribute(k) { delete attrs[k]; },
@@ -4477,6 +4480,10 @@ async function runRoleUnionAndImageMachineTests() {
     },
     fetch: async (u, opts = {}) => {
       const urlStr = String(u);
+      if (urlStr.includes("/api/uploads")) {
+        uploadUrls.push(urlStr);
+        return { ok: true, json: async () => ({ path: hubPath }) };
+      }
       if (urlStr.includes("/api/models")) {
         probedUrls.push(urlStr);
         const q = new URL(urlStr, "https://hub.example").searchParams;
@@ -4525,7 +4532,7 @@ async function runRoleUnionAndImageMachineTests() {
   ctx.URL = Object.assign(URL, { createObjectURL: () => "blob:mock-thumb", revokeObjectURL() {} });
   const instrumented = withFixture(
     appJS,
-    "state, fillRoleModels, roleAutoProbeTargets, mergeRoleModelInfos, resolveUploadedFileMachine, inferMachineByPath, resolveFileMachine, artifactsIn, fileMeta, loadThumb, sendSuper, pendingSays"
+    "state, fillRoleModels, roleAutoProbeTargets, mergeRoleModelInfos, resolveUploadedFileMachine, inferMachineByPath, resolveFileMachine, artifactsIn, fileMeta, loadThumb, openImageModal, sendSuper, pendingSays, resolveSuperUploadMachine, setRouter(m) { sup.router = { machine: m }; }, setPane(id) { current = id; }, setDispatch() { targetDefault = target = { machine: 'wlc' }; overrideOpen = true; }"
   );
   vm.createContext(ctx);
   vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
@@ -4586,6 +4593,27 @@ async function runRoleUnionAndImageMachineTests() {
   assert.equal(sayBodies.length, 1);
   assert.equal(sayBodies[0].file_machine, "wlc", "Expected independent file_machine in /api/super/say body");
   assert.equal(sayBodies[0].machine, "", "file_machine must not populate dispatch override field machine");
+
+  fx.state.projects = [{ name: "DeskBox", machine: "wlc" }];
+  fx.setDispatch();
+  for (const m of ["", "local", "hub", undefined, "wlc"]) {
+    fx.setRouter(m);
+    assert.equal(fx.resolveSuperUploadMachine("DeskBox"), m === "wlc" ? "wlc" : "");
+  }
+  const drop = { preventDefault() {}, dataTransfer: { files: [{ name: "shot.png", type: "image/png", size: 4 }] } };
+  fx.setRouter("");
+  getEl("#super-input").value = "DeskBox";
+  getEl("#super-composer").drop(drop);
+  fx.setRouter("wlc");
+  await getEl("#super-composer")._submit();
+  assert.equal(uploadUrls.length, 1, "Main chat must not re-upload at submit");
+  assert(!uploadUrls[0].includes("machine="));
+  assert.equal(sayBodies.at(-1).file_machine, "hub");
+  assert(sayBodies.at(-1).text.endsWith("附件：\n" + hubPath));
+  fx.setRouter("hub");
+  fx.setPane("pane@wlc");
+  getEl("#composer").drop(drop);
+  assert(uploadUrls.at(-1).includes("machine=wlc"), "Sidebar upload follows the pane");
 
   // D. inferMachineByPath deterministic rules (m.home prefix, Windows drive, Windows ~\ tilde, POSIX) & boundary checks
   assert.equal(fx.inferMachineByPath("C:\\Users\\26422\\.collie\\uploads\\20261216\\c25c67-图片.png"), "wlc");
@@ -4651,6 +4679,22 @@ async function runRoleUnionAndImageMachineTests() {
   assert(!winBtn.classList.contains("needs-machine"), "Inferred Win historical image must not show needs-machine");
   assert(fileUrls.some((u) => u.includes("machine=wlc") && u.includes("meta=1")), "Inferred Win historical image must fetch /api/file with machine=wlc");
   assert.equal(winImg.src, "blob:mock-thumb", "Inferred Win historical image must render thumbnail");
+
+  const hubBtn = makeEl("thumb-hub");
+  hubBtn.dataset.img = hubPath;
+  const hubScope = makeEl("hub-message");
+  hubScope.dataset.fileMachine = "";
+  const hubImg = { parentElement: hubBtn, isConnected: true, closest: s => s === "[data-file-machine]" ? hubScope : null };
+  fileUrls.length = 0;
+  await fx.loadThumb(hubImg);
+  assert.equal(hubImg.src, "blob:mock-thumb");
+  assert(fileUrls.length && fileUrls.every(u => !new URL(u, ctx.location.href).searchParams.get("machine")));
+  for (const [img, machine] of [[hubImg, ""], [winImg, "wlc"]]) {
+    fileUrls.length = 0;
+    await fx.openImageModal(img.parentElement.dataset.img, img);
+    assert.equal(getEl("#ilb-img").hidden, false);
+    assert(fileUrls.length && fileUrls.every(u => (new URL(u, ctx.location.href).searchParams.get("machine") || "") === machine));
+  }
 
   // fileMeta also corrects an explicit Hub fallback "" when path deterministically belongs to wlc
   fileUrls.length = 0;

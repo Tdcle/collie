@@ -77,7 +77,7 @@ func (sp *Super) chatReceipt(ctx context.Context, b chatRequest) (*chatReceipt, 
 	return c, nil
 }
 
-func (sp *Super) chatQuote(ctx context.Context, id string) *Quote {
+func (sp *Super) chatEntry(ctx context.Context, id string) *Entry {
 	if id == "" {
 		return nil
 	}
@@ -90,11 +90,17 @@ func (sp *Super) chatQuote(ctx context.Context, id string) *Quote {
 	sp.mu.Unlock()
 	if i < 0 {
 		var raw []byte
-		if sp.readDB().QueryRowContext(ctx, "SELECT data FROM entries WHERE id=?", id).Scan(&raw) != nil || json.Unmarshal(raw, &e) != nil {
+		db := sp.readDB()
+		if db == nil || db.QueryRowContext(ctx, "SELECT data FROM entries WHERE id=?", id).Scan(&raw) != nil || json.Unmarshal(raw, &e) != nil {
 			return nil
 		}
 	}
-	if e.Role != "collie" {
+	return &e
+}
+
+func (sp *Super) chatQuote(ctx context.Context, id string) *Quote {
+	e := sp.chatEntry(ctx, id)
+	if e == nil || e.Role != "collie" {
 		return nil
 	}
 	return &Quote{Entry: id, Who: "Collie", Text: clip(e.Text, 600)}

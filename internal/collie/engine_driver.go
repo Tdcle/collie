@@ -60,7 +60,8 @@ type TurnRef struct {
 
 type SendSpec struct {
 	SessionRef
-	Text string `json:"text"`
+	Text       string   `json:"text"`
+	ImagePaths []string `json:"imagePaths,omitempty"`
 }
 
 type AnswerSpec struct {

@@ -164,6 +164,15 @@ func mockEngine(mode string) error {
 			reply(m.ID, map[string]any{"thread": map[string]string{"id": thread}, "model": "mock-model", "reasoningEffort": "high", "serviceTier": "fast", "modelProvider": "mock"})
 		case "turn/start":
 			turns++
+			if mode == "images-rejected" && turns == 1 {
+				send(rpcFrame{ID: m.ID, Error: &engineRPCError{-32602, "unknown variant localImage"}})
+				continue
+			}
+			if mode == "images" || mode == "images-rejected" {
+				if err := os.WriteFile(filepath.Join(dir, "frame"), m.Params, 0600); err != nil {
+					return err
+				}
+			}
 			turn = "turn-" + strconv.Itoa(turns)
 			if mode == "questions" {
 				// The unknown server request deliberately collides with the
@@ -189,6 +198,8 @@ func mockEngine(mode string) error {
 			turnEvent("turn/started", "inProgress")
 			p := normalParams()
 			switch mode {
+			case "images", "images-rejected":
+				turnEvent("turn/completed", "completed")
 			case "completion-routing":
 				if turns == 1 {
 					notify("turn/completed", map[string]any{"threadId": thread, "turn": map[string]any{
@@ -395,7 +406,7 @@ func nextEngineEvent[T EngineEvent](t *testing.T, ctx context.Context, d EngineD
 
 func TestCodexNotificationVariants(t *testing.T) {
 	d, ctx, ref, _ := openMock(t, "notification-variants")
-	turn, err := d.Send(ctx, SendSpec{ref, "task"})
+	turn, err := d.Send(ctx, SendSpec{SessionRef: ref, Text: "task"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -409,7 +420,7 @@ func TestEngineCodexLifecycle(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			d, ctx, s, _ := openMock(t, mode)
 			for i := 1; i <= 3; i++ {
-				turn, err := d.Send(ctx, SendSpec{s, "hello"})
+				turn, err := d.Send(ctx, SendSpec{SessionRef: s, Text: "hello"})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -484,7 +495,7 @@ func TestEngineCodexServerInputs(t *testing.T) {
 		t.Fatal("accepted an approval the server did not offer")
 	}
 	d, ctx, s, _ := openMock(t, "questions")
-	turn, err := d.Send(ctx, SendSpec{s, "ask"})
+	turn, err := d.Send(ctx, SendSpec{SessionRef: s, Text: "ask"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -535,7 +546,7 @@ func TestEngineCodexServerInputs(t *testing.T) {
 
 func TestEngineCodexPendingInterrupt(t *testing.T) {
 	d, ctx, s, dir := openMock(t, "interrupt")
-	turn, err := d.Send(ctx, SendSpec{s, "wait"})
+	turn, err := d.Send(ctx, SendSpec{SessionRef: s, Text: "wait"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -560,7 +571,7 @@ func TestEngineCodexPendingInterrupt(t *testing.T) {
 func TestEngineInterruptBeforeTurnID(t *testing.T) {
 	d, ctx, s, dir := openMock(t, "interrupt-before-id")
 	sent := make(chan error, 1)
-	go func() { _, err := d.Send(ctx, SendSpec{s, "wait"}); sent <- err }()
+	go func() { _, err := d.Send(ctx, SendSpec{SessionRef: s, Text: "wait"}); sent <- err }()
 	if err := waitMockFile(dir, "starting"); err != nil {
 		t.Fatal(err)
 	}
@@ -587,7 +598,7 @@ func TestEngineShutdown(t *testing.T) {
 	for _, mode := range []string{"graceful", "tree", "overflow"} {
 		t.Run(mode, func(t *testing.T) {
 			d, ctx, s, dir := openMock(t, mode)
-			if _, err := d.Send(ctx, SendSpec{s, "run"}); err != nil {
+			if _, err := d.Send(ctx, SendSpec{SessionRef: s, Text: "run"}); err != nil {
 				t.Fatal(err)
 			}
 			switch mode {
@@ -680,7 +691,7 @@ func TestEngineManagerOwnershipAndReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	h, s := winner.h, winner.s
-	if _, err = h.Send(ctx, SendSpec{s, "first"}); err != nil {
+	if _, err = h.Send(ctx, SendSpec{SessionRef: s, Text: "first"}); err != nil {
 		t.Fatal(err)
 	}
 	if err = h.Close(ctx); err != nil {
@@ -703,7 +714,7 @@ func TestEngineManagerOwnershipAndReplay(t *testing.T) {
 	if err != nil || s2.Epoch <= s.Epoch || s2.HandleID == s.HandleID {
 		t.Fatal(s2, err)
 	}
-	if _, err = h2.Send(ctx, SendSpec{s, "stale"}); err == nil {
+	if _, err = h2.Send(ctx, SendSpec{SessionRef: s, Text: "stale"}); err == nil {
 		t.Fatal("old epoch accepted")
 	}
 	if err = m.Close(ctx); err != nil {

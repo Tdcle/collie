@@ -351,7 +351,8 @@ func (sp *Super) sendRouterEngine(ctx context.Context, text string, list []*Trig
 	}
 
 	var turn TurnRef
-	err := sp.s.engineCall(ctx, w, "send", opID, SendSpec{SessionRef: ref, Text: text}, &turn, nil)
+	spec := SendSpec{SessionRef: ref, Text: text, ImagePaths: sp.chatImagePaths(ctx, list, w.Machine)}
+	err := sp.s.engineCall(ctx, w, "send", opID, spec, &turn, nil)
 	var httpErr *engineHTTPError
 	rejected := errors.As(err, &httpErr) && httpErr.status >= 400 && httpErr.status < 500
 	if err != nil && isEngineSessionBusyErr(err) {

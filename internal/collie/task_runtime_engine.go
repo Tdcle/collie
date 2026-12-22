@@ -490,7 +490,7 @@ func (sp *Super) engineSend(ctx context.Context, w Worker, key, triggerID, text 
 		q.Set("receiptOnly", "1")
 	}
 	var turn TurnRef
-	if err := sp.s.engineCall(ctx, w, "send", key, SendSpec{w.engineRef(), text}, &turn, q); err != nil {
+	if err := sp.s.engineCall(ctx, w, "send", key, SendSpec{SessionRef: w.engineRef(), Text: text}, &turn, q); err != nil {
 		return err
 	}
 	if turn.SessionRef != w.engineRef() {

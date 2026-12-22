@@ -95,6 +95,9 @@ func mockACP(mode string) error {
 				version = 2
 			}
 			caps := map[string]any{"loadSession": true}
+			if mode == "acp-images" {
+				caps["promptCapabilities"] = map[string]bool{"image": true}
+			}
 			if mode != "acp-load" {
 				caps["sessionCapabilities"] = map[string]any{"resume": struct{}{}}
 			}
@@ -118,6 +121,13 @@ func mockACP(mode string) error {
 			config[p.ConfigID] = p.Value
 			reply(f.ID, map[string]any{"configOptions": options()})
 		case "session/prompt":
+			if mode == "acp-images" || mode == "acp-text" {
+				if err := os.WriteFile(filepath.Join(os.Getenv("COLLIE_TEST_ENGINE_DIR"), "frame"), f.Params, 0600); err != nil {
+					return err
+				}
+				reply(f.ID, map[string]string{"stopReason": "end_turn"})
+				continue
+			}
 			if p.SessionID != fixtureNativeThread || len(p.Prompt) != 1 || p.Prompt[0].Type != "text" {
 				return errors.New("wrong ACP prompt")
 			}
@@ -206,7 +216,7 @@ func TestACPUpdateContentVariants(t *testing.T) {
 		t.Fatal(err)
 	}
 	nextEngineEvent[Ready](t, ctx, d)
-	turn, err := d.Send(ctx, SendSpec{ref, "read file.go"})
+	turn, err := d.Send(ctx, SendSpec{SessionRef: ref, Text: "read file.go"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +316,7 @@ func TestPhaseBInputAndInterrupt(t *testing.T) {
 			}
 			nextEngineEvent[Ready](t, ctx, d)
 			for i := 1; i <= 3; i++ {
-				turn, err := d.Send(ctx, SendSpec{s, "task"})
+				turn, err := d.Send(ctx, SendSpec{SessionRef: s, Text: "task"})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -375,7 +385,7 @@ func TestPhaseBProcessCrash(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err = d.Send(ctx, SendSpec{s, "task"}); err != nil {
+			if _, err = d.Send(ctx, SendSpec{SessionRef: s, Text: "task"}); err != nil {
 				t.Fatal(err)
 			}
 			var fault bool
@@ -437,7 +447,7 @@ func TestACPForm(t *testing.T) {
 		t.Fatal(err)
 	}
 	nextEngineEvent[Ready](t, ctx, d)
-	if _, err = d.Send(ctx, SendSpec{ref, "work"}); err != nil {
+	if _, err = d.Send(ctx, SendSpec{SessionRef: ref, Text: "work"}); err != nil {
 		t.Fatal(err)
 	}
 	nextEngineEvent[ToolActivity](t, ctx, d)
