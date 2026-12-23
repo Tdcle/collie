@@ -215,7 +215,7 @@ function runScenario(authed, initHash = "#/collie?quotas=1") {
             up_front: 1420,
             messages_size: 430,
             breakdown: { instructions: 920, index: 500, tasks: 0, messages: 430 },
-            budget: 10240,
+            budget: 13 * 1024,
             dream_at: "04:00",
             dreaming: false,
             last_dream: now,
@@ -442,6 +442,7 @@ if (/\.item\.active\s*>\s*\.dot[^{]*\{[^}]*opacity:\s*0/.test(cssText)) {
 const memView = runScenario(true, "#/memory");
 await new Promise((r) => setTimeout(r, 50));
 const memHTML = memView.getEl("#panel-body").innerHTML;
+assert(memHTML.includes("建议上限 13.0 KB") && memHTML.includes("任务索引") && !memHTML.includes("零 Token 消耗"), "Memory panel must use the API budget and distinguish the task digest");
 if (!memHTML.includes("<p>Recent replies</p><ul><li>11-24 17:10 [chat:main] 已修复 main！ [代码块]</li><li>11-24 17:11 [chat:main] &lt;保留&gt; 日报</li></ul>")) {
   throw new Error("Expected independent, escaped plain-text replies in the legacy snapshot");
 }
@@ -2145,6 +2146,8 @@ await runMobileFullscreenScaleTests();
     const display = pct == null ? "—" : pct.toFixed(1) + "%";
     assert(view.includes(`<span>首包预算占比 P95</span><b class="is-${status}">${display}</b>`), `First-packet budget P95 at ${pct}%`);
   }
+  const memoryView = evalView.fixture.evalHTML({ charts: { memory: { upfront_budget: 13312, upfront_bytes: 13313 } } });
+  assert(memoryView.includes('公共常驻记忆（建议上限 13.0 KB）</span><b class="is-err">'), "Monitor must use the API budget");
   const evalHTML24 = evalView.getEl("#panel-body").innerHTML;
   assert(evalHTML24.includes("eval-overall is-warn") && evalHTML24.includes("<span>告警</span>"), "Expected overall health badge 告警 for warn status");
   assert(evalHTML24.includes("调度闭环健康") && evalHTML24.includes("底层运行水位"), "Expected active sections in #/eval");

@@ -45,6 +45,7 @@ type Super struct {
 	quietProjectTurns     map[string]int
 	spawnMu               sync.Mutex
 	requestMu             sync.Mutex
+	messagesMu            sync.Mutex // serialize snapshot capture and publication
 	chatMu                sync.Mutex // serialize receipt lookup through durable publication
 	snapshotRev           atomic.Uint64
 	offlineWakeMu         sync.Mutex
@@ -1357,8 +1358,13 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 
 	var b strings.Builder
 	if target == routerName {
+		_, machine := split(pane)
+		var messages string
+		if fresh || machine != "" {
+			messages = sp.writeMessages()
+		}
 		if fresh {
-			b.WriteString(sp.sessionStart())
+			b.WriteString(sp.sessionStart(messages))
 			b.WriteString("\n")
 		}
 		b.WriteString(formatRouterEventHeader(len(list), meter))
@@ -1383,9 +1389,8 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 			b.WriteString(indent(text, "  "))
 			b.WriteString("\n")
 		}
-		if _, m := split(pane); m != "" {
-			sp.writeMessages()
-			_, _ = sp.pushRouterToNode(ctx, m)
+		if machine != "" {
+			_, _ = sp.pushRouterToNode(ctx, machine)
 		}
 		b.WriteString("\nReply via `collie reply` (`--interim` for 1–2 sentence progress acks; keep replies concise, lead with the takeaway).")
 	} else {

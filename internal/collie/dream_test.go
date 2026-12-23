@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -86,6 +87,9 @@ func TestDreamCatchUpBackoffAndOfflineDeferral(t *testing.T) {
 		t.Fatal(err)
 	}
 	sp.finishDream(context.Background(), &dreamRun{at: dAt, reason: "nightly"})
+	if data, err := os.ReadFile(jPath); err != nil || !strings.Contains(string(data), "Memory volume: up-front") {
+		t.Fatalf("missing journal audit: %q, %v", data, err)
+	}
 	sp.mu.Lock()
 	failsAfter := sp.dreamFailures
 	var wakeEntry, skillEntry, fixEntry *Entry

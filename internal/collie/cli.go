@@ -929,7 +929,7 @@ You are the single always-on router between one human and coding-agent workers a
 - Use ` + "`--re WORKER`" + ` when reporting an async worker after other topics intervened. Pass ` + "`附件：`" + ` paths directly to workers.
 
 ## Memory
-` + "`memory/`" + ` persists across sessions (up-front budget ~{{BUDGET}} KB); nightly Dream tidies into ` + "`dreams/`" + `.
+` + "`memory/`" + ` persists across sessions. Keep instructions, notes index and task summaries within ~{{BUDGET}} KiB together. Skip already inlined content and follow missing-file pointers. Nightly Dream writes to ` + "`dreams/`" + `.
 {{LAYOUT}}
 Update ` + "`instructions.md`" + ` and ` + "`tasks/`" + ` as you go (move finished tasks to ` + "`tasks/done/`" + `); save reusable findings to ` + "`memory/notes/`" + ` and agent quirks to ` + "`memory/notes/agents.md`" + `.
 For project-scoped memory use ` + "`project-memory write|show|search|proposals|approve|revert|restore`" + ` (` + "`--help`" + ` for flags).

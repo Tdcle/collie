@@ -826,7 +826,7 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 		}
 		prompt := strings.ReplaceAll(dreamPrompt, "{{DATE}}", journalName(at))
 		prompt = strings.ReplaceAll(prompt, "{{BIN}}", shellBin(sp.routerBinOn(targetMachine)))
-		prompt = strings.ReplaceAll(prompt, "{{BUDGET}}", fmt.Sprint(upFrontBudget>>10))
+		prompt = strings.NewReplacer("{{BUDGET}}", fmt.Sprint(upFrontBudget>>10), "{{TASK_KIB}}", fmt.Sprint(taskFileBudget>>10), "{{NOTE_KIB}}", fmt.Sprint(noteFileBudget>>10)).Replace(prompt)
 		migrate := ""
 		if sp.legacyMemory() {
 			migrate = "\nFirst: " + migrateNote + "\n"
@@ -1051,6 +1051,13 @@ func (sp *Super) finishDream(ctx context.Context, d *dreamRun) {
 	restoredFiles := guardDreamMemoryLoss(filepath.Join(sp.routerDir(), "memory"), memBefore)
 	journal := filepath.Join(sp.routerDir(), "dreams", journalName(d.at)+".md")
 	summary := dreamSummary(journal)
+	audit := sp.dreamMemoryAudit()
+	log.Printf("dream: %s", audit)
+	if summary != "" {
+		if err := appendDreamAudit(journal, audit); err != nil {
+			log.Printf("dream: append audit: %v", err)
+		}
+	}
 	if len(restoredFiles) > 0 && summary != "" {
 		summary += fmt.Sprintf("（防丢失守卫已回滚异常截断的记忆文件：%s）", strings.Join(restoredFiles, ", "))
 	}
@@ -1119,6 +1126,43 @@ func (sp *Super) finishDream(ctx context.Context, d *dreamRun) {
 	}
 	sp.mu.Unlock()
 	sp.ensureRouter(ctx)
+}
+
+// Audit after the loss guard, so the journal reflects what the next session sees.
+func (sp *Super) dreamMemoryAudit() string {
+	m := sp.publicMemory()
+	var b strings.Builder
+	fmt.Fprintf(&b, "Memory volume: up-front %d/%d bytes, messages %d bytes, %d open tasks", m.size(), upFrontBudget, sp.messagesSize(), m.open)
+	if m.size() > upFrontBudget {
+		b.WriteString(" (over budget)")
+	}
+	for _, group := range []struct {
+		dir   string
+		limit int64
+	}{{"tasks", taskFileBudget}, {"notes", noteFileBudget}} {
+		entries, _ := os.ReadDir(filepath.Join(sp.memDir(), group.dir))
+		for _, e := range entries {
+			if !e.Type().IsRegular() || !strings.HasSuffix(e.Name(), ".md") || group.dir == "notes" && e.Name() == "index.md" {
+				continue
+			}
+			if info, err := e.Info(); err == nil && info.Size() > group.limit {
+				fmt.Fprintf(&b, ", oversized %q %d/%d bytes", group.dir+"/"+e.Name(), info.Size(), group.limit)
+			}
+		}
+	}
+	return b.String()
+}
+
+func appendDreamAudit(path, audit string) error {
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(f, "\n\n- %s\n", audit)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	return err
 }
 
 // dreamSummary is the journal's first line of prose.
@@ -1242,7 +1286,7 @@ func (sp *Super) writeDreamInput(ctx context.Context) error {
 		for _, m := range msgs {
 			switch m.Kind {
 			case "user":
-				fmt.Fprintf(&p, "IN: %s\n\n", clip(m.Text, 1500))
+				fmt.Fprintf(&p, "IN: %s\n\n", clip(stripInlineMemory(m.Text), 1500))
 			case "assistant":
 				fmt.Fprintf(&p, "COLLIE: %s\n\n", clip(m.Text, 1500))
 			case "tool":
@@ -1286,9 +1330,9 @@ const dreamPrompt = `[collie] Dream. You are Collie's memory keeper, running whi
 - dreams/: earlier dream journals, if any.
 Run ` + "`{{BIN}} list`" + ` to see which agents and active timers are actually still around.
 {{MIGRATE}}
-Tidy global memory only. The Hub handles memory/projects/ from committed revisions. Leave its projections and proposals alone. Every session reads the up-front files Collie writes (instructions.md, notes/index.md, open tasks; messages.md is written by the hub and counted separately) before anything else, so each line there has to earn its place: keep them under ~{{BUDGET}} KB together, and smaller is better.
+Tidy global memory only. The Hub handles memory/projects/ from committed revisions. Leave its projections and proposals alone. Fresh sessions receive inline instructions.md, notes/index.md and dynamic task summaries. Keep these under ~{{BUDGET}} KiB together. Never write a task index. Hub manages messages.md separately. Slim open tasks over {{TASK_KIB}} KiB to goal, status, blockers, acceptance, next step and pointers. Split topic notes over {{NOTE_KIB}} KiB and keep their history reachable. Preserve work awaiting sign-off.
 Write saved skills, notes, tasks, and rules in positive, self-contained form so fresh sessions can execute them standalone.
-1. Replace stale entries: tasks that are finished, abandoned or whose agents are gone go to tasks/done/ with a last line on how they ended; facts the logs show have changed get fixed.
+1. Replace stale entries: tasks with clear evidence of completion or abandonment go to tasks/done/ with a last line on how they ended; facts the logs show have changed get fixed.
 2. Rewrite instructions.md line by line. Each line is one rule or preference, at most about 80 Chinese characters: what to do, not why, not the incidents behind it, not the steps. Move the steps, examples, dates and history into the note the line points to ("见 notes/x.md"). Recurring automation that already has an active timer and its workflow in notes/ can be removed directly from instructions.md (exempt from rule 6): its schedule lives in the timer and its how-to in its note, not duplicated here. Merge lines that say the same thing.
 3. Look for patterns that only show across sessions: requests the human repeats, corrections they keep making, preferences they never stated outright, mistakes Collie made more than once. Write the ones that should change how Collie behaves into instructions.md (or a note), marked "(inferred)", in the same short form. Each is backed by the logs and seen more than once.
 4. Finished work that taught something reusable (where data lives, the command or query that worked, a pitfall, where results are) belongs in notes/, filed by topic so the next similar job finds it; read the task files and the logs for it. Add what Collie missed; skip one-off details. Pointers (paths, thread ids, URLs), not copies; merge duplicates. Each note gets one line in notes/index.md. What the logs show about agents (which agent or model worked or failed on which computer, and at what) goes into notes/agents.md. Dated facts that are old enough to have changed: check them (` + "`{{BIN}} list`" + `, the files) and fix or drop them.

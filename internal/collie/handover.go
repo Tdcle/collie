@@ -16,14 +16,12 @@ import (
 // starts it again in a fresh session that begins by reading it. The
 // old session stays readable under "最近结束".
 
-// What a session reads up front from memory/. upFrontBudget covers the files
-// Collie writes (instructions, notes/index.md, open tasks) and is the number
-// every prompt names; memoryBudget adds messages.md, which the hub writes, for
-// the memory page.
+// Maintenance thresholds are independent of prompt transport limits.
 const (
-	upFrontBudget = 6 << 10
-	memoryBudget  = upFrontBudget + 2<<10
-	hardRotatePct = 78
+	upFrontBudget  = 12 << 10
+	taskFileBudget = 4 << 10
+	noteFileBudget = 16 << 10
+	hardRotatePct  = 78
 )
 
 type handover struct {
@@ -220,7 +218,7 @@ func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, q
 - instructions.md: every standing instruction or preference the human gave; merge duplicates.
 - tasks/: one file per piece of open work, saying where it stands and the next step. Move finished ones to tasks/done/.
 - notes/: what you learned that will matter later; keep notes/index.md in step.
-Keep the up-front files (instructions, notes/index.md, open tasks) under ~%d KB together.%s
+Keep instructions, notes/index.md and the Hub-generated in-memory task summaries under ~%d KiB together. Do not write an index in tasks/ or edit messages.md. The next session receives inline memory.%s
 This turn is for the files alone: edit them, then stop. Your next session handles the human and the workers.`, u.Pct(), upFrontBudget/1024, func() string {
 		if sp.legacyMemory() {
 			return "\n" + migrateNote

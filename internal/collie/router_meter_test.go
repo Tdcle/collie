@@ -313,6 +313,10 @@ func TestDeliverBoundRouterMeterEndToEnd(t *testing.T) {
 
 	// Turn 1 (fresh): static sessionStart() stays intact at the top, followed by
 	// dynamic header without stale ctx and with turn 1.
+	sp.ensureMemory()
+	sp.mu.Lock()
+	sp.st.Entries = append(sp.st.Entries, &Entry{Role: "collie", Thread: mainThread, Text: "latest snapshot"})
+	sp.mu.Unlock()
 	t1 := sp.Ingest("chat", mainThread, "you", "hello fresh", "", "", "")
 	sp.deliverBound(ctx, routerName, pane, []*Trigger{t1}, nil)
 
@@ -347,7 +351,10 @@ func TestDeliverBoundRouterMeterEndToEnd(t *testing.T) {
 	}
 
 	// Verify static prefix untouched on turn 1, meter only on dynamic header line.
-	staticPrefix := sp.sessionStart() + "\n"
+	if !strings.Contains(sent[0], "latest snapshot") || strings.Contains(sent[1]+sent[2], inlineStart) {
+		t.Fatal("fresh snapshot missing or repeated")
+	}
+	staticPrefix := sp.sessionStart(sp.writeMessages()) + "\n"
 	if !strings.HasPrefix(sent[0], staticPrefix) {
 		t.Fatalf("turn 1 must preserve static sessionStart prefix verbatim:\ngot:\n%s", sent[0])
 	}

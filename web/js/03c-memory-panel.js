@@ -17,15 +17,16 @@
     const skills = (r.skills || []).map((s) => memResolvedSkill(s));
     const dreams = (r.dreams || []).map((d) => memResolvedFile(d, "dream"));
     const by = (f) => files.filter(f);
-    const upFront = typeof r.up_front === "number" ? r.up_front : (r.loaded || 0);
+    const upFront = Number(r.up_front) || 0;
     const msgSize = typeof r.messages_size === "number" ? r.messages_size : Math.max(0, (r.loaded || 0) - (upFront || 0));
-    const budget = Math.max(1, r.budget || 10240);
-    const over = upFront > budget;
+    const budget = Number(r.budget) || 0;
+    const over = budget > 0 && upFront > budget;
+    const limitLabel = budget ? kb(budget) : "—";
     const bd = r.breakdown || {};
     const insB = bd.instructions ?? (files.find((f) => f.name === "instructions.md")?.size || 0);
     const idxB = bd.index ?? (files.find((f) => f.name === "notes/index.md")?.size || 0);
-    const tskB = bd.tasks ?? files.filter((f) => /^tasks\/[^/]+\.md$/.test(f.name)).reduce((s, f) => s + (f.size || 0), 0);
-    const segPct = (b) => Math.min(100, Math.max(b > 0 ? 1.5 : 0, (b / budget) * 100)).toFixed(1);
+    const tskB = bd.tasks || 0;
+    const segPct = (b) => budget ? Math.min(100, Math.max(b > 0 ? 1.5 : 0, (b / budget) * 100)).toFixed(1) : "0";
 
     const ins = by((f) => f.name === "instructions.md");
     const tasks = by((f) => /^tasks\/[^/]+\.md$/.test(f.name));
@@ -146,23 +147,25 @@
     const overviewHTML = `<div class="mem-bento">
       <div class="mem-stat-card">
         <div class="mem-stat-top">
-          <span class="mem-stat-label"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M7 15h4M7 10h10"/></svg>新会话启动预载预算</span>
+          <span class="mem-stat-label"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M7 15h4M7 10h10"/></svg>公共常驻记忆</span>
           <span class="badge ${over ? "candidate" : "ok"}">${over ? "超出建议值 · 建议做梦精简" : "精简健康"}</span>
         </div>
         <div class="mem-meter-row">
-          <span>${kb(upFront)} <small>/ 建议上限 ${kb(budget)}</small></span>
+          <span>${kb(upFront)} <small>/ 建议上限 ${limitLabel}</small></span>
           <small class="mono" title="所有记忆与自建 Skill 均以 Hub 为权威主本">${esc(tilde(r.dir))}（Hub 主本）</small>
         </div>
         <div class="mem-meter seg ${over ? "warn" : ""}">
           <i class="seg-ins" style="width:${segPct(insB)}%" title="长期指令 ${kb(insB)}"></i>
           <i class="seg-idx" style="width:${segPct(idxB)}%" title="笔记目录索引 ${kb(idxB)}"></i>
-          <i class="seg-tsk" style="width:${segPct(tskB)}%" title="在途任务 ${kb(tskB)}"></i>
+          <i class="seg-tsk" style="width:${segPct(tskB)}%" title="动态任务索引 ${kb(tskB)}"></i>
+          ${bd.legacy ? `<i class="seg-idx" style="width:${segPct(bd.legacy)}%" title="旧版记忆 ${kb(bd.legacy)}"></i>` : ""}
         </div>
         <div class="mem-legend">
           <span><b class="lg-dot ins"></b>指令 ${kb(insB)}</span>
           <span><b class="lg-dot idx"></b>目录 ${kb(idxB)}</span>
-          <span><b class="lg-dot tsk"></b>在途 ${kb(tskB)}</span>
-          ${msgSize > 0 ? `<span class="lg-sep">·</span><span title="Hub 自动维护最近 10 条回复，独立于 10 KB 预算">另附最近回复 ${kb(msgSize)}</span>` : ""}
+          <span><b class="lg-dot tsk"></b>任务索引 ${kb(tskB)}</span>
+          ${bd.legacy ? `<span>旧版记忆 ${kb(bd.legacy)}</span>` : ""}
+          ${msgSize > 0 ? `<span class="lg-sep">·</span><span title="Hub 自动维护最近 10 条回复，不计入常驻预算">另附最近回复 ${kb(msgSize)}</span>` : ""}
         </div>
       </div>
       <div class="mem-stat-card">
@@ -236,7 +239,7 @@
             <text class="mf-cap" x="166" y="124" text-anchor="end">${esc(dreamTimeShort)}</text>
           </g>
 
-          <g class="mf-node" data-mf-title="Hub 网关自动快照（零 Token 消耗）" data-mf-tip="每当 Collie 发送正式回复，Hub Go 进程会自动把最近 10 条回复摘录覆写到 messages.md（不调用大模型），避免重启或换新会话后失忆重复汇报。">
+          <g class="mf-node" data-mf-title="Hub 自动生成快照（无需模型调用）" data-mf-tip="Hub 在新会话启动前将最近 10 条回复摘要写入 messages.md。生成快照无需模型调用，内联内容会占用模型上下文。">
             <rect class="mf-card" x="28" y="160" width="152" height="44" rx="11"/>
             <circle class="mf-dot sig" cx="46" cy="182" r="3.5"/>
             <text class="mf-title" x="58" y="186">网关快照</text>
@@ -244,7 +247,7 @@
           </g>
 
           <!-- Center Hub Tiers -->
-          <g class="mf-node" data-mf-title="第一层：核心预载（当前 ${kb(upFront)} / 上限 ${kb(budget)}）" data-mf-tip="每次 Collie 开启新会话开场必读的全部文件：长期指令 instructions.md (${kb(insB)}) + 笔记目录 notes/index.md (${kb(idxB)}，只读目录不读正文) + 在途任务 tasks/*.md (${kb(tskB)}) + 最近回复 messages.md (${kb(msgSize)}) + 各 Skill 一句话触发条件。">
+          <g class="mf-node" data-mf-title="第一层：公共常驻记忆（当前 ${kb(upFront)} / 上限 ${limitLabel}）" data-mf-tip="长期指令 instructions.md (${kb(insB)})、笔记目录 notes/index.md (${kb(idxB)})、动态任务索引 (${kb(tskB)}) 和尚未迁移的旧版记忆计入常驻预算。最近回复 (${kb(msgSize)}) 单独统计。">
             <rect class="mf-card tier1" x="268" y="44" width="408" height="48" rx="11"/>
             <circle class="mf-dot ok" cx="286" cy="68" r="3.8"/>
             <text class="mf-title" x="300" y="72">核心预载</text>
@@ -276,7 +279,7 @@
 
           <!-- Outbound Non-Crossing Curves (Hub -> Consumers) -->
           <path class="mf-wire-ok" d="M676,68 C714,68 718,70 754,70" marker-end="url(#mf-arr-ok)"/>
-          <text class="mf-edge ok" x="715" y="61" text-anchor="middle">必读</text>
+          <text class="mf-edge ok" x="715" y="61" text-anchor="middle">内联</text>
 
           <path class="mf-wire-dash" d="M676,118 C714,118 718,86 754,86" marker-end="url(#mf-arr-sig)"/>
           <text class="mf-edge sig" x="715" y="106" text-anchor="middle">按需</text>
@@ -285,7 +288,7 @@
           <text class="mf-edge sig" x="715" y="156" text-anchor="middle">同步</text>
 
           <!-- Right Column: 2 Runtime Targets -->
-          <g class="mf-node" data-mf-title="Collie 主脑新会话（Mac / Hub）" data-mf-tip="每次唤醒或上下文轮转重开时，先一次性注入「核心预载」（${kb(upFront)}）；对话中涉及具体项目或续派侧栏时，再按需 Read 对应经验笔记或展开中枢 Skill。">
+          <g class="mf-node" data-mf-title="Collie 主脑新会话" data-mf-tip="仅新建会话时按限额内联公共记忆和近期回复，超限文件通过路径补读。项目记忆按项目绑定单独注入。">
             <rect class="mf-card" x="758" y="48" width="154" height="58" rx="12"/>
             <text class="mf-title" x="776" y="73">Collie 主脑</text>
             <text class="mf-cap" x="776" y="92">开场预载 + 按需查</text>
@@ -341,7 +344,7 @@
         <div class="mem-sec">
           <div class="mem-sec-hd">
             <h4>进行中的跨轮任务</h4>
-            <span class="mem-load-pill must">每次新会话必读</span>
+            <span class="mem-load-pill must">首轮内联索引，正文按需读取</span>
             <span class="mem-src-pill">派活时自动建立 · 完结后归入 tasks/done/</span>
           </div>
           ${tasks.length
@@ -370,7 +373,7 @@
         ${msgs.length ? `<div class="mem-sec">
           <div class="mem-sec-hd">
             <h4>最近回复快照</h4>
-            <span class="mem-load-pill must">每次新会话必读（独立计费）</span>
+            <span class="mem-load-pill must">首轮优先内联最近完整条目</span>
             <span class="mem-src-pill">Hub 自动实时覆写最近 10 条正式回复，防止换会话重复汇报</span>
           </div>
           <div class="card">${msgs.map((f) => card(f, { edit: false, open: false, label: "messages.md", sub: "点击展开查看 Hub 最近自动记录的 10 条主对话回复摘录", customView: renderSnapshot })).join("")}</div>
@@ -446,7 +449,7 @@
       return `<div class="mem-sec first">
           <div class="mem-sec-hd">
             <h4>按需检索的专题经验笔记</h4>
-            <span class="mem-load-pill lazy">命中话题时才 Read · 不占 10 KB 启动预算</span>
+            <span class="mem-load-pill lazy">命中话题时才 Read · 不占常驻预算</span>
             <span class="grow"></span>
             ${!memCreatingNote ? `<button type="button" class="btn small" data-act="mem-new-note">+ 新建笔记</button>` : ""}
           </div>

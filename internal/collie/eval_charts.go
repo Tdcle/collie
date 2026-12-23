@@ -153,7 +153,7 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 		Trend:   []evalTrendBucket{},
 		Engines: []engineDelivery{},
 		Nodes:   []evalNodeHealth{},
-		Memory:  evalMemoryChart{UpfrontBudget: 6144, DreamDays: []evalDreamDay{}},
+		Memory:  evalMemoryChart{UpfrontBudget: upFrontBudget, DreamDays: []evalDreamDay{}},
 		Brain:   evalBrainChart{Quotas: []evalQuotaItem{}},
 	}
 	if s.activeSSE.Load() > 0 {
@@ -336,28 +336,11 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 
 	// Memory files, Dreams 7-day streak, Skills & Sync conflicts on Hub router dir.
 	if s.sup != nil && s.sup.dir != "" {
-		routerDir := filepath.Join(s.sup.dir, "router")
-		if _, err := os.Stat(filepath.Join(routerDir, "memory")); err != nil {
-			routerDir = s.sup.dir
-		}
-		memDir := filepath.Join(routerDir, "memory")
-		fileSize := func(p string) int64 {
-			if st, err := os.Stat(p); err == nil && !st.IsDir() {
-				return st.Size()
-			}
-			return 0
-		}
-		c.Memory.UpfrontBytes += fileSize(filepath.Join(memDir, "instructions.md"))
-		c.Memory.UpfrontBytes += fileSize(filepath.Join(memDir, "notes", "index.md"))
-		if ents, err := os.ReadDir(filepath.Join(memDir, "tasks")); err == nil {
-			for _, e := range ents {
-				if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
-					continue
-				}
-				c.Memory.OpenTasks++
-				c.Memory.UpfrontBytes += fileSize(filepath.Join(memDir, "tasks", e.Name()))
-			}
-		}
+		routerDir := s.sup.routerDir()
+		memDir := s.sup.memDir()
+		memory := s.sup.publicMemory()
+		c.Memory.UpfrontBytes = memory.size()
+		c.Memory.OpenTasks = memory.open
 		if ents, err := os.ReadDir(filepath.Join(memDir, "tasks", "done")); err == nil {
 			for _, e := range ents {
 				if !e.IsDir() && strings.HasSuffix(e.Name(), ".md") {

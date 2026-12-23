@@ -3,10 +3,10 @@ package collie
 import (
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 )
 
@@ -15,22 +15,15 @@ import (
 // what it recently said. Everything else is read on demand.
 
 const memoryLayout = `memory/
-  instructions.md   the human's standing instructions and preferences. Read every session.
-  notes/index.md    one line per note file saying what it holds. Read every session.
-  notes/<topic>.md  what you learned about people, projects, machines, recurring how-tos,
-                    and what finished work taught: where data lives, the command or query
-                    that worked, pitfalls, where results are. One file per project or
-                    data set (book-df.md, shop-api.md) by default; machines.md for
-                    computers; agents.md for which agent and model works where, what
-                    each is good at, how they fail; a how-to that spans projects gets
-                    its own. Facts that change (quotas, outages, how far a job has got)
-                    carry a date: "（截至 11-19）". Read when relevant; add a line to
-                    index.md for each new file.
-  tasks/<slug>.md   one file per piece of open work: goal, thread id, agents on it,
-                    what's done, what's left, next step. Read every session.
-  tasks/done/       finished or abandoned tasks, moved here with a last line on how they ended.
-  messages.md       what you recently told the human, kept up to date by the hub. Read
-                    every session, to build on what you already said.
+  instructions.md   standing instructions and preferences.
+  notes/index.md    one line per global note. Read topic files on demand.
+  notes/<topic>.md  shared machine facts, agent quirks and reusable how-tos. Date
+                    changing facts. Keep project decisions in project-memory.
+  tasks/<slug>.md   one file per open task: goal, thread, agents, status, blockers,
+                    pending acceptance and next step. Hub summarizes these at startup.
+                    Read details on demand. Do not create a task index.
+  tasks/done/       finished tasks with closing evidence.
+  messages.md       recent reply excerpts maintained by Hub.
 skills/
   <slug>/SKILL.md   reusable cross-computer skills built by Collie: stored canonically on the
                     hub and synced automatically to ~/.agents/skills, ~/.codex/skills, and
@@ -106,7 +99,9 @@ func snapshotExcerpt(text string) string {
 }
 
 // writeMessages records Collie's recent replies to the human.
-func (sp *Super) writeMessages() {
+func (sp *Super) writeMessages() string {
+	sp.messagesMu.Lock()
+	defer sp.messagesMu.Unlock()
 	sp.mu.Lock()
 	var lines []string
 	for i := len(sp.st.Entries) - 1; i >= 0 && len(lines) < recentMessages; i-- {
@@ -120,38 +115,13 @@ func (sp *Super) writeMessages() {
 		lines[i], lines[j] = lines[j], lines[i]
 	}
 	body := "# What Collie recently told the human (written by the hub, oldest first)\n\n" + strings.Join(lines, "\n") + "\n"
-	os.WriteFile(filepath.Join(sp.memDir(), "messages.md"), []byte(body), 0o600)
+	if err := os.WriteFile(filepath.Join(sp.memDir(), "messages.md"), []byte(body), 0o600); err != nil {
+		log.Printf("write messages snapshot: %v", err)
+	}
+	return body
 }
 
-// openTasks lists memory/tasks/*.md (not done/).
-func (sp *Super) openTasks() []string {
-	m, _ := filepath.Glob(filepath.Join(sp.memDir(), "tasks", "*.md"))
-	out := []string{}
-	for _, p := range m {
-		out = append(out, filepath.Base(p))
-	}
-	sort.Strings(out)
-	return out
-}
-
-// upFrontSize is what Collie writes and every session reads up front, in bytes:
-// instructions.md, notes/index.md, open tasks (and legacy memory.md until migrated).
-func (sp *Super) upFrontSize() int64 {
-	var n int64
-	add := func(p string) {
-		if fi, err := os.Stat(p); err == nil {
-			n += fi.Size()
-		}
-	}
-	dir := sp.memDir()
-	add(filepath.Join(dir, "instructions.md"))
-	add(filepath.Join(dir, "notes", "index.md"))
-	for _, t := range sp.openTasks() {
-		add(filepath.Join(dir, "tasks", t))
-	}
-	add(filepath.Join(sp.routerDir(), "memory.md")) // the old single file, until migrated
-	return n
-}
+func (sp *Super) upFrontSize() int64 { return sp.publicMemory().size() }
 
 // messagesSize is the size of memory/messages.md (written automatically by the hub).
 func (sp *Super) messagesSize() int64 {
@@ -161,7 +131,7 @@ func (sp *Super) messagesSize() int64 {
 	return 0
 }
 
-// loadedSize is everything a session reads up front (upFrontSize + messages.md), in bytes.
+// loadedSize includes the full snapshot, even when only its tail fits inline.
 func (sp *Super) loadedSize() int64 {
 	return sp.upFrontSize() + sp.messagesSize()
 }
@@ -191,19 +161,16 @@ func (sp *Super) routerMemoryBinding(list []*Trigger) (ProjectBinding, error) {
 }
 
 // sessionStart is the preamble of a fresh session's first prompt.
-func (sp *Super) sessionStart() string {
+func (sp *Super) sessionStart(messages string) string {
+	m := sp.publicMemory()
 	var b strings.Builder
-	b.WriteString("[collie] Session start. Read ROUTER.md, then memory/instructions.md, memory/notes/index.md, memory/messages.md")
-	if t := sp.openTasks(); len(t) > 0 {
-		fmt.Fprintf(&b, " and the open tasks in memory/tasks/ (%s)", strings.Join(t, ", "))
-	} else {
-		b.WriteString(" (memory/tasks/ is empty: no open work)")
-	}
-	b.WriteString(". Then handle the events below.\n")
+	b.WriteString("[collie] Session start. Read ROUTER.md unless already loaded. Use the Hub memory below without rereading it. Read task details on demand. Then handle the events below.\n")
+	b.WriteString(sp.inlineMemory(m, messages))
 	if sp.legacyMemory() {
-		b.WriteString("Also read memory.md. " + migrateNote + " Do that once these events are handled.\n")
-	} else if n := sp.upFrontSize(); n > upFrontBudget*2 {
-		fmt.Fprintf(&b, "The up-front files (instructions, notes/index.md, open tasks) are %d KB, a lot for every session: once these events are handled, bring them to ~%d KB (detail into notes/, finished work into tasks/done/).\n", n/1024, upFrontBudget/1024)
+		fmt.Fprintf(&b, "Also read memory.md. %s\n", migrateNote)
+	}
+	if n := m.size(); n > upFrontBudget {
+		fmt.Fprintf(&b, "Up-front memory is %d bytes. After handling events, trim to ~%d KiB (move detail to notes, archive finished tasks).\n", n, upFrontBudget>>10)
 	}
 	return b.String()
 }

@@ -95,20 +95,7 @@ func (s *Server) superMemory(w http.ResponseWriter, r *http.Request) {
 	meta := r.URL.Query().Get("meta") == "1"
 	sp := s.sup
 	dir := sp.routerDir()
-	memDir := sp.memDir()
-	fileSize := func(p string) int64 {
-		if fi, err := os.Stat(p); err == nil {
-			return fi.Size()
-		}
-		return 0
-	}
-	var tasksBytes int64
-	for _, t := range sp.openTasks() {
-		tasksBytes += fileSize(filepath.Join(memDir, "tasks", t))
-	}
-	insBytes := fileSize(filepath.Join(memDir, "instructions.md"))
-	idxBytes := fileSize(filepath.Join(memDir, "notes", "index.md"))
-	legBytes := fileSize(filepath.Join(dir, "memory.md"))
+	m := sp.publicMemory()
 	msgBytes := sp.messagesSize()
 
 	dreamAt := sp.settings().DreamAt
@@ -119,17 +106,17 @@ func (s *Server) superMemory(w http.ResponseWriter, r *http.Request) {
 		"dir":           s.tilde(dir),
 		"files":         sp.memFiles(meta),
 		"skills":        sp.panelSkills(meta),
-		"loaded":        sp.loadedSize(),
-		"up_front":      sp.upFrontSize(),
+		"loaded":        m.size() + msgBytes,
+		"up_front":      m.size(),
 		"messages_size": msgBytes,
 		"breakdown": map[string]int64{
-			"instructions": insBytes,
-			"index":        idxBytes,
-			"tasks":        tasksBytes,
+			"instructions": m.instructions,
+			"index":        m.index,
+			"tasks":        int64(len(m.tasks)),
 			"messages":     msgBytes,
-			"legacy":       legBytes,
+			"legacy":       m.legacy,
 		},
-		"budget":     memoryBudget,
+		"budget":     upFrontBudget,
 		"dreaming":   sp.dreaming(),
 		"dream_at":   dreamAt,
 		"next_dream": nil,

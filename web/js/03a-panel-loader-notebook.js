@@ -218,7 +218,7 @@
   function memTabBadges(r) {
     if (!r) return {};
     const files = r.files || [];
-    const upFront = typeof r.up_front === "number" ? r.up_front : (r.loaded || 0);
+    const upFront = Number(r.up_front) || 0;
     const notesN = files.filter((f) => f.name.startsWith("notes/") && f.name !== "notes/index.md").length;
     const skillsN = (r.skills || []).length;
     const archN = (r.dreams?.length || 0) + files.filter((f) => f.name.startsWith("tasks/done/") || f.name.startsWith("archive/")).length;

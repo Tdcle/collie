@@ -104,6 +104,11 @@ func TestRouterDocSizeAndSingleEntryPerKind(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read ROUTER.md: %v", err)
 	}
+	for _, want := range []string{"~12 KiB", "Skip already inlined", "Do not create a task index"} {
+		if !strings.Contains(string(raw), want) {
+			t.Fatalf("rendered router instructions missing %q", want)
+		}
+	}
 	if len(raw) > 8<<10 {
 		t.Fatalf("rendered ROUTER.md = %d bytes, want <= 8192 bytes", len(raw))
 	}

@@ -306,9 +306,10 @@
       // Zone 2A: Memory & Dream Health
       const mem = ch.memory || {};
       const upBytes = Number(mem.upfront_bytes) || 0;
-      const upBudget = Number(mem.upfront_budget) || 6144;
-      const upPct = Math.min(100, (upBytes / upBudget) * 100);
-      const upCls = upBytes > upBudget ? "is-err" : (upBytes > upBudget * 0.85 ? "is-warn" : "is-ok");
+      const upBudget = Number(mem.upfront_budget) || 0;
+      const upPct = upBudget ? Math.min(100, (upBytes / upBudget) * 100) : 0;
+      const upLimit = upBudget ? monFmtBytes(upBudget) : "—";
+      const upCls = !upBudget ? "is-nodata" : upBytes > upBudget ? "is-err" : (upBytes > upBudget * 0.85 ? "is-warn" : "is-ok");
       const budP95 = mem.budget_p95_pct != null ? Number(mem.budget_p95_pct) : null;
       const budCls = budP95 == null ? "is-nodata" : (budP95 > 100 ? "is-err" : "is-ok");
       const hitPct = mem.project_hit_pct != null ? Number(mem.project_hit_pct) : null;
@@ -326,8 +327,8 @@
       const memPanelHTML = `<section class="mon-panel">
         <header class="mon-panel-head"><h3>记忆系统与 Dream</h3><span class="mon-panel-sub">总计 ${monFmtBytes(mem.total_bytes || 0)} · ${mem.notes_count || 0} 篇笔记</span></header>
         <div class="mon-meters">
-          <div class="mon-meter-row" data-mon-tip-title="上电上下文水位" data-mon-tip-rows="当前体积|${monFmtBytes(upBytes)}|${upCls.replace("is-", "")};建议上限|${monFmtBytes(upBudget)}|;活跃任务|${mem.open_tasks || 0} 项|;已归档|${mem.done_tasks || 0} 项|">
-            <div class="mon-meter-head"><span>上电必读水位（6 KB 线）</span><b class="${upCls}">${monFmtBytes(upBytes)}</b></div>
+          <div class="mon-meter-row" data-mon-tip-title="公共常驻记忆" data-mon-tip-rows="当前体积|${monFmtBytes(upBytes)}|${upCls.replace("is-", "")};建议上限|${upLimit}|;活跃任务|${mem.open_tasks || 0} 项|;已归档|${mem.done_tasks || 0} 项|">
+            <div class="mon-meter-head"><span>公共常驻记忆（建议上限 ${upLimit}）</span><b class="${upCls}">${monFmtBytes(upBytes)}</b></div>
             <div class="mon-meter-track"><span class="mon-meter-fill ${upCls}" style="width:${upPct.toFixed(1)}%"></span></div>
           </div>
           <div class="mon-meter-row" data-mon-tip-title="首包预算占比 P95" data-mon-tip-rows="预算占比|${budP95 == null ? "—" : budP95.toFixed(1) + "%"}|${budCls.replace("is-", "")};正常|≤ 100%|;样本|含记忆来源的已确认首包|;项目命中|${hitPct == null ? "—" : hitPct.toFixed(1) + "%"}|ok;跨项目误注|${mem.cross_project_leaks || 0} 次|${(mem.cross_project_leaks || 0) > 0 ? "err" : "ok"}">
