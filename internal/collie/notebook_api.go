@@ -479,8 +479,9 @@ func (sp *Super) notebookFiles(ctx context.Context, machines map[string]Machine)
 	entries := map[string]notebookEntry{}
 	workers := map[string]Worker{}
 	sp.mu.Lock()
+	pending := sp.flushing
 	for _, e := range sp.st.Entries {
-		if e == nil || (!sp.dirtyFull && !sp.dirtyEntries[e.ID]) {
+		if e == nil || (!sp.dirtyFull && !sp.dirtyEntries[e.ID] && (pending == nil || !pending.full && !pending.entries[e.ID])) {
 			continue
 		}
 		snapshot := *e
@@ -491,7 +492,7 @@ func (sp *Super) notebookFiles(ctx context.Context, machines map[string]Machine)
 		entries[e.ID] = notebookEntry{Entry: snapshot}
 	}
 	for name, w := range sp.st.Workers {
-		if w == nil || (!sp.dirtyFull && !sp.dirtyWorkers[name]) {
+		if w == nil || (!sp.dirtyFull && !sp.dirtyWorkers[name] && (pending == nil || !pending.full && !pending.workers[name])) {
 			continue
 		}
 		workers[name] = Worker{Name: w.Name, Machine: w.Machine, AttemptID: w.AttemptID, CreatedAt: w.CreatedAt, ReportAt: w.ReportAt, Artifacts: append([]ReportArtifact(nil), w.Artifacts...)}

@@ -250,7 +250,7 @@ func (s *Server) selfUpdate(w http.ResponseWriter, r *http.Request) {
 		if release != nil {
 			s.sup.st.restart = nil
 			s.sup.markKVDirtyLocked("restart_deliveries")
-			clearErr := s.sup.saveLocked()
+			clearErr := s.sup.flushSerialLocked()
 			release()
 			if clearErr != nil {
 				log.Printf("clear abandoned restart checkpoint: %v", clearErr)

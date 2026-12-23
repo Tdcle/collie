@@ -126,7 +126,7 @@ func (s *Server) clearSessionArchivedOrDeleted(kind, machine, session string) {
 	}
 	sessionMetaStore.Unlock()
 	if changed && s.sup != nil {
-		s.sup.changed()
+		s.sup.wakeSubscribers()
 	}
 }
 
@@ -332,7 +332,7 @@ func (s *Server) pinSession(w http.ResponseWriter, r *http.Request) {
 	s.saveSessionMetaLocked()
 	sessionMetaStore.Unlock()
 	if s.sup != nil {
-		s.sup.changed()
+		s.sup.wakeSubscribers()
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "pinned": body.Pinned, "pinned_at": nowMS})
 }
@@ -379,7 +379,7 @@ func (s *Server) renameSession(w http.ResponseWriter, r *http.Request) {
 		history.Unlock()
 	}
 	if s.sup != nil {
-		s.sup.changed()
+		s.sup.wakeSubscribers()
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "title": title})
 }
@@ -429,7 +429,7 @@ func (s *Server) archiveSession(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	if s.sup != nil {
-		s.sup.changed()
+		s.sup.wakeSubscribers()
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "archived": body.Archived})
 }
@@ -479,7 +479,7 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
 		history.Unlock()
 	}
 	if s.sup != nil {
-		s.sup.changed()
+		s.sup.wakeSubscribers()
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }

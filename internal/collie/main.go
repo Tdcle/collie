@@ -107,11 +107,7 @@ func serve() {
 	if hn := srv.auths.HubName(); hn != "" {
 		srv.fleet.RenameMachine("hub", hn)
 	}
-	srv.fleet.onChange = func() {
-		sup.mu.Lock()
-		defer sup.mu.Unlock()
-		sup.changed()
-	}
+	srv.fleet.onChange = sup.wakeSubscribers
 	srv.pruneOrphanMachineState()
 	srv.backfillCollieWorkers()
 

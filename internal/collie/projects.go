@@ -569,7 +569,7 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	projectStore.Unlock()
 
 	if s.sup != nil {
-		s.sup.changed()
+		s.sup.wakeSubscribers()
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "project": created})
 }
@@ -647,7 +647,7 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request) {
 	projectStore.Unlock()
 
 	if s.sup != nil {
-		s.sup.changed()
+		s.sup.wakeSubscribers()
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "project": updated})
 }
@@ -709,7 +709,7 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	sessionMetaStore.Unlock()
 
 	if s.sup != nil {
-		s.sup.changed()
+		s.sup.wakeSubscribers()
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
@@ -728,7 +728,7 @@ func (s *Server) bindPaneProject(paneID, projectID string) {
 	s.saveSessionMetaLocked()
 	sessionMetaStore.Unlock()
 	if s.sup != nil {
-		s.sup.changed()
+		s.sup.wakeSubscribers()
 	}
 }
 
@@ -783,7 +783,7 @@ func (s *Server) assignSessionProject(w http.ResponseWriter, r *http.Request) {
 	s.saveSessionMetaLocked()
 	sessionMetaStore.Unlock()
 	if s.sup != nil {
-		s.sup.changed()
+		s.sup.wakeSubscribers()
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "project_id": pid})
 }
@@ -902,16 +902,19 @@ func (s *Server) purgeMachineData(machine string) {
 
 	// 5. Clear WorkerMachine references if they pointed to this machine.
 	if s.sup != nil {
+		s.sup.flushMu.Lock()
 		s.sup.mu.Lock()
 		settingsChanged := false
 		if s.sup.st.Settings.WorkerMachine == machine {
 			s.sup.st.Settings.WorkerMachine = ""
 			settingsChanged = true
+			s.sup.markKVDirtyLocked("settings")
 		}
 		if settingsChanged || projChanged || histChanged || metaChanged {
-			s.sup.changed()
+			s.sup.wakeSubscribersLocked()
 		}
 		s.sup.mu.Unlock()
+		s.sup.flushMu.Unlock()
 	}
 }
 

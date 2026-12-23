@@ -589,12 +589,12 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	sp.addEntryLocked("event", thread, fmt.Sprintf("%s %s（%s%s）：%s", verb, name, kind, where, clip(firstLine(task), 120)), name, "spawn")
 	w.Run = &[2]string{actualModel, actualEffort}
 	sp.markWorkerDirtyLocked(name)
+	launchWorker := *w
 	if err := sp.saveLocked(); err != nil {
 		sp.mu.Unlock()
 		rollbackWorktree()
 		return nil, nil, err
 	}
-	launchWorker := *w
 	sp.mu.Unlock()
 
 	started := make(chan error, 1)

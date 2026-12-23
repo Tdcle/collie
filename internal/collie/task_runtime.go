@@ -201,7 +201,14 @@ func (sp *Super) bindExistingSessionLocked(w *Worker, goal, key string) error {
 		return err
 	}
 	sp.applyExistingSessionBindLocked(w, bound)
-	return sp.saveLocked()
+	ref := sp.workerRefLocked(w)
+	if err := sp.saveLocked(); err != nil {
+		return err
+	}
+	if sp.workerMatchesRefLocked(ref) != w || w.AttemptID != bound.AttemptID || w.Stopped || w.Ended {
+		return ErrTaskTransition
+	}
+	return nil
 }
 
 func (sp *Super) terminateWorkerLocked(w *Worker) error {

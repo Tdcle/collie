@@ -259,7 +259,7 @@ func (s *Server) triggerHostProjectSync() {
 		defer cancel()
 		_, changed := s.syncHostProjectsNow(ctx)
 		if changed && s.sup != nil {
-			s.sup.changed()
+			s.sup.wakeSubscribers()
 		}
 	}()
 }
@@ -453,7 +453,7 @@ func (s *Server) syncHostProjectsNow(ctx context.Context) (added int, changed bo
 func (s *Server) syncProjectsHandler(w http.ResponseWriter, r *http.Request) {
 	added, _ := s.syncHostProjectsNow(r.Context())
 	if added > 0 && s.sup != nil {
-		s.sup.changed()
+		s.sup.wakeSubscribers()
 	}
 	list := s.projectsSnapshot()
 	if list == nil {

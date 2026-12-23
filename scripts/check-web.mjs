@@ -309,7 +309,7 @@ function runScenario(authed, initHash = "#/collie?quotas=1") {
   vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
   vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
   vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
-  vm.runInContext(withFixture(appJS), ctx, { filename: "web/app.js" });
+  vm.runInContext(withFixture(appJS, "mdRender, artifactUI, routeReq, evalHTML"), ctx, { filename: "web/app.js" });
   return { fixture: ctx.fixture, getEl, listeners, updateRouter: router => onSuper({ data: JSON.stringify({ router, workers: [], entries: [] }) }) };
 }
 
@@ -2136,6 +2136,10 @@ await runMobileFullscreenScaleTests();
   const evalView = runScenario(true, "#/trace");
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(evalView.getEl("#panel-name").textContent, "运行监控", "Expected #/trace to redirect to 运行监控");
+  for (const [ms, status] of [[null, "nodata"], [19.99, "ok"], [20, "warn"], [40, "warn"], [99.99, "warn"], [100, "err"]]) {
+    const view = evalView.fixture.evalHTML({ charts: { latency: { sqlite_p95_ms: ms } } });
+    assert(view.includes(`<span>SQLite 刷盘 P95</span><b class="is-${status}">`), `SQLite P95 at ${ms} ms`);
+  }
   const evalHTML24 = evalView.getEl("#panel-body").innerHTML;
   assert(evalHTML24.includes("eval-overall is-warn") && evalHTML24.includes("<span>告警</span>"), "Expected overall health badge 告警 for warn status");
   assert(evalHTML24.includes("调度闭环健康") && evalHTML24.includes("底层运行水位"), "Expected active sections in #/eval");

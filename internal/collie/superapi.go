@@ -506,10 +506,12 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 	if len(hint) > 0 {
 		text += "\n\n[One-off dispatch target selected in composer for this message (Tier 2): spawn with " + strings.Join(hint, " ") + " — unless the human's message text above explicitly targets a different computer or a project located on another computer (Tier 1), in which case follow that project/computer.]"
 	}
+	sp.flushMu.Lock()
 	sp.mu.Lock()
 	text += roleMentionHint(body.Text, sp.st.Settings.Roles)
 	receipt, err := sp.commitChatLocked(body, re, text, matchedProjs)
 	sp.mu.Unlock()
+	sp.flushMu.Unlock()
 	if err != nil {
 		writeJSON(w, 503, map[string]string{"error": "消息保存失败，请重试"})
 		return
@@ -1153,7 +1155,8 @@ func (s *Server) superSubscribe(w http.ResponseWriter, r *http.Request) {
 	} else if !contains(th.Subscribers, body.Worker) {
 		th.Subscribers = append(th.Subscribers, body.Worker)
 	}
-	sp.changed()
+	sp.markThreadDirtyLocked(th.ID)
+	sp.wakeSubscribersLocked()
 	writeJSON(w, 200, map[string]any{"thread": th.ID, "subscribers": th.Subscribers})
 }
 
@@ -1675,20 +1678,27 @@ func (s *Server) superAddTimer(w http.ResponseWriter, r *http.Request) {
 		body.Thread = mainThread
 	}
 	sp := s.sup
+	sp.flushMu.Lock()
 	sp.mu.Lock()
 	t := &Timer{ID: sp.st.nextID("m"), Spec: strings.TrimSpace(body.Spec), Thread: body.Thread, Target: body.Target,
 		Text: body.Text, NextRun: next, Enabled: true, Owner: body.Owner}
-	sp.st.Timers = append(sp.st.Timers, t)
+	draft := &State{Seq: sp.st.Seq, Timers: []*Timer{t}}
+	sp.mu.Unlock()
+	err = saveStateDelta(sp.db, draft, &stateDelta{timers: map[string]bool{t.ID: true}, kv: map[string]bool{"seq": true}})
+	sp.mu.Lock()
 	created := *t
-	sp.changed()
-	if err := sp.saveLocked(); err != nil {
-		sp.st.Timers = sp.st.Timers[:len(sp.st.Timers)-1]
-		sp.changed()
-		sp.mu.Unlock()
+	if err == nil {
+		sp.st.Timers = append(sp.st.Timers, t)
+		sp.wakeSubscribersLocked()
+	} else if sp.st.Seq == draft.Seq {
+		sp.st.Seq--
+	}
+	sp.mu.Unlock()
+	sp.flushMu.Unlock()
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "could not save timer"})
 		return
 	}
-	sp.mu.Unlock()
 	writeJSON(w, 200, created)
 }
 
@@ -1763,6 +1773,10 @@ func (s *Server) superUpdateTimer(w http.ResponseWriter, r *http.Request) {
 }
 
 func (sp *Super) updateTimer(id string, patch map[string]any) (Timer, int, error) {
+	sp.flushMu.Lock()
+	defer sp.flushMu.Unlock()
+	sp.timerMu.Lock()
+	defer sp.timerMu.Unlock()
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	for i, current := range sp.st.Timers {
@@ -1773,11 +1787,15 @@ func (sp *Super) updateTimer(id string, patch map[string]any) (Timer, int, error
 		if err != nil {
 			return Timer{}, http.StatusBadRequest, err
 		}
-		sp.st.Timers[i] = &updated
-		if err := sp.saveLocked(); err != nil {
-			sp.st.Timers[i] = current
+		// Keep the old schedule visible until the edit is durable.
+		updated.LastRun = snapshotPtr(updated.LastRun)
+		sp.mu.Unlock()
+		err = saveStateDelta(sp.db, &State{Timers: []*Timer{&updated}}, &stateDelta{timers: map[string]bool{id: true}})
+		sp.mu.Lock()
+		if err != nil {
 			return Timer{}, http.StatusInternalServerError, errors.New("could not save timer")
 		}
+		sp.st.Timers[i] = &updated
 		sp.wakeSubscribersLocked()
 		return updated, http.StatusOK, nil
 	}
@@ -1787,13 +1805,16 @@ func (sp *Super) updateTimer(id string, patch map[string]any) (Timer, int, error
 func (s *Server) superDeleteTimer(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	sp := s.sup
+	sp.timerMu.Lock()
+	defer sp.timerMu.Unlock()
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	for i, t := range sp.st.Timers {
 		if t.ID == id {
 			sp.st.Timers = append(sp.st.Timers[:i], sp.st.Timers[i+1:]...)
 			sp.deletedTimers = append(sp.deletedTimers, id)
-			sp.changed()
+			sp.dirty = true
+			sp.wakeSubscribersLocked()
 			writeJSON(w, 200, map[string]any{"ok": true})
 			return
 		}
@@ -1914,6 +1935,7 @@ func (s *Server) superTestNotify(w http.ResponseWriter, r *http.Request) {
 
 	// Persist notification settings automatically on successful test so the user's
 	// newly entered webhook works right away even before clicking the bottom Save button.
+	sp.flushMu.Lock()
 	sp.mu.Lock()
 	if body.NotifyWebhook != nil {
 		sp.st.Settings.NotifyWebhook = webhookURL
@@ -1924,9 +1946,10 @@ func (s *Server) superTestNotify(w http.ResponseWriter, r *http.Request) {
 	if body.NotifyLevel == "normal" || body.NotifyLevel == "quiet" {
 		sp.st.Settings.NotifyLevel = body.NotifyLevel
 	}
-	sp.dirty = true
-	sp.changed()
+	sp.markKVDirtyLocked("settings")
+	sp.wakeSubscribersLocked()
 	sp.mu.Unlock()
+	sp.flushMu.Unlock()
 	sp.flush()
 
 	out := map[string]any{"ok": true, "saved": true}
@@ -2037,18 +2060,20 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	sp := s.sup
+	sp.flushMu.Lock()
 	sp.mu.Lock()
 	old := sp.st.Settings
-	oldPolicies := sp.st.Policies
+	draft := &State{Settings: old, Policies: sp.st.Policies}
+	sp.mu.Unlock()
 	routerChanged := false
 	if base != nil {
 		ns := *base
 		ns.Roles = old.Roles
 		if _, ok := kinds[ns.RouterKind]; !ok {
-			ns.RouterKind = sp.st.Settings.RouterKind
+			ns.RouterKind = old.RouterKind
 		}
 		if _, ok := kinds[ns.WorkerKind]; !ok {
-			ns.WorkerKind = sp.st.Settings.WorkerKind
+			ns.WorkerKind = old.WorkerKind
 		}
 		if ns.NotifyLevel != "normal" {
 			ns.NotifyLevel = "quiet"
@@ -2084,10 +2109,10 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 			ns.RouterModel != old.RouterModel ||
 			ns.RouterEffort != old.RouterEffort ||
 			strings.Join(ns.RouterArgs, " ") != strings.Join(old.RouterArgs, " ")
-		sp.st.Settings = ns
+		draft.Settings = ns
 	}
 	if body.Settings.Roles != nil {
-		sp.st.Settings.Roles = body.Settings.Roles
+		draft.Settings.Roles = body.Settings.Roles
 	}
 	if body.Policies != nil {
 		valid := []Policy{}
@@ -2097,14 +2122,15 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 				valid = append(valid, p)
 			}
 		}
-		sp.st.Policies = valid
+		draft.Policies = valid
 	}
-	if err := saveStateDelta(sp.db, sp.st, &stateDelta{kv: map[string]bool{"settings": true, "policies": true}}); err != nil {
-		sp.st.Settings, sp.st.Policies = old, oldPolicies
-		sp.mu.Unlock()
+	if err := saveStateDelta(sp.db, draft, &stateDelta{kv: map[string]bool{"settings": true, "policies": true}}); err != nil {
+		sp.flushMu.Unlock()
 		fail(w, err)
 		return
 	}
+	sp.mu.Lock()
+	sp.st.Settings, sp.st.Policies = draft.Settings, draft.Policies
 	if routerChanged {
 		sp.cancelRouterRetryLocked()
 		sp.routerLaunchAt = time.Time{}
@@ -2113,6 +2139,7 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	settingsOut := sp.st.Settings.payload()
 	policiesOut := sp.st.Policies
 	sp.mu.Unlock()
+	sp.flushMu.Unlock()
 	doRestart := body.Restart && routerChanged
 	if base != nil {
 		go func(restart bool) { // ROUTER.md quotes some settings (where workers go)
@@ -2152,6 +2179,7 @@ func (s *Server) superInterruptRouter(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(t.Targets) == 0 || contains(t.Targets, routerName) {
 			t.Targets = remove(t.Targets, routerName)
+			sp.markTriggerDirtyLocked(t.ID)
 			if len(t.Targets) == 0 {
 				t.Status = "ignored"
 				drained++
@@ -2160,7 +2188,6 @@ func (s *Server) superInterruptRouter(w http.ResponseWriter, r *http.Request) {
 	}
 	if wasBusy || drained > 0 {
 		sp.addEntryLocked("event", mainThread, "已按你的指令中止当前编排", "", "info")
-		sp.changed()
 	}
 	sp.mu.Unlock()
 
@@ -2249,10 +2276,10 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 	t := s.sup.Ingest("webhook:"+src, thread, from, text, idem, "", "")
 	res := map[string]any{"ok": true}
 	if t != nil {
+		_ = s.sup.flush()
 		s.sup.mu.Lock()
-		_ = s.sup.saveLocked()
-		s.sup.mu.Unlock()
 		res["trigger"], res["action"], res["status"] = t.ID, t.Action, t.Status
+		s.sup.mu.Unlock()
 	} else {
 		res["duplicate"] = true
 	}

@@ -285,11 +285,13 @@ func (sp *Super) Dismiss(id string) {
 		for _, e := range sp.st.Entries {
 			if e != nil && e.ID == id && e.Pick == nil {
 				e.Pick = &DecisionPick{State: PickStateDismissed, At: now}
+				sp.markEntryDirtyLocked(id)
 				break
 			}
 		}
 		sp.dropNotifyBufLocked(map[string]bool{id: true})
-		sp.changed()
+		sp.markKVDirtyLocked("dismissed")
+		sp.wakeSubscribersLocked()
 	}
 	hasDB := sp.db != nil
 	sp.mu.Unlock()

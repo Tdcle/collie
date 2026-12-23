@@ -745,7 +745,8 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 				sp.s.remember(e)
 				sp.mu.Lock()
 				entry.Ref = "h:" + e.ID
-				sp.changed()
+				sp.markEntryDirtyLocked(entry.ID)
+				sp.wakeSubscribersLocked()
 				sp.mu.Unlock()
 			}
 		}

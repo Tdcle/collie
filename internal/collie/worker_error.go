@@ -234,5 +234,5 @@ func (sp *Super) failWorkerAPIErrorLocked(w *Worker, errMsg, summary string, ret
 		w.Name, errMsg, retryNote, orStr(strings.TrimSpace(summary), "(no output captured)"),
 	)
 	sp.ingestLocked("worker", w.Thread, w.Name, body, "", "", w.Name)
-	sp.changed()
+	sp.markWorkerDirtyLocked(w.Name)
 }

@@ -30,7 +30,7 @@ func (sp *Super) checkpointDeliveriesLocked() error {
 	}
 	sp.st.restart = cp
 	sp.markKVDirtyLocked("restart_deliveries")
-	return sp.saveLocked()
+	return sp.flushSerialLocked()
 }
 
 // Restore before the server starts accepting requests. Clear the consumed
@@ -61,7 +61,7 @@ func (sp *Super) restoreDeliveries() error {
 	sp.restoredWorkerRetries = cp.WorkerRetries
 	sp.st.restart = nil
 	sp.markKVDirtyLocked("restart_deliveries")
-	return sp.saveLocked()
+	return sp.flush()
 }
 
 func (sp *Super) resumeDeliveryRetries() {
@@ -100,9 +100,15 @@ func (sp *Super) recoveryBatch(list []*Trigger) []*Trigger {
 // stable through replaceBinary and exec, or resume service on an install error.
 func (sp *Super) drainDeliveries() (func(), error) {
 	sp.deliveryGate.Lock()
+	sp.flushMu.Lock()
 	sp.mu.Lock()
-	release := func() { sp.mu.Unlock(); sp.deliveryGate.Unlock() }
-	if err := sp.checkpointDeliveriesLocked(); err != nil {
+	release := func() { sp.mu.Unlock(); sp.flushMu.Unlock(); sp.deliveryGate.Unlock() }
+	// State producers can still run during I/O. Freeze only after a clean pass.
+	err := sp.checkpointDeliveriesLocked()
+	for err == nil && sp.dirty {
+		err = sp.checkpointDeliveriesLocked()
+	}
+	if err != nil {
 		sp.st.restart = nil
 		sp.markKVDirtyLocked("restart_deliveries")
 		release()

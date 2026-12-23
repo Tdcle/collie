@@ -130,10 +130,6 @@ func (sp *Super) commitChatLocked(b chatRequest, re *Quote, text string, project
 		e.Machine = fm
 	}
 	decisions := draft.resolvePendingOnUserMessageLocked(e)
-	for _, id := range decisions {
-		draft.markEntryDirtyLocked(id)
-		draft.markKVDirtyLocked("dismissed")
-	}
 	t := draft.ingestLocked("chat", mainThread, "you", text, "", "", e.ID)
 	t.MemoryProject = b.ProjectID
 	for _, p := range projects {
@@ -141,14 +137,14 @@ func (sp *Super) commitChatLocked(b chatRequest, re *Quote, text string, project
 	}
 	c := &chatReceipt{b.ClientID, b.digest(), e.ID, t.ID}
 	delta := draft.buildDeltaLocked()
-	delta.full = false // resolvePending calls changed; only touched entries belong here.
 	delta.chat = c
 	// Reserve IDs while the detached draft commits. Other producers may
-	// append entries, flush or trim the live working set in the meantime.
+	// append entries to the live working set in the meantime.
 	before, rev := st.Seq, sp.snapshotRev.Load()
 	st.Seq = draft.st.Seq
+	snapshot := draft.st.flushSnapshot(delta)
 	sp.mu.Unlock()
-	err := saveStateDelta(sp.db, draft.st, delta)
+	err := saveStateDelta(sp.db, snapshot, delta)
 	sp.mu.Lock()
 	if err != nil {
 		if st.Seq == draft.st.Seq {
@@ -168,26 +164,14 @@ func (sp *Super) commitChatLocked(b chatRequest, re *Quote, text string, project
 			}
 		}
 	}
-	ei, ti := len(st.Entries), len(st.Triggers)
+	ei := len(st.Entries)
 	for ei > 0 && idNum(st.Entries[ei-1].ID) > int64(before) {
 		ei--
 	}
-	for ti > 0 && idNum(st.Triggers[ti-1].ID) > int64(before) {
-		ti--
-	}
 	st.Entries = slices.Insert(st.Entries, ei, e)
-	st.Triggers = slices.Insert(st.Triggers, ti, t)
-	th := sp.threadLocked(mainThread)
-	if th.LastAt.Before(t.At) {
-		th.LastAt = t.At
-	}
-	pos := len(th.Triggers)
-	for pos > 0 && idNum(th.Triggers[pos-1]) > int64(before) {
-		pos--
-	}
-	th.Triggers = slices.Insert(th.Triggers, pos, t.ID)
+	sp.publishTriggerLocked(t, before)
 	if rev != sp.snapshotRev.Load() || st.Seq != draft.st.Seq {
-		// A concurrent flush may have serialized the old projection.
+		// The live projection may have advanced during the transaction.
 		sp.markThreadDirtyLocked(mainThread)
 		sp.markKVDirtyLocked("seq", "dismissed")
 		for _, id := range decisions {
@@ -199,4 +183,23 @@ func (sp *Super) commitChatLocked(b chatRequest, re *Quote, text string, project
 	}
 	sp.wakeSubscribersLocked()
 	return c, nil
+}
+
+// Restore ID order if other producers appended during a staged commit.
+func (sp *Super) publishTriggerLocked(t *Trigger, before int) {
+	st := sp.st
+	ti := len(st.Triggers)
+	for ti > 0 && idNum(st.Triggers[ti-1].ID) > int64(before) {
+		ti--
+	}
+	st.Triggers = slices.Insert(st.Triggers, ti, t)
+	th := sp.threadLocked(t.Thread)
+	if th.LastAt.Before(t.At) {
+		th.LastAt = t.At
+	}
+	pos := len(th.Triggers)
+	for pos > 0 && idNum(th.Triggers[pos-1]) > int64(before) {
+		pos--
+	}
+	th.Triggers = slices.Insert(th.Triggers, pos, t.ID)
 }

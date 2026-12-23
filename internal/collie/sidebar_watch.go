@@ -388,10 +388,46 @@ func (sp *Super) saveSidebarObservation(j sidebarJob, state string) error {
 		_, err = db.Exec("UPDATE sidebar_claims SET state=?,progress=? WHERE id=? AND state='active'", state, string(raw), j.ID)
 		return err
 	}
-	// Acquire the state lock before the DB transaction, as in flush(). No
-	// consumer/Router can see the in-memory trigger until its claim commits.
+	ref := "x:" + j.Target
+	if strings.Contains(j.Target, ":") {
+		ref = "p:" + j.Target
+	}
+	title := firstNonEmpty(j.Anchor.Title, j.Target)
+	payload := fmt.Sprintf("Sidebar dispatch %s · %s (%s) · %s", j.ID, title, j.Target, state)
+	if j.Progress.Final != "" {
+		payload += "\nFinal reply:\n" + clip(j.Progress.Final, 1200)
+	} else {
+		payload += "\nNo final reply captured."
+	}
+
+	// Share the snapshot order with flush and chat. Reserve the ID, but
+	// publish neither trigger nor thread until the receipt commits.
+	sp.flushMu.Lock()
+	defer sp.flushMu.Unlock()
 	sp.mu.Lock()
-	defer sp.mu.Unlock()
+	before, rev := sp.st.Seq, sp.snapshotRev.Load()
+	draft := &Super{st: sp.st.flushSnapshot(&stateDelta{threads: map[string]bool{j.Thread: true}})}
+	t := draft.ingestLocked("system", j.Thread, j.Target, payload, "sidebar-turn:"+j.ID, routerName, ref)
+	sp.st.Seq = draft.st.Seq
+	sp.mu.Unlock()
+	committed := false
+	defer func() {
+		sp.mu.Lock()
+		defer sp.mu.Unlock()
+		if !committed {
+			if sp.st.Seq == draft.st.Seq {
+				sp.st.Seq = before
+			}
+			return
+		}
+		sp.publishTriggerLocked(t, before)
+		if sp.snapshotRev.Load() != rev {
+			sp.markThreadDirtyLocked(t.Thread)
+		}
+		sp.wakeEngineLocked(routerName)
+		sp.wakeSubscribersLocked()
+	}()
+
 	tx, err := db.Begin()
 	if err != nil {
 		return err
@@ -405,44 +441,15 @@ func (sp *Super) saveSidebarObservation(j sidebarJob, state string) error {
 	if err != nil || n == 0 {
 		return err
 	}
-	ref := "x:" + j.Target
-	if strings.Contains(j.Target, ":") {
-		ref = "p:" + j.Target
+	var exists bool
+	if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM triggers WHERE key=?)", t.Key).Scan(&exists); err != nil {
+		return err
 	}
-	title := firstNonEmpty(j.Anchor.Title, j.Target)
-	payload := fmt.Sprintf("Sidebar dispatch %s · %s (%s) · %s", j.ID, title, j.Target, state)
-	if j.Progress.Final != "" {
-		payload += "\nFinal reply:\n" + clip(j.Progress.Final, 1200)
-	} else {
-		payload += "\nNo final reply captured."
-	}
-
-	st := sp.st
-	seq, ntr := st.Seq, len(st.Triggers)
-	th, existed := st.Threads[j.Thread]
-	var old Thread
-	if existed {
-		old = *th
-	}
-	t := sp.ingestLocked("system", j.Thread, j.Target, payload, "sidebar-turn:"+j.ID, routerName, ref)
-	if t == nil {
+	if exists {
 		return tx.Commit()
 	}
-	// Roll back in-memory changes too if the atomic receipt/trigger write fails.
-	committed := false
-	defer func() {
-		if !committed {
-			st.Seq = seq
-			st.Triggers = st.Triggers[:ntr]
-			if existed {
-				*th = old
-			} else {
-				delete(st.Threads, j.Thread)
-			}
-		}
-	}()
 	trig, _ := json.Marshal(t)
-	thread := st.Threads[j.Thread]
+	thread := draft.st.Threads[t.Thread]
 	threadJSON, _ := json.Marshal(thread)
 	if _, err = tx.Exec("INSERT INTO triggers(id,n,at,status,source,thread,key,data) VALUES(?,?,?,?,?,?,?,?)", t.ID, idNum(t.ID), t.At.Unix(), t.Status, t.Source, t.Thread, t.Key, string(trig)); err != nil {
 		return err
@@ -450,7 +457,7 @@ func (sp *Super) saveSidebarObservation(j sidebarJob, state string) error {
 	if _, err = tx.Exec(`INSERT INTO threads(id,last_at,data) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET last_at=excluded.last_at,data=excluded.data`, thread.ID, thread.LastAt.Unix(), string(threadJSON)); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`INSERT INTO kv(k,v) VALUES('seq',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, strconv.Itoa(st.Seq)); err != nil {
+	if _, err = tx.Exec(`INSERT INTO kv(k,v) VALUES('seq',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v WHERE CAST(excluded.v AS INTEGER)>=CAST(kv.v AS INTEGER)`, strconv.Itoa(draft.st.Seq)); err != nil {
 		return err
 	}
 	err = tx.Commit()

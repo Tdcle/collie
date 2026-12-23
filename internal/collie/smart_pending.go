@@ -189,7 +189,9 @@ func (sp *Super) resolvePendingOnUserMessageLocked(userE *Entry) []string {
 			}
 			e.Pick = &DecisionPick{State: state, Choice: choice, At: now, By: userE.ID}
 			sp.st.Dismissed[e.ID] = true
-			sp.changed()
+			sp.markEntryDirtyLocked(e.ID)
+			sp.markKVDirtyLocked("dismissed")
+			sp.wakeSubscribersLocked()
 			return []string{e.ID}
 		}
 		return nil
@@ -220,7 +222,8 @@ func (sp *Super) resolvePendingOnUserMessageLocked(userE *Entry) []string {
 			return nil // stale --opt card older than 5 minutes stays pending
 		}
 		prev.Pick = &DecisionPick{State: PickStateReceded, At: now, By: userE.ID}
-		sp.changed()
+		sp.markEntryDirtyLocked(prev.ID)
+		sp.wakeSubscribersLocked()
 		return []string{prev.ID}
 	}
 	return nil
@@ -249,10 +252,12 @@ func (sp *Super) DismissAll(thread string) []string {
 	for _, e := range sp.st.Entries {
 		if e != nil && idSet[e.ID] && e.Pick == nil {
 			e.Pick = &DecisionPick{State: PickStateDismissed, At: now}
+			sp.markEntryDirtyLocked(e.ID)
 		}
 	}
 	sp.dropNotifyBufLocked(idSet)
-	sp.changed()
+	sp.markKVDirtyLocked("dismissed")
+	sp.wakeSubscribersLocked()
 	hasDB := sp.db != nil
 	sp.mu.Unlock()
 	if hasDB {

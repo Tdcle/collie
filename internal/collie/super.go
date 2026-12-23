@@ -31,6 +31,8 @@ type Super struct {
 	db                    *sql.DB
 	roDB                  *sql.DB
 	flushTimes            flushHistory
+	flushMu               sync.Mutex // serialize state snapshots through commit and publication, before mu
+	timerMu               sync.Mutex // scheduler vs synchronous timer edits, before mu
 	notebookCache         notebookCache
 	ledger                *TaskLedger
 	deliveryGate          sync.RWMutex // tick and retry RPCs drain before a controlled restart
@@ -56,6 +58,7 @@ type Super struct {
 
 	mu            sync.Mutex
 	st            *State
+	flushing      *stateDelta // visible to notebook readers until commit
 	dirty         bool
 	dirtyFull     bool
 	dirtyTriggers map[string]bool
@@ -228,6 +231,14 @@ func (sp *Super) closeDB() error {
 
 // ---------------------------------------------------------------- state plumbing
 
+func (sp *Super) wakeSubscribers() {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	sp.wakeSubscribersLocked()
+}
+
+// changed explicitly requests a full save. Prefer granular marks for edits
+// and wakeSubscribers for external metadata changes. Caller holds mu.
 func (sp *Super) changed() {
 	sp.dirty = true
 	sp.dirtyFull = true
@@ -311,7 +322,7 @@ func (sp *Super) markKVDirtyLocked(keys ...string) {
 }
 
 func (sp *Super) buildDeltaLocked() *stateDelta {
-	d := &stateDelta{
+	return &stateDelta{
 		full:          sp.dirtyFull,
 		triggers:      sp.dirtyTriggers,
 		entries:       sp.dirtyEntries,
@@ -321,10 +332,6 @@ func (sp *Super) buildDeltaLocked() *stateDelta {
 		kv:            sp.dirtyKV,
 		deletedTimers: sp.deletedTimers,
 	}
-	if d.empty() {
-		d.full = true
-	}
-	return d
 }
 
 func (sp *Super) clearDirtyLocked() {
@@ -504,28 +511,6 @@ func (sp *Super) subscribe() (chan struct{}, func()) {
 	sp.subs[ch] = true
 	sp.mu.Unlock()
 	return ch, func() { sp.mu.Lock(); delete(sp.subs, ch); sp.mu.Unlock() }
-}
-
-func (sp *Super) flush() error {
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	if !sp.dirty {
-		return nil
-	}
-	return sp.saveLocked()
-}
-
-func (sp *Super) saveLocked() error {
-	start := time.Now()
-	if err := saveStateDelta(sp.db, sp.st, sp.buildDeltaLocked()); err != nil {
-		log.Printf("save state: %v", err)
-		return err
-	}
-	sp.flushTimes.record(time.Now(), time.Since(start))
-	sp.st.trim() // history beyond the working set stays in SQLite
-	sp.snapshotRev.Add(1)
-	sp.clearDirtyLocked()
-	return nil
 }
 
 func (sp *Super) addEntryLocked(role, thread, text, ref, tone string) *Entry {
@@ -804,6 +789,7 @@ func (sp *Super) fireRestartTimers(ids []string) {
 	for _, id := range ids {
 		wanted[id] = true
 	}
+	sp.timerMu.Lock()
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	kept := sp.st.Timers[:0]
@@ -817,11 +803,12 @@ func (sp *Super) fireRestartTimers(ids []string) {
 		}
 		kept = append(kept, t)
 	}
+	sp.timerMu.Unlock()
 	if !fired {
 		return
 	}
 	sp.st.Timers = kept
-	sp.changed()
+	sp.wakeSubscribersLocked()
 	if err := sp.saveLocked(); err != nil {
 		log.Printf("consume restart timers: %v", err)
 	}
@@ -1012,10 +999,12 @@ func (sp *Super) tick(parent context.Context) {
 	now := time.Now()
 	live := snap.live
 
+	sp.timerMu.Lock()
 	sp.mu.Lock()
 	routerLaunching := sp.routerLaunching
 	// 1. Timers → triggers.
 	sp.collectDueTimersLocked(now)
+	sp.timerMu.Unlock()
 	if err := sp.projectOutboxLocked(); err != nil {
 		log.Printf("task outbox: %v", err)
 	}

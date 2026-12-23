@@ -241,13 +241,13 @@
         ["首轮投递 P95", lat.dispatch_p95_s, 25, "s"],
         ["结果唤醒 P50", lat.result_p50_s, 30, "s"],
         ["结果唤醒 P95", lat.result_p95_s, 30, "s"],
-        ["SQLite 刷盘 P95", lat.sqlite_p95_ms, 20, "ms"],
-      ].map(([lbl, val, lim, unit]) => {
+        ["SQLite 刷盘 P95", lat.sqlite_p95_ms, 20, "ms", 100],
+      ].map(([lbl, val, lim, unit, critical = lim * 2]) => {
         const has = val != null && !Number.isNaN(Number(val));
         const pct = has ? Math.min(100, Math.max(4, (Number(val) / (lim * 1.25)) * 100)) : 0;
-        const cls = !has ? "is-nodata" : (Number(val) >= lim * 2 ? "is-err" : (Number(val) >= lim ? "is-warn" : "is-ok"));
-        const txt = has ? (unit === "ms" ? `${Number(val).toFixed(1)} ms` : `${Number(val).toFixed(2)} s`) : "—";
-        const tipRows = `实测|${txt}|${cls.replace("is-", "")};参考阈值|< ${lim} ${unit}|`;
+        const cls = !has ? "is-nodata" : (Number(val) >= critical ? "is-err" : (Number(val) >= lim ? "is-warn" : "is-ok"));
+        const txt = has ? (unit === "ms" ? `${Number(val).toFixed(2)} ms` : `${Number(val).toFixed(2)} s`) : "—";
+        const tipRows = `实测|${txt}|${cls.replace("is-", "")};正常|< ${lim} ${unit}|;严重|≥ ${critical} ${unit}|`;
         return `<div class="mon-meter-row" data-mon-tip-title="${lbl}" data-mon-tip-rows="${esc(tipRows)}">
           <div class="mon-meter-head"><span>${lbl}</span><b class="${cls}">${txt}</b></div>
           <div class="mon-meter-track"><span class="mon-meter-fill ${cls}" style="width:${pct.toFixed(1)}%"></span></div>

@@ -98,10 +98,13 @@ func (sp *Super) markSupersededLocked(e *Entry, newerID string, at time.Time) bo
 	}
 	e.Pick = &DecisionPick{State: PickStateSuperseded, At: at, By: newerID}
 	sp.st.Dismissed[e.ID] = true
+	sp.markEntryDirtyLocked(e.ID)
+	sp.markKVDirtyLocked("dismissed")
 	for _, x := range sp.st.Entries {
 		if x != nil && x != e && x.Pick != nil &&
 			x.Pick.State == PickStateSuperseded && x.Pick.By == e.ID {
 			x.Pick.By = newerID
+			sp.markEntryDirtyLocked(x.ID)
 		}
 	}
 	return true
@@ -174,7 +177,7 @@ func (sp *Super) supersedeDuplicatesOnWriteLocked(newE *Entry) []string {
 	}
 	if len(closed) > 0 {
 		sp.dropNotifyBufLocked(closedSet)
-		sp.changed()
+		sp.wakeSubscribersLocked()
 	}
 	return closed
 }
