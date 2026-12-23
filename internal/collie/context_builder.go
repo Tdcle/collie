@@ -19,7 +19,17 @@ type ContextSource struct {
 	Rev       int64  `json:"rev"`
 }
 
+// Partial progress travels with the pinned packet. Offsets are UTF-8 byte
+// boundaries in trimmed current text; section indexes refer to this rev only.
+type contextProgress struct {
+	Rev      int64 `json:"rev"`
+	Offset   int   `json:"offset,omitempty"`
+	Sections []int `json:"sections,omitempty"`
+	Preamble bool  `json:"preamble,omitempty"`
+}
+
 type ContextRequest struct {
+	partial        map[string]contextProgress
 	Binding        ProjectBinding
 	Documents      []ProjectMemoryDoc
 	Previous       map[string]int64 // nil on a first turn, otherwise the last acknowledged snapshot
@@ -35,6 +45,7 @@ type ContextRequest struct {
 }
 
 type ContextPacket struct {
+	Partial                 map[string]contextProgress `json:"Partial,omitempty"`
 	Text                    string
 	Sources                 []ContextSource
 	Tokens, Bytes, Budget   int // worker cost includes its mandatory brief when memory is added
@@ -194,15 +205,20 @@ func BuildContext(req ContextRequest) ContextPacket {
 		return applyRoleOnly()
 	}
 	p.Match = "exact"
-	if len(req.Documents) == 0 {
-		return applyRoleOnly()
-	}
+	hasContent := false
 	for _, d := range req.Documents {
+		if strings.TrimSpace(d.Content) == "" {
+			continue
+		}
+		hasContent = true
 		if d.ProjectID != id || d.Rev < 1 {
 			p.Conflict = true
 			p.Match = "conflict"
 			return applyRoleOnly()
 		}
+	}
+	if !hasContent {
+		return applyRoleOnly()
 	}
 	base := ""
 	contractText := ""
@@ -247,16 +263,24 @@ func BuildContext(req ContextRequest) ContextPacket {
 		body            string
 	}
 	var items []candidate
+	p.Partial = make(map[string]contextProgress)
 	for _, d := range req.Documents {
+		content := strings.TrimSpace(d.Content)
+		if content == "" {
+			continue
+		}
+		key := d.Layer + "/" + d.Slug
+		if prev, ok := req.partial[key]; ok && prev.Rev == d.Rev {
+			p.Partial[key] = prev
+		}
 		if req.ReviewOfTaskID != "" && d.Layer != "conventions" {
 			continue
 		}
-		if d.Layer == "archive" || (req.Previous != nil && req.Previous[d.Layer+"/"+d.Slug] == d.Rev) {
+		if d.Layer == "archive" || req.Previous[key] == d.Rev {
 			continue
 		}
 		score := scoreText(d.Slug, d.Content)
 		priority := 0
-		content := strings.TrimSpace(d.Content)
 		switch d.Layer {
 		case "current":
 		case "conventions", "decisions":
@@ -266,17 +290,9 @@ func BuildContext(req ContextRequest) ContextPacket {
 			priority = 1
 		case "tasks":
 			priority = 2
-			if content != "" {
-				content = "See memory/projects/" + id + "/tasks/" + d.Slug + ".md"
-			}
+			content = "See memory/projects/" + id + "/tasks/" + d.Slug + ".md"
 		default:
 			continue
-		}
-		if content == "" {
-			if req.Previous == nil {
-				continue
-			}
-			content = "(empty)"
 		}
 		items = append(items, candidate{d, priority, score, content})
 	}
@@ -311,9 +327,21 @@ func BuildContext(req ContextRequest) ContextPacket {
 			}
 			header = intro + header
 		}
+		key := d.Layer + "/" + d.Slug
+		progress := p.Partial[key]
 		body := item.body
-		if memCost(header+body) > memBudget {
-			p.Reasons = append(p.Reasons, "budget: "+d.Layer+"/"+d.Slug)
+		if progress.Offset > 0 {
+			if progress.Offset >= len(body) {
+				continue
+			}
+			body = body[progress.Offset:]
+			header += "…"
+		}
+		overBudget := memCost(header+body) > memBudget
+		if overBudget || len(progress.Sections) > 0 {
+			if overBudget {
+				p.Reasons = append(p.Reasons, "budget: "+key)
+			}
 			switch d.Layer {
 			case "current":
 				runes := []rune(body)
@@ -321,9 +349,11 @@ func BuildContext(req ContextRequest) ContextPacket {
 				if n == 0 {
 					continue
 				}
-				body = string(runes[:n]) + "…"
+				prefix := string(runes[:n])
+				progress.Offset += len(prefix)
+				body = prefix + "…"
 			case "conventions", "decisions":
-				pruned, ok := pruneMarkdownSections(body, queryTerms, func(cand string) bool {
+				pruned, ok := pruneMarkdownSections(body, queryTerms, &progress, func(cand string) bool {
 					return memCost(header+cand) <= memBudget
 				})
 				if !ok {
@@ -333,9 +363,14 @@ func BuildContext(req ContextRequest) ContextPacket {
 			default:
 				continue
 			}
+			progress.Rev = d.Rev
+			p.Partial[key] = progress
+		} else {
+			// A complete body or the final contiguous suffix covers this revision.
+			delete(p.Partial, key)
 		}
 		memText += header + body
-		p.Sources = append(p.Sources, ContextSource{d.ProjectID, d.Layer, d.Slug, d.Rev})
+		p.Sources = append(p.Sources, source)
 		if req.ReviewOfTaskID != "" {
 			continue
 		}
@@ -368,7 +403,7 @@ func BuildContext(req ContextRequest) ContextPacket {
 // markdown headings (## ), scores each section against queryTerms, and selects
 // the highest-scoring sections that fit within fits(). Returns ("", false) when
 // the document has no ## headings or no section fits.
-func pruneMarkdownSections(body string, queryTerms map[string]bool, fits func(string) bool) (string, bool) {
+func pruneMarkdownSections(body string, queryTerms map[string]bool, progress *contextProgress, fits func(string) bool) (string, bool) {
 	lines := strings.Split(body, "\n")
 	type mdSection struct {
 		idx   int
@@ -442,9 +477,16 @@ func pruneMarkdownSections(body string, queryTerms map[string]bool, fits func(st
 		}
 		return out
 	}
-	usePreamble := preamble != ""
+	seen := make(map[int]bool, len(progress.Sections))
+	for _, idx := range progress.Sections {
+		seen[idx] = true
+	}
+	usePreamble := preamble != "" && !progress.Preamble
 	for _, sec := range ranked {
-		if len(queryTerms) > 0 && sec.score == 0 && len(selected) > 0 {
+		if seen[sec.idx] {
+			continue
+		}
+		if len(queryTerms) > 0 && sec.score == 0 && (len(selected) > 0 || len(seen) > 0 && ranked[0].score > 0) {
 			break
 		}
 		cand := append(append([]mdSection(nil), selected...), sec)
@@ -459,6 +501,11 @@ func pruneMarkdownSections(body string, queryTerms map[string]bool, fits func(st
 	}
 	if len(selected) == 0 {
 		return "", false
+	}
+	progress.Preamble = progress.Preamble || usePreamble
+	progress.Sections = append([]int(nil), progress.Sections...)
+	for _, sec := range selected {
+		progress.Sections = append(progress.Sections, sec.idx)
 	}
 	return build(selected, usePreamble), true
 }

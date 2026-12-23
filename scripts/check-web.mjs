@@ -2140,6 +2140,11 @@ await runMobileFullscreenScaleTests();
     const view = evalView.fixture.evalHTML({ charts: { latency: { sqlite_p95_ms: ms } } });
     assert(view.includes(`<span>SQLite 刷盘 P95</span><b class="is-${status}">`), `SQLite P95 at ${ms} ms`);
   }
+  for (const [pct, status] of [[null, "nodata"], [98, "ok"], [100, "ok"], [100.1, "err"]]) {
+    const view = evalView.fixture.evalHTML({ charts: { memory: { budget_p95_pct: pct } } });
+    const display = pct == null ? "—" : pct.toFixed(1) + "%";
+    assert(view.includes(`<span>首包预算占比 P95</span><b class="is-${status}">${display}</b>`), `First-packet budget P95 at ${pct}%`);
+  }
   const evalHTML24 = evalView.getEl("#panel-body").innerHTML;
   assert(evalHTML24.includes("eval-overall is-warn") && evalHTML24.includes("<span>告警</span>"), "Expected overall health badge 告警 for warn status");
   assert(evalHTML24.includes("调度闭环健康") && evalHTML24.includes("底层运行水位"), "Expected active sections in #/eval");

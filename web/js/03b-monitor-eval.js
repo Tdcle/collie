@@ -310,7 +310,7 @@
       const upPct = Math.min(100, (upBytes / upBudget) * 100);
       const upCls = upBytes > upBudget ? "is-err" : (upBytes > upBudget * 0.85 ? "is-warn" : "is-ok");
       const budP95 = mem.budget_p95_pct != null ? Number(mem.budget_p95_pct) : null;
-      const budCls = budP95 == null ? "is-nodata" : (budP95 >= 98 ? "is-warn" : "is-ok");
+      const budCls = budP95 == null ? "is-nodata" : (budP95 > 100 ? "is-err" : "is-ok");
       const hitPct = mem.project_hit_pct != null ? Number(mem.project_hit_pct) : null;
       const dreamDays = Array.isArray(mem.dream_days) ? mem.dream_days : [];
       const dreamRan = dreamDays.filter((d) => d.ran).length;
@@ -330,8 +330,8 @@
             <div class="mon-meter-head"><span>上电必读水位（6 KB 线）</span><b class="${upCls}">${monFmtBytes(upBytes)}</b></div>
             <div class="mon-meter-track"><span class="mon-meter-fill ${upCls}" style="width:${upPct.toFixed(1)}%"></span></div>
           </div>
-          <div class="mon-meter-row" data-mon-tip-title="首包注入预算 P95" data-mon-tip-rows="预算占比|${budP95 == null ? "—" : budP95.toFixed(1) + "%"}|${budCls.replace("is-", "")};项目命中|${hitPct == null ? "—" : hitPct.toFixed(1) + "%"}|ok;跨项目误注|${mem.cross_project_leaks || 0} 次|${(mem.cross_project_leaks || 0) > 0 ? "err" : "ok"}">
-            <div class="mon-meter-head"><span>上下文注入预算 P95</span><b class="${budCls}">${budP95 == null ? "—" : `${budP95.toFixed(1)}%`}</b></div>
+          <div class="mon-meter-row" data-mon-tip-title="首包预算占比 P95" data-mon-tip-rows="预算占比|${budP95 == null ? "—" : budP95.toFixed(1) + "%"}|${budCls.replace("is-", "")};正常|≤ 100%|;样本|含记忆来源的已确认首包|;项目命中|${hitPct == null ? "—" : hitPct.toFixed(1) + "%"}|ok;跨项目误注|${mem.cross_project_leaks || 0} 次|${(mem.cross_project_leaks || 0) > 0 ? "err" : "ok"}">
+            <div class="mon-meter-head"><span>首包预算占比 P95</span><b class="${budCls}">${budP95 == null ? "—" : `${budP95.toFixed(1)}%`}</b></div>
             <div class="mon-meter-track"><span class="mon-meter-fill ${budCls}" style="width:${Math.min(100, budP95 || 0).toFixed(1)}%"></span></div>
           </div>
         </div>

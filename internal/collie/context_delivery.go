@@ -286,11 +286,14 @@ func (sp *Super) prepareMemory(d memoryDelivery) (ContextPacket, error) {
 	}
 	if !d.first || d.native != "" {
 		d.Previous = map[string]int64{}
-		var prev string
-		err = sp.db.QueryRow(`SELECT versions FROM context_packets WHERE (session_key=? OR (native_session<>'' AND native_session=?))
- AND project_id=? AND delivered_at>0 ORDER BY delivered_at DESC,rowid DESC LIMIT 1`, d.session, d.native, project).Scan(&prev)
+		var prev, partial string
+		err = sp.db.QueryRow(`SELECT versions,coalesce(json_extract(packet,'$.Partial'),'{}') FROM context_packets WHERE (session_key=? OR (native_session<>'' AND native_session=?))
+ AND project_id=? AND delivered_at>0 ORDER BY delivered_at DESC,rowid DESC LIMIT 1`, d.session, d.native, project).Scan(&prev, &partial)
 		if err == nil {
 			err = json.Unmarshal([]byte(prev), &d.Previous)
+			if err == nil {
+				err = json.Unmarshal([]byte(partial), &d.partial)
+			}
 		} else if errors.Is(err, sql.ErrNoRows) && d.Router {
 			d.first = true
 			d.Previous = nil
@@ -311,7 +314,10 @@ func (sp *Super) prepareMemory(d memoryDelivery) (ContextPacket, error) {
 		versions[k] = v
 	}
 	for _, src := range p.Sources {
-		versions[src.Layer+"/"+src.Slug] = src.Rev
+		key := src.Layer + "/" + src.Slug
+		if _, partial := p.Partial[key]; !partial {
+			versions[key] = src.Rev
+		}
 	}
 	ver, _ := json.Marshal(versions)
 	data, _ := json.Marshal(p)
@@ -324,8 +330,9 @@ func (sp *Super) prepareMemory(d memoryDelivery) (ContextPacket, error) {
 	if project != d.Binding.ProjectID {
 		return ContextPacket{Match: "conflict", Conflict: true}, nil
 	}
-	err = json.Unmarshal([]byte(raw), &p)
-	return p, err
+	var pinnedPacket ContextPacket
+	err = json.Unmarshal([]byte(raw), &pinnedPacket)
+	return pinnedPacket, err
 }
 
 func workerMemorySession(w Worker) string {
