@@ -213,55 +213,23 @@ func (s *Server) codexGlobalStateProjects() []*HostProject {
 	return out
 }
 
-var hostProjectSync = struct {
-	sync.Mutex
-	lastByMachine map[string]time.Time
-	running       bool
-}{lastByMachine: map[string]time.Time{}}
-
-// triggerHostProjectSync refreshes host projects asynchronously in the background
-// when any connected machine hasn't been synced in the last 30s.
-func (s *Server) triggerHostProjectSync() {
-	if s.node || s.sup == nil || s.sup.db == nil || s.fleet == nil {
-		return
-	}
-	machines := s.fleet.Machines()
-	now := time.Now()
-	hostProjectSync.Lock()
-	if hostProjectSync.running {
-		hostProjectSync.Unlock()
-		return
-	}
-	need := false
-	for _, m := range machines {
-		if !m.Online {
-			continue
-		}
-		if now.Sub(hostProjectSync.lastByMachine[m.ID]) > 30*time.Second {
-			need = true
-			break
-		}
-	}
-	if !need {
-		hostProjectSync.Unlock()
-		return
-	}
-	hostProjectSync.running = true
-	hostProjectSync.Unlock()
-
-	go func() {
-		defer func() {
-			hostProjectSync.Lock()
-			hostProjectSync.running = false
-			hostProjectSync.Unlock()
-		}()
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-		defer cancel()
-		_, changed := s.syncHostProjectsNow(ctx)
-		if changed && s.sup != nil {
+// Host discovery runs even when no browser requests a project snapshot.
+func (s *Server) refreshHostProjects(ctx context.Context) {
+	tick := time.NewTicker(30 * time.Second)
+	defer tick.Stop()
+	for ctx.Err() == nil {
+		run, cancel := context.WithTimeout(ctx, 6*time.Second)
+		_, changed := s.syncHostProjectsNow(run)
+		cancel()
+		if changed {
 			s.sup.wakeSubscribers()
 		}
-	}()
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
 }
 
 func (s *Server) fetchMachineHostProjects(ctx context.Context, m Machine) ([]*HostProject, bool) {
@@ -353,14 +321,6 @@ func (s *Server) syncHostProjectsNow(ctx context.Context) (added int, changed bo
 	wg.Wait()
 
 	now := time.Now()
-	hostProjectSync.Lock()
-	for _, r := range results {
-		if r.ok {
-			hostProjectSync.lastByMachine[r.m.ID] = now
-		}
-	}
-	hostProjectSync.Unlock()
-
 	projectStore.Lock()
 	defer projectStore.Unlock()
 	s.loadProjectsLocked()

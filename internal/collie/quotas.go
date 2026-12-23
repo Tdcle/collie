@@ -659,44 +659,6 @@ func quotaSummaryBuckets(a AgentQuota) map[string]string {
 	return ids
 }
 
-// A machine can run several sessions of one CLI. Prefer its live Router,
-// otherwise show a model-specific percentage only if the sessions agree.
-func (sp *Super) quotaModelsLocked(machine string, agents []AgentView) map[string]string {
-	models := map[string]string{}
-	var router *AgentView
-	for i := range agents {
-		a := &agents[i]
-		if a.Machine != machine || !a.IsAgent {
-			continue
-		}
-		kind := kinds[a.Kind]
-		model := ""
-		if a.Run != nil {
-			model = a.Run[0]
-		} else if w := sp.st.Workers[a.Name]; w != nil && w.PaneID == a.PaneID {
-			model = w.Model
-			if w.Run != nil {
-				model = w.Run[0]
-			}
-		}
-		if prev, seen := models[kind]; seen && prev != model {
-			model = ""
-		}
-		models[kind] = model
-		if a.Name == routerName && firstNonEmpty(machine, "hub") == firstNonEmpty(sp.routerActiveMachine, firstNonEmpty(sp.st.Settings.RouterMachine, "hub")) {
-			router = a
-		}
-	}
-	if router != nil {
-		model := sp.st.Settings.RouterModel
-		if run := sp.routerRunLocked(); run != nil {
-			model = run[0]
-		}
-		models[kinds[router.Kind]] = model
-	}
-	return models
-}
-
 func quotaSummaryBucket(a AgentQuota, model string) *QuotaBucket {
 	ids := a.SummaryBuckets
 	if ids == nil {

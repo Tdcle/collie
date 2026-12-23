@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"sync"
 	"time"
 )
@@ -138,19 +137,6 @@ func readUsage(path, format string, size int64) ctxUsage {
 }
 
 var compactStatus = regexp.MustCompile(`(?i)^(?:(?:auto[- ]?)?compacting(?: (?:the |conversation )?(?:context|conversation|history))?|summarizing (?:conversation|context)(?: history)?|正在压缩上下文)(?:[.…. ]*|[.…. ]*\([^)]*\))$`)
-
-func compactingScreen(screen string) bool {
-	for _, line := range bottomNonEmptyLines(stripANSICodes(screen), 8) {
-		label := strings.TrimSpace(liveBullet.ReplaceAllString(line, ""))
-		if strings.HasPrefix(strings.ToLower(label), "context compacted") {
-			return false
-		}
-		if liveSpinner.MatchString(line) || liveHint.MatchString(line) {
-			return compactStatus.MatchString(label)
-		}
-	}
-	return false
-}
 
 // agyUsage: Antigravity keeps no usage in its transcript; its conversation
 // database does. Each model call's metadata (protobuf) carries a context

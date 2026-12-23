@@ -2,6 +2,7 @@ package collie
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http/httptest"
 	"os"
@@ -303,10 +304,6 @@ func TestHostCodexProjectSyncAndDismiss(t *testing.T) {
 	projectStore.list = nil
 	projectStore.dismissed = nil
 	projectStore.Unlock()
-	hostProjectSync.Lock()
-	hostProjectSync.lastByMachine = map[string]time.Time{}
-	hostProjectSync.running = false
-	hostProjectSync.Unlock()
 
 	h := newFleet("hub", dir)
 	h.local.Online = true
@@ -318,10 +315,20 @@ func TestHostCodexProjectSyncAndDismiss(t *testing.T) {
 		auths: newAuth(db, "tok"),
 	}
 
-	added, changed := srv.syncHostProjectsNow(t.Context())
-	if added != 2 || !changed {
-		t.Fatalf("expected 2 synced projects, got added=%d changed=%v", added, changed)
+	// A headless Hub must discover host projects before any snapshot is read.
+	wake := make(chan struct{}, 1)
+	srv.sup.subs = map[chan struct{}]bool{wake: true}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); srv.refreshHostProjects(ctx) }()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-wake:
+	case <-time.After(5 * time.Second):
+		t.Fatal("background project discovery did not publish a change")
 	}
+	cancel()
+	<-done
 	projs := srv.projectsSnapshot()
 	wantCwd := tildeIn(dir, filepath.Join(dir, "Desktop", "SFD_Net"))
 	if len(projs) != 2 || projs[0].Name != "SFD-Net" || projs[0].Cwd != wantCwd || len(projs[0].Roots) != 2 {
@@ -467,7 +474,6 @@ func TestCodexRolloutChainAndImageExtraction(t *testing.T) {
 	if trByTitle == nil {
 		t.Fatal("expected transcriptFor to resolve Codex transcript from TerminalTitle when agent_session is nil")
 	}
-
 
 	// And codexDaemonSock succeeds when socket file exists:
 	sockDir := filepath.Join(dir, ".codex", "app-server-control")
@@ -710,5 +716,3 @@ func TestCollieWorkerPersistenceAndBackfill(t *testing.T) {
 		t.Fatalf("expected 36h-old ended worker vivim-input retained in superState.Workers")
 	}
 }
-
-

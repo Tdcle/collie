@@ -129,7 +129,7 @@ func serve() {
 	defer stop()
 	runDone := make(chan struct{})
 	go func() { defer close(runDone); sup.Run(ctx) }()
-	go srv.watchEndings(ctx)
+	go srv.refreshHostProjects(ctx)
 
 	hs := &http.Server{Handler: srv.Routes(), ReadHeaderTimeout: 10 * time.Second}
 	shutdownDone := make(chan struct{})

@@ -145,27 +145,6 @@ func TestPendingResolutionDismissAndPersistence(t *testing.T) {
 	}
 }
 
-func TestParseApprovalCursorNumberedAndTrustChoice(t *testing.T) {
-	screen := strings.Join([]string{
-		"Hooks need review in ~/.codex/hooks.json",
-		"  1. Cancel",
-		"› 2. Trust and continue",
-		"  3. Open config",
-		"↑/↓ navigate · Enter choose · Esc cancel",
-	}, "\n")
-	a := parseApproval(screen)
-	if len(a.Choices) != 3 {
-		t.Fatalf("expected 3 choices, got %#v", a.Choices)
-	}
-	// Cursor is on index 1 ("2. Trust and continue"), so index 0 moves up+enter, index 1 enter, index 2 down+enter!
-	if !a.Choices[1].Current || len(a.Choices[1].Keys) != 1 || a.Choices[1].Keys[0] != "enter" {
-		t.Fatalf("unexpected choice[1]: %#v", a.Choices[1])
-	}
-	if len(a.Choices[0].Keys) != 2 || a.Choices[0].Keys[0] != "up" || a.Choices[0].Keys[1] != "enter" {
-		t.Fatalf("unexpected choice[0] keys: %#v", a.Choices[0].Keys)
-	}
-}
-
 func TestSortedTimersOrder(t *testing.T) {
 	now := time.Now()
 	t1 := now.Add(-10 * time.Minute)

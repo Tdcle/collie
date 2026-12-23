@@ -1836,12 +1836,6 @@ func (sp *Super) list(opts listOptions) string {
 		}
 		return nil
 	}
-	var st PaneState
-	if opts.details && sp.s != nil && sp.s.fleet != nil {
-		lctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		st = sp.s.state(lctx)
-		cancel()
-	}
 	machines := sp.s.allMachines()
 	var extList []*External
 	if opts.details && sp.s != nil {
@@ -1882,7 +1876,7 @@ func (sp *Super) list(opts listOptions) string {
 			ag = strings.Join(have, ",")
 		}
 		if !opts.details {
-			fmt.Fprintf(&b, "  %s %s %s %s %s\n", id, state, m.Name, ag, sp.s.machineQuotaBrief(m.ID, sp.quotaModelsLocked(m.ID, nil)))
+			fmt.Fprintf(&b, "  %s %s %s %s %s\n", id, state, m.Name, ag, sp.s.machineQuotaBrief(m.ID, nil))
 			continue
 		}
 		fmt.Fprintf(&b, "  %-14s %-11s %s  installed=%s  last_worker_start=", id, state, m.Name, ag)
@@ -1902,7 +1896,7 @@ func (sp *Super) list(opts listOptions) string {
 			results = append(results, desc+")")
 		}
 		b.WriteString(firstNonEmpty(strings.Join(results, "; "), "unknown"))
-		if q := sp.s.machineQuotaBrief(m.ID, sp.quotaModelsLocked(m.ID, st.Agents)); q != "" {
+		if q := sp.s.machineQuotaBrief(m.ID, nil); q != "" {
 			fmt.Fprintf(&b, "  quotas=%s", q)
 		}
 		fmt.Fprintf(&b, "  home=%s\n", m.Home)
@@ -1951,41 +1945,6 @@ func (sp *Super) list(opts listOptions) string {
 	b.WriteString("sessions (sidebar standalone/project sessions; pass the id to `collie send <id> \"text\"` or `collie show <id>`):\n")
 	seenSess := map[string]bool{}
 	sessCount := 0
-	for _, a := range st.Agents {
-		if a.Name == routerName {
-			continue
-		}
-		if w := sp.st.Workers[a.Name]; w != nil && !w.Ended {
-			continue
-		}
-		meta := findMeta(a.Kind, a.Machine, a.Session, "p:"+a.PaneID)
-		if meta != nil && (meta.Deleted || meta.Archived) {
-			continue
-		}
-		if ck := canonicalSessionKey(a.Kind, a.Machine, a.Session); ck != "" {
-			seenSess[ck] = true
-		}
-		title := strings.TrimSpace(a.Topic)
-		if meta != nil && strings.TrimSpace(meta.Title) != "" {
-			title = strings.TrimSpace(meta.Title)
-		}
-		if title == "" {
-			title = firstNonEmpty(a.WorkspaceLabel, a.Name)
-		}
-		mLabel := "hub"
-		if a.Machine != "" {
-			if m := mByID[a.Machine]; m != nil && m.Name != "" {
-				mLabel = m.Name
-			} else {
-				mLabel = a.Machine
-			}
-		}
-		fmt.Fprintf(&b, "  %-32s %-8s %-8s @%-8s title=%q  cwd=%s\n", a.PaneID, a.Kind, a.Status, mLabel, clip(title, 40), a.Cwd)
-		sessCount++
-		if sessCount >= 18 {
-			break
-		}
-	}
 	for _, e := range extList {
 		if sessCount >= 18 || !e.CanSend {
 			continue

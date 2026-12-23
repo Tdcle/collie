@@ -458,7 +458,6 @@ func (s *Server) projectsSnapshot() []*Project {
 	if s.node {
 		return nil
 	}
-	s.triggerHostProjectSync()
 	projectStore.Lock()
 	defer projectStore.Unlock()
 	s.loadProjectsLocked()

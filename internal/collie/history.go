@@ -1,7 +1,6 @@
 package collie
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -94,79 +93,6 @@ func (s *Server) forgetSession(kind, machine, session string) {
 	if len(kept) != len(history.list) {
 		history.list = kept
 		s.saveHistory()
-	}
-}
-
-// watchEndings polls the fleet and records agents that went away.
-func (s *Server) watchEndings(ctx context.Context) {
-	type seen struct {
-		Ended
-		missed int
-	}
-	prev := map[string]*seen{}
-	tick := time.NewTicker(3 * time.Second)
-	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-		}
-		c, cancel := context.WithTimeout(ctx, 8*time.Second)
-		st := s.state(c)
-		cancel()
-		if !st.OK {
-			continue
-		}
-		online := map[string]bool{"": true}
-		for _, m := range st.Machines {
-			if m.Online {
-				online[m.ID] = true
-			}
-		}
-		now := map[string]bool{}
-		for _, a := range st.Agents {
-			now[a.PaneID] = true
-			// Collie's own session isn't one to reopen; its name can lag behind
-			// after a restart, its workspace label doesn't.
-			if a.Name == routerName || a.WorkspaceLabel == routerLabel || a.Name == dreamName || a.WorkspaceLabel == dreamLabel || a.Session == "" {
-				delete(prev, a.PaneID)
-				continue
-			}
-			kind := a.Kind
-			if kind == "antigravity" {
-				kind = "agy"
-			}
-			byCollie := s.isCollieWorkerSession(kind, a.Machine, a.Session, "p:"+a.PaneID)
-			if !byCollie && s.sup != nil && a.Name != "" {
-				s.sup.mu.Lock()
-				if w := s.sup.st.Workers[a.Name]; w != nil && (w.SpawnedFresh || w.Session == a.Session || w.PaneID == a.PaneID) {
-					byCollie = true
-				}
-				s.sup.mu.Unlock()
-			}
-			if byCollie && a.Session != "" {
-				s.markCollieWorkerSession(kind, a.Machine, a.Session, "")
-			}
-			prev[a.PaneID] = &seen{Ended: Ended{Kind: kind, Machine: a.Machine, Cwd: a.Cwd, Title: a.Topic, Name: a.Name, Session: a.Session, CollieWorker: byCollie}}
-			s.forgetSession(kind, a.Machine, a.Session)
-		}
-		for id, p := range prev {
-			if now[id] {
-				continue
-			}
-			if !online[p.Machine] {
-				continue // the machine went away, not the agent
-			}
-			// Two misses in a row: an agent can briefly disappear while restarting.
-			if p.missed++; p.missed < 2 {
-				continue
-			}
-			delete(prev, id)
-			e := p.Ended
-			e.Ended = time.Now()
-			s.remember(&e)
-		}
 	}
 }
 
