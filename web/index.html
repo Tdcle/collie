@@ -73,10 +73,6 @@
           <svg viewBox="0 0 24 24"><path d="M3 6.5A2 2 0 0 1 5 4.5h4.2a2 2 0 0 1 1.56.75l1.18 1.5H19a2 2 0 0 1 2 2v3.25"/><path d="M3 9v8.5a2 2 0 0 0 2 2h7.5"/><path d="M18 14v6M15 17h6"/></svg>
           <span>新建项目</span>
         </button>
-        <button type="button" class="create-btn" id="btn-new-session" title="在指定电脑与目录新建独立对话会话">
-          <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
-          <span>新建会话</span>
-        </button>
       </div>
     </nav>
 
@@ -117,9 +113,6 @@
       <section class="group" id="session-group">
         <div class="group-head">
           <h2><span id="session-group-title">会话</span> <span class="count" id="session-count"></span></h2>
-          <button type="button" class="group-add" data-open-launch="session" title="新建独立会话">
-            <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
-          </button>
         </div>
         <ul class="list" id="session-list"></ul>
       </section>
@@ -456,24 +449,15 @@
   </aside>
 </div>
 
-<!-- ───────────── launcher (project / project-session / standalone session) ───────────── -->
+<!-- Project editor -->
 <dialog class="sheet launch-sheet" id="launch">
   <form method="dialog" id="launch-form">
     <header class="sheet-head">
-      <h3 id="launch-title">新建独立会话</h3>
+      <h3 id="launch-title">新建项目</h3>
       <button class="icon-btn" value="cancel" formnovalidate title="关闭"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
     </header>
     <div class="sheet-body">
-      <p class="sheet-note muted" id="launch-note"></p>
-
-      <div class="proj-bind-card" id="l-proj-banner" hidden>
-        <div class="pbc-ico"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4.2a2 2 0 0 1 1.55.74l1.2 1.51H19a2 2 0 0 1 2 2v1.25H6.6a2 2 0 0 0-1.92 1.45L3 18V7Z"/><path d="M4.68 12.95A2 2 0 0 1 6.6 11.5h13.75a1.3 1.3 0 0 1 1.25 1.66l-1.55 5.4A2 2 0 0 1 18.13 20H4.5a1.3 1.3 0 0 1-1.25-1.66Z"/></svg></div>
-        <div class="pbc-main">
-          <div class="pbc-title"><b id="l-proj-banner-name"></b><span class="tag" id="l-proj-banner-machine"></span></div>
-          <div class="pbc-path mono" id="l-proj-banner-cwd"></div>
-        </div>
-        <button type="button" class="btn small ghost" id="l-proj-subdir-btn">选择子目录</button>
-      </div>
+      <p class="sheet-note muted">选择电脑、默认 Agent 和项目目录，已有会话将按项目归组。</p>
 
       <div class="field" id="l-machine-field" hidden>
         <label id="l-machine-label">目标电脑</label>
@@ -481,7 +465,7 @@
       </div>
 
       <div class="field">
-        <label id="l-kind-label">Agent</label>
+        <label>默认 Agent</label>
         <div class="kinds" id="kinds">
           <label class="kind-card"><input type="radio" name="kind" value="codex" checked>
             <svg viewBox="0 0 24 24"><path d="M12 2.9 19.88 7.45v9.1L12 21.1 4.12 16.55v-9.1Z"/><path d="M12 8.2 15.29 10.1v3.8L12 15.8 8.71 13.9v-3.8Z"/><path d="M12 8.2 19.88 7.45M15.29 10.1 19.88 16.55M15.29 13.9 12 21.1M8.71 13.9 4.12 16.55M8.71 10.1 4.12 7.45M12 8.2V2.9"/></svg><b>Codex</b><small>codex</small></label>
@@ -527,29 +511,16 @@
         </div>
       </div>
 
-      <div class="field" id="l-proj-name-field" hidden>
+      <div class="field">
         <label for="l-proj-name">项目名称</label>
         <input id="l-proj-name" maxlength="60" placeholder="自动使用目录名，也可自定义名称" autocomplete="off">
       </div>
-
-      <div class="field" id="l-prompt-field">
-        <label for="l-prompt">首条任务指令 <span class="muted">可选</span></label>
-        <textarea id="l-prompt" rows="2" placeholder="留空则直接进入对话界面；填写后启动即自动发送首条指令"></textarea>
-      </div>
-
-      <details class="set-adv" id="l-adv-field">
-        <summary>高级选项（命令行固定代号）</summary>
-        <div class="field" style="margin-top:8px">
-          <input id="l-name" pattern="[a-z][a-z0-9_\-]{0,31}" placeholder="留空自动命名（小写字母开头，可含数字、- 和 _）" autocomplete="off" autocapitalize="off" spellcheck="false">
-        </div>
-      </details>
 
       <p class="form-error" id="launch-error"></p>
     </div>
     <footer class="sheet-foot">
       <button class="btn" value="cancel" formnovalidate>取消</button>
-      <button class="btn" id="launch-proj-start" value="proj-go" hidden>创建并开始对话</button>
-      <button class="btn primary" id="launch-go" value="go">启动会话</button>
+      <button class="btn primary" id="launch-go" value="go">创建项目</button>
     </footer>
   </form>
 </dialog>
@@ -646,7 +617,6 @@
 </div>
 
 <div class="menu sess-pop-menu" id="proj-pop-menu" hidden>
-  <button type="button" data-pact="new-sess">在此项目新建会话</button>
   <button type="button" data-pact="edit">编辑项目设置</button>
   <hr>
   <button type="button" data-pact="delete" class="danger">移除项目</button>

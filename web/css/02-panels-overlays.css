@@ -399,24 +399,6 @@ a.fpath:hover {
 .kind-card:has(input:checked) svg { color: var(--signal); }
 dialog.sheet.launch-sheet { width: min(560px, 94vw); }
 
-.sheet .proj-bind-card { margin: 4px 20px 6px; }
-.sheet .set-adv { padding: 4px 20px 10px; }
-.sheet .set-adv .field { padding: 6px 0 0; }
-
-/* Project Context Card when launching inside a project */
-.proj-bind-card {
-  display: flex; align-items: center; gap: 11px; padding: 11px 13px;
-  border-radius: 12px; border: 1px solid color-mix(in srgb, var(--signal) 32%, var(--line));
-  background: color-mix(in srgb, var(--signal-soft) 55%, var(--surface));
-}
-.proj-bind-card .pbc-ico {
-  width: 34px; height: 34px; border-radius: 9px; display: grid; place-items: center;
-  background: var(--surface); border: 1px solid var(--line); color: var(--signal); flex: none;
-}
-.proj-bind-card .pbc-ico svg { width: 18px; height: 18px; }
-.proj-bind-card .pbc-main { flex: 1; min-width: 0; display: grid; gap: 2px; }
-.proj-bind-card .pbc-title { display: flex; align-items: center; gap: 7px; font-size: 13.5px; }
-.proj-bind-card .pbc-path { font-size: 11.5px; color: var(--fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* Hierarchical Expandable Directory Tree Picker */
 .dir-head-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }

@@ -3261,6 +3261,7 @@ async function runRoleProfilesTests() {
   let nextSaveError = "";
   const savedPayloads = [];
   const modelFetches = [];
+  const projectWrites = [];
 
   const modelCatalogs = {
     codex: {
@@ -3340,6 +3341,10 @@ async function runRoleProfilesTests() {
       if (url.includes("/api/session")) {
         return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true }) };
       }
+      if (url === "/api/projects" && method === "POST") {
+        projectWrites.push(JSON.parse(opts.body));
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ project: { id: "p-test" } }) };
+      }
       if (url.includes("/api/super/settings")) {
         if (method === "POST") {
           const parsed = JSON.parse(opts.body || "{}");
@@ -3408,7 +3413,7 @@ async function runRoleProfilesTests() {
   vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
   vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
   vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
-  const roleJS = withFixture(appJS, "settingsHTML, modelsFor, engineOptions");
+  const roleJS = withFixture(appJS, "settingsHTML, modelsFor, engineOptions, workerExtId, historyExternal, get ext() { return ext; }");
   vm.runInContext(roleJS, ctx, { filename: "web/app.js" });
   await new Promise((r) => setTimeout(r, 80));
 
@@ -3437,6 +3442,36 @@ async function runRoleProfilesTests() {
   // 11a. Existing role profiles render inside settings page & obsolete watchdog card is removed
   const settingsBodyHtml = getEl("#panel-body").innerHTML;
   const launcher = fs.readFileSync("web/index.html", "utf8");
+  // Match the actual Go mux registrations. A forwarding switch alone is not a route.
+  const routes = new Set(["server", "hub"].flatMap((name) =>
+    [...fs.readFileSync("internal/collie/" + name + ".go", "utf8")
+      .matchAll(/(?:mux\.Handle(?:Func)?|api)\("((?:GET|POST) \/api\/[^"]+)"/g)].map(m => m[1])));
+  for (const route of ["POST /api/projects", "POST /api/projects/{id}/update", "GET /api/dirs",
+    "POST /api/dirs", "POST /api/codex/send", "GET /api/external/{id}/chat", "POST /api/external/{id}/send"]) {
+    assert(routes.has(route), "unregistered " + route);
+  }
+  assert(!routes.has("POST /api/agents"));
+  assert.doesNotMatch(appJS, /\/api\/agents\b|\/takeover\b|data-proj-new|data-launch-on/);
+  assert.doesNotMatch(launcher, /launch-proj-start|btn-new-session|new-sess|data-open-launch="session"/);
+  const submitProject = listeners.get("#launch-form:submit");
+  assert.equal(submitProject?.length, 1);
+  getEl("#launch").open = true;
+  getEl("input[name=kind]:checked").value = "codex";
+  getEl("#l-cwd").value = "~/repo";
+  await submitProject[0]({ submitter: { value: "go" }, preventDefault() {} });
+  assert.equal(projectWrites.length, 1);
+  assert.equal(projectWrites[0].cwd, "~/repo");
+  assert.equal(getEl("#launch").open, false);
+  assert.equal(getEl("#launch-error").textContent, "");
+  for (const [kind, driver, prefix] of [["codex", "app-server", "cx-"], ["agy", "acp", "ag-cli-"]]) {
+    const session = { kind, driver, machine: "wlc", session: "test-session" };
+    const id = ctx.fixture.workerExtId(session);
+    assert.equal(id, prefix + "test-session@wlc");
+    ctx.fixture.ext.push({ ...session, id, can_send: true });
+    assert.equal(ctx.fixture.historyExternal(session).id, id);
+    assert(!ctx.fixture.historyExternal({ ...session, machine: "other" }));
+    ctx.fixture.ext.pop();
+  }
   assert.deepEqual([...launcher.matchAll(/name="kind" value="([^"]+)"/g)].map(m => m[1]), ["codex", "antigravity"]);
   assert.match(launcher, /name="kind" value="codex" checked/);
   const optionValues = (html) => [...html.matchAll(/<option value="([^"]*)"/g)].map(m => m[1]);

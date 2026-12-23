@@ -1,25 +1,37 @@
 #!/bin/sh
-# Build Collie for macOS, Linux and Windows and publish a GitHub release.
-#
-#   scripts/release.sh v0.1.0          build, then create the release
-#   scripts/release.sh v0.1.0 --dry    build only (into dist/)
-#
-# install.sh / install.ps1 download releases/latest/download/collie-<os>-<arch>[.exe],
-# so the asset names below are part of the contract.
+# Validate and push a release tag, or build the six assets locally with --dry.
+# Only the tag workflow publishes GitHub Release assets.
 set -eu
 
-version=${1:?usage: scripts/release.sh vX.Y.Z [--dry]}
-dry=${2:-}
+usage() {
+  echo "usage: scripts/release.sh vX.Y.Z [--dry]" >&2
+  exit 2
+}
+case "$#" in
+  1) dry=false ;;
+  2) [ "$2" = "--dry" ] || usage; dry=true ;;
+  *) usage ;;
+esac
+version=$1
+case "$version" in *[!v0-9.]*) usage ;; esac
+printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || usage
 cd "$(dirname "$0")/.."
 
-case "$version" in v[0-9]*) ;; *) echo "version must look like v0.1.0" >&2; exit 2 ;; esac
-if [ -z "$dry" ] && [ -n "$(git status --porcelain)" ]; then
-  echo "commit your changes first: a release is built from what is committed" >&2
-  exit 1
+if [ "$dry" = false ]; then
+  status=$(git status --porcelain)
+  [ -z "$status" ] || { echo "commit your changes first" >&2; exit 1; }
+  [ "$(git branch --show-current)" = main ] || { echo "release from main" >&2; exit 1; }
+  revision=$(git rev-parse HEAD)
 fi
 
 echo "running tests..."
 go test ./... -count=1
+
+if [ "$dry" = false ]; then
+  git tag -a "$version" "$revision" -m "Collie $version"
+  git push origin "refs/tags/$version"
+  exit 0
+fi
 
 rm -rf dist && mkdir -p dist
 for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
@@ -32,11 +44,3 @@ for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64 wi
 done
 (cd dist && shasum -a 256 collie-* > checksums.txt)
 cat dist/checksums.txt
-
-[ "$dry" = "--dry" ] && exit 0
-
-git tag -a "$version" -m "Collie $version"
-git push origin "$version"
-gh release create "$version" dist/collie-* dist/checksums.txt \
-  --title "Collie $version" \
-  --notes "macOS / Linux 安装：\`curl -fsSL https://raw.githubusercontent.com/Tdcle/collie/main/docs/install.sh | sh\`；Windows（PowerShell）安装：\`powershell -ExecutionPolicy Bypass -Command \"& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Tdcle/collie/main/docs/install.ps1)))\"\`（做 hub 加 \`hub\`，加入电脑见 README）。也可以直接下载下面对应平台的二进制。"

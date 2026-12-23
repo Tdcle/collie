@@ -846,10 +846,10 @@
     return s;
   }
   const workerActive = (w) => Boolean(w && !w.ended && !w.stopped);
-  const isStructuredWorker = (w) => Boolean(w && w.driver && w.driver !== "legacy");
+  const isStructuredWorker = (w) => Boolean(w && w.driver && w.driver !== "legacy" && w.driver !== "rpc");
   const workerExtId = (w) => {
     if (!w || !w.session) return "";
-    const prefix = w.driver === "acp" ? "ag-cli-" : w.driver === "rpc" ? "pi-cli-" : "cx-";
+    const prefix = w.driver === "acp" ? "ag-cli-" : "cx-";
     const local = prefix + w.session;
     return w.machine ? `${local}@${w.machine}` : local;
   };
@@ -866,7 +866,13 @@
     return false;
   }
   const isWorker = (name) => sup.workers.some((w) => w.name === name && workerActive(w));
-  const paneOf = (name) => state.agents.find((a) => a.name === name)?.pane_id;
+  function workerHref(name) {
+    const w = sup.workers.find((x) => x.name === name && workerActive(x));
+    const xid = isStructuredWorker(w) && workerExtId(w);
+    if (xid) return "#/x/" + encodeURIComponent(xid);
+    const pane = state.agents.find((a) => a.name === name)?.pane_id;
+    return pane ? "#/p/" + encodeURIComponent(pane) : "";
+  }
   // A worker's status as the sidebar shows it (which knows when it waits on
   // background work), else as Collie last saw it.
   const workerStatus = (w) => {
@@ -964,7 +970,6 @@
     return best;
   }
   const MORE_ICO = '<svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/></svg>';
-  const PLUS_ICO = '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>';
   const CHEV_RIGHT_ICO = '<svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>';
 
   function title(v) {

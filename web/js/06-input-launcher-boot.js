@@ -646,24 +646,8 @@
     syncComposerBtn(form);
   }
 
-  bindComposer($("#composer"), $("#input"), async (text) => {
-    if (!current) return;
-    let v = find(current);
-    if (!v) {
-      // The page may be behind (e.g. the hub restarted); look again before giving up.
-      try { await readSnapshot("state"); renderSide(); } catch {}
-      v = find(current) || { pane_id: current, is_agent: false };
-    }
-    if (!text.trim()) { sendKeys(["enter"]); return; }
-    const th = $("#thread");
-    if (v.is_agent) addPendingThreadMsg(th, text);
-    try {
-      if (v.is_agent) await api(`/api/agents/${encodeURIComponent(current)}/prompt`, { body: { text } });
-      else await api(paneURL(current, "text"), { body: { text, enter: true } });
-    } catch (err) {
-      if (v.is_agent) removePendingThreadMsg(th, text);
-      throw new Error(err.message.includes("blocked") ? "agent 正在等你确认，先处理上面的确认卡片" : err.message);
-    }
+  bindComposer($("#composer"), $("#input"), async () => {
+    throw new Error("旧窗口已停用，请从侧栏打开原生会话");
   }, () => (current || "").includes("@") ? current.slice(current.lastIndexOf("@") + 1) : "");
 
   // ───────────────────────────── rename dialog & session lifecycle actions
@@ -886,14 +870,7 @@
     const openLaunchBtn = e.target.closest("[data-open-launch]");
     if (openLaunchBtn) {
       e.preventDefault();
-      openLauncher({ mode: openLaunchBtn.dataset.openLaunch === "project" ? "project" : "session" });
-      return;
-    }
-    const projNewBtn = e.target.closest("[data-proj-new]");
-    if (projNewBtn) {
-      e.preventDefault(); e.stopPropagation();
-      const proj = (state.projects || []).find((p) => p.id === projNewBtn.dataset.projNew);
-      if (proj) openLauncher({ mode: "project-session", project: proj });
+      openLauncher();
       return;
     }
     const pb = e.target.closest("[data-pmenu]");
@@ -916,8 +893,7 @@
       const proj = (state.projects || []).find((p) => p.id === projPopId);
       closeProjPop();
       if (proj) {
-        if (pact === "new-sess") openLauncher({ mode: "project-session", project: proj });
-        if (pact === "edit") openLauncher({ mode: "project", editProject: proj });
+        if (pact === "edit") openLauncher(proj);
         if (pact === "delete") removeProject(proj).catch((err) => toast(err.message, "attn"));
       }
       return;
@@ -1031,16 +1007,12 @@
     } catch (err) { toast(err.message, "attn"); }
   });
 
-  // ───────────────────────────── launcher (Project / Project-Session / Standalone Session + File Tree)
+  // Project editor and directory picker
   const sheet = $("#launch");
   const cwdInput = $("#l-cwd");
-  const nameInput = $("#l-name");
   const projNameInput = $("#l-proj-name");
-  let nameTouched = false, projNameTouched = false;
-  let launchMode = "session"; // "session" | "project" | "project-session"
-  let activeLaunchProj = null;
+  let projNameTouched = false;
   let editingProj = null;
-  let projSubdirOpen = false;
 
   function suggestProjectNameFromCwd(p) {
     if (projNameTouched && projNameInput.value.trim()) return;
@@ -1050,10 +1022,6 @@
     projNameInput.value = s.split(/[\\/]/).pop() || s;
   }
 
-  function suggestName() {
-    if (!nameTouched) nameInput.value = "";
-    fillLaunchModels();
-  }
   let launchSeq = 0;
   async function fillLaunchModels(presetModel, presetEffort) {
     const seq = ++launchSeq, kind = $("input[name=kind]:checked")?.value;
@@ -1101,8 +1069,8 @@
   const recentKey = () => "recentDirs" + (pickMachine ? ":" + pickMachine : "");
   function renderMachinePick(silent = false) {
     const ms = runnableMachines(pickMachine);
-    $("#l-machine-field").hidden = launchMode === "project-session" || ms.length < 2;
-    if (launchMode !== "project-session" && !ms.some((m) => m.id === pickMachine)) pickMachine = ms[0]?.id || "";
+    $("#l-machine-field").hidden = ms.length < 2;
+    if (!ms.some((m) => m.id === pickMachine)) pickMachine = ms[0]?.id || "";
     $("#l-machines").innerHTML = ms.map((m) => `<button type="button" class="${m.id === pickMachine ? "on" : ""}" data-m="${esc(m.id)}">
       ${osGlyph(m.os)}${esc(m.name)}${m.local ? "<small>hub</small>" : ""}</button>`).join("");
     markKinds(silent);
@@ -1334,7 +1302,7 @@
       if (seq !== treeReqSeq) return;
       const disp = node.display && node.display.startsWith("~") ? node.display : node.path;
       cwdInput.value = disp;
-      if (launchMode === "project") suggestProjectNameFromCwd(disp);
+      suggestProjectNameFromCwd(disp);
       const { root, chain } = inferRootAndChain(disp);
       treeRoot = root;
       const uncachedSteps = [];
@@ -1363,11 +1331,7 @@
 
   function renderRecentDirs() {
     const recent = store.get(recentKey(), []);
-    const mProjs = launchMode === "session" ? (state.projects || []).filter((p) => (p.machine || "") === (pickMachine || "")) : [];
-    const chips = [
-      ...mProjs.map((p) => ({ label: "📁 " + p.name, path: p.cwd })),
-      ...recent.filter((d) => !mProjs.some((p) => p.cwd === d)).slice(0, 5).map((d) => ({ label: d, path: d })),
-    ];
+    const chips = recent.slice(0, 5).map((d) => ({ label: d, path: d }));
     const recEl = $("#recent");
     if (!recEl) return;
     recEl.hidden = chips.length === 0;
@@ -1425,7 +1389,7 @@
     $("#launch-error").textContent = "";
     const p = row.dataset.dtPath, nk = treeNormKey(p);
     cwdInput.value = p;
-    if (launchMode === "project") suggestProjectNameFromCwd(p);
+    suggestProjectNameFromCwd(p);
     if (!treeExpanded.has(nk)) {
       treeExpanded.add(nk);
       if (!treeCache.has(pickMachine + "::" + nk)) {
@@ -1500,13 +1464,6 @@
     if (e.key === "Enter") { e.preventDefault(); submitMkdir(); }
   });
 
-  $("#l-proj-subdir-btn")?.addEventListener("click", () => {
-    projSubdirOpen = !projSubdirOpen;
-    $("#l-dir-field").hidden = !projSubdirOpen;
-    $("#l-proj-subdir-btn").textContent = projSubdirOpen ? "收起目录树" : "选择子目录";
-    if (projSubdirOpen) resetDir(cwdInput.value);
-  });
-
   $("#l-machines").addEventListener("click", (e) => {
     const b = e.target.closest("[data-m]");
     if (!b) return;
@@ -1515,89 +1472,36 @@
     store.set("machine", pickMachine);
     renderMachinePick(true);
     resetDir();
-    suggestName();
+    fillLaunchModels();
   });
 
-  function syncLaunchModeUI() {
-    const isProj = launchMode === "project";
-    const isProjSess = launchMode === "project-session";
-    $("#launch-title").textContent = isProj ? (editingProj ? "编辑项目设置" : "新建项目")
-      : isProjSess ? `在「${activeLaunchProj?.name || "项目"}」下新建会话` : "新建独立会话";
-    $("#launch-note").textContent = isProj
-      ? "先选择电脑与默认 Agent，再在目录树中选中代码库文件夹。项目会固定在左侧顶部，后续一键开启绑定目录的新对话。"
-      : isProjSess
-      ? "已自动绑定该项目的电脑与工作目录，选择本次要用的 Agent 即可开始对话。"
-      : "先选择目标电脑与 Agent，再在目录树中选择工作目录启动一个独立对话会话。";
-    $("#l-kind-label").textContent = isProj ? "默认 Agent" : "Agent";
-    $("#l-model-label").innerHTML = (isProj ? "默认模型与思考强度" : "模型与思考强度") + ' <span class="muted">可选</span>';
-    $("#l-dir-label").textContent = isProj ? "选择项目目录（点击展开子目录）" : "工作目录（点击展开子目录）";
-
-    $("#l-proj-banner").hidden = !isProjSess;
-    if (isProjSess && activeLaunchProj) {
-      $("#l-proj-banner-name").textContent = activeLaunchProj.name;
-      $("#l-proj-banner-machine").textContent = machineName(activeLaunchProj.machine);
-      $("#l-proj-banner-cwd").textContent = tilde(activeLaunchProj.cwd);
-      $("#l-proj-subdir-btn").textContent = projSubdirOpen ? "收起目录树" : "选择子目录";
-    }
-    $("#l-dir-field").hidden = isProjSess && !projSubdirOpen;
-    $("#l-proj-name-field").hidden = !isProj;
-    $("#l-prompt-field").hidden = isProj;
-    $("#l-adv-field").hidden = isProj;
-    $("#dir-path-row").hidden = true;
-    $("#dir-mkdir-row").hidden = true;
-
-    const projStartBtn = $("#launch-proj-start"), goBtn = $("#launch-go");
-    projStartBtn.hidden = !(isProj && !editingProj);
-    goBtn.textContent = isProj ? (editingProj ? "保存修改" : "创建项目") : "启动会话";
-  }
-
-  function openLauncher(opts = {}) {
-    if (typeof opts === "string") opts = { mode: "session", machine: opts };
-    launchMode = opts.mode || "session";
-    activeLaunchProj = opts.project || null;
-    editingProj = opts.editProject || null;
-    projSubdirOpen = false;
-    nameTouched = false;
+  function openLauncher(project = null) {
+    editingProj = project;
     projNameTouched = Boolean(editingProj);
     $("#launch-error").textContent = "";
-    $("#l-prompt").value = "";
-    nameInput.value = "";
-
     const savedM = store.get("machine", null);
     const defaultM = sideMachine !== null ? sideMachine : (savedM !== null ? savedM : preferredWorkMachine(""));
-    pickMachine = editingProj ? (editingProj.machine || "")
-      : activeLaunchProj ? (activeLaunchProj.machine || "")
-      : typeof opts.machine === "string" ? opts.machine : defaultM;
-
-    syncLaunchModeUI();
+    pickMachine = editingProj ? (editingProj.machine || "") : defaultM;
+    $("#launch-title").textContent = editingProj ? "编辑项目设置" : "新建项目";
+    $("#launch-go").textContent = editingProj ? "保存修改" : "创建项目";
+    $("#dir-path-row").hidden = true;
+    $("#dir-mkdir-row").hidden = true;
     renderMachinePick(true);
 
-    const wantKind = editingProj?.kind || activeLaunchProj?.kind || store.get("kind", "codex");
+    const wantKind = editingProj?.kind || store.get("kind", "codex");
     const kindVal = wantKind === "agy" ? "antigravity" : wantKind;
     const radio = $$("input[name=kind]").find((r) => r.value === kindVal);
     if (radio && !radio.disabled) radio.checked = true;
     markKinds(true);
 
-    const presetModel = editingProj ? (editingProj.model || "") : activeLaunchProj?.model ? activeLaunchProj.model : undefined;
-    const presetEffort = editingProj ? (editingProj.effort || "") : activeLaunchProj?.effort ? activeLaunchProj.effort : undefined;
-    fillLaunchModels(presetModel, presetEffort);
-
-    if (editingProj) {
-      projNameInput.value = editingProj.name || "";
-      resetDir(editingProj.cwd || "~");
-    } else if (activeLaunchProj) {
-      cwdInput.value = activeLaunchProj.cwd || "~";
-    } else {
-      projNameInput.value = "";
-      resetDir(opts.cwd || "");
-    }
+    fillLaunchModels(editingProj?.model, editingProj?.effort);
+    projNameInput.value = editingProj?.name || "";
+    resetDir(editingProj?.cwd || "");
     sheet.showModal();
   }
 
-  $("#btn-new-project")?.addEventListener("click", () => openLauncher({ mode: "project" }));
-  $("#btn-new-session")?.addEventListener("click", () => openLauncher({ mode: "session" }));
-  $$("input[name=kind]").forEach((r) => r.addEventListener("change", () => suggestName()));
-  nameInput.addEventListener("input", () => { nameTouched = true; });
+  $("#btn-new-project")?.addEventListener("click", () => openLauncher());
+  $$("input[name=kind]").forEach((r) => r.addEventListener("change", () => fillLaunchModels()));
   projNameInput?.addEventListener("input", () => { projNameTouched = true; });
   $("#recent").addEventListener("click", (e) => {
     const d = e.target.closest("button")?.dataset.d;
@@ -1605,80 +1509,46 @@
   });
 
   $("#launch-form").addEventListener("submit", async (e) => {
-    const action = e.submitter?.value;
-    if (action !== "go" && action !== "proj-go") return;
+    if (e.submitter?.value !== "go") return;
     e.preventDefault();
     const rawKind = $("input[name=kind]:checked").value;
     const kind = rawKind === "antigravity" ? "agy" : rawKind;
     const cwd = cwdInput.value.trim() || "~";
     const seq = launchSeq;
-    const info = await modelsFor(rawKind, pickMachine);
-    if (seq !== launchSeq || !sheet.open) return;
-    const { model, effort } = modelChoice(info, $("#l-model").value, $("#l-effort").value);
-    const go = $("#launch-go"), projGo = $("#launch-proj-start");
-    go.disabled = true; projGo.disabled = true;
-    const prevText = go.textContent;
-    go.textContent = launchMode === "project" && action === "go" ? "保存中…" : "启动中…";
+    const go = $("#launch-go");
+    if (go.disabled) return;
+    go.disabled = true;
+    go.textContent = "保存中…";
     $("#launch-error").textContent = "";
     try {
-      if (launchMode === "project") {
-        const projBody = {
-          name: projNameInput.value.trim(),
-          machine: pickMachine,
-          cwd,
-          kind,
-          model,
-          effort,
-        };
-        let savedProj;
-        if (editingProj) {
-          savedProj = (await api(`/api/projects/${encodeURIComponent(editingProj.id)}/update`, { body: projBody })).project;
-          toast("已更新项目设置");
-        } else {
-          savedProj = (await api("/api/projects", { body: projBody })).project;
-          if (savedProj) setProjOpen(savedProj.id, true);
-        }
-        store.set("kind", rawKind);
-        store.set("machine", pickMachine);
-        saveLastModel(rawKind, pickMachine, model, effort);
-        store.set(recentKey(), [cwd, ...store.get(recentKey(), []).filter((d) => d !== cwd)].slice(0, 8));
-        await refreshSessionMeta();
-        if (action === "proj-go" && savedProj) {
-          const r = await api("/api/agents", { body: {
-            kind: rawKind, name: "", cwd: savedProj.cwd, prompt: "", machine: pickMachine,
-            model, effort, project_id: savedProj.id,
-          } });
-          sheet.close();
-          if (r.warning) toast(r.warning, "attn");
-          location.hash = "#/p/" + encodeURIComponent(r.pane_id);
-        } else {
-          sheet.close();
-          if (!editingProj) toast(`已创建项目「${savedProj?.name || projBody.name}」`);
-        }
-        return;
-      }
-
-      const body = {
-        kind: rawKind,
-        name: nameInput.value.trim(),
-        cwd,
-        prompt: $("#l-prompt").value,
+      const info = await modelsFor(rawKind, pickMachine);
+      if (seq !== launchSeq || !sheet.open) return;
+      const { model, effort } = modelChoice(info, $("#l-model").value, $("#l-effort").value);
+      const projBody = {
+        name: projNameInput.value.trim(),
         machine: pickMachine,
+        cwd,
+        kind,
         model,
         effort,
-        project_id: launchMode === "project-session" && activeLaunchProj ? activeLaunchProj.id : "",
       };
-      const r = await api("/api/agents", { body });
+      let savedProj;
+      if (editingProj) {
+        savedProj = (await api(`/api/projects/${encodeURIComponent(editingProj.id)}/update`, { body: projBody })).project;
+        toast("已更新项目设置");
+      } else {
+        savedProj = (await api("/api/projects", { body: projBody })).project;
+        if (savedProj) setProjOpen(savedProj.id, true);
+      }
       store.set("kind", rawKind);
       store.set("machine", pickMachine);
       saveLastModel(rawKind, pickMachine, model, effort);
       store.set(recentKey(), [cwd, ...store.get(recentKey(), []).filter((d) => d !== cwd)].slice(0, 8));
-      if (activeLaunchProj) setProjOpen(activeLaunchProj.id, true);
       sheet.close();
-      if (r.warning) toast(r.warning, "attn");
-      location.hash = "#/p/" + encodeURIComponent(r.pane_id);
+      if (!editingProj) toast('已创建项目「' + (savedProj?.name || projBody.name) + '」');
+      refreshSessionMeta().catch((err) => toast(err.message, "attn"));
     } catch (err) { $("#launch-error").textContent = err.message; }
-    finally { go.disabled = false; projGo.disabled = false; go.textContent = prevText; }
+    finally { go.disabled = false; go.textContent = editingProj ? "保存修改" : "创建项目"; }
   });
 
   // ───────────────────────────── viewport (mobile keyboard)
@@ -1811,20 +1681,15 @@
 
     const projItems = (state.projects || []).map((p) => ({
       key: "project/" + p.id, ico: GLYPHS.folder,
-      title: `${p.name} · 新建会话`,
+      title: p.name + " · 项目设置",
       sub: `${machineName(p.machine)} · ${tilde(p.cwd)} · 默认 ${KIND_LABEL[p.kind] || p.kind}`,
       meta: "项目",
-      run: () => openLauncher({ mode: "project-session", project: p }),
+      run: () => openLauncher(p),
     })).filter((x) => match(x.title, x.sub, x.meta));
 
     const navActs = [
       { ico: GLYPHS.collie, title: "和 Collie 对话", sub: "回到主协调对话界面", meta: "视图", run: () => { location.hash = "#/collie"; } },
-      { ico: GLYPHS.folder, title: "新建项目", sub: "绑定某台电脑上的代码库目录，在左侧顶部固定管理", meta: "操作", run: () => openLauncher({ mode: "project" }) },
-      { ico: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>', title: "新建独立会话", sub: "在指定电脑与目录启动独立 Agent 对话", meta: "操作", run: () => openLauncher({ mode: "session" }) },
-      ...runnableMachines().map((m) => ({
-        ico: osGlyph(m.os), title: `在 ${m.name} 上新建会话`, sub: `${m.os || "本地"} · ${tilde(m.home || "~")}`, meta: "电脑",
-        run: () => openLauncher(m.id),
-      })),
+      { ico: GLYPHS.folder, title: "新建项目", sub: "绑定某台电脑上的代码库目录，在左侧顶部固定管理", meta: "操作", run: () => openLauncher() },
       { ico: '<svg viewBox="0 0 24 24"><path d="M3 12h4l2.5-6.5 4 13L16 12h5"/></svg>', title: "运行监控", sub: "查看系统健康总览、交付趋势、引擎与存储水位", meta: "导航", run: () => { location.hash = "#/eval"; if (view === "eval") openPanel("eval"); } },
       { ico: '<svg viewBox="0 0 24 24"><path d="M5 4.5A2.5 2.5 0 0 1 7.5 2H19v18H7.5A2.5 2.5 0 0 0 5 22.5z"/><path d="M9 7h6M9 11h6"/></svg>', title: "长期记忆", sub: "按分栏查看或编辑 Collie 的长期指令、经验笔记与归档", meta: "导航", run: () => { location.hash = "#/memory"; } },
       { ico: '<svg viewBox="0 0 24 24"><circle cx="12" cy="13" r="8"/><path d="M12 9v4.2l2.8 1.8M9.5 2h5"/></svg>', title: "定时任务", sub: "创建或管理每日巡检与延后提醒", meta: "导航", run: () => { location.hash = "#/timers"; } },

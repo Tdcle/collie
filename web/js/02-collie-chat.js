@@ -966,10 +966,10 @@
     if (view === "collie") renderTarget();
     const multiM = runnableMachines().length > 1 || (state.machines || []).some((m) => !m.local);
     const crewHTML = active.length ? `<span class="crew-label">执行中</span>` + active.map((w) => {
-      const pane = paneOf(w.name);
+      const link = workerHref(w.name);
       const wWhere = multiM && w.machine ? `<span class="wm">@${esc(machineName(w.machine))}</span>` : "";
       const tip = [STATUS_LABEL[workerStatus(w)] || workerStatus(w), w.task || ""].filter(Boolean).join(" · ");
-      return `<span class="chip-wrap"><a class="chip" ${pane ? `href="#/p/${encodeURIComponent(pane)}"` : ""} title="${esc(tip)}"><span class="dot ${esc(workerStatus(w))}"></span>${esc(w.name)}${wWhere}<span class="k">${esc(KIND_LABEL[w.kind] || w.kind)}</span></a><button type="button" class="chip-stop" data-stop-worker="${esc(w.name)}" title="停止 ${esc(w.name)}">×</button></span>`;
+      return `<span class="chip-wrap"><a class="chip" ${link ? `href="${link}"` : ""} title="${esc(tip)}"><span class="dot ${esc(workerStatus(w))}"></span>${esc(w.name)}${wWhere}<span class="k">${esc(KIND_LABEL[w.kind] || w.kind)}</span></a><button type="button" class="chip-stop" data-stop-worker="${esc(w.name)}" title="停止 ${esc(w.name)}">×</button></span>`;
     }).join("") : "";
     const box = $("#super-thread");
     const scroller = box.parentElement;
@@ -1118,8 +1118,8 @@
           if (q.worker && q.worker === lastEvent) return "";
         }
         if (q.entry && !isExcerpt) lastQuoted = q.entry;
-        const pane = q.worker && paneOf(q.worker), past = q.worker && !pane ? workerHist(q.worker, e.at) : null;
-        const attr = q.entry ? `href="#/collie?entry=${encodeURIComponent(q.entry)}" data-goto="${esc(q.entry)}"` : pane ? `href="#/p/${encodeURIComponent(pane)}"` : past ? `href="#/h/${encodeURIComponent(past.id)}"` : "";
+        const link = q.worker && workerHref(q.worker), past = q.worker && !link ? workerHist(q.worker, e.at) : null;
+        const attr = q.entry ? `href="#/collie?entry=${encodeURIComponent(q.entry)}" data-goto="${esc(q.entry)}"` : link ? `href="${link}"` : past ? `href="#/h/${encodeURIComponent(past.id)}"` : "";
         let qText = String(q.text || "");
         if (!isExcerpt && q.who === "你") {
           const m = qText.match(/^(?:([\s\S]*)\r?\n)?附件：\r?\n[\s\S]*$/);
@@ -1171,12 +1171,12 @@
         const xid = !hid && e.ref?.startsWith("x:") ? e.ref.slice(2) : "";
         const pid = !hid && !xid && e.ref?.startsWith("p:") ? e.ref.slice(2) : "";
         const past = !hid && !xid && !pid && e.ref && e.ref !== ROUTER ? workerHist(e.ref, e.at) : null;
-        const pane = !hid && !xid && !pid && !past && e.ref ? paneOf(e.ref) : null;
+        const link = !hid && !xid && !pid && !past && e.ref ? workerHref(e.ref) : null;
         const href = hid ? `#/h/${encodeURIComponent(hid)}`
           : xid ? `#/x/${encodeURIComponent(xid)}`
           : pid ? `#/p/${encodeURIComponent(pid)}`
           : past ? `#/h/${encodeURIComponent(past.id)}`
-          : pane ? `#/p/${encodeURIComponent(pane)}` : "";
+          : link || "";
         const rawW = e.ref && e.ref !== ROUTER ? sup.workers.find((x) => x.name === e.ref) : null;
         const w = resolveWorker(rawW);
         const busy = w && workerBusy(w);

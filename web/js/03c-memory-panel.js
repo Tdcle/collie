@@ -67,8 +67,8 @@
       const ws = [...latest.values()].filter((w) => new RegExp(`(^|[^\\w-])${w.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`).test(f.text || ""));
       if (!ws.length) return "";
       return `<span class="mem-crew">${ws.map((w) => {
-        const pane = !w.ended && paneOf(w.name), past = !pane && workerHist(w.name, w.created_at);
-        const href = pane ? `#/p/${encodeURIComponent(pane)}` : past ? `#/h/${encodeURIComponent(past.id)}` : "";
+        const link = !w.ended && workerHref(w.name), past = !link && workerHist(w.name, w.created_at);
+        const href = link || (past ? `#/h/${encodeURIComponent(past.id)}` : "");
         const st = workerStatus(w);
         return `<a ${href ? `href="${href}"` : ""} title="${esc((KIND_LABEL[w.kind] || w.kind) + " · " + (STATUS_LABEL[st] || st))}"><span class="dot ${esc(st)}"></span>${esc(w.name)}</a>`;
       }).join("")}</span>`;

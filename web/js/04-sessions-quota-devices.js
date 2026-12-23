@@ -98,10 +98,10 @@
     $("#x-status").className = "status ended";
     $("#x-status").textContent = h ? "上次对话 " + ago(h.ended) : "";
     $("#x-cwd").textContent = h ? (h.machine ? machineName(h.machine) + " · " : "") + tilde(h.cwd) : "";
-    const canResume = !!(h && on && h.session && RESUME[h.kind]);
+    const canResume = !!(h && on && h.session && h.kind === "codex");
     $("#x-composer").hidden = !h;
     $("#x-input").disabled = !canResume;
-    $("#x-input").placeholder = !h ? "会话已不存在" : !on ? `${machineName(h.machine)} 当前离线，上线后可直接发消息继续…` : "输入消息直接继续对话，自动继承上下文…";
+    $("#x-input").placeholder = !h ? "会话已不存在" : !h.session || h.kind !== "codex" ? "只能查看历史记录" : !on ? `${machineName(h.machine)} 当前离线，上线后可直接发消息继续…` : "输入消息直接继续对话，自动继承上下文…";
     $("#x-hint").textContent = canResume && h.machine ? machineName(h.machine) : "";
     syncComposerBtn($("#x-composer"));
     renderExtChips(h?.kind, h?.machine, null, canResume && !h?.hub, "h:" + hid);
@@ -129,6 +129,8 @@
     renderHistHead(hid);
     const h = hist.find((x) => x.id === hid);
     if (!h) { el.innerHTML = ""; return; }
+    const active = historyExternal(h);
+    if (active?.can_send) { replaceHash("#/x/" + encodeURIComponent(active.id)); route(); return; }
     try {
       const q = new URLSearchParams({ kind: h.kind, session: h.session, cwd: h.cwd });
       if (h.machine) q.set("machine", h.machine);
@@ -144,7 +146,10 @@
       if (gen === extStreamGen && view === "ext" && extCur === key) el.innerHTML = `<div class="thread-empty">${esc(err.message)}</div>`;
     }
   }
-  const RESUME = { __proto__: null, codex: (s) => ["resume", s], agy: (s) => ["--conversation", s] };
+  function historyExternal(h) {
+    const key = canonSessKey(h.kind, h.machine, h.session);
+    return key && ext.find((e) => canonSessKey(e.kind, e.machine, e.session) === key);
+  }
   const extDraftRun = new Map();
   let xChipSeq = 0;
   async function renderExtChips(kind, machine, baseRun, enabled, key) {
@@ -211,50 +216,31 @@
   }
   async function sendInHist(hid, text) {
     const h = hist.find((x) => x.id === hid);
-    if (!h || !RESUME[h.kind]) throw new Error("暂不支持继续这个会话");
+    if (!h?.session || h.kind !== "codex") throw new Error("暂不支持继续这个会话");
     if (!histOnline(h)) throw new Error(`${machineName(h.machine)} 当前不在线`);
-    const label = histName(h).slice(0, 48);
     const { model, effort } = currentExtModelChoice();
     addPendingThreadMsg($("#x-thread"), text);
-    if (h.kind === "codex" && h.session) {
-      try {
-        await api("/api/codex/send", { body: {
-          machine: h.machine || "", thread: h.session, text, model, effort,
-        } });
-        await loadExternal().catch(() => {});
-        const matched = ext.find((x) => x.kind === "codex" && x.session === h.session && (x.machine || "") === (h.machine || ""));
-        if (matched) {
-          await api(`/api/history/${encodeURIComponent(h.id)}/delete`, { body: {} }).catch(() => {});
-          cancelList("hist");
-          hist = hist.filter((x) => x.id !== h.id);
-          histHash = "";
-          renderHist();
-          location.hash = "#/x/" + encodeURIComponent(matched.id);
-        } else {
-          setTimeout(() => openHist(hid), 1200);
-        }
-        return;
-      } catch {}
-    }
-    toast("正在连接会话并发送…");
-    let r;
     try {
-      r = await api("/api/agents", { body: {
-        kind: h.kind, cwd: h.cwd, machine: h.machine || "", name: "", label,
-        model, effort, args: RESUME[h.kind](h.session), prompt: text,
+      await api("/api/codex/send", { body: {
+        machine: h.machine || "", thread: h.session, text, model, effort,
       } });
+      await loadExternal().catch(() => {});
+      const matched = historyExternal(h);
+      if (matched) {
+        await api(`/api/history/${encodeURIComponent(h.id)}/delete`, { body: {} }).catch(() => {});
+        cancelList("hist");
+        hist = hist.filter((x) => x.id !== h.id);
+        histHash = "";
+        renderHist();
+        location.hash = "#/x/" + encodeURIComponent(matched.id);
+      } else {
+        setTimeout(() => openHist(hid), 1200);
+      }
+      return;
     } catch (err) {
       removePendingThreadMsg($("#x-thread"), text);
       throw err;
     }
-    if (r.warning) toast(r.warning, "attn");
-    await api(`/api/history/${encodeURIComponent(h.id)}/delete`, { body: {} }).catch(() => {});
-    await api("/api/sessions/archive", { body: { kind: h.kind, machine: h.machine || "", session: h.session, hist_id: h.id, archived: false } }).catch(() => {});
-    cancelList("hist");
-    hist = hist.filter((x) => x.id !== h.id);
-    histHash = "";
-    renderHist();
-    location.hash = "#/p/" + encodeURIComponent(r.pane_id);
   }
   const extName = (e) => getSessMeta(e.kind, e.machine, e.session, "x:" + e.id)?.title || e.title || (e.cwd ? cleanPath(e.cwd).split(/[\\/]/).filter(Boolean).pop() : "") || KIND_LABEL[e.kind] || e.kind;
   const extOnline = (e) => !e.machine || (state.machines || []).some((m) => m.id === e.machine && m.online);
@@ -424,9 +410,8 @@
       const groupRank = sideRank(st);
       const stLabel = SIDE_STATUS[st]?.[1] ? "" : STATUS_LABEL[st] || st;
       const where = [!proj && many && w.machine ? machineName(w.machine) : "", KIND_LABEL[w.kind] || w.kind, stLabel].filter(Boolean).join(" · ");
-      const href = w.pane_id ? `#/p/${encodeURIComponent(w.pane_id)}`
-        : wxid ? `#/x/${encodeURIComponent(wxid)}`
-        : "#/collie";
+      const href = wxid ? "#/x/" + encodeURIComponent(wxid)
+        : w.pane_id ? "#/p/" + encodeURIComponent(w.pane_id) : "#/collie";
       const isActive = Boolean((w.pane_id && view === "pane" && current === w.pane_id) || (wxid && view === "ext" && extCur === wxid));
       const quiet = !SHOW_SIDE_DOT.has(st);
       const attnCls = isBlocked ? " attn-row" : "";
@@ -529,7 +514,7 @@
                 ? items.map((x) => x.html).join("")
                 : !mOn
                   ? `<li class="empty-hint">${esc(machineName(p.machine))} 当前离线，重连后自动同步会话</li>`
-                  : `<li><button type="button" class="empty-proj-sess" data-proj-new="${esc(p.id)}">${PLUS_ICO}<span>在此项目新建会话</span></button></li>`
+                  : "<li class=\"empty-hint\">该项目暂无会话</li>"
               }</ul>`
             : "";
           return `<div class="proj-node ${open ? "open" : ""}" data-proj-id="${esc(p.id)}">
@@ -542,7 +527,6 @@
               </span>
               ${collapsedDot}
               <span class="proj-acts">
-                <button type="button" class="proj-act" data-proj-new="${esc(p.id)}" title="在「${esc(p.name)}」下新建会话">${PLUS_ICO}</button>
                 <button type="button" class="proj-act" data-pmenu="${esc(p.id)}" title="项目管理">${MORE_ICO}</button>
               </span>
             </div>
@@ -675,14 +659,13 @@
 
     const busyElsewhere = !!(e.live && !e.can_send && (e.status === "working" || e.status === "blocked"));
     const extWorkingNow = !!(on && !gone && e.live && e.status === "working");
-    const cliHistory = e.app === "Antigravity CLI";
-    const canChat = !!(on && !busyElsewhere && (e.can_send || e.can_take_over || (!cliHistory && e.session)));
+    const canChat = !!(on && !busyElsewhere && e.can_send);
     $("#x-composer").hidden = false;
     $("#x-input").disabled = !canChat;
     $("#x-input").placeholder = !on ? `${machineName(e.machine)} 当前离线，上线后可直接继续对话…`
       : busyElsewhere ? (e.status === "blocked" ? `正在 ${e.app || "原窗口"} 等待确认（当前回合仍由桌面端持有，可在桌面端直接回复，或等当前回合停下后在此回复）…` : `正在 ${e.app || "原窗口"} 中执行，当前步骤完成后即可直接发消息…`)
       : extWorkingNow ? (e.kind === "codex" ? "任务执行中，可直接输入补充指令插话（实时注入当前回合）…" : "任务执行中，可直接输入补充消息（自动排队跟进）…")
-      : cliHistory && !canChat ? e.read_only || "只能查看历史记录"
+      : !canChat ? e.read_only || "只能查看历史记录"
       : "输入消息继续对话…";
     $("#x-hint").textContent = canChat && e.machine ? machineName(e.machine) : "";
     syncComposerBtn($("#x-composer"));
@@ -698,49 +681,30 @@
     const e = ext.find((x) => x.id === extCur);
     if (!e) throw new Error("找不到这个会话");
     const { model, effort } = currentExtModelChoice();
-    const wantCustomRun = (e.run ? (model !== (e.run[0] || "") || effort !== (e.run[1] || "")) : Boolean(model || effort));
+    if (!e.can_send) throw new Error(e.read_only || "只能查看历史记录");
     addPendingThreadMsg($("#x-thread"), text);
-    if (e.can_send && !(wantCustomRun && !e.live && e.can_take_over && e.kind !== "codex")) {
-      const prevLive = e.live, prevStatus = e.status;
-      cancelList("ext");
-      e.live = true;
-      e.status = "working";
+    const prevLive = e.live, prevStatus = e.status;
+    cancelList("ext");
+    e.live = true;
+    e.status = "working";
+    renderExt();
+    renderExtHead();
+    try {
+      const r = await api(`/api/external/${encodeURIComponent(e.id)}/send`, { body: { text, model, effort } });
+      if (r.note) toast(r.note, "attn");
+      if (model || effort) e.run = [model || "", effort || ""];
       renderExt();
       renderExtHead();
-      try {
-        const r = await api(`/api/external/${encodeURIComponent(e.id)}/send`, { body: { text, model, effort } });
-        if (r.note) toast(r.note, "attn");
-        if (model || effort) e.run = [model || "", effort || ""];
-        renderExt();
-        renderExtHead();
-        setTimeout(() => loadExternal().catch(() => {}), 800);
-        return;
-      } catch (err) {
-        e.live = prevLive;
-        e.status = prevStatus;
-        renderExt();
-        renderExtHead();
-        if (prevLive || !e.session || /正在桌面端|占用/.test(err.message || "")) {
-          removePendingThreadMsg($("#x-thread"), text);
-          throw err;
-        }
-        // Desktop IPC / shared daemon wasn't holding this thread: seamlessly resume via CLI below!
-      }
-    }
-    toast("正在连接会话并发送…");
-    let r;
-    try {
-      r = await api(`/api/external/${encodeURIComponent(e.id)}/takeover`, { body: { prompt: text, label: extName(e), model, effort } });
+      setTimeout(() => loadExternal().catch(() => {}), 800);
+      return;
     } catch (err) {
+      e.live = prevLive;
+      e.status = prevStatus;
+      renderExt();
+      renderExtHead();
       removePendingThreadMsg($("#x-thread"), text);
       throw err;
     }
-    if (r.warning) toast(r.warning, "attn");
-    await api("/api/sessions/archive", { body: { kind: e.kind, machine: e.machine || "", session: e.session, ext_id: e.id, archived: false } }).catch(() => {});
-    cancelList("ext");
-    ext = ext.filter((x) => x.id !== e.id);
-    renderExt();
-    location.hash = "#/p/" + encodeURIComponent(r.pane_id);
   }, () => {
     if (!extCur) return "";
     if (extCur.startsWith("h:")) {
@@ -1264,7 +1228,7 @@
             ${updateRow(d.version, r.latest, dCmd, "", d.id, d.name)}
             ${!d.online ? (pm ? `<div class="update-cmd"><p class="pair-hint muted">在「${esc(d.name)}」终端执行以下命令即可恢复上线并配置守护进程与开机自启（自动复用原设备，不重复创建）：</p><div class="code"><span>${esc(reconnectCmd)}</span><button class="icon-btn" data-copy="${esc(reconnectCmd)}" title="复制"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg></button></div></div>` : `<div class="update-cmd"><p class="pair-hint muted">这台电脑当前离线；若需恢复上线或修复后台守护进程：<button class="btn small" data-reconnect-dev="${esc(d.id)}" data-os-hint="${esc(d.os || "")}">生成重连命令</button></p></div>`) : ""}
           </div>
-          <div class="dev-acts"><button class="btn ghost small" data-rename-dev="${esc(d.id)}" data-name="${esc(d.name)}">改名</button>${d.online ? `<button class="btn small" data-launch-on="${esc(d.id)}">+ 新建会话</button>` : ""}<button class="btn ghost small" data-del-dev="${esc(d.id)}" data-name="${esc(d.name)}">移除</button></div></li>`; }).join("")}
+          <div class="dev-acts"><button class="btn ghost small" data-rename-dev="${esc(d.id)}" data-name="${esc(d.name)}">改名</button><button class="btn ghost small" data-del-dev="${esc(d.id)}" data-name="${esc(d.name)}">移除</button></div></li>`; }).join("")}
       </ul></div>
 
       <div class="card"><div class="card-h"><span class="card-h-main">联邦互联（其他 Hub）</span><span class="card-h-sub">可选</span></div>
@@ -1327,7 +1291,6 @@
     if (!b) return;
     try {
       if (b.dataset.os) { pairOS = b.dataset.os; loadDevices(); }
-      else if (b.dataset.launchOn !== undefined) { openLauncher(b.dataset.launchOn); }
       else if (b.dataset.copy) { await copy(b.dataset.copy); toast("已复制"); }
       else if (b.id === "new-node-code") { await newCode("machine"); loadDevices(); }
       else if (b.dataset.reconnectDev) {

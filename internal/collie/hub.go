@@ -70,7 +70,6 @@ func (s *Server) routed(h http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		var body []byte
-		var agentProjectID string
 		var extSentID string
 		if r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/api/external/") && (strings.HasSuffix(r.URL.Path, "/send") || strings.HasSuffix(r.URL.Path, "/interrupt")) {
 			if strings.HasSuffix(r.URL.Path, "/send") {
@@ -87,21 +86,14 @@ func (s *Server) routed(h http.HandlerFunc) http.HandlerFunc {
 		switch {
 		case r.URL.Path == "/api/dirs", r.URL.Path == "/api/file", r.URL.Path == "/api/uploads", r.URL.Path == "/api/transcript", r.URL.Path == "/api/models", r.URL.Path == "/api/quota", r.URL.Path == "/api/trust", r.URL.Path == "/api/update", r.URL.Path == "/api/router-sync", r.URL.Path == "/api/skills-sync", r.URL.Path == "/api/exec", r.URL.Path == "/api/codex/lock":
 			machine = normalizeRoutedMachine(r.URL.Query().Get("machine"))
-		case (r.URL.Path == "/api/agents" || r.URL.Path == "/api/codex/send" || r.URL.Path == "/api/codex/interrupt" || r.URL.Path == "/api/codex/read") && r.Method == "POST":
+		case (r.URL.Path == "/api/codex/send" || r.URL.Path == "/api/codex/interrupt" || r.URL.Path == "/api/codex/read") && r.Method == "POST":
 			body, _ = io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 			var b struct {
-				Machine   string `json:"machine"`
-				Kind      string `json:"kind"`
-				ProjectID string `json:"project_id"`
-				Thread    string `json:"thread"`
+				Machine string `json:"machine"`
+				Thread  string `json:"thread"`
 			}
 			json.Unmarshal(body, &b)
 			machine = normalizeRoutedMachine(b.Machine)
-			if r.URL.Path == "/api/agents" && b.Kind != "shell" && kinds[b.Kind] == "" {
-				writeJSON(w, 400, map[string]any{"error": "unsupported agent kind"})
-				return
-			}
-			agentProjectID = b.ProjectID
 			if r.URL.Path == "/api/codex/send" && strings.TrimSpace(b.Thread) != "" {
 				extSentID = join("cx-"+strings.TrimSpace(b.Thread), machine)
 			}
@@ -130,15 +122,11 @@ func (s *Server) routed(h http.HandlerFunc) http.HandlerFunc {
 			}
 			remoteExternal.Unlock()
 		}
-		s.forwardWithProject(w, r, machine, path, body, agentProjectID)
+		s.forward(w, r, machine, path, body)
 	}
 }
 
 func (s *Server) forward(w http.ResponseWriter, r *http.Request, machine, path string, body []byte) {
-	s.forwardWithProject(w, r, machine, path, body, "")
-}
-
-func (s *Server) forwardWithProject(w http.ResponseWriter, r *http.Request, machine, path string, body []byte, agentProjectID string) {
 	client, err := s.fleet.Client(machine)
 	if err != nil {
 		writeJSON(w, 503, map[string]any{"error": "这台电脑现在不在线（" + machine + "）"})
