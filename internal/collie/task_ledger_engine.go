@@ -332,17 +332,14 @@ func (m *ledgerMutation) completeEngineTurn(w Worker, v *TurnCompleted) (string,
  VALUES(?,?,?,'',?,'attempt_attention',?,'pending',?) ON CONFLICT DO NOTHING`, key, w.TaskID, w.AttemptID, w.Thread, string(raw), m.now)
 		return "", err
 	}
-	var seq int
 	var reported bool
-	err := m.tx.QueryRow(`SELECT coalesce(max(seq),0)+1,
- EXISTS(SELECT 1 FROM task_events WHERE attempt_id=?1 AND audit_only=0 AND seq >
- coalesce((SELECT report_seq FROM engine_deliveries WHERE attempt_id=?1 AND after_seq<?2 ORDER BY after_seq DESC,rowid DESC LIMIT 1),0))
- FROM task_events WHERE attempt_id=?1`, w.AttemptID, v.Sequence).Scan(&seq, &reported)
+	err := m.tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM task_events WHERE attempt_id=?1 AND audit_only=0 AND seq >
+ coalesce((SELECT report_seq FROM engine_deliveries WHERE attempt_id=?1 AND after_seq<?2 ORDER BY after_seq DESC,rowid DESC LIMIT 1),0))`, w.AttemptID, v.Sequence).Scan(&reported)
 	if err != nil || reported {
 		return "", err
 	}
 	id := fmt.Sprintf("native-%s/%d/%s", w.HandleID, w.Epoch, v.TurnID)
-	_, err = reportInTx(m.tx, ReportPayloadV1{TaskID: w.TaskID, AttemptID: w.AttemptID, EventID: id, Seq: seq, Kind: "result", Summary: v.FinalText})
+	_, _, err = appendReportInTx(m.tx, ReportPayloadV1{TaskID: w.TaskID, AttemptID: w.AttemptID, EventID: id, Kind: "result", Summary: v.FinalText})
 	if err != nil {
 		return "", err
 	}

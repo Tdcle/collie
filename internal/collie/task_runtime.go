@@ -73,13 +73,30 @@ func (sp *Super) registerDispatch(w *Worker, id spawnIdentity, model, effort str
 	return err
 }
 
+func writeQueuedSpawn(w http.ResponseWriter, r queuedSpawnReceipt) {
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"queued": true, "status": "queued", "task_id": r.TaskID, "machine": r.Machine, "thread": r.Thread,
+		"expires_at": r.ExpiresAt.UTC().Format(time.RFC3339),
+		"note":       fmt.Sprintf("task queued for %s until reconnect or expiry", r.Machine),
+	})
+}
+
 func (s *Server) spawnReplay(out http.ResponseWriter, id spawnIdentity) bool {
 	sp := s.sup
 	var spec AttemptSpec
 	var raw string
 	err := sp.db.QueryRow("SELECT payload_json FROM task_events WHERE scope_key=?", "start/"+id.RequestID).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false
+		q, err := queuedSpawnReplay(sp.readDB(), id, nil)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false
+		}
+		if err != nil {
+			runtimeHTTPError(out, err)
+		} else {
+			writeQueuedSpawn(out, q)
+		}
+		return true
 	}
 	if err == nil {
 		err = json.Unmarshal([]byte(raw), &spec)
@@ -196,12 +213,19 @@ func (sp *Super) applyExistingSessionBindLocked(w *Worker, bound Worker) {
 }
 
 func (sp *Super) bindExistingSessionLocked(w *Worker, goal, key string) error {
-	bound, err := sp.prepareExistingSessionBind(*w, goal, key)
+	ref := sp.workerRefLocked(w)
+	snap := *w
+	sp.mu.Unlock()
+	bound, err := sp.prepareExistingSessionBind(snap, goal, key)
+	sp.mu.Lock()
 	if err != nil {
 		return err
 	}
+	if sp.workerMatchesRefLocked(ref) != w || w.AttemptID != snap.AttemptID || w.Ended || w.Stopped || sp.workerStoppingLocked(w) {
+		return ErrTaskTransition
+	}
 	sp.applyExistingSessionBindLocked(w, bound)
-	ref := sp.workerRefLocked(w)
+	ref = sp.workerRefLocked(w)
 	if err := sp.saveLocked(); err != nil {
 		return err
 	}

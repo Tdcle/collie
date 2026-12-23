@@ -849,7 +849,7 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 400, map[string]any{"error": "queue_ttl_sec must be non-negative"})
 			return
 		}
-		if offline, label := s.sup.isTargetMachineOffline(machine); offline {
+		if offline, _ := s.sup.isTargetMachineOffline(machine); offline {
 			ttl := defaultOfflineQueueTTL
 			if body.QueueTTLSec > 0 {
 				ttl = time.Duration(body.QueueTTLSec) * time.Second
@@ -875,15 +875,7 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 				runtimeHTTPError(w, qerr)
 				return
 			}
-			writeJSON(w, 202, map[string]any{
-				"queued":     true,
-				"status":     "queued",
-				"task_id":    receipt.TaskID,
-				"machine":    receipt.Machine,
-				"thread":     receipt.Thread,
-				"expires_at": receipt.ExpiresAt.UTC().Format(time.RFC3339),
-				"note":       fmt.Sprintf("machine %s is offline; task queued and will auto-launch after reconnect (TTL %s)", firstNonEmpty(label, receipt.Machine), ttl.Round(time.Second)),
-			})
+			writeQueuedSpawn(w, receipt)
 			return
 		}
 	}

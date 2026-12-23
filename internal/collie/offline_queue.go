@@ -87,6 +87,29 @@ func (sp *Super) isTargetMachineOffline(machine string) (offline bool, label str
 	return false, ""
 }
 
+// The serialized payload freezes the routing decision. Replay it even when the
+// machine or role defaults have changed while the request was waiting.
+func queuedSpawnReplay(db ledgerReader, id spawnIdentity, payload []byte) (queuedSpawnReceipt, error) {
+	var r queuedSpawnReceipt
+	var raw string
+	var expires int64
+	err := db.QueryRow("SELECT task_id,machine,payload_json,expires_at FROM offline_queue WHERE request_id=? OR task_id=?", id.RequestID, id.TaskID).
+		Scan(&r.TaskID, &r.Machine, &raw, &expires)
+	if err != nil {
+		return r, err
+	}
+	var p queuedSpawnPayload
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		return r, err
+	}
+	if (id.Hash == "" && string(payload) != raw) || p.Identity.Hash != id.Hash || p.Identity.RequestID != id.RequestID ||
+		p.Identity.TaskID != r.TaskID || p.Machine != r.Machine || (id.TaskID != "" && r.TaskID != id.TaskID) {
+		return r, ErrReceiptConflict
+	}
+	r.Thread, r.ExpiresAt = p.Thread, time.UnixMilli(expires)
+	return r, nil
+}
+
 func (sp *Super) enqueueOfflineSpawn(p queuedSpawnPayload, ttl time.Duration) (queuedSpawnReceipt, error) {
 	if sp.db == nil || sp.ledger == nil {
 		return queuedSpawnReceipt{}, errors.New("ledger unavailable")
@@ -113,27 +136,48 @@ func (sp *Super) enqueueOfflineSpawn(p queuedSpawnPayload, ttl time.Duration) (q
 	if p.Identity.Identity != nil && p.Identity.Identity.ProjectID != "" {
 		contract.ProjectID = p.Identity.Identity.ProjectID
 	}
-	if _, err := sp.ledger.Dispatch("dispatch/"+p.Identity.RequestID, contract); err != nil {
-		return queuedSpawnReceipt{}, err
-	}
-	now := time.Now()
-	expiresAt := now.Add(ttl)
 	raw, err := json.Marshal(p)
 	if err != nil {
 		return queuedSpawnReceipt{}, err
 	}
-	_, err = sp.db.Exec(`INSERT INTO offline_queue(task_id,machine,request_id,payload_json,expires_at,created_at)
- VALUES(?,?,?,?,?,?) ON CONFLICT(task_id) DO NOTHING`,
-		taskID, p.Machine, p.Identity.RequestID, string(raw), expiresAt.UnixMilli(), now.UnixMilli())
+	var receipt queuedSpawnReceipt
+	var created bool
+	_, err = sp.ledger.transaction(func(tx *sql.Tx) (TaskReceipt, error) {
+		old, err := queuedSpawnReplay(tx, p.Identity, raw)
+		if !errors.Is(err, sql.ErrNoRows) {
+			receipt = old
+			return TaskReceipt{}, err
+		}
+		// A consumed or expired request cannot start a new TTL.
+		key := "dispatch/" + p.Identity.RequestID
+		if _, err := readTaskReceipt(tx, key); err == nil {
+			return TaskReceipt{}, ErrTaskTransition
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return TaskReceipt{}, err
+		}
+		dispatched, err := dispatchInTx(tx, key, contract)
+		if err != nil {
+			return TaskReceipt{}, err
+		}
+		expires := time.UnixMilli(dispatched.CreatedAt).Add(ttl).UnixMilli()
+		_, err = tx.Exec(`INSERT INTO offline_queue(task_id,machine,request_id,payload_json,expires_at,created_at)
+ VALUES(?,?,?,?,?,?)`, taskID, p.Machine, p.Identity.RequestID, string(raw), expires, dispatched.CreatedAt)
+		receipt = queuedSpawnReceipt{TaskID: taskID, Machine: p.Machine, Thread: p.Thread, ExpiresAt: time.UnixMilli(expires)}
+		created = err == nil
+		return dispatched, err
+	})
 	if err != nil {
 		return queuedSpawnReceipt{}, err
+	}
+	if !created {
+		return receipt, nil
 	}
 	_, label := sp.isTargetMachineOffline(p.Machine)
 	sp.mu.Lock()
 	sp.addEntryLocked("event", p.Thread, fmt.Sprintf("已入队（%s 离线，TTL %s）：%s", firstNonEmpty(label, p.Machine), ttl.Round(time.Second), clip(firstLine(p.Task), 120)), "collie", "info")
 	_ = sp.saveLocked()
 	sp.mu.Unlock()
-	return queuedSpawnReceipt{TaskID: taskID, Machine: p.Machine, Thread: p.Thread, ExpiresAt: expiresAt}, nil
+	return receipt, nil
 }
 
 func (sp *Super) scheduleOfflineQueueWake(machineID string) {

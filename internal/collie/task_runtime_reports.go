@@ -17,58 +17,45 @@ type reportSource struct{ machine, pane string }
 func (sp *Super) reportWorker(source reportSource, name, text, taskID, attemptID, eventID string, artifacts ...ReportArtifact) (TaskReceipt, error) {
 	sp.requestMu.Lock()
 	defer sp.requestMu.Unlock()
-	sp.mu.Lock()
 	var receipt TaskReceipt
-	w := sp.st.Workers[name]
-	if w != nil && w.historicalPTY {
-		sp.mu.Unlock()
-		return receipt, ErrTaskTransition
-	}
 	if attemptID == "" && taskID != "" {
 		t, err := sp.ledger.GetTask(taskID)
 		if err != nil {
-			sp.mu.Unlock()
 			return receipt, err
 		}
 		attemptID = t.LatestAttemptID
 	}
+	var ref workerRef
+	if name != "" || attemptID == "" {
+		var err error
+		ref, err = sp.reportWorkerRef(source, name, attemptID == "")
+		if err != nil {
+			return receipt, err
+		}
+	}
 	if attemptID == "" {
-		if w == nil {
-			sp.mu.Unlock()
-			return receipt, fmt.Errorf("unknown worker %s: %w", name, sql.ErrNoRows)
-		}
-		if source.machine != "" && w.Machine != source.machine {
-			sp.mu.Unlock()
-			return receipt, errNodeScope
-		}
-		if w.AttemptID == "" {
-			key := "legacy/" + hashToken(w.Name+"/"+w.Machine+"/"+w.CreatedAt.UTC().Format(time.RFC3339Nano))
-			if err := sp.bindExistingSessionLocked(w, w.Task, key); err != nil {
-				sp.mu.Unlock()
-				return receipt, err
-			}
-		}
-		attemptID = w.AttemptID
+		attemptID = ref.AttemptID
 	}
 	a, err := sp.ledger.GetAttempt(attemptID)
 	if err != nil {
-		sp.mu.Unlock()
 		return receipt, err
 	}
 	if !structuredDriver(a.Driver) && engineDriverName(a.Engine) != "" {
-		sp.mu.Unlock()
 		return receipt, ErrTaskTransition
 	}
 	if source.machine != "" && (a.Machine != source.machine || (source.pane != "" && a.PaneID != "" && a.PaneID != source.pane)) {
-		sp.mu.Unlock()
 		return receipt, errNodeScope
 	}
 	if (taskID != "" && a.TaskID != taskID) || (name != "" && a.WorkerName != name) {
-		sp.mu.Unlock()
 		return receipt, ErrTaskTransition
 	}
-	receipt, err = sp.recordReportLocked(a, text, eventID, artifacts...)
-	sp.mu.Unlock()
+	if name == "" {
+		ref, err = sp.reportWorkerRef(source, a.WorkerName, false)
+		if err != nil {
+			return receipt, err
+		}
+	}
+	receipt, err = sp.recordReport(ref, a, text, eventID, artifacts...)
 	if err == nil && !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(text)), "BLOCKED:") && a.Cwd != "" {
 		snap := sp.probeGitSnapshot(context.Background(), a.Machine, a.Cwd)
 		if snap.HeadSHA != "" || snap.DiffHash != "" {
@@ -78,24 +65,46 @@ func (sp *Super) reportWorker(source reportSource, name, text, taskID, attemptID
 	return receipt, err
 }
 
-func (sp *Super) recordReportLocked(a TaskAttempt, text, eventID string, artifacts ...ReportArtifact) (TaskReceipt, error) {
+func (sp *Super) reportWorkerRef(source reportSource, name string, bind bool) (workerRef, error) {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	w := sp.st.Workers[name]
+	if w != nil && w.historicalPTY {
+		return workerRef{}, ErrTaskTransition
+	}
+	if bind {
+		if w == nil {
+			return workerRef{}, fmt.Errorf("unknown worker %s: %w", name, sql.ErrNoRows)
+		}
+		if source.machine != "" && w.Machine != source.machine {
+			return workerRef{}, errNodeScope
+		}
+		if w.AttemptID == "" {
+			key := "legacy/" + hashToken(w.Name+"/"+w.Machine+"/"+w.CreatedAt.UTC().Format(time.RFC3339Nano))
+			if err := sp.bindExistingSessionLocked(w, w.Task, key); err != nil {
+				return workerRef{}, err
+			}
+		}
+	}
+	return sp.workerRefLocked(w), nil
+}
+
+func (sp *Super) recordReport(ref workerRef, a TaskAttempt, text, eventID string, artifacts ...ReportArtifact) (TaskReceipt, error) {
 	if eventID == "" {
 		eventID = uuid4()
-	}
-	var seq int
-	err := sp.db.QueryRow("SELECT seq FROM task_events WHERE attempt_id=? AND event_id=? AND seq>0", a.AttemptID, eventID).Scan(&seq)
-	replay := err == nil
-	if errors.Is(err, sql.ErrNoRows) {
-		err = sp.db.QueryRow("SELECT coalesce(max(seq),0)+1 FROM task_events WHERE attempt_id=?", a.AttemptID).Scan(&seq)
-	}
-	if err != nil {
-		return TaskReceipt{}, err
 	}
 	kind := "result"
 	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(text)), "BLOCKED:") {
 		kind = "progress"
 	}
-	r, err := sp.ledger.Report(ReportPayloadV1{TaskID: a.TaskID, AttemptID: a.AttemptID, EventID: eventID, Seq: seq, Kind: kind, Summary: text, Artifacts: artifacts})
+	p := ReportPayloadV1{TaskID: a.TaskID, AttemptID: a.AttemptID, EventID: eventID, Kind: kind, Summary: text, Artifacts: artifacts}
+	var replay bool
+	r, err := sp.ledger.transaction(func(tx *sql.Tx) (TaskReceipt, error) {
+		var receipt TaskReceipt
+		var err error
+		receipt, replay, err = appendReportInTx(tx, p)
+		return receipt, err
+	})
 	if err != nil || replay {
 		return r, err
 	}
@@ -106,7 +115,9 @@ func (sp *Super) recordReportLocked(a TaskAttempt, text, eventID string, artifac
 		return r, err
 	}
 	if !result.AuditOnly {
-		if w := sp.st.Workers[a.WorkerName]; w != nil && w.AttemptID == a.AttemptID {
+		sp.mu.Lock()
+		defer sp.mu.Unlock()
+		if w := sp.workerMatchesRefLocked(ref); w != nil && w.AttemptID == a.AttemptID && !w.Ended && !w.Stopped {
 			w.addReportArtifacts(artifacts)
 			sp.noteReportLocked(w, text)
 		}

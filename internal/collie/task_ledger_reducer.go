@@ -10,8 +10,12 @@ import (
 // Scope keys for caller-initiated actions must include the caller's namespace
 // and request ID. Report uses its wire identity (attempt ID, event ID) instead.
 func (l *TaskLedger) Dispatch(key string, d DispatchContractV1) (TaskReceipt, error) {
+	return l.transaction(func(tx *sql.Tx) (TaskReceipt, error) { return dispatchInTx(tx, key, d) })
+}
+
+func dispatchInTx(tx *sql.Tx, key string, d DispatchContractV1) (TaskReceipt, error) {
 	c := ledgerCommand{receiptKind: dispatchAccepted, eventKind: "dispatched", taskID: d.TaskID}
-	return l.apply(key, c, d, func(m *ledgerMutation) error {
+	return applyLedgerTx(tx, key, c, d, func(m *ledgerMutation) error {
 		if d.ContractVersion != 1 || strings.TrimSpace(d.TaskID) == "" || d.ParentTaskID == d.TaskID || strings.TrimSpace(d.ThreadID) == "" || strings.TrimSpace(d.Goal) == "" {
 			return fmt.Errorf("%w: dispatch requires a v1 contract, task, thread and goal", ErrTaskTransition)
 		}
@@ -121,6 +125,21 @@ func (l *TaskLedger) RecordNodeReceipt(key string, n NodeReceipt) (TaskReceipt, 
 // a worker can amend its submission, including one inferred from a native turn.
 func (l *TaskLedger) Report(p ReportPayloadV1) (TaskReceipt, error) {
 	return l.transaction(func(tx *sql.Tx) (TaskReceipt, error) { return reportInTx(tx, p) })
+}
+
+// Runtime callers share one sequence allocator inside the writer transaction.
+// Explicit ledger imports keep their supplied sequence and audit ordering.
+func appendReportInTx(tx *sql.Tx, p ReportPayloadV1) (TaskReceipt, bool, error) {
+	err := tx.QueryRow("SELECT seq FROM task_events WHERE attempt_id=? AND event_id=? AND seq>0", p.AttemptID, p.EventID).Scan(&p.Seq)
+	replay := err == nil
+	if err == sql.ErrNoRows {
+		err = tx.QueryRow("SELECT coalesce(max(seq),0)+1 FROM task_events WHERE attempt_id=?", p.AttemptID).Scan(&p.Seq)
+	}
+	if err != nil {
+		return TaskReceipt{}, false, err
+	}
+	r, err := reportInTx(tx, p)
+	return r, replay, err
 }
 
 func reportInTx(tx *sql.Tx, p ReportPayloadV1) (TaskReceipt, error) {
