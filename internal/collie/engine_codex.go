@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -53,6 +54,7 @@ type CodexAppServerDriver struct {
 	lastRawTotal TokenCounts
 	hasRawTotal  bool
 	maxTotal     TokenCounts
+	routerLimits codexLimits
 }
 
 func (d *CodexAppServerDriver) callTimeout() time.Duration {
@@ -193,7 +195,19 @@ func codexOpenParams(s OpenSpec) (string, map[string]any) {
 }
 
 func (d *CodexAppServerDriver) Open(ctx context.Context, s OpenSpec) (SessionRef, error) {
-	r, err := d.start(ctx, s, d.command(), d.onFrame)
+	cmd := d.command()
+	if s.WorkerID == routerName {
+		home, _ := os.UserHomeDir()
+		cli := codexWindowArgs(cmd.Args)
+		if s.RouterLimits != nil {
+			cli = cli.override(*s.RouterLimits)
+			if s.RouterLimits.Profile != "" {
+				cli.Profile = s.RouterLimits.Profile
+			}
+		}
+		d.routerLimits = codexWindowConfig(envOr("CODEX_HOME", filepath.Join(home, ".codex")), cli)
+	}
+	r, err := d.start(ctx, s, cmd, d.onFrame)
 	if err != nil {
 		return SessionRef{}, err
 	}
@@ -567,6 +581,14 @@ func (d *CodexAppServerDriver) onFrame(m rpcFrame) error {
 		}
 	case "thread/tokenUsage/updated":
 		t.usage = d.normalizeTokenUsage(p.TokenUsage)
+		if u := t.usage; u != nil {
+			limits := d.routerLimits.apply(routerUsageFromEngine(u))
+			if (u.ModelContextWindow == nil || *u.ModelContextWindow <= 0) && limits.Window > 0 {
+				window := int64(limits.Window)
+				u.ModelContextWindow = &window
+			}
+			u.AutoCompactWindow = limits.AutoCompactWindow
+		}
 	case "turn/completed":
 		t.cancel()
 		d.turn = nil

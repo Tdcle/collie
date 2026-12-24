@@ -18,8 +18,9 @@ import (
 // that also carry the model's window.
 
 type ctxUsage struct {
-	Used   int `json:"used"`
-	Window int `json:"window"`
+	AutoCompactWindow int `json:"auto_compact_window,omitempty"`
+	Used              int `json:"used"`
+	Window            int `json:"window"`
 }
 
 func (u ctxUsage) Pct() int {

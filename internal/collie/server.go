@@ -223,16 +223,19 @@ func (s *Server) auth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		master, d := s.identity(r)
 		if !master && d == nil {
+			w.Header().Set("X-Collie-Auth", "required")
 			writeJSON(w, 401, map[string]any{"error": "unauthorized"})
 			return
 		}
 		if !ownerIdentity(master, d) && (d.Kind != "machine" || !s.machineAllowed(r, d)) {
+			w.Header().Set("X-Collie-Auth", "forbidden")
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "credential does not permit this operation"})
 			return
 		}
 		if d != nil && r.Method == http.MethodGet {
 			life := s.auths.credentialContext(d.Hash)
 			if life == nil {
+				w.Header().Set("X-Collie-Auth", "revoked")
 				writeJSON(w, 401, map[string]string{"error": "unauthorized"})
 				return
 			}

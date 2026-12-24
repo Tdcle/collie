@@ -1059,13 +1059,25 @@ func (sp *Super) tick(parent context.Context) {
 	}
 	sp.mu.Unlock()
 
+	// Settle the previous native turn before deliver can replace its receipt.
+	// Sample usage once before dispatch, including the transcript fallback
+	// when the driver did not return usage. Background work stays queued.
+	routerHasHuman := len(fromHuman(deliveries[routerName])) > 0
+	checkedHandover := false
+	if a, ok := live[routerName]; ok && (a.Status == "done" || a.Status == "idle") {
+		sp.routerSettled(ctx, a.Pane)
+		if !routerLaunching && !sp.handingOver() && !sp.dreaming() && len(deliveries[routerName]) > 0 {
+			sp.checkHandover(ctx, live, routerHasHuman)
+			checkedHandover = true
+		}
+	}
+
 	// 4. Deliver batches to free sessions (deliver human router messages first so
 	// slow remote worker RPCs never add latency ahead of chat:main replies).
 	targets := make([]string, 0, len(deliveries))
 	for target := range deliveries {
 		targets = append(targets, target)
 	}
-	routerHasHuman := len(fromHuman(deliveries[routerName])) > 0
 	sort.Slice(targets, func(i, j int) bool {
 		if routerHasHuman {
 			if targets[i] == routerName {
@@ -1091,9 +1103,8 @@ func (sp *Super) tick(parent context.Context) {
 				continue
 			}
 			if a, alive := live[routerName]; alive {
-				u := sp.routerEngineUsage()
 				sp.mu.Lock()
-				preempt := sp.shouldPreemptForHardHandoverLocked(a, u)
+				preempt := sp.shouldPreemptForHardHandoverLocked(a, sp.routerUsage) || (sp.routerRetrying && !routerHasHuman)
 				sp.mu.Unlock()
 				if preempt {
 					continue
@@ -1126,10 +1137,9 @@ func (sp *Super) tick(parent context.Context) {
 		sp.deliver(ctx, target, a.Pane, list, a.Session)
 	}
 
-	if a, ok := live[routerName]; ok && (a.Status == "done" || a.Status == "idle") {
-		sp.routerSettled(ctx, a.Pane)
+	if !checkedHandover {
+		sp.checkHandover(ctx, live, routerHasHuman)
 	}
-	sp.checkHandover(ctx, live, len(deliveries[routerName]) > 0)
 	sp.checkDream(ctx, live, len(deliveries[routerName]) > 0)
 
 	// 5. Standalone session notifications & low-quota alerts.
@@ -1602,7 +1612,7 @@ func (sp *Super) snapshotRouterMeterLocked(fresh bool) routerMeter {
 	if !fresh {
 		m.Usage = sp.routerUsage
 		if m.Usage.Used > 0 && sp.st != nil {
-			m.RotateCap = effectiveRouterRotateTokens(m.Usage, sp.rotateAtLocked())
+			m.RotateCap = effectiveRouterRotateTokensWithCap(m.Usage, sp.rotateAtLocked(), resolveRotateMaxTokens(sp.st.Settings.RotateMaxTokens))
 		}
 	}
 	if sp.st != nil {

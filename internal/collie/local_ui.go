@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strings"
+	"syscall"
 	"time"
 )
 
@@ -17,6 +20,91 @@ const defaultLocalUI = "127.0.0.1:17788"
 
 // nodeUI is this node's local UI address, told to the hub when connecting.
 var nodeUI string
+
+var localUIRetryDelays = []time.Duration{
+	100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond, 600 * time.Millisecond, 900 * time.Millisecond,
+}
+
+type localUITransport struct{ base http.RoundTripper }
+
+func localUIRefused(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.Errno(10061)) // WSAECONNREFUSED
+}
+
+// Limit accumulated waits, including time already spent dialing.
+func waitLocalUIRetry(ctx context.Context, start time.Time, i int, drop bool) bool {
+	if i >= len(localUIRetryDelays) || ctx.Err() != nil {
+		return false
+	}
+	wait := min(localUIRetryDelays[i], 2200*time.Millisecond-time.Since(start))
+	if wait <= 0 {
+		return false
+	}
+	if drop && i == 0 {
+		wait = min(wait, 50*time.Millisecond)
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(wait):
+		return ctx.Err() == nil
+	}
+}
+
+// Retrying a refused dial is safe even for streaming uploads. No request
+// bytes have been sent and the body has not been consumed.
+func newLocalUITransport(base *http.Transport) localUITransport {
+	tr := base.Clone()
+	dial := tr.DialContext
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		start := time.Now()
+		for i := 0; ; i++ {
+			conn, err := dial(ctx, network, addr)
+			if !localUIRefused(err) || !waitLocalUIRetry(ctx, start, i, false) {
+				return conn, err
+			}
+		}
+	}
+	return localUITransport{base: tr}
+}
+
+// A stale keep-alive may fail after the Hub received the request.
+// Only bodyless reads are safe to replay in that case.
+func (tr localUITransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if (r.Method != http.MethodGet && r.Method != http.MethodHead) || (r.Body != nil && r.Body != http.NoBody) {
+		return tr.base.RoundTrip(r)
+	}
+	start := time.Now()
+	for i := 0; ; i++ {
+		resp, err := tr.base.RoundTrip(r)
+		if err == nil || resp != nil {
+			return resp, err
+		}
+		dropped := errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+			errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.Errno(10054))
+		if !dropped || !waitLocalUIRetry(r.Context(), start, i, true) {
+			return nil, err
+		}
+		r = r.Clone(r.Context())
+	}
+}
+
+func localUIProxyError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	log.Printf("本机界面：Hub 连接失败：%v", err)
+	msg := "暂时连不上 Hub，正在等待恢复…"
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		msg = "连接 Hub 超时，正在等待恢复…"
+	}
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"code": "hub_unreachable", "error": msg})
+		return
+	}
+	http.Error(w, msg, http.StatusBadGateway)
+}
 
 // startLocalUI makes the hub's web UI available at http://127.0.0.1:<port> on
 // this computer, and returns that address ("" if it isn't serving). Browsers
@@ -33,20 +121,13 @@ func startLocalUI(ctx context.Context, addr, hub string) string {
 		return ""
 	}
 	proxy := &httputil.ReverseProxy{
-		Transport: hubDirectTransport(),
+		Transport: newLocalUITransport(hubDirectTransport()),
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(target)
 			r.Out.Header.Del("X-Forwarded-For")
 		},
 		FlushInterval: -1, // event streams (SSE) pass through as they come
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			if errors.Is(err, context.Canceled) {
-				return
-			}
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			w.WriteHeader(http.StatusBadGateway)
-			w.Write([]byte("连不上 hub（" + hub + "）：" + err.Error() + "\n"))
-		},
+		ErrorHandler:  localUIProxyError,
 	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {

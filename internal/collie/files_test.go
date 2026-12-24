@@ -289,3 +289,62 @@ func TestRoutedNormalizesHubAndLocalMachine(t *testing.T) {
 		t.Fatalf("expected 503 for offline remote machine, got %d", resp.StatusCode)
 	}
 }
+
+func TestFileImageRevalidationAfterAuth(t *testing.T) {
+	f := newRuntimeFixture(t)
+	h := f.hub.Routes()
+	path := filepath.Join(f.hub.home, "缩略图.png")
+	if err := os.WriteFile(path, []byte("abcd"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	get := func(method, params, etag, token string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "/api/file?path="+url.QueryEscape(path)+"&"+params, nil)
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		if etag != "" {
+			r.Header.Set("If-None-Match", etag)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	first := get("GET", "as=image", "", "fixture")
+	tag := first.Header().Get("ETag")
+	if first.Code != 200 || first.Body.String() != "abcd" || !strings.HasPrefix(tag, "\"") || first.Header().Get("Cache-Control") != "private, max-age=300, must-revalidate" {
+		t.Fatalf("%d %v %s", first.Code, first.Header(), first.Body.String())
+	}
+	for _, cond := range []string{tag, "\"old\", W/" + tag, "*"} {
+		w := get("GET", "as=image", cond, "fixture")
+		if w.Code != 304 || w.Body.Len() != 0 || w.Header().Get("ETag") != tag {
+			t.Fatalf("%q: %d %v", cond, w.Code, w.Header())
+		}
+	}
+	if w := get("HEAD", "as=image", "", "fixture"); w.Code != 200 || w.Body.Len() != 0 || w.Header().Get("Content-Length") != "4" {
+		t.Fatalf("HEAD: %d %v", w.Code, w.Header())
+	}
+	if w := get("GET", "as=image", tag, ""); w.Code != 401 || w.Header().Get("X-Collie-Auth") != "required" {
+		t.Fatalf("auth: %d %v", w.Code, w.Header())
+	}
+	if w := get("GET", "as=image&version=old", tag, "fixture"); w.Code != 409 {
+		t.Fatalf("version: %d", w.Code)
+	}
+	for _, q := range []string{"as=image&meta=1", "as=pdf", "download=1", ""} {
+		if w := get("GET", q, tag, "fixture"); w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("ETag") != "" {
+			t.Fatalf("%q: %d %v", q, w.Code, w.Header())
+		}
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("efgh"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if w := get("GET", "as=image", tag, "fixture"); w.Code != 200 || w.Header().Get("ETag") == tag {
+		t.Fatal("same size/mtime must still validate content")
+	}
+}

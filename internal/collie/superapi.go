@@ -2083,6 +2083,11 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 				ns.DreamAt = fmt.Sprintf("%02d:%02d", h, m)
 			}
 		}
+		if ns.RotateMaxTokens < 0 {
+			ns.RotateMaxTokens = -1
+		} else if !validContextWindowTokens(ns.RotateMaxTokens) {
+			ns.RotateMaxTokens = 0
+		}
 		if ns.RotatePct > 95 || (ns.RotatePct > 0 && ns.RotatePct < 20) {
 			ns.RotatePct = 0
 		} else if ns.RotatePct < 0 {

@@ -210,6 +210,7 @@ func (sp *Super) openRouterEngine(ctx context.Context, target *Machine, kind, cw
 	epoch := sp.routerEngineSeq
 	handleID := fmt.Sprintf("router-%d-%d", time.Now().UnixNano(), epoch)
 	saved := sp.loadRouterEngineSessionLocked()
+	limits := codexWindowArgs(sp.st.Settings.RouterArgs)
 	sp.mu.Unlock()
 
 	resumeThread := ""
@@ -237,6 +238,9 @@ func (sp *Super) openRouterEngine(ctx context.Context, target *Machine, kind, cw
 		Cwd:            cwd,
 		Model:          model,
 		Effort:         effort,
+	}
+	if canonical == "codex" {
+		spec.RouterLimits = &limits
 	}
 	opID := fmt.Sprintf("router-open/%s/%d", handleID, epoch)
 	var ref SessionRef
@@ -577,7 +581,7 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 			sp.routerStep = ""
 			sp.routerPlan = nil
 			sp.routerTurnStartedAt = 0
-			if u := routerUsageFromEngine(v.Usage); u.Window > 0 {
+			if u := routerUsageFromEngine(v.Usage); u.Window > 0 || u.Used > 0 {
 				cur.LastUsage = u
 				sp.routerUsage = u
 			}
@@ -705,7 +709,7 @@ func routerStepFromToolActivity(v *ToolActivity) string {
 }
 
 func routerUsageFromEngine(u *Usage) ctxUsage {
-	if u == nil || u.ModelContextWindow == nil || *u.ModelContextWindow <= 0 {
+	if u == nil {
 		return ctxUsage{}
 	}
 	var used int64
@@ -716,7 +720,11 @@ func routerUsageFromEngine(u *Usage) ctxUsage {
 	} else if u.Last.TotalTokens > 0 {
 		used = u.Last.TotalTokens
 	}
-	return ctxUsage{Used: int(used), Window: int(*u.ModelContextWindow)}
+	var window int
+	if u.ModelContextWindow != nil {
+		window = int(*u.ModelContextWindow)
+	}
+	return ctxUsage{Used: int(used), Window: window, AutoCompactWindow: u.AutoCompactWindow}
 }
 
 // takeRouterEngineError returns and clears the structured error recorded on the

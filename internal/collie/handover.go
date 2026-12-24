@@ -78,10 +78,12 @@ func (sp *Super) shouldPreemptForHardHandoverLocked(a liveAgent, u ctxUsage) boo
 	if sp.now().Sub(sp.routerLaunchAt) < 5*time.Minute {
 		return false
 	}
-	if u.Window == 0 {
+	if u.Window == 0 && u.Used == 0 {
 		u = sp.routerUsage
 	}
-	return shouldRotateForSize(u, hardRotateAt(sp.rotateAtLocked()))
+	// A caller-defined or 272K cap is soft. Only the local hard
+	// watermark or the vendor compaction safety line preempts a human.
+	return shouldRotateForSizeWithCap(u, hardRotateAt(sp.rotateAtLocked()), 0)
 }
 
 // latestMemoryModTime returns the newest modification time among router-written
@@ -111,23 +113,68 @@ func latestMemoryModTime(memDir string) time.Time {
 	return latest
 }
 
-// effectiveRouterRotateTokens returns the exact minimum u.Used token count at
-// which automatic handover triggers for the current rotatePct, or 0 when
-// automatic rotation is disabled (rotatePct <= 0) or the window is unknown.
-func effectiveRouterRotateTokens(u ctxUsage, rotatePct int) int {
-	if rotatePct <= 0 || u.Window <= 0 {
+const defaultRotateMaxTokens = 272000
+
+func validContextWindowTokens(n int) bool { return n >= 8000 && n <= 100000000 }
+
+func resolveRotateMaxTokens(configured int) int {
+	if configured < 0 {
 		return 0
 	}
-	// Smallest integer used such that used*100/u.Window >= rotatePct,
-	// matching ctxUsage.Pct() integer-division semantics.
-	return int((int64(u.Window)*int64(rotatePct) + 99) / 100)
+	if validContextWindowTokens(configured) {
+		return configured
+	}
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv("COLLIE_ROTATE_MAX_TOKENS")))
+	switch raw {
+	case "0", "-1", "off", "false", "none", "disabled", "unlimited":
+		return 0
+	}
+	if n, err := strconv.Atoi(raw); err == nil && validContextWindowTokens(n) {
+		return n
+	}
+	return defaultRotateMaxTokens
 }
 
-// shouldRotateForSize reports whether a router context usage warrants automatic
-// handover under effectiveRouterRotateTokens.
+// Leave room for one more multi-tool turn before in-turn compaction.
+// Below ~167K the proportional floor keeps small windows usable.
+func safeAutoCompactTokens(window int) int {
+	if window <= 0 {
+		return 0
+	}
+	ceil := func(p int64) int { return int((int64(window)*p + 99) / 100) }
+	return max(ceil(70), min(ceil(82), window-50000))
+}
+
+func effectiveRouterRotateTokens(u ctxUsage, rotatePct int) int {
+	return effectiveRouterRotateTokensWithCap(u, rotatePct, resolveRotateMaxTokens(0))
+}
+
+func effectiveRouterRotateTokensWithCap(u ctxUsage, rotatePct, maxTokens int) int {
+	if rotatePct <= 0 {
+		return 0
+	}
+	safe := safeAutoCompactTokens(u.AutoCompactWindow)
+	window := u.Window
+	if window <= 0 && safe == 0 {
+		window = 200000
+	}
+	capTokens := int((int64(window)*int64(rotatePct) + 99) / 100)
+	if safe > 0 && (window <= 0 || safe < capTokens) {
+		capTokens = safe
+	}
+	if maxTokens > 0 {
+		return min(maxTokens, capTokens)
+	}
+	return capTokens
+}
+
 func shouldRotateForSize(u ctxUsage, rotatePct int) bool {
-	capTokens := effectiveRouterRotateTokens(u, rotatePct)
-	return capTokens > 0 && u.Used > 0 && u.Used >= capTokens
+	return shouldRotateForSizeWithCap(u, rotatePct, resolveRotateMaxTokens(0))
+}
+
+func shouldRotateForSizeWithCap(u ctxUsage, rotatePct, maxTokens int) bool {
+	capTokens := effectiveRouterRotateTokensWithCap(u, rotatePct, maxTokens)
+	return capTokens > 0 && u.Used >= capTokens
 }
 
 // claudeWindow is the context window Claude Code compacts against. Its logs
@@ -158,7 +205,7 @@ func (s *Server) claudeWindow(args []string) int {
 	return 200000
 }
 
-func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, queued bool) {
+func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, humanQueued bool) {
 	a, alive := live[routerName]
 	sp.mu.Lock()
 	h := sp.handover
@@ -167,9 +214,10 @@ func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, q
 		sp.mu.Unlock()
 		return
 	}
-	window := sp.s.claudeWindow(sp.routerArgsLocked())
+	args := sp.routerArgsLocked()
+	maxTokens := resolveRotateMaxTokens(sp.st.Settings.RotateMaxTokens)
 	at := sp.rotateAtLocked()
-	launched, asked := sp.routerLaunchAt, sp.routerAskedAt
+	launched, asked, retrying := sp.routerLaunchAt, sp.routerAskedAt, sp.routerRetrying
 	sp.mu.Unlock()
 
 	kind := a.Kind
@@ -178,11 +226,18 @@ func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, q
 	}
 	localPane, machine := split(a.Pane)
 	u := sp.routerEngineUsage()
-	if u.Window == 0 && (a.Session != "" || kind == "agy") {
+	if u.Used == 0 && u.Window == 0 && (a.Session != "" || kind == "agy") {
+		window := 0
+		if kind == "claude" {
+			window = sp.s.claudeWindow(args)
+		}
 		if machine != "" {
 			u, _ = sp.pullRouterFromNode(ctx, machine, kind, a.Session, localPane, window)
 		} else if path, format := sp.s.findTranscript(kind, "id", a.Session, a.Pane, sp.routerDir()); path != "" {
 			u = contextUsage(path, format, window)
+			if kind == "codex" {
+				u = codexWindowConfig(sp.s.codexHome(), codexWindowArgs(args)).apply(u)
+			}
 		}
 	}
 	sp.mu.Lock()
@@ -206,20 +261,26 @@ func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, q
 		}
 		return
 	}
-	// Soft threshold (default 60%) waits until between conversations (!queued).
+	// A queued human turn has priority over a soft handover. Background traffic waits.
 	// Hard threshold (78%) preempts queued events right after the current turn
 	// finishes so busy traffic cannot push the router into context overflow.
-	softDue := shouldRotateForSize(u, at)
-	hardDue := shouldRotateForSize(u, hardRotateAt(at))
-	if (!softDue && !hardDue) || !idle || (!hardDue && queued) || !asked.IsZero() || now.Sub(launched) < 5*time.Minute || a.Session == "" {
+	softDue := shouldRotateForSizeWithCap(u, at, maxTokens)
+	hardDue := shouldRotateForSizeWithCap(u, hardRotateAt(at), 0)
+	if retrying || (!softDue && !hardDue) || !idle || (!hardDue && humanQueued) || !asked.IsZero() || now.Sub(launched) < 5*time.Minute || a.Session == "" {
 		return
 	}
-	prompt := fmt.Sprintf(`[collie] Handover. Your context window is %d%% full, so Collie will restart you in a fresh session as soon as you finish this. Nothing from this conversation carries over except memory/ (layout in ROUTER.md), so bring it up to date now:
+	sizeDesc := fmt.Sprintf("%d%% full", u.Pct())
+	usageDesc := fmt.Sprintf("%d%%", u.Pct())
+	if u.Window <= 0 {
+		sizeDesc = fmt.Sprintf("at about %dK tokens", (u.Used+500)/1000)
+		usageDesc = fmt.Sprintf("约 %dK tokens", (u.Used+500)/1000)
+	}
+	prompt := fmt.Sprintf(`[collie] Handover. Your context window is %s, so Collie will restart you in a fresh session as soon as you finish this. Nothing from this conversation carries over except memory/ (layout in ROUTER.md), so bring it up to date now:
 - instructions.md: every standing instruction or preference the human gave; merge duplicates.
 - tasks/: one file per piece of open work, saying where it stands and the next step. Move finished ones to tasks/done/.
 - notes/: what you learned that will matter later; keep notes/index.md in step.
 Keep instructions, notes/index.md and the Hub-generated in-memory task summaries under ~%d KiB together. Do not write an index in tasks/ or edit messages.md. The next session receives inline memory.%s
-This turn is for the files alone: edit them, then stop. Your next session handles the human and the workers.`, u.Pct(), upFrontBudget/1024, func() string {
+This turn is for the files alone: edit them, then stop. Your next session handles the human and the workers.`, sizeDesc, upFrontBudget/1024, func() string {
 		if sp.legacyMemory() {
 			return "\n" + migrateNote
 		}
@@ -239,9 +300,9 @@ This turn is for the files alone: edit them, then stop. Your next session handle
 	}
 	sp.mu.Lock()
 	sp.handover = &handover{at: now, kind: kind, machine: machine, session: a.Session, pct: u.Pct(), hard: hardDue, memMtime: memBefore}
-	notice := fmt.Sprintf("Collie 的上下文用了 %d%%，正在把要记住的事写进记忆，马上换一个新会话", u.Pct())
-	if hardDue && queued {
-		notice = fmt.Sprintf("Collie 的上下文已达 %d%%（硬水位），先插队把要记住的事写进记忆，马上换一个新会话", u.Pct())
+	notice := fmt.Sprintf("Collie 的上下文用了 %s，正在把要记住的事写进记忆，马上换一个新会话", usageDesc)
+	if hardDue && humanQueued {
+		notice = fmt.Sprintf("Collie 的上下文已达 %s（硬水位），先插队把要记住的事写进记忆，马上换一个新会话", usageDesc)
 	}
 	sp.addEntryLocked("event", mainThread, notice, "", "info")
 	sp.mu.Unlock()

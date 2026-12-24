@@ -32,6 +32,7 @@ type Capabilities struct {
 }
 
 type OpenSpec struct {
+	RouterLimits   *codexLimits      `json:"routerLimits,omitempty"`
 	Identity       *dispatchIdentity `json:"identity,omitempty"`
 	Driver         string            `json:"driver,omitempty"`
 	Mode           string            `json:"mode,omitempty"`
@@ -100,6 +101,7 @@ type TokenCounts struct {
 }
 
 type Usage struct {
+	AutoCompactWindow  int         `json:"autoCompactWindow,omitempty"`
 	ContextUsedTokens  *int64      `json:"contextUsedTokens,omitempty"`
 	Last               TokenCounts `json:"last"`
 	Total              TokenCounts `json:"total"`

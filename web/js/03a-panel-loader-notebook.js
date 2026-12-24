@@ -85,7 +85,7 @@
         if (req.hub) headers.Authorization = "Bearer " + req.hub.token;
         if (cached?.etag) headers["If-None-Match"] = cached.etag;
         const res = await fetch(req.url, {
-          method: "GET", signal: request?.controller.signal,
+          method: "GET", redirect: "manual", signal: request?.controller.signal,
           headers,
           credentials: req.hub ? "omit" : "same-origin",
         });
@@ -95,13 +95,14 @@
           memFileErrors.delete(canonicalPath);
           return cached.file;
         }
+        let data = {}, jsonOK = false;
+        try { data = await res.json(); jsonOK = true; } catch {}
+        if (request && !request.current()) return null;
+        if (!req.hub) checkHubResponse(res, data, jsonOK);
         if (res.status === 401) {
           if (!req.hub) showLogin();
           throw Object.assign(new Error("请重新登录后查看"), { status: 401 });
         }
-        let data = {};
-        try { data = await res.json(); } catch {}
-        if (request && !request.current()) return null;
         if (!res.ok) throw Object.assign(new Error(data?.error || res.statusText || "加载失败"), { status: res.status });
         const file = data?.file || { path: canonicalPath, text: "" };
         const etag = res.headers.get("ETag") || res.headers.get("etag") || "";

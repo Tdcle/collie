@@ -107,6 +107,9 @@ func (s *Server) routerSync(w http.ResponseWriter, r *http.Request) {
 			fmt.Sscanf(q.Get("window"), "%d", &cwin)
 			if path, format := s.findTranscript(kind, "id", sess, q.Get("pane"), dir); path != "" {
 				u := contextUsage(path, format, cwin)
+				if kind == "codex" {
+					u = codexWindowConfig(s.codexHome(), codexLimits{}).apply(u)
+				}
 				resp["usage"] = u
 			}
 		}

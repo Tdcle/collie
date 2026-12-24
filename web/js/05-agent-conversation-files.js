@@ -1240,12 +1240,14 @@
   async function fileResponse(path, machine, params, signal) {
     if (machine.includes("!") && !hubOf(machine)) throw new Error("文件来源 Hub 已不可用");
     const r = routeReq("/api/file?" + new URLSearchParams({ path, machine, ...params }));
-    const res = await fetch(r.url, { signal, headers: r.hub ? { Authorization: "Bearer " + r.hub.token } : {}, credentials: r.hub ? "omit" : "same-origin" });
+    const res = await fetch(r.url, { signal, redirect: "manual", headers: r.hub ? { Authorization: "Bearer " + r.hub.token } : {}, credentials: r.hub ? "omit" : "same-origin" });
     if (!res.ok) {
       let e;
       try { e = await res.json(); } catch {}
+      if (!r.hub) checkHubResponse(res, e, !!e);
       throw Object.assign(new Error(e?.error || "打不开这个文件"), { status: res.status });
     }
+    if (!r.hub) checkHubResponse(res, null, !/^text\/html/i.test(res.headers.get("Content-Type") || ""));
     return res;
   }
 
@@ -1262,7 +1264,7 @@
     let res;
     try { res = await fileResponse(path, machine, { meta: 1 }, signal); }
     catch (err) {
-      if (automatic || signal?.aborted || err.status !== 403 ||
+      if (automatic || err.gatewayAuth || signal?.aborted || err.status !== 403 ||
           !confirm(`文件在允许目录外或经过链接。以所有者身份直接读取此文件？\n${machineName(machine)} · ${path}`)) throw err;
       direct = true;
       res = await fileResponse(path, machine, { meta: 1, direct: 1 }, signal);
@@ -1627,7 +1629,21 @@
   const IMG_RUN = /(?:\[image:(?:~[\\/]|\/|[A-Za-z]:[\\/])[^\]\r\n]+\.(?:png|jpe?g|gif|webp|svg|bmp)\]\n?)+/gi;
   const thumbBtn = (p, cls = "") => `<button type="button" class="thumb${cls ? " " + cls : ""}" data-img="${esc(p)}" aria-label="点击查看大图"><img alt="" draggable="false"></button>`;
   const withImages = (html, cls = "") => html.includes("[image:") ? html.replace(IMG_RUN, (run) => `<span class="thumbs${cls ? " " + cls : ""}">${run.replace(IMG_TOKEN, (_, p) => thumbBtn(p, cls))}</span>`) : html;
-  async function loadThumb(img) {
+  const thumbRetryDelays = [500, 1200, 2500];
+  const thumbRetries = new Map();
+  function clearThumbRetry(img) {
+    clearTimeout(thumbRetries.get(img));
+    thumbRetries.delete(img);
+  }
+  function retryBrokenThumbs() {
+    if (document.hidden || isLoginVisible()) return;
+    for (const img of thumbRetries.keys()) {
+      clearThumbRetry(img);
+      if (img.isConnected) loadThumb(img);
+    }
+  }
+  async function loadThumb(img, attempt = 0) {
+    clearThumbRetry(img);
     const btn = img.parentElement;
     const path = btn.dataset.img;
     const machine = resolveFileMachine(path, img);
@@ -1664,9 +1680,23 @@
           thumbBytes += f.blob.size;
         }
       }
+      btn.classList.remove("broken");
       img.src = thumbs.get(key).url;
-    } catch {
-      if (live()) img.parentElement.classList.add("broken");
+    } catch (err) {
+      if (!live()) return;
+      const transient = !err.gatewayAuth && (err.transient || err.name === "TypeError" ||
+        [408, 429, 502, 503, 504].includes(err.status));
+      if (transient && attempt < thumbRetryDelays.length) {
+        const timer = setTimeout(() => {
+          if (thumbRetries.get(img) !== timer) return;
+          if (!img.isConnected) return clearThumbRetry(img);
+          if (!document.hidden && !isLoginVisible()) loadThumb(img, attempt + 1);
+        }, thumbRetryDelays[attempt]);
+        thumbRetries.set(img, timer);
+      } else {
+        if (transient) thumbRetries.set(img, 0);
+        btn.classList.add("broken");
+      }
     } finally {
       if (thumbJobs.get(img) === job) thumbJobs.delete(img);
     }
@@ -2270,6 +2300,7 @@
     m?.classList.toggle("show-time");
   });
   new MutationObserver(() => {
+    for (const img of thumbRetries.keys()) if (!img.isConnected) clearThumbRetry(img);
     for (const [img, job] of thumbJobs) if (!img.isConnected) job.abort();
     for (const img of document.querySelectorAll(".thumb img:not([src])")) if (!img.dataset.asked) { img.dataset.asked = 1; loadThumb(img); }
   }).observe(document.body, { childList: true, subtree: true });

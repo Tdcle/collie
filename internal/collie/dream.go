@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -722,7 +723,16 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 		} else if kinds[kind] != kinds[sp.st.Settings.RouterKind] {
 			model, effort = "", ""
 		}
+		window := dreamWindow(sp.st.Settings, kind, model, sp.routerUsage)
+		args := append([]string(nil), sp.st.Settings.RouterArgs...)
 		sp.mu.Unlock()
+		if window == 0 && kinds[kind] == "codex" {
+			limits := codexWindowArgs(args)
+			if targetMachine.Local {
+				limits = codexWindowConfig(sp.s.codexHome(), limits)
+			}
+			window = limits.Window
+		}
 
 		// Collie's current session ends here; its log is part of what gets reviewed.
 		if live, ok := sp.liveAgents(bg); ok {
@@ -754,7 +764,7 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 		if err := sp.writeRouterFilesFor(targetMachine); err != nil {
 			log.Printf("router files: %v", err)
 		}
-		if err := sp.writeDreamInput(bg); err != nil {
+		if err := sp.writeDreamInput(bg, window); err != nil {
 			fail(err, true)
 			return
 		}
@@ -1214,8 +1224,130 @@ func dreamSummary(path string) string {
 	return ""
 }
 
+const (
+	dreamChatMaxLines         = 1600      // priority cap for human/Collie chat entries (user + collie)
+	dreamEventMaxLines        = 300       // separate cap for routine event entries; never evicts chat
+	dreamSessionBudgetDefault = 240 << 10 // 240 KiB fallback for unknown or <350K windows
+	dreamSessionBudgetMid     = 384 << 10 // 384 KiB for 350K..499K windows
+	dreamSessionBudgetLarge   = 576 << 10 // 576 KiB for 500K..899K windows
+	dreamSessionBudget1M      = 640 << 10 // 640 KiB for >=900K (1M+) windows
+)
+
+// dreamSessionLogBudget scales Dream's session-log byte budget to the Dream
+// model's observed or configured context window, preserving the conservative
+// 240 KiB fallback whenever the window is small or unknown.
+func dreamSessionLogBudget(windowTokens int) int {
+	switch {
+	case windowTokens >= 900000:
+		return dreamSessionBudget1M
+	case windowTokens >= 500000:
+		return dreamSessionBudgetLarge
+	case windowTokens >= 350000:
+		return dreamSessionBudgetMid
+	default:
+		return dreamSessionBudgetDefault
+	}
+}
+
+// Consume newest first so neither bucket can evict the other. Only
+// adjacent, identical non-error events fold, even across the DB boundary.
+type dreamEntries struct {
+	lines                  []string
+	chats, events, omitted int
+	repeat                 int
+	lastText, lastTone     string
+}
+
+func (d *dreamEntries) finishRun() {
+	if d.repeat > 1 && d.omitted == 0 {
+		i := len(d.lines) - 1
+		d.lines[i] += fmt.Sprintf(" (×%d)", d.repeat)
+	}
+	d.repeat = 0
+}
+
+func (d *dreamEntries) add(e *Entry) {
+	who := map[string]string{"user": "human", "collie": "Collie"}[e.Role]
+	if who == "" && d.repeat > 0 && e.Tone == d.lastTone && e.Text == d.lastText {
+		d.repeat++
+		return
+	}
+	d.finishRun()
+	if who != "" {
+		if d.chats >= dreamChatMaxLines {
+			return
+		}
+		d.chats++
+	} else {
+		who = "event"
+		if e.Tone != "error" {
+			d.lastTone, d.lastText, d.repeat = e.Tone, e.Text, 1
+		}
+		if d.events >= dreamEventMaxLines {
+			d.omitted++
+			return
+		}
+		d.events++
+	}
+	d.lines = append(d.lines, fmt.Sprintf("- %s %s: %s", e.At.Format("01-02 15:04"), who, clip(oneLine(e.Text), 600)))
+}
+
+func (d *dreamEntries) ordered() ([]string, int) {
+	d.finishRun()
+	slices.Reverse(d.lines)
+	return d.lines, d.omitted
+}
+
+// The in-memory tail is trimmed to 600 after durable flushes. Capture
+// pending edits first and page strictly before that tail without sp.mu.
+func (sp *Super) dreamEntryLines(ctx context.Context, since time.Time) ([]string, int, error) {
+	sp.mu.Lock()
+	tail := make([]Entry, 0, len(sp.st.Entries))
+	for _, e := range sp.st.Entries {
+		if e != nil {
+			tail = append(tail, Entry{ID: e.ID, At: e.At, Role: e.Role, Tone: e.Tone, Text: e.Text})
+		}
+	}
+	sp.mu.Unlock()
+	var d dreamEntries
+	for i := len(tail) - 1; i >= 0; i-- {
+		if !tail[i].At.Before(since) {
+			d.add(&tail[i])
+		}
+	}
+	if db := sp.readDB(); db != nil && len(tail) > 0 && !tail[0].At.Before(since) {
+		before := idNum(tail[0].ID)
+		for before > 0 && (d.chats < dreamChatMaxLines || d.events < dreamEventMaxLines || d.repeat > 0 && d.omitted == 0) {
+			const page = 256
+			count, cursor := 0, before
+			err := loadRowsContext(ctx, db, `SELECT data FROM entries WHERE n < ? AND at >= ? ORDER BY n DESC LIMIT ?`, func(e *Entry) {
+				before = idNum(e.ID)
+				count++
+				if !e.At.Before(since) {
+					d.add(e)
+				}
+			}, before, since.Unix(), page)
+			if err != nil {
+				return nil, 0, err
+			}
+			if count < page || before >= cursor {
+				break
+			}
+		}
+	}
+	lines, omitted := d.ordered()
+	return lines, omitted, nil
+}
+
+func dreamWindow(st Settings, kind, model string, usage ctxUsage) int {
+	if kinds[kind] != "" && kinds[kind] == kinds[st.RouterKind] && model == st.RouterModel && validContextWindowTokens(usage.Window) {
+		return usage.Window
+	}
+	return 0
+}
+
 // writeDreamInput condenses what happened since the last dream into dream/input.md.
-func (sp *Super) writeDreamInput(ctx context.Context) error {
+func (sp *Super) writeDreamInput(ctx context.Context, window int) error {
 	since := sp.lastDream()
 	var b strings.Builder
 	fmt.Fprintf(&b, "# What happened since the last dream (%s)\n\n", func() string {
@@ -1226,21 +1358,12 @@ func (sp *Super) writeDreamInput(ctx context.Context) error {
 	}())
 
 	b.WriteString("## Chat with the human and Collie's event log\n\n")
-	sp.mu.Lock()
-	var lines []string
-	for _, e := range sp.st.Entries {
-		if e.At.Before(since) {
-			continue
-		}
-		who := map[string]string{"user": "human", "collie": "Collie"}[e.Role]
-		if who == "" {
-			who = "event"
-		}
-		lines = append(lines, fmt.Sprintf("- %s %s: %s", e.At.Format("01-02 15:04"), who, clip(oneLine(e.Text), 600)))
+	lines, omitted, err := sp.dreamEntryLines(ctx, since)
+	if err != nil {
+		return err
 	}
-	sp.mu.Unlock()
-	if len(lines) > 500 {
-		lines = lines[len(lines)-500:]
+	if omitted > 0 {
+		fmt.Fprintf(&b, "(At least %d older events omitted; chat budget separate.)\n", omitted)
 	}
 	b.WriteString(strings.Join(lines, "\n"))
 	b.WriteString("\n\n## Collie's own sessions (its reasoning and the commands it ran)\n")
@@ -1255,7 +1378,7 @@ func (sp *Super) writeDreamInput(ctx context.Context) error {
 	}
 	history.Unlock()
 	sort.Slice(sess, func(i, j int) bool { return sess[i].Ended.Before(sess[j].Ended) })
-	const budget = 240 << 10
+	budget := dreamSessionLogBudget(window)
 	var parts []string
 	for _, h := range sess {
 		var msgs []*Message
@@ -1310,7 +1433,8 @@ func (sp *Super) writeDreamInput(ctx context.Context) error {
 	}
 	for _, p := range parts[len(parts)-keep:] {
 		if len(p) > budget {
-			p = "…(start cut)…\n" + p[len(p)-budget:]
+			const cut = "…(start cut)…\n"
+			p = cut + strings.ToValidUTF8(p[len(p)-budget+len(cut):], "")
 		}
 		b.WriteString(p)
 	}

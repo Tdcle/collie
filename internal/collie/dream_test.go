@@ -3,6 +3,7 @@ package collie
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -965,4 +966,70 @@ func TestDreamSchedulingEndToEnd(t *testing.T) {
 			t.Fatalf("dueDreamSlot after completion = %v, want zero", got)
 		}
 	})
+}
+
+func TestDreamChatAndEventBuckets(t *testing.T) {
+	entries := []*Entry{{Role: "user", Text: "keep human"}, {Role: "collie", Text: "keep reply"}}
+	for i := 0; i < 310; i++ {
+		entries = append(entries, &Entry{Role: "event", Text: fmt.Sprint(i)})
+	}
+	for _, tone := range []string{"info", "info", "error", "error"} {
+		entries = append(entries, &Entry{Role: "event", Text: "repeat", Tone: tone})
+	}
+	var d dreamEntries
+	for i := len(entries) - 1; i >= 0; i-- {
+		d.add(entries[i])
+	}
+	lines, omitted := d.ordered()
+	if len(lines) != 302 || omitted != 13 || !strings.Contains(lines[0], "keep human") || !strings.Contains(lines[1], "keep reply") || !strings.HasSuffix(lines[299], "repeat (×2)") || !strings.HasSuffix(lines[300], "repeat") || !strings.HasSuffix(lines[301], "repeat") {
+		t.Fatalf("lines=%d omitted=%d tail=%v", len(lines), omitted, lines[len(lines)-4:])
+	}
+	entries = nil
+	for i := 0; i < 1602; i++ {
+		entries = append(entries, &Entry{Role: "user", Text: fmt.Sprint(i)})
+	}
+	d = dreamEntries{}
+	for i := len(entries) - 1; i >= 0; i-- {
+		d.add(entries[i])
+	}
+	lines, _ = d.ordered()
+	if len(lines) != 1600 || !strings.HasSuffix(lines[0], "human: 2") {
+		t.Fatal("chat cap must keep most recent entries")
+	}
+}
+
+func TestDreamWindowBudget(t *testing.T) {
+	for tokens, kib := range map[int]int{0: 240, 349999: 240, 350000: 384, 499999: 384, 500000: 576, 899999: 576, 900000: 640, 1000000: 640} {
+		if got := dreamSessionLogBudget(tokens); got != kib<<10 {
+			t.Errorf("%d: %d bytes", tokens, got)
+		}
+	}
+	st := Settings{RouterKind: "codex", RouterModel: "big"}
+	u := ctxUsage{Window: 1000000}
+	if dreamWindow(st, "codex", "big", u) != 1000000 || dreamWindow(st, "codex", "small", u) != 0 || dreamWindow(st, "agy", "big", u) != 0 {
+		t.Fatal("window leaked between models")
+	}
+	if upFrontBudget != 12<<10 || taskFileBudget != 4<<10 || noteFileBudget != 16<<10 {
+		t.Fatal("memory audit budgets changed")
+	}
+}
+
+func TestDreamReadsPastTrimmedTail(t *testing.T) {
+	_, sp := newTestServerEnv(t)
+	sp.mu.Lock()
+	sp.addEntryLocked("user", mainThread, "early request", "", "")
+	for range 900 {
+		sp.addEntryLocked("event", mainThread, "pulse", "", "info")
+	}
+	sp.mu.Unlock()
+	if err := sp.flush(); err != nil {
+		t.Fatal(err)
+	}
+	sp.mu.Lock()
+	sp.addEntryLocked("collie", mainThread, "pending reply", "", "")
+	sp.mu.Unlock()
+	lines, _, err := sp.dreamEntryLines(t.Context(), time.Time{})
+	if err != nil || len(lines) != 3 || !strings.HasSuffix(lines[0], "early request") || !strings.HasSuffix(lines[1], "pulse (×900)") || !strings.HasSuffix(lines[2], "pending reply") {
+		t.Fatalf("lines=%v err=%v", lines, err)
+	}
 }

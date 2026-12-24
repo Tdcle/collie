@@ -261,7 +261,8 @@ type Settings struct {
 	NotifyLevel string `json:"notify_level"` // quiet | normal
 	// Collie starts itself in a fresh session (memory.md carries over) once its
 	// context is this full: 0 means the default (60), -1 never.
-	RotatePct int `json:"rotate_pct,omitempty"`
+	RotatePct       int `json:"rotate_pct,omitempty"`
+	RotateMaxTokens int `json:"rotate_max_tokens,omitempty"` // zero uses env/default, negative disables the soft cap
 	// When Collie dreams (reviews recent sessions and tidies its memory):
 	// "HH:MM" each night, "" for 04:00, "off" never.
 	DreamAt string `json:"dream_at,omitempty"`

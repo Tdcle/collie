@@ -437,7 +437,18 @@ func formatRouterErrorNotice(rawMsg string, class routerErrorClass, retries int)
 func (sp *Super) routerSettled(ctx context.Context, pane string) {
 	sp.mu.Lock()
 	asked := sp.routerAskedAt
-	if asked.IsZero() || time.Since(asked) < 4*time.Second {
+	// A completed native turn is authoritative even if it took less than
+	// four seconds. Recheck the live handle under the lock before settling.
+	if re := sp.routerEngine; re != nil {
+		if live := re.liveView(); live.Pane != pane || !live.Ready {
+			sp.mu.Unlock()
+			return
+		}
+	} else if time.Since(asked) < 4*time.Second {
+		sp.mu.Unlock()
+		return
+	}
+	if asked.IsZero() {
 		sp.mu.Unlock()
 		return
 	}

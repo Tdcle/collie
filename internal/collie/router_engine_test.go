@@ -436,6 +436,9 @@ func TestRouterEngineBusyDeliveryQueuesAndFlushes(t *testing.T) {
 
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
+	if sp.routerAskedAt.IsZero() || len(sp.lastRouter) != 1 || sp.lastRouter[0] != t2 {
+		t.Fatalf("previous turn must settle before the new receipt, got %+v", sp.lastRouter)
+	}
 	if t2.Status != "delivered" {
 		t.Fatalf("expected t2 delivered after turn 1 completion, got %s", t2.Status)
 	}

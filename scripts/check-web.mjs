@@ -933,6 +933,115 @@ async function runSSERecoveryTests() {
 
 await runSSERecoveryTests();
 
+// Run the actual shared transport and watchdog in independent tab contexts.
+// Use a deterministic clock so a silent OPEN socket still times out even as
+// the leader continues to publish perfectly healthy transport heartbeats.
+async function runSharedSSETests(secure) {
+  const channels = new Set(), timers = new Map(), streams = [], storage = new Map();
+  const clock = { now: 100000, serial: 0 };
+  const later = (fn, ms, repeat = false) => {
+    const key = ++clock.serial;
+    timers.set(key, { fn, at: clock.now + ms, repeat: repeat ? ms : 0 });
+    return key;
+  };
+  async function advance(ms) {
+    const end = clock.now + ms;
+    for (;;) {
+      await new Promise(resolve => setImmediate(resolve));
+      const next = [...timers].sort((a,b) => a[1].at - b[1].at)[0];
+      if (!next || next[1].at > end) break;
+      const [key, task] = next;
+      clock.now = task.at;
+      if (task.repeat) task.at += task.repeat;
+      else timers.delete(key);
+      task.fn();
+    }
+    clock.now = end;
+  }
+  let drop = false;
+  class Channel {
+    constructor(name) { this.name = name; channels.add(this); }
+    postMessage(msg) {
+      if (drop && msg.t === "ev") return;
+      for (const c of channels) if (c !== this && this.name === c.name)
+        queueMicrotask(() => c.onmessage?.({ data: structuredClone(msg) }));
+    }
+    close() { channels.delete(this); }
+  }
+  class Stream {
+    static OPEN = 1; static CLOSED = 2;
+    constructor(url) {
+      assert.equal(url, "/api/events?workers=index");
+      this.listeners = {};
+      this.readyState = 0;
+      streams.push(this);
+      queueMicrotask(() => { this.readyState = 1; this.onopen?.(); });
+    }
+    addEventListener(k, f) { this.listeners[k] = f; }
+    emit(k, data = {}) { this.listeners[k]({ data: JSON.stringify(data) }); }
+    close() { this.readyState = 2; }
+  }
+  let lock = Promise.resolve();
+  const locks = { request(name, opts, acquire) {
+    assert(!(opts.steal && opts.signal));
+    const got = lock.then(() => opts.signal?.aborted ? undefined : acquire());
+    lock = got.catch(() => {});
+    return got;
+  } };
+  function tab() {
+    const dot = {}, reads = [];
+    const ctx = {
+      Date: { now: () => clock.now }, AbortController, queueMicrotask, EventSource: Stream, BroadcastChannel: Channel,
+      navigator: secure ? { locks } : {}, isSecureContext: secure,
+      localStorage: { getItem: k => storage.get(k), setItem: (k,v) => storage.set(k,v), removeItem: k => storage.delete(k) },
+      setTimeout: later, clearTimeout: k => timers.delete(k), setInterval: (fn,ms) => later(fn,ms,true), clearInterval: k => timers.delete(k),
+      document: { hidden: false, addEventListener() {}, removeEventListener() {} }, $: k => k === "#login" ? { hidden: true } : dot,
+      cancelLists() {}, loadExternal() {}, loadHistory() {}, retryBrokenThumbs() {}, dismissHubOfflineToast() {},
+      api: async path => { reads.push(path); return {}; }, normSup: v => v, setLocalState() {}, mergedState: () => ({}),
+      notifyTransitions() {}, scheduleSuperRender() {}, view: null, state: {}, localState: {}, sup: {},
+    };
+    ctx.window = ctx;
+    const src = appJS.slice(appJS.indexOf("  let _sharedSseInstSeq"), appJS.indexOf('  document.addEventListener("visibilitychange"', appJS.indexOf("  function ensureSSEWatchdog")));
+    vm.runInNewContext(src + "\n connect(); window.stream = liveEv;", ctx);
+    return { ctx, reads, dot };
+  }
+  const a = tab(), b = tab();
+  await advance(500);
+  assert.equal(streams.length, 1, "simultaneous tabs must elect a single native stream");
+  const [leader, follower] = a.ctx.stream.isLeader ? [a,b] : [b,a];
+  assert.equal(follower.dot.className, "conn on");
+  assert.equal(leader.ctx.stream.electionMode, secure ? "locks" : "heartbeat");
+  streams[0].emit("super", { n: 1 });
+  await advance(1);
+  assert.equal(follower.ctx.sup.n, 1);
+  const count = follower.reads.length;
+  drop = true;
+  streams[0].emit("state");
+  drop = false;
+  streams[0].emit("ping");
+  await advance(1);
+  assert.equal(follower.reads.length, count + 2, "lost frame must reconcile both REST domains");
+  leader.ctx.document.hidden = true;
+  await advance(44000);
+  assert.equal(streams.length, 1);
+  await advance(1000);
+  assert.equal(streams.length, 2, "follower watchdog must recycle a silent leader socket exactly once");
+  assert.equal(streams[0].readyState, 2);
+  streams[0].emit("super", { n: "stale" });
+  await advance(1);
+  assert.notEqual(follower.ctx.sup.n, "stale");
+  leader.ctx.stream.close();
+  await advance(500);
+  assert(follower.ctx.stream.isLeader);
+  assert.equal(streams.filter(es => es.readyState === 1).length, 1);
+  follower.ctx.stream.close();
+  assert.equal(channels.size, 0);
+  assert.equal(streams.filter(es => es.readyState === 1).length, 0);
+}
+await runSharedSSETests(true);
+await runSharedSSETests(false);
+
+
 // 5. Plain-text copy for Markdown tables, fenced metrics/steps, while preserving codeblock & file-preview raw copy.
 async function runPlainTextCopyTests() {
   let lastCopied = "";
@@ -3371,7 +3480,7 @@ async function runRoleProfilesTests() {
             settings: {
               router_kind: "codex", router_machine: "", router_model: "gpt-5.4", router_effort: "medium",
               worker_kind: "codex", worker_machine: "wlc", worker_cwd: "~", worker_model: "gpt-5.4", worker_effort: "medium",
-              reply_chars: 200, stall_minutes: 12, rotate_pct: 60, dream_at: "04:00",
+              reply_chars: 200, stall_minutes: 12, rotate_max_tokens: 305000, rotate_pct: 60, dream_at: "04:00",
               roles: serverRoles,
             },
             policies: [], hook_key: "abc", router_dir: "/home/ubuntu/.collie",
@@ -3508,6 +3617,7 @@ async function runRoleProfilesTests() {
   };
   await firePanelSubmit(settingsForm);
   assert.equal(savedPayloads.length, 1, "Submitting #settings-form should POST /api/super/settings");
+  assert.equal(savedPayloads[0].settings.rotate_max_tokens, 305000, "saving settings must preserve the custom handover ceiling");
   for (const k of ["reply_chars", "stall_minutes", "ask_permissions", "paused"]) {
     assert(!(k in savedPayloads[0].settings), `Settings submit payload must omit removed field ${k}`);
   }
@@ -4579,7 +4689,7 @@ async function runRoleUnionAndImageMachineTests() {
   ctx.URL = Object.assign(URL, { createObjectURL: () => "blob:mock-thumb", revokeObjectURL() {} });
   const instrumented = withFixture(
     appJS,
-    "state, fillRoleModels, roleAutoProbeTargets, mergeRoleModelInfos, resolveUploadedFileMachine, inferMachineByPath, resolveFileMachine, artifactsIn, fileMeta, loadThumb, openImageModal, sendSuper, pendingSays, resolveSuperUploadMachine, setRouter(m) { sup.router = { machine: m }; }, setPane(id) { current = id; }, setDispatch() { targetDefault = target = { machine: 'wlc' }; overrideOpen = true; }"
+    "state, fillRoleModels, roleAutoProbeTargets, mergeRoleModelInfos, resolveUploadedFileMachine, inferMachineByPath, resolveFileMachine, artifactsIn, fileMeta, loadThumb, retryBrokenThumbs, checkHubResponse, api, toast, openImageModal, sendSuper, pendingSays, resolveSuperUploadMachine, setRouter(m) { sup.router = { machine: m }; }, setPane(id) { current = id; }, setDispatch() { targetDefault = target = { machine: 'wlc' }; overrideOpen = true; }"
   );
   vm.createContext(ctx);
   vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
@@ -4718,6 +4828,56 @@ async function runRoleUnionAndImageMachineTests() {
   assert(fileUrls.some((u) => u.includes("machine=wlc") && u.includes("meta=1")), "Collie Hub reply Win image must route to machine=wlc");
   assert.equal(collieWinImg.src, "blob:mock-thumb", "Collie Hub reply Win image must render thumbnail");
 
+  fileUrls.length = 0;
+  // A transient Hub failure gets a bounded backoff. A permanent miss or
+  // gateway challenge must not loop, or escalate into direct file access.
+  const realFetch = ctx.fetch, originalTimer = ctx.setTimeout;
+  const retries = [];
+  ctx.setTimeout = (fn, ms) => { retries.push({ fn, ms }); return retries.length; };
+  const fail = (status, data) => ({ ok: false, status, headers: { get: () => "" }, json: async () => data });
+  let attempts = 0;
+  ctx.fetch = async () => { attempts++; return fail(502, { code: "hub_unreachable", error: "dial tcp private:7000" }); };
+  const brokenBtn = makeEl("broken");
+  brokenBtn.dataset.img = "D:\\DeskBox\\restart.png";
+  const brokenImg = { ...collieWinImg, parentElement: brokenBtn, src: "" };
+  await fx.loadThumb(brokenImg);
+  for (const ms of [500, 1200, 2500]) {
+    const job = retries.shift();
+    assert.equal(job?.ms, ms);
+    job.fn();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(attempts, 4);
+  assert.equal(retries.length, 0);
+  assert(brokenBtn.classList.contains("broken"));
+  ctx.fetch = realFetch;
+  fx.retryBrokenThumbs();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(brokenImg.src, "blob:mock-thumb");
+  assert(!brokenBtn.classList.contains("broken"));
+  for (const [status, data] of [[404, {}], [403, { code: "login_required" }]]) {
+    ctx.fetch = async () => fail(status, data);
+    await fx.loadThumb({ ...brokenImg, src: "" });
+    assert.equal(retries.length, 0);
+  }
+  const login = getEl("#login");
+  ctx.fetch = async () => fail(401, { error: "gateway" });
+  await assert.rejects(fx.api("/api/session"), (e) => e.gatewayAuth && e.transient);
+  assert(login.hidden, "Gateway challenges must preserve the local session");
+  for (const r of [{ status: 302 }, { status: 0, type: "opaqueredirect" }, { status: 200, ok: true }]) {
+    assert.throws(() => fx.checkHubResponse(r, {}, false), (e) => e.gatewayAuth);
+  }
+  fx.checkHubResponse(fail(403, { error: "denied" }), { error: "denied" });
+  const notes = [];
+  getEl("#toasts").append = el => { notes.push(el); el.remove = () => { el.removed = true; }; };
+  fx.toast("dial tcp private:1234");
+  fx.toast("连接 Hub 超时");
+  assert.equal(notes.length, 1);
+  assert(!notes[0].textContent.includes("private"));
+  ctx.fetch = realFetch;
+  await fx.api("/api/session");
+  assert(notes[0].removed, "successful Hub response clears disconnect toast");
+  ctx.setTimeout = originalTimer;
   fileUrls.length = 0;
   const winBtn = makeEl("thumb-win");
   winBtn.dataset.img = "C:\\Users\\26422\\.collie\\uploads\\20261216\\c25c67-图片.png";
@@ -4948,4 +5108,4 @@ async function runLivePlanCardTests() {
 
 await runLivePlanCardTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card).");
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card).");

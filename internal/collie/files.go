@@ -3,6 +3,7 @@ package collie
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -296,6 +297,27 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-File-Kind", kind)
 	h.Set("X-File-Size", strconv.FormatInt(fi.Size(), 10))
 	h.Set("X-File-Path", url.PathEscape(s.tilde(p)))
+	// Validate the exact representation only after access and version checks.
+	// A same-size replacement can retain the original modification time.
+	if kind == "image" && extKind == "image" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		etag := fmt.Sprintf("\"%x\"", sha256.Sum256(b))
+		h.Set("ETag", etag)
+		h.Set("Cache-Control", "private, max-age=300, must-revalidate")
+		h.Add("Vary", "Authorization, Cookie")
+		for _, line := range r.Header.Values("If-None-Match") {
+			for _, tag := range strings.Split(line, ",") {
+				tag = strings.TrimSpace(tag)
+				if tag == "*" || strings.TrimPrefix(tag, "W/") == etag {
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+			}
+		}
+		h.Set("Content-Length", strconv.Itoa(len(b)))
+		if r.Method == http.MethodHead {
+			return
+		}
+	}
 	w.Write(b)
 }
 

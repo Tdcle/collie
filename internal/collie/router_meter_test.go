@@ -7,7 +7,7 @@ import (
 )
 
 func TestEffectiveRouterRotateTokensAndShouldRotateForSize(t *testing.T) {
-	t.Parallel()
+	t.Setenv("COLLIE_ROTATE_MAX_TOKENS", "")
 
 	cases := []struct {
 		name       string
@@ -31,10 +31,10 @@ func TestEffectiveRouterRotateTokensAndShouldRotateForSize(t *testing.T) {
 			wantRotate: true,
 		},
 		{
-			name:       "1m_60pct_below_and_at_cap",
+			name:       "1m_60pct_soft_cap",
 			usage:      ctxUsage{Used: 600000, Window: 1000000},
 			rotatePct:  60,
-			wantCap:    600000,
+			wantCap:    272000,
 			wantRotate: true,
 		},
 		{
@@ -69,8 +69,8 @@ func TestEffectiveRouterRotateTokensAndShouldRotateForSize(t *testing.T) {
 			name:       "unknown_window",
 			usage:      ctxUsage{Used: 120000, Window: 0},
 			rotatePct:  60,
-			wantCap:    0,
-			wantRotate: false,
+			wantCap:    120000,
+			wantRotate: true,
 		},
 	}
 

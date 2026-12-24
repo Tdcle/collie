@@ -1574,7 +1574,10 @@
       catch (err) { if (code) { $("#login-error").textContent = err.message; } }
       history.replaceState(null, "", location.pathname + location.hash);
     }
-    try { await api("/api/session"); } catch { return; }
+    try { await api("/api/session"); } catch (err) {
+      if (!isLoginVisible()) toast(err.message, "attn");
+      return;
+    }
     $("#login").hidden = true;
     connect();
     restoreSuperDraft();
