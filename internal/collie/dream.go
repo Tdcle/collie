@@ -761,9 +761,14 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 			}
 		}
 		sp.closeRouterEngine(bg, true)
+		if err := sp.finishInstructionsGuard(); err != nil {
+			fail(err, true)
+			return
+		}
 		if err := sp.writeRouterFilesFor(targetMachine); err != nil {
 			log.Printf("router files: %v", err)
 		}
+		sp.snapshotMemoryHistory(bg, "dream: pre")
 		if err := sp.writeDreamInput(bg, window); err != nil {
 			fail(err, true)
 			return
@@ -841,7 +846,7 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 		if sp.legacyMemory() {
 			migrate = "\nFirst: " + migrateNote + "\n"
 		}
-		prompt = strings.ReplaceAll(prompt, "{{MIGRATE}}", migrate)
+		prompt = strings.ReplaceAll(prompt, "{{MIGRATE}}", migrate) + sp.memoryVolumeHints()
 		// Claim this scheduled slot before the first write to the target.
 		if slot != "" {
 			if _, err := sp.db.Exec(`INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, dreamDispatchedSlotKVKey, slot); err != nil {
@@ -1061,6 +1066,7 @@ func (sp *Super) finishDream(ctx context.Context, d *dreamRun) {
 	restoredFiles := guardDreamMemoryLoss(filepath.Join(sp.routerDir(), "memory"), memBefore)
 	journal := filepath.Join(sp.routerDir(), "dreams", journalName(d.at)+".md")
 	summary := dreamSummary(journal)
+	sp.snapshotMemoryHistory(ctx, "dream: post")
 	audit := sp.dreamMemoryAudit()
 	log.Printf("dream: %s", audit)
 	if summary != "" {
@@ -1146,6 +1152,20 @@ func (sp *Super) dreamMemoryAudit() string {
 	if m.size() > upFrontBudget {
 		b.WriteString(" (over budget)")
 	}
+	for _, file := range sp.oversizedMemoryFiles() {
+		fmt.Fprintf(&b, ", oversized %q %d/%d bytes", file.path, file.size, file.limit)
+	}
+	return b.String()
+}
+
+type oversizedMemoryFile struct {
+	path        string
+	size, limit int64
+}
+
+// Share Dream's audit thresholds. Only top-level, still-open tasks count.
+func (sp *Super) oversizedMemoryFiles() []oversizedMemoryFile {
+	var files []oversizedMemoryFile
 	for _, group := range []struct {
 		dir   string
 		limit int64
@@ -1156,9 +1176,30 @@ func (sp *Super) dreamMemoryAudit() string {
 				continue
 			}
 			if info, err := e.Info(); err == nil && info.Size() > group.limit {
-				fmt.Fprintf(&b, ", oversized %q %d/%d bytes", group.dir+"/"+e.Name(), info.Size(), group.limit)
+				files = append(files, oversizedMemoryFile{group.dir + "/" + e.Name(), info.Size(), group.limit})
 			}
 		}
+	}
+	return files
+}
+
+func (sp *Super) memoryVolumeHints() string {
+	var b strings.Builder
+	m := sp.publicMemory()
+	if m.instructions > inlineFileLimit || m.size() > upFrontBudget {
+		fmt.Fprintf(&b, "\nTrim standing memory (instructions.md: %d bytes, inline limit %d KiB, total %d/%d bytes). Move details to topic notes.", m.instructions, inlineFileLimit>>10, m.size(), upFrontBudget)
+	}
+	files := sp.oversizedMemoryFiles()
+	sort.SliceStable(files, func(i, j int) bool { return files[i].size > files[j].size })
+	for i, f := range files {
+		if i == 0 {
+			b.WriteString("\nSlim oversized open tasks and notes:")
+		}
+		if i == 10 {
+			fmt.Fprintf(&b, " (+%d more)", len(files)-i)
+			break
+		}
+		fmt.Fprintf(&b, " %q (%d/%d bytes)", f.path, f.size, f.limit)
 	}
 	return b.String()
 }

@@ -269,6 +269,9 @@ func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, h
 	if retrying || (!softDue && !hardDue) || !idle || (!hardDue && humanQueued) || !asked.IsZero() || now.Sub(launched) < 5*time.Minute || a.Session == "" {
 		return
 	}
+	if err := sp.finishInstructionsGuard(); err != nil {
+		return
+	}
 	sizeDesc := fmt.Sprintf("%d%% full", u.Pct())
 	usageDesc := fmt.Sprintf("%d%%", u.Pct())
 	if u.Window <= 0 {
@@ -289,6 +292,8 @@ This turn is for the files alone: edit them, then stop. Your next session handle
 	if err := sp.writeRouterFiles(); err != nil {
 		log.Printf("router files: %v", err)
 	}
+	sp.snapshotMemoryHistory(ctx, "handover: pre")
+	prompt += sp.memoryVolumeHints()
 	if machine != "" {
 		_, _ = sp.pushRouterToNode(ctx, machine)
 	}
@@ -316,6 +321,7 @@ func (sp *Super) finishHandover(ctx context.Context, h *handover, timedOut bool)
 			cwd = sp.routerDirOn(mc)
 		}
 	}
+	sp.snapshotMemoryHistory(ctx, "handover: post")
 	afterMtime := latestMemoryModTime(filepath.Join(sp.routerDir(), "memory"))
 	memUpdated := !afterMtime.IsZero() && afterMtime.After(h.memMtime)
 	unflushedTimeout := timedOut && !memUpdated

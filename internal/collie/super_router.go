@@ -139,6 +139,9 @@ func (sp *Super) recordRouterLaunchErrorLocked(err error) {
 
 func (sp *Super) RestartRouter(ctx context.Context) error {
 	sp.closeRouterEngine(ctx, true)
+	if err := sp.finishInstructionsGuard(); err != nil {
+		return err
+	}
 	sp.mu.Lock()
 	sp.routerLaunchAt = time.Time{}
 	sp.routerLaunchFailures = 0
@@ -452,6 +455,7 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 		sp.mu.Unlock()
 		return
 	}
+	guardGen := sp.instructions.gen.Load()
 	wasChat := sp.routerAskedChat
 	sp.routerAskedAt = time.Time{}
 	sp.routerAskedChat = false
@@ -474,6 +478,7 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 		_, _ = sp.pullRouterFromNode(ctx, m, "", "", "", 0)
 	}
 	if replied {
+		sp.verifyInstructionsGuard(guardGen, true)
 		return
 	}
 
@@ -481,19 +486,28 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 	class := classifyRouterTurnError(msg)
 	if msg != "" {
 		sp.mu.Lock()
+		var waits []time.Duration
 		if class != routerErrPermanent {
-			waits := sp.routerRetryScheduleLocked(class)
+			waits = sp.routerRetryScheduleLocked(class)
 			if isTransientNotFoundError(msg) && len(waits) > 1 {
 				waits = waits[:1]
 			}
-			if n := sp.routerRetries; n < len(waits) {
-				sp.routerRetries++
-				wait := waits[n]
-				log.Printf("router %s error (%d/%d), retrying silently in %s: %s", class.logLabel(), sp.routerRetries, len(waits), wait, msg)
-				sp.scheduleRouterRetryLocked(wait, wasChat, pane)
-				sp.mu.Unlock()
-				return
-			}
+		}
+		n, retryGen := sp.routerRetries, sp.routerRetryGen
+		sp.mu.Unlock()
+		guardErr := sp.verifyInstructionsGuard(guardGen, n >= len(waits))
+		sp.mu.Lock()
+		if guardErr != nil || retryGen != sp.routerRetryGen || !sp.routerAskedAt.IsZero() || sp.dream != nil {
+			sp.mu.Unlock()
+			return
+		}
+		if n < len(waits) {
+			sp.routerRetries++
+			wait := waits[n]
+			log.Printf("router %s error (%d/%d), retrying silently in %s: %s", class.logLabel(), sp.routerRetries, len(waits), wait, msg)
+			sp.scheduleRouterRetryLocked(wait, wasChat, pane)
+			sp.mu.Unlock()
+			return
 		}
 		attempts := sp.routerRetries
 		if class == routerErrPermanent {
@@ -513,6 +527,7 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 		sp.mu.Unlock()
 		return
 	}
+	sp.verifyInstructionsGuard(guardGen, true)
 	sp.mu.Lock()
 	sp.routerRetries = 0
 	sp.cancelRouterRetryLocked()

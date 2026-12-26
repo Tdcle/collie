@@ -45,6 +45,7 @@ type Super struct {
 	quietProjectTurns     map[string]int
 	spawnMu               sync.Mutex
 	requestMu             sync.Mutex
+	instructions          instructionsGuard
 	messagesMu            sync.Mutex // serialize snapshot capture and publication
 	chatMu                sync.Mutex // serialize receipt lookup through durable publication
 	snapshotRev           atomic.Uint64
@@ -192,6 +193,10 @@ func newSuper(s *Server, dir string) (*Super, error) {
 	}
 	sp.mu.Unlock()
 	if err := sp.restoreDeliveries(); err != nil {
+		_ = sp.closeDB()
+		return nil, err
+	}
+	if err := sp.restoreInstructionsGuard(); err != nil {
 		_ = sp.closeDB()
 		return nil, err
 	}
@@ -1011,6 +1016,7 @@ func (sp *Super) tick(parent context.Context) {
 	}
 	// 3. Route queued triggers to sessions: subscribed workers first (fast path), router otherwise.
 	deliveries := sp.routeQueuedTriggersLocked()
+	var crashedGuard uint64
 	if ra, hasR := live[routerName]; hasR {
 		_, rm := split(ra.Pane)
 		if sp.routerActiveMachine == "" {
@@ -1054,10 +1060,14 @@ func (sp *Super) tick(parent context.Context) {
 				sp.wakeSubscribersLocked()
 			}
 		}
+		crashedGuard = sp.instructions.gen.Load()
 		sp.routerAskedAt = time.Time{}
 		sp.lastRouter = nil
 	}
 	sp.mu.Unlock()
+	if crashedGuard != 0 {
+		sp.verifyInstructionsGuard(crashedGuard, true)
+	}
 
 	// Settle the previous native turn before deliver can replace its receipt.
 	// Sample usage once before dispatch, including the transcript fallback
@@ -1368,6 +1378,17 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 
 	var b strings.Builder
 	if target == routerName {
+		// A busy native engine will reject delivery. Keep its guard armed
+		// until it really settles, even if a human is already queued.
+		sp.mu.Lock()
+		re := sp.routerEngine
+		busy := re != nil && (re.Sending || re.Status == "working" || re.ActiveTurnID != "")
+		guardGen := sp.instructions.gen.Load()
+		sp.mu.Unlock()
+		// Reconcile before inline memory or node sync can propagate an edit.
+		if busy || sp.verifyInstructionsGuard(guardGen, true) != nil {
+			return
+		}
 		_, machine := split(pane)
 		var messages string
 		if fresh || machine != "" {

@@ -2166,6 +2166,7 @@ func (s *Server) superInterruptRouter(w http.ResponseWriter, r *http.Request) {
 	// Drain any queued triggers bound for Collie so the next tick does NOT
 	// immediately wake Collie right back up 1s after the human clicked Stop!
 	sp.mu.Lock()
+	guardGen := sp.instructions.gen.Load()
 	wasBusy := !sp.routerAskedAt.IsZero() || (ok && a.Status == "working")
 	sp.routerAskedAt = time.Time{}
 	sp.lastRouter = nil
@@ -2188,6 +2189,7 @@ func (s *Server) superInterruptRouter(w http.ResponseWriter, r *http.Request) {
 	}
 	sp.mu.Unlock()
 
+	defer sp.verifyInstructionsGuard(guardGen, true)
 	if !ok || a.Pane == "" {
 		writeJSON(w, 200, map[string]any{"ok": true, "drained": drained})
 		return

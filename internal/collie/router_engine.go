@@ -354,6 +354,13 @@ func (sp *Super) sendRouterEngine(ctx context.Context, text string, list []*Trig
 		}
 	}
 
+	// Arm only after reserving the native send slot. A fast driver may
+	// already have written the file when its receipt reaches the Hub.
+	if pureWebhookBatch(list) {
+		if err := sp.armInstructionsGuard(w.Machine); err != nil {
+			return fmt.Errorf("arm instructions guard: %w", err)
+		}
+	}
 	var turn TurnRef
 	spec := SendSpec{SessionRef: ref, Text: text, ImagePaths: sp.chatImagePaths(ctx, list, w.Machine)}
 	err := sp.s.engineCall(ctx, w, "send", opID, spec, &turn, nil)

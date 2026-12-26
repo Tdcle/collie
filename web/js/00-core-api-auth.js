@@ -673,7 +673,7 @@
     let mode = hasWebLocks() ? "locks" : "heartbeat";
     let readyState = CONNECTING, epoch = 0, leaderId = "";
     let lastContactAt = bornAt, lastReconnectAt = 0, seq = 0;
-    let lockAbort = null, releaseLock = null, bestClaim = null, es = null;
+    let lockGen = 0, lockAbort = null, releaseLock = null, bestClaim = null, es = null;
     let hbTimer = 0, watchTimer = 0, claimTimer = 0, probeTimer = 0, handoverTimer = 0;
     const listeners = new Map();
 
@@ -852,6 +852,7 @@
     const enterHeartbeatMode = () => {
       if (closed || frozen) return;
       mode = "heartbeat";
+      lockGen++;
       abortLockWait();
       stealing = false;
       const lease = readLease();
@@ -876,11 +877,12 @@
         return;
       }
       // Web Locks spec forbids combining `signal` with `steal: true`.
+      const g = ++lockGen;
       const ac = (!steal && typeof AbortController === "function") ? new AbortController() : null;
       if (ac) lockAbort = ac;
       const settle = () => {
         if (ac && lockAbort === ac) lockAbort = null;
-        if (steal) stealing = false;
+        if (steal && g === lockGen) stealing = false;
       };
       const lockOpts = steal
         ? { mode: "exclusive", steal: true }
@@ -889,7 +891,7 @@
       try {
         req = navigator.locks.request(channelName, lockOpts, () => {
           settle();
-          if (closed || frozen) return;
+          if (closed || frozen || g !== lockGen) return;
           return new Promise((resolve) => {
             releaseLock = resolve;
             becomeLeader();
@@ -902,7 +904,7 @@
       }
       req?.catch?.((err) => {
         settle();
-        if (closed || frozen) return;
+        if (closed || frozen || g !== lockGen) return;
         if (err?.name === "AbortError") {
           // Aborted by close/freeze/steal: stay in locks mode; if our held
           // lock was stolen by another tab, step down immediately.
@@ -1007,16 +1009,32 @@
     const onFreeze = () => {
       if (closed || frozen) return;
       frozen = true;
+      lockGen++;
+      stealing = false;
+      readyState = CLOSED;
+      if (watchTimer) { clearInterval(watchTimer); watchTimer = 0; }
+      if (liveEv === handle) {
+        if (sseWatchdogTimer) { clearInterval(sseWatchdogTimer); sseWatchdogTimer = 0; }
+        if (liveEvRetryTimer) { clearTimeout(liveEvRetryTimer); liveEvRetryTimer = 0; }
+      }
       clearWaitTimers();
       abortLockWait();
       releaseLeadership(true);
       leaderId = "";
     };
     const onResume = () => {
-      if (closed || !frozen) return;
+      if (closed || !frozen || isHidden()) return false;
       frozen = false;
-      if (mode === "locks") requestWebLock(false);
-      probeLeader();
+      readyState = CONNECTING;
+      lastContactAt = lastReconnectAt = Date.now();
+      if (liveEv === handle) {
+        lastSSEActivityAt = lastSSERecoverAt = lastContactAt;
+        ensureSSEWatchdog();
+        resetSnapshots();
+        reconcileLiveSnapshot();
+      }
+      start();
+      return true;
     };
     const bindLifecycle = typeof document !== "undefined" && typeof document.addEventListener === "function";
     if (bindLifecycle) {
@@ -1027,8 +1045,9 @@
     const handle = {
       _isShared: true,
       get isClosed() { return closed; },
+      get isSuspended() { return frozen && !closed; },
       get isLeader() { return leader && !closed; },
-      get isSharedFollower() { return !leader && !closed; },
+      get isSharedFollower() { return !leader && !closed && !frozen; },
       get electionMode() { return mode; },
       get readyState() { return closed ? CLOSED : readyState; },
       suspend: onFreeze,
@@ -1063,6 +1082,7 @@
       close() {
         if (closed) return;
         closed = true;
+        lockGen++;
         readyState = CLOSED;
         clearWaitTimers();
         abortLockWait();
@@ -1079,13 +1099,12 @@
       },
     };
 
-    watchTimer = setInterval(() => {
-      if (closed || frozen || leader || isHidden()) return;
-      if (Date.now() - lastContactAt > (mode === "locks" ? LOCK_SILENT_MS : FALLBACK_SILENT_MS)) probeLeader();
-    }, WATCH_MS);
-
     const start = () => {
-      if (closed || frozen) return;
+      if (closed || frozen || watchTimer) return;
+      watchTimer = setInterval(() => {
+        if (closed || frozen || leader || isHidden()) return;
+        if (Date.now() - lastContactAt > (mode === "locks" ? LOCK_SILENT_MS : FALLBACK_SILENT_MS)) probeLeader();
+      }, WATCH_MS);
       if (mode === "locks") {
         requestWebLock(false);
         // Fast-path sync when joining an existing OPEN Leader (avoid waiting 8s for hb).
@@ -1154,7 +1173,7 @@
   }
 
   function recoverSSE(reason, { force = false } = {}) {
-    if (!liveBooted || isLoginVisible()) return false;
+    if (!liveBooted || liveEv?.isSuspended || isLoginVisible()) return false;
     const now = Date.now();
     if (!force && now - lastSSERecoverAt < SSE_RECOVER_THROTTLE_MS) return false;
     // Coalesce rapid resume event bursts (pageshow + visibilitychange + focus + online)
@@ -1235,7 +1254,7 @@
       }
       // A restart can answer with an error status, which closes the stream
       // for good; open a new one or the page silently goes stale.
-      if (!ev.isSharedFollower && ev.readyState === esClosedState() && liveEv === ev && !liveEvRetryTimer) {
+      if (!ev.isSuspended && !ev.isSharedFollower && ev.readyState === esClosedState() && liveEv === ev && !liveEvRetryTimer) {
         liveEvRetryTimer = setTimeout(() => {
           liveEvRetryTimer = 0;
           if (liveEv === ev && !isLoginVisible() && ev.readyState === esClosedState()) recoverSSE("closed", { force: true });
@@ -1245,20 +1264,22 @@
     liveEv = ev;
     liveBooted = true;
     lastSSEActivityAt = Date.now();
-    ensureSSEWatchdog();
+    if (document.hidden && navigator.standalone && ev._isShared) ev.suspend();
+    else ensureSSEWatchdog();
   }
 
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
       cancelLists();
       lastHiddenAt = Date.now();
+      if (navigator.standalone) liveEv?.suspend?.();
       return;
     }
     const now = Date.now();
     retryBrokenThumbs();
     const hiddenMs = lastHiddenAt > 0 ? (now - lastHiddenAt) : 0;
     lastHiddenAt = 0;
-    if (!liveBooted || isLoginVisible()) return;
+    if (!liveBooted || isLoginVisible() || liveEv?.resume?.()) return;
     const quietMs = lastSSEActivityAt > 0 ? (now - lastSSEActivityAt) : 0;
     const evNotOpen = !liveEv || liveEv.readyState !== esOpenState();
     const evStale = evNotOpen || hiddenMs >= SSE_FOCUS_STALE_MS || quietMs >= SSE_FOCUS_STALE_MS;
@@ -1270,15 +1291,13 @@
   });
   addEventListener("pagehide", () => liveEv?.suspend?.());
   addEventListener("pageshow", (e) => {
-    liveEv?.resume?.();
-    if (!liveBooted || isLoginVisible()) return;
+    if (document.hidden || !liveBooted || isLoginVisible() || liveEv?.resume?.()) return;
     if (e?.persisted) {
       // Unconditionally recycle liveEv on bfcache restore: mobile WebKit/CriOS
       // can report readyState === OPEN on a dead half-open TCP socket.
       recoverSSE("pageshow", { force: true });
       return;
     }
-    if (document.hidden) return;
     const quietMs = lastSSEActivityAt > 0 ? (Date.now() - lastSSEActivityAt) : 0;
     const evNotOpen = !liveEv || liveEv.readyState !== esOpenState();
     if (evNotOpen || quietMs >= SSE_FOCUS_STALE_MS) {
@@ -1286,7 +1305,7 @@
     }
   });
   addEventListener("online", () => {
-    if (!liveBooted || isLoginVisible()) return;
+    if (document.hidden || !liveBooted || isLoginVisible()) return;
     retryBrokenThumbs();
     // Unconditionally recycle liveEv on network transitions (Wi-Fi <-> cellular).
     recoverSSE("online", { force: true });

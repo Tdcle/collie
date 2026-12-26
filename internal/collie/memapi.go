@@ -151,6 +151,10 @@ func (s *Server) superMemory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, out)
 }
 
+func isInstructionsFile(rel string) bool {
+	return rel == "instructions.md" || runtime.GOOS == "windows" && strings.EqualFold(rel, "instructions.md")
+}
+
 func (s *Server) superSaveMemory(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Path string `json:"path"`
@@ -174,7 +178,13 @@ func (s *Server) superSaveMemory(w http.ResponseWriter, r *http.Request) {
 	p := filepath.Join(s.sup.memDir(), rel)
 	os.MkdirAll(filepath.Dir(p), 0o700)
 	text := strings.TrimRight(body.Text, "\n") + "\n"
-	if err := os.WriteFile(p, []byte(text), 0o600); err != nil {
+	var err error
+	if isInstructionsFile(rel) {
+		err = s.sup.saveInstructions(p, []byte(text))
+	} else {
+		err = os.WriteFile(p, []byte(text), 0o600)
+	}
+	if err != nil {
 		fail(w, err)
 		return
 	}
@@ -194,7 +204,7 @@ func (s *Server) superDeleteMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !strings.HasSuffix(rel, ".md") || strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, "..") ||
-		rel == "instructions.md" || rel == "notes/index.md" || rel == "messages.md" {
+		isInstructionsFile(rel) || rel == "notes/index.md" || rel == "messages.md" {
 		writeJSON(w, 400, map[string]any{"error": "核心预载文件不可删除，仅支持删除普通笔记或任务记录"})
 		return
 	}

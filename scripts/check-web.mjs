@@ -988,22 +988,23 @@ async function runSharedSSETests(secure) {
     lock = got.catch(() => {});
     return got;
   } };
-  function tab() {
-    const dot = {}, reads = [];
+  function tab(lockAPI = locks) {
+    const dot = {}, reads = [], events = {};
+    const bind = (k, fn) => { events[k] = fn; };
     const ctx = {
       Date: { now: () => clock.now }, AbortController, queueMicrotask, EventSource: Stream, BroadcastChannel: Channel,
-      navigator: secure ? { locks } : {}, isSecureContext: secure,
+      navigator: { locks: secure ? lockAPI : undefined, standalone: true }, isSecureContext: secure, addEventListener: bind,
       localStorage: { getItem: k => storage.get(k), setItem: (k,v) => storage.set(k,v), removeItem: k => storage.delete(k) },
       setTimeout: later, clearTimeout: k => timers.delete(k), setInterval: (fn,ms) => later(fn,ms,true), clearInterval: k => timers.delete(k),
-      document: { hidden: false, addEventListener() {}, removeEventListener() {} }, $: k => k === "#login" ? { hidden: true } : dot,
+      document: { hidden: false, addEventListener: bind, removeEventListener() {} }, $: k => k === "#login" ? { hidden: true } : dot,
       cancelLists() {}, loadExternal() {}, loadHistory() {}, retryBrokenThumbs() {}, dismissHubOfflineToast() {},
       api: async path => { reads.push(path); return {}; }, normSup: v => v, setLocalState() {}, mergedState: () => ({}),
       notifyTransitions() {}, scheduleSuperRender() {}, view: null, state: {}, localState: {}, sup: {},
     };
     ctx.window = ctx;
-    const src = appJS.slice(appJS.indexOf("  let _sharedSseInstSeq"), appJS.indexOf('  document.addEventListener("visibilitychange"', appJS.indexOf("  function ensureSSEWatchdog")));
-    vm.runInNewContext(src + "\n connect(); window.stream = liveEv;", ctx);
-    return { ctx, reads, dot };
+    const src = appJS.slice(appJS.indexOf("  let _sharedSseInstSeq"), appJS.indexOf("  // A finished agent", appJS.indexOf("  function ensureSSEWatchdog")));
+    vm.runInNewContext(src + "\n connect(); window.stream = liveEv; window.health = () => [sseWatchdogTimer, lastSSEActivityAt];", ctx);
+    return { ctx, reads, dot, events };
   }
   const a = tab(), b = tab();
   await advance(500);
@@ -1034,7 +1035,48 @@ async function runSharedSSETests(secure) {
   await advance(500);
   assert(follower.ctx.stream.isLeader);
   assert.equal(streams.filter(es => es.readyState === 1).length, 1);
-  follower.ctx.stream.close();
+  const { ctx, reads, events } = follower;
+  ctx.document.hidden = true;
+  events.visibilitychange();
+  events.pagehide();
+  assert(ctx.stream.isSuspended && !ctx.stream.isLeader);
+  assert.equal(ctx.health()[0], 0, "suspension must stop the zombie watchdog");
+  const n = reads.length;
+  await advance(60000);
+  events.online();
+  events.pageshow({ persisted: true });
+  events.resume();
+  assert(ctx.stream.isSuspended, "hidden online/pageshow/resume must not wake a stream");
+  assert.equal(reads.length, n);
+  assert.equal(streams.filter(es => es.readyState === 1).length, 0);
+  ctx.document.hidden = false;
+  events.visibilitychange();
+  assert(ctx.health()[0]);
+  assert.equal(ctx.health()[1], clock.now, "reset activity before lock acquisition");
+  events.pageshow({ persisted: true });
+  events.online();
+  await advance(15001);
+  assert.equal(streams.length, 4, "first watchdog tick must not kill the resumed stream");
+  assert.equal(streams.filter(es => es.readyState === 1).length, 1);
+  ctx.stream.close();
+  if (secure) {
+    const pending = [];
+    const slow = tab({ request(_, opts, acquire) {
+      return new Promise((resolve, reject) => pending.push({ acquire, reject, opts }));
+    } });
+    await advance(1);
+    slow.events.freeze();
+    slow.events.resume();
+    assert.equal(pending.length, 2);
+    pending[0].acquire();
+    pending[0].reject(new Error("late rejection"));
+    await advance(1);
+    assert(!slow.ctx.stream.isLeader, "late pre-freeze grant took leadership");
+    assert.equal(slow.ctx.stream.electionMode, "locks", "late error switched election mode");
+    pending[1].acquire();
+    assert(slow.ctx.stream.isLeader);
+    slow.ctx.stream.close();
+  }
   assert.equal(channels.size, 0);
   assert.equal(streams.filter(es => es.readyState === 1).length, 0);
 }

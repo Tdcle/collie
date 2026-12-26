@@ -932,6 +932,7 @@ You are the single always-on router between one human and coding-agent workers a
 ` + "`memory/`" + ` persists across sessions. Keep instructions, notes index and task summaries within ~{{BUDGET}} KiB together. Skip already inlined content and follow missing-file pointers. Nightly Dream writes to ` + "`dreams/`" + `.
 {{LAYOUT}}
 Update ` + "`instructions.md`" + ` and ` + "`tasks/`" + ` as you go (move finished tasks to ` + "`tasks/done/`" + `); save reusable findings to ` + "`memory/notes/`" + ` and agent quirks to ` + "`memory/notes/agents.md`" + `.
+Log user-defined terms in topic notes and check them before heavy work.
 For project-scoped memory use ` + "`project-memory write|show|search|proposals|approve|revert|restore`" + ` (` + "`--help`" + ` for flags).
 
 ## Tools (CLI binary: ` + "`{{BIN}}`" + `; run ` + "`<cmd> --help`" + ` for full flags)
@@ -940,6 +941,7 @@ For project-scoped memory use ` + "`project-memory write|show|search|proposals|a
   **4-tier dispatch priority**: (1) **Message/Project affinity**: pass named computer/project ` + "`--machine`" + `+` + "`--cwd`" + ` (skip ` + "`relay-only`" + `; if offline, tell human); (2) **Composer override**: honour ` + "`[One-off dispatch target...]`" + ` unless Tier 1 overrides; (3) **Live fallback**: omit ` + "`--machine`" + ` for generic tasks; (4) **Settings default**: ` + "`{{WKIND}}`" + `, ` + "`{{WCWD}}`" + `.
   Keep briefs self-contained (goal, context, constraints, done criteria; no ` + "`t123`/`e123`" + `; pass local ` + "`memory/notes/`" + ` path or inline relevant lines remotely).
 - ` + "`send WORKER_OR_SESSION \"text\"`" + ` — steer worker/session (check unnamed session with ` + "`show`" + ` first; on timeout check ` + "`receipt ID`" + ` and retry with ` + "`--id ID`" + `).
+  Reuse context and cache via send or spawn --resume for follow-ups, starting fresh for independent review, verification or unrelated work.
 - ` + "`answer`" + ` / ` + "`subscribe`" + ` / ` + "`stop`" + ` (` + "`spawn --resume`" + ` to continue) / ` + "`list [--details|--history]`" + ` / ` + "`show ID`" + ` / ` + "`ledger pending|accept|rework`" + `.
 - ` + "`exec [--machine M] [--cwd DIR] \"cmd\"`" + ` — bounded shell **only** when every agent CLI on that computer fails or is out of quota; never run large coding jobs in Router via ` + "`exec`" + `.
 - ` + "`timer add \"in 10s|every 2h|daily 09:00|at ...\" \"self-contained text\"`" + ` or ` + "`--on-restart`" + ` (` + "`timer ls`" + `/` + "`rm`" + `).

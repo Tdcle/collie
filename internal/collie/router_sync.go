@@ -58,6 +58,12 @@ func isSafeRouterRel(rel string) bool {
 	return true
 }
 
+// Hub-only trees must be pruned before scanning binary Git objects.
+func routerPrivateRel(rel string) bool {
+	first, _, _ := strings.Cut(rel, "/")
+	return strings.EqualFold(strings.TrimRight(first, " ."), memoryHistoryDirName) || routerProjectRel(rel)
+}
+
 func routerProjectRel(rel string) bool {
 	first, rest, _ := strings.Cut(rel, "/")
 	return strings.EqualFold(strings.TrimRight(first, " ."), "memory") && projectMemoryRel(rest)
@@ -65,7 +71,7 @@ func routerProjectRel(rel string) bool {
 
 func routerSyncFilter(allow func(string) bool) func(string) bool {
 	return func(rel string) bool {
-		return !routerProjectRel(rel) && (allow == nil || allow(rel))
+		return !routerPrivateRel(rel) && (allow == nil || allow(rel))
 	}
 }
 
@@ -87,7 +93,7 @@ func (s *Server) routerSync(w http.ResponseWriter, r *http.Request) {
 	dir := s.nodeRouterDir()
 	if r.Method == http.MethodGet {
 		q := r.URL.Query()
-		files, err := scanTree(dir, routerEditableRel, routerProjectRel)
+		files, err := scanTree(dir, routerEditableRel, routerPrivateRel)
 		if err != nil {
 			fail(w, err)
 			return
@@ -117,14 +123,24 @@ func (s *Server) routerSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Files    []routerSyncItem
-		Manifest treeManifest
+		Files             []routerSyncItem
+		Manifest          treeManifest
+		CheckInstructions *instructionsSnapshot
 	}
 	if err := decodeSync(r.Body, &body); err != nil {
 		fail(w, err)
 		return
 	}
 	legacy := !strings.HasSuffix(r.URL.Path, "/v2")
+	if !legacy && body.CheckInstructions != nil {
+		changed, err := restoreNodeInstructions(dir, filepath.Join(collieDir(), "sync", "router.json"), body.CheckInstructions)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"checked": true, "restored": changed})
+		return
+	}
 	m := body.Manifest
 	if legacy {
 		m = manifest("hub", body.Files, nil)
@@ -139,6 +155,57 @@ func (s *Server) routerSync(w http.ResponseWriter, r *http.Request) {
 	}
 	normalizeRouterSkills(dir)
 	writeJSON(w, 200, map[string]any{"ok": true, "dir": dir, "hash": m.Hash})
+}
+
+// A normal push preserves divergent edits. Reconcile the node's copy too,
+// or its next pull can reintroduce the rejected webhook edit. Accept only
+// the exact bytes acknowledged by the last successful Hub sync.
+func restoreNodeInstructions(dir, state string, snap *instructionsSnapshot) (bool, error) {
+	treeMu.Lock()
+	defer treeMu.Unlock()
+	base, err := loadHashes(state)
+	if err != nil {
+		return false, err
+	}
+	prior := base["memory/instructions.md"]
+	if !snap.Existed || prior == "" || len(snap.Content) > syncFileLimit ||
+		prior != hashToken(string(snap.Content)) || sha256.Sum256(snap.Content) != snap.SHA256 {
+		return false, fmt.Errorf("instructions guard does not match synchronized base")
+	}
+	return snap.restore(dir)
+}
+
+func (sp *Super) checkNodeInstructions(snap *instructionsSnapshot) (bool, error) {
+	if sp.s == nil || sp.s.fleet == nil || !sp.s.nodeSupports(snap.Machine, treeCap) {
+		return false, fmt.Errorf("router sync unavailable")
+	}
+	client, err := sp.s.fleet.Client(snap.Machine)
+	if err != nil {
+		return false, err
+	}
+	b, err := json.Marshal(map[string]any{"checkInstructions": snap})
+	if err != nil {
+		return false, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://node/api/router-sync/v2", bytes.NewReader(b))
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, err
+	}
+	var ack struct{ Checked, Restored bool }
+	if err := syncReply(resp, &ack); err != nil {
+		return false, err
+	}
+	if !ack.Checked {
+		return false, fmt.Errorf("node did not confirm instructions guard")
+	}
+	return ack.Restored, nil
 }
 
 func (sp *Super) routerDirOn(m *Machine) string {
@@ -177,7 +244,7 @@ func (sp *Super) pushRouterToNode(ctx context.Context, machine string) (string, 
 		}
 		return sp.routerDirOn(mc), nil
 	}
-	files, err := scanTree(sp.routerDir(), routerSyncFilter(nil), routerProjectRel)
+	files, err := scanTree(sp.routerDir(), routerSyncFilter(nil), routerPrivateRel)
 	if err != nil {
 		return "", err
 	}
