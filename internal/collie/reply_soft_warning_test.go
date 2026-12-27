@@ -129,3 +129,37 @@ func TestRouterDocConciseGuidance(t *testing.T) {
 		}
 	}
 }
+
+func TestReplyFinalSoftWarningSkipsClosedDetailsBody(t *testing.T) {
+	t.Parallel()
+
+	_, sp := newTestServerEnv(t)
+
+	// Closed <details> with 2,000-rune hidden body should not trigger the 1200-rune warning.
+	folded := "结论摘要。\n<details>\n<summary>展开明细</summary>\n" + strings.Repeat("详", 2000) + "\n</details>\n下一步建议。"
+	if got := visibleReplyRunes(folded); got > 50 {
+		t.Fatalf("visibleReplyRunes(folded) = %d, want <= 50", got)
+	}
+	e, warn := sp.Reply(mainThread, folded, "", nil, false)
+	if warn != "" || e.Text != folded {
+		t.Fatalf("closed <details> should not warn: warn=%q", warn)
+	}
+
+	// Nested closed <details> and case-insensitive tags also skip hidden body.
+	nested := "总览。\n<DETAILS open><SUMMARY>外层标题</SUMMARY><details><summary>内层</summary>" + strings.Repeat("细", 1800) + "</details></DETAILS>"
+	if _, warn := sp.Reply(mainThread, nested, "", nil, false); warn != "" {
+		t.Fatalf("nested closed <details> should not warn: %q", warn)
+	}
+
+	// Visible <summary> text IS counted towards the 1200-rune threshold.
+	longSummary := "结论\n<details><summary>" + strings.Repeat("标", replyFinalSoftMaxRunes+10) + "</summary>短正文</details>"
+	if _, warn := sp.Reply(mainThread, longSummary, "", nil, false); !strings.Contains(warn, "(>1200)") {
+		t.Fatalf("over-length <summary> should warn, got %q", warn)
+	}
+
+	// Unclosed <details> is NOT skipped and still triggers the soft warning.
+	unclosed := "结论\n<details><summary>未闭合</summary>" + strings.Repeat("详", replyFinalSoftMaxRunes+10)
+	if _, warn := sp.Reply(mainThread, unclosed, "", nil, false); !strings.Contains(warn, "(>1200)") {
+		t.Fatalf("unclosed <details> should still warn, got %q", warn)
+	}
+}

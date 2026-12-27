@@ -641,6 +641,8 @@ func cliReport(args []string) error {
 	taskID := fs.String("task-id", "", "task ledger ID")
 	attemptID := fs.String("attempt-id", "", "originating attempt ID")
 	worker := fs.String("worker", os.Getenv("COLLIE_WORKER"), "worker name")
+	progress := fs.Bool("progress", false, "record progress without ending the attempt or waking the router")
+	wake := fs.Bool("wake", false, "explicitly wake the router for a --progress report")
 	fs.Parse(args)
 	t, err := textArg(fs)
 	if err != nil {
@@ -650,7 +652,14 @@ func cliReport(args []string) error {
 	for _, uri := range refs {
 		artifacts = append(artifacts, ReportArtifact{URI: uri})
 	}
-	b, err := cliCall("POST", "/api/super/report", map[string]any{"artifacts": artifacts, "worker": *worker, "text": t, "event_id": *eventID, "task_id": *taskID, "attempt_id": *attemptID})
+	body := map[string]any{"artifacts": artifacts, "worker": *worker, "text": t, "event_id": *eventID, "task_id": *taskID, "attempt_id": *attemptID}
+	if *progress {
+		body["progress"] = true
+	}
+	if *wake {
+		body["wake"] = true
+	}
+	b, err := cliCall("POST", "/api/super/report", body)
 	if err == nil {
 		printResult(b)
 	}
@@ -773,14 +782,19 @@ func cliAnswer(args []string) error {
 	fs := flag.NewFlagSet("answer", flag.ContinueOnError)
 	id := fs.String("request-id", "", "approval card ID")
 	version := fs.Int64("version", 0, "approval card version")
+	reason := fs.String("reason", "", "alternative direction (required when declining/cancelling an approval)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	args = fs.Args()
 	if len(args) < 2 {
-		return fmt.Errorf("usage: collie answer [--request-id ID --version N] <worker> <choice>")
+		return fmt.Errorf("usage: collie answer [--request-id ID --version N] [--reason TEXT] <worker> <choice>")
 	}
-	b, err := cliCall("POST", "/api/super/answer", map[string]any{"worker": args[0], "choice": strings.Join(args[1:], " "), "request_id": *id, "version": *version})
+	body := map[string]any{"worker": args[0], "choice": strings.Join(args[1:], " "), "request_id": *id, "version": *version}
+	if strings.TrimSpace(*reason) != "" {
+		body["reason"] = strings.TrimSpace(*reason)
+	}
+	b, err := cliCall("POST", "/api/super/answer", body)
 	if err == nil {
 		printResult(b)
 	}
@@ -997,7 +1011,7 @@ For project-scoped memory use ` + "`project-memory write|show|search|proposals|a
   Keep briefs self-contained (goal, context, constraints, done criteria; no ` + "`t123`/`e123`" + `; pass local ` + "`memory/notes/`" + ` path or inline relevant lines remotely).
 - ` + "`send WORKER_OR_SESSION \"text\"`" + ` — steer worker/session (check unnamed session with ` + "`show`" + ` first; on timeout check ` + "`receipt ID`" + ` and retry with ` + "`--id ID`" + `).
   send --if-busy fail|warn|queue. Inspect queue list before queue cancel tID. Reuse context and cache via send or spawn --resume NAME [--or-send] for follow-ups, starting fresh for independent review, verification or unrelated work.
-- ` + "`answer`" + ` / ` + "`subscribe`" + ` / ` + "`stop`" + ` (` + "`spawn --resume`" + ` to continue) / ` + "`list [--details|--history]`" + ` / ` + "`show [-C N|--full] ID...`" + ` / ` + "`ledger pending|accept|rework`" + `.
+- ` + "`answer [--reason TEXT]`" + ` (decline requires ` + "`--reason`" + `; persistent approvals are human-only) / ` + "`subscribe`" + ` / ` + "`stop`" + ` (` + "`spawn --resume`" + ` to continue) / ` + "`list [--details|--history]`" + ` / ` + "`show [-C N|--full] ID...`" + ` / ` + "`ledger pending|accept|rework`" + `.
 - ` + "`exec [--machine M] [--cwd DIR] \"cmd\"`" + ` — bounded shell **only** when every agent CLI on that computer fails or is out of quota; never run large coding jobs in Router via ` + "`exec`" + `.
 - ` + "`timer add \"in 10s|every 2h|daily 09:00|at ...\" \"self-contained text\"`" + ` or ` + "`--on-restart`" + ` (` + "`timer ls|show ID`" + `/` + "`rm`" + `).
 

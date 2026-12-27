@@ -67,9 +67,10 @@ type SendSpec struct {
 
 type AnswerSpec struct {
 	TurnRef
-	NativeID json.RawMessage     `json:"nativeId"`
-	Decision string              `json:"decision,omitempty"`
-	Answers  map[string][]string `json:"answers,omitempty"`
+	NativeID        json.RawMessage     `json:"nativeId"`
+	Decision        string              `json:"decision,omitempty"`
+	Answers         map[string][]string `json:"answers,omitempty"`
+	AllowPersistent bool                `json:"allow_persistent,omitempty"`
 }
 
 type SessionSnapshot struct {

@@ -115,8 +115,8 @@ func TestEngineIntegrationResumeReplayAndAnswer(t *testing.T) {
 	if out.Code != 200 {
 		t.Fatal(out.Code, out.Body.String())
 	}
-	f.post(t, "answer", workerAnswer{"runner", "blue", question.ID, 1}, 200)
-	f.post(t, "answer", workerAnswer{"runner", "blue", question.ID, 1}, 409)
+	f.post(t, "answer", workerAnswer{Worker: "runner", Choice: "blue", RequestID: question.ID, Version: 1}, 200)
+	f.post(t, "answer", workerAnswer{Worker: "runner", Choice: "blue", RequestID: question.ID, Version: 1}, 409)
 	w = waitEngine(t, f, "runner", func(w Worker) bool { return w.Status == "idle" })
 	assertEngineReport(t, f, w, "result from turn-1", 1)
 	a, err := f.sp.ledger.GetAttempt(id)
@@ -465,7 +465,7 @@ func TestDefaultAgyWorkerDispatch(t *testing.T) {
 				t.Fatal(w)
 			}
 			choice := "once"
-			f.post(t, "answer", workerAnswer{w.Name, choice, cards[0].ID, 1}, 200)
+			f.post(t, "answer", workerAnswer{Worker: w.Name, Choice: choice, RequestID: cards[0].ID, Version: 1}, 200)
 			w = waitEngine(t, f, "runner", func(w Worker) bool { return w.FirstTurn == "reported" })
 			assertEngineReport(t, f, w, "result 1", 1)
 			var page EngineEventPage

@@ -80,8 +80,12 @@ type Super struct {
 	routerLaunchAt       time.Time
 	routerLaunchFailures int
 	routerLaunchBackoff  []time.Duration // optional test override for launch backoff (3s/10s/30s)
-	routerWake           chan struct{}    // wakes Run loop immediately when Router finishes a turn with queued triggers
-	routerFresh          bool
+	routerWake            chan struct{}    // wakes Run loop immediately when Router finishes a turn with queued triggers
+	routerLowPrioDebounce time.Duration    // optional test override for idle low-priority coalesce window (default 2s; <0 disables)
+	routerCoalesceUntil   time.Time        // active low-priority coalesce deadline while router is idle
+	routerCoalesceTimer   *time.Timer      // one-shot timer firing at routerCoalesceUntil
+	routerCoalesceGen     uint64           // monotonic token guarding scheduled coalesce timers
+	routerFresh           bool
 	routerAskedAt         time.Time       // last delivery to the router not yet followed by a reply or check
 	routerAskedChat       bool            // true when the active router turn includes a human chat message
 	routerRetries         int             // turns in a row that ended on a retryable error
@@ -589,9 +593,117 @@ func (sp *Super) ReplyWithInterim(thread, text, reID string, options []string, c
 }
 
 const (
-	replyInterimSoftMaxRunes = 200
-	replyFinalSoftMaxRunes   = 1200
+	replyInterimSoftMaxRunes     = 200
+	replyFinalSoftMaxRunes       = 1200
+	defaultRouterLowPrioDebounce = 2 * time.Second
 )
+
+// visibleReplyRunes counts runes visible outside closed <details>...</details>
+// blocks while still counting any <summary>...</summary> label inside them.
+// Unclosed <details> tags are counted in full.
+func visibleReplyRunes(text string) int {
+	low := strings.ToLower(text)
+	if !strings.Contains(low, "<details") {
+		return utf8.RuneCountInString(text)
+	}
+	isTagBoundary := func(s string, pos int) bool {
+		if pos >= len(s) {
+			return false
+		}
+		c := s[pos]
+		return c == '>' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '/'
+	}
+	findTagEnd := func(s string, start int) int {
+		idx := strings.IndexByte(s[start:], '>')
+		if idx < 0 {
+			return -1
+		}
+		return start + idx + 1
+	}
+	findOpenTag := func(s string, from int, name string) (start, end int) {
+		prefix := "<" + name
+		for pos := from; pos < len(s); {
+			rel := strings.Index(s[pos:], prefix)
+			if rel < 0 {
+				return -1, -1
+			}
+			i := pos + rel
+			if isTagBoundary(s, i+len(prefix)) {
+				if e := findTagEnd(s, i+len(prefix)); e >= 0 {
+					return i, e
+				}
+				return -1, -1
+			}
+			pos = i + len(prefix)
+		}
+		return -1, -1
+	}
+	findCloseTag := func(s string, from int, name string) (start, end int) {
+		prefix := "</" + name
+		for pos := from; pos < len(s); {
+			rel := strings.Index(s[pos:], prefix)
+			if rel < 0 {
+				return -1, -1
+			}
+			i := pos + rel
+			if isTagBoundary(s, i+len(prefix)) {
+				if e := findTagEnd(s, i+len(prefix)); e >= 0 {
+					return i, e
+				}
+				return -1, -1
+			}
+			pos = i + len(prefix)
+		}
+		return -1, -1
+	}
+
+	var count int
+	pos := 0
+	for pos < len(text) {
+		openStart, openEnd := findOpenTag(low, pos, "details")
+		if openStart < 0 {
+			count += utf8.RuneCountInString(text[pos:])
+			break
+		}
+		// Find matching closing </details>, tracking nested <details>.
+		depth := 1
+		scan := openEnd
+		closeStart, closeEnd := -1, -1
+		for scan < len(low) && depth > 0 {
+			ns, ne := findOpenTag(low, scan, "details")
+			cs, ce := findCloseTag(low, scan, "details")
+			if cs < 0 {
+				break
+			}
+			if ns >= 0 && ns < cs {
+				depth++
+				scan = ne
+			} else {
+				depth--
+				if depth == 0 {
+					closeStart, closeEnd = cs, ce
+				}
+				scan = ce
+			}
+		}
+		if closeStart < 0 {
+			// Unclosed <details>: count everything remaining as visible.
+			count += utf8.RuneCountInString(text[pos:])
+			break
+		}
+		count += utf8.RuneCountInString(text[pos:openStart])
+		// Preserve visible <summary>...</summary> text inside the closed fold.
+		innerLow := low[openEnd:closeStart]
+		innerOrig := text[openEnd:closeStart]
+		if ss, se := findOpenTag(innerLow, 0, "summary"); ss >= 0 {
+			if cs, _ := findCloseTag(innerLow, se, "summary"); cs >= 0 {
+				count += utf8.RuneCountInString(innerOrig[se:cs])
+			}
+		}
+		pos = closeEnd
+	}
+	return count
+}
 
 func (sp *Super) replyWithQuote(thread, text, reID, excerpt string, options []string, check, interim bool) (*Entry, string) {
 	text = strings.TrimSpace(text)
@@ -620,11 +732,16 @@ func (sp *Super) replyWithQuote(thread, text, reID, excerpt string, options []st
 	if strings.TrimSpace(reID) != "" && re == nil {
 		warns = append(warns, "--re "+reID+" is not an event or message I know; the reply went out without it")
 	}
-	runes := utf8.RuneCountInString(text)
-	if e.Interim && runes > replyInterimSoftMaxRunes {
-		warns = append(warns, fmt.Sprintf("interim reply is %d runes (>%d); keep --interim acks to 1–2 sentences (sent untruncated)", runes, replyInterimSoftMaxRunes))
-	} else if !e.Interim && runes > replyFinalSoftMaxRunes {
-		warns = append(warns, fmt.Sprintf("reply is %d runes (>%d); consider leading with the takeaway and folding details into <details> or file paths (sent untruncated)", runes, replyFinalSoftMaxRunes))
+	if e.Interim {
+		runes := utf8.RuneCountInString(text)
+		if runes > replyInterimSoftMaxRunes {
+			warns = append(warns, fmt.Sprintf("interim reply is %d runes (>%d); keep --interim acks to 1–2 sentences (sent untruncated)", runes, replyInterimSoftMaxRunes))
+		}
+	} else {
+		runes := visibleReplyRunes(text)
+		if runes > replyFinalSoftMaxRunes {
+			warns = append(warns, fmt.Sprintf("reply is %d runes (>%d); consider leading with the takeaway and folding details into <details> or file paths (sent untruncated)", runes, replyFinalSoftMaxRunes))
+		}
 	}
 	return e, strings.Join(warns, "; ")
 }
@@ -692,6 +809,10 @@ func (sp *Super) ingestLocked(source, thread, from, text, key, target, ref strin
 	}
 	if t.Status == "queued" {
 		sp.wakeEngineLocked(target)
+		if (len(t.Targets) == 0 || contains(t.Targets, routerName)) && routerTriggerPriority(t) < routerTriggerPrioLow && !sp.routerCoalesceUntil.IsZero() {
+			sp.cancelRouterCoalesceLocked()
+			sp.wakeRouterTriggersLocked()
+		}
 	}
 	sp.st.Triggers = append(sp.st.Triggers, t)
 	th := sp.threadLocked(thread)
@@ -730,6 +851,11 @@ func (sp *Super) Run(ctx context.Context) {
 	sp.engineWake = wake
 	sp.routerWake = routerWake
 	sp.mu.Unlock()
+	defer func() {
+		sp.mu.Lock()
+		sp.cancelRouterCoalesceLocked()
+		sp.mu.Unlock()
+	}()
 	drained := make(chan struct{})
 	go func() { defer close(drained); sp.runEnginePolls(ctx, wake) }()
 	// Capture only restart tasks that were already persisted when this Hub
@@ -1110,6 +1236,11 @@ func (sp *Super) tick(parent context.Context) {
 		}
 		return targets[i] < targets[j]
 	})
+	if len(deliveries[routerName]) == 0 {
+		sp.mu.Lock()
+		sp.cancelRouterCoalesceLocked()
+		sp.mu.Unlock()
+	}
 	for _, target := range targets {
 		sp.mu.Lock()
 		wk := sp.st.Workers[target]
@@ -1121,6 +1252,9 @@ func (sp *Super) tick(parent context.Context) {
 		list := sp.recoveryBatch(deliveries[target])
 		if target == routerName {
 			if routerLaunching || sp.handingOver() || sp.dreaming() {
+				sp.mu.Lock()
+				sp.cancelRouterCoalesceLocked()
+				sp.mu.Unlock()
 				continue
 			}
 			if a, alive := live[routerName]; alive {
@@ -1128,6 +1262,9 @@ func (sp *Super) tick(parent context.Context) {
 				preempt := sp.shouldPreemptForHardHandoverLocked(a, sp.routerUsage) || (sp.routerRetrying && !routerHasHuman)
 				sp.mu.Unlock()
 				if preempt {
+					sp.mu.Lock()
+					sp.cancelRouterCoalesceLocked()
+					sp.mu.Unlock()
 					continue
 				}
 			}
@@ -1135,6 +1272,9 @@ func (sp *Super) tick(parent context.Context) {
 		a, alive := live[target]
 		if !alive || target != routerName {
 			if target == routerName {
+				sp.mu.Lock()
+				sp.cancelRouterCoalesceLocked()
+				sp.mu.Unlock()
 				if slices.ContainsFunc(list, func(t *Trigger) bool { return t.OutboxID != "" }) && len(sp.pendingWakes(list)) == 0 {
 					continue
 				}
@@ -1153,7 +1293,20 @@ func (sp *Super) tick(parent context.Context) {
 			continue
 		}
 		if a.Status == "blocked" || a.Status == "starting" || a.Status == "working" || (!a.Ready && a.Status == "unknown") {
+			if target == routerName {
+				sp.mu.Lock()
+				sp.cancelRouterCoalesceLocked()
+				sp.mu.Unlock()
+			}
 			continue
+		}
+		if target == routerName {
+			sp.mu.Lock()
+			held := sp.holdRouterLowPrioLocked(list, sp.now())
+			sp.mu.Unlock()
+			if held {
+				continue
+			}
 		}
 		sp.deliver(ctx, target, a.Pane, list, a.Session)
 	}
@@ -1196,6 +1349,79 @@ func isWorkerTurnFinishedTrigger(t *Trigger) bool {
 		return true
 	}
 	return strings.HasPrefix(t.Text, "worker ") && strings.Contains(firstLine(t.Text), " finished a turn.")
+}
+
+func isRouterBatchLowPrioOnly(list []*Trigger) bool {
+	if len(list) == 0 {
+		return false
+	}
+	for _, t := range list {
+		if t == nil {
+			continue
+		}
+		if routerTriggerPriority(t) < routerTriggerPrioLow {
+			return false
+		}
+	}
+	return true
+}
+
+func (sp *Super) lowPrioDebounceWindow() time.Duration {
+	if sp.routerLowPrioDebounce < 0 {
+		return 0
+	}
+	if sp.routerLowPrioDebounce > 0 {
+		return sp.routerLowPrioDebounce
+	}
+	return defaultRouterLowPrioDebounce
+}
+
+func (sp *Super) cancelRouterCoalesceLocked() {
+	sp.routerCoalesceGen++
+	if sp.routerCoalesceTimer != nil {
+		sp.routerCoalesceTimer.Stop()
+		sp.routerCoalesceTimer = nil
+	}
+	sp.routerCoalesceUntil = time.Time{}
+}
+
+// holdRouterLowPrioLocked holds low-priority-only router batches for 2 seconds
+// while the router is idle so bursts coalesce into one turn. Any urgent event
+// immediately cancels the wait and delivers the whole batch with zero delay.
+func (sp *Super) holdRouterLowPrioLocked(list []*Trigger, now time.Time) bool {
+	if !isRouterBatchLowPrioOnly(list) {
+		sp.cancelRouterCoalesceLocked()
+		return false
+	}
+	win := sp.lowPrioDebounceWindow()
+	if win <= 0 {
+		sp.cancelRouterCoalesceLocked()
+		return false
+	}
+	if !sp.routerCoalesceUntil.IsZero() {
+		if !now.Before(sp.routerCoalesceUntil) {
+			sp.cancelRouterCoalesceLocked()
+			return false
+		}
+		return true
+	}
+	sp.routerCoalesceGen++
+	gen := sp.routerCoalesceGen
+	sp.routerCoalesceUntil = now.Add(win)
+	if sp.routerCoalesceTimer != nil {
+		sp.routerCoalesceTimer.Stop()
+	}
+	sp.routerCoalesceTimer = time.AfterFunc(win, func() {
+		sp.mu.Lock()
+		if sp.routerCoalesceGen != gen {
+			sp.mu.Unlock()
+			return
+		}
+		sp.routerCoalesceTimer = nil
+		sp.wakeRouterTriggersLocked()
+		sp.mu.Unlock()
+	})
+	return true
 }
 
 func routerTriggerPriority(t *Trigger) int {
@@ -1327,6 +1553,9 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 		return
 	}
 	sp.mu.Lock()
+	if target == routerName {
+		sp.cancelRouterCoalesceLocked()
+	}
 	fresh := target == routerName && sp.routerFresh
 	var meter routerMeter
 	if target == routerName {
@@ -1812,15 +2041,20 @@ func (sp *Super) showWorkerOrEvent(id string, fold bool) (string, bool) {
 	sp.mu.Unlock()
 
 	fmt.Fprintf(&b, "worker %s (%s)\nstatus: %s  thread: %s  pane: %s  cwd: %s\ncreated: %s by %s\n", wSnap.Name, wSnap.Kind, wSnap.Status, wSnap.Thread, wSnap.PaneID, wSnap.Cwd, wSnap.CreatedAt.Format("01-02 15:04"), wSnap.CreatedBy)
-	switch {
- case wSnap.Ended && wSnap.Session!="":
-  fmt.Fprintf(&b,"follow-up: collie spawn --resume %s <text>\n",wSnap.Name)
- case !wSnap.Ended && !wSnap.Stopped && !wSnap.historicalPTY:
-  fmt.Fprintf(&b,"follow-up: collie send %s <text>\n",wSnap.Name)
- default:
-  b.WriteString("follow-up: no reusable session; spawn a fresh worker\n")
- }
- if wSnap.AttemptID != "" && sp.ledger != nil {
+	if wSnap.TaskID != "" || wSnap.AttemptID != "" || wSnap.WorktreeBranch != "" {
+		var meta []string
+		if wSnap.TaskID != "" {
+			meta = append(meta, "task="+wSnap.TaskID)
+		}
+		if wSnap.AttemptID != "" {
+			meta = append(meta, "attempt="+wSnap.AttemptID)
+		}
+		if wSnap.WorktreeBranch != "" {
+			meta = append(meta, "worktree_branch="+wSnap.WorktreeBranch)
+		}
+		fmt.Fprintf(&b, "ids: %s\n", strings.Join(meta, "  "))
+	}
+	if wSnap.AttemptID != "" && sp.ledger != nil {
 		if a, aerr := sp.ledger.GetAttempt(wSnap.AttemptID); aerr == nil {
 			if ga := sp.inspectAttemptGitAnchor(context.Background(), a); ga != nil {
 				var parts []string
@@ -1843,29 +2077,62 @@ func (sp *Super) showWorkerOrEvent(id string, fold bool) (string, bool) {
 		}
 	}
 	if wSnap.Identity != nil {
-		raw, _ := json.Marshal(wSnap.Identity)
-		fmt.Fprintf(&b, "identity: %s\n", raw)
+		if fold {
+			var parts []string
+			if wSnap.Identity.Machine != "" {
+				parts = append(parts, "machine="+wSnap.Identity.Machine)
+			}
+			if wSnap.Identity.ProjectID != "" {
+				parts = append(parts, "project="+wSnap.Identity.ProjectID)
+			}
+			if wSnap.Identity.Profile != "" {
+				parts = append(parts, "role="+wSnap.Identity.Profile)
+			}
+			if len(parts) > 0 {
+				fmt.Fprintf(&b, "identity: %s\n", strings.Join(parts, "  "))
+			}
+		} else {
+			raw, _ := json.Marshal(wSnap.Identity)
+			fmt.Fprintf(&b, "identity: %s\n", raw)
+		}
 	}
-	if fold && len(wSnap.Task) > 1024 {
-		fmt.Fprintf(&b, "\ntask (show --full for full text):\n%s…\n", utf8TruncateBytes(wSnap.Task, 1024))
+	if fold && (len(wSnap.Task) > 240 || strings.Contains(wSnap.Task, "\n")) {
+		preview := firstLine(wSnap.Task)
+		if len(preview) > 240 {
+			preview = utf8TruncateBytes(preview, 240)
+		}
+		fmt.Fprintf(&b, "\ntask (%d bytes; show --full for full text):\n%s…\n", len(wSnap.Task), preview)
 	} else {
 		fmt.Fprintf(&b, "\ntask:\n%s\n", wSnap.Task)
 	}
 	if wSnap.LastReport != "" {
+		// Never truncate the latest report body.
 		fmt.Fprintf(&b, "\nlast report (%s):\n%s\n", wSnap.ReportAt.Format("01-02 15:04"), wSnap.LastReport)
 	}
-	if roDB := sp.readDB(); roDB != nil && wSnap.AttemptID != "" {
-		var raw []byte
-		var packet ContextPacket
-		if roDB.QueryRow("SELECT packet FROM context_packets WHERE packet_key=?", "brief/"+wSnap.AttemptID).Scan(&raw) == nil && json.Unmarshal(raw, &packet) == nil && len(packet.Reasons) > 0 {
-			fmt.Fprintf(&b, "\ncontext %d/%d: %s\n", packet.Tokens, packet.Budget, strings.Join(packet.Reasons, ", "))
+	if !fold {
+		if roDB := sp.readDB(); roDB != nil && wSnap.AttemptID != "" {
+			var raw []byte
+			var packet ContextPacket
+			if roDB.QueryRow("SELECT packet FROM context_packets WHERE packet_key=?", "brief/"+wSnap.AttemptID).Scan(&raw) == nil && json.Unmarshal(raw, &packet) == nil && len(packet.Reasons) > 0 {
+				fmt.Fprintf(&b, "\ncontext %d/%d: %s\n", packet.Tokens, packet.Budget, strings.Join(packet.Reasons, ", "))
+			}
 		}
 	}
 	if wSnap.Note != "" {
 		fmt.Fprintf(&b, "\nnote: %s\n", wSnap.Note)
 	}
 	if structuredDriver(wSnap.Driver) {
-		b.WriteString(sp.showEngine(wSnap))
+		b.WriteString(sp.showEngineMode(wSnap, !fold))
+	}
+	switch {
+	case wSnap.ApprovalID != "" && !wSnap.Ended && !wSnap.Stopped:
+		fmt.Fprintf(&b, "\nnext: collie answer %s <choice>  (use --reason \"<alt>\" to decline)\n", wSnap.Name)
+	case wSnap.Ended && wSnap.Session != "":
+		fmt.Fprintf(&b, "\nnext: collie spawn --resume %s <text>\n", wSnap.Name)
+	case !wSnap.Ended && !wSnap.Stopped && !wSnap.historicalPTY:
+		fmt.Fprintf(&b, "\nnext: collie send %s <text>  |  collie stop %s\n", wSnap.Name, wSnap.Name)
+	default:
+		b.WriteString("\nnext: no reusable session; spawn a fresh worker\n")
 	}
 	return b.String(), true
 }

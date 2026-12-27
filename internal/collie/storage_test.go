@@ -545,3 +545,68 @@ func TestOpenDBJournalSizeLimitAndPassiveWALCheckpoint(t *testing.T) {
 		t.Fatalf("low threshold: triggered=%v busy=%d log=%d checkpointed=%d err=%v", triggered, busy, logFrames, checkpointed, err)
 	}
 }
+
+func TestRetentionNarrowedExclusions(t *testing.T) {
+	l, w := failureWorker(t)
+	db := l.db
+	now := time.Date(2026, 12, 27, 10, 0, 0, 0, time.Local)
+	old := now.AddDate(0, 0, -10).UnixMilli()
+	recent := now.Add(-12 * time.Hour).UnixMilli()
+	exec := func(q string, args ...any) { t.Helper(); ledgerOK[sql.Result](t)(db.Exec(q, args...)) }
+
+	for i, ev := range []EngineEvent{
+		&Ready{EventHeader: EventHeader{TurnRef: TurnRef{SessionRef: w.engineRef(), TurnID: "t1"}, Sequence: 1}, RunInfo: RunInfo{Model: "m"}},
+		&Delta{EventHeader: EventHeader{TurnRef: TurnRef{SessionRef: w.engineRef(), TurnID: "t1"}, Sequence: 2}, ItemID: "d1", Text: strings.Repeat("d", 1200)},
+		&ToolActivity{EventHeader: EventHeader{TurnRef: TurnRef{SessionRef: w.engineRef(), TurnID: "t1"}, Sequence: 3}, ItemID: "tool1", Type: "shell", Phase: "completed", Item: json.RawMessage(`{"aggregatedOutput":"` + strings.Repeat("t", 1200) + `"}`)},
+		&Fault{EventHeader: EventHeader{TurnRef: TurnRef{SessionRef: w.engineRef(), TurnID: "t1"}, Sequence: 4}, Code: "diag", Message: "keep"},
+		&TurnCompleted{EventHeader: EventHeader{TurnRef: TurnRef{SessionRef: w.engineRef(), TurnID: "t1"}, Sequence: 5}, Status: "completed", FinalText: "ok"},
+	} {
+		raw := ledgerOK[[]byte](t)(MarshalEngineEvent(ev))
+		exec("INSERT INTO engine_events VALUES(?,?,?,?,?,?,?)", w.Machine, w.AttemptID, w.HandleID, w.Epoch, i+1, i+1, raw)
+	}
+	ledgerOK[TaskReceipt](t)(l.Report(ReportPayloadV1{EventID: "res", TaskID: "t", AttemptID: "a", Seq: 1, Kind: "result", Summary: "done"}))
+	exec("UPDATE tasks SET updated_at=?", old)
+	exec("UPDATE task_attempts SET ended_at=?", old)
+	exec("UPDATE task_outbox SET status='delivered'")
+
+	preview := func() retentionPlan {
+		t.Helper()
+		return ledgerOK[retentionPlan](t)(retention(t.Context(), db, now, ""))
+	}
+
+	// 1. project_memory_revisions no longer blocks terminal task eligibility.
+	exec("INSERT INTO project_memory_revisions(rev_id,project_id,layer,slug,base_rev,new_rev,before_hash,after_hash,before_content,after_content,author,reviewer,source_task_id,source_attempt_id,reason,created_at) VALUES('rev-1','p','conventions','s',0,1,'','h1','','body','router','router','t','a','init',?)", old)
+	if p := preview(); p.Rows != 2 {
+		t.Fatalf("revisions should not block retention, got %+v", p)
+	}
+
+	// 2. Only pending proposals block; approved/rejected proposals do not.
+	exec("INSERT INTO project_memory_proposals VALUES('p-app','p','conventions','s',1,'b','[]','approved','w','t','a',?,?)", old, old)
+	exec("INSERT INTO project_memory_proposals VALUES('p-rej','p','conventions','s',1,'b','[]','rejected','w','t','a',?,?)", old, old)
+	if p := preview(); p.Rows != 2 {
+		t.Fatalf("approved/rejected proposals should not block retention, got %+v", p)
+	}
+	exec("INSERT INTO project_memory_proposals VALUES('p-pend','p','conventions','s',1,'b','[]','pending','w','t','a',?,NULL)", old)
+	if p := preview(); p.Rows != 0 {
+		t.Fatalf("pending proposal must still block retention, got %+v", p)
+	}
+	exec("DELETE FROM project_memory_proposals WHERE proposal_id='p-pend'")
+
+	// 3. Shared handle_id blocks only when related task y is active or ended_at >= cutoff.
+	ledgerOK[TaskReceipt](t)(l.Dispatch("d2", DispatchContractV1{TaskID: "t2", ThreadID: mainThread, Role: "worker", ContractVersion: 1, Goal: "followup"}))
+	ledgerOK[TaskReceipt](t)(l.StartAttempt("s2", AttemptSpec{TaskID: "t2", AttemptID: "a2", Driver: appDriver, HandleID: w.HandleID, Epoch: w.Epoch, Machine: w.Machine, Engine: "codex", WorkerName: w.Name}))
+	// Active y (status=starting, ended_at=0) -> blocks.
+	if p := preview(); p.Rows != 0 {
+		t.Fatalf("active shared handle task y must block retention, got %+v", p)
+	}
+	// Recently ended y (ended_at >= cutoff) -> blocks.
+	exec("UPDATE task_attempts SET status='completed',ended_at=? WHERE attempt_id='a2'", recent)
+	if p := preview(); p.Rows != 0 {
+		t.Fatalf("recent shared handle task y must block retention, got %+v", p)
+	}
+	// Old ended y (ended_at < cutoff) -> eligible!
+	exec("UPDATE task_attempts SET status='completed',ended_at=? WHERE attempt_id='a2'", old)
+	if p := preview(); p.Rows != 2 {
+		t.Fatalf("old ended shared handle task y should allow retention, got %+v", p)
+	}
+}

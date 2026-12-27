@@ -116,12 +116,142 @@ type worktreeCreateReq struct {
 	Branch       string `json:"branch,omitempty"`
 }
 
+const worktreeStashWarning = "[worktree] Git stash is shared across all worktrees of this repo: NEVER run `git stash pop/drop/clear`; use a temporary WIP commit instead."
+
 type worktreeCreateResp struct {
 	RepoRoot     string `json:"repo_root"`
 	WorktreePath string `json:"worktree_path"`
 	Branch       string `json:"branch"`
 	BaseRef      string `json:"base_ref"`
 	BaseSHA      string `json:"base_sha"`
+	BaseDrift    string `json:"base_drift,omitempty"`
+}
+
+// probeLocalBaseDrift checks only local refs (never runs `git fetch`) to warn
+// when HEAD is behind its local upstream tracking branch.
+func probeLocalBaseDrift(ctx context.Context, repoRoot, baseRef string) string {
+	if strings.TrimSpace(repoRoot) == "" {
+		return ""
+	}
+	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	upstream := "@{u}"
+	upOut, err := exec.CommandContext(pctx, "git", "-C", repoRoot, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}").Output()
+	if err == nil && strings.TrimSpace(string(upOut)) != "" {
+		upstream = strings.TrimSpace(string(upOut))
+	} else {
+		candidate := ""
+		if baseRef != "" && baseRef != "HEAD" {
+			candidate = "origin/" + baseRef
+		} else {
+			candidate = "origin/main"
+		}
+		if exec.CommandContext(pctx, "git", "-C", repoRoot, "rev-parse", "--verify", "--quiet", "refs/remotes/"+candidate).Run() != nil {
+			return ""
+		}
+		upstream = candidate
+	}
+	countOut, err := exec.CommandContext(pctx, "git", "-C", repoRoot, "rev-list", "--count", "HEAD.."+upstream).Output()
+	if err != nil {
+		return ""
+	}
+	behindStr := strings.TrimSpace(string(countOut))
+	if behindStr == "" || behindStr == "0" {
+		return ""
+	}
+	logOut, _ := exec.CommandContext(pctx, "git", "-C", repoRoot, "log", "--format=%h %s", "-n", "3", "HEAD.."+upstream).Output()
+	var subjects []string
+	for _, line := range strings.Split(strings.TrimSpace(string(logOut)), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			subjects = append(subjects, clip(line, 90))
+		}
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "[worktree baseDrift] Local %s is %s commit(s) behind %s (local ref check, no git fetch).", firstNonEmpty(baseRef, "HEAD"), behindStr, upstream)
+	if len(subjects) > 0 {
+		fmt.Fprintf(&b, "\n  Recent %s commits: %s", upstream, strings.Join(subjects, " | "))
+	}
+	return b.String()
+}
+
+func workerNameStem(name string) string {
+	s := strings.ToLower(strings.TrimSpace(name))
+	for {
+		trimmed := strings.TrimRight(s, "0123456789")
+		if trimmed == s {
+			break
+		}
+		trimmed = strings.TrimRight(trimmed, "-_v")
+		if trimmed == "" {
+			break
+		}
+		s = trimmed
+	}
+	return s
+}
+
+func similarWorkerNames(a, b string) bool {
+	sa, sb := workerNameStem(a), workerNameStem(b)
+	if sa == "" || sb == "" {
+		return false
+	}
+	// Ignore generic auto-generated engine stems like "codex" or "agy".
+	switch sa {
+	case "codex", "agy", "claude", "worker":
+		return false
+	}
+	if sa == sb {
+		return true
+	}
+	if len(sa) >= 4 && len(sb) >= 4 && (strings.HasPrefix(sa, sb) || strings.HasPrefix(sb, sa)) {
+		return true
+	}
+	return false
+}
+
+// findDuplicateActiveWorkerWarning returns a non-blocking warning when another
+// active (non-ended) worker is already operating on the same project/repo or
+// nearby directory/name.
+func findDuplicateActiveWorkerWarning(workers map[string]*Worker, machine, name, cwd, worktreeRepo, projectID string) string {
+	if len(workers) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(workers))
+	for k := range workers {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	var matches []string
+	for _, k := range names {
+		other := workers[k]
+		if other == nil || other.Name == name || other.Ended || other.Stopped || other.historicalPTY {
+			continue
+		}
+		sameProject := projectID != "" && other.Identity != nil && other.Identity.ProjectID == projectID
+		sameRepo := false
+		if worktreeRepo != "" {
+			if (other.WorktreeRepo != "" && samePath(other.WorktreeRepo, worktreeRepo)) ||
+				(other.Cwd != "" && workspacePathsOverlap(other.Cwd, worktreeRepo)) {
+				sameRepo = true
+			}
+		} else if cwd != "" && other.WorktreeRepo != "" && other.Machine == machine && workspacePathsOverlap(cwd, other.WorktreeRepo) {
+			sameRepo = true
+		}
+		sameDir := other.Machine == machine && cwd != "" && other.Cwd != "" && workspacePathsOverlap(other.Cwd, cwd)
+		closeName := similarWorkerNames(name, other.Name)
+		if sameRepo || sameDir || (sameProject && (closeName || other.Machine == machine)) {
+			matches = append(matches, fmt.Sprintf("%s(%s)", other.Name, other.Status))
+		}
+	}
+	if len(matches) == 0 {
+		return ""
+	}
+	if len(matches) > 3 {
+		matches = append(matches[:3], fmt.Sprintf("+%d more", len(matches)-3))
+	}
+	return "active worker(s) already on same repo/project: " + strings.Join(matches, ", ") + " — verify this is not a duplicate dispatch"
 }
 
 type worktreeRemoveReq struct {
@@ -270,6 +400,7 @@ func createGitWorktree(ctx context.Context, req worktreeCreateReq) (worktreeCrea
 		Branch:       branch,
 		BaseRef:      baseRef,
 		BaseSHA:      baseSHA,
+		BaseDrift:    probeLocalBaseDrift(ctx, repoRoot, baseRef),
 	}, nil
 }
 

@@ -51,6 +51,11 @@ func (l *TaskLedger) StartAttempt(key string, a AttemptSpec) (TaskReceipt, error
 		if a.AttemptID == "" || m.task.ScheduleState == ScheduleTerminal {
 			return ErrTaskTransition
 		}
+		if fails, err := consecutiveTaskFailuresInTx(m.tx, a.TaskID); err != nil {
+			return err
+		} else if fails >= taskCircuitBreakerThreshold {
+			return circuitBrokenError("task "+a.TaskID, fails)
+		}
 		if a.PreviousAttemptID != "" && (a.PreviousAttemptID != m.task.LatestAttemptID || m.task.ReviewState != ReviewRework || m.task.ScheduleState != ScheduleQueued) {
 			return ErrTaskTransition
 		}
@@ -192,6 +197,9 @@ func reportInTx(tx *sql.Tx, p ReportPayloadV1) (TaskReceipt, error) {
 			}
 		}
 		if p.Kind == "progress" {
+			if !blocked && !p.Wake {
+				m.notify = false
+			}
 			m.task.ReviewState = ReviewPending
 			if _, err = m.tx.Exec(`UPDATE task_attempts SET status='running',ended_at=0 WHERE attempt_id=?`, p.AttemptID); err != nil {
 				return err

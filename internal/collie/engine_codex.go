@@ -380,11 +380,12 @@ func (d *CodexAppServerDriver) Answer(ctx context.Context, a AnswerSpec) error {
 	var result any
 	switch req.event.Method {
 	case codexApproval:
-		if a.Answers != nil || (a.Decision != "accept" && a.Decision != "decline" && a.Decision != "cancel") {
+		validDecision := a.Decision == "accept" || a.Decision == "decline" || a.Decision == "cancel" || (a.AllowPersistent && a.Decision == "acceptForSession")
+		if a.Answers != nil || !validDecision {
 			d.mu.Unlock()
 			return errors.New("invalid single-command approval decision")
 		}
-		if a.Decision == "accept" && !allowsCommandAccept(req.event.Params) {
+		if (a.Decision == "accept" || a.Decision == "acceptForSession") && !allowsCommandAccept(req.event.Params) {
 			d.mu.Unlock()
 			return errors.New("server did not offer single-command approval")
 		}

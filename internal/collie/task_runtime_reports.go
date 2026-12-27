@@ -14,7 +14,16 @@ import (
 
 type reportSource struct{ machine, pane string }
 
+type reportOptions struct {
+	Progress bool
+	Wake     bool
+}
+
 func (sp *Super) reportWorker(source reportSource, name, text, taskID, attemptID, eventID string, artifacts ...ReportArtifact) (TaskReceipt, error) {
+	return sp.reportWorkerWithOptions(source, name, text, taskID, attemptID, eventID, reportOptions{}, artifacts...)
+}
+
+func (sp *Super) reportWorkerWithOptions(source reportSource, name, text, taskID, attemptID, eventID string, opts reportOptions, artifacts ...ReportArtifact) (TaskReceipt, error) {
 	sp.requestMu.Lock()
 	defer sp.requestMu.Unlock()
 	var receipt TaskReceipt
@@ -55,8 +64,8 @@ func (sp *Super) reportWorker(source reportSource, name, text, taskID, attemptID
 			return receipt, err
 		}
 	}
-	receipt, err = sp.recordReport(ref, a, text, eventID, artifacts...)
-	if err == nil && !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(text)), "BLOCKED:") && a.Cwd != "" {
+	receipt, err = sp.recordReportWithOptions(ref, a, text, eventID, opts, artifacts...)
+	if err == nil && !opts.Progress && !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(text)), "BLOCKED:") && a.Cwd != "" {
 		snap := sp.probeGitSnapshot(context.Background(), a.Machine, a.Cwd)
 		if snap.HeadSHA != "" || snap.DiffHash != "" {
 			_ = sp.ledger.RecordAttemptGitAnchor(a.AttemptID, snap.HeadSHA, snap.DiffHash)
@@ -90,14 +99,23 @@ func (sp *Super) reportWorkerRef(source reportSource, name string, bind bool) (w
 }
 
 func (sp *Super) recordReport(ref workerRef, a TaskAttempt, text, eventID string, artifacts ...ReportArtifact) (TaskReceipt, error) {
+	return sp.recordReportWithOptions(ref, a, text, eventID, reportOptions{}, artifacts...)
+}
+
+func (sp *Super) recordReportWithOptions(ref workerRef, a TaskAttempt, text, eventID string, opts reportOptions, artifacts ...ReportArtifact) (TaskReceipt, error) {
 	if eventID == "" {
 		eventID = uuid4()
 	}
 	kind := "result"
+	wake := false
 	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(text)), "BLOCKED:") {
 		kind = "progress"
+		wake = true
+	} else if opts.Progress {
+		kind = "progress"
+		wake = opts.Wake
 	}
-	p := ReportPayloadV1{TaskID: a.TaskID, AttemptID: a.AttemptID, EventID: eventID, Kind: kind, Summary: text, Artifacts: artifacts}
+	p := ReportPayloadV1{TaskID: a.TaskID, AttemptID: a.AttemptID, EventID: eventID, Kind: kind, Summary: text, Wake: wake, Artifacts: artifacts}
 	var replay bool
 	r, err := sp.ledger.transaction(func(tx *sql.Tx) (TaskReceipt, error) {
 		var receipt TaskReceipt

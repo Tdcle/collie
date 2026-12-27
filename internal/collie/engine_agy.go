@@ -767,6 +767,7 @@ func acpAnswer(e InputRequest, a AnswerSpec) (rpcFrame, error) {
 			found := false
 			for _, o := range p.Options {
 				allowed := o.Kind == "allow_once" || o.Kind == "reject_once" ||
+					(a.AllowPersistent && (o.Kind == "allow_always" || o.Kind == "allow_for_session")) ||
 					strings.HasPrefix(e.Method, acpInteractionPrefix) ||
 					isACPInteractionOption(p.ToolCall.ToolCallID, o.OptionID, o.Kind)
 				if o.OptionID == a.Decision && o.OptionID != "" && allowed {

@@ -73,8 +73,11 @@ func agyProbeFixture(t *testing.T) (*Server, string, func() int) {
 	t.Setenv(mockEngineEnv, "agy-probe")
 	calls := filepath.Join(home, "calls")
 	t.Setenv("GO_TEST_COLLIE_AGY_CALLS", calls)
+	oldPlatformCreds := agyPlatformCredentials
+	agyPlatformCredentials = func() []agyOSCredential { return nil }
 	old, ok := binCache.Swap("agy", os.Args[0])
 	t.Cleanup(func() {
+		agyPlatformCredentials = oldPlatformCreds
 		if ok {
 			binCache.Store("agy", old)
 		} else {
@@ -178,5 +181,62 @@ func TestAgyProbeFailureIsolatedByCommand(t *testing.T) {
 	s.probeModels(t.Context(), "agy", true)
 	if q := s.collectAgyQuota(t.Context()); q.Status != "ok" || calls() != 2 {
 		t.Fatalf("model cooldown should leave quota available: %+v calls=%d", q, calls())
+	}
+}
+
+func TestAgyProbePlatformCredentialsAndRotation(t *testing.T) {
+	s, _, calls := agyProbeFixture(t)
+
+	// Empty or whitespace-only OS credential blobs must stay fail-closed.
+	agyPlatformCredentials = func() []agyOSCredential {
+		return []agyOSCredential{
+			{Target: "gemini:antigravity", LastWritten: 100, Blob: nil},
+			{Target: "gemini:antigravity-cli", LastWritten: 100, Blob: []byte(" \x00\t\r\n ")},
+		}
+	}
+	if key := agyCredentialKey(s.home); key != "" {
+		t.Fatalf("empty OS credential produced key %q", key)
+	}
+	if q := s.collectAgyQuota(t.Context()); q.Status != "unauthed" || calls() != 0 {
+		t.Fatalf("empty OS cred should fail-closed without running CLI: %+v calls=%d", q, calls())
+	}
+
+	// Valid Windows Credential Manager style entry authorizes probes without exposing secret bytes.
+	secret := "super-secret-oauth-blob-v1"
+	creds := []agyOSCredential{{Target: "gemini:antigravity", LastWritten: 1000, Blob: []byte(secret)}}
+	agyPlatformCredentials = func() []agyOSCredential { return creds }
+	key1 := agyCredentialKey(s.home)
+	if key1 == "" || strings.Contains(key1, secret) {
+		t.Fatalf("unexpected credential key: %q", key1)
+	}
+
+	// Login prompt still cancels immediately and shares 30m backoff.
+	t.Setenv("GO_TEST_COLLIE_AGY_BEHAVIOR", "prompt")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if q := s.collectAgyQuota(ctx); q.Status != "unauthed" || ctx.Err() != nil || calls() != 1 {
+		t.Fatalf("OS cred login prompt: %+v calls=%d", q, calls())
+	}
+	t.Setenv("GO_TEST_COLLIE_AGY_BEHAVIOR", "")
+	if q := s.collectAgyQuota(t.Context()); q.Status != "unauthed" || calls() != 1 {
+		t.Fatalf("login backoff bypassed for unchanged OS cred: %+v calls=%d", q, calls())
+	}
+
+	// Updating LastWritten or Blob invalidates backoff immediately.
+	creds = []agyOSCredential{{Target: "gemini:antigravity", LastWritten: 2000, Blob: []byte("super-secret-oauth-blob-v2")}}
+	if key2 := agyCredentialKey(s.home); key2 == "" || key2 == key1 {
+		t.Fatalf("rotated OS cred did not change key: key1=%q key2=%q", key1, key2)
+	}
+	if q := s.collectAgyQuota(t.Context()); q.Status != "ok" || calls() != 2 {
+		t.Fatalf("rotated OS cred quota: %+v calls=%d", q, calls())
+	}
+	if m := s.probeModels(t.Context(), "agy", false); len(m.Models) != 1 || calls() != 3 {
+		t.Fatalf("rotated OS cred models: %+v calls=%d", m, calls())
+	}
+
+	// Fallback target name gemini:antigravity-cli also works.
+	creds = []agyOSCredential{{Target: "gemini:antigravity-cli", LastWritten: 3000, Blob: []byte("cli-token")}}
+	if key3 := agyCredentialKey(s.home); key3 == "" || key3 == key1 {
+		t.Fatalf("antigravity-cli target failed: %q", key3)
 	}
 }

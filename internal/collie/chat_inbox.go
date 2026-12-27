@@ -175,7 +175,9 @@ func (sp *Super) commitChatLocked(b chatRequest, re *Quote, text string, project
 	if sp.routerEngine != nil {
 		sp.routerEngine.idleSince = time.Time{}
 	}
+	sp.cancelRouterCoalesceLocked()
 	sp.publishTriggerLocked(t, before)
+	sp.wakeRouterTriggersLocked()
 	if rev != sp.snapshotRev.Load() || st.Seq != draft.st.Seq {
 		// The live projection may have advanced during the transaction.
 		sp.markThreadDirtyLocked(mainThread)

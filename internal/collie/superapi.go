@@ -946,25 +946,53 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 			}
 		}(wk.Name, wk.Thread, structuredDriver(wk.Driver))
 	}
-	res := map[string]any{"identity": wk.Identity, "task_id": wk.TaskID, "attempt_id": wk.AttemptID, "worker": wk.Name, "kind": wk.Kind, "status": status, "thread": wk.Thread,
-		"note": "worker launch requested; task delivery is pending. Report progress after the worker responds. A disconnect or launch failure will be reported to this thread"}
-	s.sup.mu.Lock()
-	if live := s.sup.st.Workers[wk.Name]; live != nil && live.AttemptID == wk.AttemptID {
-		if m := firstNonEmpty(live.ActualModel, live.Model); m != "" {
-			res["actual_model"] = m
+	res := map[string]any{
+		"worker": wk.Name, "task_id": wk.TaskID, "attempt_id": wk.AttemptID,
+		"kind": wk.Kind, "status": status, "thread": wk.Thread,
+	}
+	if wk.Identity != nil {
+		if wk.Identity.Machine != "" {
+			res["machine"] = wk.Identity.Machine
 		}
-		if e := firstNonEmpty(live.ActualEffort, live.Effort); e != "" {
-			res["actual_effort"] = e
+		if wk.Identity.ProjectID != "" {
+			res["project_id"] = wk.Identity.ProjectID
 		}
-	} else {
-		if m := firstNonEmpty(wk.ActualModel, wk.Model); m != "" {
-			res["actual_model"] = m
-		}
-		if e := firstNonEmpty(wk.ActualEffort, wk.Effort); e != "" {
-			res["actual_effort"] = e
+		if wk.Identity.Profile != "" {
+			res["role"] = wk.Identity.Profile
 		}
 	}
+	s.sup.mu.Lock()
+	var effectiveModel, effectiveEffort, wtBranch, warn string
+	if live := s.sup.st.Workers[wk.Name]; live != nil && live.AttemptID == wk.AttemptID {
+		effectiveModel = firstNonEmpty(live.ActualModel, live.Model)
+		effectiveEffort = firstNonEmpty(live.ActualEffort, live.Effort)
+		wtBranch = live.WorktreeBranch
+		warn = live.spawnWarning
+	} else {
+		effectiveModel = firstNonEmpty(wk.ActualModel, wk.Model)
+		effectiveEffort = firstNonEmpty(wk.ActualEffort, wk.Effort)
+		wtBranch = wk.WorktreeBranch
+		warn = wk.spawnWarning
+	}
 	s.sup.mu.Unlock()
+	if effectiveModel != "" {
+		res["model"] = effectiveModel
+		res["actual_model"] = effectiveModel
+	}
+	if effectiveEffort != "" {
+		res["actual_effort"] = effectiveEffort
+	}
+	if wtBranch != "" {
+		res["worktree_branch"] = wtBranch
+	}
+	if warn != "" {
+		res["warning"] = warn
+	}
+	if status == "unconfirmed" {
+		res["next"] = fmt.Sprintf("collie show %s (launch unconfirmed; inspect before retrying)", wk.Name)
+	} else {
+		res["next"] = fmt.Sprintf("collie show %s", wk.Name)
+	}
 	writeJSON(w, 202, res)
 }
 
@@ -1136,6 +1164,8 @@ func (s *Server) superReport(w http.ResponseWriter, r *http.Request) {
 		Worker    string           `json:"worker"`
 		Pane      string           `json:"pane"`
 		Text      string           `json:"text"`
+		Progress  bool             `json:"progress,omitempty"`
+		Wake      bool             `json:"wake,omitempty"`
 		Artifacts []ReportArtifact `json:"artifacts"`
 	}
 	if !decode(w, r, &body) {
@@ -1170,7 +1200,7 @@ func (s *Server) superReport(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "could not tell which worker you are; pass --worker <name>"})
 		return
 	}
-	receipt, err := s.sup.reportWorker(source, name, strings.TrimSpace(body.Text), body.TaskID, body.AttemptID, body.EventID, body.Artifacts...)
+	receipt, err := s.sup.reportWorkerWithOptions(source, name, strings.TrimSpace(body.Text), body.TaskID, body.AttemptID, body.EventID, reportOptions{Progress: body.Progress, Wake: body.Wake}, body.Artifacts...)
 	if err != nil {
 		runtimeHTTPError(w, err)
 		return
@@ -2509,8 +2539,34 @@ var modelNameRe = regexp.MustCompile(`^[A-Za-z0-9._:/@\[\]-]{0,120}$`)
 type workerAnswer struct {
 	Worker    string `json:"worker"`
 	Choice    string `json:"choice"`
+	Reason    string `json:"reason,omitempty"`
 	RequestID string `json:"request_id"`
 	Version   int64  `json:"version"`
+}
+
+// isHumanApprovalCaller distinguishes a human browser/paired session from the
+// router CLI by transport authentication context (fail-closed for CLI callers).
+func (s *Server) isHumanApprovalCaller(r *http.Request, by string) bool {
+	if r == nil || by == routerName {
+		return false
+	}
+	if r.URL != nil && r.URL.Path == "/api/super/answer" {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get("X-Collie-Router-CLI")) != "" {
+		return false
+	}
+	master, d := s.identity(r)
+	if d != nil {
+		return d.Kind == "browser"
+	}
+	if master {
+		// Master token via browser cookie is a human UI session; raw Bearer master
+		// token is CLI/automation and must not grant persistent approvals.
+		_, err := r.Cookie(cookieName)
+		return err == nil
+	}
+	return false
 }
 
 func (s *Server) superAnswer(w http.ResponseWriter, r *http.Request) {
@@ -2518,10 +2574,11 @@ func (s *Server) superAnswer(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &body) {
 		return
 	}
-	s.answerWorker(w, r, body, "router")
+	s.answerWorker(w, r, body, routerName)
 }
 
 func (s *Server) answerWorker(w http.ResponseWriter, r *http.Request, body workerAnswer, by string) {
+	isHuman := s.isHumanApprovalCaller(r, by)
 	sp := s.sup
 	sp.requestMu.Lock()
 	defer sp.requestMu.Unlock()
@@ -2544,14 +2601,18 @@ func (s *Server) answerWorker(w http.ResponseWriter, r *http.Request, body worke
 				}
 				defer release()
 				defer func() { sp.mu.Lock(); sp.wakeEngineLocked(copy.Name); sp.mu.Unlock() }()
-				return sp.engineAnswer(r.Context(), copy, body, by)
+				return sp.engineAnswer(r.Context(), copy, body, by, isHuman)
 			}()
 			sp.requestMu.Lock()
 			if err != nil {
 				runtimeHTTPError(w, err)
 				return
 			}
-			writeJSON(w, 200, map[string]any{"ok": true, "picked": body.Choice})
+			res := map[string]any{"ok": true, "picked": body.Choice}
+			if reason := strings.TrimSpace(body.Reason); reason != "" {
+				res["reason"] = reason
+			}
+			writeJSON(w, 200, res)
 			return
 		}
 	}

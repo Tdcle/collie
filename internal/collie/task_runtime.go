@@ -11,7 +11,10 @@ import (
 	"time"
 )
 
-var errNodeScope = errors.New("attempt is outside this node's scope")
+var (
+	errNodeScope         = errors.New("attempt is outside this node's scope")
+	errHumanApprovalOnly = errors.New("persistent approval is restricted to human browser sessions")
+)
 
 func runtimeHTTPError(w http.ResponseWriter, err error) {
 	code := http.StatusBadRequest
@@ -19,11 +22,11 @@ func runtimeHTTPError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.As(err, &he):
 		code = he.status
-	case errors.Is(err, errNodeScope):
+	case errors.Is(err, errNodeScope), errors.Is(err, errHumanApprovalOnly):
 		code = http.StatusForbidden
 	case errors.Is(err, sql.ErrNoRows):
 		code = 404
-	case errors.Is(err, ErrTaskTransition), errors.Is(err, ErrReceiptConflict), errors.Is(err, ErrRequestVersion):
+	case errors.Is(err, ErrTaskTransition), errors.Is(err, ErrReceiptConflict), errors.Is(err, ErrRequestVersion), errors.Is(err, ErrCircuitBroken):
 		code = 409
 	}
 	writeJSON(w, code, map[string]string{"error": err.Error()})
@@ -77,7 +80,7 @@ func writeQueuedSpawn(w http.ResponseWriter, r queuedSpawnReceipt) {
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"queued": true, "status": "queued", "task_id": r.TaskID, "machine": r.Machine, "thread": r.Thread,
 		"expires_at": r.ExpiresAt.UTC().Format(time.RFC3339),
-		"note":       fmt.Sprintf("task queued for %s until reconnect or expiry", r.Machine),
+		"next":       fmt.Sprintf("collie list (queued until %s reconnects or expires)", r.Machine),
 	})
 }
 
@@ -142,7 +145,19 @@ func (s *Server) spawnReplay(out http.ResponseWriter, id spawnIdentity) bool {
 		return true
 	}
 	sp.mu.Unlock()
-	writeJSON(out, 202, map[string]any{"identity": spec.Identity, "worker": a.WorkerName, "thread": t.ThreadID, "status": status, "kind": a.Engine, "task_id": a.TaskID, "attempt_id": a.AttemptID})
+	res := map[string]any{
+		"worker": a.WorkerName, "thread": t.ThreadID, "status": status, "kind": a.Engine,
+		"task_id": a.TaskID, "attempt_id": a.AttemptID,
+		"next": fmt.Sprintf("collie show %s", a.WorkerName),
+	}
+	if m := firstNonEmpty(a.ActualModel, a.RequestedModel); m != "" {
+		res["model"] = m
+		res["actual_model"] = m
+	}
+	if a.ActualEffort != "" {
+		res["actual_effort"] = a.ActualEffort
+	}
+	writeJSON(out, 202, res)
 	return true
 }
 

@@ -118,6 +118,7 @@ type ReportPayloadV1 struct {
 	Seq             int              `json:"seq"`
 	Kind            string           `json:"kind"`
 	Summary         string           `json:"summary"`
+	Wake            bool             `json:"wake,omitempty"`
 	Checks          []ReportCheck    `json:"checks"`
 	Artifacts       []ReportArtifact `json:"artifacts"`
 	Remaining       []string         `json:"remaining"`

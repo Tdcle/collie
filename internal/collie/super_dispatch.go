@@ -472,6 +472,25 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		sp.mu.Unlock()
 		return nil, nil, ceilingErr
 	}
+	if id.TaskID == "" && sp.readDB() != nil {
+		roDB := sp.readDB()
+		now := sp.now()
+		sp.mu.Unlock()
+		fails, berr := consecutiveSameParamFailures(roDB, now, m.ID, engineKind, model, effort, dir, task, id.Worktree)
+		sp.mu.Lock()
+		if berr != nil {
+			sp.mu.Unlock()
+			return nil, nil, berr
+		}
+		if fails >= taskCircuitBreakerThreshold {
+			sp.mu.Unlock()
+			return nil, nil, circuitBrokenError(fmt.Sprintf("same-parameter dispatch (%s @ %s)", engineKind, firstNonEmpty(m.Name, "hub")), fails)
+		}
+		if current := sp.st.Workers[name]; current != nil && !current.Ended {
+			sp.mu.Unlock()
+			return nil, nil, fmt.Errorf("worker %s already exists", name)
+		}
+	}
 	var worktreePath, worktreeRepo, worktreeBranch, worktreeBaseSHA string
 	rollbackWorktree := func() {
 		if worktreePath != "" {
@@ -517,6 +536,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		w.WorktreeBranch = wtResp.Branch
 		w.WorktreeBaseRef = wtResp.BaseRef
 		w.WorktreeBaseSHA = wtResp.BaseSHA
+		w.WorktreeBaseDrift = wtResp.BaseDrift
 		id.BaseSHA = wtResp.BaseSHA
 		identity.Cwd = dir
 	} else if dir != "" {
@@ -538,6 +558,14 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 			return nil, nil, fmt.Errorf("workspace %q overlaps active worker %q (%s); pass --allow-shared-cwd to share or --worktree to isolate", dir, conflict.Name, conflict.Cwd)
 		}
 	}
+	var spawnWarns []string
+	if dupWarn := findDuplicateActiveWorkerWarning(sp.st.Workers, m.ID, name, dir, worktreeRepo, identity.ProjectID); dupWarn != "" {
+		spawnWarns = append(spawnWarns, dupWarn)
+	}
+	if w.WorktreeBaseDrift != "" {
+		spawnWarns = append(spawnWarns, firstLine(w.WorktreeBaseDrift))
+	}
+	w.spawnWarning = strings.Join(spawnWarns, "; ")
 	w.EngineOpen = &OpenSpec{Identity: wire,
 		// Keep the user's canonical input for the node driver. The resolved
 		// values remain on the worker as the Hub's preflight receipt.
@@ -619,10 +647,17 @@ func (w *Worker) briefHeader() string {
 }
 
 func (w *Worker) brief() string {
-	if structuredDriver(w.Driver) {
-		return strings.TrimSpace(w.Task)
+	body := strings.TrimSpace(w.Task)
+	if !structuredDriver(w.Driver) {
+		body = w.briefHeader() + "\n\n" + body
 	}
-	return w.briefHeader() + "\n\n" + strings.TrimSpace(w.Task)
+	if w.WorktreePath != "" {
+		body += "\n\n" + worktreeStashWarning
+		if drift := strings.TrimSpace(w.WorktreeBaseDrift); drift != "" {
+			body += "\n" + drift
+		}
+	}
+	return body
 }
 
 func (sp *Super) Report(name, text string) error {

@@ -369,6 +369,10 @@ func (s *Server) streamEngineChat(out http.ResponseWriter, r *http.Request, w Wo
 }
 
 func (sp *Super) showEngine(w Worker) string {
+	return sp.showEngineMode(w, true)
+}
+
+func (sp *Super) showEngineMode(w Worker, full bool) string {
 	var c engineChat
 	roDB := sp.readDB()
 	for {
@@ -381,12 +385,21 @@ func (sp *Super) showEngine(w Worker) string {
 		}
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "\ndriver: %s  handle: %s  epoch: %d  session: %s\nmodel: %s  effort: %s  tier: %s  turn: %s\n", w.Driver, w.HandleID, w.Epoch, w.Session, c.run.Model, c.run.ReasoningEffort, c.run.ServiceTier, c.status)
+	if full {
+		fmt.Fprintf(&b, "\ndriver: %s  handle: %s  epoch: %d  session: %s\nmodel: %s  effort: %s  tier: %s  turn: %s\n", w.Driver, w.HandleID, w.Epoch, w.Session, c.run.Model, c.run.ReasoningEffort, c.run.ServiceTier, c.status)
+	} else {
+		fmt.Fprintf(&b, "\ndriver: %s  model: %s  effort: %s  turn: %s\n", w.Driver, firstNonEmpty(c.run.Model, firstNonEmpty(w.ActualModel, w.Model)), firstNonEmpty(c.run.ReasoningEffort, firstNonEmpty(w.ActualEffort, w.Effort)), c.status)
+	}
 	if c.usage != nil {
 		fmt.Fprintf(&b, "tokens: %d\n", c.usage.Total.TotalTokens)
 	}
-	for _, m := range c.tr.view() {
-		fmt.Fprintf(&b, "%s %s: %s\n", m.Kind, m.Name, clip(firstNonEmpty(m.Text, firstNonEmpty(m.Output, m.Input)), 2000))
+	view := c.tr.view()
+	if full {
+		for _, m := range view {
+			fmt.Fprintf(&b, "%s %s: %s\n", m.Kind, m.Name, clip(firstNonEmpty(m.Text, firstNonEmpty(m.Output, m.Input)), 2000))
+		}
+	} else if len(view) > 0 {
+		fmt.Fprintf(&b, "trace: %d item(s) (show --full to expand)\n", len(view))
 	}
 	cards, err := engineCards(roDB, w)
 	if err != nil {
@@ -426,7 +439,7 @@ func (s *Server) engineExternal(out http.ResponseWriter, r *http.Request, w Work
 			}
 			for _, card := range cards {
 				if text == card.optionLabel(before) {
-					s.answerWorker(out, r, workerAnswer{w.Name, before, card.ID, 1}, "human")
+					s.answerWorker(out, r, workerAnswer{Worker: w.Name, Choice: before, RequestID: card.ID, Version: 1}, "human")
 					return true
 				}
 			}
@@ -439,7 +452,7 @@ func (s *Server) engineExternal(out http.ResponseWriter, r *http.Request, w Work
 			return true
 		}
 		if len(cards) == 1 && isEngineQuestion(cards[0].Input) {
-			s.answerWorker(out, r, workerAnswer{w.Name, text, cards[0].ID, 1}, "human")
+			s.answerWorker(out, r, workerAnswer{Worker: w.Name, Choice: text, RequestID: cards[0].ID, Version: 1}, "human")
 			return true
 		}
 		id, err := s.sup.queueWorker(w.Name, text, w.Thread)

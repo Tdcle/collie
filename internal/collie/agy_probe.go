@@ -31,6 +31,23 @@ func agyJSONHasToken(data []byte) bool {
 	return false
 }
 
+type agyOSCredential struct {
+	Target      string
+	LastWritten int64
+	Blob        []byte
+}
+
+// agyPlatformCredentials reads OS-managed credential entries (such as Windows
+// Credential Manager). Overridable in tests for cross-platform coverage.
+var agyPlatformCredentials = readAgyPlatformCredentials
+
+func agyBlobNonEmpty(blob []byte) bool {
+	if len(blob) == 0 {
+		return false
+	}
+	return len(bytes.TrimSpace(bytes.ReplaceAll(blob, []byte{0}, nil))) > 0
+}
+
 // Only explicit login material authorizes a background CLI invocation.
 // Use a process-local key so replacing a token also bypasses stale caches.
 func agyCredentialKey(home string) string {
@@ -69,6 +86,14 @@ func agyCredentialKey(home string) string {
 			continue
 		}
 		fmt.Fprintf(mac, "%s:%d:%s", key, len(v), v)
+		found = true
+	}
+	for _, cred := range agyPlatformCredentials() {
+		if !agyBlobNonEmpty(cred.Blob) {
+			continue
+		}
+		fmt.Fprintf(mac, "oscred:%s:%d:%d:", cred.Target, cred.LastWritten, len(cred.Blob))
+		mac.Write(cred.Blob)
 		found = true
 	}
 	if !found {

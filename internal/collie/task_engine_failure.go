@@ -25,12 +25,14 @@ const (
 // An execution failure is neither a submission nor a report sequence. Its
 // durable identity is the attempt, even when EOF follows a failed turn.
 type engineIncident struct {
-	Status   string `json:"status"`
-	Code     string `json:"code"`
-	Category string `json:"category,omitempty"`
-	Message  string `json:"message"`
-	TurnID   string `json:"turn_id,omitempty"`
-	Tokens   *int64 `json:"tokens,omitempty"`
+	Status              string `json:"status"`
+	Code                string `json:"code"`
+	Category            string `json:"category,omitempty"`
+	Message             string `json:"message"`
+	TurnID              string `json:"turn_id,omitempty"`
+	Tokens              *int64 `json:"tokens,omitempty"`
+	ConsecutiveFailures int    `json:"consecutive_failures,omitempty"`
+	CircuitBroken       bool   `json:"circuit_broken,omitempty"`
 }
 
 func classifyEngineFailure(code, message string) string {
@@ -127,8 +129,12 @@ func (p engineIncident) routerMessage(a TaskAttempt) string {
 		tokens = fmt.Sprintf(", tokens=%d", *p.Tokens)
 	}
 	cat := firstNonEmpty(p.Category, classifyEngineFailure(p.Code, p.Message))
-	return fmt.Sprintf("Worker %s %s (%s @ %s, driver=%s, epoch=%d%s). No result submitted.\nTask %s attempt %s. Check before retrying or reassigning.\nCategory: %s\nDiagnostic (%s): %q",
+	msg := fmt.Sprintf("Worker %s %s (%s @ %s, driver=%s, epoch=%d%s). No result submitted.\nTask %s attempt %s. Check before retrying or reassigning.\nCategory: %s\nDiagnostic (%s): %q",
 		a.WorkerName, p.Status, a.Engine, firstNonEmpty(a.Machine, "hub"), a.Driver, a.Epoch, tokens, a.TaskID, a.AttemptID, cat, p.Code, p.Message)
+	if p.CircuitBroken {
+		msg += fmt.Sprintf("\n[CIRCUIT BROKEN: %d consecutive failures; blind retries blocked — change approach/parameters or escalate to human]", p.ConsecutiveFailures)
+	}
+	return msg
 }
 
 func engineTerminalKey(id string) string { return "engine-terminal/" + id }
@@ -148,6 +154,10 @@ func (m *ledgerMutation) failEngineAttempt(w Worker, p engineIncident) error {
 	}
 	if _, err := m.tx.Exec("UPDATE task_attempts SET status=?,ended_at=? WHERE attempt_id=?", p.Status, m.now, w.AttemptID); err != nil {
 		return err
+	}
+	if fails, err := consecutiveTaskFailuresInTx(m.tx, w.TaskID); err == nil && fails >= taskCircuitBreakerThreshold {
+		p.ConsecutiveFailures = fails
+		p.CircuitBroken = true
 	}
 	m.task.ScheduleState, m.task.ReviewState = ScheduleTerminal, ReviewPending
 	if _, err := m.tx.Exec("UPDATE tasks SET schedule_state=?,review_state=?,revision=revision+1,updated_at=? WHERE task_id=?", m.task.ScheduleState, m.task.ReviewState, m.now, w.TaskID); err != nil {

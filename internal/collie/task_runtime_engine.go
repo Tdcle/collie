@@ -8,6 +8,7 @@ import (
 
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -635,7 +636,7 @@ func (sp *Super) stopEngine(ctx context.Context, w Worker) error {
 	return nil
 }
 
-func (sp *Super) engineAnswer(ctx context.Context, w Worker, body workerAnswer, by string) error {
+func (sp *Super) engineAnswer(ctx context.Context, w Worker, body workerAnswer, by string, isHuman bool) error {
 	id := body.RequestID
 	if id == "" {
 		var n int
@@ -669,14 +670,40 @@ func (sp *Super) engineAnswer(ctx context.Context, w Worker, body workerAnswer, 
 	if !ok || input.SessionRef != w.engineRef() {
 		return ErrRequestVersion
 	}
-	spec, err := engineChoice(input, body.Choice)
+	isApproval := card.Kind == "approval" || input.Method == codexApproval || (input.Method == acpPermission && !isACPInteractionParams(input.Params))
+	if isApproval && !isHuman {
+		if isPersistentApprovalChoice(input, body.Choice) {
+			return fmt.Errorf("%w: router CLI cannot grant %q; only a human browser session may grant persistent/session-wide approvals", errHumanApprovalOnly, strings.TrimSpace(body.Choice))
+		}
+		if isRejectionApprovalChoice(input, body.Choice) && strings.TrimSpace(body.Reason) == "" {
+			return errors.New("router declining or cancelling an approval requires --reason \"<alternative direction>\"")
+		}
+	}
+	spec, err := engineChoiceFor(input, body.Choice, isHuman)
 	if err != nil {
 		return err
 	}
 	if err = sp.s.engineCall(ctx, w, "answer", "answer/"+id, spec, nil, nil); err != nil {
 		return err
 	}
-	return sp.answerApproval(card, by, body.Choice)
+	reason := strings.TrimSpace(body.Reason)
+	recorded := body.Choice
+	if reason != "" {
+		recorded = body.Choice + " (reason: " + reason + ")"
+	}
+	if err := sp.answerApproval(card, by, recorded); err != nil {
+		return err
+	}
+	if isApproval && reason != "" && isRejectionApprovalChoice(input, body.Choice) {
+		sp.mu.Lock()
+		if cur := sp.st.Workers[w.Name]; cur != nil && !cur.Ended && !cur.Stopped && cur.AttemptID == w.AttemptID {
+			sp.ingestLocked("router", firstNonEmpty(cur.Thread, mainThread), routerName,
+				"[Approval declined] Reason / alternative direction: "+reason,
+				"approval-reason/"+id, cur.Name, cur.Name)
+		}
+		sp.mu.Unlock()
+	}
+	return nil
 }
 
 func (sp *Super) drainPage(ctx context.Context, w Worker, stopping bool) (EngineEventPage, SessionSnapshot, error) {

@@ -515,6 +515,10 @@ func enginePrompt(e *InputRequest) string {
 	return firstNonEmpty(strings.Join(lines, "\n"), "Input requested")
 }
 func engineOptions(e *InputRequest) []string {
+	return engineOptionsFor(e, false)
+}
+
+func engineOptionsFor(e *InputRequest, allowPersistent bool) []string {
 	switch {
 	case e.Method == acpPermission || strings.HasPrefix(e.Method, acpInteractionPrefix):
 		var p acpInputParams
@@ -524,7 +528,10 @@ func engineOptions(e *InputRequest) []string {
 			if o.OptionID == "" {
 				continue
 			}
-			if o.Kind == "allow_once" || o.Kind == "reject_once" || strings.HasPrefix(e.Method, acpInteractionPrefix) || isACPInteractionOption(p.ToolCall.ToolCallID, o.OptionID, o.Kind) {
+			if o.Kind == "allow_once" || o.Kind == "reject_once" ||
+				(allowPersistent && (o.Kind == "allow_always" || o.Kind == "allow_for_session")) ||
+				strings.HasPrefix(e.Method, acpInteractionPrefix) ||
+				isACPInteractionOption(p.ToolCall.ToolCallID, o.OptionID, o.Kind) {
 				opts = append(opts, o.OptionID)
 			}
 		}
@@ -543,7 +550,11 @@ func engineOptions(e *InputRequest) []string {
 	if e.Method == codexApproval {
 		opts := []string{"decline", "cancel"}
 		if allowsCommandAccept(e.Params) {
-			opts = append([]string{"accept"}, opts...)
+			if allowPersistent {
+				opts = append([]string{"accept", "acceptForSession"}, opts...)
+			} else {
+				opts = append([]string{"accept"}, opts...)
+			}
 		}
 		return opts
 	}
@@ -557,10 +568,61 @@ func engineOptions(e *InputRequest) []string {
 	}
 	return opts
 }
+
+func isPersistentApprovalChoice(e *InputRequest, choice string) bool {
+	c := strings.TrimSpace(choice)
+	low := strings.ToLower(c)
+	switch low {
+	case "allow_always", "allow-always", "acceptforsession", "accept_for_session", "allow_for_session", "allow-for-session", "always", "session":
+		return true
+	}
+	if e != nil && e.Method == acpPermission {
+		var p acpInputParams
+		if json.Unmarshal(e.Params, &p) == nil {
+			for _, o := range p.Options {
+				if (o.OptionID == c || strings.EqualFold(o.OptionID, c)) && (o.Kind == "allow_always" || o.Kind == "allow_for_session") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isRejectionApprovalChoice(e *InputRequest, choice string) bool {
+	c := strings.TrimSpace(choice)
+	if e != nil {
+		opts := engineOptionsFor(e, false)
+		if i, err := strconv.Atoi(c); err == nil && i > 0 && i <= len(opts) && e.Method != acpForm && !contains(opts, c) {
+			c = opts[i-1]
+		}
+	}
+	low := strings.ToLower(c)
+	switch low {
+	case "decline", "cancel", "esc", "reject", "reject_once", "reject_always", "deny", "no":
+		return true
+	}
+	if e != nil && e.Method == acpPermission {
+		var p acpInputParams
+		if json.Unmarshal(e.Params, &p) == nil {
+			for _, o := range p.Options {
+				if o.OptionID == c && strings.HasPrefix(strings.ToLower(o.Kind), "reject") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func engineChoice(e *InputRequest, choice string) (AnswerSpec, error) {
-	a := AnswerSpec{TurnRef: e.TurnRef, NativeID: e.NativeID}
+	return engineChoiceFor(e, choice, false)
+}
+
+func engineChoiceFor(e *InputRequest, choice string, allowPersistent bool) (AnswerSpec, error) {
+	a := AnswerSpec{TurnRef: e.TurnRef, NativeID: e.NativeID, AllowPersistent: allowPersistent}
 	choice = strings.TrimSpace(choice)
-	opts := engineOptions(e)
+	opts := engineOptionsFor(e, allowPersistent)
 	if i, err := strconv.Atoi(choice); err == nil && i > 0 && i <= len(opts) && e.Method != acpForm && !contains(opts, choice) {
 		choice = opts[i-1]
 	}
