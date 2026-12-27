@@ -25,12 +25,14 @@ var receiptID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$`)
 var externalPID = regexp.MustCompile(`^(codex|claude|agy)-[0-9]+$`)
 
 type sidebarSend struct {
+	IfBusy string `json:"if_busy,omitempty"`
 	To     string `json:"to"`
 	Text   string `json:"text"`
 	Thread string `json:"thread,omitempty"`
 }
 
 type sendReceipt struct {
+	Warning    string         `json:"warning,omitempty"`
 	WatchState string         `json:"watch_state,omitempty"`
 	Watch      *sidebarAnchor `json:"watch,omitempty"`
 	ID         string         `json:"id"`
@@ -143,6 +145,13 @@ func (s *Server) handleSidebarReceipt(w http.ResponseWriter, r *http.Request, le
 			managed = w.Name
 			status = "managed"
 		}
+		if body.IfBusy != "" {
+			if !validBusyMode(body.IfBusy) || s.node || s.sup == nil || machine != "" || !nameRe.MatchString(body.To) || sidebarTarget(body.To) {
+				writeJSON(w, 400, map[string]string{"error": "--if-busy requires warn, fail or queue and a native worker name"})
+				return
+			}
+			managed, status = body.To, "managed"
+		}
 		won, err := s.claimSidebar(id, body, hash, status)
 		if err != nil {
 			fail(w, err)
@@ -183,7 +192,13 @@ func (s *Server) handleSidebarReceipt(w http.ResponseWriter, r *http.Request, le
 	local, machine := split(v.To)
 	if fresh && v.Status == "managed" {
 		v.Status = "queued"
-		v.Detail, err = s.sup.queueWorkerAt(managed, body.Text, body.Thread, body.To)
+		if body.IfBusy != "" {
+			policy := followupPolicy{mode: body.IfBusy}
+			v.Detail, err = s.sup.queueWorkerTarget(managed, body.Text, body.Thread, "", &policy)
+			v.Warning = policy.warning
+		} else {
+			v.Detail, err = s.sup.queueWorkerAt(managed, body.Text, body.Thread, body.To)
+		}
 		if err != nil {
 			v.Status, v.Detail = "rejected", err.Error()
 		} else if v.Detail == "" {

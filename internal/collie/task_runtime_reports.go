@@ -354,22 +354,25 @@ func (sp *Super) answerTextLocked(q TaskRequest, by, text string) (TaskReceipt, 
 	return sp.ledger.ResolveTaskRequest("answer/"+uuid4(), d)
 }
 
-func (sp *Super) closeOpenQuestions(w *Worker, reply string) error {
+func (sp *Super) closeOpenQuestions(w *Worker, reply string, failBusy bool) (bool, error) {
 	if w.AttemptID == "" {
-		return nil
+		return false, nil
 	}
 	var count int
 	var id string
 	err := sp.readDB().QueryRow("SELECT count(*),coalesce(min(request_id),'') FROM task_requests WHERE attempt_id=? AND native_request_id='' AND kind IN ('blocked','question') AND status='open'", w.AttemptID).Scan(&count, &id)
 	if err != nil || count != 1 {
-		return err
+		return false, err
+	}
+	if failBusy {
+		return false, fmt.Errorf("worker %s has an open question", w.Name)
 	}
 	req, err := sp.ledger.GetRequest(id)
 	if err != nil {
-		return err
+		return false, err
 	}
 	_, err = sp.ledger.ResolveTaskRequest("answered/"+id, requestDecision(req, "router", reply))
-	return err
+	return true, err
 }
 
 // Project durable wakes into the existing scheduler. They remain pending until

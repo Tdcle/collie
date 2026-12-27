@@ -481,15 +481,19 @@ func by() string {
 func cliSend(args []string) error {
 	fs := flag.NewFlagSet("send", flag.ExitOnError)
 	thread := fs.String("thread", "", "thread (default: the worker's)")
+	busy := fs.String("if-busy", "", "named native worker: warn, fail or queue")
 	id := fs.String("id", "", "reuse this send receipt")
 	fs.Parse(args)
 	if fs.NArg() < 2 {
-		return fmt.Errorf("usage: collie send [--id ID] <worker-or-session> <text>")
+		return fmt.Errorf("usage: collie send [--id ID] [--if-busy warn|fail|queue] <worker-or-session> <text>")
 	}
 	to := fs.Arg(0)
 	text := strings.Join(fs.Args()[1:], " ")
-	body := sidebarSend{To: to, Text: text, Thread: *thread}
-	if *id == "" {
+	if *busy != "" && !validBusyMode(*busy) {
+		return errors.New("--if-busy requires warn, fail or queue")
+	}
+	body := sidebarSend{To: to, Text: text, Thread: *thread, IfBusy: *busy}
+	if *id == "" || *busy != "" {
 		// Negotiate before any mutation. An old hub can still resolve an ordinary
 		// send (worker first), but cannot bind or replay an explicit receipt.
 		probe, err := cliRequest("OPTIONS", "/api/super/send", nil)
@@ -497,6 +501,9 @@ func cliSend(args []string) error {
 			return err
 		}
 		probe.Body.Close()
+		if *busy != "" && (probe.StatusCode != http.StatusNoContent || probe.Header.Get("X-Collie-If-Busy") != "1") {
+			return errors.New("Hub does not support --if-busy")
+		}
 		if probe.StatusCode == http.StatusMethodNotAllowed && strings.Contains(probe.Header.Get("Allow"), "POST") {
 			fmt.Fprintln(os.Stderr, "legacy hub: sending once without a recoverable receipt")
 			resp, err := cliRequest("POST", "/api/super/send", body)
@@ -514,7 +521,9 @@ func cliSend(args []string) error {
 		if probe.StatusCode != http.StatusNoContent || probe.Header.Get("X-Collie-Send-Receipts") != "1" {
 			return fmt.Errorf("could not determine hub send capabilities (%s)", probe.Status)
 		}
-		*id = uuid4()
+		if *id == "" {
+			*id = uuid4()
+		}
 	}
 	if !receiptID.MatchString(*id) {
 		return fmt.Errorf("invalid send receipt ID")
@@ -529,6 +538,9 @@ func cliSend(args []string) error {
 		return fmt.Errorf("unconfirmed: no matching receipt from hub")
 	}
 	if v.Status == "queued" {
+		if v.Warning != "" {
+			fmt.Fprintln(os.Stderr, v.Warning)
+		}
 		out, _ := json.Marshal(map[string]string{"trigger": v.Detail, "note": "queued; delivered when the worker is free"})
 		printResult(out)
 		return nil
@@ -566,7 +578,17 @@ func cliReceipt(args []string) error {
 }
 
 func cliQueue(args []string) error {
-	const usage = "usage: collie queue list [--target <name>] [--limit <n>] [--before <id>]"
+	const usage = "usage: collie queue list [--target <name>] [--limit <n>] [--before <id>] | collie queue cancel tID"
+	if len(args) == 2 && args[0] == "cancel" {
+		if n := idNum(args[1]); n <= 0 || args[1] != fmt.Sprintf("t%d", n) {
+			return errors.New(usage)
+		}
+		b, err := cliCall("POST", "/api/super/queue/cancel/"+args[1], nil)
+		if err == nil {
+			printResult(b)
+		}
+		return err
+	}
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
 		fmt.Fprintln(os.Stderr, usage)
 		return nil
@@ -761,17 +783,6 @@ func cliAnswer(args []string) error {
 	b, err := cliCall("POST", "/api/super/answer", map[string]any{"worker": args[0], "choice": strings.Join(args[1:], " "), "request_id": *id, "version": *version})
 	if err == nil {
 		printResult(b)
-	}
-	return err
-}
-
-func cliShow(args []string) error {
-	if len(args) != 1 {
-		return fmt.Errorf("usage: collie show <trigger-id | thread | worker>")
-	}
-	b, err := cliCall("GET", "/api/super/show/"+args[0], nil)
-	if err == nil {
-		os.Stdout.Write(b)
 	}
 	return err
 }
@@ -985,8 +996,8 @@ For project-scoped memory use ` + "`project-memory write|show|search|proposals|a
   **4-tier dispatch priority**: (1) **Message/Project affinity**: pass named computer/project ` + "`--machine`" + `+` + "`--cwd`" + ` (skip ` + "`relay-only`" + `; if offline, tell human); (2) **Composer override**: honour ` + "`[One-off dispatch target...]`" + ` unless Tier 1 overrides; (3) **Live fallback**: omit ` + "`--machine`" + ` for generic tasks; (4) **Settings default**: ` + "`{{WKIND}}`" + `, ` + "`{{WCWD}}`" + `.
   Keep briefs self-contained (goal, context, constraints, done criteria; no ` + "`t123`/`e123`" + `; pass local ` + "`memory/notes/`" + ` path or inline relevant lines remotely).
 - ` + "`send WORKER_OR_SESSION \"text\"`" + ` — steer worker/session (check unnamed session with ` + "`show`" + ` first; on timeout check ` + "`receipt ID`" + ` and retry with ` + "`--id ID`" + `).
-  Reuse context and cache via send or spawn --resume NAME [--or-send] for follow-ups, starting fresh for independent review, verification or unrelated work.
-- ` + "`answer`" + ` / ` + "`subscribe`" + ` / ` + "`stop`" + ` (` + "`spawn --resume`" + ` to continue) / ` + "`list [--details|--history]`" + ` / ` + "`show ID`" + ` / ` + "`ledger pending|accept|rework`" + `.
+  send --if-busy fail|warn|queue. Inspect queue list before queue cancel tID. Reuse context and cache via send or spawn --resume NAME [--or-send] for follow-ups, starting fresh for independent review, verification or unrelated work.
+- ` + "`answer`" + ` / ` + "`subscribe`" + ` / ` + "`stop`" + ` (` + "`spawn --resume`" + ` to continue) / ` + "`list [--details|--history]`" + ` / ` + "`show [-C N|--full] ID...`" + ` / ` + "`ledger pending|accept|rework`" + `.
 - ` + "`exec [--machine M] [--cwd DIR] \"cmd\"`" + ` — bounded shell **only** when every agent CLI on that computer fails or is out of quota; never run large coding jobs in Router via ` + "`exec`" + `.
 - ` + "`timer add \"in 10s|every 2h|daily 09:00|at ...\" \"self-contained text\"`" + ` or ` + "`--on-restart`" + ` (` + "`timer ls|show ID`" + `/` + "`rm`" + `).
 

@@ -1768,6 +1768,10 @@ func firstNonEmpty(a, b string) string {
 // ---------------------------------------------------------------- recall
 
 func (sp *Super) Show(id string) (string, bool) {
+	return sp.showWorkerOrEvent(id, false)
+}
+
+func (sp *Super) showWorkerOrEvent(id string, fold bool) (string, bool) {
 	var b strings.Builder
 	sp.mu.Lock()
 	if live := sp.st.trigger(id); live != nil {
@@ -1842,7 +1846,11 @@ func (sp *Super) Show(id string) (string, bool) {
 		raw, _ := json.Marshal(wSnap.Identity)
 		fmt.Fprintf(&b, "identity: %s\n", raw)
 	}
-	fmt.Fprintf(&b, "\ntask:\n%s\n", wSnap.Task)
+	if fold && len(wSnap.Task) > 1024 {
+		fmt.Fprintf(&b, "\ntask (show --full for full text):\n%s…\n", utf8TruncateBytes(wSnap.Task, 1024))
+	} else {
+		fmt.Fprintf(&b, "\ntask:\n%s\n", wSnap.Task)
+	}
 	if wSnap.LastReport != "" {
 		fmt.Fprintf(&b, "\nlast report (%s):\n%s\n", wSnap.ReportAt.Format("01-02 15:04"), wSnap.LastReport)
 	}

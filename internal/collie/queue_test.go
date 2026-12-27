@@ -165,7 +165,7 @@ func TestCLIQueueList(t *testing.T) {
 		page.Triggers[0].Status != "queued" || !slices.Equal(page.Triggers[0].Targets, []string{"w+1 & 2"}) || page.NextBefore != "t7" {
 		t.Fatalf("queue output: %s (%v)", b, err)
 	}
-	for _, args := range [][]string{nil, {"cancel", "t7"}, {"list", "extra"}, {"list", "--limit", "0"}} {
+	for _, args := range [][]string{nil, {"cancel", "e7"}, {"list", "extra"}, {"list", "--limit", "0"}} {
 		if err := queue(args); err == nil {
 			t.Errorf("accepted %q", args)
 		}

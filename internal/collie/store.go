@@ -14,6 +14,7 @@ import (
 // restarted at any time without losing what the system knows (state).
 
 type Trigger struct {
+	Revocable bool `json:"revocable,omitempty"` // Plain native follow-up, before dispatch selection.
 	SourceAttemptID string `json:"source_attempt_id,omitempty"`
 	MemoryProject string    `json:"memory_project,omitempty"`
 	MemoryTask    string    `json:"memory_task,omitempty"`

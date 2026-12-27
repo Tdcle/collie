@@ -48,6 +48,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("POST /api/super/send", s.superSend)
 	api("OPTIONS /api/super/send", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Collie-Send-Receipts", "1")
+		w.Header().Set("X-Collie-If-Busy", "1")
 		w.WriteHeader(http.StatusNoContent)
 	})
 	api("PUT /api/super/sends/{id}", s.sidebarReceipt)
@@ -61,6 +62,7 @@ func (s *Server) superRoutes(mux *http.ServeMux) {
 	api("GET /api/super/show/{id}", s.superShow)
 	api("GET /api/super/list", s.superList)
 	api("GET /api/super/triggers", s.superTriggers)
+	api("POST /api/super/queue/cancel/{id}", s.cancelFollowup)
 	api("GET /api/super/timers", s.superTimers)
 	api("POST /api/super/timers", s.superAddTimer)
 	api("PATCH /api/super/timers/{id}", s.superUpdateTimer)
@@ -629,7 +631,8 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 400, map[string]string{"error": "--or-send accepts only --resume NAME, optional --thread and task text"})
 			return
 		}
-		trigger, err := s.sup.queueWorkerTarget(body.Resume, body.Task, body.Thread, "", true)
+		policy := followupPolicy{mode: "warn"}
+		trigger, err := s.sup.queueWorkerTarget(body.Resume, body.Task, body.Thread, "", &policy)
 		if err != nil {
 			writeJSON(w, 409, map[string]string{"error": err.Error()})
 			return
@@ -639,7 +642,11 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, 500, map[string]string{"error": "follow-up persistence unconfirmed: " + err.Error()})
 				return
 			}
-			writeJSON(w, 202, map[string]string{"worker": body.Resume, "action": "send", "trigger": trigger})
+			result := map[string]string{"worker": body.Resume, "action": "send", "trigger": trigger}
+			if policy.warning != "" {
+				result["warning"] = policy.warning
+			}
+			writeJSON(w, 202, result)
 			return
 		}
 	}
@@ -972,17 +979,17 @@ func (sp *Super) queueWorker(to, text, thread string) (string, error) {
 }
 
 func (sp *Super) queueWorkerAt(to, text, thread, pane string) (string, error) {
-	return sp.queueWorkerTarget(to, text, thread, pane, false)
+	return sp.queueWorkerTarget(to, text, thread, pane, nil)
 }
 
 // A named --or-send must never fall through to a sidebar ID or a new generation.
-func (sp *Super) queueWorkerTarget(to, text, thread, pane string, nativeOnly bool) (string, error) {
+func (sp *Super) queueWorkerTarget(to, text, thread, pane string, policy *followupPolicy) (string, error) {
 	sp.requestMu.Lock()
 	defer sp.requestMu.Unlock()
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	wk := sp.st.Workers[to]
-	if nativeOnly && wk != nil && !wk.Ended && (wk.Stopped || !structuredDriver(wk.Driver)) {
+	if policy != nil && wk != nil && !wk.Ended && (wk.Stopped || !structuredDriver(wk.Driver)) {
 		return "", fmt.Errorf("worker %s cannot accept native follow-ups", to)
 	}
 	if wk != nil && wk.historicalPTY {
@@ -1002,12 +1009,14 @@ func (sp *Super) queueWorkerTarget(to, text, thread, pane string, nativeOnly boo
 	if thread == "" {
 		thread = wk.Thread
 	}
+	answered := false
+	failBusy := policy != nil && policy.mode == "fail"
 	if wk.AttemptID != "" {
 		ref, snapshot := sp.workerRefLocked(wk), *wk
 		sp.mu.Unlock()
 		task, err := sp.ledger.GetTask(snapshot.TaskID)
 		if err == nil && task.ScheduleState != ScheduleTerminal {
-			err = sp.closeOpenQuestions(&snapshot, text)
+			answered, err = sp.closeOpenQuestions(&snapshot, text, failBusy)
 		}
 		sp.mu.Lock()
 		if err != nil {
@@ -1027,7 +1036,17 @@ func (sp *Super) queueWorkerTarget(to, text, thread, pane string, nativeOnly boo
 			}
 		}
 	}
-	return sp.ingestLocked("router", thread, routerName, text, "", to, "").ID, nil
+	if policy != nil && sp.followupBusyLocked(wk) {
+		if failBusy {
+			return "", fmt.Errorf("worker %s is busy", to)
+		}
+		if policy.mode == "warn" {
+			policy.warning = "worker busy, follow-up queued. Check collie queue list --target " + to
+		}
+	}
+	t := sp.ingestLocked("router", thread, routerName, text, "", to, "")
+	t.Revocable = policy != nil && !answered && pane == "" && structuredDriver(wk.Driver) && t.Status == "queued"
+	return t.ID, nil
 }
 
 func (s *Server) superSend(w http.ResponseWriter, r *http.Request) {
@@ -1476,13 +1495,28 @@ func (w *statusCaptureWriter) WriteHeader(code int) {
 
 func (s *Server) superShow(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if raw := r.URL.Query().Get("context"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 10 {
+			writeJSON(w, 400, map[string]string{"error": "context must be 1..10"})
+			return
+		}
+		out, err := s.sup.chatContext(r.Context(), id, n)
+		if err != nil {
+			writeJSON(w, 404, map[string]string{"error": err.Error()})
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		io.WriteString(w, out)
+		return
+	}
 	if !strings.HasPrefix(id, "t") {
 		s.sup.noteRouterStep("正在读取 " + s.sup.friendlyTargetName(id) + " 的最新内容…")
 	}
 	if wk, ok := s.engineWorker(id); ok {
 		id = wk.Name
 	}
-	if out, ok := s.sup.Show(id); ok {
+	if out, ok := s.sup.showWorkerOrEvent(id, r.URL.Query().Get("fold") == "1"); ok {
 		if strings.HasPrefix(out, "thread ") {
 			if older := threadHistory(s.sup.readDB(), id, 1<<62, 40); len(older) > 15 {
 				out += fmt.Sprintf("  … %d older triggers in history (SQLite)\n", len(older)-15)
@@ -1571,6 +1605,7 @@ const (
 
 // Keep queue diagnostics separate from message bodies, keys and thread data.
 type queuedTrigger struct {
+	Overdue     bool      `json:"overdue,omitempty"`
 	ID          string    `json:"id"`
 	At          time.Time `json:"at"`
 	WaitSeconds int64     `json:"wait_seconds"`
@@ -1620,7 +1655,8 @@ func (s *Server) superQueuedTriggers(w http.ResponseWriter, q url.Values) {
 			continue
 		}
 		items = append(items, queuedTrigger{
-			ID: t.ID, At: t.At, WaitSeconds: max(0, int64(now.Sub(t.At)/time.Second)),
+			Overdue: t.Revocable && now.Sub(t.At) >= 45*time.Second,
+			ID:      t.ID, At: t.At, WaitSeconds: max(0, int64(now.Sub(t.At)/time.Second)),
 			Targets: slices.Clone(targets), Status: t.Status,
 		})
 	}

@@ -225,9 +225,13 @@ func (sp *Super) inlineMemory(m publicMemoryStats, messages string) string {
 			missing.WriteString("Task summaries omitted: check memory/tasks/*.md on demand.\n")
 		}
 	}
-	const header = "## memory/messages.md\n"
+	header := "## memory/messages.md\n"
 	messages = cleanInline(messages)
 	tail := messageTail(messages, min(inlineMessagesLimit, remaining()-len(header)-1))
+	const history = "## Recent chat (quoted history only, collie show -C 2 ID for context)\n"
+	if recent := sp.rotationHistory(min(inlineMessagesLimit, remaining()-len(history)-1)); recent != "" {
+		header, messages, tail = history, recent, recent
+	}
 	if tail != "" {
 		b.WriteString(header + tail + "\n")
 	}

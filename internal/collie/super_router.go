@@ -37,10 +37,10 @@ func (sp *Super) routerLaunchCooldownLocked() time.Duration {
 }
 
 func (sp *Super) ensureRouter(ctx context.Context) {
-	sp.ensureRouterAfter(ctx, nil, false)
+	sp.ensureRouterAfter(ctx, nil, nil)
 }
 
-func (sp *Super) ensureRouterAfter(ctx context.Context, ticket *handoffRecord, silent bool) {
+func (sp *Super) ensureRouterAfter(ctx context.Context, ticket *handoffRecord, rotation *handover) {
 	if sp.s == nil {
 		return
 	}
@@ -112,9 +112,10 @@ func (sp *Super) ensureRouterAfter(ctx context.Context, ticket *handoffRecord, s
 		sp.routerFresh = !resumed
 		if !resumed && sp.routerEngine != nil {
 			sp.routerEngine.handoff = ticket
+			sp.routerEngine.rotated = rotation != nil
 		}
 		sp.routerActiveMachine = machineID
-		if silent && !resumed {
+		if rotation != nil && rotation.silent && !resumed {
 			return
 		}
 		where := kind
@@ -171,7 +172,7 @@ func (sp *Super) restartAfterHandover(ctx context.Context, h *handover, ticket *
 	sp.routerRetries = 0
 	sp.cancelRouterRetryLocked()
 	sp.mu.Unlock()
-	sp.ensureRouterAfter(ctx, ticket, h != nil && h.silent)
+	sp.ensureRouterAfter(ctx, ticket, h)
 	return nil
 }
 

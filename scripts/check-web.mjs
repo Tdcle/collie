@@ -434,6 +434,27 @@ if (!auth.getEl("#v-file") || !auth.getEl("#fv-wide") || !auth.getEl("#super-jum
 }
 const cssFiles = fs.readdirSync("web/css").filter((f) => f.endsWith(".css")).sort();
 const cssText = cssFiles.map((f) => fs.readFileSync("web/css/" + f, "utf8")).join("");
+// The CSS only applies if fenced examples leave a real closing details tag.
+{
+  const ticks = "\x60".repeat(3);
+  const { mdRender } = auth.fixture;
+  const fold = (...lines) => ["<details>", "<summary>Example</summary>", ...lines, "</details>", "", "Outside"].join("\n");
+  for (const mark of [ticks, "~~~"]) {
+    for (const [outer, inner] of [[mark, mark], [mark, mark + mark[0]], [mark + mark[0], mark]]) {
+      const src = fold(outer + "markdown", inner + "js", "let a = 1", inner, "Tail", outer);
+      for (const streaming of [false, true]) {
+        const html = mdRender(src, streaming);
+        assert.match(html, /<details class="md-fold"><summary>Example<\/summary>[\s\S]*Tail[\s\S]*<\/code>[\s\S]*<\/details>[\s\S]*<p>Outside<\/p>/);
+        assert.equal((html.match(/class="codeblock/g) || []).length, 1);
+      }
+    }
+  }
+  const partial = fold(ticks + "md", ticks + "js", "partial", ticks);
+  assert.match(mdRender(partial), /<\/details>[\s\S]*<p>Outside<\/p>/);
+  assert.match(mdRender(partial, true), /&lt;\/details&gt;/);
+  assert.match(mdRender(fold("Text", ticks)), /<details class="md-fold">/);
+  assert.match(mdRender([ticks + "js", ticks + "text", ticks, "Outside"].join("\n")), /<p>Outside<\/p>/);
+}
 if (!/details\.md-fold:not\(\[open\]\)\s*>\s*:not\(summary\)\s*\{\s*display:\s*none;\s*\}/.test(cssText) ||
     !/details\.md-fold:not\(\[open\]\)::details-content\s*\{\s*display:\s*none;\s*block-size:\s*0;\s*overflow:\s*clip;\s*\}/.test(cssText)) {
   throw new Error("Closed Markdown folds must hide children and collapse the details content box");

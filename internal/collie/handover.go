@@ -73,6 +73,12 @@ func (sp *Super) canStartHandoverLocked(h *handover) bool {
 	if h.hard {
 		return true
 	}
+	// superSay holds chatMu across its unlocked SQLite commit. Never wait
+	// for it under sp.mu, and never start a soft rotation in that gap.
+	if !sp.chatMu.TryLock() {
+		return false
+	}
+	sp.chatMu.Unlock()
 	if h.silent && (re.idleSince.IsZero() || sp.now().Sub(re.idleSince) < h.minIdle) {
 		return false
 	}

@@ -268,6 +268,11 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 				if cur.FirstTurn == "queued" && t.Key != "brief/"+w.AttemptID {
 					continue
 				}
+				// Claim before releasing mu for task binding and the native RPC.
+				if t.Revocable {
+					t.Revocable = false
+					sp.markTriggerDirtyLocked(t.ID)
+				}
 				candidate = t
 				curSnap = *cur
 				break

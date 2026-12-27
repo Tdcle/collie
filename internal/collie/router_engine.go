@@ -61,6 +61,7 @@ type routerEngineState struct {
 	MissedPolls     int
 	Sending         bool
 	TurnSeq         uint64
+	rotated         bool
 	idleSince       time.Time
 	handoff         *handoffRecord
 }

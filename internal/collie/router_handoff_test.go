@@ -58,7 +58,7 @@ func TestNativeHandoffTurnOne(t *testing.T) {
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
-			if !sp.routerFresh || sp.routerEngine == nil || sp.routerEngine.handoff == nil {
+			if !sp.routerFresh || sp.routerEngine == nil || !sp.routerEngine.rotated || sp.routerEngine.handoff == nil {
 				t.Fatalf("no fresh handoff: %+v", sp.routerEngine)
 			}
 			if err := sp.sendRouterEngine(ctx, sp.sessionStart("recent"), []*Trigger{{Source: "chat"}}, false); err != nil {

@@ -34,10 +34,10 @@
 | 提交 | 源码取舍 |
 | :--- | :--- |
 | `36e70533`、`b3e07ef5`、`53449cf8` | **P1 局部采纳**。原生会话交接只接受本轮终态，沿用串行关闭再启动。去除 herdr、重叠工作区与改名、话题路由、Claude 环境和冷缓存策略。 |
-| `a58deb81`、`72ddcd25`、`518efc11` | **P1 局部采纳**。三节增量，Codex app-server 与 agy ACP 直接复用已有 TurnCompleted 终态及 FinalText。拒绝工具轮、故障、取消、未确认、异常草稿和中英文占位回复。保留现有 messages 内联与 Dream 剥离，未搬运单独的 ACP bridge、脚本测试、show --context 或话题锚点。 |
+| `a58deb81`、`72ddcd25`、`518efc11` | **P1 局部采纳**。三节增量，Codex app-server 与 agy ACP 直接复用已有 TurnCompleted 终态及 FinalText。拒绝工具轮、故障、取消、未确认、异常草稿和中英文占位回复。保留现有 messages 内联与 Dream 剥离；`show --context`（`-C 1..10`）已于后续演进链收尾回采，未搬运单独的 ACP bridge、脚本测试或话题锚点。 |
 | `efa94d29`、`2c4ea8d5` | **P1 采纳**。按整条及缩进行裁剪，含说明不超过 4 KiB，顺序使用收尾修订。 |
 | `62309fe2`、`2cfe305e` | **P1 采纳**。无需工具写盘。Hub 的 `router_handoff` 槽记录前值 SHA-256（PreHandoffHash）、随机 ID、机器、引擎、原生会话、句柄、代际和时间。终态核对 turn 后按原始标记条件更新。仅本次新建的同机同引擎异会话持有消费凭据，2 小时过期，首轮发送前条件删除。Hub 重启清除遗留槽，不读磁盘草稿。保留记忆历史、12 KiB 常驻、默认 60% 或 272K 软顶、78% 或自动压缩安全线。空队列连续静默 5 分钟，达到实际硬线的 85% 后缩为 2 分钟。人工入队重置静默，在 sp.mu 内复查并占用发送位。后台待派仍按原软线先交接，硬线可先于人工。 |
-| `e1b546eb` | **P1 采纳**。关闭的 details.md-fold 隐藏 summary 外子项，伪元素隐藏、归零并裁剪，check-web 覆盖两条规则。 |
+| `e1b546eb` | **P1 采纳**。关闭的 details.md-fold 隐藏 summary 外子项，伪元素隐藏、归零并裁剪，check-web 覆盖两条规则；后续收尾补齐 `<details>` 内嵌 Markdown 代码块围栏解析（`fenceEnd`/`extractCodeBlocks`）防闭合标签被吞。 |
 | `d8525770`、`5781610b` | **P2 局部采纳**。show 提示 send、resume 或新开。`spawn --resume NAME --or-send` 仅接受具名原生工人、任务文本和可选 thread。在线复用队列并刷盘，结束走原 resume，代际变化拒绝误投，外部会话与额外派发参数不混用。无 hibernating。 |
 | `7dca7f4a`、`7b1de795`、`936e7ff6` | **P1 / P2 局部采纳**。TestMain 清洗宿主 COLLIE_*，仅保留 COLLIE_TEST_ENGINE_HELPER 和 COLLIE_TEST_ENGINE_DIR，其他夹具使用独立测试键。临时空 HOME 创建失败即停止。`list --limit N` 对筛选后的工人按创建时间取最近 N 个，保留待验收信息，`timer show ID` 从只读列表精确取完整记录，含停用项。跳过 approval_token 双轨、其测试以及屏幕 waiting 防抖。 |
 | `81ce0cc9`、`98d8724a`、`ccd07c5a` | 保留自研 list 过滤与 show 全文。原生驱动按结构化终态、回执和任务代际结算，无上游 pane 误报、配额菜单识别和自动按键路径。跳过 Claude auto-memory 和工作区环境。 |
@@ -70,6 +70,17 @@
 | `04bf653f` | `e9459376` | 跳过 Today 摘要操作位置调整。 |
 | `c2a20266` | `8e43f710` | **P1 局部采纳**。短提示词限定只输出增量，三节先各保留一条，再按 Decided、Open、Active 补足。复用本地原生驱动测试，无外置消融工具。 |
 | `251bdc57` | — | 版本说明，仅作为巡检基线，未给自研分支打发布标签。 |
+
+#### 演进链历史暂缓项回采（2026-12-27 收尾）
+
+在 `37aae707` 基础上联动回采此前跨版本暂缓且与自研纯原生架构契合的 4 项收尾改动：
+
+| 回采能力 | 对应历史暂缓项 | 采纳方式 | 自研适配 |
+| :--- | :--- | :---: | :--- |
+| **交接首轮近期对话与聊天事务静默重置** | `v0.4.16` 会话启动窗口（`0f2973c9`） | 局部采纳 | 仅自动轮换新会话（`re.rotated`）借用既有 4 KiB `messages` 槽位内联近期人机对话（最多 10 条/5 轮人类，排除未投递队列与临时消息，不落盘且可被 Dream 剥离）；`commitChatLocked` 同步重置真实 `routerEngine.idleSince`，`canStartHandoverLocked` 以 `chatMu.TryLock()` 避免在聊天提交空窗启动软交接。 |
+| **批量 `show` + 任务摘要 + 按消息查上下文** | `v0.4.16` 批量 CLI、`v0.5.1` `show --context` | 已采纳 | 新增 `collie show [-C 1..10\|--full] ID...`（并发度 4、按序输出）；默认传 `?fold=1` 折叠 >1 KiB 原始任务文本，`--full` 展开；`-C`/`--context` 支持按 `eID`/`tID` 跨内存与只读库查询主聊天前后窗口（24 KiB 上限，排除事件/临时/其他线程）。 |
+| **原生续发队列策略与撤回** | PR #44（`c3ecbbf2`）与 `v0.4.15` 忙碌发送策略、队列取消与超时提醒 | 已采纳 | `collie send --if-busy warn\|fail\|queue`（`OPTIONS /api/super/send` 协商 `X-Collie-If-Busy: 1`）、`spawn --resume NAME --or-send` 默认 `warn`；`GET /api/super/triggers?queued=1` 对等待 ≥45s 的可撤回原生续发标 `overdue: true`；`POST /api/super/queue/cancel/{id}` 与 `collie queue cancel tID` 仅撤未认领可撤回续发（查 `tasks`/`engine_deliveries` 防重启旧快照误撤，并纳入活动主脑 `router/cli/` 权限）。 |
+| **`<details>` 嵌套代码块围栏解析修复** | `v0.5.1` `e1b546eb` 折叠加固延续 | 已采纳 | `web/js/05-agent-conversation-files.js` 抽取 `fenceEnd`/`extractCodeBlocks` 支持 Markdown 块内嵌套 ```` ``` ````/`~~~`、区分流式与非流式未闭合回退并跳过 `</details>` 前孤立围栏，`scripts/check-web.mjs` 补齐回归用例。 |
 
 ### 2026-12-26 精选采纳（上游 `v0.5.0`，`37cafbee..6899fef1`）
 
@@ -122,7 +133,7 @@
 | Dream 输入 | `00746f75` 的 `dream.go` 部分 | 人机对话 1,600 条，事件折叠后 300 条，保留错误和原顺序。锁内取内存快照，锁外从只读池补齐 600 条工作集以前的记录。会话日志默认 240 KiB，窗口达到 350K、500K、900K 时分别为 384、576、640 KiB。保留 `stripInlineMemory` 和独立的记忆审计预算。 |
 | 图片与共享 SSE | `f0170723` 的 `files.go` 部分，`f19dc136`、`a0b9376e`、`0ac41cee` 共享流部分 | `/api/file?as=image` 在鉴权、路径与版本校验后对响应字节计算强 ETag，支持私有缓存 300 秒及 304。沿用版本化原图和前端缩略图缓存。仅同源 `/api/events?workers=index` 经 BroadcastChannel 共享，优先 Web Locks，局域网 HTTP 用租约选主，能力不足回退原生连接。换主或漏帧用 REST 补齐。选主心跳不刷新 35 秒假在线计时，重连由主标签合并执行。 |
 
-**补记局部采纳**　自研 `9909154e` 已落地 `v0.4.16` 的会话启动内联思路（`0f2973c9` 局部）。主脑新会话首轮内联公共记忆，单文件 8 KiB、合计 16 KiB，消息 4 KiB、动态任务索引 3 KiB。常驻公共预算 12 KiB，Dream 单任务 4 KiB、单笔记 16 KiB。未采用上游 20/40 KiB 放宽和冷切换尾窗。
+**补记局部采纳**　自研 `9909154e` 已落地 `v0.4.16` 的会话启动内联思路（`0f2973c9` 局部）。主脑新会话首轮内联公共记忆，单文件 8 KiB、合计 16 KiB，消息 4 KiB、动态任务索引 3 KiB。常驻公共预算 12 KiB，Dream 单任务 4 KiB、单笔记 16 KiB。未采用上游 20/40 KiB 放宽；自动轮换首轮近期对话尾窗已于 2026-12-27 收尾局部采纳（复用 4 KiB `messages` 槽位，不扩总预算）。
 
 **其余跳过**　不引入 `--oneshot`、Pi、ACP 桥接探测、自愈与远程插件、herdr、网页终端、Pals、自动配额降级、按负载自动选机、计时器更新及 Router 提示词实验。跳过上游抽屉、Notebook、执行时间线、话题与审批体系、样式动效、额度与历史列表改造、前端拆包、`ended_worker_index`、广播增量协议、自动刷新页面和演示站变更。保持单包、全量快照、手动选机与模型，无新增依赖或数据库迁移。
 
@@ -137,7 +148,7 @@
 | P1 | `73d5def4` | `/api/super` 复用 2 秒内广播快照，状态变化失效，完整视图与 `workers=index` 独立校验 ETag、返回 304。 |
 | P1 | `36d9a05a` | 原生引擎启动区分限流与额度耗尽。看门狗跟踪并行工具和近期原生进度，主脑节点与模型仍由用户手动选择。已移植主聊天出站图片块与大小限制，agy 按 ACP 图片能力发送，Codex 用 `localImage`。未移植入站图片落盘。 |
 
-P2 暂缓审批租约与批量 CLI、会话启动窗口及计时器预筛。跳过终端识别与跳转、Worker Drawer、话题增量协议、前端拆包和样式、飞书入站、插件、自动降级及放宽上下文与交付限制。
+P2 暂缓审批租约与计时器预筛；**批量 CLI**（`collie show ID...`）与**会话启动窗口**（自动轮换首轮近期对话）已于 2026-12-27 收尾采纳/局部采纳。跳过终端识别与跳转、Worker Drawer、话题增量协议、前端拆包和样式、飞书入站、插件、自动降级及放宽上下文与交付限制。
 
 ### 2026-12-20 精选采纳（上游 `v0.4.15`，`c3ecbbf2...c77a7ea3`）
 
@@ -149,13 +160,13 @@ P2 暂缓审批租约与批量 CLI、会话启动窗口及计时器预筛。跳�
 | Antigravity 后台探测 | `d1d0ff2d` | 额度（含旧版 `/usage`）和模型探测预检凭据，仅对子进程禁用浏览器与自动更新，遇登录提示立即取消。鉴权失败共享 30 分钟退避，超时按命令退避，凭据变化立即失效。保留正常 ACP 与手动登录。 |
 | CLI 入口 | `e60c5cec` | 未知非参数子命令写入 stderr 并退出 1，避免误启 Hub。保留无参、`serve`、`node`、`daemon`、已注册命令和参数入口。 |
 
-- **P2 暂缓**：远端状态超时隔离、`/api/super` 304 快速路径、SSE 精简与额度按需加载，以及忙碌发送策略、队列取消和超时提醒，留待独立评估。
+- **P2 暂缓**：远端状态超时隔离、`/api/super` 304 快速路径（已于 `v0.4.16` `73d5def4` 采纳）、SSE 精简与额度按需加载；**忙碌发送策略、队列取消和超时提醒**已于 2026-12-27 收尾采纳（纯原生续发路径）。
 - **已覆盖**：待投递队列只读分页、夜间 Dream 日志校验及有限补跑、Codex 额度探测启动 app-server 时禁用更新检查。
 - **跳过**：自动配额降级与冷切换、Pals、话题抽屉、重型前端交互及上游演示站改动。无数据库迁移。
 
 ### 2026-12-18 精选采纳（上游 PR #44，截止 `c3ecbbf2`）
 
-从 [PR #44 的提交 `c3ecbbf2`](https://github.com/lihuanyu0w0/collie/commit/c3ecbbf2d4309fa4a4744197f7920f3a47c4fc0d) 仅采纳**待投递队列查询**（本地提交 `44e425a0`）。忙碌感知发送、队列被动超时检测和 `queue cancel` 三项暂缓。
+从 [PR #44 的提交 `c3ecbbf2`](https://github.com/lihuanyu0w0/collie/commit/c3ecbbf2d4309fa4a4744197f7920f3a47c4fc0d) 先行采纳**待投递队列查询**（本地提交 `44e425a0`）；**忙碌感知发送（`--if-busy`）、队列被动超时检测（`overdue`）与 `queue cancel` 三项已于 2026-12-27 演进链收尾按纯原生路径全部采纳**。
 
 - `GET /api/super/triggers?queued=1` 和 `collie queue list` 只读现有触发器队列，包含最近 120 条以外仍待投递的记录。默认收件箱接口保持原样，前端和数据库结构不变。
 - 按触发器数字 ID 降序返回，默认每页 50 条，`limit` 可取 1–240。用 `target` 精确匹配目标，尚未指定目标的记录按现有队列计数规则归入 `collie`。有下一页时，将 `next_before` 作为下一次的 `before`，例如 `collie queue list --target collie --limit 20 --before t123`。

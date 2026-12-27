@@ -10,6 +10,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 )
 
 type chatRequest struct {
@@ -169,6 +170,11 @@ func (sp *Super) commitChatLocked(b chatRequest, re *Quote, text string, project
 		ei--
 	}
 	st.Entries = slices.Insert(st.Entries, ei, e)
+	// The detached draft has no engine. Reset the live idle clock when
+	// this human message becomes visible, even if it is drained immediately.
+	if sp.routerEngine != nil {
+		sp.routerEngine.idleSince = time.Time{}
+	}
 	sp.publishTriggerLocked(t, before)
 	if rev != sp.snapshotRev.Load() || st.Seq != draft.st.Seq {
 		// The live projection may have advanced during the transaction.

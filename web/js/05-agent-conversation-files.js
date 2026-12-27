@@ -2114,13 +2114,11 @@
       const fm = line.match(/^( {0,3})(\x60{3,}|~{3,})(.*)$/);
       if (fm && !(fm[2][0] === "\x60" && fm[3].includes("\x60"))) {
         const fenceIndent = fm[1].length;
-        const fenceCh = fm[2][0];
-        const fenceLen = fm[2].length;
         const fenceTag = String(fm[3] || "").trim().split(/[\s:{}]/)[0].toLowerCase().replace(/^language-/, "");
-        const closeRe = new RegExp(`^ {0,3}${fenceCh}{${fenceLen},}[ \\t]*$`);
+        const end = fenceEnd(lines, i, fm);
         const bodyLines = [];
         let j = i + 1;
-        while (j < lines.length && !closeRe.test(lines[j])) {
+        while (j < end) {
           let cl = lines[j];
           if (fenceIndent > 0) {
             let strip = 0;
@@ -2529,12 +2527,52 @@
     }
   }, true);
 
+  // Match a closing line, not an inline run of ticks. Markdown examples
+  // may themselves contain typed fences. Code in other languages is opaque.
+  function fenceEnd(lines, start, open, streaming = false) {
+    const markdown = info => /^(?:language-)?(?:md|mdx|markdown)(?:[\s{:]|$)/i.test(info.trim());
+    const mark = open[2][0], width = open[2].length;
+    const stack = [{ width, md: markdown(open[3]) }];
+    let fallback = -1;
+    for (let j = start + 1; j < lines.length; j++) {
+      const m = lines[j].match(/^( {0,3})(\x60{3,}|~{3,})(.*)$/);
+      if (!m || m[2][0] !== mark || m[2].length < width) continue;
+      const top = stack[stack.length - 1];
+      if (!m[3].trim()) {
+        if (stack.length === 1) return j;
+        if (fallback < 0) fallback = j;
+        if (m[2].length >= top.width) stack.pop();
+      } else if (top.md && m[2].length >= top.width && !(mark === "\x60" && m[3].includes(mark))) {
+        stack.push({ width: m[2].length, md: markdown(m[3]) });
+      }
+    }
+    // A partial stream can still close its outer fence later.
+    return !streaming && fallback >= 0 ? fallback : lines.length;
+  }
+
+  function extractCodeBlocks(text, streaming, render) {
+    if (!text.includes("\x60\x60\x60") && !text.includes("~~~")) return text;
+    const lines = text.split("\n"), out = [];
+    for (let i = 0; i < lines.length; i++) {
+      const open = lines[i].match(/^( {0,3})(\x60{3,}|~{3,})(.*)$/);
+      if (!open || (open[2][0] === "\x60" && open[3].includes("\x60")) ||
+          (!streaming && !open[3].trim() && /^\s*<\/details>\s*$/i.test(lines[i + 1] || ""))) {
+        out.push(lines[i]);
+        continue;
+      }
+      const end = fenceEnd(lines, i, open, streaming);
+      out.push(render(open[3], lines.slice(i + 1, end).join("\n")));
+      i = end;
+    }
+    return out.join("\n");
+  }
+
   const mdCache = new Map();
   const mdBudget = 4 << 20;
   let mdBytes = 0;
   function md(src, streaming = false) {
     const key = String(src || "");
-    if (streaming) return mdRender(key);
+    if (streaming) return mdRender(key, true);
     const hit = mdCache.get(key);
     if (hit) return hit.out;
     const out = mdRender(key);
@@ -2551,7 +2589,7 @@
     }
     return out;
   }
-  function mdRender(src) {
+  function mdRender(src, streaming = false) {
     const blocks = [];
     const inlineMath = [];
     const URL_RE = /(?<![="'>\w\/])https?:\/\/[^\s<>"，。；：、！？）」』】（「『【]+/g;
@@ -2650,8 +2688,8 @@
         .replace(/\u0001(\d+)\u0001/g, (_, i) => spans[+i]);
     };
 
-    let text = String(src || "").replace(/\r\n?/g, "\n").replace(/[\u0000\u0001\u0003\u0004]/g, "").replace(/```([^\n`]*)\n([\s\S]*?)(```|$)/g, (_, lang, code) => {
-      const raw = code.replace(/\n$/, "");
+    const source = String(src || "").replace(/\r\n?/g, "\n").replace(/[\u0000\u0001\u0003\u0004]/g, "");
+    let text = extractCodeBlocks(source, streaming, (lang, raw) => {
       const tag = (lang || "").trim().split(/[\s{:]/)[0];
       const fenceTag = tag.toLowerCase().replace(/^language-/, "");
       if (fenceTag === "metrics" && raw.trim()) {

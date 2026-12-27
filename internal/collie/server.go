@@ -198,6 +198,8 @@ func ownerIdentity(master bool, d *Device) bool {
 // route requires an owner until its node-facing use is explicitly defined.
 func (s *Server) machineAllowed(r *http.Request, d *Device) bool {
 	switch r.Pattern {
+	case "GET /api/super/triggers":
+		return r.URL.Query().Get("queued") == "1" && s.activeRouterGrant(d.ID, "router/cli/", r.Header.Get("X-Collie-Router-CLI"))
 	case "POST /api/super/report", "GET /api/super/eval", "GET /api/super/list",
 		"GET /api/super/ledger/events", "POST /api/super/ledger/rework",
 		"GET /api/super/project-memory/search", "GET /api/super/project-memory/show", "GET /api/super/project-memory/proposals":
@@ -212,7 +214,7 @@ func (s *Server) machineAllowed(r *http.Request, d *Device) bool {
 		}
 	case "GET /api/super/ledger/pending", "POST /api/super/ledger/accept-stale", "POST /api/super/spawn", "POST /api/super/reply", "POST /api/super/send", "OPTIONS /api/super/send",
 		"PUT /api/super/sends/{id}", "GET /api/super/sends/{id}", "POST /api/super/subscribe",
-		"POST /api/super/stop", "POST /api/super/answer", "GET /api/super/show/{id}",
+		"POST /api/super/queue/cancel/{id}", "POST /api/super/stop", "POST /api/super/answer", "GET /api/super/show/{id}",
 		"GET /api/super/timers", "POST /api/super/timers", "POST /api/super/timers/{id}/delete", "POST /api/super/exec":
 		return s.activeRouterGrant(d.ID, "router/cli/", r.Header.Get("X-Collie-Router-CLI"))
 	}
