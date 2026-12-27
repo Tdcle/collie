@@ -103,7 +103,7 @@ type Super struct {
 	routerTurnStartedAt int64                // unix ms when the active Router turn started
 	routerDelivering []*Trigger // visible during the Router prompt RPC
 	lastRouter    []*Trigger           // triggers delivered in the latest Router batch (re-queued if Router exits before replying)
-	handover      *handover            // set while the router writes its memory before a fresh session
+	handover      *handover            // reserved native handover turn
 	dream         *dreamRun            // set while Collie sleeps and a dream session tidies its memory
 	dreamFailSlot time.Time            // scheduled dream slot of the latest failed nightly attempt
 	dreamFailAt   time.Time            // when the latest dream attempt failed
@@ -176,6 +176,11 @@ func newSuper(s *Server, dir string) (*Super, error) {
 	}
 	sp.db = db
 	sp.roDB = roDB
+	// A restarted Hub cannot prove ownership of the old native turn or its successor.
+	if _, err = db.Exec("DELETE FROM kv WHERE k=?", handoffKey); err != nil {
+		_ = sp.closeDB()
+		return nil, err
+	}
 	sp.ledger = NewTaskLedger(db)
 	sp.ledger.SetReadDB(roDB)
 	if err := sp.rebuildProjectMemoryProjections(); err != nil {
@@ -535,6 +540,9 @@ func (sp *Super) addEntryFullLocked(role, thread, text, ref, tone string, re *Qu
 	if len(opts) > 0 {
 		check = false
 	}
+	if role == "user" && sp.routerEngine != nil {
+		sp.routerEngine.idleSince = time.Time{}
+	}
 	e := &Entry{ID: sp.st.nextID("e"), Role: role, Thread: thread, Text: text, At: time.Now(), Ref: ref, Tone: tone, Re: re, Options: opts, Check: check}
 	if normalizeThreadID(thread) == mainThread {
 		if worker := sp.st.Workers[notebookEntryWorker(e)]; worker != nil {
@@ -662,6 +670,9 @@ func (sp *Super) ingestLocked(source, thread, from, text, key, target, ref strin
 	}
 	if thread == "" {
 		thread = mainThread
+	}
+	if source == "chat" && sp.routerEngine != nil {
+		sp.routerEngine.idleSince = time.Time{}
 	}
 	pol := sp.st.policyFor(source)
 	action := pol.Action
@@ -1077,7 +1088,7 @@ func (sp *Super) tick(parent context.Context) {
 	if a, ok := live[routerName]; ok && (a.Status == "done" || a.Status == "idle") {
 		sp.routerSettled(ctx, a.Pane)
 		if !routerLaunching && !sp.handingOver() && !sp.dreaming() && len(deliveries[routerName]) > 0 {
-			sp.checkHandover(ctx, live, routerHasHuman)
+			sp.checkHandoverBeforeDelivery(ctx, live, routerHasHuman, true)
 			checkedHandover = true
 		}
 	}
@@ -1797,7 +1808,15 @@ func (sp *Super) Show(id string) (string, bool) {
 	sp.mu.Unlock()
 
 	fmt.Fprintf(&b, "worker %s (%s)\nstatus: %s  thread: %s  pane: %s  cwd: %s\ncreated: %s by %s\n", wSnap.Name, wSnap.Kind, wSnap.Status, wSnap.Thread, wSnap.PaneID, wSnap.Cwd, wSnap.CreatedAt.Format("01-02 15:04"), wSnap.CreatedBy)
-	if wSnap.AttemptID != "" && sp.ledger != nil {
+	switch {
+ case wSnap.Ended && wSnap.Session!="":
+  fmt.Fprintf(&b,"follow-up: collie spawn --resume %s <text>\n",wSnap.Name)
+ case !wSnap.Ended && !wSnap.Stopped && !wSnap.historicalPTY:
+  fmt.Fprintf(&b,"follow-up: collie send %s <text>\n",wSnap.Name)
+ default:
+  b.WriteString("follow-up: no reusable session; spawn a fresh worker\n")
+ }
+ if wSnap.AttemptID != "" && sp.ledger != nil {
 		if a, aerr := sp.ledger.GetAttempt(wSnap.AttemptID); aerr == nil {
 			if ga := sp.inspectAttemptGitAnchor(context.Background(), a); ga != nil {
 				var parts []string

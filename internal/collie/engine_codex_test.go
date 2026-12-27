@@ -20,20 +20,12 @@ import (
 
 const mockEngineEnv = "COLLIE_TEST_ENGINE_HELPER"
 
-func TestMain(m *testing.M) {
-	if mode := os.Getenv(mockEngineEnv); mode != "" {
-		if err := mockEngine(mode); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(2)
-		}
-		os.Exit(0)
-	}
-	os.Exit(m.Run())
-}
-
 func mockEngine(mode string) error {
 	switch mode {
 	case "cli-main":
+		if err := os.Setenv("COLLIE_HOME", os.Getenv("COLLIE_TEST_ENGINE_DIR")); err != nil {
+			return err
+		}
 		Main("test-version")
 		return nil
 	case "agy-probe":

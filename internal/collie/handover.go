@@ -2,7 +2,6 @@ package collie
 
 import (
 	"context"
-	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -12,8 +11,7 @@ import (
 )
 
 // Collie's own session grows with every event it handles. Before it fills up,
-// Collie hands over: it writes what matters into memory/, then the hub
-// starts it again in a fresh session that begins by reading it. The
+// the Hub carries one native final reply into the next fresh session. The
 // old session stays readable under "最近结束".
 
 // Maintenance thresholds are independent of prompt transport limits.
@@ -25,14 +23,65 @@ const (
 )
 
 type handover struct {
-	at       time.Time
-	kind     string
-	machine  string
-	session  string
-	pct      int
-	worked   bool // the router picked up the flush prompt
-	hard     bool // triggered by the 78% hard watermark ahead of queued events
-	memMtime time.Time
+	at                         time.Time
+	kind                       string
+	machine                    string
+	session                    string
+	pct                        int
+	worked                     bool
+	marker                     handoffRecord
+	silent, completed, invalid bool
+	minIdle                    time.Duration
+	turn, reply                string
+	hard                       bool // triggered by the 78% hard watermark ahead of queued events
+	memMtime                   time.Time
+}
+
+// A native terminal event is the transcript boundary on both drivers.
+func (h *handover) observe(ev EngineEvent, interrupted bool) {
+	if _, fault := ev.(*Fault); fault {
+		h.invalid = true
+		return
+	}
+	head := ev.Header()
+	if head.TurnID == "" || head.TurnID != h.turn {
+		return
+	}
+	if head.SessionRef != h.marker.Source || interrupted || h.completed {
+		h.invalid = true
+		return
+	}
+	switch v := ev.(type) {
+	case *ToolActivity, *InputRequest:
+		h.invalid = true
+	case *TurnCompleted:
+		h.completed = true
+		if v.Status != "completed" || len(v.Error) > 0 && string(v.Error) != "null" {
+			h.invalid = true
+			return
+		}
+		h.reply = v.FinalText
+	}
+}
+
+func (sp *Super) canStartHandoverLocked(h *handover) bool {
+	re := sp.routerEngine
+	if re == nil || !re.liveView().Ready || re.ref() != h.marker.Source || re.Kind != h.kind || re.Machine != h.machine ||
+		sp.routerLaunching || sp.dream != nil || sp.routerRetrying || !sp.routerAskedAt.IsZero() || len(sp.routerDelivering) > 0 {
+		return false
+	}
+	if h.hard {
+		return true
+	}
+	if h.silent && (re.idleSince.IsZero() || sp.now().Sub(re.idleSince) < h.minIdle) {
+		return false
+	}
+	for _, t := range sp.st.Triggers {
+		if t.Status == "queued" && t.Source == "chat" {
+			return false
+		}
+	}
+	return true
 }
 
 func (sp *Super) handingOver() bool {
@@ -206,14 +255,36 @@ func (s *Server) claudeWindow(args []string) int {
 }
 
 func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, humanQueued bool) {
+	sp.checkHandoverBeforeDelivery(ctx, live, humanQueued, false)
+}
+
+func (sp *Super) checkHandoverBeforeDelivery(ctx context.Context, live map[string]liveAgent, humanQueued, queued bool) {
 	a, alive := live[routerName]
 	sp.mu.Lock()
 	h := sp.handover
-	if !alive || sp.dream != nil {
+	re := sp.routerEngine
+	if h != nil && (!alive || re == nil || re.ref() != h.marker.Source || a.Session != h.session) {
+		sp.handover = nil
+		sp.mu.Unlock()
+		sp.discardHandoff(h.marker)
+		return
+	}
+	if !alive || sp.dream != nil || re == nil || a.Session != re.SessionID || engineDriverName(re.Kind) == "" {
+		if re != nil {
+			re.idleSince = time.Time{}
+		}
 		sp.routerUsage = ctxUsage{}
 		sp.mu.Unlock()
 		return
 	}
+	now := sp.now()
+	idle := a.Status == "idle" || a.Status == "done"
+	if !idle || humanQueued || queued || re.Sending || re.ActiveTurnID != "" || !sp.routerAskedAt.IsZero() {
+		re.idleSince = time.Time{}
+	} else if re.idleSince.IsZero() {
+		re.idleSince = now
+	}
+	idleSince, source, u := re.idleSince, re.ref(), re.LastUsage
 	args := sp.routerArgsLocked()
 	maxTokens := resolveRotateMaxTokens(sp.st.Settings.RotateMaxTokens)
 	at := sp.rotateAtLocked()
@@ -225,7 +296,6 @@ func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, h
 		kind = "agy"
 	}
 	localPane, machine := split(a.Pane)
-	u := sp.routerEngineUsage()
 	if u.Used == 0 && u.Window == 0 && (a.Session != "" || kind == "agy") {
 		window := 0
 		if kind == "claude" {
@@ -241,22 +311,24 @@ func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, h
 		}
 	}
 	sp.mu.Lock()
+	if sp.routerEngine != re || re.ref() != source {
+		sp.mu.Unlock()
+		return
+	}
 	sp.routerUsage = u
 	sp.mu.Unlock()
 
-	now := sp.now()
-	idle := a.Status == "idle" || a.Status == "done"
+	now = sp.now()
 	if h != nil {
 		sp.mu.Lock()
 		if a.Status == "working" {
 			h.worked = true
 		}
-		worked := h.worked
-		sp.mu.Unlock()
+		done := h.completed && idle
 		wait := now.Sub(h.at)
-		normalDone := worked && idle && wait > 5*time.Second
-		timedOut := !normalDone && ((!worked && idle && wait > 90*time.Second) || wait > 5*time.Minute)
-		if normalDone || timedOut {
+		timedOut := !done && (idle && wait > 90*time.Second || wait > 5*time.Minute)
+		sp.mu.Unlock()
+		if done || timedOut {
 			sp.finishHandover(ctx, h, timedOut)
 		}
 		return
@@ -269,51 +341,60 @@ func (sp *Super) checkHandover(ctx context.Context, live map[string]liveAgent, h
 	if retrying || (!softDue && !hardDue) || !idle || (!hardDue && humanQueued) || !asked.IsZero() || now.Sub(launched) < 5*time.Minute || a.Session == "" {
 		return
 	}
+	silent := !hardDue && !queued
+	minIdle := 5 * time.Minute
+	// Measure proximity against the actual hard limit (including vendor safety).
+	hardTokens := effectiveRouterRotateTokensWithCap(u, hardRotateAt(at), 0)
+	if int64(u.Used)*100 >= int64(hardTokens)*85 {
+		minIdle = 2 * time.Minute
+	}
+	if silent && (idleSince.IsZero() || now.Sub(idleSince) < minIdle) {
+		return
+	}
 	if err := sp.finishInstructionsGuard(); err != nil {
 		return
 	}
-	sizeDesc := fmt.Sprintf("%d%% full", u.Pct())
-	usageDesc := fmt.Sprintf("%d%%", u.Pct())
-	if u.Window <= 0 {
-		sizeDesc = fmt.Sprintf("at about %dK tokens", (u.Used+500)/1000)
-		usageDesc = fmt.Sprintf("约 %dK tokens", (u.Used+500)/1000)
-	}
-	prompt := fmt.Sprintf(`[collie] Handover. Your context window is %s, so Collie will restart you in a fresh session as soon as you finish this. Nothing from this conversation carries over except memory/ (layout in ROUTER.md), so bring it up to date now:
-- instructions.md: every standing instruction or preference the human gave; merge duplicates.
-- tasks/: one file per piece of open work, saying where it stands and the next step. Move finished ones to tasks/done/.
-- notes/: what you learned that will matter later; keep notes/index.md in step.
-Keep instructions, notes/index.md and the Hub-generated in-memory task summaries under ~%d KiB together. Do not write an index in tasks/ or edit messages.md. The next session receives inline memory.%s
-This turn is for the files alone: edit them, then stop. Your next session handles the human and the workers.`, sizeDesc, upFrontBudget/1024, func() string {
-		if sp.legacyMemory() {
-			return "\n" + migrateNote
-		}
-		return ""
-	}())
-	if err := sp.writeRouterFiles(); err != nil {
-		log.Printf("router files: %v", err)
-	}
 	sp.snapshotMemoryHistory(ctx, "handover: pre")
-	prompt += sp.memoryVolumeHints()
-	if machine != "" {
-		_, _ = sp.pushRouterToNode(ctx, machine)
-	}
-	memBefore := latestMemoryModTime(filepath.Join(sp.routerDir(), "memory"))
-	promptErr := sp.sendRouterEngine(ctx, prompt, nil, false)
-	if promptErr != nil {
-		log.Printf("handover prompt: %v", promptErr)
+	h = &handover{at: now, kind: kind, machine: machine, session: a.Session, pct: u.Pct(), hard: hardDue, silent: silent, minIdle: minIdle,
+		marker:   handoffRecord{ID: uuid4(), Source: source, Machine: machine, Kind: kind, Started: now},
+		memMtime: latestMemoryModTime(sp.memDir())}
+	if err := sp.armHandoff(h); err != nil {
+		log.Printf("handover marker: %v", err)
 		return
 	}
-	sp.mu.Lock()
-	sp.handover = &handover{at: now, kind: kind, machine: machine, session: a.Session, pct: u.Pct(), hard: hardDue, memMtime: memBefore}
-	notice := fmt.Sprintf("Collie 的上下文用了 %s，正在把要记住的事写进记忆，马上换一个新会话", usageDesc)
-	if hardDue && humanQueued {
-		notice = fmt.Sprintf("Collie 的上下文已达 %s（硬水位），先插队把要记住的事写进记忆，马上换一个新会话", usageDesc)
+	if err := sp.sendRouterTurn(ctx, handoffPrompt, nil, false, h); err != nil {
+		sp.mu.Lock()
+		if sp.handover == h {
+			sp.handover = nil
+		}
+		sp.mu.Unlock()
+		sp.discardHandoff(h.marker)
+		if err != errRouterEngineBusy {
+			log.Printf("handover prompt: %v", err)
+		}
+		return
 	}
-	sp.addEntryLocked("event", mainThread, notice, "", "info")
-	sp.mu.Unlock()
+	if !silent {
+		notice := "Collie 正在整理交接要点，马上换一个新会话"
+		if hardDue && humanQueued {
+			notice = "Collie 上下文已达硬水位，先交接，再处理新消息"
+		}
+		sp.mu.Lock()
+		sp.addEntryLocked("event", mainThread, notice, "", "info")
+		sp.mu.Unlock()
+	}
 }
 
 func (sp *Super) finishHandover(ctx context.Context, h *handover, timedOut bool) {
+	sp.mu.Lock()
+	if sp.handover != h {
+		sp.mu.Unlock()
+		return
+	}
+	snapshot := *h
+	sp.mu.Unlock()
+	snapshot.invalid = snapshot.invalid || timedOut
+	ticket := sp.finalizeHandoff(&snapshot)
 	cwd := sp.routerDir()
 	if h.machine != "" && sp.s != nil && sp.s.fleet != nil {
 		_, _ = sp.pullRouterFromNode(ctx, h.machine, "", "", "", 0)
@@ -336,16 +417,20 @@ func (sp *Super) finishHandover(ctx context.Context, h *handover, timedOut bool)
 	if sp.s != nil {
 		sp.s.remember(e)
 	}
-	if err := sp.RestartRouter(ctx); err != nil {
+	if err := sp.restartAfterHandover(ctx, h, ticket); err != nil {
 		log.Printf("handover restart: %v", err)
+		return
 	}
 	sp.mu.Lock()
-	sp.handover = nil
 	sp.routerUsage = ctxUsage{}
 	if unflushedTimeout {
 		sp.addEntryLocked("event", mainThread, "Collie 交接超时且未检测到 memory/ 落盘更新，已强制切换新会话，点此翻看之前的对话核对尾段上下文", "h:"+e.ID, "error")
-	} else {
-		sp.addEntryLocked("event", mainThread, "Collie 换了一个新会话，记忆已交接，点此翻看之前的对话", "h:"+e.ID, "info")
+	} else if !h.silent {
+		notice := "Collie 已切换会话，未采集到交接增量，点此翻看之前的对话"
+		if ticket != nil || memUpdated {
+			notice = "Collie 换了一个新会话，记忆已交接，点此翻看之前的对话"
+		}
+		sp.addEntryLocked("event", mainThread, notice, "h:"+e.ID, "info")
 	}
 	sp.mu.Unlock()
 }

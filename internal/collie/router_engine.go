@@ -61,6 +61,8 @@ type routerEngineState struct {
 	MissedPolls     int
 	Sending         bool
 	TurnSeq         uint64
+	idleSince       time.Time
+	handoff         *handoffRecord
 }
 
 func routerEnginePane(machine, handleID string) string {
@@ -156,12 +158,12 @@ func (sp *Super) routerEngineTargetAvailableLocked() bool {
 	return err == nil
 }
 
-func (sp *Super) loadRouterEngineSessionLocked() routerEngineSession {
+func (sp *Super) loadRouterEngineSession() routerEngineSession {
 	if sp.db == nil {
 		return routerEngineSession{}
 	}
 	var raw string
-	if err := sp.db.QueryRow(`SELECT v FROM kv WHERE k=?`, routerEngineSessionKV).Scan(&raw); err != nil {
+	if err := sp.readDB().QueryRow(`SELECT v FROM kv WHERE k=?`, routerEngineSessionKV).Scan(&raw); err != nil {
 		return routerEngineSession{}
 	}
 	var saved routerEngineSession
@@ -209,10 +211,10 @@ func (sp *Super) openRouterEngine(ctx context.Context, target *Machine, kind, cw
 	sp.routerEngineSeq++
 	epoch := sp.routerEngineSeq
 	handleID := fmt.Sprintf("router-%d-%d", time.Now().UnixNano(), epoch)
-	saved := sp.loadRouterEngineSessionLocked()
 	limits := codexWindowArgs(sp.st.Settings.RouterArgs)
 	sp.mu.Unlock()
 
+	saved := sp.loadRouterEngineSession()
 	resumeThread := ""
 	if saved.SessionID != "" && saved.Machine == machineID && kinds[saved.Kind] == canonical {
 		resumeThread = saved.SessionID
@@ -322,6 +324,10 @@ func (sp *Super) openRouterEngine(ctx context.Context, target *Machine, kind, cw
 // sendRouterEngine submits a prompt turn to the native Router EngineDriver,
 // preserving router wake receipt semantics identical to promptRouter.
 func (sp *Super) sendRouterEngine(ctx context.Context, text string, list []*Trigger, hasWake bool) error {
+	return sp.sendRouterTurn(ctx, text, list, hasWake, nil)
+}
+
+func (sp *Super) sendRouterTurn(ctx context.Context, text string, list []*Trigger, hasWake bool, h *handover) error {
 	sp.mu.Lock()
 	re := sp.routerEngine
 	if re == nil || re.HandleID == "" {
@@ -332,6 +338,18 @@ func (sp *Super) sendRouterEngine(ctx context.Context, text string, list []*Trig
 		sp.mu.Unlock()
 		return errRouterEngineBusy
 	}
+	// The human check and the native send reservation must be atomic.
+	if sp.handover != nil || (h != nil && !sp.canStartHandoverLocked(h)) {
+		sp.mu.Unlock()
+		return errRouterEngineBusy
+	}
+	if h != nil {
+		sp.handover = h
+	}
+	ticket := re.handoff
+	inject := sp.routerFresh && len(list) > 0 && re.TurnSeq == 0
+	re.handoff = nil
+	re.idleSince = time.Time{}
 	re.Sending = true
 	re.TurnSeq++
 	w := re.worker()
@@ -361,6 +379,13 @@ func (sp *Super) sendRouterEngine(ctx context.Context, text string, list []*Trig
 			return fmt.Errorf("arm instructions guard: %w", err)
 		}
 	}
+	if ticket != nil && inject {
+		if delta := sp.takeHandoff(ticket, w); delta != "" {
+			// The delta has its own 4 KiB allowance outside the 16 KiB
+			// public memory block. Dream strips both from the opening turn.
+			text = strings.Replace(text, inlineEnd+"\n", inlineEnd+"\n"+delta+handoffEnd+"\n", 1)
+		}
+	}
 	var turn TurnRef
 	spec := SendSpec{SessionRef: ref, Text: text, ImagePaths: sp.chatImagePaths(ctx, list, w.Machine)}
 	err := sp.s.engineCall(ctx, w, "send", opID, spec, &turn, nil)
@@ -372,6 +397,10 @@ func (sp *Super) sendRouterEngine(ctx context.Context, text string, list []*Trig
 	if err == nil {
 		sp.mu.Lock()
 		if sp.routerEngine != nil && sp.routerEngine.HandleID == re.HandleID && sp.routerEngine.Epoch == re.Epoch {
+			if h != nil && sp.handover == h {
+				h.turn = turn.TurnID
+				h.invalid = h.invalid || turn.SessionRef != h.marker.Source || turn.TurnID == ""
+			}
 			sp.routerEngine.Status = "working"
 			sp.routerEngine.ActiveTurnID = turn.TurnID
 			sp.routerEngine.LastError = ""
@@ -452,8 +481,17 @@ func (sp *Super) interruptRouterEngine(ctx context.Context) error {
 // is true (explicit RestartRouter or context handover), the persisted session
 // ID is also removed so the next open starts fresh.
 func (sp *Super) closeRouterEngine(ctx context.Context, clearSession bool) {
+	sp.closeRouterForHandover(ctx, clearSession, nil)
+}
+
+func (sp *Super) closeRouterForHandover(ctx context.Context, clearSession bool, h *handover) bool {
 	sp.mu.Lock()
 	re := sp.routerEngine
+	if h != nil && (sp.handover != h || re == nil || re.ref() != h.marker.Source) {
+		sp.mu.Unlock()
+		return false
+	}
+	sp.handover = nil
 	sp.routerEngine = nil
 	sp.routerPlan = nil
 	sp.routerTurnStartedAt = 0
@@ -465,12 +503,13 @@ func (sp *Super) closeRouterEngine(ctx context.Context, clearSession bool) {
 		sp.clearRouterEngineSession()
 	}
 	if re == nil || re.HandleID == "" || sp.s == nil {
-		return
+		return true
 	}
 	cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	opID := fmt.Sprintf("router-close/%s/%d/%d", re.HandleID, re.Epoch, opSeq)
 	_ = sp.s.engineCall(cctx, re.worker(), "close", opID, re.ref(), nil, nil)
+	return true
 }
 
 // pollRouterEngine drains new structured events and refreshes snapshot state
@@ -501,6 +540,9 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 	}
 	var page EngineEventPage
 	if err := sp.s.engineCall(ctx, w, "events", "", nil, &page, q); err != nil {
+		sp.mu.Lock()
+		re.idleSince = time.Time{}
+		sp.mu.Unlock()
 		var httpErr *engineHTTPError
 		if errors.As(err, &httpErr) && httpErr.status == 404 {
 			sp.mu.Lock()
@@ -533,6 +575,12 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 		return
 	}
 	cur.MissedPolls = 0
+	if snapErr != nil || snap.ActiveTurn != nil || len(page.Records) > 0 {
+		cur.idleSince = time.Time{}
+	}
+	if page.Truncated && sp.handover != nil {
+		sp.handover.invalid = true
+	}
 	if page.NextCursor > cur.Cursor {
 		cur.Cursor = page.NextCursor
 	}
@@ -542,7 +590,13 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 	for _, rec := range page.Records {
 		ev, err := UnmarshalEngineEvent(rec.Event)
 		if err != nil {
+			if sp.handover != nil {
+				sp.handover.invalid = true
+			}
 			continue
+		}
+		if h := sp.handover; h != nil {
+			h.observe(ev, cur.UserInterrupted)
 		}
 		switch v := ev.(type) {
 		case *Ready:

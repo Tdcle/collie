@@ -17,12 +17,12 @@ import (
 )
 
 func TestCLISpawnHelpListsSupportedEngines(t *testing.T) {
-	if os.Getenv("COLLIE_TEST_SPAWN_HELP") == "1" {
+	if os.Getenv("GO_TEST_COLLIE_SPAWN_HELP") == "1" {
 		_ = cliSpawn([]string{"-help"}) // flag.ExitOnError exits after printing help
 		return
 	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestCLISpawnHelpListsSupportedEngines$")
-	cmd.Env = append(os.Environ(), "COLLIE_TEST_SPAWN_HELP=1")
+	cmd.Env = append(os.Environ(), "GO_TEST_COLLIE_SPAWN_HELP=1")
 	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "codex | agy | antigravity (default from settings)") {
 		t.Fatalf("spawn help: %v\n%s", err, out)
@@ -49,9 +49,9 @@ func TestCLIRequestRejectsInvalidJSONBeforeSending(t *testing.T) {
 
 func TestCLIHubDirect(t *testing.T) {
 	// ProxyFromEnvironment caches the first environment it sees in each process.
-	if os.Getenv("COLLIE_TEST_HUB_PROXY") != "1" {
+	if os.Getenv("GO_TEST_COLLIE_HUB_PROXY") != "1" {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestCLIHubDirect$")
-		cmd.Env = append(os.Environ(), "COLLIE_TEST_HUB_PROXY=1")
+		cmd.Env = append(os.Environ(), "GO_TEST_COLLIE_HUB_PROXY=1")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("%v: %s", err, out)
 		}

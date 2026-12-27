@@ -238,6 +238,14 @@ details.md-fold {
   max-width: 100%;
   contain: layout style;
 }
+details.md-fold:not([open]) > :not(summary) {
+  display: none;
+}
+details.md-fold:not([open])::details-content {
+  display: none;
+  block-size: 0;
+  overflow: clip;
+}
 details.md-fold > summary {
   position: relative;
   list-style: none;

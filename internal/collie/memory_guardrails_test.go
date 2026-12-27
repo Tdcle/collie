@@ -309,7 +309,7 @@ func TestInstructionsGuardMaintenance(t *testing.T) {
 	t.Run("handover", func(t *testing.T) {
 		f, sends := setupHandoverTestEnv(t, ctxUsage{Used: 90000, Window: 100000}, now)
 		prepare(f.sp)
-		f.sp.checkHandover(ctx, map[string]liveAgent{routerName: {Kind: "codex", Pane: "p@win", Session: "s", Status: "idle"}}, false)
+		f.sp.checkHandover(ctx, map[string]liveAgent{routerName: {Kind: "codex", Pane: "p@win", Session: "sess-1", Status: "idle"}}, false)
 		if *sends != 1 {
 			t.Fatalf("handover sends %d", *sends)
 		}

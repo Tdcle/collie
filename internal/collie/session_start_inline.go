@@ -39,6 +39,11 @@ func stripInlineMemory(s string) string {
 	if !ok {
 		return s
 	}
+	if strings.HasPrefix(tail, handoffIntro) {
+		if _, after, ok := strings.Cut(tail, "\n"+handoffEnd+"\n"); ok {
+			tail = after
+		}
+	}
 	return first + "\n" + tail
 }
 

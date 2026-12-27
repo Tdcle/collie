@@ -354,13 +354,13 @@ func (sp *Super) answerTextLocked(q TaskRequest, by, text string) (TaskReceipt, 
 	return sp.ledger.ResolveTaskRequest("answer/"+uuid4(), d)
 }
 
-func (sp *Super) closeOpenQuestionsLocked(w *Worker, reply string) error {
+func (sp *Super) closeOpenQuestions(w *Worker, reply string) error {
 	if w.AttemptID == "" {
 		return nil
 	}
 	var count int
 	var id string
-	err := sp.db.QueryRow("SELECT count(*),coalesce(min(request_id),'') FROM task_requests WHERE attempt_id=? AND native_request_id='' AND kind IN ('blocked','question') AND status='open'", w.AttemptID).Scan(&count, &id)
+	err := sp.readDB().QueryRow("SELECT count(*),coalesce(min(request_id),'') FROM task_requests WHERE attempt_id=? AND native_request_id='' AND kind IN ('blocked','question') AND status='open'", w.AttemptID).Scan(&count, &id)
 	if err != nil || count != 1 {
 		return err
 	}

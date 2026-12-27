@@ -37,6 +37,10 @@ func (sp *Super) routerLaunchCooldownLocked() time.Duration {
 }
 
 func (sp *Super) ensureRouter(ctx context.Context) {
+	sp.ensureRouterAfter(ctx, nil, false)
+}
+
+func (sp *Super) ensureRouterAfter(ctx context.Context, ticket *handoffRecord, silent bool) {
 	if sp.s == nil {
 		return
 	}
@@ -106,7 +110,13 @@ func (sp *Super) ensureRouter(ctx context.Context) {
 		}
 		sp.routerLaunchFailures = 0
 		sp.routerFresh = !resumed
+		if !resumed && sp.routerEngine != nil {
+			sp.routerEngine.handoff = ticket
+		}
 		sp.routerActiveMachine = machineID
+		if silent && !resumed {
+			return
+		}
 		where := kind
 		if !targetMachine.Local && targetMachine.Name != "" {
 			where = kind + " @ " + targetMachine.Name
@@ -138,7 +148,13 @@ func (sp *Super) recordRouterLaunchErrorLocked(err error) {
 }
 
 func (sp *Super) RestartRouter(ctx context.Context) error {
-	sp.closeRouterEngine(ctx, true)
+	return sp.restartAfterHandover(ctx, nil, nil)
+}
+
+func (sp *Super) restartAfterHandover(ctx context.Context, h *handover, ticket *handoffRecord) error {
+	if !sp.closeRouterForHandover(ctx, true, h) {
+		return fmt.Errorf("router session changed")
+	}
 	if err := sp.finishInstructionsGuard(); err != nil {
 		return err
 	}
@@ -155,7 +171,7 @@ func (sp *Super) RestartRouter(ctx context.Context) error {
 	sp.routerRetries = 0
 	sp.cancelRouterRetryLocked()
 	sp.mu.Unlock()
-	sp.ensureRouter(ctx)
+	sp.ensureRouterAfter(ctx, ticket, h != nil && h.silent)
 	return nil
 }
 

@@ -14,7 +14,7 @@ import (
 )
 
 func TestHubDirectoryExclusiveLock(t *testing.T) {
-	const env = "COLLIE_TEST_LOCK_DIR"
+	const env = "GO_TEST_COLLIE_LOCK_DIR"
 	if dir := os.Getenv(env); dir != "" {
 		if f, err := acquireHubDirLock(dir); err == nil {
 			f.Close()

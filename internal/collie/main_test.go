@@ -15,7 +15,7 @@ func TestMainCommandRouting(t *testing.T) {
 	if err := os.WriteFile(blocked, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("COLLIE_HOME", blocked)
+	t.Setenv("COLLIE_TEST_ENGINE_DIR", blocked)
 	t.Setenv(mockEngineEnv, "cli-main")
 	for _, tc := range []struct {
 		args []string

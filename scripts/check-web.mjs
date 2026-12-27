@@ -434,6 +434,10 @@ if (!auth.getEl("#v-file") || !auth.getEl("#fv-wide") || !auth.getEl("#super-jum
 }
 const cssFiles = fs.readdirSync("web/css").filter((f) => f.endsWith(".css")).sort();
 const cssText = cssFiles.map((f) => fs.readFileSync("web/css/" + f, "utf8")).join("");
+if (!/details\.md-fold:not\(\[open\]\)\s*>\s*:not\(summary\)\s*\{\s*display:\s*none;\s*\}/.test(cssText) ||
+    !/details\.md-fold:not\(\[open\]\)::details-content\s*\{\s*display:\s*none;\s*block-size:\s*0;\s*overflow:\s*clip;\s*\}/.test(cssText)) {
+  throw new Error("Closed Markdown folds must hide children and collapse the details content box");
+}
 if (/\.item\.active\s*>\s*\.dot[^{]*\{[^}]*opacity:\s*0/.test(cssText)) {
   throw new Error("Regression: active sidebar session item must NOT hide working spinner (.dot)!");
 }

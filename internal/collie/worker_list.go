@@ -8,6 +8,7 @@ import (
 )
 
 type listOptions struct {
+	limit            int
 	history, details bool
 	project, status  string
 }
@@ -117,6 +118,7 @@ func (sp *Super) listWork(opts listOptions) (string, error) {
 		}
 		return prefix + wtSuffix + " " + clip(firstLine(text), 48)
 	}
+	var active []*Worker
 	for _, w := range workers {
 		q := tasks[w.TaskID]
 		project := ""
@@ -136,9 +138,28 @@ func (sp *Super) listWork(opts listOptions) (string, error) {
 			ended = append(ended, w)
 			continue
 		}
-		if opts.history {
-			continue
+		if !opts.history {
+			active = append(active, w)
 		}
+	}
+	newest := func(rows []*Worker) []*Worker {
+		sort.Slice(rows, func(i, j int) bool {
+			a, b := rows[i], rows[j]
+			if a.CreatedAt.Equal(b.CreatedAt) {
+				return a.Name < b.Name
+			}
+			return a.CreatedAt.After(b.CreatedAt)
+		})
+		if opts.limit > 0 && len(rows) > opts.limit {
+			return rows[:opts.limit]
+		}
+		return rows
+	}
+	if opts.limit > 0 {
+		active = newest(active)
+	}
+	for _, w := range active {
+		q := tasks[w.TaskID]
 		switch {
 		case w.Status == "blocked" || w.ApprovalID != "" || q != nil && len(q.requests) > 0:
 			need = append(need, line(w))
@@ -156,13 +177,8 @@ func (sp *Super) listWork(opts listOptions) (string, error) {
 			issues = append(issues, fmt.Sprintf("%s %s %s (no live worker)", q.id, q.worker, q.schedule))
 		}
 	}
-	sort.Slice(ended, func(i, j int) bool {
-		a, b := ended[i], ended[j]
-		if a.CreatedAt.Equal(b.CreatedAt) {
-			return a.Name < b.Name
-		}
-		return a.CreatedAt.After(b.CreatedAt)
-	})
+	totalEnded := len(ended)
+	ended = newest(ended)
 	var retainedWorktrees []string
 	for _, w := range ended {
 		if w.WorktreeRetained && w.WorktreePath != "" {
@@ -198,7 +214,7 @@ func (sp *Super) listWork(opts listOptions) (string, error) {
 	if opts.history {
 		section("已结束", history)
 	} else {
-		fmt.Fprintf(&b, "已结束 %d · 最近异常 %d · list --history / --details\n", len(ended), len(history))
+		fmt.Fprintf(&b, "已结束 %d · 最近异常 %d · list --history / --details\n", totalEnded, len(history))
 		for _, l := range history {
 			fmt.Fprintln(&b, "  "+l)
 		}

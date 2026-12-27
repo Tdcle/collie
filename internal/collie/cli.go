@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -346,6 +347,7 @@ func cliSpawn(args []string) error {
 	var extraArgs multiFlag
 	fs.Var(&extraArgs, "arg", "extra flag passed to the agent CLI (repeatable, e.g. -arg -c -arg service_tier=\"fast\")")
 	sub := fs.Bool("subscribe", false, "route later events of --thread straight to this worker")
+	orSend := fs.Bool("or-send", false, "with --resume NAME: queue a follow-up if the worker is live (only --thread may also be set)")
 	resume := fs.String("resume", "", "a stopped worker or native Codex session cx-<uuid>[@machine] to continue")
 	queueIfOffline := fs.Bool("queue-if-offline", false, "queue task if target machine is offline and auto-launch on reconnect")
 	queueTTL := fs.Duration("queue-ttl", defaultOfflineQueueTTL, "TTL for offline queued task (default 24h)")
@@ -361,6 +363,12 @@ func cliSpawn(args []string) error {
 		}
 	}
 	body := map[string]any{"cwd": *cwd, "name": *name, "task": t, "by": by(), "resume": *resume, "request_id": *requestID, "task_id": *taskID}
+	if *orSend {
+		if strings.TrimSpace(*resume) == "" {
+			return errors.New("--or-send requires --resume NAME")
+		}
+		body["or_send"] = true
+	}
 	if *highImpact {
 		if err := requireReviewCap(); err != nil {
 			return err
@@ -410,7 +418,7 @@ func cliSpawn(args []string) error {
 			body["thread"] = *thread
 		}
 	})
-	if body["project_id"] != nil || body["profile_version"] != nil {
+	if *orSend || body["project_id"] != nil || body["profile_version"] != nil {
 		raw, e := cliCall("GET", "/api/super/list?capabilities=1", nil)
 		if e != nil {
 			return e
@@ -418,6 +426,9 @@ func cliSpawn(args []string) error {
 		var caps []string
 		if json.Unmarshal(raw, &caps) != nil || !contains(caps, identityCap) {
 			return errors.New("Hub does not support project/profile pinning; specify machine, cwd and model explicitly")
+		}
+		if *orSend && !contains(caps, "spawn:or-send") {
+			return errors.New("Hub does not support --or-send")
 		}
 	}
 	b, err := cliCall("POST", "/api/super/spawn", body)
@@ -767,6 +778,15 @@ func cliShow(args []string) error {
 
 func cliList(args []string) error {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
+	limit := 0
+	fs.Func("limit", "maximum matching workers per group, newest first", func(raw string) error {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 {
+			return errors.New("expected a positive integer")
+		}
+		limit = n
+		return nil
+	})
 	history := fs.Bool("history", false, "show all ended workers, newest first")
 	project := fs.String("project", "", "filter workers and open tasks by project ID")
 	status := fs.String("status", "", "filter by worker status, e.g. --history --status failed")
@@ -782,6 +802,9 @@ func cliList(args []string) error {
 	}
 	path := "/api/super/list"
 	q := url.Values{}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
 	if *history {
 		q.Set("history", "1")
 	}
@@ -803,6 +826,9 @@ func cliList(args []string) error {
 		if json.Unmarshal(raw, &caps) != nil || !contains(caps, "list:v2") {
 			return errors.New("this Hub supports only plain collie list and collie show NAME")
 		}
+		if limit > 0 && !contains(caps, "list:limit") {
+			return errors.New("Hub does not support list --limit")
+		}
 		path += "?" + q.Encode()
 	}
 	b, err := cliCall("GET", path, nil)
@@ -814,9 +840,27 @@ func cliList(args []string) error {
 
 func cliTimer(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: collie timer add|ls|rm …")
+		return fmt.Errorf("usage: collie timer add|ls|show|rm …")
 	}
 	switch args[0] {
+	case "show":
+		if len(args) != 2 || strings.TrimSpace(args[1]) == "" {
+			return errors.New("usage: collie timer show <id>")
+		}
+		b, err := cliCall("GET", "/api/super/timers", nil)
+		if err != nil {
+			return err
+		}
+		var r struct{ Timers []Timer }
+		if err = json.Unmarshal(b, &r); err != nil {
+			return err
+		}
+		for _, timer := range r.Timers {
+			if timer.ID == args[1] {
+				return json.NewEncoder(os.Stdout).Encode(timer)
+			}
+		}
+		return fmt.Errorf("timer %q not found", args[1])
 	case "ls", "list":
 		fs := flag.NewFlagSet("timer ls", flag.ContinueOnError)
 		all := fs.Bool("all", false, "include disabled (off) timers")
@@ -941,10 +985,10 @@ For project-scoped memory use ` + "`project-memory write|show|search|proposals|a
   **4-tier dispatch priority**: (1) **Message/Project affinity**: pass named computer/project ` + "`--machine`" + `+` + "`--cwd`" + ` (skip ` + "`relay-only`" + `; if offline, tell human); (2) **Composer override**: honour ` + "`[One-off dispatch target...]`" + ` unless Tier 1 overrides; (3) **Live fallback**: omit ` + "`--machine`" + ` for generic tasks; (4) **Settings default**: ` + "`{{WKIND}}`" + `, ` + "`{{WCWD}}`" + `.
   Keep briefs self-contained (goal, context, constraints, done criteria; no ` + "`t123`/`e123`" + `; pass local ` + "`memory/notes/`" + ` path or inline relevant lines remotely).
 - ` + "`send WORKER_OR_SESSION \"text\"`" + ` — steer worker/session (check unnamed session with ` + "`show`" + ` first; on timeout check ` + "`receipt ID`" + ` and retry with ` + "`--id ID`" + `).
-  Reuse context and cache via send or spawn --resume for follow-ups, starting fresh for independent review, verification or unrelated work.
+  Reuse context and cache via send or spawn --resume NAME [--or-send] for follow-ups, starting fresh for independent review, verification or unrelated work.
 - ` + "`answer`" + ` / ` + "`subscribe`" + ` / ` + "`stop`" + ` (` + "`spawn --resume`" + ` to continue) / ` + "`list [--details|--history]`" + ` / ` + "`show ID`" + ` / ` + "`ledger pending|accept|rework`" + `.
 - ` + "`exec [--machine M] [--cwd DIR] \"cmd\"`" + ` — bounded shell **only** when every agent CLI on that computer fails or is out of quota; never run large coding jobs in Router via ` + "`exec`" + `.
-- ` + "`timer add \"in 10s|every 2h|daily 09:00|at ...\" \"self-contained text\"`" + ` or ` + "`--on-restart`" + ` (` + "`timer ls`" + `/` + "`rm`" + `).
+- ` + "`timer add \"in 10s|every 2h|daily 09:00|at ...\" \"self-contained text\"`" + ` or ` + "`--on-restart`" + ` (` + "`timer ls|show ID`" + `/` + "`rm`" + `).
 
 ## Events & Skills
 - Act on ` + "`candidate`" + ` webhooks only if covered by rules. On worker finish, inspect via ` + "`show`" + `, report outcome, and ` + "`stop`" + ` one-off workers.

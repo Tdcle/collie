@@ -13,7 +13,7 @@ import (
 // Run the test executable itself so cancellation targets the CLI process
 // directly, including on Windows (no shell or sleeping grandchildren).
 func mockAgyProbe() error {
-	f, err := os.OpenFile(os.Getenv("COLLIE_AGY_CALLS"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	f, err := os.OpenFile(os.Getenv("GO_TEST_COLLIE_AGY_CALLS"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
@@ -29,7 +29,7 @@ func mockAgyProbe() error {
 			return fmt.Errorf("missing %s", k)
 		}
 	}
-	switch os.Getenv("COLLIE_AGY_BEHAVIOR") {
+	switch os.Getenv("GO_TEST_COLLIE_AGY_BEHAVIOR") {
 	case "legacy":
 		if os.Args[1] == "usage" {
 			return fmt.Errorf("unknown command usage")
@@ -64,7 +64,7 @@ func agyProbeFixture(t *testing.T) (*Server, string, func() int) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTIGRAVITY_API_KEY", "AGY_ADC_AUTH", "COLLIE_AGY_BEHAVIOR"} {
+	for _, k := range []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTIGRAVITY_API_KEY", "AGY_ADC_AUTH", "GO_TEST_COLLIE_AGY_BEHAVIOR"} {
 		t.Setenv(k, "")
 	}
 	t.Setenv("DISPLAY", ":1")
@@ -72,7 +72,7 @@ func agyProbeFixture(t *testing.T) (*Server, string, func() int) {
 	t.Setenv("BROWSER", "user-browser")
 	t.Setenv(mockEngineEnv, "agy-probe")
 	calls := filepath.Join(home, "calls")
-	t.Setenv("COLLIE_AGY_CALLS", calls)
+	t.Setenv("GO_TEST_COLLIE_AGY_CALLS", calls)
 	old, ok := binCache.Swap("agy", os.Args[0])
 	t.Cleanup(func() {
 		if ok {
@@ -107,13 +107,13 @@ func TestAgyProbePrecheckAndCredentialRotation(t *testing.T) {
 	if err := os.WriteFile(token, []byte("old"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("COLLIE_AGY_BEHAVIOR", "legacy")
+	t.Setenv("GO_TEST_COLLIE_AGY_BEHAVIOR", "legacy")
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	if q := s.collectAgyQuota(ctx); q.Status != "unauthed" || ctx.Err() != nil || calls() != 2 {
 		t.Fatalf("legacy login: %+v calls=%d", q, calls())
 	}
-	t.Setenv("COLLIE_AGY_BEHAVIOR", "")
+	t.Setenv("GO_TEST_COLLIE_AGY_BEHAVIOR", "")
 	s.probeModels(t.Context(), "agy", true)
 	if q := s.collectAgyQuota(t.Context()); q.Status != "unauthed" || calls() != 2 {
 		t.Fatal("auth backoff bypassed")
@@ -135,11 +135,11 @@ func TestAgyProbePrecheckAndCredentialRotation(t *testing.T) {
 func TestAgyModelPromptBackoffAndKeyChange(t *testing.T) {
 	s, _, calls := agyProbeFixture(t)
 	t.Setenv("GEMINI_API_KEY", "first")
-	t.Setenv("COLLIE_AGY_BEHAVIOR", "stdout")
+	t.Setenv("GO_TEST_COLLIE_AGY_BEHAVIOR", "stdout")
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	s.probeModels(ctx, "agy", true)
-	t.Setenv("COLLIE_AGY_BEHAVIOR", "")
+	t.Setenv("GO_TEST_COLLIE_AGY_BEHAVIOR", "")
 	s.probeModels(ctx, "agy", true)
 	if ctx.Err() != nil || calls() != 1 {
 		t.Fatalf("prompt cancellation/backoff: %v calls=%d", ctx.Err(), calls())
@@ -153,13 +153,13 @@ func TestAgyModelPromptBackoffAndKeyChange(t *testing.T) {
 func TestAgyQuotaTimeoutBackoff(t *testing.T) {
 	s, _, calls := agyProbeFixture(t)
 	t.Setenv("AGY_ADC_AUTH", "true")
-	t.Setenv("COLLIE_AGY_BEHAVIOR", "timeout")
+	t.Setenv("GO_TEST_COLLIE_AGY_BEHAVIOR", "timeout")
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	if q := s.collectAgyQuota(ctx); q.Status != "error" || ctx.Err() != context.DeadlineExceeded {
 		t.Fatalf("timeout: %+v", q)
 	}
-	t.Setenv("COLLIE_AGY_BEHAVIOR", "")
+	t.Setenv("GO_TEST_COLLIE_AGY_BEHAVIOR", "")
 	if q := s.collectAgyQuota(t.Context()); q.Status != "error" || calls() != 1 {
 		t.Fatalf("retry during cooldown: %+v", q)
 	}
@@ -172,9 +172,9 @@ func TestAgyQuotaTimeoutBackoff(t *testing.T) {
 func TestAgyProbeFailureIsolatedByCommand(t *testing.T) {
 	s, _, calls := agyProbeFixture(t)
 	t.Setenv("GOOGLE_API_KEY", "key")
-	t.Setenv("COLLIE_AGY_BEHAVIOR", "failure")
+	t.Setenv("GO_TEST_COLLIE_AGY_BEHAVIOR", "failure")
 	s.probeModels(t.Context(), "agy", true)
-	t.Setenv("COLLIE_AGY_BEHAVIOR", "")
+	t.Setenv("GO_TEST_COLLIE_AGY_BEHAVIOR", "")
 	s.probeModels(t.Context(), "agy", true)
 	if q := s.collectAgyQuota(t.Context()); q.Status != "ok" || calls() != 2 {
 		t.Fatalf("model cooldown should leave quota available: %+v calls=%d", q, calls())

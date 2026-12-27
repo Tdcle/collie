@@ -375,9 +375,7 @@ func TestDeliverBoundRouterMeterEndToEnd(t *testing.T) {
 	}
 
 	// Verify persisted session recorded Turns = 3 so a Hub restart resumes cleanly.
-	sp.mu.Lock()
-	saved := sp.loadRouterEngineSessionLocked()
-	sp.mu.Unlock()
+	saved := sp.loadRouterEngineSession()
 	if saved.Turns != 3 {
 		t.Fatalf("persisted routerEngineSession.Turns = %d, want 3", saved.Turns)
 	}

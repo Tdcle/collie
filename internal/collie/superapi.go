@@ -611,6 +611,7 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		TaskID         string                `json:"task_id"`
 		ReviewOfTaskID string                `json:"review_of_task_id,omitempty"`
 		Acceptance     []AcceptanceCriterion `json:"acceptance,omitempty"`
+		OrSend         bool                  `json:"or_send,omitempty"`
 		Resume         string                `json:"resume"` // a stopped worker to carry on from
 		QueueIfOffline bool                  `json:"queue_if_offline,omitempty"`
 		QueueTTLSec    int64                 `json:"queue_ttl_sec,omitempty"`
@@ -620,6 +621,30 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &body) {
 		return
 	}
+	if body.OrSend {
+		native, _, _ := nativeResumeTarget(body.Resume)
+		if strings.TrimSpace(body.Resume) == "" || native != "" || strings.TrimSpace(body.Task) == "" || body.RequestID != "" || body.TaskID != "" ||
+			body.ReviewOfTaskID != "" || body.HighImpact || len(body.Acceptance) > 0 || body.Name != "" || body.Cwd != "" || body.Machine != nil || body.Kind != nil || body.Model != nil ||
+			body.Effort != nil || body.Role != nil || body.ProfileVersion != "" || body.ProjectID != "" || body.Subscribe != nil || len(body.Args) > 0 || body.QueueIfOffline || body.QueueTTLSec != 0 || body.Worktree || body.AllowSharedCwd {
+			writeJSON(w, 400, map[string]string{"error": "--or-send accepts only --resume NAME, optional --thread and task text"})
+			return
+		}
+		trigger, err := s.sup.queueWorkerTarget(body.Resume, body.Task, body.Thread, "", true)
+		if err != nil {
+			writeJSON(w, 409, map[string]string{"error": err.Error()})
+			return
+		}
+		if trigger != "" {
+			if err := s.sup.flush(); err != nil {
+				writeJSON(w, 500, map[string]string{"error": "follow-up persistence unconfirmed: " + err.Error()})
+				return
+			}
+			writeJSON(w, 202, map[string]string{"worker": body.Resume, "action": "send", "trigger": trigger})
+			return
+		}
+	}
+	// Rework takes requestMu before spawnMu. Finish queueing first, then
+	// recheck ended workers under spawnMu through the ordinary resume path.
 	s.sup.spawnMu.Lock()
 	locked := true
 	defer func() {
@@ -947,11 +972,19 @@ func (sp *Super) queueWorker(to, text, thread string) (string, error) {
 }
 
 func (sp *Super) queueWorkerAt(to, text, thread, pane string) (string, error) {
+	return sp.queueWorkerTarget(to, text, thread, pane, false)
+}
+
+// A named --or-send must never fall through to a sidebar ID or a new generation.
+func (sp *Super) queueWorkerTarget(to, text, thread, pane string, nativeOnly bool) (string, error) {
 	sp.requestMu.Lock()
 	defer sp.requestMu.Unlock()
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	wk := sp.st.Workers[to]
+	if nativeOnly && wk != nil && !wk.Ended && (wk.Stopped || !structuredDriver(wk.Driver)) {
+		return "", fmt.Errorf("worker %s cannot accept native follow-ups", to)
+	}
 	if wk != nil && wk.historicalPTY {
 		return "", fmt.Errorf("historical worker %s is read-only", to)
 	}
@@ -970,23 +1003,28 @@ func (sp *Super) queueWorkerAt(to, text, thread, pane string) (string, error) {
 		thread = wk.Thread
 	}
 	if wk.AttemptID != "" {
-		task, err := sp.ledger.GetTask(wk.TaskID)
+		ref, snapshot := sp.workerRefLocked(wk), *wk
+		sp.mu.Unlock()
+		task, err := sp.ledger.GetTask(snapshot.TaskID)
+		if err == nil && task.ScheduleState != ScheduleTerminal {
+			err = sp.closeOpenQuestions(&snapshot, text)
+		}
+		sp.mu.Lock()
 		if err != nil {
 			return "", err
 		}
-		if task.ScheduleState == ScheduleTerminal && structuredDriver(wk.Driver) {
-			// A report can precede the final native event. Bind the follow-up once the previous turn has drained.
-			return sp.ingestLocked("router", thread, routerName, text, "", to, "").ID, nil
+		wk = sp.workerMatchesRefLocked(ref)
+		if wk == nil || wk.Ended || wk.Stopped || sp.workerStoppingLocked(wk) {
+			return "", errors.New("worker changed during follow-up; check collie show before retrying")
 		}
-		if task.ScheduleState == ScheduleTerminal {
+		// Native follow-ups bind after the previous turn drains.
+		if task.ScheduleState == ScheduleTerminal && !structuredDriver(wk.Driver) {
 			if err := sp.bindExistingSessionLocked(wk, text, "followup/"+uuid4()); err != nil {
 				return "", err
 			}
 			if wk.Machine == "" || wk.NodeReceipts {
 				text += "\n\nReport this follow-up with collie report --attempt-id " + wk.AttemptID
 			}
-		} else if err := sp.closeOpenQuestionsLocked(wk, text); err != nil {
-			return "", err
 		}
 	}
 	return sp.ingestLocked("router", thread, routerName, text, "", to, "").ID, nil
@@ -1477,13 +1515,22 @@ func (s *Server) superShow(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) superList(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("capabilities") == "1" {
-		writeJSON(w, 200, []string{identityCap, "list:v2", reviewCap})
+		writeJSON(w, 200, []string{identityCap, "list:v2", "list:limit", "spawn:or-send", reviewCap})
 		return
 	}
 	s.sup.noteRouterStep("正在查看在线电脑与会话状态…")
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	q := r.URL.Query()
-	io.WriteString(w, s.sup.list(listOptions{history: q.Get("history") == "1", details: q.Get("details") == "1", project: q.Get("project"), status: q.Get("status")}))
+	limit := 0
+	if q.Has("limit") {
+		n, err := strconv.Atoi(q.Get("limit"))
+		if err != nil || n <= 0 {
+			http.Error(w, "invalid worker limit", 400)
+			return
+		}
+		limit = n
+	}
+	io.WriteString(w, s.sup.list(listOptions{limit: limit, history: q.Get("history") == "1", details: q.Get("details") == "1", project: q.Get("project"), status: q.Get("status")}))
 }
 
 func (s *Server) superTriggers(w http.ResponseWriter, r *http.Request) {
