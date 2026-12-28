@@ -531,6 +531,75 @@ kbd {
 /* ─── main ─── */
 .main { position: relative; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--bg); overflow: hidden; }
 .view { position: relative; display: flex; flex-direction: column; min-width: 0; max-width: 100%; min-height: 0; flex: 1; padding-top: env(safe-area-inset-top); }
+
+/* ─── desktop widescreen split pane (>= 1200px) ─── */
+.split-head-acts { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.view:not(.is-docked) .split-head-acts { display: none; }
+.split-act-btn {
+  display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 9px;
+  border-radius: 8px; border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--bg-2) 72%, var(--surface));
+  color: var(--fg-2); font-size: 12px; font-weight: 500; white-space: nowrap;
+  transition: background .12s, border-color .12s, color .12s;
+}
+.split-act-btn:hover { background: var(--surface); border-color: var(--line-2); color: var(--fg); }
+.split-act-btn:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--signal-soft); }
+.split-act-arr { font-family: var(--mono); font-size: 12px; line-height: 1; color: var(--fg-3); }
+.split-act-btn:hover .split-act-arr { color: var(--signal); }
+.split-close-btn { width: 28px; height: 28px; }
+.split-close-btn svg { width: 15px; height: 15px; }
+
+.split-observer-bar {
+  display: flex; align-items: center; gap: 8px; flex: none;
+  padding: 8px 14px 11px;
+  border-top: 1px solid var(--line);
+  background: color-mix(in srgb, var(--bg-2) 52%, var(--bg));
+}
+.split-observer-toggle {
+  flex: 1 1 auto; min-width: 0; height: 34px; padding: 0 12px;
+  display: inline-flex; align-items: center; gap: 8px;
+  border: 1px dashed var(--line-2); border-radius: 10px;
+  background: color-mix(in srgb, var(--surface) 78%, var(--bg-2));
+  color: var(--fg-3); font-size: 12.5px; font-weight: 500; text-align: left;
+  transition: background .14s, border-color .14s, color .14s;
+}
+.split-observer-toggle:hover {
+  border-style: solid; border-color: var(--line-2);
+  background: var(--surface); color: var(--fg-2);
+}
+.split-observer-toggle:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--signal-soft); }
+.split-observer-toggle .so-dot {
+  width: 6px; height: 6px; border-radius: 50%; flex: none;
+  background: var(--fg-3); opacity: .7;
+}
+.split-observer-toggle .so-text {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.split-observer-stop { flex: none; height: 32px; padding: 0 11px; }
+
+@media (min-width: 1200px) {
+  .main.has-split {
+    display: grid;
+    grid-template-columns: minmax(0, 53%) minmax(0, 47%);
+    grid-template-rows: minmax(0, 1fr);
+  }
+  .main.has-split > #v-collie,
+  .main.has-split > .view.is-docked {
+    min-width: 0; min-height: 0; height: 100%;
+  }
+  .main.has-split > .view.is-docked {
+    border-left: 1px solid var(--line);
+    background: var(--bg);
+  }
+  .main.has-split > .view.is-docked .back { display: none; }
+  .main.has-split > .view.is-docked .d-head { padding: 11px 14px; gap: 8px; }
+  .main.has-split > .view.is-docked .thread { padding: 20px 18px 20px; }
+  .main.has-split > .view.is-docked .live { padding: 0 18px 14px; }
+  .main.has-split > .view.is-docked .composer { padding: 6px 14px 12px; }
+  .main.has-split > #v-collie .thread { padding-inline: max(18px, calc((100% - var(--col)) / 2)); }
+  .main.has-split > #v-collie .composer { padding-inline: max(14px, calc((100% - var(--col) - 24px) / 2)); }
+  .main.has-split > #v-collie .crew { padding-inline: max(16px, calc((100% - var(--col)) / 2)); }
+}
 .d-head {
   display: flex; align-items: center; gap: 10px; padding: 11px 18px;
   border-bottom: 1px solid var(--line); min-height: 60px;

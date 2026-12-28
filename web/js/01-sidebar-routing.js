@@ -396,11 +396,242 @@
     if (replaceAtRoot) { replaceHash(dest); route(); }
     else location.hash = dest;
   }
+  // ───────────────────────────── desktop widescreen split pane (>= 1200px)
+  function parseSplitHref(href) {
+    if (!href || typeof href !== "string") return null;
+    if (href.startsWith("#/p/")) return { kind: "pane", id: decodeURIComponent(href.slice(4)), href };
+    if (href.startsWith("#/x/")) return { kind: "ext", id: decodeURIComponent(href.slice(4)), href };
+    if (href.startsWith("#/h/")) return { kind: "ext", id: "h:" + decodeURIComponent(href.slice(4)), href };
+    return null;
+  }
+  function syncSplitCrewHighlight() {
+    const crew = $("#crew");
+    if (!crew?.querySelectorAll) return;
+    const activeHref = isSplitOpen() ? splitTarget.href : "";
+    for (const wrap of crew.querySelectorAll(".chip-wrap")) {
+      const a = wrap.querySelector?.("a.chip");
+      wrap.classList?.toggle("is-split-active", Boolean(activeHref && a?.getAttribute?.("href") === activeHref));
+    }
+  }
+  function syncSplitComposerUI() {
+    const paneDocked = isSplitOpen() && splitTarget.kind === "pane";
+    const dBar = $("#d-observer-bar"), dForm = $("#composer");
+    if (!paneDocked) {
+      if (dBar) dBar.hidden = true;
+      if (dForm && view === "pane") dForm.hidden = false;
+    } else {
+      if (dBar) dBar.hidden = splitComposerExpanded;
+      if (dForm) dForm.hidden = !splitComposerExpanded;
+      const v = find(current);
+      const running = Boolean((v && (v.status === "working" || v.status === "starting")) || lastLive?.status === "working");
+      const stopBtn = dBar?.querySelector?.("[data-split-stop]");
+      if (stopBtn) stopBtn.hidden = !running;
+    }
+
+    const extDocked = isSplitOpen() && splitTarget.kind === "ext";
+    const xBar = $("#x-observer-bar"), xForm = $("#x-composer");
+    if (!extDocked) {
+      if (xBar) xBar.hidden = true;
+    } else if (extCur?.startsWith("h:")) {
+      const h = hist.find((x) => x.id === extCur.slice(2));
+      const canResume = !!(h && histOnline(h) && h.session && h.kind === "codex");
+      const stopBtn = xBar?.querySelector?.("[data-split-stop]");
+      if (stopBtn) stopBtn.hidden = true;
+      if (!canResume) {
+        if (xBar) xBar.hidden = true;
+        if (xForm) xForm.hidden = true;
+      } else {
+        if (xBar) xBar.hidden = splitComposerExpanded;
+        if (xForm) xForm.hidden = !splitComposerExpanded;
+      }
+    } else {
+      const e = ext.find((x) => x.id === extCur);
+      const on = !!(e && extOnline(e));
+      const busyElsewhere = !!(e && e.live && !e.can_send && (e.status === "working" || e.status === "blocked"));
+      const canChat = !!(e && on && !busyElsewhere && e.can_send);
+      const running = Boolean(e && on && e.live && e.status === "working" && (e.can_send || e.pid > 0 || e.kind === "agy"));
+      const stopBtn = xBar?.querySelector?.("[data-split-stop]");
+      const toggleBtn = xBar?.querySelector?.("[data-split-unfold]");
+      if (stopBtn) stopBtn.hidden = !running;
+      if (!e || (!canChat && !running)) {
+        if (xBar) xBar.hidden = true;
+        if (xForm) xForm.hidden = true;
+      } else if (!canChat) {
+        if (toggleBtn) toggleBtn.hidden = true;
+        if (xBar) xBar.hidden = false;
+        if (xForm) xForm.hidden = true;
+      } else {
+        if (toggleBtn) toggleBtn.hidden = false;
+        if (xBar) xBar.hidden = splitComposerExpanded;
+        if (xForm) xForm.hidden = !splitComposerExpanded;
+      }
+    }
+  }
+  function preserveSuperScrollAround(fn) {
+    const superBox = $("#super-thread"), superSc = superBox?.parentElement;
+    const hasSc = Boolean(superSc && superSc.clientHeight > 0);
+    const wasAtBottom = hasSc && (superSc.scrollHeight - superSc.scrollTop - superSc.clientHeight < 80);
+    const prevTop = hasSc ? superSc.scrollTop : 0;
+    const anchor = (hasSc && !wasAtBottom && typeof captureSuperAnchor === "function")
+      ? captureSuperAnchor(superBox, superSc) : null;
+    fn();
+    if (!hasSc) return;
+    if (wasAtBottom) superSc.scrollTop = superSc.scrollHeight;
+    else if (anchor && typeof restoreSuperAnchor === "function" && restoreSuperAnchor(superBox, superSc, anchor)) return;
+    else superSc.scrollTop = prevTop;
+  }
+  function openSplit(target) {
+    if (!target || !target.kind || !target.id) return false;
+    if (view !== "collie" || !canSplit()) {
+      if (target.href) location.hash = target.href;
+      return false;
+    }
+    if (splitTarget && splitTarget.kind === target.kind && splitTarget.id === target.id) {
+      syncSplitCrewHighlight();
+      syncSplitComposerUI();
+      return true;
+    }
+    preserveSuperScrollAround(() => {
+      if (splitTarget?.kind === "pane" && (target.kind !== "pane" || splitTarget.id !== target.id)) {
+        closeStream();
+        $("#detail").hidden = true;
+        $("#detail").classList.remove("is-docked");
+        if ($("#d-split-acts")) $("#d-split-acts").hidden = true;
+        if ($("#d-observer-bar")) $("#d-observer-bar").hidden = true;
+      }
+      if (splitTarget?.kind === "ext" && (target.kind !== "ext" || splitTarget.id !== target.id)) {
+        closeExt();
+        $("#v-ext").hidden = true;
+        $("#v-ext").classList.remove("is-docked");
+        if ($("#x-split-acts")) $("#x-split-acts").hidden = true;
+        if ($("#x-observer-bar")) $("#x-observer-bar").hidden = true;
+      }
+      splitTarget = { kind: target.kind, id: target.id, href: target.href };
+      splitComposerExpanded = false;
+      $(".main")?.classList.add("has-split");
+      if (target.kind === "pane") {
+        current = target.id;
+        extCur = null;
+        const el = $("#detail");
+        el.hidden = false;
+        el.classList.add("is-docked");
+        if ($("#d-split-acts")) $("#d-split-acts").hidden = false;
+        $("#gone").hidden = true;
+        const th = $("#thread");
+        if (!(th._threadKey === "p:" + target.id && th._msgs && th.childElementCount > 0)) {
+          resetChat();
+        }
+        renderHead();
+        openStream();
+      } else {
+        extCur = target.id;
+        current = null;
+        const el = $("#v-ext");
+        el.hidden = false;
+        el.classList.add("is-docked");
+        if ($("#x-split-acts")) $("#x-split-acts").hidden = false;
+        openExt(target.id);
+      }
+      syncSplitCrewHighlight();
+      syncSplitComposerUI();
+    });
+    return true;
+  }
+  function closeSplit({ fromRoute = false } = {}) {
+    if (!splitTarget) return false;
+    const prev = splitTarget;
+    const run = () => {
+      splitTarget = null;
+      splitComposerExpanded = false;
+      $(".main")?.classList.remove("has-split");
+      if (prev.kind === "pane") {
+        closeStream();
+        const el = $("#detail");
+        el?.classList.remove("is-docked");
+        if (!fromRoute && el) el.hidden = true;
+        if ($("#d-split-acts")) $("#d-split-acts").hidden = true;
+        if ($("#d-observer-bar")) $("#d-observer-bar").hidden = true;
+        if ($("#composer")) $("#composer").hidden = false;
+        if (!fromRoute) current = null;
+      } else {
+        closeExt();
+        const el = $("#v-ext");
+        el?.classList.remove("is-docked");
+        if (!fromRoute && el) el.hidden = true;
+        if ($("#x-split-acts")) $("#x-split-acts").hidden = true;
+        if ($("#x-observer-bar")) $("#x-observer-bar").hidden = true;
+        if (!fromRoute) {
+          if ($("#x-composer")) $("#x-composer").hidden = false;
+          extCur = null;
+        }
+      }
+      syncSplitCrewHighlight();
+    };
+    if (fromRoute) run();
+    else preserveSuperScrollAround(run);
+    return true;
+  }
+  function expandSplit() {
+    if (!isSplitOpen() || !splitTarget?.href) return false;
+    const href = splitTarget.href;
+    location.hash = href;
+    return true;
+  }
+
   document.addEventListener("click", (e) => {
     if (e.target.closest(".back")) { e.preventDefault(); goBack(); return; }
+    if (e.target.closest("[data-split-expand]")) { e.preventDefault(); expandSplit(); return; }
+    if (e.target.closest("[data-split-close]")) { e.preventDefault(); closeSplit(); return; }
+    const unfold = e.target.closest("[data-split-unfold]");
+    if (unfold && isSplitOpen()) {
+      e.preventDefault();
+      splitComposerExpanded = true;
+      syncSplitComposerUI();
+      (unfold.dataset.splitUnfold === "pane" ? $("#input") : $("#x-input"))?.focus?.();
+      return;
+    }
+    const stopBtn = e.target.closest("[data-split-stop]");
+    if (stopBtn && isSplitOpen()) {
+      e.preventDefault();
+      const form = stopBtn.dataset.splitStop === "pane" ? $("#composer") : $("#x-composer");
+      if (form && typeof doInterruptForm === "function") {
+        stopBtn.disabled = true;
+        Promise.resolve(doInterruptForm(form))
+          .catch((err) => toast(err.message, "attn"))
+          .finally(() => { stopBtn.disabled = false; syncSplitComposerUI(); });
+      }
+      return;
+    }
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    if (view === "collie" && canSplit()) {
+      const sa = e.target.closest('#v-collie a[href^="#/"]');
+      if (sa && !e.target.closest("[data-stop-worker]")) {
+        const parsed = parseSplitHref(sa.getAttribute("href"));
+        if (parsed) {
+          e.preventDefault();
+          openSplit(parsed);
+          return;
+        }
+      }
+    }
     const a = e.target.closest('a[href^="#/"]');
     if (a && a.getAttribute("href") === location.hash) e.preventDefault();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || !isSplitOpen() || e.defaultPrevented) return;
+    if (e.isComposing || e.keyCode === 229 || document.activeElement?._composing) return;
+    if (document.querySelector("dialog[open]") || pickOpen) return;
+    if ($("#file-view")?.hidden === false) return;
+    if ($("#router-pop")?.hidden === false) return;
+    if ($("#quota-pop")?.hidden === false) return;
+    if ($("#notebook-pop")?.hidden === false) return;
+    if ($("#mobile-scale-pop")?.hidden === false) return;
+    if (typeof pendingOpen !== "undefined" && pendingOpen) return;
+    if (typeof pendingSelQuote !== "undefined" && pendingSelQuote) return;
+    if (typeof roleMentionState !== "undefined" && roleMentionState?.open) return;
+    if (typeof openInlineDecisionId !== "undefined" && openInlineDecisionId) return;
+    e.preventDefault();
+    closeSplit();
   });
 
   function routeKeyFor(v, id) {
@@ -505,6 +736,11 @@
       return;
     }
     saveCurrentScroll();
+    if (splitTarget && next !== "collie") {
+      closeSplit({ fromRoute: true, nextView: next, nextId: id });
+    } else if (splitTarget && !canSplit()) {
+      closeSplit();
+    }
     if (view === "file") cancelWideFile();
     if ($("#app")?.classList.contains("has-file") && (next === "file" || matchMedia("(max-width: 1000px)").matches)) closeFilePane();
     if (view === "ext" && (next !== "ext" || id !== extCur)) { closeExt(); }
@@ -513,15 +749,20 @@
     if (view === "devices" && next !== "devices") clearInterval(devTimer);
     if (next !== "collie") { pendingOpen = false; hideSelectionQuote?.(); toggleNotebookPop?.(false); }
     view = next;
-    current = next === "ext" ? null : id;
-    extCur = next === "ext" ? id : null;
+    if (next === "collie" && splitTarget) {
+      current = splitTarget.kind === "pane" ? splitTarget.id : null;
+      extCur = splitTarget.kind === "ext" ? splitTarget.id : null;
+    } else {
+      current = next === "ext" ? null : id;
+      extCur = next === "ext" ? id : null;
+    }
     document.body.classList.toggle("show-main", !!next);
     document.body.classList.toggle("reader-mode", next === "file");
     $("#v-collie").hidden = next !== "collie";
     $("#v-panel").hidden = !PANEL_VIEWS.has(next);
     $("#v-devices").hidden = next !== "devices";
-    $("#v-ext").hidden = next !== "ext";
-    $("#detail").hidden = next !== "pane";
+    $("#v-ext").hidden = !(next === "ext" || (next === "collie" && splitTarget?.kind === "ext"));
+    $("#detail").hidden = !(next === "pane" || (next === "collie" && splitTarget?.kind === "pane"));
     if ($("#v-file")) $("#v-file").hidden = next !== "file";
     const activeViewEl = next === "collie" ? $("#v-collie") : PANEL_VIEWS.has(next) ? $("#v-panel") : next === "devices" ? $("#v-devices") : next === "ext" ? $("#v-ext") : next === "pane" ? $("#detail") : next === "file" ? $("#v-file") : null;
     const slot = activeViewEl?.querySelector("[data-head-slot]"), topTools = $("#top-tools");
@@ -559,5 +800,12 @@
   }
   addEventListener("popstate", route);
   addEventListener("hashchange", route);
-  addEventListener("resize", () => { if (booted && !view && !narrow()) route(); });
+  const syncSplitViewport = () => {
+    if (isSplitOpen() && !canSplit()) closeSplit();
+  };
+  addEventListener("resize", () => {
+    syncSplitViewport();
+    if (booted && !view && !narrow()) route();
+  });
+  matchMedia(`(min-width: ${SPLIT_MIN_W}px)`).addEventListener?.("change", syncSplitViewport);
 

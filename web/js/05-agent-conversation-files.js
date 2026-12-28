@@ -29,6 +29,7 @@
       ? (v.kind === "codex" ? `正在执行，可直接输入补充指令向 ${KIND_LABEL[v.kind] || v.kind} 插话…` : `正在执行，可直接输入补充消息给 ${KIND_LABEL[v.kind] || v.kind || "Agent"}…`)
       : `给 ${KIND_LABEL[v.kind] || v.kind || "Agent"} 发消息…`;
     syncComposerBtn($("#composer"));
+    syncSplitComposerUI?.();
     if ($("#thread")?._redraw) $("#thread")._redraw();
   }
 
@@ -104,7 +105,9 @@
       if (oldMsgs && r.pane_id) keepThread("p:" + r.pane_id, oldMsgs);
       try { await readSnapshot("state"); renderSide(); } catch {}
       if (r.pane_id && r.pane_id !== current) {
-        location.hash = "#/p/" + encodeURIComponent(r.pane_id);
+        const nextHref = "#/p/" + encodeURIComponent(r.pane_id);
+        if (isSplitOpen()) openSplit({ kind: "pane", id: r.pane_id, href: nextHref });
+        else location.hash = nextHref;
       } else {
         renderHead();
       }
@@ -256,7 +259,7 @@
     const gen = ++paneStreamGen;
     const es = openES(paneURL(id, "chat"));
     stream = es;
-    const alive = () => gen === paneStreamGen && es === stream && id === current && view === "pane";
+    const alive = () => gen === paneStreamGen && es === stream && id === current && isPaneActive();
     const th = $("#thread");
     const key = "p:" + id;
     const keepExisting = th._threadKey === key && !!th._msgs && th.childElementCount > 0;
@@ -465,7 +468,9 @@
 
   const stick = (el, was) => {
     const s = scroller(el);
-    const curKey = routeKeyFor(view, view === "ext" ? extCur : current);
+    const curKey = el?.id === "thread" ? routeKeyFor("pane", current)
+      : el?.id === "x-thread" ? routeKeyFor("ext", extCur)
+      : routeKeyFor(view, view === "ext" ? extCur : current);
     if (pendingScrollRestore && pendingScrollRestore.key === curKey && pendingScrollRestore.until > Date.now()) {
       cancelThreadScrollPin(el);
       s._progScrollUntil = Math.max(s._progScrollUntil || 0, Date.now() + 140);
@@ -688,9 +693,10 @@
   document.addEventListener("click", (ev) => {
     const b = ev.target.closest("[data-act=ask-reply]");
     if (!b) return;
-    const form = b.closest("section.view")?.querySelector("form.composer:not([hidden])");
+    const sec = b.closest("section.view");
+    const form = sec?.querySelector("form.composer:not([hidden])") || (sec?.classList?.contains("is-docked") ? sec.querySelector("form.composer") : null);
     const input = form?.querySelector("textarea");
-    if (!form || !input) { toast("这里没法发消息，去电脑上回答", "attn"); return; }
+    if (!form || !input || input.disabled) { toast("这里没法发消息，去电脑上回答", "attn"); return; }
     input.value = b.dataset.text;
     grow(input);
     syncComposerBtn(form);
@@ -994,7 +1000,7 @@
       th._streaming = nextText ? { text: nextText, phase: nextPhase } : null;
     }
     const needRedraw = prevLiveSt !== l.status || prevStream !== nextStream;
-    if (prevLiveSt !== l.status) syncComposerBtn($("#composer"));
+    if (prevLiveSt !== l.status) { syncComposerBtn($("#composer")); syncSplitComposerUI?.(); }
     $("#thread").classList.toggle("asking", l.status === "blocked" && !!l.approval);
     const box = $("#live");
     const was = nearBottom(th);
@@ -1199,6 +1205,11 @@
     const bound = el?.closest?.("[data-file-machine]")?.dataset.fileMachine;
     if (bound !== undefined) return bound;
     if (el?.closest?.("#super-thread")) return undefined;
+    if (el?.closest?.("#detail")) return find(current)?.machine ?? "";
+    if (el?.closest?.("#v-ext")) {
+      const id = extCur || "";
+      return (id.startsWith("h:") ? hist.find((h) => h.id === id.slice(2)) : ext.find((x) => x.id === id))?.machine;
+    }
     if (view === "file") return wideOpenFile?.machine;
     if (view === "pane") return find(current)?.machine ?? "";
     if (view === "ext") {

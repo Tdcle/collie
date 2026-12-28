@@ -313,11 +313,22 @@
           <div class="d-name"><span id="x-name"></span><span class="kind" id="x-kind"></span><span class="tag" id="x-tag" hidden></span></div>
           <div class="d-meta"><span class="status" id="x-status"></span><span class="muted mono" id="x-cwd"></span></div>
         </div>
+        <div class="split-head-acts" id="x-split-acts" hidden>
+          <button type="button" class="split-act-btn" data-split-expand title="全屏展开完整会话" aria-label="全屏展开"><span>全屏展开</span><span class="split-act-arr" aria-hidden="true">↗</span></button>
+          <button type="button" class="icon-btn split-close-btn" data-split-close title="关闭分栏（Esc）" aria-label="关闭分栏"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+        </div>
         <div class="head-right" data-head-slot></div>
       </header>
       <div class="viewer chatbg">
         <div class="thread" id="x-thread"></div>
         <div class="working-row" id="x-working" hidden></div>
+      </div>
+      <div class="split-observer-bar" id="x-observer-bar" hidden>
+        <button type="button" class="split-observer-toggle" data-split-unfold="ext">
+          <span class="so-dot" aria-hidden="true"></span>
+          <span class="so-text">旁观模式 · 点此直接插话（将绕过主控）</span>
+        </button>
+        <button type="button" class="btn small danger-soft split-observer-stop" data-split-stop="ext" hidden title="中止当前任务">停止</button>
       </div>
       <form class="composer" id="x-composer">
         <button type="button" class="super-jump" id="x-jump" hidden aria-label="回到底部" title="回到底部">
@@ -351,6 +362,10 @@
           <div class="d-name"><span id="d-name"></span><span class="kind" id="d-kind"></span><span class="tag" id="d-worker" hidden></span></div>
           <div class="d-meta"><span class="status" id="d-status"></span><span id="d-context" hidden></span><span class="muted" id="d-model" hidden></span><span class="muted mono" id="d-cwd"></span></div>
         </div>
+        <div class="split-head-acts" id="d-split-acts" hidden>
+          <button type="button" class="split-act-btn" data-split-expand title="全屏展开完整会话" aria-label="全屏展开"><span>全屏展开</span><span class="split-act-arr" aria-hidden="true">↗</span></button>
+          <button type="button" class="icon-btn split-close-btn" data-split-close title="关闭分栏（Esc）" aria-label="关闭分栏"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+        </div>
         <div class="head-right" data-head-slot></div>
       </header>
 
@@ -362,6 +377,13 @@
         <div class="gone" id="gone" hidden>这个对话会话已结束。</div>
       </div>
 
+      <div class="split-observer-bar" id="d-observer-bar" hidden>
+        <button type="button" class="split-observer-toggle" data-split-unfold="pane">
+          <span class="so-dot" aria-hidden="true"></span>
+          <span class="so-text">旁观模式 · 点此直接插话（将绕过主控）</span>
+        </button>
+        <button type="button" class="btn small danger-soft split-observer-stop" data-split-stop="pane" hidden title="中止当前任务">停止</button>
+      </div>
       <form class="composer" id="composer">
         <button type="button" class="super-jump" id="d-jump" hidden aria-label="回到底部" title="回到底部">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v13M6.5 12.5L12 18l5.5-5.5"/></svg>

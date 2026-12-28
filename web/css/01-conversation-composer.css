@@ -1303,9 +1303,14 @@ a.event:hover, .event.expandable:hover { background: var(--bg-2); border-color: 
 .chip-wrap {
   flex: none; display: inline-flex; align-items: center;
   border: 1px solid var(--line-2); border-radius: 999px; background: var(--surface);
-  box-shadow: var(--shadow-xs); transition: border-color .14s, box-shadow .14s;
+  box-shadow: var(--shadow-xs); transition: border-color .14s, box-shadow .14s, background .14s;
 }
 .chip-wrap:hover { border-color: var(--fg-3); box-shadow: var(--shadow-sm); }
+.chip-wrap.is-split-active {
+  border-color: color-mix(in srgb, var(--signal) 48%, var(--line-2));
+  background: var(--signal-soft);
+  box-shadow: 0 0 0 2px var(--signal-soft);
+}
 .chip {
   display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px 5px 10px;
   font-size: 12px; font-weight: 550; text-decoration: none; color: var(--fg);

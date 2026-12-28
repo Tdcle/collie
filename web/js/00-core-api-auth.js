@@ -474,6 +474,7 @@
 
   // ───────────────────────────── auth
   function showLogin() {
+    closeSplit?.();
     liveBooted = false;
     dismissHubOfflineToast();
     resetSnapshots();
@@ -560,7 +561,7 @@
     notifyTransitions(m);
     state = m;
     renderSide();
-    if (view === "pane") renderHead();
+    if (isPaneActive()) renderHead();
   }
   function disconnectHub(r) {
     clearTimeout(r.gone);
@@ -628,7 +629,14 @@
   let sup = { router: { status: "asleep" }, entries: [], workers: [], roles: [], queued: 0 };
   let prevStatus = new Map();
   let view = null;     // "collie" | "auto" | "pane" | null
-  let current = null;  // pane id when view === "pane"
+  let current = null;  // pane id when view === "pane" or docked in split
+  const SPLIT_MIN_W = 1200;
+  let splitTarget = null; // null | { kind: "pane" | "ext", id: string, href: string }
+  let splitComposerExpanded = false;
+  const canSplit = () => (typeof innerWidth === "number" ? innerWidth : 0) >= SPLIT_MIN_W;
+  const isSplitOpen = () => view === "collie" && !!splitTarget;
+  const isPaneActive = () => view === "pane" || (view === "collie" && splitTarget?.kind === "pane");
+  const isExtActive = () => view === "ext" || (view === "collie" && splitTarget?.kind === "ext");
 
   // ───────────────────────────── shared multi-tab SSE transport
   // Web Locks on secure origins, lease election on LAN HTTP. The Hub
@@ -1163,7 +1171,7 @@
     if (!await readSnapshot(domain).catch(() => false) || isLoginVisible()) return;
     if (domain === "state") notifyTransitions(state);
     scheduleSuperRender();
-    if (view === "pane") renderHead();
+    if (typeof isPaneActive === "function" ? isPaneActive() : view === "pane") renderHead();
   }
   function reconcileLiveSnapshot() {
     refreshSnapshot("super");
@@ -1234,7 +1242,7 @@
       const next = mergedState();
       notifyTransitions(next);
       state = next;
-      if (view === "pane") renderHead();
+      if (typeof isPaneActive === "function" ? isPaneActive() : view === "pane") renderHead();
       scheduleSuperRender();
     });
     ev.onopen = () => {
@@ -1338,8 +1346,8 @@
     api("/api/seen", { body: { kind: e.kind, machine: e.machine || "", session: e.session } }).catch(() => {});
   }
   document.addEventListener("visibilitychange", () => {
-    if (view === "pane" && find(current)) markSeen(find(current));
-    if (view === "ext" && extCur && !extCur.startsWith("h:")) markExtSeen(ext.find((x) => x.id === extCur));
+    if (isPaneActive() && find(current)) markSeen(find(current));
+    if (isExtActive() && extCur && !extCur.startsWith("h:")) markExtSeen(ext.find((x) => x.id === extCur));
   });
 
   function notifyTransitions(next) {

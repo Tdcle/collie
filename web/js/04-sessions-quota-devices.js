@@ -49,12 +49,12 @@
     if (external) {
       ext = rows;
       extHash = nextHash;
-      if (view === "ext") renderExtHead();
+      if (isExtActive()) renderExtHead();
     } else {
       hist = rows;
       histHash = nextHash;
       if (view === "collie") scheduleSuperRender();
-      if (view === "ext" && extCur?.startsWith("h:")) renderHistHead(extCur.slice(2));
+      if (isExtActive() && extCur?.startsWith("h:")) renderHistHead(extCur.slice(2));
     }
     renderSide();
   }
@@ -105,6 +105,7 @@
     $("#x-hint").textContent = canResume && h.machine ? machineName(h.machine) : "";
     syncComposerBtn($("#x-composer"));
     renderExtChips(h?.kind, h?.machine, null, canResume && !h?.hub, "h:" + hid);
+    syncSplitComposerUI?.();
   }
   async function openHist(hid) {
     const gen = ++extStreamGen;
@@ -125,25 +126,29 @@
       el._pendingReset = false;
     }
     if (!hist.some((h) => h.id === hid)) await loadHistory();
-    if (gen !== extStreamGen || view !== "ext" || extCur !== key) return;
+    if (gen !== extStreamGen || !isExtActive() || extCur !== key) return;
     renderHistHead(hid);
     const h = hist.find((x) => x.id === hid);
     if (!h) { el.innerHTML = ""; return; }
     const active = historyExternal(h);
-    if (active?.can_send) { replaceHash("#/x/" + encodeURIComponent(active.id)); route(); return; }
+    if (active?.can_send) {
+      const nextHref = "#/x/" + encodeURIComponent(active.id);
+      if (isSplitOpen()) { openSplit({ kind: "ext", id: active.id, href: nextHref }); return; }
+      replaceHash(nextHref); route(); return;
+    }
     try {
       const q = new URLSearchParams({ kind: h.kind, session: h.session, cwd: h.cwd });
       if (h.machine) q.set("machine", h.machine);
       const r = await api("/api/transcript?" + q);
-      if (gen === extStreamGen && view === "ext" && extCur === key) {
+      if (gen === extStreamGen && isExtActive() && extCur === key) {
         resetEarlier(el, (c) => `/api/transcript?${q}&before=${c}`, key);
         el._msgs = r.messages || []; el._liveEarlier = r.earlier || 0;
         keepThread(key, el._msgs);
-        el._redraw = () => { if (gen === extStreamGen && view === "ext" && extCur === key) drawThread(threadMsgs(el), el, "这个会话没有消息。"); };
+        el._redraw = () => { if (gen === extStreamGen && isExtActive() && extCur === key) drawThread(threadMsgs(el), el, "这个会话没有消息。"); };
         el._redraw();
       }
     } catch (err) {
-      if (gen === extStreamGen && view === "ext" && extCur === key) el.innerHTML = `<div class="thread-empty">${esc(err.message)}</div>`;
+      if (gen === extStreamGen && isExtActive() && extCur === key) el.innerHTML = `<div class="thread-empty">${esc(err.message)}</div>`;
     }
   }
   function historyExternal(h) {
@@ -232,7 +237,9 @@
         hist = hist.filter((x) => x.id !== h.id);
         histHash = "";
         renderHist();
-        location.hash = "#/x/" + encodeURIComponent(matched.id);
+        const nextHref = "#/x/" + encodeURIComponent(matched.id);
+        if (isSplitOpen()) openSplit({ kind: "ext", id: matched.id, href: nextHref });
+        else location.hash = nextHref;
       } else {
         setTimeout(() => openHist(hid), 1200);
       }
@@ -589,7 +596,7 @@
   function extSoon() {
     if (extSoonT || extSoonN >= 15) return;
     extSoonN++;
-    extSoonT = setTimeout(() => { extSoonT = null; if (view === "ext") loadExternal(); }, 1500);
+    extSoonT = setTimeout(() => { extSoonT = null; if (isExtActive()) loadExternal(); }, 1500);
   }
   function extWorking(gone) {
     const box = $("#x-working");
@@ -633,6 +640,7 @@
       $("#x-input").disabled = true;
       if ($("#x-chips")) $("#x-chips").hidden = true;
       syncComposerBtn($("#x-composer"));
+      syncSplitComposerUI?.();
       if (!gone) extSoon();
       return;
     }
@@ -670,6 +678,7 @@
     $("#x-hint").textContent = canChat && e.machine ? machineName(e.machine) : "";
     syncComposerBtn($("#x-composer"));
     renderExtChips(e.kind, e.machine, e.run, canChat && !e.hub, "x:" + e.id);
+    syncSplitComposerUI?.();
     if ($("#x-thread")?._redraw) $("#x-thread")._redraw();
   }
   bindComposer($("#x-composer"), $("#x-input"), async (text) => {
@@ -744,15 +753,15 @@
     resetEarlier(el, (c) => `/api/external/${encodeURIComponent(id)}/earlier?before=${c}`, key);
     extSoonN = 0;
     if (!ext.some((e) => e.id === id)) await loadExternal();
-    if (gen !== extStreamGen || view !== "ext" || extCur !== id) return;
+    if (gen !== extStreamGen || !isExtActive() || extCur !== id) return;
     renderExtHead();
     // The stream drops when the hub restarts or the computer reconnects:
     // try again in a moment, keeping what is on screen.
     let tries = 0;
     const connect = () => {
-      if (gen !== extStreamGen || view !== "ext" || extCur !== id) return;
+      if (gen !== extStreamGen || !isExtActive() || extCur !== id) return;
       const es = extStream = openES(`/api/external/${encodeURIComponent(id)}/chat`);
-      const mine = () => gen === extStreamGen && es === extStream && view === "ext" && extCur === id;
+      const mine = () => gen === extStreamGen && es === extStream && isExtActive() && extCur === id;
       es.addEventListener("reset", (ev) => {
         if (!mine()) return;
         if (ev.data && JSON.parse(ev.data)?.truncated && !es._gapShown) {

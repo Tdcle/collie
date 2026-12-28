@@ -716,8 +716,8 @@
   async function refreshSessionMeta() {
     try { await readSnapshot("state"); } catch {}
     renderSide();
-    if (view === "pane") renderHead();
-    if (view === "ext") renderExtHead();
+    if (isPaneActive()) renderHead();
+    if (isExtActive()) renderExtHead();
   }
 
   function promptRenameSession(target) {

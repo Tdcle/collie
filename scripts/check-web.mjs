@@ -5175,4 +5175,308 @@ async function runLivePlanCardTests() {
 
 await runLivePlanCardTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card).");
+// 13. Desktop widescreen right-side split pane (>= 1200px) regression tests
+async function runDesktopSplitPaneTests() {
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const openedES = [];
+  const makeEl = (id = "") => {
+    const classes = new Set();
+    const el = {
+      id, hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false, disabled: false,
+      dataset: {}, style: { setProperty() {} },
+      classList: {
+        add(...cs) { cs.forEach((c) => classes.add(c)); },
+        remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+        toggle(c, force) {
+          const on = force === undefined ? !classes.has(c) : Boolean(force);
+          if (on) classes.add(c); else classes.delete(c);
+          return on;
+        },
+        contains(c) { return classes.has(c); },
+      },
+      children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 1000, clientHeight: 600, offsetWidth: 260,
+      selectedOptions: [],
+      addEventListener() {}, removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+      setAttribute() {}, removeAttribute() {}, focus() {}, select() {}, click() {}, scrollTo() {},
+      getBoundingClientRect() { return { left: 0, top: 0, right: 900, bottom: 40, width: 80, height: 32 }; },
+      querySelector(s) {
+        if (s === "[data-split-stop]") return getEl(id + ":stop");
+        if (s === "[data-split-unfold]") return getEl(id + ":unfold");
+        if (s === "[data-head-slot]") return getEl(id + ":slot");
+        return getEl(s);
+      },
+      querySelectorAll: () => [],
+      closest: () => null,
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+    };
+    el.parentElement = el;
+    el.parentNode = el;
+    return el;
+  };
+  const els = new Map();
+  const getEl = (s) => {
+    if (!els.has(s)) els.set(s, makeEl(s));
+    return els.get(s);
+  };
+  let openDialog = null;
+
+  class MockES {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSED = 2;
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.closed = false;
+      this._listeners = new Map();
+      openedES.push(this);
+    }
+    addEventListener(name, fn) {
+      if (!this._listeners.has(name)) this._listeners.set(name, []);
+      this._listeners.get(name).push(fn);
+    }
+    close() { this.closed = true; this.readyState = 2; }
+  }
+
+  const ctx = {
+    console,
+    setTimeout: (fn) => { Promise.resolve().then(fn); return 1; },
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    cancelAnimationFrame() {},
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
+    innerWidth: 1440, innerHeight: 900, isSecureContext: true,
+    navigator: { platform: "Win32", clipboard: { writeText: async () => {} } },
+    localStorage: { getItem: () => null, setItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    location: {
+      href: "https://hub.example/#/collie",
+      origin: "https://hub.example",
+      pathname: "/",
+      search: "",
+      hash: "#/collie",
+      hostname: "hub.example",
+      protocol: "https:",
+      replace(h) { this.hash = h; },
+      reload() {},
+    },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    MutationObserver: class { observe() {} },
+    EventSource: MockES,
+    Event: class { constructor(t) { this.type = t; } },
+    dispatchEvent() {},
+    addEventListener(ev, fn) {
+      if (!winListeners.has(ev)) winListeners.set(ev, []);
+      winListeners.get(ev).push(fn);
+    },
+    document: {
+      hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null,
+      hasFocus: () => true,
+      getElementById: (id) => getEl("#" + id),
+      querySelector: (s) => s === "dialog[open]" ? openDialog : getEl(s),
+      querySelectorAll: () => [],
+      createElement: (t) => makeEl(t),
+      addEventListener(ev, fn) {
+        if (!docListeners.has(ev)) docListeners.set(ev, []);
+        docListeners.get(ev).push(fn);
+      },
+    },
+    fetch: async (u) => {
+      const s = String(u);
+      if (s.includes("/api/super")) {
+        return {
+          ok: true, status: 200, headers: { get: () => "" },
+          json: async () => ({
+            router: { alive: true, status: "idle", kind: "codex", machine: "mac" },
+            entries: [{ id: "e1", role: "user", text: "派活看看", at: new Date().toISOString() }],
+            pending: [],
+            workers: [
+              { name: "w1", kind: "codex", driver: "app-server", machine: "mac", session: "s-w1", status: "working", cwd: "/tmp/p1" },
+            ],
+          }),
+        };
+      }
+      if (s.includes("/api/external")) {
+        return {
+          ok: true, status: 200, headers: { get: () => "" },
+          json: async () => ({
+            sessions: [
+              { id: "cx-s-w1@mac", kind: "codex", machine: "mac", session: "s-w1", title: "Worker W1", cwd: "/tmp/p1", live: true, status: "working", can_send: true, updated: new Date().toISOString() },
+            ],
+          }),
+        };
+      }
+      if (s.includes("/api/history")) {
+        return {
+          ok: true, status: 200, headers: { get: () => "" },
+          json: async () => ({
+            sessions: [
+              { id: "hist-ro", kind: "agy", machine: "mac", session: "s-old", title: "只读历史", cwd: "/tmp/old", ended: new Date().toISOString() },
+            ],
+          }),
+        };
+      }
+      if (s.includes("/api/transcript")) {
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ messages: [{ kind: "assistant", text: "历史记录" }], earlier: 0 }) };
+      }
+      if (s.includes("/api/state")) {
+        return {
+          ok: true, status: 200, headers: { get: () => "" },
+          json: async () => ({
+            ok: true,
+            machines: [{ id: "mac", name: "Mac", os: "darwin/arm64", online: true, agents: ["codex", "agy"] }],
+            agents: [{ pane_id: "pane-1", name: "p-worker", is_agent: true, kind: "codex", machine: "mac", cwd: "/tmp/p2", status: "working" }],
+            shells: [], projects: [], sessions: [], hubs: [], session_meta: {},
+          }),
+        };
+      }
+      return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true, models: [], efforts: [], hubs: [] }) };
+    },
+  };
+  ctx.window = ctx;
+  ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+  vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+  vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+  vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+  vm.runInContext(withFixture(appJS, "route, isSplitOpen, openSplit, closeSplit, expandSplit"), ctx, { filename: "web/app.js" });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const fireDocClick = (matchMap) => {
+    let prevented = false;
+    const ev = {
+      button: 0, defaultPrevented: false,
+      preventDefault() { prevented = true; this.defaultPrevented = true; },
+      target: { closest: (sel) => matchMap[sel] || null },
+    };
+    for (const fn of (docListeners.get("click") || [])) fn(ev);
+    return prevented;
+  };
+  const fireDocKey = (key, extra = {}) => {
+    let prevented = false;
+    const ev = {
+      key, defaultPrevented: false,
+      preventDefault() { prevented = true; this.defaultPrevented = true; },
+      ...extra,
+    };
+    for (const fn of (docListeners.get("keydown") || [])) fn(ev);
+    return prevented;
+  };
+
+  // Preserve left draft & scroll across split open/switch/close
+  getEl("#super-input").value = "未发送的主控草稿";
+  const superSc = getEl("#super-thread").parentElement;
+  superSc.scrollTop = 240;
+
+  // Initially no split auto-opened despite active worker
+  assert.equal(ctx.fixture.isSplitOpen(), false, "Active workers must NEVER auto-open split pane");
+  assert.equal(getEl(".main").classList.contains("has-split"), false);
+
+  // 1. Widescreen click on #/x/... inside #v-collie opens right split pane without hiding #v-collie
+  const preventedExt = fireDocClick({ '#v-collie a[href^="#/"]': { getAttribute: () => "#/x/cx-s-w1%40mac" } });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(preventedExt, true, "Widescreen click on #/x/... inside #v-collie must be intercepted for split");
+  assert.equal(ctx.fixture.isSplitOpen(), true);
+  assert.equal(ctx.location.hash, "#/collie", "Main route hash must stay #/collie when docked");
+  assert.equal(getEl("#v-collie").hidden, false, "#v-collie must stay visible in split mode");
+  assert.equal(getEl("#v-ext").hidden, false, "#v-ext must be visible when docked");
+  assert.equal(getEl("#v-ext").classList.contains("is-docked"), true);
+  assert.equal(getEl(".main").classList.contains("has-split"), true);
+  assert.equal(getEl("#x-split-acts").hidden, false, "Right split header actions must be visible");
+  assert.equal(getEl("#x-observer-bar").hidden, false, "Observer bar must be visible by default");
+  assert.equal(getEl("#x-composer").hidden, true, "Direct composer must be collapsed by default in observer mode");
+  assert.equal(getEl("#super-input").value, "未发送的主控草稿", "Left composer draft must be preserved");
+  assert.equal(superSc.scrollTop, 240, "Left scroll position must be preserved");
+
+  // 2. Clicking observer bar unfolds direct composer
+  fireDocClick({ "[data-split-unfold]": { dataset: { splitUnfold: "ext" } } });
+  assert.equal(getEl("#x-observer-bar").hidden, true, "Observer bar must hide after unfolding");
+  assert.equal(getEl("#x-composer").hidden, false, "Direct composer must expand on click");
+
+  // 3. Switching to another agent (#/p/pane-1) replaces right content & re-collapses observer bar
+  const extEsCountBefore = openedES.filter((es) => es.url.includes("/api/external/")).length;
+  fireDocClick({ '#v-collie a[href^="#/"]': { getAttribute: () => "#/p/pane-1" } });
+  await new Promise((r) => setTimeout(r, 20));
+  assert(extEsCountBefore >= 1 && openedES.filter((es) => es.url.includes("/api/external/")).every((es) => es.closed), "Previous ext SSE stream must close on switch");
+  assert.equal(getEl("#v-ext").hidden, true, "#v-ext must hide when switched to #detail");
+  assert.equal(getEl("#detail").hidden, false, "#detail must show when switched to #/p/pane-1");
+  assert.equal(getEl("#detail").classList.contains("is-docked"), true);
+  assert.equal(getEl("#d-observer-bar").hidden, false, "Observer bar must re-collapse on agent switch");
+  assert.equal(getEl("#composer").hidden, true, "#composer must be collapsed by default on agent switch");
+
+  // 4. Read-only history (#/h/hist-ro) hides both composer and observer bar
+  fireDocClick({ '#v-collie a[href^="#/"]': { getAttribute: () => "#/h/hist-ro" } });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(getEl("#v-ext").hidden, false);
+  assert.equal(getEl("#x-observer-bar").hidden, true, "Read-only history must not show observer bar");
+  assert.equal(getEl("#x-composer").hidden, true, "Read-only history must not show composer");
+
+  // 5. Safe Esc: blocked by open dialog or IME composition; closes split when safe
+  openDialog = { open: true };
+  fireDocKey("Escape");
+  assert.equal(ctx.fixture.isSplitOpen(), true, "Esc must not close split while a modal dialog is open");
+  openDialog = null;
+  fireDocKey("Escape", { isComposing: true });
+  assert.equal(ctx.fixture.isSplitOpen(), true, "Esc must not close split during IME composition");
+  fireDocKey("Escape");
+  assert.equal(ctx.fixture.isSplitOpen(), false, "Safe Esc must close split pane");
+  assert.equal(getEl(".main").classList.contains("has-split"), false);
+  assert.equal(getEl("#v-ext").hidden, true);
+  assert.equal(getEl("#super-input").value, "未发送的主控草稿", "Left draft must survive closing split");
+
+  // 6. Full-screen expand (全屏展开 ↗) jumps to #/p/pane-1 and exits split
+  fireDocClick({ '#v-collie a[href^="#/"]': { getAttribute: () => "#/p/pane-1" } });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(ctx.fixture.isSplitOpen(), true);
+  fireDocClick({ "[data-split-expand]": {} });
+  assert.equal(ctx.location.hash, "#/p/pane-1", "Expand must navigate hash to full-screen pane route");
+  ctx.fixture.route();
+  assert.equal(ctx.fixture.isSplitOpen(), false, "Route transition to #/p/pane-1 must exit split mode");
+  assert.equal(getEl(".main").classList.contains("has-split"), false);
+  assert.equal(getEl("#v-collie").hidden, true);
+  assert.equal(getEl("#detail").hidden, false);
+  assert.equal(getEl("#detail").classList.contains("is-docked"), false);
+  assert.equal(getEl("#composer").hidden, false);
+
+  // 7. Route leave cleanup (e.g. #/collie with split -> #/eval)
+  ctx.location.hash = "#/collie";
+  ctx.fixture.route();
+  fireDocClick({ '#v-collie a[href^="#/"]': { getAttribute: () => "#/p/pane-1" } });
+  assert.equal(ctx.fixture.isSplitOpen(), true);
+  ctx.location.hash = "#/eval";
+  ctx.fixture.route();
+  assert.equal(ctx.fixture.isSplitOpen(), false, "Leaving #/collie to #/eval must exit split");
+  assert.equal(getEl(".main").classList.contains("has-split"), false);
+  assert.equal(getEl("#detail").hidden, true);
+
+  // 8. Narrow screen (< 1200px) fallback & resize cleanup
+  ctx.location.hash = "#/collie";
+  ctx.fixture.route();
+  fireDocClick({ '#v-collie a[href^="#/"]': { getAttribute: () => "#/p/pane-1" } });
+  assert.equal(ctx.fixture.isSplitOpen(), true);
+  ctx.innerWidth = 1000;
+  for (const fn of (winListeners.get("resize") || [])) fn();
+  assert.equal(ctx.fixture.isSplitOpen(), false, "Shrinking window below 1200px must cleanly exit split");
+  assert.equal(getEl(".main").classList.contains("has-split"), false);
+  assert.equal(getEl("#detail").hidden, true);
+  const preventedNarrow = fireDocClick({ '#v-collie a[href^="#/"]': { getAttribute: () => "#/p/pane-1" } });
+  assert.equal(preventedNarrow, false, "Below 1200px, clicking agent link must NOT intercept (falls back to full-page route)");
+
+  // 9. Static markup & CSS contract check
+  const idxHTML = fs.readFileSync("web/index.html", "utf8");
+  for (const needle of ['id="x-split-acts"', 'id="d-split-acts"', 'id="x-observer-bar"', 'id="d-observer-bar"', "旁观模式 · 点此直接插话（将绕过主控）"]) {
+    assert(idxHTML.includes(needle), `Missing split markup in web/index.html: ${needle}`);
+  }
+  const css00 = fs.readFileSync("web/css/00-tokens-layout.css", "utf8");
+  assert(css00.includes("@media (min-width: 1200px)") && css00.includes(".main.has-split") && css00.includes(".split-observer-bar"), "Missing widescreen split CSS rules in 00-tokens-layout.css");
+}
+
+await runDesktopSplitPaneTests();
+
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane).");
