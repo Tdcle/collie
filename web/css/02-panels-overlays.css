@@ -659,10 +659,11 @@ dialog.sheet.launch-sheet { width: min(560px, 94vw); }
 }
 .machine-pick button.on svg { color: var(--signal); }
 
-/* ─── notebook (对话区右上角悬浮小本本胶囊与浮卡) ─── */
+/* ─── notebook (对话区左上角悬浮小本本胶囊与浮卡) ─── */
 .super-stage { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.super-stage .thread { padding-top: 12px; }
 .nb-float {
-  position: absolute; top: 12px; right: 16px; z-index: 14;
+  position: relative; left: 16px; align-self: flex-start; margin: 12px 0 4px; z-index: 14;
   display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 11px;
   border-radius: 999px; border: 1px solid var(--line);
   background: color-mix(in srgb, var(--surface) 88%, var(--bg));
@@ -891,7 +892,7 @@ dialog.sheet.launch-sheet { width: min(560px, 94vw); }
 
 @media (max-width: 760px) {
   .nb-float {
-    top: 8px; right: 10px;
+    margin-top: 8px;
     height: 28px; padding: 0 9px; gap: 4px; font-size: 11.5px;
   }
   .nb-backdrop {
@@ -899,10 +900,7 @@ dialog.sheet.launch-sheet { width: min(560px, 94vw); }
     background: rgba(15, 23, 42, .34); backdrop-filter: blur(2px);
   }
   .nb-pop {
-    left: 8px; right: 8px;
-    top: calc(env(safe-area-inset-top) + 12px);
-    width: auto; max-width: calc(100vw - 16px);
-    max-height: calc(var(--vh, 100dvh) - env(safe-area-inset-top) - 24px);
+    width: calc(100vw - 32px);
     border-radius: 16px;
   }
   .nb-search { font-size: 14px; }

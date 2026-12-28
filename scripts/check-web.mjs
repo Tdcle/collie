@@ -2702,7 +2702,7 @@ async function runP2FrontendTests() {
 
 await runP2FrontendTests();
 
-// 9. Main conversation flow must NOT render legacy .deliv-strip (superseded by top-right #notebook-pop)
+// 9. Main conversation flow must NOT render legacy .deliv-strip (superseded by top-left #notebook-pop)
 async function runNoDeliverablesStripTests() {
   const els = new Map();
   const makeEl = (id = "") => {
@@ -2743,7 +2743,7 @@ async function runNoDeliverablesStripTests() {
       { id: "d-u1", role: "user", text: "生成报告并编译", at: now },
       { id: "d-sp1", role: "event", tone: "spawn", ref: "w_win", text: "w_win 启动：编译并写报告", at: now },
       { id: "d-dn1", role: "event", tone: "done", ref: "w_win", text: "w_win 回报：已写入 C:\\Users\\26422\\proj\\report.md 与 C:\\Users\\26422\\wlc.pending.exe", at: now },
-      { id: "d-c1", role: "collie", text: "已完成，详情见右上角小本本。", at: now },
+      { id: "d-c1", role: "collie", text: "已完成，详情见左上角小本本。", at: now },
     ],
     pending: [],
     workers: [
@@ -2832,7 +2832,7 @@ async function runNoDeliverablesStripTests() {
   await new Promise((r) => setTimeout(r, 50));
 
   const html = getEl("#super-thread").innerHTML;
-  assert(html.includes("已完成，详情见右上角小本本。"), "Main conversation reply must still render");
+  assert(html.includes("已完成，详情见左上角小本本。"), "Main conversation reply must still render");
   assert(!html.includes("deliv-strip"), "Main conversation cards must NOT render legacy .deliv-strip");
 }
 
@@ -2847,7 +2847,7 @@ async function runNotebookTests() {
   const dockBtns = dockMatch[0].match(/class="dock-btn"/g) || [];
   assert.equal(dockBtns.length, 4, "Bottom .side-dock must have exactly 4 buttons");
   assert(indexHtml.includes('id="notebook-btn"') && indexHtml.includes('id="notebook-dot"') && indexHtml.includes('id="notebook-pop"'),
-    "web/index.html must include top-right #notebook-btn, #notebook-dot, and #notebook-pop");
+    "web/index.html must include top-left #notebook-btn, #notebook-dot, and #notebook-pop");
 
   const listeners = new Map();
   const winListeners = new Map();
@@ -3138,8 +3138,29 @@ async function runNotebookTests() {
   // 10b. Open popover when empty -> shows empty states and closes open #cmdk search dialog
   getEl("#cmdk").open = true;
   notebookFetches.length = 0;
+  const nbBtn = getEl("#notebook-btn"), nbPop = getEl("#notebook-pop");
+  nbBtn.getBoundingClientRect = () => ({ left: 320, right: 404, bottom: 112 });
+  nbPop.offsetWidth = 340;
   await fireClick("#notebook-btn", "#notebook-btn", getEl("#notebook-btn"));
   assert.equal(getEl("#notebook-pop").hidden, false, "Clicking #notebook-btn should open #notebook-pop");
+  assert.equal(nbPop.style.left, "320px", "Anchor to the left edge of the button in the conversation pane");
+  assert.equal(nbPop.style.top, "120px", "Open below the notebook button");
+  const reposition = winListeners.get("resize").find((fn) => fn.name === "positionNotebookPop");
+  for (const [width, height, left, bottom, popWidth, expectedLeft] of [
+    [375, 812, 16, 104, 343, 16],
+    [375, 250, 0, 104, 343, 10],
+    [1024, 272, 920, 120, 340, 674],
+    [1440, 900, 320, 112, 340, 320],
+  ]) {
+    ctx.innerWidth = width;
+    ctx.innerHeight = height;
+    nbBtn.getBoundingClientRect = () => ({ left, right: left + 84, bottom });
+    nbPop.offsetWidth = popWidth;
+    reposition();
+    assert.equal(nbPop.style.left, `${expectedLeft}px`, "Notebook must stay within both viewport edges");
+    assert.equal(nbPop.style.top, `${bottom + 8}px`);
+    assert.equal(nbPop.style.maxHeight, `${height - bottom - 8 - 14}px`, "Short viewports must scroll inside the notebook");
+  }
   assert.equal(getEl("#cmdk").open, false, "Opening notebook should close #cmdk search dialog");
   assert(notebookFetches.some((u) => u === "/api/super/notebook"), "Opening notebook should fetch GET /api/super/notebook");
   const failure = getEl("#notebook-pop").innerHTML;
@@ -3173,7 +3194,7 @@ async function runNotebookTests() {
         total: 4,
         steps: [
           { status: "done", text: "移除旧收藏" },
-          { status: "done", text: "实现右上角浮卡" },
+          { status: "done", text: "实现左上角浮卡" },
           { status: "active", text: "运行单测" },
           { status: "todo", text: "真 Chrome 验收" },
           { status: "todo", text: "第五条不展示" },
@@ -6219,6 +6240,9 @@ async function runLayoutRelocationAndQuotaDedupTests() {
 
   const superStageMatch = /<div class="super-stage">([\s\S]*?)<div class="viewer chatbg">/.exec(idxHTML);
   assert(superStageMatch && superStageMatch[1].includes('id="notebook-btn"') && superStageMatch[1].includes('class="nb-float"') && superStageMatch[1].includes('id="notebook-dot"'), "#notebook-btn must float inside .super-stage above .viewer.chatbg");
+  const panels = fs.readFileSync("web/css/02-panels-overlays.css", "utf8");
+  assert.match(panels, /\.nb-float\s*\{[^}]*left:\s*16px;[^}]*align-self:\s*flex-start;/, "Reserve space at the top left of the chat for the notebook");
+  assert.doesNotMatch(panels, /\.nb-float\s*\{[^}]*\bright:/, "Mobile must not re-anchor the notebook on the right");
 
   const cbarMatch = /<form class="composer" id="super-composer">[\s\S]*?<div class="cbar">([\s\S]*?)<\/div>\s*<\/div>/.exec(idxHTML);
   assert(cbarMatch && cbarMatch[1].includes('id="quota-btn"') && cbarMatch[1].includes('id="quota-dot"') && !cbarMatch[1].includes("hq-label") && !cbarMatch[1].includes("quota-pill"), "#quota-btn must be icon-only in #super-composer .cbar without text label or pill");
@@ -6348,4 +6372,4 @@ async function runLayoutRelocationAndQuotaDedupTests() {
 
 await runLayoutRelocationAndQuotaDedupTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup).");
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup).");

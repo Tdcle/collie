@@ -404,7 +404,7 @@
     }
   }
 
-  // ───────────────────────────── notebook (主对话右上角轻量小本本浮卡)
+  // ───────────────────────────── notebook (主对话左上角轻量小本本浮卡)
   let nbOpen = false;
   let nbLoading = false;
   let nbLoaded = false;
@@ -702,20 +702,13 @@
   }
   function positionNotebookPop() {
     const btn = $("#notebook-btn"), pop = $("#notebook-pop");
-    if (!pop || pop.hidden) return;
-    if (innerWidth <= 760) {
-      pop.style.left = "";
-      pop.style.top = "";
-      pop.style.maxHeight = "";
-      return;
-    }
-    const r = btn?.getBoundingClientRect?.() || { right: innerWidth - 16, bottom: 56 };
-    const popW = Math.min(340, innerWidth - 20);
-    const left = Math.max(10, Math.min(innerWidth - popW - 10, r.right - popW));
-    const top = Math.min(innerHeight - 160, Math.max(8, r.bottom + 8));
+    if (!btn || !pop || pop.hidden) return;
+    const r = btn.getBoundingClientRect();
+    const left = Math.max(10, Math.min(r.left, innerWidth - pop.offsetWidth - 10));
+    const top = Math.max(8, Math.min(r.bottom + 8, innerHeight - 16));
     pop.style.left = `${left}px`;
     pop.style.top = `${top}px`;
-    pop.style.maxHeight = `${Math.max(200, innerHeight - top - 14)}px`;
+    pop.style.maxHeight = `${Math.max(0, innerHeight - top - 14)}px`;
   }
   function renderNotebookPop({ keepSearchFocus = false } = {}) {
     const pop = $("#notebook-pop");
