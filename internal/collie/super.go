@@ -837,6 +837,9 @@ func contains(list []string, v string) bool {
 // ---------------------------------------------------------------- run loop
 
 func (sp *Super) Run(ctx context.Context) {
+	inventoryDone := make(chan struct{})
+	go func() { defer close(inventoryDone); sp.runMemoryInventory(ctx) }()
+	defer func() { <-inventoryDone }()
 	if sp.s.receipts != nil {
 		done := make(chan struct{})
 		go func() { defer close(done); sp.runSidebarWatches(ctx) }()

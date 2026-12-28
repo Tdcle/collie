@@ -102,6 +102,8 @@ func (sp *Super) ensureRouterAfter(ctx context.Context, ticket *handoffRecord, r
 			}
 		}
 		resumed, err := sp.openRouterEngine(lctx, targetMachine, kind, rdir, model, effort)
+		var watch handoverWatch
+		defer func() { sp.saveWatch(watch) }()
 		sp.mu.Lock()
 		defer sp.mu.Unlock()
 		if err != nil {
@@ -113,6 +115,10 @@ func (sp *Super) ensureRouterAfter(ctx context.Context, ticket *handoffRecord, r
 		if !resumed && sp.routerEngine != nil {
 			sp.routerEngine.handoff = ticket
 			sp.routerEngine.rotated = rotation != nil
+			if rotation != nil {
+				watch = handoverWatch{ID: sp.routerEngine.HandleID, Session: sp.routerEngine.SessionID, At: time.Now().UnixMilli()}
+				sp.routerEngine.watch = watch
+			}
 		}
 		sp.routerActiveMachine = machineID
 		if rotation != nil && rotation.silent && !resumed {
@@ -523,7 +529,13 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 			wait := waits[n]
 			log.Printf("router %s error (%d/%d), retrying silently in %s: %s", class.logLabel(), sp.routerRetries, len(waits), wait, msg)
 			sp.scheduleRouterRetryLocked(wait, wasChat, pane)
+			var watch handoverWatch
+			if re := sp.routerEngine; re != nil && re.watch.ID != "" && re.watch.Turns < 2 {
+				re.watch.Bad = true
+				watch = re.watch
+			}
 			sp.mu.Unlock()
+			sp.saveWatch(watch)
 			return
 		}
 		attempts := sp.routerRetries

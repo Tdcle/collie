@@ -97,6 +97,10 @@ CREATE TABLE IF NOT EXISTS context_packets (
 );
 CREATE INDEX IF NOT EXISTS context_session ON context_packets(session_key,project_id,delivered_at);
 CREATE INDEX IF NOT EXISTS context_window ON context_packets(delivered_at);
+CREATE TABLE IF NOT EXISTS memory_obs (
+ k TEXT PRIMARY KEY, at INTEGER, kind TEXT, project TEXT, data TEXT
+);
+CREATE INDEX IF NOT EXISTS memory_obs_window ON memory_obs(kind,at);
 CREATE TABLE IF NOT EXISTS memory_review_events (
  kind TEXT NOT NULL, created_at INTEGER NOT NULL
 );

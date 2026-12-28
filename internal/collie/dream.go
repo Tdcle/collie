@@ -116,8 +116,16 @@ func snapshotDreamMemory(memDir string) *dreamMemorySnapshot {
 // charBigramDice < 0.6 and whose removed content does not appear in archive
 // additions is automatically restored from the snapshot.
 func guardDreamMemoryLoss(memDir string, before *dreamMemorySnapshot) []string {
+	restored, _, _ := auditDreamMemory(memDir, before)
+	return restored
+}
+
+// Count attempted losses even when restoration fails. A low-similarity
+// replacement without shrinkage is observational only, confirmed by the
+// post snapshot. Keep the existing restoration threshold unchanged.
+func auditDreamMemory(memDir string, before *dreamMemorySnapshot) (restored []string, loss, replaced bool) {
 	if before == nil || len(before.active) == 0 || strings.TrimSpace(memDir) == "" {
-		return nil
+		return
 	}
 	afterSnap := snapshotDreamMemory(memDir)
 	var archBuf strings.Builder
@@ -142,7 +150,6 @@ func guardDreamMemoryLoss(memDir string, before *dreamMemorySnapshot) []string {
 	}
 	sort.Strings(keys)
 
-	var restored []string
 	for _, rel := range keys {
 		orig := before.active[rel]
 		beforeRunes := len(normalizeForDice(orig))
@@ -152,7 +159,7 @@ func guardDreamMemoryLoss(memDir string, before *dreamMemorySnapshot) []string {
 		after := afterSnap.active[rel]
 		afterRunes := len(normalizeForDice(after))
 		// Only trigger when a non-empty file loses more than 40% of its runes.
-		if afterRunes*100 >= beforeRunes*60 {
+		if orig == after {
 			continue
 		}
 		dice := charBigramDice(orig, after)
@@ -165,6 +172,13 @@ func guardDreamMemoryLoss(memDir string, before *dreamMemorySnapshot) []string {
 				continue
 			}
 		}
+		if afterRunes*100 >= beforeRunes*60 {
+			if charBigramCoverage(orig, after) < dreamArchiveDiceThreshold {
+				replaced = true
+			}
+			continue
+		}
+		loss = true
 		dst := filepath.Join(memDir, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 			log.Printf("dream anti-loss guard: mkdir %s: %v", rel, err)
@@ -177,7 +191,7 @@ func guardDreamMemoryLoss(memDir string, before *dreamMemorySnapshot) []string {
 		log.Printf("dream anti-loss guard: restored %s (runes %d->%d, dice=%.3f)", rel, beforeRunes, afterRunes, dice)
 		restored = append(restored, rel)
 	}
-	return restored
+	return
 }
 
 func (sp *Super) dreaming() bool {
@@ -1063,10 +1077,16 @@ func (sp *Super) finishDream(ctx context.Context, d *dreamRun) {
 		confirmedTerminated = !stateUnknown
 	}
 
-	restoredFiles := guardDreamMemoryLoss(filepath.Join(sp.routerDir(), "memory"), memBefore)
+	restoredFiles, loss, replaced := auditDreamMemory(sp.memDir(), memBefore)
 	journal := filepath.Join(sp.routerDir(), "dreams", journalName(d.at)+".md")
 	summary := dreamSummary(journal)
-	sp.snapshotMemoryHistory(ctx, "dream: post")
+	committed := sp.snapshotMemoryHistory(ctx, "dream: post")
+	if reason == "nightly" {
+		sp.observe("dream", journalName(d.at), d.at.UnixMilli(), struct {
+			Abnormal bool
+			Restored int
+		}{loss || committed && replaced, len(restoredFiles)})
+	}
 	audit := sp.dreamMemoryAudit()
 	log.Printf("dream: %s", audit)
 	if summary != "" {

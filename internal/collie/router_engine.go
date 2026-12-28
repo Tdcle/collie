@@ -62,6 +62,9 @@ type routerEngineState struct {
 	Sending         bool
 	TurnSeq         uint64
 	rotated         bool
+	watch           handoverWatch
+	retryTurn       bool
+	noteTools       map[string]memoryTool
 	idleSince       time.Time
 	handoff         *handoffRecord
 }
@@ -285,6 +288,9 @@ func (sp *Super) openRouterEngine(ctx context.Context, target *Machine, kind, cw
 	if ref.Epoch != 0 {
 		re.Epoch = ref.Epoch
 	}
+	if resumed {
+		re.watch = sp.resumeWatch(re.SessionID)
+	}
 
 	sp.mu.Lock()
 	if !sp.routerEngineEnabledLocked() || kinds[sp.st.Settings.RouterKind] != canonical || routerMachineID(sp.st.Settings) != machineID {
@@ -352,6 +358,7 @@ func (sp *Super) sendRouterTurn(ctx context.Context, text string, list []*Trigge
 	re.handoff = nil
 	re.idleSince = time.Time{}
 	re.Sending = true
+	re.retryTurn = len(list) == 0 && text == routerRetryPrompt
 	re.TurnSeq++
 	w := re.worker()
 	ref := re.ref()
@@ -379,6 +386,8 @@ func (sp *Super) sendRouterTurn(ctx context.Context, text string, list []*Trigge
 		if err := sp.armInstructionsGuard(w.Machine); err != nil {
 			return fmt.Errorf("arm instructions guard: %w", err)
 		}
+	} else if len(list) > 0 && len(fromHuman(list)) == 0 && h == nil {
+		sp.watchInstructions()
 	}
 	if ticket != nil && inject {
 		if delta := sp.takeHandoff(ticket, w); delta != "" {
@@ -586,11 +595,21 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 		cur.Cursor = page.NextCursor
 	}
 	sawTurnCompleted := false
+	var reads []string
+	var watch handoverWatch
+	gap := page.Truncated
+	if gap {
+		cur.watch = handoverWatch{}
+		clear(cur.noteTools)
+	}
 	fatalFault := false
 	clearPersistedSession := false
 	for _, rec := range page.Records {
 		ev, err := UnmarshalEngineEvent(rec.Event)
 		if err != nil {
+			gap = true
+			cur.watch = handoverWatch{}
+			clear(cur.noteTools)
 			if sp.handover != nil {
 				sp.handover.invalid = true
 			}
@@ -613,6 +632,7 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 				backfillDefault = v.RunInfo.Model
 			}
 		case *ToolActivity:
+			reads = append(reads, cur.noteReads(v)...)
 			if step := routerStepFromToolActivity(v); step != "" {
 				sp.routerStep = step
 				sp.routerStepAt = time.Now()
@@ -637,6 +657,10 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 				})
 			}
 		case *TurnCompleted:
+			clear(cur.noteTools)
+			if sp.handover == nil && cur.watch.complete(v.TurnID, v.Status, cur.UserInterrupted, cur.retryTurn) {
+				watch = cur.watch
+			}
 			sawTurnCompleted = true
 			cur.ActiveTurnID = ""
 			cur.Status = "idle"
@@ -698,6 +722,9 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 		}
 	}
 	if fatalFault {
+		if !sawTurnCompleted && sp.handover == nil && cur.watch.complete(cur.ActiveTurnID, "failed", false, cur.retryTurn) {
+			watch = cur.watch
+		}
 		if clearPersistedSession {
 			log.Printf("router engine handle %s corrupted (%s); clearing persisted session", handleID, cur.LastError)
 		} else {
@@ -710,6 +737,7 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 	}
 	sp.mu.Unlock()
 
+	sp.recordRouterObservations(reads, gap, watch)
 	if len(backfillModels) > 0 && sp.s != nil {
 		sp.s.backfillACPModels(backfillMachine, backfillModels, backfillDefault)
 	}

@@ -51,6 +51,7 @@ type evalReport struct {
 	Sections      []evalSection `json:"sections"`
 	Anomalies     []evalAnomaly `json:"anomalies"`
 	Charts        *evalCharts   `json:"charts,omitempty"`
+	Utility       memoryUtility `json:"utility"`
 }
 
 func evalSince(window string, now time.Time) (int64, error) {
@@ -204,6 +205,9 @@ func (r *evalReport) readLedger(ctx context.Context, db *sql.DB, since int64) er
 		return err
 	}
 	if err := r.memoryMetrics(ctx, tx, since, now); err != nil {
+		return err
+	}
+	if err := r.Utility.read(ctx, tx, since, now); err != nil {
 		return err
 	}
 	if err := r.deliveryMetrics(ctx, tx, since, now, n); err != nil {

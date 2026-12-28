@@ -122,6 +122,7 @@ func truncateOversizedToolActivity(raw json.RawMessage, event EngineEvent) json.
 }
 
 type decodedEngineRecord struct {
+	tool  *memoryTool
 	rec   EngineRecord
 	event EngineEvent
 	hdr   EventHeader
@@ -146,8 +147,12 @@ func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap Sess
 		if h.SessionRef != wantRef || h.Sequence == 0 || r.Cursor == 0 {
 			return "", errors.New("foreign engine event")
 		}
+		var tool *memoryTool
+		if v, ok := e.(*ToolActivity); ok {
+			tool = extractMemoryTool(v)
+		}
 		r.Event = truncateOversizedToolActivity(r.Event, e)
-		decoded = append(decoded, decodedEngineRecord{rec: r, event: e, hdr: h})
+		decoded = append(decoded, decodedEngineRecord{rec: r, event: e, hdr: h, tool: tool})
 	}
 	tx, err := l.db.Begin()
 	if err != nil {
@@ -176,6 +181,7 @@ func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap Sess
 		defer insertStmt.Close()
 	}
 	turns := map[string]turnActivity{}
+	var observed []decodedEngineRecord
 	var fatal *Fault
 	var report string
 	changed := false
@@ -191,6 +197,9 @@ func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap Sess
 		}
 		if n == 0 {
 			continue
+		}
+		if _, end := e.(*TurnCompleted); end || d.tool != nil {
+			observed = append(observed, d)
 		}
 		if _, ready := e.(*Ready); !ready {
 			a := turns[h.TurnID]
@@ -276,6 +285,9 @@ func (l *TaskLedger) consumeEnginePage(w Worker, page EngineEventPage, snap Sess
 		}
 	}
 	if err := m.recordActivity(w, turns); err != nil {
+		return "", err
+	}
+	if err := m.observeWorker(w, observed, page.Truncated); err != nil {
 		return "", err
 	}
 	if err := tx.Commit(); err != nil {

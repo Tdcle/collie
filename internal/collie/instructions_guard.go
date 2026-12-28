@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Serialize captures, trusted editor saves and compare/restore. Only sample
@@ -21,13 +22,15 @@ type instructionsGuard struct {
 	mu      sync.Mutex
 	gen     atomic.Uint64
 	pending *instructionsSnapshot
+	passive *instructionsSnapshot
 }
 
 type instructionsSnapshot struct {
-	Machine string
-	Existed bool
-	Content []byte
-	SHA256  [32]byte
+	ObservationID string
+	Machine       string
+	Existed       bool
+	Content       []byte
+	SHA256        [32]byte
 }
 
 func pureWebhookBatch(list []*Trigger) bool {
@@ -41,33 +44,64 @@ func pureWebhookBatch(list []*Trigger) bool {
 
 func (sp *Super) instructionsPath() string { return filepath.Join(sp.memDir(), "instructions.md") }
 
+// Other unattended batches are observed only. They must never acquire
+// webhook rollback semantics or change the contents of a prompt.
+func (sp *Super) watchInstructions() {
+	g := &sp.instructions
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.pending != nil || g.passive != nil {
+		return
+	}
+	snap, err := sp.captureInstructions()
+	if err != nil {
+		return
+	}
+	snap.ObservationID = uuid4()
+	snap.Content = nil
+	g.passive = snap
+	g.gen.Add(1)
+}
+
+func (sp *Super) captureInstructions() (*instructionsSnapshot, error) {
+	if err := checkMemoryPath(sp.routerDir(), filepath.Join("memory", "instructions.md")); err != nil {
+		return nil, err
+	}
+	snap := &instructionsSnapshot{}
+	info, err := os.Lstat(sp.instructionsPath())
+	if os.IsNotExist(err) {
+		return snap, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("invalid instructions.md mode: %v", info.Mode())
+	}
+	data, err := os.ReadFile(sp.instructionsPath())
+	if err != nil {
+		return nil, err
+	}
+	snap.Existed = true
+	snap.Content = data
+	snap.SHA256 = sha256.Sum256(data)
+	return snap, nil
+}
+
 // Persist before sending. Even if the Hub exits before the receipt arrives,
 // its next startup can reconcile the original bytes.
 func (sp *Super) armInstructionsGuard(machine string) error {
 	g := &sp.instructions
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.pending != nil {
+	if g.pending != nil || g.passive != nil {
 		return errors.New("previous webhook guard still pending")
 	}
-	if err := checkMemoryPath(sp.routerDir(), filepath.Join("memory", "instructions.md")); err != nil {
+	snap, err := sp.captureInstructions()
+	if err != nil {
 		return err
 	}
-	snap := &instructionsSnapshot{Machine: machine}
-	path := sp.instructionsPath()
-	fi, err := os.Lstat(path)
-	if err == nil {
-		if !fi.Mode().IsRegular() {
-			return fmt.Errorf("invalid instructions.md mode: %v", fi.Mode())
-		}
-		if snap.Content, err = os.ReadFile(path); err != nil {
-			return err
-		}
-		snap.Existed = true
-		snap.SHA256 = sha256.Sum256(snap.Content)
-	} else if !os.IsNotExist(err) {
-		return err
-	}
+	snap.Machine, snap.ObservationID = machine, uuid4()
 	if sp.db != nil {
 		data, err := json.Marshal(snap)
 		if err != nil {
@@ -110,6 +144,7 @@ func (sp *Super) clearInstructionsGuardLocked() error {
 		}
 	}
 	g.pending = nil
+	g.passive = nil
 	g.gen.Add(1)
 	return nil
 }
@@ -154,21 +189,43 @@ func (snap *instructionsSnapshot) restore(routerDir string) (bool, error) {
 func (sp *Super) verifyInstructionsGuard(gen uint64, clear bool) error {
 	g := &sp.instructions
 	g.mu.Lock()
-	if gen != g.gen.Load() || g.pending == nil {
+	if gen != g.gen.Load() || g.pending == nil && g.passive == nil {
 		g.mu.Unlock()
 		return nil
 	}
+	if before := g.passive; before != nil {
+		after, err := sp.captureInstructions()
+		if clear {
+			g.passive = nil
+			g.gen.Add(1)
+		}
+		g.mu.Unlock()
+		if err == nil && (before.Existed != after.Existed || before.SHA256 != after.SHA256) {
+			sp.observe("rewrite", before.ObservationID, time.Now().UnixMilli(), map[string]any{"before": before.SHA256, "after": after.SHA256})
+		}
+		return nil
+	}
+	id := g.pending.ObservationID
+	if id == "" {
+		id = fmt.Sprintf("legacy-%x", g.pending.SHA256)
+	}
 	changed, err := g.pending.restore(sp.routerDir())
+	restoredLocal := changed && err == nil
+	restoredNode := false
 	var nodeErr error
 	if g.pending.Machine != "" {
 		var restored bool
 		restored, nodeErr = sp.checkNodeInstructions(g.pending)
+		restoredNode = restored && nodeErr == nil
 		changed = changed || restored
 	}
 	if err == nil && clear {
 		err = sp.clearInstructionsGuardLocked()
 	}
 	g.mu.Unlock()
+	if changed {
+		sp.observe("rewrite", id, time.Now().UnixMilli(), map[string]bool{"restored": restoredLocal || restoredNode})
+	}
 	if changed || err != nil || nodeErr != nil {
 		msg := "安全告警：纯 webhook 轮次结束。"
 		if changed {
