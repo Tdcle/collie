@@ -106,12 +106,19 @@ func localUIProxyError(w http.ResponseWriter, r *http.Request, err error) {
 	http.Error(w, msg, http.StatusBadGateway)
 }
 
+// localUIConfig describes this machine for local-only UI helper endpoints.
+type localUIConfig struct {
+	MachineID   string
+	MachineName string
+	Home        string
+}
+
 // startLocalUI makes the hub's web UI available at http://127.0.0.1:<port> on
 // this computer, and returns that address ("" if it isn't serving). Browsers
 // treat 127.0.0.1 as a secure origin, so Chrome offers "Install Collie" (a
 // Dock app) and notifications work, which they don't on the hub's plain-HTTP
 // LAN address. Each browser still signs in on its own; this only forwards.
-func startLocalUI(ctx context.Context, addr, hub string) string {
+func startLocalUI(ctx context.Context, addr, hub string, cfg ...localUIConfig) string {
 	if addr == "" || addr == "off" {
 		return ""
 	}
@@ -119,6 +126,10 @@ func startLocalUI(ctx context.Context, addr, hub string) string {
 	if err != nil || target.Host == "" {
 		log.Printf("本机界面：hub 地址不对（%q）", hub)
 		return ""
+	}
+	var uiCfg localUIConfig
+	if len(cfg) > 0 {
+		uiCfg = cfg[0]
 	}
 	proxy := &httputil.ReverseProxy{
 		Transport: newLocalUITransport(hubDirectTransport()),
@@ -137,7 +148,7 @@ func startLocalUI(ctx context.Context, addr, hub string) string {
 	port := ln.Addr().(*net.TCPAddr).Port
 	local := fmt.Sprintf("http://127.0.0.1:%d", port)
 	log.Printf("本机界面：%s （转发到 %s；在 Chrome 里可以安装成 app）", local, hub)
-	hs := &http.Server{Handler: proxy, ReadHeaderTimeout: 10 * time.Second}
+	hs := &http.Server{Handler: newLocalUIHandler(proxy, hub, port, uiCfg), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
 		sc, cancel := context.WithTimeout(context.Background(), 2*time.Second)

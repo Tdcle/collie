@@ -10,7 +10,7 @@
   // already linked inline via Markdown `[label](path)` or `<a class="fpath">`!
   const ARTIFACT_EXTS = new Set([
     "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "tsv",
-    "zip", "tar", "gz", "tgz", "7z", "rar", "mp4", "mov", "webm", "m4v"
+    "zip", "tar", "gz", "tgz", "7z", "rar", "mp4", "mov", "webm", "m4v", "exe"
   ]);
 
   const BADGE_META = {
@@ -37,6 +37,7 @@
     json: { badge: "JSON", tone: "is-code", canPreview: true },
     md: { badge: "MD", tone: "is-doc", canPreview: true },
     markdown: { badge: "MD", tone: "is-doc", canPreview: true },
+    exe: { badge: "EXE", tone: "", canPreview: false },
   };
 
   const FILE_DL_MAX = 100 * (1 << 20);
@@ -44,7 +45,7 @@
   // Matches unlinked spaced paths (`C:\Users\26422\Documents\SFD-Net 2\summary.csv` or `<C:/path with spaces/report.pdf>`)
   // while skipping files already wrapped in clickable Markdown `[label](path)` links!
   const ANGLE_FILE_RE = /(?<!\]\()<(?:file:\/\/\/?)?((?:~[\\/]|\/|[A-Za-z]:[\\/])[^>#\r\n]+\.([A-Za-z0-9]{1,8}))(?:#[^>\r\n]*)?>/gi;
-  const SPACED_WIN_UNIX_RE = /(?:^|[\s(（"':：])((?:~[\\/]|\/(?:Users|home|root|tmp|var|opt|private)[\\/]|[A-Za-z]:[\\/])[^\r\n`"'<>|*?]+\.(?:pdf|docx?|xlsx?|pptx?|csv|tsv|zip|tar|tgz|gz|7z|rar|mp4|mov|webm|m4v))(?=$|[\s)）"'，。,;；])/gim;
+  const SPACED_WIN_UNIX_RE = /(?:^|[\s(（"':：])((?:~[\\/]|\/(?:Users|home|root|tmp|var|opt|private)[\\/]|[A-Za-z]:[\\/])[^\r\n`"'<>|*?]+\.(?:pdf|docx?|xlsx?|pptx?|csv|tsv|zip|tar|tgz|gz|7z|rar|mp4|mov|webm|m4v|exe))(?=$|[\s)）"'，。,;；])/gim;
 
   const isVideoPath = (p) => /\.(?:mp4|mov|webm|m4v)$/i.test(String(p).trim());
 
@@ -126,27 +127,42 @@
   const NUM_CELL_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?%?$/;
 
   function initArtifacts(deps) {
-    const { $, esc, tilde, fmtSize, toast, routeReq, machineName, getMachinesCount, mdRender, setFileHead, HL } = deps;
+    const {
+      $, esc, tilde, fmtSize, toast, routeReq, machineName, getMachinesCount, mdRender, setFileHead, HL,
+      isLocalMachine = () => false,
+      isBlockedLocalExec = () => false,
+      openLocalFile = async () => false,
+    } = deps;
 
     function artifactsIn(text, renderedHTML = "", machine) {
       const list = extractArtifacts(text, renderedHTML);
       if (!list.length) return "";
       const dlIco = `<svg viewBox="0 0 24 24"><path d="M12 3v12m0 0l-4-4m4 4l4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>`;
       const eyeIco = `<svg viewBox="0 0 24 24"><path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.8"/></svg>`;
+      const openIco = `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 9h18M10 16l4-4M10.5 12H14v3.5"/></svg>`;
+      const folderIco = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6.5A2 2 0 0 1 5 4.5h4.2a2 2 0 0 1 1.56.75l1.18 1.5H19a2 2 0 0 1 2 2v8.75a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>`;
       return `<div class="artifact-cards">${list.map((it) => {
         const fname = it.path.split(/[\\/]/).pop() || it.path;
         const resolved = deps.resolveMachine ? deps.resolveMachine(it.path, machine) : machine;
         const source = resolved == null ? "选择电脑" : machineName(resolved);
         const shortDir = source + " · " + tilde(it.path);
-        return `<div class="art-card" data-art-open="${esc(it.path)}" title="${esc(shortDir)}">
+        const isLocal = Boolean(resolved != null && isLocalMachine(resolved));
+        const blocked = isBlockedLocalExec(it.path);
+        const localAttrs = isLocal ? ` data-art-local="1" data-art-machine="${esc(resolved)}"` : "";
+        const actsHTML = isLocal
+          ? `${it.meta.canPreview ? `<button type="button" class="art-btn" data-art-preview="${esc(it.path)}" title="在线预览">${eyeIco}</button>` : ""}
+            ${!blocked ? `<button type="button" class="art-btn is-local-pri" data-art-local-open="${esc(it.path)}" data-art-machine="${esc(resolved)}" title="用默认应用打开" aria-label="用默认应用打开">${openIco}</button>` : ""}
+            <button type="button" class="art-btn" data-art-local-reveal="${esc(it.path)}" data-art-machine="${esc(resolved)}" title="在文件夹中显示" aria-label="在文件夹中显示">${folderIco}</button>`
+          : `${it.meta.canPreview ? `<button type="button" class="art-btn" data-art-preview="${esc(it.path)}" title="在线预览">${eyeIco}</button>` : ""}
+            <button type="button" class="art-btn" data-art-dl="${esc(it.path)}" title="跨机下载到本地">${dlIco}</button>`;
+        return `<div class="art-card" data-art-open="${esc(it.path)}"${localAttrs} title="${esc(shortDir)}">
           <span class="art-badge ${esc(it.meta.tone)}">${esc(it.meta.badge)}</span>
           <span class="art-main">
             <span class="art-name">${esc(fname)}</span>
             <span class="art-sub mono" title="${esc(shortDir)}">${esc(shortDir)}</span>
           </span>
           <span class="art-acts">
-            ${it.meta.canPreview ? `<button type="button" class="art-btn" data-art-preview="${esc(it.path)}" title="在线预览">${eyeIco}</button>` : ""}
-            <button type="button" class="art-btn" data-art-dl="${esc(it.path)}" title="跨机下载到本地">${dlIco}</button>
+            ${actsHTML}
           </span>
         </div>`;
       }).join("")}</div>`;
@@ -312,13 +328,25 @@
         if (headSetter) headSetter((BADGE_META[ext]?.badge) || "", "", false);
         const typeDesc = f.kind === "video" ? "视频原件" : f.kind === "office" ? "Office 文档（Word / Excel / PPT）" : f.kind === "archive" ? "压缩归档包" : "二进制文件";
         const canDl = f.kind === "video" || (f.size > 0 && f.size <= FILE_DL_MAX);
+        const isLocal = isLocalMachine(f.machine);
+        const blocked = isBlockedLocalExec(f.path || path);
+        const actsHTML = isLocal
+          ? `<div class="fv-binary-acts">
+              ${!blocked
+                ? `<button type="button" class="btn primary" data-fv-local-open>用默认应用打开</button><button type="button" class="btn" data-fv-local-reveal>在文件夹中显示</button>`
+                : `<button type="button" class="btn primary" data-fv-local-reveal>在文件夹中显示</button>`}
+              ${canDl ? `<button type="button" class="btn ghost" data-fv-dl-btn>下载原件</button>` : `<p class="muted">文件体积超过 100 MB 在线下载限制</p>`}
+            </div>`
+          : (canDl ? `<button type="button" class="btn primary" data-fv-dl-btn>下载原件</button>` : `<p class="muted">文件体积超过 100 MB 在线下载限制</p>`);
         body.innerHTML = `<div class="fv-binary-card">
           <div class="fv-bin-badge">${esc((BADGE_META[ext]?.badge) || ext.toUpperCase() || "FILE")}</div>
           <h4>${esc(path.split(/[\\/]/).pop() || path)}</h4>
           <p class="muted">${typeDesc} · ${fmtSize(f.size)}${where ? " · 位于 " + esc(machineName(f.machine)) : ""}</p>
-          ${canDl ? `<button type="button" class="btn primary" data-fv-dl-btn>下载原件</button>` : `<p class="muted">文件体积超过 100 MB 在线下载限制</p>`}
+          ${actsHTML}
         </div>`;
         bindDl();
+        body.querySelector("[data-fv-local-open]")?.addEventListener("click", (ev) => openLocalFile(f.path || path, "open", ev.currentTarget));
+        body.querySelector("[data-fv-local-reveal]")?.addEventListener("click", (ev) => openLocalFile(f.path || path, "reveal", ev.currentTarget));
         return true;
       }
 
@@ -336,6 +364,20 @@
     }
 
     document.addEventListener("click", (e) => {
+      const localOpenBtn = e.target.closest("[data-art-local-open]");
+      if (localOpenBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        openLocalFile(localOpenBtn.dataset.artLocalOpen, "open", localOpenBtn);
+        return;
+      }
+      const localRevealBtn = e.target.closest("[data-art-local-reveal]");
+      if (localRevealBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        openLocalFile(localRevealBtn.dataset.artLocalReveal, "reveal", localRevealBtn);
+        return;
+      }
       const dlBtn = e.target.closest("[data-art-dl]");
       if (dlBtn) {
         e.preventDefault();
@@ -357,7 +399,13 @@
         const ext = extOf(p);
         const meta = BADGE_META[ext];
         if (isVideoPath(p) || (meta && !meta.canPreview)) {
-          downloadArtifact(p, undefined, card.querySelector("[data-art-dl]"));
+          if (card.dataset?.artLocal === "1") {
+            const action = isBlockedLocalExec(p) ? "reveal" : "open";
+            const btn = card.querySelector(action === "open" ? "[data-art-local-open]" : "[data-art-local-reveal]");
+            openLocalFile(p, action, btn);
+          } else {
+            downloadArtifact(p, undefined, card.querySelector("[data-art-dl]"));
+          }
         } else {
           deps.openFile(p, card);
         }

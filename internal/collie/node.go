@@ -129,7 +129,7 @@ func runNode(args []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	go srv.reapReplay(ctx)
 	defer stop()
-	nodeUI = startLocalUI(ctx, *ui, cfg.Hub)
+	nodeUI = startLocalUI(ctx, *ui, cfg.Hub, localUIConfig{MachineID: cfg.ID, MachineName: *name, Home: home})
 	backoff := time.Second
 	for ctx.Err() == nil {
 		start := time.Now()

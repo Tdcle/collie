@@ -441,3 +441,33 @@ body.reader-mode .app { grid-template-columns: minmax(0, 1fr) !important; }
   .reply-inline .ri-input { min-width: 0; }
   .art-main { min-width: 0; }
 }
+
+/* ─── Local Host Open / Reveal Actions ─── */
+.art-btn.is-local-pri,
+.nb-act-btn.is-local-pri {
+  color: var(--signal);
+  background: var(--signal-soft);
+  border-color: color-mix(in srgb, var(--signal) 26%, transparent);
+}
+.art-btn.is-local-pri:hover,
+.nb-act-btn.is-local-pri:hover {
+  color: var(--signal);
+  background: color-mix(in srgb, var(--signal) 18%, var(--surface));
+  border-color: color-mix(in srgb, var(--signal) 42%, transparent);
+}
+.fv-binary-acts {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center;
+  gap: 8px; margin-top: 2px;
+}
+.fv-binary-acts .btn.busy,
+.fv-dl-btn.busy,
+.nb-act-btn.busy,
+#ilb-local-open.busy,
+#ilb-local-reveal.busy {
+  opacity: .5; pointer-events: none;
+}
+#ilb-local-open[hidden], #ilb-local-reveal[hidden],
+#fv-local-open[hidden], #fv-local-reveal[hidden],
+#rv-local-open[hidden], #rv-local-reveal[hidden] {
+  display: none !important;
+}

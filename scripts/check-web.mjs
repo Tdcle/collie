@@ -5479,4 +5479,164 @@ async function runDesktopSplitPaneTests() {
 
 await runDesktopSplitPaneTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane).");
+async function runLocalOpenTests() {
+  const localCalls = [];
+  let dlClicks = 0;
+  let docClickHandler = null;
+  const document = {
+    body: { append() {} },
+    addEventListener(ev, fn) { if (ev === "click") docClickHandler = fn; },
+    createElement: () => ({
+      fields: {}, remove() {}, click() { dlClicks++; }, submit() {},
+      append(input) { this.fields[input.name] = input.value; },
+    }),
+  };
+  const ctx = { document, window: {}, URL, URLSearchParams };
+  vm.runInNewContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx);
+  const blocked = new Set(["exe", "bat", "ps1", "js", "lnk"]);
+  const ui = ctx.window.CollieArtifacts.initArtifacts({
+    $: () => null,
+    esc: (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])),
+    tilde: String,
+    fmtSize: (n) => `${n} B`,
+    toast: (msg) => { throw new Error(msg); },
+    routeReq: (url) => ({ url }),
+    machineName: (m) => m === "win-local" ? "本机" : "远端",
+    getMachinesCount: () => 2,
+    resolveMachine: (_p, m) => m,
+    findFile: async (p, m) => ({ kind: p.endsWith(".exe") ? "binary" : "office", path: p, machine: m || "remote-node", size: 2048 }),
+    isLocalMachine: (m) => m === "win-local",
+    isBlockedLocalExec: (p) => blocked.has(String(p).split(".").pop().toLowerCase()),
+    openLocalFile: async (p, action) => { localCalls.push([p, action]); return true; },
+  });
+
+  const docxPath = "C:\\Users\\26422\\Documents\\报告 v1.docx";
+  const exePath = "C:\\Users\\26422\\build\\tool.exe";
+
+  // 1. Local .docx card
+  const localDocxHTML = ui.artifactsIn(`见 ${docxPath}`, "", "win-local");
+  assert(localDocxHTML.includes('data-art-local-open="'), "Local .docx card must render data-art-local-open");
+  assert(localDocxHTML.includes('data-art-local-reveal="'), "Local .docx card must render data-art-local-reveal");
+  assert(localDocxHTML.includes('data-art-local="1"'), "Local .docx card must set data-art-local=1");
+  assert(!localDocxHTML.includes("data-art-dl="), "Local .docx card must not render data-art-dl");
+  docClickHandler({
+    preventDefault() {}, stopPropagation() {},
+    target: { closest: (sel) => sel === "[data-art-open]" ? { dataset: { artOpen: docxPath, artLocal: "1" }, querySelector: () => null } : null },
+  });
+  assert.deepEqual(localCalls[0], [docxPath, "open"], "Clicking local .docx card body must call openLocalFile(path, 'open')");
+  assert.equal(dlClicks, 0, "Clicking local .docx card body must not trigger download");
+
+  // 2. Local .exe card
+  const localExeHTML = ui.artifactsIn(`产物 ${exePath}`, "", "win-local");
+  assert(!localExeHTML.includes("data-art-local-open="), "Local .exe card must NOT render data-art-local-open");
+  assert(localExeHTML.includes('data-art-local-reveal="'), "Local .exe card must render data-art-local-reveal");
+  docClickHandler({
+    preventDefault() {}, stopPropagation() {},
+    target: { closest: (sel) => sel === "[data-art-open]" ? { dataset: { artOpen: exePath, artLocal: "1" }, querySelector: () => null } : null },
+  });
+  assert.deepEqual(localCalls[1], [exePath, "reveal"], "Clicking local .exe card body must call openLocalFile(path, 'reveal')");
+  assert.equal(dlClicks, 0, "Clicking local .exe card body must not trigger download");
+
+  // 3. Local .docx and .exe renderRichFilePane
+  const makeBody = () => ({ innerHTML: "", querySelector: () => null });
+  const docxBody = makeBody();
+  await ui.renderRichFilePane(docxPath, { kind: "office", path: docxPath, machine: "win-local", size: 2048 }, null, { body: docxBody, pathEl: {} });
+  assert(docxBody.innerHTML.includes("用默认应用打开"), "Local .docx binary card must show 用默认应用打开");
+  assert(docxBody.innerHTML.includes("在文件夹中显示"), "Local .docx binary card must show 在文件夹中显示");
+  assert(/class="btn ghost"[^>]*data-fv-dl-btn/.test(docxBody.innerHTML) && docxBody.innerHTML.includes("下载原件"), "Local .docx binary card must keep secondary 下载原件");
+
+  const exeBody = makeBody();
+  await ui.renderRichFilePane(exePath, { kind: "binary", path: exePath, machine: "win-local", size: 4096 }, null, { body: exeBody, pathEl: {} });
+  assert(!exeBody.innerHTML.includes("data-fv-local-open"), "Local .exe binary card must NOT show data-fv-local-open");
+  assert(/class="btn primary"[^>]*data-fv-local-reveal/.test(exeBody.innerHTML), "Local .exe binary card must show primary 在文件夹中显示");
+
+  // 4. Remote .docx card
+  const remoteDocxHTML = ui.artifactsIn(`见 ${docxPath}`, "", "remote-node");
+  assert(!remoteDocxHTML.includes("data-art-local-open="), "Remote .docx card must NOT render data-art-local-open");
+  assert(!remoteDocxHTML.includes("data-art-local-reveal="), "Remote .docx card must NOT render data-art-local-reveal");
+  assert(!remoteDocxHTML.includes("data-art-local="), "Remote .docx card must NOT set data-art-local");
+  assert(remoteDocxHTML.includes('data-art-dl="'), "Remote .docx card must keep data-art-dl");
+  docClickHandler({
+    preventDefault() {}, stopPropagation() {},
+    target: { closest: (sel) => sel === "[data-art-open]" ? { dataset: { artOpen: docxPath }, querySelector: () => null } : null },
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(localCalls.length, 2, "Clicking remote .docx card body must NOT call openLocalFile");
+  assert.equal(dlClicks, 1, "Clicking remote .docx card body must still trigger download");
+
+  // 5. Verify strict-mode IIFE has zero TDZ for isLocalMachine / isBlockedLocalExec / probeLocalHost and loopback markup exists
+  const mainCtx = {
+    console,
+    setTimeout: (fn) => { Promise.resolve().then(fn); return 1; },
+    clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+    requestAnimationFrame: (fn) => { fn(); return 1; }, cancelAnimationFrame() {},
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
+    innerWidth: 1280, innerHeight: 800, isSecureContext: true,
+    navigator: { platform: "Win32", clipboard: { writeText: async () => {} } },
+    localStorage: { getItem: () => null, setItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    location: { href: "http://127.0.0.1:7777/#/collie", origin: "http://127.0.0.1:7777", pathname: "/", search: "", hash: "#/collie", hostname: "127.0.0.1", protocol: "http:", replace(h) { this.hash = h; }, reload() {} },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    MutationObserver: class { observe() {} },
+    EventSource: class { static CONNECTING = 0; static OPEN = 1; static CLOSED = 2; constructor() { this.readyState = 1; } addEventListener() {} close() {} },
+    Event: class { constructor(t) { this.type = t; } },
+    CustomEvent: class { constructor(t, init) { this.type = t; this.detail = init?.detail; } },
+    dispatchEvent() {}, addEventListener() {},
+    document: (() => {
+      const els = new Map(), dListeners = new Map();
+      const mk = (id = "") => {
+        const el = {
+          id, hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false,
+          dataset: {}, style: { setProperty() {} },
+          classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+          children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 0, clientHeight: 600, offsetWidth: 260, selectedOptions: [],
+          addEventListener() {}, removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+          setAttribute() {}, removeAttribute() {}, focus() {}, select() {}, click() {}, scrollTo() {},
+          getBoundingClientRect: () => ({ left: 0, top: 0, right: 900, bottom: 40, width: 80, height: 32 }),
+          querySelector: (s) => get(s), querySelectorAll: () => [], closest: () => null, showModal() {}, close() {},
+        };
+        el.parentElement = el; el.parentNode = el;
+        return el;
+      };
+      const get = (s) => { if (!els.has(s)) els.set(s, mk(s)); return els.get(s); };
+      return {
+        hidden: false, title: "Collie", body: mk("body"), documentElement: mk("html"), activeElement: null, hasFocus: () => true,
+        getElementById: (id) => get("#" + id), querySelector: (s) => get(s), querySelectorAll: () => [], createElement: (t) => mk(t),
+        addEventListener(ev, fn) { if (!dListeners.has(ev)) dListeners.set(ev, []); dListeners.get(ev).push(fn); },
+        dispatchEvent(ev) { for (const fn of (dListeners.get(ev.type) || [])) fn(ev); },
+      };
+    })(),
+    fetch: async (u) => {
+      const s = String(u);
+      if (s === "/_local/info") {
+        return { ok: true, status: 200, type: "basic", headers: { get: () => "" }, json: async () => ({ machine_id: "win-1", machine_name: "PC", os: "windows/amd64", can_open: true }) };
+      }
+      return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true, machines: [{ id: "win-1", name: "PC", os: "windows/amd64", online: true }], agents: [], shells: [], projects: [], sessions: [], hubs: [], entries: [], workers: [], pending: [] }) };
+    },
+  };
+  mainCtx.window = mainCtx; mainCtx.self = mainCtx;
+  vm.createContext(mainCtx);
+  vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), mainCtx, { filename: "web/highlight.js" });
+  vm.runInContext(fs.readFileSync("web/math.js", "utf8"), mainCtx, { filename: "web/math.js" });
+  vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), mainCtx, { filename: "web/quota.js" });
+  vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), mainCtx, { filename: "web/artifacts.js" });
+  vm.runInContext(withFixture(appJS, "isLocalMachine, isBlockedLocalExec, probeLocalHost"), mainCtx, { filename: "web/app.js" });
+  assert.equal(await mainCtx.fixture.probeLocalHost(true), true);
+  assert.equal(mainCtx.fixture.isLocalMachine("win-1"), true);
+  assert.equal(mainCtx.fixture.isLocalMachine("win-1!other"), false);
+  assert.equal(mainCtx.fixture.isLocalMachine(""), false);
+  assert.equal(mainCtx.fixture.isLocalMachine("other"), false);
+  assert.equal(mainCtx.fixture.isBlockedLocalExec("C:\\a\\b.EXE?x=1"), true);
+  assert.equal(mainCtx.fixture.isBlockedLocalExec("C:\\a\\b.ps1:10:2"), true);
+  assert.equal(mainCtx.fixture.isBlockedLocalExec("C:\\a\\report.docx"), false);
+
+  const idxHTML = fs.readFileSync("web/index.html", "utf8");
+  for (const id of ["fv-local-open", "fv-local-reveal", "rv-local-open", "rv-local-reveal", "ilb-local-open", "ilb-local-reveal"]) {
+    assert(idxHTML.includes(`id="${id}"`), `Missing local open button #${id} in web/index.html`);
+  }
+}
+
+await runLocalOpenTests();
+
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open).");

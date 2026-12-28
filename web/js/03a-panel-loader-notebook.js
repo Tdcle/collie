@@ -438,6 +438,8 @@
   const NB_LIVE_WORKER = new Set(["working", "starting", "waiting", "blocked", "retrying", "error", "failed", "unknown", "unconfirmed"]);
   const NB_ICO_EYE = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.8"/></svg>`;
   const NB_ICO_DL = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0l-4-4m4 4l4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>`;
+  const NB_ICO_OPEN = `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 9h18M10 16l4-4M10.5 12H14v3.5"/></svg>`;
+  const NB_ICO_FOLDER = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6.5A2 2 0 0 1 5 4.5h4.2a2 2 0 0 1 1.56.75l1.18 1.5H19a2 2 0 0 1 2 2v8.75a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>`;
   const NB_ICO_X = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>`;
   const NB_ICO_SEARCH = `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M19.5 19.5l-3.6-3.6"/></svg>`;
   const NB_ICO_CHEV = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>`;
@@ -574,6 +576,14 @@
       const spath = nbShortPath(d.path, mId);
       const srcLabel = NB_SOURCE_LABEL[d.source] || "";
       const canPrev = nbCanPreview(d.path);
+      const isLocal = isLocalMachine(mId);
+      const blocked = isLocal && isBlockedLocalExec(d.path);
+      const actsHTML = isLocal
+        ? `${canPrev ? `<button type="button" class="nb-act-btn" data-nb-preview="${esc(d.path)}" data-nb-machine="${esc(mId)}" title="预览" aria-label="预览">${NB_ICO_EYE}</button>` : ""}
+          ${!blocked ? `<button type="button" class="nb-act-btn is-local-pri" data-nb-local-open="${esc(d.path)}" data-nb-machine="${esc(mId)}" title="用默认应用打开" aria-label="用默认应用打开">${NB_ICO_OPEN}</button>` : ""}
+          <button type="button" class="nb-act-btn" data-nb-local-reveal="${esc(d.path)}" data-nb-machine="${esc(mId)}" title="在文件夹中显示" aria-label="在文件夹中显示">${NB_ICO_FOLDER}</button>`
+        : `${canPrev ? `<button type="button" class="nb-act-btn" data-nb-preview="${esc(d.path)}" data-nb-machine="${esc(mId)}" title="预览" aria-label="预览">${NB_ICO_EYE}</button>` : ""}
+          <button type="button" class="nb-act-btn" data-nb-dl="${esc(d.path)}" data-nb-machine="${esc(mId)}" title="下载" aria-label="下载">${NB_ICO_DL}</button>`;
       return `<div class="nb-deliv-row" title="${esc(mLabel + " · " + spath)}">
         <span class="nb-deliv-main">
           <span class="nb-deliv-name">${esc(fname)}</span>
@@ -583,8 +593,7 @@
           </span>
         </span>
         <span class="nb-acts">
-          ${canPrev ? `<button type="button" class="nb-act-btn" data-nb-preview="${esc(d.path)}" data-nb-machine="${esc(mId)}" title="预览" aria-label="预览">${NB_ICO_EYE}</button>` : ""}
-          <button type="button" class="nb-act-btn" data-nb-dl="${esc(d.path)}" data-nb-machine="${esc(mId)}" title="下载" aria-label="下载">${NB_ICO_DL}</button>
+          ${actsHTML}
         </span>
       </div>`;
     }).join("")}</div>`;
@@ -872,6 +881,20 @@
       openDeliverable(nbPrevBtn.dataset.nbPreview, nbPrevBtn.dataset.nbMachine || "", nbPrevBtn, false);
       return;
     }
+    const nbLocalOpenBtn = e.target.closest("[data-nb-local-open]");
+    if (nbLocalOpenBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      openLocalFile(nbLocalOpenBtn.dataset.nbLocalOpen, "open", nbLocalOpenBtn);
+      return;
+    }
+    const nbLocalRevealBtn = e.target.closest("[data-nb-local-reveal]");
+    if (nbLocalRevealBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      openLocalFile(nbLocalRevealBtn.dataset.nbLocalReveal, "reveal", nbLocalRevealBtn);
+      return;
+    }
     const nbDlBtn = e.target.closest("[data-nb-dl]");
     if (nbDlBtn) {
       e.preventDefault();
@@ -895,4 +918,7 @@
     }
   });
   window.addEventListener("resize", positionNotebookPop);
+  document.addEventListener("collie:localhost", () => {
+    if (nbOpen) renderNotebookPop({ keepSearchFocus: true });
+  });
 

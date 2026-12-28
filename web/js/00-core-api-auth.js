@@ -313,6 +313,122 @@
     return es;
   }
   const paneURL = (id, rest) => `/api/panes/${encodeURIComponent(id)}/${rest}`;
+
+  // ───────────────────────────── local host open/reveal (loopback desktop proxy)
+  let localHost = null;
+  let localHostPromise = null;
+  let localHostProbed = false;
+  let localHostSeq = 0;
+  const LOCAL_BLOCKED_EXEC_EXTS = new Set([
+    "exe","msi","msp","bat","cmd","com","ps1","psm1","vbs","vbe",
+    "js","jse","wsf","wsh","scr","hta","lnk","reg","pif","cpl","dll","inf"
+  ]);
+  const isLoopbackHost = () => ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
+  const isBlockedLocalExec = (p) => {
+    const clean = String(p || "").split(/[?#]/)[0].replace(/:\d+(?::\d+)?$/, "");
+    const name = clean.split(/[\\/]/).pop() || "";
+    const dot = name.lastIndexOf(".");
+    if (dot <= 0) return false;
+    return LOCAL_BLOCKED_EXEC_EXTS.has(name.slice(dot + 1).toLowerCase());
+  };
+  const isLocalMachine = (machine) => {
+    if (!localHost?.can_open || !localHost.machine_id) return false;
+    const id = String(machine || "");
+    if (!id || id.includes("!")) return false;
+    return id === localHost.machine_id;
+  };
+  function refreshLocalButtons() {
+    if (typeof document !== "undefined" && typeof document.dispatchEvent === "function" && typeof CustomEvent === "function") {
+      document.dispatchEvent(new CustomEvent("collie:localhost"));
+    }
+  }
+  function probeLocalHost(force = false) {
+    if (!isLoopbackHost()) {
+      localHostSeq++;
+      localHostPromise = null;
+      localHostProbed = true;
+      const had = Boolean(localHost?.can_open);
+      localHost = null;
+      if (had) refreshLocalButtons();
+      return Promise.resolve(false);
+    }
+    if (!force) {
+      if (localHostPromise) return localHostPromise;
+      if (localHostProbed) return Promise.resolve(Boolean(localHost?.can_open));
+    }
+    const seq = ++localHostSeq;
+    const prev = localHost;
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch {} }, 1500) : 0;
+    const run = (async () => {
+      try {
+        const res = await fetch("/_local/info", {
+          method: "GET",
+          credentials: "same-origin",
+          redirect: "manual",
+          ...(ctrl ? { signal: ctrl.signal } : {}),
+        });
+        if (seq !== localHostSeq) return Boolean(localHost?.can_open);
+        if (!res.ok || res.type === "opaqueredirect") {
+          localHost = null;
+          return false;
+        }
+        const data = await res.json().catch(() => null);
+        if (seq !== localHostSeq) return Boolean(localHost?.can_open);
+        if (data && data.can_open && data.machine_id) {
+          localHost = data;
+          return true;
+        }
+        localHost = null;
+        return false;
+      } catch {
+        if (seq === localHostSeq) localHost = null;
+        return false;
+      } finally {
+        if (timer) clearTimeout(timer);
+        if (seq === localHostSeq) {
+          if (localHostPromise === run) localHostPromise = null;
+          localHostProbed = true;
+          const changed = (prev?.machine_id || "") !== (localHost?.machine_id || "")
+            || Boolean(prev?.can_open) !== Boolean(localHost?.can_open);
+          if (changed) refreshLocalButtons();
+        }
+      }
+    })();
+    localHostPromise = run;
+    return run;
+  }
+  async function openLocalFile(path, action = "open", triggerBtn = null) {
+    const clean = String(path || "").trim();
+    if (!clean) return false;
+    const normAction = action === "reveal" ? "reveal" : "open";
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.classList?.add("busy");
+    }
+    try {
+      const res = await fetch("/_local/open", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-Collie-Local": "1" },
+        body: JSON.stringify({ path: clean, action: normAction }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        toast(data?.error || "本机打开失败", "attn");
+        return false;
+      }
+      return true;
+    } catch (err) {
+      toast(err?.message || "本机打开失败", "attn");
+      return false;
+    } finally {
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.classList?.remove("busy");
+      }
+    }
+  }
   // ───────────────────────────── pickers
   // Every <select> keeps its value (forms read it as before) but shows a quiet
   // button and a menu that matches the app; on a phone the menu is a sheet.

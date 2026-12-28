@@ -1579,6 +1579,7 @@
       return;
     }
     $("#login").hidden = true;
+    probeLocalHost(true);
     connect();
     restoreSuperDraft();
     const chat = refreshSnapshot("super");

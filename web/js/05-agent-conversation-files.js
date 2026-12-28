@@ -1313,7 +1313,7 @@
     wideFileUrl = "";
   }
   let fileUrl = "", wideFileUrl = "", fileSeq = 0, wideSeq = 0;
-  let lbMachine;
+  let lbMachine, lbCurrent = null;
   let lbUrl = "", lbSeq = 0, lbItems = [], lbIdx = 0;
 
   function collectImageGallery(triggerEl, fallbackPath) {
@@ -1353,6 +1353,8 @@
     if (img) { img.removeAttribute("src"); img.hidden = true; img.classList.remove("zoomed"); }
     syncLbZoomUI(false);
     if (lbUrl) { URL.revokeObjectURL(lbUrl); lbUrl = ""; }
+    lbCurrent = null;
+    syncLocalHeadButtons("ilb", null);
   }
   async function showLbAt(index) {
     if (!lbItems.length) return;
@@ -1370,6 +1372,8 @@
     syncLbGalleryUI();
     dl.hidden = true;
     if (openBtn) openBtn.hidden = true;
+    lbCurrent = null;
+    syncLocalHeadButtons("ilb", null);
     if (lbUrl) { URL.revokeObjectURL(lbUrl); lbUrl = ""; }
 
     const bindReady = (srcUrl) => {
@@ -1402,6 +1406,8 @@
       if (!meta) { closeImageModal(); return; }
       if (lbMachine === undefined) lbMachine = meta.machine;
       if (meta.kind !== "image") throw new Error("这个文件无法作为图片预览");
+      lbCurrent = { path, displayPath: meta.path || path, machine: meta.machine };
+      syncLocalHeadButtons("ilb", lbCurrent);
       const f = await readPreview(path, meta);
       if (seq !== lbSeq || !f) return;
       const where = (state.machines || []).length > 1 ? machineName(f.machine) + " · " : "";
@@ -1447,18 +1453,29 @@
     transfers.light?.abort();
     lbSeq++;
     if (lbUrl) { URL.revokeObjectURL(lbUrl); lbUrl = ""; }
+    lbCurrent = null;
+    syncLocalHeadButtons("ilb", null);
   });
 
   const HL = window.CollieHighlight || { HL_MAX_BYTES: 200 * 1024, HL_MAX_LINES: 5000, detectCodeLang: () => null, highlightCode: (c) => esc(c) };
   const MATH = window.CollieMath || { renderMath: (s) => esc(s), extractMathSegments: (s) => s };
   let fileRawText = "", wideRawText = "";
   let currentOpenFile = null, wideOpenFile = null;
+  function syncLocalHeadButtons(prefix, info) {
+    const openBtn = $("#" + prefix + "-local-open");
+    const revealBtn = $("#" + prefix + "-local-reveal");
+    const isLocal = Boolean(info && isLocalMachine(info.machine));
+    const p = info ? (info.displayPath || info.path) : "";
+    if (openBtn) openBtn.hidden = !isLocal || isBlockedLocalExec(p);
+    if (revealBtn) revealBtn.hidden = !isLocal;
+  }
   function setFileHead(langLabel = "", rawText = "", copyable = false) {
     fileRawText = rawText || "";
     const lEl = $("#fv-lang"), cWrap = $("#fv-copy-wrap"), cBtn = $("#fv-copy"), dlBtn = $("#fv-dl"), wideBtn = $("#fv-wide");
     if (lEl) { lEl.hidden = !langLabel; lEl.textContent = langLabel; }
     if (cWrap) cWrap.hidden = !copyable;
     if (dlBtn) dlBtn.hidden = !currentOpenFile;
+    syncLocalHeadButtons("fv", currentOpenFile);
     if (wideBtn) {
       wideBtn.hidden = !currentOpenFile;
       if (currentOpenFile) wideBtn.href = wideFileHash(currentOpenFile.path, currentOpenFile.machine || "");
@@ -1475,6 +1492,7 @@
     if (lEl) { lEl.hidden = !langLabel; lEl.textContent = langLabel; }
     if (cWrap) cWrap.hidden = !copyable;
     if (dlBtn) dlBtn.hidden = !wideOpenFile;
+    syncLocalHeadButtons("rv", wideOpenFile);
     if (cBtn) {
       cBtn.removeAttribute("data-copied");
       cBtn.removeAttribute("data-failed");
@@ -1620,6 +1638,7 @@
         machineName, getMachinesCount: () => (state.machines || []).length,
         mdRender: (s) => mdRender(s), showFilePane: () => showFilePane(),
         openFile, setFileHead, HL,
+        isLocalMachine, isBlockedLocalExec, openLocalFile,
       })
     : { artifactsIn: () => "", renderRichFilePane: async () => false };
   const artifactsIn = (t, renderedHTML = "", machine = fileContextMachine()) => artifactUI.artifactsIn(t, renderedHTML, machine);
@@ -1630,6 +1649,33 @@
   $("#rv-dl")?.addEventListener("click", (ev) => {
     if (!wideOpenFile || !artifactUI.downloadArtifact) return;
     artifactUI.downloadArtifact(wideOpenFile.path, wideOpenFile.machine, ev.currentTarget, wideOpenFile.meta);
+  });
+  for (const [prefix, getInfo] of [
+    ["fv", () => currentOpenFile],
+    ["rv", () => wideOpenFile],
+    ["ilb", () => lbCurrent],
+  ]) {
+    $("#" + prefix + "-local-open")?.addEventListener("click", (ev) => {
+      const info = getInfo();
+      if (!info) return;
+      openLocalFile(info.displayPath || info.path, "open", ev.currentTarget);
+    });
+    $("#" + prefix + "-local-reveal")?.addEventListener("click", (ev) => {
+      const info = getInfo();
+      if (!info) return;
+      openLocalFile(info.displayPath || info.path, "reveal", ev.currentTarget);
+    });
+  }
+  document.addEventListener("collie:localhost", () => {
+    syncLocalHeadButtons("fv", currentOpenFile);
+    syncLocalHeadButtons("rv", wideOpenFile);
+    syncLocalHeadButtons("ilb", lbCurrent);
+    if (typeof superRows !== "undefined" && superRows?.clear) superRows.clear();
+    if (typeof renderSuper === "function" && view === "collie" && sup?.entries?.length) {
+      renderSuper();
+    }
+    if (isPaneActive() && typeof $("#thread")?._redraw === "function") $("#thread")._redraw();
+    if (isExtActive() && typeof $("#x-thread")?._redraw === "function") $("#x-thread")._redraw();
   });
   // Images a message carries ("[image:~/.collie/images/….png]" or any local
   // Windows/Unix image path) show inline; tap to open the full viewer panel.
