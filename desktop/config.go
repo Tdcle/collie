@@ -161,6 +161,19 @@ func IsExternalWebURL(raw string) bool {
 	return err == nil
 }
 
+// ResolveNewWindowURL determines whether a WebView2 NewWindowRequested URI
+// (target="_blank", middle-click, or context-menu open in new tab) should be
+// handed to the system default browser. Both same-origin and cross-origin
+// valid http/https URLs open in the default browser; empty or non-http(s)
+// URIs are blocked.
+func ResolveNewWindowURL(raw string) (string, bool) {
+	valid, err := ValidateURL(raw)
+	if err != nil {
+		return "", false
+	}
+	return valid, true
+}
+
 // LoadConfig reads config from path. Missing files return DefaultConfig and nil error.
 func LoadConfig(path string) (Config, error) {
 	cfg := DefaultConfig()

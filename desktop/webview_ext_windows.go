@@ -176,9 +176,8 @@ type newWindowHandlerVtbl struct {
 }
 
 type newWindowRequestedHandler struct {
-	vtbl      *newWindowHandlerVtbl
-	targetURL string
-	token     int64
+	vtbl  *newWindowHandlerVtbl
+	token int64
 }
 
 var newWindowRequestedHandlerFn = newWindowHandlerVtbl{
@@ -206,7 +205,7 @@ func nwQueryInterface(this *newWindowRequestedHandler, refiid *windows.GUID, ppv
 func nwAddRef(_ *newWindowRequestedHandler) uintptr  { return 1 }
 func nwRelease(_ *newWindowRequestedHandler) uintptr { return 1 }
 
-func nwInvoke(this *newWindowRequestedHandler, sender *edge.ICoreWebView2, args *newWindowRequestedEventArgs) uintptr {
+func nwInvoke(_ *newWindowRequestedHandler, _ *edge.ICoreWebView2, args *newWindowRequestedEventArgs) uintptr {
 	if args == nil {
 		return sOK
 	}
@@ -214,23 +213,10 @@ func nwInvoke(this *newWindowRequestedHandler, sender *edge.ICoreWebView2, args 
 	if err != nil {
 		return sOK
 	}
-	if uri == "" {
-		args.setHandled(true)
-		return sOK
-	}
-	if SameOrigin(this.targetURL, uri) {
-		args.setHandled(true)
-		if sender != nil {
-			_ = sender.Navigate(uri)
-		}
-		return sOK
-	}
-	if IsExternalWebURL(uri) {
-		args.setHandled(true)
-		openInDefaultBrowser(uri)
-		return sOK
-	}
 	args.setHandled(true)
+	if target, ok := ResolveNewWindowURL(uri); ok {
+		openInDefaultBrowser(target)
+	}
 	return sOK
 }
 
@@ -261,7 +247,7 @@ func coreWebView2FromChromium(c *edge.Chromium) *edge.ICoreWebView2 {
 	return wv2
 }
 
-func attachNewWindowHandler(c *edge.Chromium, targetURL string) (*newWindowRequestedHandler, error) {
+func attachNewWindowHandler(c *edge.Chromium) (*newWindowRequestedHandler, error) {
 	wv2 := coreWebView2FromChromium(c)
 	if wv2 == nil {
 		return nil, windows.ERROR_NOT_READY
@@ -269,8 +255,7 @@ func attachNewWindowHandler(c *edge.Chromium, targetURL string) (*newWindowReque
 	defer wv2.Release()
 
 	h := &newWindowRequestedHandler{
-		vtbl:      &newWindowRequestedHandlerFn,
-		targetURL: targetURL,
+		vtbl: &newWindowRequestedHandlerFn,
 	}
 	raw := (*rawCoreWebView2)(unsafe.Pointer(wv2))
 	hr, _, _ := syscall.SyscallN(

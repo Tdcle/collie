@@ -404,7 +404,7 @@ func main() {
 
 	applyWebViewBackground(chromium, dark)
 	configureWebViewSettings(chromium)
-	if h, err := attachNewWindowHandler(chromium, targetURL); err == nil {
+	if h, err := attachNewWindowHandler(chromium); err == nil {
 		app.nwHandler = h
 	}
 	chromium.Resize()

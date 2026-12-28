@@ -155,6 +155,43 @@ func TestValidateURLAndOrigin(t *testing.T) {
 	}
 }
 
+func TestResolveNewWindowURL(t *testing.T) {
+	wantOpen := []struct {
+		raw  string
+		want string
+	}{
+		{"http://127.0.0.1:17788", "http://127.0.0.1:17788"},
+		{"http://127.0.0.1:17788/#/eval", "http://127.0.0.1:17788/#/eval"},
+		{"http://127.0.0.1:17788/sessions/1?tab=log", "http://127.0.0.1:17788/sessions/1?tab=log"},
+		{"  http://127.0.0.1:17788/chat  ", "http://127.0.0.1:17788/chat"},
+		{"https://github.com/Tdcle/collie", "https://github.com/Tdcle/collie"},
+		{"http://localhost:8080/docs", "http://localhost:8080/docs"},
+	}
+	for _, tc := range wantOpen {
+		got, ok := ResolveNewWindowURL(tc.raw)
+		if !ok || got != tc.want {
+			t.Errorf("ResolveNewWindowURL(%q) = (%q, %v), want (%q, true)", tc.raw, got, ok, tc.want)
+		}
+	}
+
+	wantBlock := []string{
+		"",
+		"   ",
+		"about:blank",
+		"javascript:alert(1)",
+		"file:///C:/Windows/win.ini",
+		"ftp://example.com",
+		"mailto:test@example.com",
+		"data:text/html,hi",
+		"http://",
+	}
+	for _, raw := range wantBlock {
+		if got, ok := ResolveNewWindowURL(raw); ok || got != "" {
+			t.Errorf("ResolveNewWindowURL(%q) = (%q, %v), want (\"\", false)", raw, got, ok)
+		}
+	}
+}
+
 func TestEmbeddedICOValidity(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("assets", "collie.ico"))
 	if err != nil {
