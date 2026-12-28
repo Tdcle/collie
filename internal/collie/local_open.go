@@ -1,6 +1,7 @@
 package collie
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -113,6 +114,7 @@ type localOpenHandler struct {
 	cfg        localUIConfig
 	authCache  *localAuthCache
 	httpClient *http.Client
+	pickDir    localDirPicker
 }
 
 func newLocalOpenHandler(hubBase string, listenPort int, cfg localUIConfig) *localOpenHandler {
@@ -121,6 +123,7 @@ func newLocalOpenHandler(hubBase string, listenPort int, cfg localUIConfig) *loc
 		listenPort: listenPort,
 		cfg:        cfg,
 		authCache:  newLocalAuthCache(),
+		pickDir:    pickLocalDir,
 		httpClient: &http.Client{
 			Transport: hubDirectTransport(),
 			Timeout:   localAuthTimeout,
@@ -140,6 +143,9 @@ func newLocalUIHandler(proxy http.Handler, hubBase string, listenPort int, cfg l
 			return
 		case "/_local/open":
 			lo.handleOpen(w, r)
+			return
+		case "/_local/pick-dir":
+			lo.handlePickDir(w, r)
 			return
 		}
 		proxy.ServeHTTP(w, r)
@@ -166,6 +172,7 @@ func (lo *localOpenHandler) handleInfo(w http.ResponseWriter, r *http.Request) {
 		"machine_name": lo.cfg.MachineName,
 		"os":           runtime.GOOS,
 		"can_open":     true,
+		"can_pick_dir": lo.pickDir != nil,
 	})
 }
 
@@ -174,43 +181,53 @@ type localOpenRequest struct {
 	Action string `json:"action"`
 }
 
-func (lo *localOpenHandler) handleOpen(w http.ResponseWriter, r *http.Request) {
+// All local UI actions must pass the same checks before parsing paths or
+// invoking the shell. Clients without Fetch Metadata still need the local
+// header, a valid Origin (if sent) and an authenticated Hub session.
+func (lo *localOpenHandler) authorizeLocalPost(w http.ResponseWriter, r *http.Request) bool {
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
-		return
+		return false
 	}
-	if !isLoopbackRemote(r.RemoteAddr) {
+	sites := r.Header.Values("Sec-Fetch-Site")
+	if !isLoopbackRemote(r.RemoteAddr) || r.Header.Get("X-Collie-Local") != "1" ||
+		!lo.checkOrigin(r) || len(sites) > 1 || (len(sites) == 1 && sites[0] != "same-origin") {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
-		return
-	}
-	if r.Header.Get("X-Collie-Local") != "1" {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
-		return
-	}
-	if !lo.checkOrigin(r) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
-		return
+		return false
 	}
 	if status, msg := lo.checkHubAuth(r); status != http.StatusOK {
 		writeJSON(w, status, map[string]string{"error": msg})
-		return
+		return false
 	}
+	return true
+}
 
+func readLocalBody(w http.ResponseWriter, r *http.Request, dst any, optional bool) bool {
 	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxLocalOpenBody))
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "请求体过大"})
-			return
+			return false
 		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "读取请求失败"})
-		return
+		return false
 	}
-	var req localOpenRequest
-	if err := json.Unmarshal(rawBody, &req); err != nil {
+	if optional && len(bytes.TrimSpace(rawBody)) == 0 {
+		return true
+	}
+	if err := json.Unmarshal(rawBody, dst); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式无效"})
+		return false
+	}
+	return true
+}
+
+func (lo *localOpenHandler) handleOpen(w http.ResponseWriter, r *http.Request) {
+	var req localOpenRequest
+	if !lo.authorizeLocalPost(w, r) || !readLocalBody(w, r, &req, false) {
 		return
 	}
 	if req.Action != "open" && req.Action != "reveal" {
@@ -334,6 +351,10 @@ func isBlockedLocalOpenExt(path string) bool {
 }
 
 func normalizeLocalOpenPath(raw, home string) (string, error) {
+	return normalizeLocalPath(raw, home, true)
+}
+
+func normalizeLocalPath(raw, home string, stripLine bool) (string, error) {
 	if strings.IndexByte(raw, 0) >= 0 {
 		return "", errors.New("路径包含非法字符")
 	}
@@ -360,12 +381,14 @@ func normalizeLocalOpenPath(raw, home string) (string, error) {
 		return "", errors.New("不支持打开远程网络路径")
 	}
 
-	p = reLocalOpenHashLine.ReplaceAllString(p, "")
-	if loc := reLocalOpenColonLine.FindStringIndex(p); loc != nil && loc[0] > 0 && !(loc[0] == 1 && isASCIIAlpha(p[0])) {
-		p = p[:loc[0]]
-	}
-	if p == "" {
-		return "", errors.New("路径不能为空")
+	if stripLine {
+		p = reLocalOpenHashLine.ReplaceAllString(p, "")
+		if loc := reLocalOpenColonLine.FindStringIndex(p); loc != nil && loc[0] > 0 && !(loc[0] == 1 && isASCIIAlpha(p[0])) {
+			p = p[:loc[0]]
+		}
+		if p == "" {
+			return "", errors.New("路径不能为空")
+		}
 	}
 
 	if p == "~" {

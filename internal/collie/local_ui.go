@@ -148,7 +148,11 @@ func startLocalUI(ctx context.Context, addr, hub string, cfg ...localUIConfig) s
 	port := ln.Addr().(*net.TCPAddr).Port
 	local := fmt.Sprintf("http://127.0.0.1:%d", port)
 	log.Printf("本机界面：%s （转发到 %s；在 Chrome 里可以安装成 app）", local, hub)
-	hs := &http.Server{Handler: newLocalUIHandler(proxy, hub, port, uiCfg), ReadHeaderTimeout: 10 * time.Second}
+	hs := &http.Server{
+		Handler:           newLocalUIHandler(proxy, hub, port, uiCfg),
+		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
 	go func() {
 		<-ctx.Done()
 		sc, cancel := context.WithTimeout(context.Background(), 2*time.Second)

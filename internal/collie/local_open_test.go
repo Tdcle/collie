@@ -133,6 +133,9 @@ func TestLocalOpenInfoAndProxy(t *testing.T) {
 	if info["machine_id"] != "m-test" || info["machine_name"] != "dev-box" || info["os"] != runtime.GOOS || info["can_open"] != true {
 		t.Fatalf("unexpected info payload: %#v", info)
 	}
+	if info["can_pick_dir"] != (runtime.GOOS == "windows") {
+		t.Fatalf("unexpected can_pick_dir on %s: %#v", runtime.GOOS, info)
+	}
 	if sessionHits.Load() != 2 {
 		t.Fatalf("sessionHits=%d want 2", sessionHits.Load())
 	}

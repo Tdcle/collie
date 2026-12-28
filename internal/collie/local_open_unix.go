@@ -8,6 +8,9 @@ import (
 	"runtime"
 )
 
+// A nil picker disables the capability and returns 501 after authorization.
+var pickLocalDir localDirPicker
+
 func openLocalPath(path string) error {
 	var cmd *exec.Cmd
 	if runtime.GOOS == "darwin" {
