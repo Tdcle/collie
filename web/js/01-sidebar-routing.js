@@ -435,6 +435,31 @@
   });
   syncSideCollapsedUI();
 
+  // ───────────────────────────── sidebar collapsible projects group
+  let projectsCollapsed = store.get("projectsCollapsed", false) === true;
+  function syncProjectsCollapsedUI() {
+    const grp = $("#project-group"), list = $("#project-list"), btn = $("#btn-toggle-projects");
+    const collapsed = Boolean(projectsCollapsed);
+    grp?.classList?.toggle("is-collapsed", collapsed);
+    if (list) list.hidden = collapsed;
+    if (btn) {
+      btn.setAttribute("aria-expanded", String(!collapsed));
+      const label = collapsed ? "展开项目列表" : "折叠项目列表";
+      btn.title = label;
+      btn.setAttribute("aria-label", label);
+    }
+  }
+  function toggleProjectsCollapsed() {
+    projectsCollapsed = !projectsCollapsed;
+    store.set("projectsCollapsed", projectsCollapsed);
+    syncProjectsCollapsedUI();
+  }
+  $("#btn-toggle-projects")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    toggleProjectsCollapsed();
+  });
+  syncProjectsCollapsedUI();
+
   // ───────────────────────────── desktop widescreen split pane (>= 1200px)
   function parseSplitHref(href) {
     if (!href || typeof href !== "string") return null;

@@ -6005,4 +6005,207 @@ async function runEndedWorkerReportSplitTests() {
 
 await runEndedWorkerReportSplitTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split).");
+// 16. Notebook silent background refresh + task archive + collapsible sidebar projects group
+async function runNotebookPolishAndProjectsCollapseTests() {
+  const runInst = async (initialStore = {}, { failWrite = false } = {}) => {
+    const ls = new Map(Object.entries(initialStore));
+    const elListeners = new Map();
+    const attrs = new Map();
+    const apiCalls = [];
+    let resolveNotebookRefresh = null;
+    let notebookFetchCount = 0;
+    const makeEl = (id = "") => {
+      const classes = new Set();
+      const el = {
+        id, hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false, disabled: false,
+        dataset: {}, style: { setProperty() {} },
+        classList: {
+          add(...cs) { cs.forEach((c) => classes.add(c)); },
+          remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+          toggle(c, force) {
+            const on = force === undefined ? !classes.has(c) : Boolean(force);
+            if (on) classes.add(c); else classes.delete(c);
+            return on;
+          },
+          contains(c) { return classes.has(c); },
+        },
+        children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 1000, clientHeight: 600, offsetWidth: 260,
+        selectedOptions: [],
+        addEventListener(ev, fn) {
+          const k = `${id}:${ev}`;
+          if (!elListeners.has(k)) elListeners.set(k, []);
+          elListeners.get(k).push(fn);
+        },
+        removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+        setAttribute(k, v) { attrs.set(`${id}:${k}`, String(v)); },
+        getAttribute(k) { return attrs.get(`${id}:${k}`) ?? null; },
+        removeAttribute(k) { attrs.delete(`${id}:${k}`); },
+        focus() {}, select() {}, click() {}, scrollTo() {},
+        getBoundingClientRect() { return { left: 0, top: 0, right: 900, bottom: 40, width: 80, height: 32 }; },
+        querySelector: (s) => getEl(s),
+        querySelectorAll: () => [],
+        closest: () => null,
+        showModal() { this.open = true; },
+        close() { this.open = false; },
+      };
+      el.parentElement = el;
+      el.parentNode = el;
+      return el;
+    };
+    const els = new Map();
+    const getEl = (s) => {
+      if (!els.has(s)) els.set(s, makeEl(s));
+      return els.get(s);
+    };
+    const ctx = {
+      console,
+      confirm: () => true,
+      setTimeout: (fn) => { Promise.resolve().then(fn); return 1; },
+      clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+      requestAnimationFrame: (fn) => { fn(); return 1; }, cancelAnimationFrame() {},
+      URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
+      innerWidth: 1440, innerHeight: 900, isSecureContext: true,
+      navigator: { platform: "Win32", clipboard: { writeText: async () => {} } },
+      localStorage: {
+        getItem: (k) => ls.has(k) ? ls.get(k) : null,
+        setItem: (k, v) => { ls.set(k, String(v)); },
+      },
+      sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      location: {
+        href: "https://hub.example/#/collie", origin: "https://hub.example",
+        pathname: "/", search: "", hash: "#/collie", hostname: "hub.example", protocol: "https:",
+        replace(h) { this.hash = h; }, reload() {},
+      },
+      history: { replaceState() {} },
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+      MutationObserver: class { observe() {} },
+      EventSource: class {
+        static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
+        constructor() { this.readyState = 1; }
+        addEventListener() {} close() { this.readyState = 2; }
+      },
+      Event: class { constructor(t) { this.type = t; } },
+      dispatchEvent() {}, addEventListener() {},
+      document: {
+        hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null,
+        hasFocus: () => true,
+        getElementById: (id) => getEl("#" + id),
+        querySelector: (s) => getEl(s),
+        querySelectorAll: () => [],
+        createElement: (t) => makeEl(t),
+        addEventListener() {},
+      },
+      fetch: async (u, init = {}) => {
+        const s = String(u);
+        const method = init?.method || "GET";
+        const body = init?.body ? JSON.parse(init.body) : null;
+        apiCalls.push({ method, url: s, body });
+        if (s.includes("/api/super/notebook")) {
+          notebookFetchCount++;
+          const payload = {
+            date: "2026-12-28",
+            active: {
+              pending: [],
+              workers: [],
+              tasks: [{ path: "memory/tasks/long-run.md", title: "长期验收任务", done: 2, total: 3, steps: [{ status: "active", text: "收口验证" }] }],
+            },
+            today_deliverables: [],
+            older_deliverables: [],
+            older_total: 0,
+          };
+          if (notebookFetchCount === 2) {
+            return new Promise((resolve) => {
+              resolveNotebookRefresh = () => resolve({ ok: true, status: 200, headers: { get: () => "" }, json: async () => payload });
+            });
+          }
+          return { ok: true, status: 200, headers: { get: () => "" }, json: async () => payload };
+        }
+        if (s.includes("/api/super/memory?file=")) {
+          return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ file: { path: "memory/tasks/long-run.md", text: "# 长期验收任务\n- [x] 步骤1\n" } }) };
+        }
+        if (s === "/api/super/memory" && method === "POST") {
+          if (failWrite) return { ok: false, status: 500, statusText: "Internal Server Error", headers: { get: () => "" }, json: async () => ({ error: "disk full" }) };
+          return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true }) };
+        }
+        if (s === "/api/super/memory/delete" && method === "POST") {
+          return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true }) };
+        }
+        if (s.includes("/api/super")) {
+          return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ router: { alive: true, status: "idle", kind: "codex" }, entries: [], pending: [], workers: [] }) };
+        }
+        if (s.includes("/api/state")) {
+          return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true, machines: [{ id: "mac", name: "Mac", online: true, agents: ["codex"] }], agents: [], shells: [], projects: [{ id: "p1", name: "Collie", machine: "mac", cwd: "/tmp/collie", kind: "codex" }], sessions: [], hubs: [], session_meta: {} }) };
+        }
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true, sessions: [], models: [], efforts: [], hubs: [] }) };
+      },
+    };
+    ctx.window = ctx; ctx.self = ctx;
+    vm.createContext(ctx);
+    vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+    vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+    vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+    vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+    vm.runInContext(withFixture(appJS, "toggleNotebookPop, notebookPopHTML, loadNotebook, archiveNotebookTask, toggleProjectsCollapsed"), ctx, { filename: "web/app.js" });
+    await new Promise((r) => setTimeout(r, 40));
+    return { ctx, getEl, elListeners, ls, apiCalls, finishRefresh: () => resolveNotebookRefresh?.() };
+  };
+
+  // 1. Cached notebook background refresh must NOT show block "loading" placeholder above active tasks
+  const a = await runInst();
+  a.ctx.fixture.toggleNotebookPop(true);
+  // Second fetch (background refresh) is now in-flight while nbLoaded === true
+  const midHTML = a.ctx.fixture.notebookPopHTML();
+  assert(!midHTML.includes('data-read-state="loading"'), "Background refresh with cached notebook must NOT render block loading placeholder");
+  assert(midHTML.includes("长期验收任务"), "Cached task must stay visible during background refresh");
+  assert(midHTML.includes("nb-sync-dot"), "Background refresh may show non-layout-shifting inline sync dot");
+  assert(midHTML.includes('data-nb-task-archive="memory/tasks/long-run.md"') && midHTML.includes('title="归档关闭任务"'), "Task card must include archive button");
+  a.finishRefresh();
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 2. Clicking archive button writes tasks/done/<name> THEN deletes tasks/<name> without triggering preview
+  let stopped = false;
+  const fakeArchBtn = { dataset: { nbTaskArchive: "memory/tasks/long-run.md", nbTaskTitle: "长期验收任务" }, disabled: false };
+  for (const fn of (a.elListeners.get("#notebook-pop:click") || [])) {
+    await fn({
+      preventDefault() {},
+      stopPropagation() { stopped = true; },
+      target: { closest: (sel) => sel === "[data-nb-task-archive]" ? fakeArchBtn : (sel === "[data-nb-task-path]" ? { dataset: { nbTaskPath: "memory/tasks/long-run.md" } } : null) },
+    });
+  }
+  assert.equal(stopped, true, "Archive click must stopPropagation so task preview is not triggered");
+  const saveCall = a.apiCalls.find((c) => c.url === "/api/super/memory" && c.method === "POST");
+  const delCall = a.apiCalls.find((c) => c.url === "/api/super/memory/delete" && c.method === "POST");
+  assert(saveCall && saveCall.body.path === "tasks/done/long-run.md" && saveCall.body.text.includes("长期验收任务"), "Archive must save content to tasks/done/long-run.md");
+  assert(delCall && delCall.body.path === "tasks/long-run.md", "Archive must delete original tasks/long-run.md after saving done file");
+  assert(a.apiCalls.indexOf(saveCall) < a.apiCalls.indexOf(delCall), "Write to tasks/done/ must happen BEFORE delete of tasks/");
+  assert(!a.getEl("#notebook-pop").innerHTML.includes("长期验收任务"), "Archived task must be removed from active list immediately");
+
+  // 3. If writing tasks/done/ fails, original tasks/<name> must NOT be deleted
+  const failInst = await runInst({}, { failWrite: true });
+  const okFail = await failInst.ctx.fixture.archiveNotebookTask("memory/tasks/long-run.md", "长期验收任务");
+  assert.equal(okFail, false);
+  assert(!failInst.apiCalls.some((c) => c.url === "/api/super/memory/delete"), "Failed write to tasks/done/ must NEVER delete original task file");
+
+  // 4. Collapsible sidebar projects group (#project-group / #btn-toggle-projects + localStorage persistence)
+  const grpA = a.getEl("#project-group"), listA = a.getEl("#project-list"), btnA = a.getEl("#btn-toggle-projects");
+  assert.equal(listA.hidden, false, "Projects list defaults to expanded");
+  assert.equal(btnA.getAttribute("aria-expanded"), "true");
+  for (const fn of (a.elListeners.get("#btn-toggle-projects:click") || [])) fn({ preventDefault() {} });
+  assert.equal(listA.hidden, true, "Clicking projects toggle must collapse #project-list");
+  assert.equal(grpA.classList.contains("is-collapsed"), true);
+  assert.equal(btnA.getAttribute("aria-expanded"), "false");
+  assert.equal(btnA.title, "展开项目列表");
+  assert.equal(a.ls.get("collie.projectsCollapsed"), "true");
+  for (const fn of (a.elListeners.get("#btn-toggle-projects:click") || [])) fn({ preventDefault() {} });
+  assert.equal(listA.hidden, false, "Second click must expand #project-list");
+  assert.equal(btnA.getAttribute("aria-expanded"), "true");
+  assert.equal(a.ls.get("collie.projectsCollapsed"), "false");
+
+  const persisted = await runInst({ "collie.projectsCollapsed": "true" });
+  assert.equal(persisted.getEl("#project-list").hidden, true, "Reload must restore collapsed projects group from collie.projectsCollapsed");
+  assert.equal(persisted.getEl("#btn-toggle-projects").getAttribute("aria-expanded"), "false");
+}
+
+await runNotebookPolishAndProjectsCollapseTests();
+
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse).");

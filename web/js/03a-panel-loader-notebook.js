@@ -548,6 +548,9 @@
     for (const t of tasks) {
       const steps = Array.isArray(t.steps) ? t.steps.slice(0, 4) : [];
       const prog = t.total > 0 ? `<span class="nb-prog mono">${t.done}/${t.total}</span>` : "";
+      const archBtn = nbTaskRelPath(t.path)
+        ? `<button type="button" class="nb-task-archive" data-nb-task-archive="${esc(t.path || "")}" data-nb-task-title="${esc(t.title || nbFileName(t.path))}" title="归档关闭任务" aria-label="归档关闭任务">${NB_ICO_ARCHIVE}</button>`
+        : "";
       const stepsHTML = steps.length
         ? `<div class="nb-steps">${steps.map((s) => {
             const st = s.status === "done" ? "done" : s.status === "active" ? "active" : "todo";
@@ -555,15 +558,57 @@
             return `<div class="nb-step is-${st}"><span class="nb-step-ico" aria-hidden="true">${ico}</span><span class="nb-step-txt">${esc(s.text || "")}</span></div>`;
           }).join("")}</div>`
         : (t.summary ? `<div class="nb-item-sub">${esc(t.summary)}</div>` : "");
-      parts.push(`<button type="button" class="nb-card-item nb-task-item is-clickable" data-nb-task-path="${esc(t.path || "")}" data-nb-task-title="${esc(t.title || "")}" title="预览任务记忆">
+      parts.push(`<div class="nb-card-item nb-task-item is-clickable" role="button" tabindex="0" data-nb-task-path="${esc(t.path || "")}" data-nb-task-title="${esc(t.title || "")}" title="预览任务记忆">
         <div class="nb-item-top">
           <span class="nb-item-title">${esc(t.title || nbFileName(t.path))}</span>
           ${prog}
+          ${archBtn}
         </div>
         ${stepsHTML}
-      </button>`);
+      </div>`);
     }
     return `<div class="nb-active-list">${parts.join("")}</div>`;
+  }
+  const NB_ICO_ARCHIVE = `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>`;
+  function nbTaskRelPath(rawPath) {
+    const clean = String(rawPath || "").replace(/\\/g, "/").replace(/^\/+/, "");
+    const rel = clean.startsWith("memory/") ? clean.slice(7) : clean;
+    const m = /^tasks\/([^/]+\.md)$/.exec(rel);
+    if (!m) return null;
+    return { rel, fileName: m[1], doneRel: "tasks/done/" + m[1], fetchPath: "memory/" + rel };
+  }
+  async function archiveNotebookTask(rawPath, taskTitle, btnEl = null) {
+    const info = nbTaskRelPath(rawPath);
+    if (!info) {
+      toast("该任务路径不支持归档", "attn");
+      return false;
+    }
+    const label = taskTitle || info.fileName;
+    if (typeof confirm === "function" && !confirm(`归档关闭任务「${label}」？\n\n任务文件将移入 memory/tasks/done/ 并从「进行中」移除。`)) {
+      return false;
+    }
+    if (btnEl) btnEl.disabled = true;
+    try {
+      const file = await fetchMemoryFile(info.fetchPath, { revalidate: true });
+      if (!file) throw new Error(memFileErrors.get(info.fetchPath) || "读取原任务文件失败");
+      await api("/api/super/memory", { body: { path: info.doneRel, text: String(file.text || "") } });
+      await api("/api/super/memory/delete", { body: { path: info.rel } });
+      invalidateMemoryCache(info.fetchPath, "memory/" + info.doneRel);
+      nbActive = {
+        ...nbActive,
+        tasks: (nbActive.tasks || []).filter((t) => nbTaskRelPath(t.path)?.rel !== info.rel),
+      };
+      syncNotebookBadge();
+      if (nbOpen) renderNotebookPop();
+      toast(`已归档关闭任务「${label}」`);
+      loadNotebook().catch(() => {});
+      return true;
+    } catch (err) {
+      toast(err?.message || "归档任务失败", "attn");
+      return false;
+    } finally {
+      if (btnEl) btnEl.disabled = false;
+    }
   }
   function notebookDelivRowsHTML(list, emptyText) {
     if (!list.length) {
@@ -633,8 +678,9 @@
   function notebookPopHTML() {
     const activeCount = (nbActive.pending?.length || 0) + (nbActive.workers?.length || 0) + (nbActive.tasks?.length || 0);
     const datePart = nbDate ? `<span class="nb-head-date">· ${esc(nbDate)}</span>` : "";
+    const syncPart = nbLoaded && nbLoading ? `<span class="nb-sync-dot" aria-label="同步中" title="正在后台同步"></span>` : "";
     const status = nbError ? readStateHTML(nbLoaded ? "stale" : "error", nbError, "nb-retry")
-      : nbLoading ? readStateHTML("loading")
+      : (!nbLoaded && nbLoading) ? readStateHTML("loading")
       : nbLoaded && !activeCount && !nbToday.length && !nbOlder.length ? readStateHTML("empty", "暂无进行中的任务或产物") : "";
     const bodyInner = !nbLoaded
       ? ""
@@ -649,7 +695,7 @@
           ${notebookOlderHTML()}
         </section>`;
     return `<header class="nb-head">
-      <div class="nb-head-title"><span>小本本</span>${datePart}</div>
+      <div class="nb-head-title"><span>小本本</span>${datePart}${syncPart}</div>
       <button type="button" class="icon-btn nb-close" id="nb-close" title="关闭" aria-label="关闭">${NB_ICO_X}</button>
     </header>
     <div class="nb-body">${status}${bodyInner}</div>`;
@@ -866,6 +912,13 @@
       }
       return;
     }
+    const nbArchBtn = e.target.closest("[data-nb-task-archive]");
+    if (nbArchBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      await archiveNotebookTask(nbArchBtn.dataset.nbTaskArchive, nbArchBtn.dataset.nbTaskTitle || "", nbArchBtn);
+      return;
+    }
     const nbTaskBtn = e.target.closest("[data-nb-task-path]");
     if (nbTaskBtn) {
       e.preventDefault();
@@ -916,6 +969,14 @@
       e.preventDefault();
       toggleNotebookPop(false);
     }
+  });
+  $("#notebook-pop")?.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    if (e.target.closest?.("button, input, a")) return;
+    const card = e.target.closest?.("[data-nb-task-path]");
+    if (!card) return;
+    e.preventDefault();
+    openMemoryTaskPreview(card.dataset.nbTaskPath, card.dataset.nbTaskTitle || "");
   });
   window.addEventListener("resize", positionNotebookPop);
   document.addEventListener("collie:localhost", () => {

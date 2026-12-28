@@ -713,6 +713,22 @@ dialog.sheet.launch-sheet { width: min(560px, 94vw); }
 .nb-head-date {
   font: 500 11.5px/1 var(--mono); color: var(--fg-3); font-variant-numeric: tabular-nums;
 }
+.nb-sync-dot {
+  width: 6px; height: 6px; border-radius: 50%; flex: none;
+  background: var(--signal); opacity: .75;
+  animation: live-plan-pulse 1.6s ease-in-out infinite;
+}
+.nb-task-archive {
+  display: inline-grid; place-items: center; flex: none;
+  width: 22px; height: 22px; padding: 0; margin: -2px -2px -2px 2px;
+  border-radius: 6px; border: 1px solid transparent;
+  background: transparent; color: var(--fg-3); cursor: pointer;
+  transition: background .12s, border-color .12s, color .12s;
+}
+.nb-task-archive svg { width: 13px; height: 13px; stroke-width: 1.8; }
+.nb-task-archive:hover { background: var(--bg-3); border-color: var(--line); color: var(--fg); }
+.nb-task-archive:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--signal-soft); }
+.nb-task-archive:disabled { opacity: .45; pointer-events: none; }
 .nb-close { width: 26px; height: 26px; flex: none; }
 .nb-close svg { width: 14px; height: 14px; }
 
