@@ -396,6 +396,45 @@
     if (replaceAtRoot) { replaceHash(dest); route(); }
     else location.hash = dest;
   }
+  // ───────────────────────────── desktop collapsible sidebar rail
+  let sideCollapsed = store.get("sideCollapsed", false) === true;
+  function syncSideCollapsedUI() {
+    const root = document.documentElement;
+    if (root?.dataset) {
+      if (sideCollapsed) root.dataset.sideCollapsed = "1";
+      else delete root.dataset.sideCollapsed;
+    }
+    const btn = $("#side-toggle-btn");
+    if (btn) {
+      const expanded = !sideCollapsed;
+      btn.setAttribute("aria-expanded", String(expanded));
+      const label = expanded ? "折叠侧边栏" : "展开侧边栏";
+      btn.title = label;
+      btn.setAttribute("aria-label", label);
+    }
+  }
+  function setSideCollapsed(next) {
+    const val = Boolean(next);
+    const apply = () => {
+      sideCollapsed = val;
+      store.set("sideCollapsed", sideCollapsed);
+      syncSideCollapsedUI();
+    };
+    if (view === "collie" && typeof preserveSuperScrollAround === "function") {
+      preserveSuperScrollAround(apply);
+    } else {
+      apply();
+    }
+  }
+  function toggleSideCollapsed() {
+    setSideCollapsed(!sideCollapsed);
+  }
+  $("#side-toggle-btn")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    toggleSideCollapsed();
+  });
+  syncSideCollapsedUI();
+
   // ───────────────────────────── desktop widescreen split pane (>= 1200px)
   function parseSplitHref(href) {
     if (!href || typeof href !== "string") return null;

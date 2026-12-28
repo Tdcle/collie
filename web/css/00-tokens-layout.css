@@ -246,9 +246,63 @@ kbd {
   display: flex; flex-direction: column; min-height: 0;
   border-right: 1px solid var(--line); background: var(--bg-2); padding-top: env(safe-area-inset-top);
 }
-.side-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 14px 8px 16px; }
-.brand { display: flex; align-items: center; gap: 10px; text-decoration: none; font-weight: 700; font-size: 16px; letter-spacing: -.02em; }
+.side-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 14px 12px 8px 16px; }
+.brand { display: flex; align-items: center; gap: 10px; min-width: 0; text-decoration: none; font-weight: 700; font-size: 16px; letter-spacing: -.02em; }
 .brand img { width: 28px; height: 28px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); box-shadow: var(--shadow-xs); }
+.side-toggle-btn { width: 30px; height: 30px; color: var(--fg-3); }
+.side-toggle-btn svg { width: 16px; height: 16px; }
+.side-toggle-btn .ico-expand { display: none; }
+@media (max-width: 760px) { .side-toggle-btn { display: none; } }
+
+/* Desktop collapsed icon rail (~58px) */
+@media (min-width: 761px) {
+  :root[data-side-collapsed="1"] { --side-w: 58px; }
+  :root[data-side-collapsed="1"] .side { overflow: hidden; }
+  :root[data-side-collapsed="1"] .side-head { justify-content: center; padding: 12px 0 8px; }
+  :root[data-side-collapsed="1"] .side-head .brand { display: none; }
+  :root[data-side-collapsed="1"] .side-toggle-btn { width: 36px; height: 36px; border-radius: 10px; color: var(--fg-2); }
+  :root[data-side-collapsed="1"] .side-toggle-btn .ico-collapse { display: none; }
+  :root[data-side-collapsed="1"] .side-toggle-btn .ico-expand { display: block; }
+  :root[data-side-collapsed="1"] .side-search { padding: 4px 0 6px; display: flex; justify-content: center; }
+  :root[data-side-collapsed="1"] .cmdk-btn { width: 38px; height: 36px; padding: 0; justify-content: center; }
+  :root[data-side-collapsed="1"] .cmdk-btn span,
+  :root[data-side-collapsed="1"] .cmdk-btn kbd { display: none; }
+  :root[data-side-collapsed="1"] .cmdk-btn svg { width: 16px; height: 16px; opacity: .85; }
+  :root[data-side-collapsed="1"] .side-nav { padding: 2px 0 8px; gap: 6px; justify-items: center; }
+  :root[data-side-collapsed="1"] #nav-collie {
+    display: grid; grid-template-columns: 1fr; place-items: center;
+    width: 40px; height: 40px; padding: 0; gap: 0; border-radius: 10px;
+  }
+  :root[data-side-collapsed="1"] #nav-collie .body { display: none; }
+  :root[data-side-collapsed="1"] #nav-collie.active::before { left: 1px; top: 9px; bottom: 9px; width: 2.5px; }
+  :root[data-side-collapsed="1"] #nav-collie .nav-right { position: absolute; inset: 0; pointer-events: none; display: block; }
+  :root[data-side-collapsed="1"] #nav-pending {
+    position: absolute; top: -3px; right: -4px;
+    min-width: 16px; height: 16px; padding: 0 4px;
+    font-size: 9.5px; line-height: 16px;
+    display: inline-grid; place-items: center;
+  }
+  :root[data-side-collapsed="1"] #nav-collie-dot {
+    position: absolute; bottom: 4px; right: 4px; width: 7px; height: 7px;
+    box-shadow: 0 0 0 2px var(--bg-2);
+  }
+  :root[data-side-collapsed="1"] #nav-collie.active #nav-collie-dot { box-shadow: 0 0 0 2px var(--surface); }
+  :root[data-side-collapsed="1"] .side-create { display: flex; justify-content: center; }
+  :root[data-side-collapsed="1"] .create-btn { width: 38px; height: 36px; padding: 0; justify-content: center; }
+  :root[data-side-collapsed="1"] .create-btn span { display: none; }
+  :root[data-side-collapsed="1"] .create-btn svg { width: 16.5px; height: 16.5px; }
+  :root[data-side-collapsed="1"] .side-scroll { display: none; }
+  :root[data-side-collapsed="1"] .local-app { display: none !important; }
+  :root[data-side-collapsed="1"] .side-dock {
+    margin-top: auto;
+    grid-template-columns: 1fr; justify-items: center; gap: 4px;
+    padding: 8px 0 max(10px, env(safe-area-inset-bottom));
+  }
+  :root[data-side-collapsed="1"] .dock-btn { width: 40px; height: 38px; padding: 0; gap: 0; border-radius: 10px; }
+  :root[data-side-collapsed="1"] .dock-btn span:not(.count-pill) { display: none; }
+  :root[data-side-collapsed="1"] .dock-btn svg { width: 17px; height: 17px; }
+  :root[data-side-collapsed="1"] .dock-btn .count-pill { top: 2px; right: 2px; padding: 1px 4px; font-size: 9px; min-width: 14px; }
+}
 
 /* Sidebar search / Command Palette trigger */
 .side-search { padding: 2px 10px 6px; }

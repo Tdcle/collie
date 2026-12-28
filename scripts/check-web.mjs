@@ -5639,4 +5639,181 @@ async function runLocalOpenTests() {
 
 await runLocalOpenTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open).");
+// 14. Desktop collapsible sidebar rail (persistence, aria state, split-pane synergy)
+async function runSidebarCollapseTests() {
+  const runInst = async (initialStore = {}) => {
+    const ls = new Map(Object.entries(initialStore));
+    const elListeners = new Map();
+    const docListeners = new Map();
+    const attrs = new Map();
+    const makeEl = (id = "") => {
+      const classes = new Set();
+      const el = {
+        id, hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false, disabled: false,
+        dataset: {}, style: { setProperty() {} },
+        classList: {
+          add(...cs) { cs.forEach((c) => classes.add(c)); },
+          remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+          toggle(c, force) {
+            const on = force === undefined ? !classes.has(c) : Boolean(force);
+            if (on) classes.add(c); else classes.delete(c);
+            return on;
+          },
+          contains(c) { return classes.has(c); },
+        },
+        children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 1000, clientHeight: 600, offsetWidth: 260,
+        selectedOptions: [],
+        addEventListener(ev, fn) {
+          const k = `${id}:${ev}`;
+          if (!elListeners.has(k)) elListeners.set(k, []);
+          elListeners.get(k).push(fn);
+        },
+        removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+        setAttribute(k, v) { attrs.set(`${id}:${k}`, String(v)); },
+        getAttribute(k) { return attrs.get(`${id}:${k}`) ?? null; },
+        removeAttribute(k) { attrs.delete(`${id}:${k}`); },
+        focus() {}, select() {}, click() {}, scrollTo() {},
+        getBoundingClientRect() { return { left: 0, top: 0, right: 900, bottom: 40, width: 80, height: 32 }; },
+        querySelector: (s) => getEl(s),
+        querySelectorAll: () => [],
+        closest: () => null,
+        showModal() { this.open = true; },
+        close() { this.open = false; },
+      };
+      el.parentElement = el;
+      el.parentNode = el;
+      return el;
+    };
+    const els = new Map();
+    const getEl = (s) => {
+      if (!els.has(s)) els.set(s, makeEl(s));
+      return els.get(s);
+    };
+    const ctx = {
+      console,
+      setTimeout: (fn) => { Promise.resolve().then(fn); return 1; },
+      clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+      requestAnimationFrame: (fn) => { fn(); return 1; }, cancelAnimationFrame() {},
+      URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
+      innerWidth: 1440, innerHeight: 900, isSecureContext: true,
+      navigator: { platform: "Win32", clipboard: { writeText: async () => {} } },
+      localStorage: {
+        getItem: (k) => ls.has(k) ? ls.get(k) : null,
+        setItem: (k, v) => { ls.set(k, String(v)); },
+      },
+      sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      location: {
+        href: "https://hub.example/#/collie", origin: "https://hub.example",
+        pathname: "/", search: "", hash: "#/collie", hostname: "hub.example", protocol: "https:",
+        replace(h) { this.hash = h; }, reload() {},
+      },
+      history: { replaceState() {} },
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+      MutationObserver: class { observe() {} },
+      EventSource: class {
+        static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
+        constructor() { this.readyState = 1; }
+        addEventListener() {} close() { this.readyState = 2; }
+      },
+      Event: class { constructor(t) { this.type = t; } },
+      dispatchEvent() {}, addEventListener() {},
+      document: {
+        hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null,
+        hasFocus: () => true,
+        getElementById: (id) => getEl("#" + id),
+        querySelector: (s) => getEl(s),
+        querySelectorAll: () => [],
+        createElement: (t) => makeEl(t),
+        addEventListener(ev, fn) {
+          if (!docListeners.has(ev)) docListeners.set(ev, []);
+          docListeners.get(ev).push(fn);
+        },
+      },
+      fetch: async (u) => {
+        const s = String(u);
+        if (s.includes("/api/super")) {
+          return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ router: { alive: true, status: "idle", kind: "codex" }, entries: [], pending: [], workers: [] }) };
+        }
+        if (s.includes("/api/state")) {
+          return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true, machines: [{ id: "mac", name: "Mac", online: true, agents: ["codex"] }], agents: [{ pane_id: "pane-1", name: "w1", is_agent: true, kind: "codex", machine: "mac", cwd: "/tmp/p", status: "working" }], shells: [], projects: [], sessions: [], hubs: [], session_meta: {} }) };
+        }
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true, sessions: [], models: [], efforts: [], hubs: [] }) };
+      },
+    };
+    ctx.window = ctx; ctx.self = ctx;
+    vm.createContext(ctx);
+    vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+    vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+    vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+    vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+    vm.runInContext(withFixture(appJS, "isSplitOpen, openSplit, closeSplit, toggleSideCollapsed"), ctx, { filename: "web/app.js" });
+    await new Promise((r) => setTimeout(r, 30));
+    return { ctx, getEl, elListeners, ls };
+  };
+
+  // 1. Default expanded -> click toggle -> collapsed + persisted + aria updated
+  const a = await runInst();
+  const rootA = a.ctx.document.documentElement;
+  const btnA = a.getEl("#side-toggle-btn");
+  assert.equal(rootA.dataset.sideCollapsed, undefined, "Sidebar must default to expanded");
+  assert.equal(btnA.getAttribute("aria-expanded"), "true");
+  assert.equal(btnA.title, "折叠侧边栏");
+
+  // Preserve draft & scroll while toggling sidebar + split pane in combination
+  a.getEl("#super-input").value = "侧栏折叠草稿保留";
+  const scA = a.getEl("#super-thread").parentElement;
+  scA.scrollTop = 180;
+
+  for (const fn of (a.elListeners.get("#side-toggle-btn:click") || [])) fn({ preventDefault() {} });
+  assert.equal(rootA.dataset.sideCollapsed, "1", "Clicking toggle must set data-side-collapsed='1'");
+  assert.equal(btnA.getAttribute("aria-expanded"), "false");
+  assert.equal(btnA.title, "展开侧边栏");
+  assert.equal(a.ls.get("collie.sideCollapsed"), "true", "Collapsed state must persist in localStorage");
+  assert.equal(a.getEl("#super-input").value, "侧栏折叠草稿保留");
+  assert.equal(scA.scrollTop, 180);
+
+  // 2. Open widescreen split pane while collapsed, then expand & collapse sidebar again
+  a.ctx.fixture.openSplit({ kind: "pane", id: "pane-1", href: "#/p/pane-1" });
+  assert.equal(a.ctx.fixture.isSplitOpen(), true);
+  assert.equal(a.getEl(".main").classList.contains("has-split"), true);
+  assert.equal(rootA.dataset.sideCollapsed, "1", "Opening split must preserve collapsed sidebar");
+
+  for (const fn of (a.elListeners.get("#side-toggle-btn:click") || [])) fn({ preventDefault() {} });
+  assert.equal(rootA.dataset.sideCollapsed, undefined, "Second click must expand sidebar");
+  assert.equal(btnA.getAttribute("aria-expanded"), "true");
+  assert.equal(a.ls.get("collie.sideCollapsed"), "false");
+  assert.equal(a.ctx.fixture.isSplitOpen(), true, "Expanding sidebar must not disturb open split pane");
+  assert.equal(a.getEl(".main").classList.contains("has-split"), true);
+  assert.equal(a.getEl("#super-input").value, "侧栏折叠草稿保留");
+  assert.equal(scA.scrollTop, 180);
+
+  a.ctx.fixture.closeSplit();
+  assert.equal(a.ctx.fixture.isSplitOpen(), false);
+  assert.equal(a.getEl(".main").classList.contains("has-split"), false);
+
+  // 3. Persisted reload restores collapsed state immediately
+  const b = await runInst({ "collie.sideCollapsed": "true" });
+  assert.equal(b.ctx.document.documentElement.dataset.sideCollapsed, "1", "Reload must restore collapsed state from collie.sideCollapsed");
+  assert.equal(b.getEl("#side-toggle-btn").getAttribute("aria-expanded"), "false");
+  assert.equal(b.getEl("#side-toggle-btn").title, "展开侧边栏");
+
+  // 4. First-paint anti-flash script & CSS contract check
+  const idxHTML = fs.readFileSync("web/index.html", "utf8");
+  assert(idxHTML.includes('g("sideCollapsed") === true') && idxHTML.includes('document.documentElement.dataset.sideCollapsed = "1"'), "index.html must apply data-side-collapsed before first paint");
+  assert(idxHTML.includes('id="side-toggle-btn"') && idxHTML.includes('id="nav-collie" href="#/collie" title="和 Collie 对话"'), "index.html must include #side-toggle-btn and #nav-collie tooltip");
+  const css00 = fs.readFileSync("web/css/00-tokens-layout.css", "utf8");
+  for (const rule of [
+    "@media (max-width: 760px) { .side-toggle-btn { display: none; } }",
+    "@media (min-width: 761px)",
+    ':root[data-side-collapsed="1"] { --side-w: 58px; }',
+    ':root[data-side-collapsed="1"] .side-scroll { display: none; }',
+    ':root[data-side-collapsed="1"] .local-app { display: none !important; }',
+    ':root[data-side-collapsed="1"] .side-dock',
+  ]) {
+    assert(css00.includes(rule), `Missing collapsed sidebar CSS rule: ${rule}`);
+  }
+}
+
+await runSidebarCollapseTests();
+
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse).");
