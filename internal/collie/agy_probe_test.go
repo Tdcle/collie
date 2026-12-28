@@ -5,10 +5,31 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestAgyProbeEnvForOS(t *testing.T) {
+	for _, goos := range []string{"windows", "linux", "darwin"} {
+		t.Run(goos, func(t *testing.T) {
+			env := []string{
+				"KEEP=value", "DISPLAY=:1", "WAYLAND_DISPLAY=wayland-0",
+				"SSH_CONNECTION=inherited", "SSH_CLIENT=inherited", "SSH_TTY=inherited",
+				"AGY_CLI_DISABLE_AUTO_UPDATE=false", "NO_OPEN_BROWSER=0", "NO_BROWSER=0", "BROWSER=user-browser",
+			}
+			want := []string{"KEEP=value", "AGY_CLI_DISABLE_AUTO_UPDATE=true", "NO_OPEN_BROWSER=1", "NO_BROWSER=1", "BROWSER=false"}
+			if goos != "windows" {
+				want = append(want, "SSH_CONNECTION=127.0.0.1 1 127.0.0.1 22", "SSH_CLIENT=127.0.0.1 1 22", "SSH_TTY="+os.DevNull)
+			}
+			if got := agyProbeEnvForOS(env, goos); !slices.Equal(got, want) {
+				t.Fatalf("probe environment = %q, want %q", got, want)
+			}
+		})
+	}
+}
 
 // Run the test executable itself so cancellation targets the CLI process
 // directly, including on Windows (no shell or sleeping grandchildren).
@@ -25,7 +46,11 @@ func mockAgyProbe() error {
 		}
 	}
 	for _, k := range []string{"SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"} {
-		if os.Getenv(k) == "" {
+		v, present := os.LookupEnv(k)
+		if runtime.GOOS == "windows" && present {
+			return fmt.Errorf("unexpected %s on Windows", k)
+		}
+		if runtime.GOOS != "windows" && v == "" {
 			return fmt.Errorf("missing %s", k)
 		}
 	}
@@ -70,6 +95,9 @@ func agyProbeFixture(t *testing.T) (*Server, string, func() int) {
 	t.Setenv("DISPLAY", ":1")
 	t.Setenv("WAYLAND_DISPLAY", "wayland-0")
 	t.Setenv("BROWSER", "user-browser")
+	for _, k := range []string{"SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"} {
+		t.Setenv(k, "inherited")
+	}
 	t.Setenv(mockEngineEnv, "agy-probe")
 	calls := filepath.Join(home, "calls")
 	t.Setenv("GO_TEST_COLLIE_AGY_CALLS", calls)

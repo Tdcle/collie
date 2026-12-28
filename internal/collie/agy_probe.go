@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -105,7 +106,10 @@ func agyCredentialKey(home string) string {
 // Keep these overrides local to the two background probes. In particular,
 // interactive login and ACP must retain the user's environment.
 func agyProbeEnv() []string {
-	env := os.Environ()
+	return agyProbeEnvForOS(os.Environ(), runtime.GOOS)
+}
+
+func agyProbeEnvForOS(env []string, goos string) []string {
 	out := env[:0]
 	for _, entry := range env {
 		key, _, _ := strings.Cut(entry, "=")
@@ -116,7 +120,12 @@ func agyProbeEnv() []string {
 		}
 		out = append(out, entry)
 	}
-	return append(out, "AGY_CLI_DISABLE_AUTO_UPDATE=true", "NO_OPEN_BROWSER=1", "NO_BROWSER=1", "BROWSER=false",
+	out = append(out, "AGY_CLI_DISABLE_AUTO_UPDATE=true", "NO_OPEN_BROWSER=1", "NO_BROWSER=1", "BROWSER=false")
+	// On Windows, agy reports "please sign in" if any SSH session marker is present.
+	if goos == "windows" {
+		return out
+	}
+	return append(out,
 		"SSH_CONNECTION=127.0.0.1 1 127.0.0.1 22", "SSH_CLIENT=127.0.0.1 1 22", "SSH_TTY="+os.DevNull)
 }
 
