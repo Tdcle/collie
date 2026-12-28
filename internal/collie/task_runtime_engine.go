@@ -7,12 +7,18 @@ import (
 	"fmt"
 
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
-const engineCursorSQL = "SELECT coalesce((SELECT cursor FROM engine_watermarks WHERE machine=? AND handle_id=? AND epoch=?),0)"
+const (
+	engineCursorSQL     = "SELECT coalesce((SELECT cursor FROM engine_watermarks WHERE machine=? AND handle_id=? AND epoch=?),0)"
+	maxWorkerBatchCount = 10
+	maxWorkerBatchRunes = 32000
+)
 
 func epochText(n uint64) string {
 	if n == 0 {
@@ -259,32 +265,66 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 		sp.cancelWorkerRetryLocked(cur.Name)
 		sp.clearUnreachableWorkerQueueLocked(cur.Name)
 	}
-	var candidate *Trigger
-	var curSnap Worker
+	var headID string
 	// A failed turn can leave its conversation open for a new attempt.
 	if (status == "idle" || status == "error") && !snap.Closed && observed >= snap.Sequence {
-		// One durable operation per trigger. A lost ACK cannot change its batch.
-		for _, t := range sp.st.Triggers {
-			if t.Status == "queued" && contains(t.Targets, w.Name) {
-				if cur.FirstTurn == "queued" && t.Key != "brief/"+w.AttemptID {
-					continue
-				}
-				// Claim before releasing mu for task binding and the native RPC.
-				if t.Revocable {
-					t.Revocable = false
-					sp.markTriggerDirtyLocked(t.ID)
-				}
-				candidate = t
-				curSnap = *cur
-				break
-			}
+		if initial := sp.selectWorkerBatchLocked(cur, w.Name); len(initial) > 0 {
+			headID = initial[0].ID
 		}
 	}
 	sp.mu.Unlock()
 
-	if candidate == nil {
+	if headID == "" {
 		return nil
 	}
+
+	// Check for a previously claimed durable batch before building a fresh one
+	// so a lost ACK or Hub restart replays the exact same op_id and trigger set.
+	_, claimedAttemptID, claimedTriggerIDs, err := lookupEngineDeliveryBatch(roDB, headID)
+	if err != nil {
+		return err
+	}
+
+	sp.mu.Lock()
+	if sp.workerMatchesRefLocked(refSnap) != cur || cur.Ended || cur.Stopped || sp.workerStoppingLocked(cur) {
+		sp.mu.Unlock()
+		return nil
+	}
+	var candidates []*Trigger
+	if len(claimedTriggerIDs) > 0 {
+		pinned := make([]*Trigger, 0, len(claimedTriggerIDs))
+		hasQueued := false
+		for _, tid := range claimedTriggerIDs {
+			t := sp.st.trigger(tid)
+			if t == nil {
+				pinned = nil
+				break
+			}
+			if t.Status == "queued" && contains(t.Targets, w.Name) {
+				hasQueued = true
+			}
+			pinned = append(pinned, t)
+		}
+		if len(pinned) == len(claimedTriggerIDs) && hasQueued {
+			candidates = pinned
+		}
+	}
+	if len(candidates) == 0 {
+		candidates = sp.selectWorkerBatchLocked(cur, w.Name)
+	}
+	if len(candidates) == 0 {
+		sp.mu.Unlock()
+		return nil
+	}
+	// Claim before releasing mu for task binding and the native RPC.
+	for _, t := range candidates {
+		if t.Revocable {
+			t.Revocable = false
+			sp.markTriggerDirtyLocked(t.ID)
+		}
+	}
+	curSnap := *cur
+	sp.mu.Unlock()
 
 	// Unlocked DB IO for follow-up trigger binding.
 	task, err := sp.ledger.GetTask(curSnap.TaskID)
@@ -293,13 +333,14 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 	}
 	deliverWorker := curSnap
 	if task.ScheduleState == ScheduleTerminal && curSnap.FirstTurn != "queued" {
-		key := "followup/" + candidate.ID
-		var replay bool
-		if err = roDB.QueryRow("SELECT EXISTS(SELECT 1 FROM engine_deliveries WHERE attempt_id=? AND trigger_id=?)", curSnap.AttemptID, candidate.ID).Scan(&replay); err != nil {
-			return err
-		}
+		key := "followup/" + candidates[0].ID
+		replay := claimedAttemptID != "" && claimedAttemptID == curSnap.AttemptID
 		if !replay {
-			bound, err := sp.prepareExistingSessionBind(curSnap, candidate.Text, key)
+			goal := candidates[0].Text
+			if len(candidates) > 1 {
+				goal = formatWorkerTriggerBatch(candidates)
+			}
+			bound, err := sp.prepareExistingSessionBind(curSnap, goal, key)
 			if err != nil {
 				return err
 			}
@@ -317,8 +358,129 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 		}
 	}
 
-	sp.deliverBound(ctx, deliverWorker.Name, "", []*Trigger{candidate}, &deliverWorker, deliverWorker.Session)
+	sp.deliverBound(ctx, deliverWorker.Name, "", candidates, &deliverWorker, deliverWorker.Session)
 	return nil
+}
+
+// isBatchableWorkerFollowup reports whether t is an ordinary single-worker
+// follow-up message that may be coalesced with adjacent follow-ups into one
+// worker turn. Initial briefs, rework instructions, approval decline reasons,
+// outbox-backed wakes, timers, and multi-target triggers remain isolated.
+func isBatchableWorkerFollowup(t *Trigger, workerName string) bool {
+	if t == nil || t.Status != "queued" {
+		return false
+	}
+	return t.Source == "router" &&
+		t.From == routerName &&
+		t.Key == "" &&
+		t.Ref == "" &&
+		t.OutboxID == "" &&
+		t.AttemptID == "" &&
+		len(t.Targets) == 1 &&
+		t.Targets[0] == workerName
+}
+
+func sortWorkerTriggers(list []*Trigger) {
+	sort.SliceStable(list, func(i, j int) bool {
+		ni, nj := idNum(list[i].ID), idNum(list[j].ID)
+		if ni != nj {
+			return ni < nj
+		}
+		return list[i].At.Before(list[j].At)
+	})
+}
+
+func (sp *Super) selectWorkerBatchLocked(cur *Worker, workerName string) []*Trigger {
+	var queued []*Trigger
+	for _, t := range sp.st.Triggers {
+		if t.Status != "queued" || !contains(t.Targets, workerName) {
+			continue
+		}
+		if cur.FirstTurn == "queued" && t.Key != "brief/"+cur.AttemptID {
+			continue
+		}
+		queued = append(queued, t)
+	}
+	if len(queued) == 0 {
+		return nil
+	}
+	queued = sp.recoveryBatch(queued)
+	sortWorkerTriggers(queued)
+	if cur.FirstTurn == "queued" || !isBatchableWorkerFollowup(queued[0], workerName) {
+		return queued[:1]
+	}
+	batch := make([]*Trigger, 0, min(len(queued), maxWorkerBatchCount))
+	totalRunes := 0
+	for _, t := range queued {
+		if !isBatchableWorkerFollowup(t, workerName) {
+			break
+		}
+		textRunes := utf8.RuneCountInString(strings.TrimSpace(t.Text))
+		if len(batch) > 0 && (len(batch) >= maxWorkerBatchCount || totalRunes+textRunes > maxWorkerBatchRunes) {
+			break
+		}
+		batch = append(batch, t)
+		totalRunes += textRunes
+	}
+	return batch
+}
+
+func formatWorkerTriggerBatch(list []*Trigger) string {
+	if len(list) == 0 {
+		return ""
+	}
+	if len(list) == 1 {
+		return strings.TrimSpace(list[0].Text)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "[Collie 合并跟进 · 共 %d 条（按时间正序，请在同一回合一并处理）]", len(list))
+	for i, t := range list {
+		b.WriteString("\n\n")
+		if !t.At.IsZero() {
+			fmt.Fprintf(&b, "--- [第 %d/%d 条 · %s] ---\n", i+1, len(list), t.At.Format("15:04:05"))
+		} else {
+			fmt.Fprintf(&b, "--- [第 %d/%d 条] ---\n", i+1, len(list))
+		}
+		b.WriteString(strings.TrimSpace(t.Text))
+	}
+	return b.String()
+}
+
+func lookupEngineDeliveryBatch(db *sql.DB, triggerID string) (opID, attemptID string, triggerIDs []string, err error) {
+	if db == nil || triggerID == "" {
+		return "", "", nil, nil
+	}
+	var headID string
+	err = db.QueryRow(`SELECT d.op_id, d.attempt_id, d.trigger_id
+ FROM engine_deliveries d
+ LEFT JOIN engine_delivery_triggers dt ON dt.op_id = d.op_id
+ WHERE d.trigger_id = ? OR dt.trigger_id = ?
+ ORDER BY d.rowid DESC LIMIT 1`, triggerID, triggerID).Scan(&opID, &attemptID, &headID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", nil, nil
+	}
+	if err != nil {
+		return "", "", nil, err
+	}
+	rows, err := db.Query(`SELECT trigger_id FROM engine_delivery_triggers WHERE op_id=? ORDER BY pos ASC`, opID)
+	if err != nil {
+		return "", "", nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var tid string
+		if err := rows.Scan(&tid); err != nil {
+			return "", "", nil, err
+		}
+		triggerIDs = append(triggerIDs, tid)
+	}
+	if err := rows.Err(); err != nil {
+		return "", "", nil, err
+	}
+	if len(triggerIDs) == 0 && headID != "" {
+		triggerIDs = []string{headID}
+	}
+	return opID, attemptID, triggerIDs, nil
 }
 
 func (sp *Super) applyRunProjectionLocked(w *Worker, actualModel, actualEffort string) {
@@ -478,21 +640,51 @@ func (sp *Super) engineUnavailable(w Worker, page EngineEventPage, err error) er
 	return err
 }
 
-func (sp *Super) engineSend(ctx context.Context, w Worker, key, triggerID, text string, first bool) error {
-	// Pin the baseline before the child can run a report command. Transport
-	// retries share the original baseline, including across a Hub restart.
-	res, err := sp.db.Exec(`INSERT INTO engine_deliveries(op_id,attempt_id,trigger_id,after_seq,report_seq)
- SELECT ?,?,?,coalesce((SELECT seq FROM engine_watermarks WHERE handle_id=?),0),coalesce(max(seq),0)
- FROM task_events WHERE attempt_id=? ON CONFLICT(op_id) DO NOTHING`, key, w.AttemptID, triggerID, w.HandleID, w.AttemptID)
+func (sp *Super) claimEngineDelivery(w Worker, key string, triggerIDs []string) (bool, error) {
+	tx, err := sp.db.Begin()
 	if err != nil {
-		return err
+		return false, err
+	}
+	defer tx.Rollback()
+	headID := ""
+	if len(triggerIDs) > 0 {
+		headID = triggerIDs[0]
+	}
+	res, err := tx.Exec(`INSERT INTO engine_deliveries(op_id,attempt_id,trigger_id,after_seq,report_seq)
+ SELECT ?,?,?,coalesce((SELECT seq FROM engine_watermarks WHERE handle_id=?),0),coalesce(max(seq),0)
+ FROM task_events WHERE attempt_id=? ON CONFLICT(op_id) DO NOTHING`, key, w.AttemptID, headID, w.HandleID, w.AttemptID)
+	if err != nil {
+		return false, err
 	}
 	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if n > 0 {
+		for i, tid := range triggerIDs {
+			if tid == "" {
+				continue
+			}
+			if _, err := tx.Exec(`INSERT INTO engine_delivery_triggers(op_id,trigger_id,pos) VALUES(?,?,?) ON CONFLICT DO NOTHING`, key, tid, i); err != nil {
+				return false, err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+func (sp *Super) engineSend(ctx context.Context, w Worker, key string, triggerIDs []string, text string, first bool) error {
+	// Pin the baseline before the child can run a report command. Transport
+	// retries share the original baseline, including across a Hub restart.
+	inserted, err := sp.claimEngineDelivery(w, key, triggerIDs)
 	if err != nil {
 		return err
 	}
 	q := url.Values{}
-	if n == 0 && sp.s.nodeSupports(w.Machine, receiptCap) {
+	if !inserted && sp.s.nodeSupports(w.Machine, receiptCap) {
 		q.Set("receiptOnly", "1")
 	}
 	var turn TurnRef

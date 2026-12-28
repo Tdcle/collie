@@ -52,7 +52,7 @@ func (s *Server) cancelFollowup(w http.ResponseWriter, r *http.Request) {
 	// or send claim. Neither can safely be undone by cancelling a trigger.
 	var started bool
 	if db := sp.readDB(); db != nil {
-		err := db.QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM tasks WHERE task_id=?) OR EXISTS(SELECT 1 FROM engine_deliveries WHERE trigger_id=?)`, "t-"+hashToken("followup/"+id), id).Scan(&started)
+		err := db.QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM tasks WHERE task_id=?) OR EXISTS(SELECT 1 FROM engine_deliveries WHERE trigger_id=?) OR EXISTS(SELECT 1 FROM engine_delivery_triggers WHERE trigger_id=?)`, "t-"+hashToken("followup/"+id), id, id).Scan(&started)
 		if err != nil {
 			fail(w, err)
 			return

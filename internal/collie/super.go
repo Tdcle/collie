@@ -1547,7 +1547,7 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 		}
 	} else {
 		list = append([]*Trigger(nil), list...)
-		sort.SliceStable(list, func(i, j int) bool { return list[i].At.Before(list[j].At) })
+		sortWorkerTriggers(list)
 	}
 	if len(list) == 0 {
 		return
@@ -1664,6 +1664,9 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 			_, _ = sp.pushRouterToNode(ctx, machine)
 		}
 		b.WriteString("\nReply via `collie reply` (`--interim` for 1–2 sentence progress acks; keep replies concise, lead with the takeaway).")
+	} else if structuredDriver(contextWorker.Driver) {
+		// Deliver clean, untruncated instructions to native workers without internal `#tXXX` trigger headers.
+		b.WriteString(formatWorkerTriggerBatch(list))
 	} else {
 		// Deliver clean, untruncated instructions to workers without internal `#tXXX` trigger headers!
 		for i, t := range list {
@@ -1671,7 +1674,7 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 				b.WriteString("\n\n---\n\n")
 			}
 			text := strings.TrimSpace(t.Text)
-			if !structuredDriver(contextWorker.Driver) && t.Source != "system" && !strings.HasPrefix(text, "You are worker ") {
+			if t.Source != "system" && !strings.HasPrefix(text, "You are worker ") {
 				b.WriteString("[Collie 补充指令]\n")
 			}
 			b.WriteString(text)
@@ -1711,7 +1714,11 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 	var err error
 	firstAttempt := firstBrief && contextWorker.AttemptID != ""
 	if structuredDriver(contextWorker.Driver) {
-		err = sp.engineSend(ctx, contextWorker, packetKey, list[0].ID, b.String(), firstAttempt)
+		triggerIDs := make([]string, 0, len(list))
+		for _, t := range list {
+			triggerIDs = append(triggerIDs, t.ID)
+		}
+		err = sp.engineSend(ctx, contextWorker, packetKey, triggerIDs, b.String(), firstAttempt)
 	} else if target == routerName {
 		err = sp.sendRouterEngine(ctx, b.String(), list, routerWake)
 	} else {

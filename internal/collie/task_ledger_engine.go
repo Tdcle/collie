@@ -28,6 +28,9 @@ CREATE INDEX IF NOT EXISTS engine_native_input ON engine_inputs(handle_id,epoch,
 CREATE TABLE IF NOT EXISTS engine_deliveries(
  op_id TEXT PRIMARY KEY,attempt_id TEXT NOT NULL,trigger_id TEXT NOT NULL,after_seq INTEGER NOT NULL,report_seq INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS engine_deliveries_attempt ON engine_deliveries(attempt_id,after_seq);
+CREATE TABLE IF NOT EXISTS engine_delivery_triggers(
+ op_id TEXT NOT NULL,trigger_id TEXT NOT NULL,pos INTEGER NOT NULL,PRIMARY KEY(op_id,trigger_id));
+CREATE INDEX IF NOT EXISTS engine_delivery_triggers_tid ON engine_delivery_triggers(trigger_id);
 CREATE TABLE IF NOT EXISTS engine_prompts(handle_id TEXT NOT NULL,turn_id TEXT NOT NULL,text TEXT NOT NULL,PRIMARY KEY(handle_id,turn_id));
 `
 
