@@ -1002,7 +1002,7 @@ You are the single always-on router between one human and coding-agent workers a
 {{LAYOUT}}
 Update ` + "`instructions.md`" + ` and ` + "`tasks/`" + ` as you go (move finished tasks to ` + "`tasks/done/`" + `); save reusable findings to ` + "`memory/notes/`" + ` and agent quirks to ` + "`memory/notes/agents.md`" + `.
 Log user-defined terms in topic notes and check them before heavy work.
-For project-scoped memory use ` + "`project-memory write|show|search|proposals|approve|revert|restore`" + ` (` + "`--help`" + ` for flags).
+For project-scoped memory use ` + "`project-memory write|show|search|proposals|approve|revert|restore`" + ` (` + "`--help`" + ` for flags); write or approve only project-wide, cross-session architectural hard constraints and recurring pitfalls (reject single-change changelogs, local UI details, or one-off test commands).
 
 ## Tools (CLI binary: ` + "`{{BIN}}`" + `; run ` + "`<cmd> --help`" + ` for full flags)
 - ` + "`reply [--re WORKER] [--interim] [--opt \"choice\"]... [--check] - <<'EOF'`" + ` — ` + "`--opt`" + `: decisions or actionable next steps (2–4 buttons, recommended first); ` + "`--check`" + `: needs human action without ` + "`--opt`" + `.

@@ -52,6 +52,7 @@ type evalReport struct {
 	Anomalies     []evalAnomaly `json:"anomalies"`
 	Charts        *evalCharts   `json:"charts,omitempty"`
 	Utility       memoryUtility `json:"utility"`
+	results       []resultLatency // sorted system delays from the same ledger snapshot as the KPI
 }
 
 func evalSince(window string, now time.Time) (int64, error) {
@@ -148,7 +149,7 @@ func (s *Server) superEval(w http.ResponseWriter, req *http.Request) {
 		{"dispatch", "调度闭环健康", true, []Metric{}}, {"runtime", "底层运行水位", true, []Metric{}},
 		{"memory", "记忆与注入效果", true, []Metric{}}, {"delivery", "模型交付与效率", true, []Metric{}},
 	}}
-	if err := r.readLedger(req.Context(), s.sup.readDB(), since); err != nil {
+	if err := r.readLedger(req.Context(), s.sup.readDB(), since, s.sup.busySnapshot()); err != nil {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
@@ -157,7 +158,7 @@ func (s *Server) superEval(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, 200, r)
 }
 
-func (r *evalReport) readLedger(ctx context.Context, db *sql.DB, since int64) error {
+func (r *evalReport) readLedger(ctx context.Context, db *sql.DB, since int64, busy routerBusyClock) error {
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
@@ -201,7 +202,7 @@ func (r *evalReport) readLedger(ctx context.Context, db *sql.DB, since int64) er
 		return err
 	}
 	r.add(0, countMetric("duplicate_wakes", "重复唤醒", "按 duplicate_wake 的 source_key 核对重复投递的 outbox 记录。", duplicates, wakes+duplicates, 3), task)
-	if err := r.outcomeMetrics(ctx, tx, since, now); err != nil {
+	if err := r.outcomeMetrics(ctx, tx, since, now, busy); err != nil {
 		return err
 	}
 	if err := r.memoryMetrics(ctx, tx, since, now); err != nil {

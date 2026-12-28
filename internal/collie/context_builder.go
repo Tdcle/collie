@@ -9,8 +9,8 @@ import (
 )
 
 const workerContextBudget = 1600
-const workerMemoryBudget = 1400
-const routerContextBudget = 2400
+const workerMemoryBudget = 3000
+const routerContextBudget = 3000
 
 type ContextSource struct {
 	ProjectID string `json:"project_id"`
@@ -323,7 +323,7 @@ func BuildContext(req ContextRequest) ContextPacket {
 		if len(p.Sources) == 0 {
 			intro := "\n\n[Committed project memory: " + id + "]"
 			if !req.Router && req.ReviewOfTaskID == "" && req.Brief != "" && req.AttemptID != "" {
-				intro += "\nPropose evidence-backed updates with collie project-memory propose --project-id " + id + " --attempt-id " + req.AttemptID + " (use --help for document and evidence flags)."
+				intro += "\nPropose evidence-backed updates ONLY for project-wide, cross-session architectural hard constraints or recurring pitfalls (never single-change changelogs, local UI details, or one-off test commands): collie project-memory propose --project-id " + id + " --attempt-id " + req.AttemptID + " (use --help for document and evidence flags)."
 			}
 			header = intro + header
 		}

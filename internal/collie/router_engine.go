@@ -352,6 +352,7 @@ func (sp *Super) sendRouterTurn(ctx context.Context, text string, list []*Trigge
 	}
 	if h != nil {
 		sp.handover = h
+		sp.routerBusy.observe(time.Now().UnixMilli(), true)
 	}
 	ticket := re.handoff
 	inject := sp.routerFresh && len(list) > 0 && re.TurnSeq == 0
@@ -417,6 +418,7 @@ func (sp *Super) sendRouterTurn(ctx context.Context, text string, list []*Trigge
 			sp.routerEngine.UserInterrupted = false
 			sp.routerPlan = nil
 			sp.routerTurnStartedAt = time.Now().UnixMilli()
+			sp.routerBusy.observe(sp.routerTurnStartedAt, true)
 			if turn.ThreadID != "" && turn.ThreadID != sp.routerEngine.SessionID {
 				sp.routerEngine.SessionID = turn.ThreadID
 				saved := routerEngineSession{
@@ -503,6 +505,7 @@ func (sp *Super) closeRouterForHandover(ctx context.Context, clearSession bool, 
 	}
 	sp.handover = nil
 	sp.routerEngine = nil
+	sp.routerBusy.observe(time.Now().UnixMilli(), false)
 	sp.routerPlan = nil
 	sp.routerTurnStartedAt = 0
 	sp.routerEngineSeq++
@@ -552,6 +555,10 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 	if err := sp.s.engineCall(ctx, w, "events", "", nil, &page, q); err != nil {
 		sp.mu.Lock()
 		re.idleSince = time.Time{}
+		if sp.routerEngine == re {
+			// Lost contact is not evidence of a busy turn.
+			sp.routerBusy.observe(time.Now().UnixMilli(), false)
+		}
 		sp.mu.Unlock()
 		var httpErr *engineHTTPError
 		if errors.As(err, &httpErr) && httpErr.status == 404 {
@@ -735,6 +742,8 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 		sp.routerPlan = nil
 		sp.routerTurnStartedAt = 0
 	}
+	busy := !fatalFault && snapErr == nil && (sp.handover != nil || snap.ActiveTurn != nil)
+	sp.routerBusy.observe(time.Now().UnixMilli(), busy)
 	sp.mu.Unlock()
 
 	sp.recordRouterObservations(reads, gap, watch)

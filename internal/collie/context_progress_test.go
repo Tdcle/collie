@@ -60,7 +60,7 @@ func progressTurn(t *testing.T, sp *Super, key, query string, ack bool) (Context
 
 func TestPrepareMemoryTruncatedCurrentResumesAfterAck(t *testing.T) {
 	_, sp := newTestServerEnv(t)
-	body := "START" + strings.Repeat("测", 900) + "END"
+	body := "START" + strings.Repeat("测", 1800) + "END"
 	seedProgressDoc(t, sp, "current", "current", body)
 	const key = "current/current"
 	first, v := progressTurn(t, sp, "first", "", false)
@@ -90,7 +90,7 @@ func TestPrepareMemoryPrunedSectionsAndFullDedup(t *testing.T) {
 		t.Run(layer, func(t *testing.T) {
 			_, sp := newTestServerEnv(t)
 			seedProgressDoc(t, sp, "current", "current", "FULL")
-			body := "preamble\n## Alpha\nfirst-rule\n## Beta\nsecond-rule\n## History\n" + strings.Repeat("旧", 1200)
+			body := "preamble\n## Alpha\nfirst-rule\n## Beta\nsecond-rule\n## History\n" + strings.Repeat("旧", 1800)
 			seedProgressDoc(t, sp, layer, "rules", body)
 			key := layer + "/rules"
 			first, v := progressTurn(t, sp, "first", "alpha", true)

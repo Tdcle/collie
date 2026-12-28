@@ -134,7 +134,7 @@
         `已完成|${comp}|ok`,
         fail > 0 ? `故障/中断|${fail}|err` : "",
         canc > 0 ? `已取消|${canc}|muted` : "",
-        p95 > 0 ? `唤醒 P95|${(p95 / 1000).toFixed(2)}s|` : "",
+        p95 > 0 ? `投递 P95|${(p95 / 1000).toFixed(2)}s|` : "",
       ].filter(Boolean).join(";");
       return `<g>
         <circle class="mon-pt is-sig${tot === 0 ? " is-zero" : ""}" data-mon-pt="${i}" cx="${x.toFixed(1)}" cy="${yAt(tot).toFixed(1)}" r="2.6"/>
@@ -418,7 +418,7 @@
     } else {
       lines.push(`请对当前「运行健康」做一次系统诊断，识别根因并给出按优先级排序的改进方案（先给分析与方案，待我确认后再动手）：`);
       lines.push(`- 统计窗口：${winTxt} | 整体状态：${ov.label} | 待处理问题：${issues.length} 项`);
-      const kpiIds = ["dispatch_first_success", "result_delivery_p95_s", "delivery_first_pass_pct", "memory_budget_p95_pct", "memory_proposal_accept_pct"];
+      const kpiIds = ["dispatch_first_success", "result_delivery_p95_s", "result_queue_p95_s", "delivery_first_pass_pct", "memory_budget_p95_pct", "memory_proposal_accept_pct"];
       const snap = [];
       for (const id of kpiIds) {
         const m = metricMap.get(id);
@@ -753,6 +753,8 @@
     // 5 Core Top KPIs: 整体健康 · 派发成功率 · 投递 P95 · 首验通过率 · 待处理数
     const mDisp = metricMap.get("dispatch_first_success");
     const mResP95 = metricMap.get("result_delivery_p95_s");
+    const queueP95 = metricMap.get("result_queue_p95_s");
+    const deliveryLabel = queueP95 ? "系统投递" : "投递";
     const mFirstPass = metricMap.get("delivery_first_pass_pct");
     const mWinOn = metricMap.get("win_online_pct");
     const dispCls = !mDisp || mDisp.status === "nodata" ? "nodata" : mDisp.status;
@@ -789,7 +791,7 @@
       </article>
       <article class="mon-kpi is-${resCls}" data-kpi="latency">
         <div class="mon-kpi-body">
-          <span class="mon-kpi-lbl">投递 P95</span>
+          <span class="mon-kpi-lbl">${deliveryLabel} P95</span>
           <div class="mon-kpi-val">${esc(resRawVal)}</div>
           <span class="mon-kpi-sub">${esc(mResP95 && mResP95.sample_count ? `样本 ${mResP95.sample_count} · <30s` : "暂无样本")}</span>
         </div>
@@ -879,8 +881,8 @@
         const latRows = [
           ["首轮投递 P50", lat.dispatch_p50_s, 25, "s"],
           ["首轮投递 P95", lat.dispatch_p95_s, 25, "s"],
-          ["结果唤醒 P50", lat.result_p50_s, 30, "s"],
-          ["结果唤醒 P95", lat.result_p95_s, 30, "s"],
+          [`${deliveryLabel} P50`, lat.result_p50_s, 30, "s", 120],
+          [`${deliveryLabel} P95`, lat.result_p95_s, 30, "s", 120],
           ["SQLite 刷盘 P95", lat.sqlite_p95_ms, 20, "ms", 100],
         ].map(([lbl, val, lim, unit, critical = lim * 2]) => {
           const has = val != null && !Number.isNaN(Number(val));
@@ -906,6 +908,8 @@
             <div class="mon-col">
               <div class="mon-sub-lbl">关键链路延迟</div>
               <div class="mon-meters">${latRows}</div>
+              ${queueP95 ? `<div class="mon-sub-lbl">主脑排队 P95 · ${esc(queueP95.display || "—")}（${Number(queueP95.sample_count) || 0} 条）</div>
+              <div class="mon-panel-sub">主脑忙碌或交接时的排队仅供观察，不计入系统投递。</div>` : ""}
             </div>
           </div>
         </section>`;

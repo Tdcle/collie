@@ -7,6 +7,54 @@ import (
 	"time"
 )
 
+// Intervals are append-only so a snapshot taken under sp.mu can be read
+// outside the lock, including during the wake claim transaction. Only recent
+// turns are needed. Unobserved time (e.g. Hub downtime) stays on the system clock.
+type routerBusyClock struct {
+	start int64
+	past  []busyInterval
+}
+
+type busyInterval struct{ start, end int64 }
+
+func (c *routerBusyClock) observe(at int64, busy bool) {
+	if busy {
+		if c.start == 0 {
+			c.start = at
+		}
+		return
+	}
+	if c.start != 0 && at > c.start {
+		c.past = append(c.past, busyInterval{c.start, at})
+		if len(c.past) > 1024 {
+			c.past = c.past[1:]
+		}
+	}
+	c.start = 0
+}
+
+// Count only the intersection with this result's lifetime. Idle gaps between
+// successive human turns, wake preparation and the send RPC remain chargeable.
+func (c routerBusyClock) waitMS(created, until int64) int64 {
+	var wait int64
+	if c.start != 0 {
+		wait = max(0, until-max(created, c.start))
+		until = min(until, c.start)
+	}
+	for i := len(c.past) - 1; i >= 0 && c.past[i].end > created; i-- {
+		b := c.past[i]
+		wait += max(0, min(until, b.end)-max(created, b.start))
+		until = min(until, b.start)
+	}
+	return wait
+}
+
+func (sp *Super) busySnapshot() routerBusyClock {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	return sp.routerBusy
+}
+
 type wakeWait struct {
 	Count   int    `json:"count"`
 	Oldest  int64  `json:"oldest_ms"`
@@ -42,6 +90,10 @@ func (sp *Super) wakeWait(now time.Time) *wakeWait {
 // Claim before crossing the RPC boundary. If the process exits, the result
 // remains in the outbox, but no poller can blindly send the same ID again.
 func (sp *Super) recordWake(list []*Trigger, outcome string) error {
+	var busy routerBusyClock
+	if outcome == "unknown" {
+		busy = sp.busySnapshot()
+	}
 	tx, err := sp.db.Begin()
 	if err != nil {
 		return err
@@ -54,12 +106,21 @@ func (sp *Super) recordWake(list []*Trigger, outcome string) error {
 		var result sql.Result
 		switch outcome {
 		case "unknown":
-			result, err = tx.Exec(`INSERT INTO router_wake_receipts(outbox_id,outcome)
- SELECT outbox_id,'unknown' FROM task_outbox WHERE outbox_id=? AND status='pending'`, t.OutboxID)
+			var created int64
+			var kind string
+			err = tx.QueryRow("SELECT created_at,event_kind FROM task_outbox WHERE outbox_id=? AND status='pending'", t.OutboxID).Scan(&created, &kind)
+			if err != nil {
+				return err
+			}
+			var wait sql.NullInt64
+			if kind == "report_result" {
+				wait = sql.NullInt64{Int64: busy.waitMS(created, time.Now().UnixMilli()), Valid: true}
+			}
+			result, err = tx.Exec("INSERT INTO router_wake_receipts(outbox_id,outcome,router_wait_ms) VALUES(?,'unknown',?)", t.OutboxID, wait)
 		case "retry":
 			result, err = tx.Exec("DELETE FROM router_wake_receipts WHERE outbox_id=? AND outcome='unknown'", t.OutboxID)
 		case "ignored":
-			if _, err = tx.Exec("INSERT INTO router_wake_receipts VALUES(?,'ignored')", t.OutboxID); err == nil {
+			if _, err = tx.Exec("INSERT INTO router_wake_receipts(outbox_id,outcome) VALUES(?,'ignored')", t.OutboxID); err == nil {
 				result, err = tx.Exec("UPDATE task_outbox SET status='cancelled' WHERE outbox_id=? AND status='pending'", t.OutboxID)
 			}
 		case "delivered":

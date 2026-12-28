@@ -2357,7 +2357,8 @@ await runMobileFullscreenScaleTests();
     sections: [
       { id: "dispatch", label: "调度闭环健康", active: true, metrics: [
         { id: "dispatch_first_success", label: "派发一次成功率", value: 96, display: "96.0% (24/25)", expected: "≥95%", status: "ok", sample_count: 25 },
-        { id: "result_delivery_p95_s", label: "结果投递 P95", value: 12.3, display: "12.300s", expected: "<30s", status: "ok", sample_count: 10 },
+        { id: "result_delivery_p95_s", label: "系统投递 P95", value: 12.3, display: "12.300s", expected: "<30s", status: "ok", sample_count: 10 },
+        { id: "result_queue_p95_s", label: "主脑排队 P95", value: 154.6, display: "154.600s", expected: "观察值", status: "ok", sample_count: 3 },
       ] },
       { id: "memory", label: "记忆与注入效果", active: true, metrics: [
         { id: "memory_proposal_accept_pct", label: "记忆提议采纳率", value: 80, display: "80.0% (4/5)", expected: "观察值", status: "ok", sample_count: 5 },
@@ -2401,6 +2402,11 @@ await runMobileFullscreenScaleTests();
   };
 
   const fullHTML = evalView.fixture.evalHTML(fullPayload);
+  assert(fullHTML.includes('class="mon-kpi-lbl">系统投递 P95') && fullHTML.includes("主脑排队 P95 · 154.600s（3 条）") && fullHTML.includes("不计入系统投递"), "Expected separate system and queue timings");
+  for (const [seconds, status] of [[29, "ok"], [30, "warn"], [119, "warn"], [120, "err"]]) {
+    const view = evalView.fixture.evalHTML({ ...fullPayload, charts: { latency: { result_p95_s: seconds } } });
+    assert(view.includes(`<span>系统投递 P95</span><b class="is-${status}">`), `Result P95 at ${seconds}s`);
+  }
   const idxUtil = fullHTML.indexOf('data-eval-panel="utility"');
   const idxDeliv = fullHTML.indexOf('data-eval-panel="delivery"');
   const idxBrain = fullHTML.indexOf('data-eval-panel="brain"');

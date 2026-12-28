@@ -225,6 +225,9 @@ func TestQuietProjectMemoryReminderAndReset(t *testing.T) {
 	if !strings.Contains(p8.Text, "Project Memory Reminder") || !strings.Contains(p8.Text, "collie project-memory write --project-id project --section") {
 		t.Fatalf("expected reminder on turn 8, got %q", p8.Text)
 	}
+	if !strings.Contains(p8.Text, "全项目适用、跨会话长期有效") || !strings.Contains(p8.Text, "勿记单次改动流水账") {
+		t.Fatalf("expected tightened router reminder wording, got %q", p8.Text)
+	}
 	if got := f.sp.quietProjectTurnCount("project"); got != 0 {
 		t.Fatalf("quiet turns after trigger = %d, want 0", got)
 	}
@@ -370,6 +373,9 @@ func TestQuietProjectTurnsPersistsAcrossRestartAndWorkerReminder(t *testing.T) {
 	}
 	if !strings.Contains(p8.Text, "collie project-memory propose --project-id project --attempt-id att-42") {
 		t.Fatalf("expected worker reminder to use propose with --attempt-id, got %q", p8.Text)
+	}
+	if !strings.Contains(p8.Text, "全项目适用、跨会话长期有效") || !strings.Contains(p8.Text, "勿提单次改动流水账") {
+		t.Fatalf("expected tightened worker reminder wording, got %q", p8.Text)
 	}
 	if strings.Contains(p8.Text, "collie project-memory write") {
 		t.Fatalf("worker reminder must not instruct write without --attempt-id: %q", p8.Text)

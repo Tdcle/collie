@@ -181,7 +181,7 @@ func TestEvalOutcomeDenominatorsAndWakeReceipt(t *testing.T) {
 	for i := 1; i <= 20; i++ {
 		id := fmt.Sprint(i)
 		exec(sp.db.Exec(`INSERT INTO task_outbox VALUES(?, 'completed','completed-a','','','report_result','{}','delivered',?,?)`, id, now, now+int64(i*1000)))
-		exec(sp.db.Exec("INSERT INTO router_wake_receipts VALUES(?,'delivered')", id))
+		exec(sp.db.Exec("INSERT INTO router_wake_receipts(outbox_id,outcome,router_wait_ms) VALUES(?,'delivered',0)", id))
 	}
 	sp.ledger.pages.Lock()
 	sp.ledger.pages.committed, sp.ledger.pages.truncated = 5, 1
@@ -202,8 +202,118 @@ func TestEvalOutcomeDenominatorsAndWakeReceipt(t *testing.T) {
 	assertMetric(t, r, "awaiting_review", "ok", 1)
 	assertMetric(t, r, "engine_truncations", "warn", 1)
 	assertMetric(t, r, "result_delivery_p95_s", "ok", 19)
+	assertMetric(t, r, "result_queue_p95_s", "nodata", 0)
 	agy := assertMetric(t, r, "delivery_engine_breakdown", "ok", 5).Engines[1]
 	if agy.Reviewed != 2 || agy.Accepted != 0 || agy.SuccessPct == nil || *agy.SuccessPct != 0 {
 		t.Fatal(agy)
+	}
+}
+
+func TestEvalResultDeliverySplit(t *testing.T) {
+	s, sp := newTestServerEnv(t)
+	exec := ledgerOK[sql.Result](t)
+	evalTask(t, sp.ledger, "task", time.Now().Add(-time.Hour), time.Second, "confirmed")
+	at := time.Now().Add(-time.Second).UnixMilli()
+	add := func(id string, total int64, wait any) {
+		exec(sp.db.Exec(`INSERT INTO task_outbox VALUES(?,'task','task-a','','','report_result','{}','delivered',?,?)`, id, at-total, at))
+		exec(sp.db.Exec("INSERT INTO router_wake_receipts(outbox_id,outcome,router_wait_ms) VALUES(?,'delivered',?)", id, wait))
+	}
+	add("legacy", 300000, nil)
+	r := getEval(t, s, "")
+	assertMetric(t, r, "result_delivery_p95_s", "nodata", 0)
+	assertMetric(t, r, "result_queue_p95_s", "nodata", 0)
+	assertMetric(t, r, "result_total_p95_s", "ok", 300)
+	if r.OverallStatus != "healthy" || r.Charts.Latency.ResultP50S != nil {
+		t.Fatal(r.OverallStatus, r.Anomalies, r.Charts.Latency)
+	}
+	add("busy", 154600, 153000)
+	add("idle", 2000, 0)
+	exec(sp.db.Exec(`INSERT INTO task_outbox VALUES('no-receipt','task','task-a','','','report_result','{}','delivered',?,?)`, at-400000, at))
+	r = getEval(t, s, "")
+	system := assertMetric(t, r, "result_delivery_p95_s", "ok", 2)
+	queue := assertMetric(t, r, "result_queue_p95_s", "ok", 153)
+	total := assertMetric(t, r, "result_total_p95_s", "ok", 300)
+	if system.SampleCount != 2 || queue.SampleCount != 1 || total.SampleCount != 3 || r.OverallStatus != "healthy" || len(r.Anomalies) != 0 {
+		t.Fatal(system, queue, total, r.Anomalies)
+	}
+	lat := r.Charts.Latency
+	var peak float64
+	for _, b := range r.Charts.Trend {
+		peak = max(peak, b.P95MS)
+	}
+	if *lat.ResultP50S != 1.6 || *lat.ResultP95S != 2 || *lat.ResultMaxS != 2 || peak != 2000 {
+		t.Fatal(lat, peak)
+	}
+	add("slow-after-queue", 183000, 153000)
+	assertMetric(t, getEval(t, s, ""), "result_delivery_p95_s", "warn", 30)
+	add("stalled", 120000, 0)
+	r = getEval(t, s, "")
+	assertMetric(t, r, "result_delivery_p95_s", "crit", 120)
+	if r.OverallStatus != "crit" || len(r.Anomalies) != 1 || r.Anomalies[0].TaskID != "task" {
+		t.Fatal(r.OverallStatus, r.Anomalies)
+	}
+}
+
+func TestResultWaitAcrossTurnsAndWakeRetry(t *testing.T) {
+	s, sp := newTestServerEnv(t)
+	evalTask(t, sp.ledger, "t", time.Now().Add(-time.Hour), time.Second, "confirmed")
+	now := time.Now().UnixMilli()
+	exec := ledgerOK[sql.Result](t)
+	exec(sp.db.Exec(`INSERT INTO task_outbox VALUES('wake','t','t-a','','','report_result','{}','pending',?,0)`, now-180000))
+	sp.routerBusy.observe(now-190000, true)
+	sp.routerBusy.observe(now-80000, false)
+	sp.routerBusy.observe(now-78000, true)
+	sp.routerBusy.observe(now-70000, true)
+	assertMetric(t, getEval(t, s, ""), "oldest_result_wait_s", "ok", 2)
+	sp.routerBusy.observe(now-1000, false)
+	list := []*Trigger{{OutboxID: "wake"}}
+	for _, state := range []string{"unknown", "retry", "unknown"} {
+		if err := sp.recordWake(list, state); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var wait int64
+	if err := sp.db.QueryRow("SELECT router_wait_ms FROM router_wake_receipts WHERE outbox_id='wake'").Scan(&wait); err != nil || wait != 177000 {
+		t.Fatal(wait, err)
+	}
+	// A later turn cannot suppress alerts for an unknown receipt.
+	sp.routerBusy.observe(now, true)
+	r := evalReport{Sections: make([]evalSection, 1)}
+	tx := ledgerOK[*sql.Tx](t)(sp.readDB().Begin())
+	defer tx.Rollback()
+	if err := r.pendingResults(t.Context(), tx, now+117000, sp.busySnapshot()); err != nil {
+		t.Fatal(err)
+	}
+	assertMetric(t, r, "oldest_result_wait_s", "crit", 120)
+}
+
+func TestRouterBusyTimingForChatAndHandover(t *testing.T) {
+	f := newRuntimeFixture(t)
+	sp := f.sp
+	if err := sp.sendRouterEngine(t.Context(), "chat", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if sp.busySnapshot().start == 0 {
+		t.Fatal("chat did not start queue timing")
+	}
+	f.routerDriver.clearActiveTurn()
+	sp.pollRouterEngine(t.Context())
+	if sp.busySnapshot().start != 0 {
+		t.Fatal("idle snapshot did not stop queue timing")
+	}
+	sp.routerLaunchAt = time.Now().Add(-10 * time.Minute)
+	sp.routerEngine.LastUsage = ctxUsage{Used: 90000, Window: 100000}
+	sp.checkHandover(t.Context(), map[string]liveAgent{routerName: sp.routerEngine.liveView()}, false)
+	if !sp.handingOver() || sp.busySnapshot().start == 0 {
+		t.Fatal("handover did not start queue timing")
+	}
+	f.routerDriver.clearActiveTurn()
+	sp.pollRouterEngine(t.Context())
+	if sp.busySnapshot().start == 0 {
+		t.Fatal("handover still holds the idle session")
+	}
+	sp.closeRouterEngine(t.Context(), true)
+	if sp.busySnapshot().start != 0 {
+		t.Fatal("closed session still counted as busy")
 	}
 }

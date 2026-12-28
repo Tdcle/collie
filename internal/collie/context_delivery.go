@@ -98,12 +98,12 @@ func (sp *Super) quietProjectTurnCount(projectID string) int {
 
 func quietProjectMemoryReminder(projectID string, isRouter bool, attemptID string) string {
 	if isRouter {
-		return fmt.Sprintf("\n[Project Memory Reminder] 项目 %s 已连续 %d 轮未更新项目记忆；如有新结论/约定/进展，请用 `collie project-memory write --project-id %s --section \"<章节>\" --append \"<要点>\"` 原子补记。\n", projectID, quietProjectMemoryReminderTurns, projectID)
+		return fmt.Sprintf("\n[Project Memory Reminder] 项目 %s 已连续 %d 轮未更新项目记忆；仅当沉淀了全项目适用、跨会话长期有效的架构硬约束或高频避坑时（勿记单次改动流水账、局部 UI 细节或一次性测试命令），用 `collie project-memory write --project-id %s --section \"<章节>\" --append \"<要点>\"` 原子补记。\n", projectID, quietProjectMemoryReminderTurns, projectID)
 	}
 	if strings.TrimSpace(attemptID) == "" {
 		return ""
 	}
-	return fmt.Sprintf("\n[Project Memory Reminder] 项目 %s 已连续 %d 轮未更新项目记忆；如有新结论/约定/进展，请用 `collie project-memory propose --project-id %s --attempt-id %s --base-rev <当前rev> --section \"<章节>\" --append \"<要点>\" --evidence \"<证据>\"` 提交提案。\n", projectID, quietProjectMemoryReminderTurns, projectID, attemptID)
+	return fmt.Sprintf("\n[Project Memory Reminder] 项目 %s 已连续 %d 轮未更新项目记忆；仅当沉淀了全项目适用、跨会话长期有效的架构硬约束或高频避坑时（勿提单次改动流水账、局部 UI 细节或一次性测试命令），用 `collie project-memory propose --project-id %s --attempt-id %s --base-rev <当前rev> --section \"<章节>\" --append \"<要点>\" --evidence \"<证据>\"` 提交提案。\n", projectID, quietProjectMemoryReminderTurns, projectID, attemptID)
 }
 
 func batchMemoryQuery(list []*Trigger) string {

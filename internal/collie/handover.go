@@ -271,6 +271,7 @@ func (sp *Super) checkHandoverBeforeDelivery(ctx context.Context, live map[strin
 	re := sp.routerEngine
 	if h != nil && (!alive || re == nil || re.ref() != h.marker.Source || a.Session != h.session) {
 		sp.handover = nil
+		sp.routerBusy.observe(time.Now().UnixMilli(), re != nil && re.Status == "working")
 		sp.mu.Unlock()
 		sp.discardHandoff(h.marker)
 		return
@@ -372,6 +373,7 @@ func (sp *Super) checkHandoverBeforeDelivery(ctx context.Context, live map[strin
 		sp.mu.Lock()
 		if sp.handover == h {
 			sp.handover = nil
+			sp.routerBusy.observe(time.Now().UnixMilli(), false)
 		}
 		sp.mu.Unlock()
 		sp.discardHandoff(h.marker)

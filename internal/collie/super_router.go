@@ -54,11 +54,21 @@ func (sp *Super) ensureRouterAfter(ctx context.Context, ticket *handoffRecord, r
 		return
 	}
 	sp.routerLaunching, sp.routerLaunchAt = true, time.Now()
+	if rotation != nil {
+		sp.routerBusy.observe(sp.routerLaunchAt.UnixMilli(), true)
+	}
 	st := sp.st.Settings
 	sp.mu.Unlock()
 
 	go func() {
-		defer func() { sp.mu.Lock(); sp.routerLaunching = false; sp.mu.Unlock() }()
+		defer func() {
+			sp.mu.Lock()
+			sp.routerLaunching = false
+			if rotation != nil {
+				sp.routerBusy.observe(time.Now().UnixMilli(), false)
+			}
+			sp.mu.Unlock()
+		}()
 		var (
 			targetMachine *Machine
 			kind          string

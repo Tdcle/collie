@@ -74,6 +74,8 @@ func TestRouterAndDreamSelfContainedGuidance(t *testing.T) {
 		"weave worker",
 		"decisions or clear actionable next steps",
 		`"self-contained text"`,
+		"project-wide, cross-session architectural hard constraints and recurring pitfalls",
+		"reject single-change changelogs, local UI details, or one-off test commands",
 	} {
 		if !strings.Contains(routerDoc, want) {
 			t.Fatalf("routerDoc missing %q", want)

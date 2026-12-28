@@ -6,7 +6,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 )
@@ -273,35 +272,22 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 			}
 		}
 
-		if rows, err := roDB.QueryContext(ctx, `SELECT delivered_at, delivered_at - created_at
-			FROM task_outbox
-			WHERE event_kind='report_result' AND status='delivered' AND delivered_at >= created_at AND delivered_at BETWEEN ? AND ?`, since, nowMS); err == nil {
-			defer rows.Close()
-			var allDT []int64
-			bucketDT := make([][]int64, len(c.Trend))
-			for rows.Next() {
-				var delAt, dt int64
-				if err := rows.Scan(&delAt, &dt); err != nil {
-					continue
-				}
-				allDT = append(allDT, dt)
-				if idx := bucketIndex(delAt); idx >= 0 {
-					bucketDT[idx] = append(bucketDT[idx], dt)
+		// Subsets of the sorted system delays stay sorted within each bucket.
+		if n := len(r.results); n > 0 {
+			p50 := float64(r.results[rank(n, .50)].ms) / 1000
+			maxS := float64(r.results[n-1].ms) / 1000
+			c.Latency.ResultP50S = &p50
+			c.Latency.ResultMaxS = &maxS
+			buckets := make([][]int64, len(c.Trend))
+			for _, d := range r.results {
+				if idx := bucketIndex(d.at); idx >= 0 && d.at >= trendSince {
+					buckets[idx] = append(buckets[idx], d.ms)
 				}
 			}
-			if len(allDT) > 0 {
-				sort.Slice(allDT, func(i, j int) bool { return allDT[i] < allDT[j] })
-				p50 := float64(allDT[rank(len(allDT), 0.50)]) / 1000.0
-				maxS := float64(allDT[len(allDT)-1]) / 1000.0
-				c.Latency.ResultP50S = &p50
-				c.Latency.ResultMaxS = &maxS
-			}
-			for i, list := range bucketDT {
-				if len(list) == 0 {
-					continue
+			for i, list := range buckets {
+				if len(list) > 0 {
+					c.Trend[i].P95MS = float64(list[rank(len(list), .95)])
 				}
-				sort.Slice(list, func(a, b int) bool { return list[a] < list[b] })
-				c.Trend[i].P95MS = float64(list[rank(len(list), 0.95)])
 			}
 		}
 

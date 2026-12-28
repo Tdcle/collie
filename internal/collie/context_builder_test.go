@@ -382,3 +382,67 @@ VALUES('pf-legacy','proj','部署发布前','直接重启服务','先预装二�
 		t.Fatalf("legacy packet text = %q, want %q", legacyPkt.Text, "ok")
 	}
 }
+
+func TestBuildContext3000TokenMemoryBudgetAndProposeGuidance(t *testing.T) {
+	if workerMemoryBudget != 3000 || routerContextBudget != 3000 {
+		t.Fatalf("budgets = (worker=%d, router=%d), want (3000, 3000)", workerMemoryBudget, routerContextBudget)
+	}
+	content := strings.Repeat("约", 1300) // 2600 tokens, exceeds both old 1400 worker and 2400 router caps
+	doc := ProjectMemoryDoc{
+		ProjectMemoryKey: ProjectMemoryKey{ProjectID: "proj", Layer: "current", Slug: "current"},
+		Content:          content,
+		Rev:              1,
+	}
+
+	// Worker first packet includes full 2600-token doc and tightened propose guidance.
+	pw := BuildContext(ContextRequest{
+		Binding:   ProjectBinding{ProjectID: "proj"},
+		Documents: []ProjectMemoryDoc{doc},
+		Brief:     "implement change",
+		AttemptID: "att-99",
+	})
+	if len(pw.Sources) != 1 || len(pw.Partial) != 0 || len(pw.Reasons) != 0 {
+		t.Fatalf("worker packet truncated or flagged: sources=%d partial=%v reasons=%v", len(pw.Sources), pw.Partial, pw.Reasons)
+	}
+	if !strings.Contains(pw.Text, content) || pw.Tokens > pw.Budget {
+		t.Fatalf("worker packet missing full content or over budget: tokens=%d budget=%d", pw.Tokens, pw.Budget)
+	}
+	for _, want := range []string{
+		"ONLY for project-wide, cross-session architectural hard constraints or recurring pitfalls",
+		"never single-change changelogs, local UI details, or one-off test commands",
+		"collie project-memory propose --project-id proj --attempt-id att-99",
+	} {
+		if !strings.Contains(pw.Text, want) {
+			t.Fatalf("worker packet missing %q", want)
+		}
+	}
+
+	// Router packet also includes full 2600-token doc and omits worker propose line.
+	pr := BuildContext(ContextRequest{
+		Router:    true,
+		Binding:   ProjectBinding{ProjectID: "proj"},
+		Documents: []ProjectMemoryDoc{doc},
+		AttemptID: "att-99",
+	})
+	if len(pr.Sources) != 1 || len(pr.Partial) != 0 || len(pr.Reasons) != 0 {
+		t.Fatalf("router packet truncated or flagged: sources=%d partial=%v reasons=%v", len(pr.Sources), pr.Partial, pr.Reasons)
+	}
+	if !strings.Contains(pr.Text, content) || pr.Tokens > pr.Budget {
+		t.Fatalf("router packet missing full content or over budget: tokens=%d budget=%d", pr.Tokens, pr.Budget)
+	}
+	if strings.Contains(pr.Text, "collie project-memory propose") {
+		t.Fatalf("router packet should not emit worker propose line: %q", pr.Text)
+	}
+
+	// Review worker packet also omits worker propose line.
+	prev := BuildContext(ContextRequest{
+		Binding:        ProjectBinding{ProjectID: "proj"},
+		Documents:      []ProjectMemoryDoc{{ProjectMemoryKey: ProjectMemoryKey{ProjectID: "proj", Layer: "conventions", Slug: "rules"}, Content: "keep wal", Rev: 1}},
+		Brief:          "review task",
+		AttemptID:      "att-rev",
+		ReviewOfTaskID: "task-1",
+	})
+	if strings.Contains(prev.Text, "collie project-memory propose") {
+		t.Fatalf("review worker packet should not emit worker propose line: %q", prev.Text)
+	}
+}

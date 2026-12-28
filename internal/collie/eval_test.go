@@ -92,7 +92,8 @@ func TestEvalIdleAndHealthy(t *testing.T) {
 	evalTask(t, sp.ledger, "t", now.Add(-time.Minute), 500*time.Millisecond, "confirmed")
 	noObservations := map[string]bool{
 		"engine_truncations": true, "oldest_unconfirmed_s": true, "result_delivery_p95_s": true,
-		"oldest_result_wait_s": true, "delivery_engine_breakdown": true, "delivery_first_pass_pct": true,
+		"oldest_result_wait_s": true, "result_queue_p95_s": true, "result_total_p95_s": true,
+		"delivery_engine_breakdown": true, "delivery_first_pass_pct": true,
 		"delivery_avg_rework_rounds": true, "delivery_escalation_count": true, "dream_archive_count": true,
 		"overdue_requests": true, "duplicate_wakes": true,
 	}

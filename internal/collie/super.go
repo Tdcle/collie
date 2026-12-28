@@ -75,6 +75,7 @@ type Super struct {
 	routerLaunching     bool
 	routerActiveMachine string             // machine ID hosting the active Router ("", "hub", or node ID)
 	routerEngine        *routerEngineState // active structured EngineDriver session for the Router
+	routerBusy          routerBusyClock    // observed turns and handovers, for result latency only
 	routerEngineSeq     uint64             // monotonic op/epoch sequence for routerEngine
 	rereadTrig          *Trigger // the pending "re-read ROUTER.md", if any
 	routerLaunchAt       time.Time

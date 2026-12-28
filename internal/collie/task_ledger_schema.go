@@ -110,13 +110,17 @@ func migrateReviewLedger(db *sql.DB) error {
 			}
 		}
 	}
-	for _, col := range []string{"base_sha", "head_sha", "diff_hash"} {
+	for _, col := range []struct{ table, name, typ string }{
+		{"task_attempts", "base_sha", "TEXT"}, {"task_attempts", "head_sha", "TEXT"}, {"task_attempts", "diff_hash", "TEXT"},
+		// NULL means the wake predates split timing. A measured idle wake has zero wait.
+		{"router_wake_receipts", "router_wait_ms", "INTEGER"},
+	} {
 		var exists bool
-		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_attempts') WHERE name=?)", col).Scan(&exists); err != nil {
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)", col.table, col.name).Scan(&exists); err != nil {
 			return err
 		}
 		if !exists {
-			if _, err := tx.Exec("ALTER TABLE task_attempts ADD COLUMN " + col + " TEXT"); err != nil {
+			if _, err := tx.Exec("ALTER TABLE " + col.table + " ADD COLUMN " + col.name + " " + col.typ); err != nil {
 				return err
 			}
 		}
