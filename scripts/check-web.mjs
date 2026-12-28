@@ -2307,15 +2307,22 @@ async function runMobileFullscreenScaleTests() {
 
 await runMobileFullscreenScaleTests();
 
-// 7. M1.3 Eval Health view (#/eval and #/trace redirect)
+// 7. M1.3 Eval Health view (#/eval and #/trace redirect, utility, deduped issues, diagnose handoff)
 {
   const html = fs.readFileSync("web/index.html", "utf8");
-  assert(html.includes('id="nav-eval" href="#/eval"') && html.includes("<span>运行监控</span>"), "Expected #nav-eval -> #/eval labeled 运行监控 in web/index.html");
+  assert(html.includes('id="nav-eval" href="#/eval"') && html.includes("<span>运行健康</span>"), "Expected #nav-eval -> #/eval labeled 运行健康 in web/index.html");
+  assert(!html.includes("运行监控"), "Expected old 运行监控 label to be replaced in web/index.html");
   assert(!html.includes("执行轨迹"), "Expected old 执行轨迹 label to be completely replaced in web/index.html");
+  for (const jf of jsFiles) {
+    const jsSrc = fs.readFileSync("web/js/" + jf, "utf8");
+    assert(!jsSrc.includes("运行监控"), `Expected zero stale 运行监控 references in web/js/${jf}`);
+  }
+  const cmdkSrc = fs.readFileSync("web/js/06-input-launcher-boot.js", "utf8");
+  assert(cmdkSrc.includes('title: "运行健康"') && cmdkSrc.includes('location.hash = "#/eval"'), "Expected command palette to list 运行健康 pointing at #/eval");
 
   const evalView = runScenario(true, "#/trace");
   await new Promise((r) => setTimeout(r, 50));
-  assert.equal(evalView.getEl("#panel-name").textContent, "运行监控", "Expected #/trace to redirect to 运行监控");
+  assert.equal(evalView.getEl("#panel-name").textContent, "运行健康", "Expected #/trace to redirect to 运行健康");
   for (const [ms, status] of [[null, "nodata"], [19.99, "ok"], [20, "warn"], [40, "warn"], [99.99, "warn"], [100, "err"]]) {
     const view = evalView.fixture.evalHTML({ charts: { latency: { sqlite_p95_ms: ms } } });
     assert(view.includes(`<span>SQLite 刷盘 P95</span><b class="is-${status}">`), `SQLite P95 at ${ms} ms`);
@@ -2327,15 +2334,120 @@ await runMobileFullscreenScaleTests();
   }
   const memoryView = evalView.fixture.evalHTML({ charts: { memory: { upfront_budget: 13312, upfront_bytes: 13313 } } });
   assert(memoryView.includes('公共常驻记忆（建议上限 13.0 KB）</span><b class="is-err">'), "Monitor must use the API budget");
+
+  // Top 5 KPIs, compact issue block (with CLI copy preserved), and zero timeline markup
   const evalHTML24 = evalView.getEl("#panel-body").innerHTML;
   assert(evalHTML24.includes("eval-overall is-warn") && evalHTML24.includes("<span>告警</span>"), "Expected overall health badge 告警 for warn status");
+  for (const kpi of ["整体健康", "派发成功率", "投递 P95", "首验通过率", "待处理数"]) {
+    assert(evalHTML24.includes(`<span class="mon-kpi-lbl">${kpi}</span>`), `Expected top KPI ${kpi}`);
+  }
   assert(evalHTML24.includes("调度闭环健康") && evalHTML24.includes("底层运行水位"), "Expected active sections in #/eval");
   assert(evalHTML24.includes("派发一次成功率") && evalHTML24.includes("100.0% (5/5)") && evalHTML24.includes("预期 ≥95%") && evalHTML24.includes("样本 5"), "Expected metric card with display, expected, and sample count");
   assert(evalHTML24.includes("eval-dot is-nodata") && evalHTML24.includes("—"), "Expected nodata metric dot and em-dash display");
   assert(evalHTML24.includes("模型交付与效率") && evalHTML24.includes("75.0% (3/4)"), "Expected delivery metrics");
   assert(!evalHTML24.includes("eval-future") && !evalHTML24.includes("待后续阶段点亮"), "All sections active should omit the future row");
-  assert(evalHTML24.includes("eval-anomalies") && evalHTML24.includes("collie ledger events --task t_42") && evalHTML24.includes('data-eval-copy="collie ledger events --task t_42"'), "Expected anomaly summary with copyable cli_hint");
+  assert(evalHTML24.includes("eval-issues") && evalHTML24.includes("待处理问题") && evalHTML24.includes("collie ledger events --task t_42") && evalHTML24.includes('data-eval-copy="collie ledger events --task t_42"'), "Expected compact issue list with copyable cli_hint");
+  assert(evalHTML24.includes('data-eval-diagnose="top"') && evalHTML24.includes("一键让主脑诊断"), "Expected top one-click Collie diagnose button");
   assert(!evalHTML24.includes("trace-list") && !evalHTML24.includes("tc-steps"), "Expected zero timeline or raw event stream markup in #/eval");
+
+  // Full utility payload, 5-panel order (utility first), fixed-window badges, SVG explore trend, zero-denominator em-dash, and legacy Hub fallback
+  const fullPayload = {
+    window: "24h",
+    overall_status: "warn",
+    sections: [
+      { id: "dispatch", label: "调度闭环健康", active: true, metrics: [
+        { id: "dispatch_first_success", label: "派发一次成功率", value: 96, display: "96.0% (24/25)", expected: "≥95%", status: "ok", sample_count: 25 },
+        { id: "result_delivery_p95_s", label: "结果投递 P95", value: 12.3, display: "12.300s", expected: "<30s", status: "ok", sample_count: 10 },
+      ] },
+      { id: "memory", label: "记忆与注入效果", active: true, metrics: [
+        { id: "memory_proposal_accept_pct", label: "记忆提议采纳率", value: 80, display: "80.0% (4/5)", expected: "观察值", status: "ok", sample_count: 5 },
+      ] },
+      { id: "delivery", label: "模型交付与效率", active: true, metrics: [
+        { id: "delivery_first_pass_pct", label: "首交验收通过率", value: 85, display: "85.0% (17/20)", expected: "≥75%", status: "ok", sample_count: 20 },
+      ] },
+    ],
+    charts: {
+      outcomes: { accepted: 17, pending_review: 2, running: 1, cancelled: 0, failed: 1, total: 21 },
+      trend: [{ label: "10:00", total: 5, completed: 5, failed: 0, cancelled: 0, p95_ms: 8200 }],
+      latency: { dispatch_p50_s: 3.1, dispatch_p95_s: 9.2, result_p50_s: 4.5, result_p95_s: 12.3, sqlite_p95_ms: 6.4 },
+      engines: [{ engine: "codex", tasks: 12, outcomes: 10, accepted: 9, success_pct: 90, timed_tasks: 10, total_s: 320 }],
+      nodes: [{ name: "Hub", os: "linux", local: true, online: true }],
+      storage: { total_bytes: 102400, wal_bytes: 4096, engine_events_bytes: 51200, entries_bytes: 30000, triggers_bytes: 10000, other_bytes: 11200, wait_count: 0, busy_count: 0, max_tx_ms: 4.2 },
+      memory: { upfront_bytes: 8192, upfront_budget: 12288, total_bytes: 24576, notes_count: 20, open_tasks: 3, done_tasks: 8, budget_p95_pct: 84, project_hit_pct: 95, cross_project_leaks: 0, pending_proposals: 1, overdue_proposals: 0, dream_archive_count: 2, dream_days: [{ label: "12-28", ran: true, at: "04:00", bytes: 512 }] },
+      brain: { kind: "agy", machine: "Hub", model: "gemini-4-neon", effort: "high", queued_triggers: 0, pending_outbox: 0, dream_at: "04:00", quotas: [] },
+      automation: { timers_enabled: 2, timers_total: 2, skills_count: 3, sync_conflicts: 0 },
+      infra: { proxy_addr: "127.0.0.1:18793", proxy_up: true, cert_days_left: 5.2 },
+    },
+    utility: {
+      zombie30: { bad: 2, n: 20, items: ["notes/foo.md"] },
+      first: { complete: 18, cut: 2, n: 20 },
+      explore: [
+        { project: "collie", day: "2026-12-27", p50: 2, p90: 6, n: 10 },
+        { project: "collie", day: "2026-12-28", p50: 3, p90: 8, n: 12 },
+      ],
+      noise: [{ project: "collie", doc: "conventions/a", rev: 2, miss: 10 }],
+      handover: { bad: 1, n: 8 },
+      rewrite7: 2,
+      dream: { abnormal: 1, restored: 1, runs: 7 },
+      evidence: { bad: 2, n: 30, unknown: 3, items: ["doc:path"] },
+    },
+    anomalies: [
+      { id: "dup_warn", severity: "warn", title: "重复告警", detail: "第一次出现 t123 e123", task_id: "t123", cli_hint: "collie ledger events --task t123" },
+      { id: "dup_warn", severity: "warn", title: "重复告警", detail: "第二次出现 t123", task_id: "t123", cli_hint: "collie ledger events --task t123" },
+      { id: "crit_leak", severity: "crit", title: "跨项目误注", detail: "检测到误注 e123", task_id: "t_99", cli_hint: "collie ledger events --task t_99" },
+      { id: "warn_two", severity: "warn", title: "告警二", detail: "详情二", task_id: "t_2", cli_hint: "collie eval --window 24h" },
+      { id: "warn_three", severity: "warn", title: "告警三", detail: "详情三", task_id: "t_3", cli_hint: "collie eval --window 24h" },
+    ],
+  };
+
+  const fullHTML = evalView.fixture.evalHTML(fullPayload);
+  const idxUtil = fullHTML.indexOf('data-eval-panel="utility"');
+  const idxDeliv = fullHTML.indexOf('data-eval-panel="delivery"');
+  const idxBrain = fullHTML.indexOf('data-eval-panel="brain"');
+  const idxNodes = fullHTML.indexOf('data-eval-panel="nodes"');
+  const idxStor = fullHTML.indexOf('data-eval-panel="storage"');
+  assert(idxUtil > 0 && idxUtil < idxDeliv && idxDeliv < idxBrain && idxBrain < idxNodes && idxNodes < idxStor, "Expected 5 panels ordered: 记忆效用 -> 交付 -> 主脑 -> 节点 -> 存储");
+  for (const stage of ["供给", "效用", "摩擦", "腐化"]) {
+    assert(fullHTML.includes(`<span class="mon-stage-tag">${stage}</span>`), `Expected utility stage ${stage}`);
+  }
+  assert(fullHTML.includes("mon-util-stages") && fullHTML.includes("90.0%") && fullHTML.includes("完整 18/20 · 截断 2"), "Expected first packet complete rate");
+  assert(fullHTML.includes("提案采纳率") && fullHTML.includes("80.0%"), "Expected reused memory_proposal_accept_pct");
+  assert(fullHTML.includes("mon-explore-svg") && fullHTML.includes("mon-explore-grad") && fullHTML.includes("探索步数 · 2026-12-28") && fullHTML.includes("data-mon-tip-rows="), "Expected native SVG explore trend with tooltip metadata");
+  assert(fullHTML.includes("collie · conventions/a") && fullHTML.includes("rev 2 · miss 10"), "Expected noise item breakdown");
+  assert(fullHTML.includes("12.5%") && fullHTML.includes("异常 1/8"), "Expected handover failure rate");
+  assert(fullHTML.includes("2 次") && fullHTML.includes(">7 天</span>"), "Expected rewrite7 with fixed 7d badge");
+  assert(fullHTML.includes("1 异常") && fullHTML.includes("共 7 次 · 恢复 1"), "Expected dream abnormal/restored metric");
+  assert(fullHTML.includes("10.0%") && fullHTML.includes("2/20 篇") && fullHTML.includes("notes/foo.md") && fullHTML.includes(">30 天</span>"), "Expected zombie30 with fixed 30d badge and item chip");
+  assert(fullHTML.includes("6.7%") && fullHTML.includes("失效 2/30 · 未覆盖 3") && fullHTML.includes("doc:path") && fullHTML.includes(">当前</span>"), "Expected evidence failure rate with fixed current badge and item chip");
+
+  // Dedup + severity sort + default 3-row cap
+  assert(fullHTML.includes("4 项 · 已聚合 5 条"), "Expected 5 anomalies with duplicate (id,task_id) merged to 4 items");
+  assert(fullHTML.includes("eval-issue-dup") && fullHTML.includes("×2"), "Expected duplicate count badge ×2");
+  assert(fullHTML.indexOf("跨项目误注") < fullHTML.indexOf("重复告警"), "Expected crit issue sorted above warn issues");
+  assert(fullHTML.includes("展开其余 1 项问题") && !fullHTML.includes("告警三"), "Expected default compact view to cap at 3 rows");
+
+  // Zero-denominator & uncovered display as "—"
+  const zeroHTML = evalView.fixture.evalHTML({
+    window: "24h",
+    utility: {
+      zombie30: { bad: 0, n: 0, items: [] },
+      first: { complete: 0, cut: 0, n: 0 },
+      explore: [],
+      noise: [],
+      handover: { bad: 0, n: 0 },
+      rewrite7: 0,
+      dream: { abnormal: 0, restored: 0, runs: 0 },
+      evidence: { bad: 0, n: 0, unknown: 3, items: [] },
+    },
+  });
+  assert(zeroHTML.includes("当前窗口暂无探索步数样本") && zeroHTML.includes("未覆盖 3 项") && (zeroHTML.match(/mon-util-val is-nodata">—</g) || []).length >= 5, "Expected zero denominators and uncovered evidence to render em-dash");
+
+  // Legacy Hub fallback (missing utility field)
+  const legacyPayload = { ...fullPayload };
+  delete legacyPayload.utility;
+  const legacyHTML = evalView.fixture.evalHTML(legacyPayload);
+  assert(!legacyHTML.includes("mon-util-stages") && legacyHTML.includes("mon-panel-utility is-legacy"), "Expected legacy Hub without utility to hide new utility stages");
+  assert(legacyHTML.includes("公共常驻记忆（建议上限 12.0 KB）") && legacyHTML.includes("首包预算占比 P95") && legacyHTML.includes("近 7 天夜间 Dream 打卡"), "Expected legacy Hub fallback to keep Memory & Dream overview");
 
   // Switch window to 7d (healthy, empty anomalies -> anomaly block omitted)
   for (const fn of (evalView.listeners.get("#panel-body:click") || [])) {
@@ -2344,7 +2456,128 @@ await runMobileFullscreenScaleTests();
   await new Promise((r) => setTimeout(r, 40));
   const evalHTML7d = evalView.getEl("#panel-body").innerHTML;
   assert(evalHTML7d.includes("eval-overall is-ok") && evalHTML7d.includes("<span>健康</span>"), "Expected switching to 7d to render 健康 status");
-  assert(!evalHTML7d.includes("eval-anomalies"), "Expected empty anomalies array to omit anomaly section completely");
+  assert(!evalHTML7d.includes("eval-issues"), "Expected empty anomalies array to omit pending issues section completely");
+
+  // Interactive test: expand 4th row, toggle detail, and one-click diagnose jumping to #/collie while preserving draft and stripping t123/t_99/e123
+  const diagApp = runScenario(true, "#/collie");
+  await new Promise((r) => setTimeout(r, 50));
+  const superInp = diagApp.getEl("#super-input");
+  superInp.value = "保留我的草稿";
+  const evScript = evalView.fixture;
+  // Open #/eval and swap payload with deduped 5 anomalies + full utility by triggering loadPanel via fixture-friendly DOM click
+  const diagView = (() => {
+    const saved = runScenario(true, "#/eval");
+    return saved;
+  })();
+  await new Promise((r) => setTimeout(r, 50));
+  // Override internal evalLastData/UI by rendering via a mocked fetch scenario:
+  const diagSc = (() => {
+    const listeners = new Map();
+    const els = new Map();
+    const ss = new Map();
+    let focused = false;
+    const makeEl = (id = "") => {
+      const el = {
+        id, hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false,
+        dataset: {}, style: { setProperty() {} },
+        classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+        children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 0, clientHeight: 600, offsetWidth: 260,
+        selectedOptions: [],
+        addEventListener(ev, fn) { const k = `${id}:${ev}`; if (!listeners.has(k)) listeners.set(k, []); listeners.get(k).push(fn); },
+        removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+        setAttribute() {}, removeAttribute() {},
+        focus() { if (id === "#super-input") focused = true; },
+        setSelectionRange() {}, select() {}, click() {}, scrollTo() {},
+        getBoundingClientRect() { return { left: 0, top: 0, right: 900, bottom: 40, width: 80, height: 32 }; },
+        querySelector: (s) => getEl(s), querySelectorAll: () => [], closest: () => null,
+        showModal() { this.open = true; }, close() { this.open = false; },
+      };
+      el.parentElement = el; el.parentNode = el;
+      return el;
+    };
+    const getEl = (s) => { if (!els.has(s)) els.set(s, makeEl(s)); return els.get(s); };
+    const ctx = {
+      console,
+      setTimeout: (fn) => { Promise.resolve().then(fn); return 1; }, clearTimeout() {},
+      setInterval: () => 1, clearInterval() {},
+      requestAnimationFrame: (fn) => { fn(); return 1; }, cancelAnimationFrame() {},
+      URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
+      innerWidth: 1440, innerHeight: 900, isSecureContext: true,
+      navigator: { platform: "MacIntel", clipboard: { writeText: async () => {} } },
+      localStorage: { getItem: () => null, setItem() {} },
+      sessionStorage: { getItem: (k) => ss.get(k) ?? null, setItem: (k, v) => ss.set(k, String(v)), removeItem: (k) => ss.delete(k) },
+      location: { href: "https://101.200.80.58/#/eval", origin: "https://101.200.80.58", pathname: "/", search: "", hash: "#/eval", hostname: "101.200.80.58", protocol: "https:", replace(h) { this.hash = h; }, reload() {} },
+      history: { replaceState() {} },
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+      MutationObserver: class { observe() {} },
+      EventSource: class { static CONNECTING = 0; static OPEN = 1; static CLOSED = 2; constructor() { this.readyState = 1; } addEventListener() {} close() {} },
+      Event: class { constructor(t) { this.type = t; } },
+      dispatchEvent() {}, addEventListener() {},
+      document: { hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null, hasFocus: () => true, getElementById: (id) => getEl("#" + id), querySelector: (s) => getEl(s), querySelectorAll: () => [], createElement: (t) => makeEl(t), addEventListener() {} },
+      fetch: async (u) => {
+        if (String(u).includes("/api/super/eval")) return { ok: true, status: 200, headers: { get: () => "" }, json: async () => fullPayload };
+        if (String(u).includes("/api/super")) return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ router: { alive: true, status: "idle", kind: "agy", model: "gemini-4-neon" }, entries: [], pending: [], workers: [] }) };
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true, machines: [{ id: "hub", name: "Hub", os: "linux", online: true, local: true }], agents: [], shells: [], projects: [], sessions: [], hubs: [], results: [] }) };
+      },
+    };
+    ctx.window = ctx; ctx.self = ctx;
+    vm.createContext(ctx);
+    vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+    vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+    vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+    vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+    vm.runInContext(withFixture(appJS, "evalHTML"), ctx, { filename: "web/app.js" });
+    return { ctx, getEl, listeners, ss, wasFocused: () => focused, resetFocus: () => { focused = false; } };
+  })();
+  await new Promise((r) => setTimeout(r, 60));
+
+  // Click expand more -> reveals 4th item 告警三
+  for (const fn of (diagSc.listeners.get("#panel-body:click") || [])) {
+    await fn({ target: { closest: (s) => s === "[data-eval-issues-more]" ? {} : null } });
+  }
+  assert(diagSc.getEl("#panel-body").innerHTML.includes("告警三") && diagSc.getEl("#panel-body").innerHTML.includes("收起至前 3 项"), "Expected clicking expand-more to reveal 4th issue");
+
+  // Toggle detail of crit_leak::t_99
+  for (const fn of (diagSc.listeners.get("#panel-body:click") || [])) {
+    await fn({ target: { closest: (s) => s === "[data-eval-issue-toggle]" ? { dataset: { evalIssueToggle: "crit_leak::t_99" } } : null } });
+  }
+  assert(diagSc.getEl("#panel-body").innerHTML.includes('aria-expanded="true"') && diagSc.getEl("#panel-body").innerHTML.includes('data-eval-copy="collie ledger events --task t_99"'), "Expected toggling issue row to expand details and CLI copy");
+
+  // Seed user draft and trigger single-issue diagnose -> must navigate to #/collie, preserve draft, focus input, strip t123/t_99/e123
+  diagSc.getEl("#super-input").value = "保留我的草稿";
+  diagSc.resetFocus();
+  for (const fn of (diagSc.listeners.get("#panel-body:click") || [])) {
+    await fn({ target: { closest: (s) => s === "[data-eval-diagnose-issue]" ? { dataset: { evalDiagnoseIssue: "dup_warn::t123" } } : null } });
+  }
+  assert.equal(diagSc.ctx.location.hash, "#/collie", "Expected one-click issue diagnose to navigate to #/collie");
+  assert.equal(diagSc.getEl("#v-collie").hidden, false, "Expected #v-collie visible after diagnose jump");
+  assert.equal(diagSc.wasFocused(), true, "Expected #super-input to be focused after diagnose jump");
+  const afterIssueDraft = diagSc.getEl("#super-input").value;
+  assert(afterIssueDraft.startsWith("保留我的草稿\n\n"), "Expected existing draft to be preserved and appended safely");
+  assert(afterIssueDraft.includes("24h") && afterIssueDraft.includes("重复告警") && afterIssueDraft.includes("已聚合 2 条"), "Expected structured issue diagnosis context");
+  assert(!/\bt123\b|\bt_99\b|\be123\b|\bt_42\b/.test(afterIssueDraft), "Diagnose prompt must never leak internal t123/t_99/e123 IDs");
+  assert((diagSc.ss.get("collie.superDraft") || "").includes("保留我的草稿"), "Expected appended draft persisted in sessionStorage");
+
+  // Trigger utility item diagnose (zombie30) -> appends cleanly without erasing prior draft
+  diagSc.ctx.location.hash = "#/eval";
+  for (const fn of (diagSc.listeners.get("#panel-body:click") || [])) {
+    await fn({ target: { closest: (s) => s === "[data-eval-diagnose-util]" ? { dataset: { evalDiagnoseUtil: "zombie30" } } : null } });
+  }
+  const afterUtilDraft = diagSc.getEl("#super-input").value;
+  assert(afterUtilDraft.startsWith(afterIssueDraft + "\n\n") && afterUtilDraft.includes("notes/foo.md") && afterUtilDraft.includes("近 30 天"), "Expected utility diagnose to append zombie30 path & fixed window without overwriting draft");
+
+  // Trigger top diagnose -> includes core KPIs + readable paths without leaking IDs
+  diagSc.getEl("#super-input").value = "";
+  diagSc.ctx.location.hash = "#/eval";
+  for (const fn of (diagSc.listeners.get("#panel-body:click") || [])) {
+    await fn({ target: { closest: (s) => s === "[data-eval-diagnose]" ? { dataset: { evalDiagnose: "top" } } : null } });
+  }
+  const topPrompt = diagSc.getEl("#super-input").value;
+  assert(topPrompt.includes("24h") && topPrompt.includes("96.0% (24/25)") && topPrompt.includes("notes/foo.md") && topPrompt.includes("conventions/a") && topPrompt.includes("doc:path"), "Expected top diagnose prompt to carry window, metrics, and readable paths");
+  assert(!/\bt123\b|\bt_99\b|\be123\b|\bt_42\b/.test(topPrompt), "Top diagnose prompt must never leak internal IDs");
+
+  // Silence unused smoke vars
+  void diagApp; void diagView; void evScript;
 }
 
 // 8. P2 frontend: selection excerpt quotes + draft protection, memory meta=1 + ETag/304 cache,

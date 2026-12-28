@@ -2279,6 +2279,43 @@
       syncSuperDraftUI();
     } catch {}
   }
+  let pendingColliePrefill = null;
+  function applySuperPrefill(text) {
+    const inp = $("#super-input");
+    const chunk = String(text || "").trim();
+    if (!inp || !chunk) return false;
+    const existing = String(inp.value || "");
+    const hadDraft = existing.trim().length > 0;
+    inp.value = hadDraft ? `${existing.replace(/\s+$/, "")}\n\n${chunk}` : chunk;
+    saveSuperDraft();
+    grow(inp);
+    syncComposerBtn($("#super-composer"));
+    syncSuperRoleHighlight?.();
+    inp.focus?.();
+    const end = inp.value.length;
+    inp.setSelectionRange?.(end, end);
+    if (inp.scrollHeight > inp.clientHeight) inp.scrollTop = inp.scrollHeight;
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => grow(inp));
+    toast(hadDraft ? "已将诊断请求追加到草稿末尾，确认后按 Enter 发送" : "已将诊断请求预填至主脑输入框，确认后按 Enter 发送");
+    return true;
+  }
+  function consumePendingColliePrefill() {
+    if (!pendingColliePrefill) return false;
+    const next = pendingColliePrefill;
+    pendingColliePrefill = null;
+    return applySuperPrefill(next.text);
+  }
+  function queueCollieDiagnose(promptText) {
+    const chunk = String(promptText || "").trim();
+    if (!chunk) return false;
+    pendingColliePrefill = { text: chunk, createdAt: Date.now() };
+    if (location.hash !== "#/collie") location.hash = "#/collie";
+    if (view === "collie") {
+      return consumePendingColliePrefill();
+    }
+    route();
+    return true;
+  }
   const setReply = (e, opts = {}) => {
     if (!e) {
       replyTo = null;

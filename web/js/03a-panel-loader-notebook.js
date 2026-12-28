@@ -1,6 +1,10 @@
-  // ───────────────────────────── panel views (运行监控 / 长期记忆 / 定时任务 / 外部触发 / 设置)
+  // ───────────────────────────── panel views (运行健康 / 长期记忆 / 定时任务 / 外部触发 / 设置)
   let evalWindow = store.get("evalWindow", "24h"); // "24h" | "7d" | "all"
   if (!["24h", "7d", "all"].includes(evalWindow)) evalWindow = "24h";
+  let evalLastData = null;
+  let evalLastIssues = [];
+  let evalIssuesExpanded = false;
+  let evalOpenIssueKeys = new Set();
   let panelSeq = 0, panelRead = null;
   function cancelPanelRead() {
     panelRead?.controller.abort();
@@ -251,8 +255,8 @@
 
   const PANEL_META = {
     eval: {
-      name: "运行监控",
-      sub: "调度闭环健康与底层运行水位",
+      name: "运行健康",
+      sub: "记忆效用、调度闭环与底层运行水位",
       tabs: null,
     },
     memory: {
@@ -296,6 +300,10 @@
     memCreatingNote = false;
     memCreatingSkill = false;
     memArchiveGroupsOpen = { dreams: false, done: false, docs: false };
+    if (which === "eval") {
+      evalIssuesExpanded = false;
+      evalOpenIssueKeys.clear();
+    }
     const panelEl = $("#v-panel");
     if (panelEl) panelEl.dataset.panelView = which;
     const body = $("#panel-body");
@@ -326,12 +334,10 @@
     const scope = JSON.stringify([which, req.window, req.tab, req.route]);
     if (which === "eval" && evalPanelCache.has(req.window)) {
       const cached = evalPanelCache.get(req.window);
-      const cachedSig = req.window + "|" + JSON.stringify(cached);
-      if (cachedSig !== body._evalSig || body._loadedPanel !== scope) {
-        body._evalSig = cachedSig;
-        body.innerHTML = evalHTML(cached);
-        body._loadedPanel = scope;
-      }
+      evalLastData = cached;
+      if (body._loadedPanel !== scope) body._evalSig = "";
+      renderEvalDOM(cached, req.window);
+      body._loadedPanel = scope;
     } else if (body._loadedPanel !== scope) {
       body.innerHTML = readStateHTML("loading");
     }
@@ -343,11 +349,8 @@
         const r = await read(`/api/super/eval?window=${encodeURIComponent(reqWin)}`);
         if (!canRender()) return;
         evalPanelCache.set(reqWin, r);
-        const sig = reqWin + "|" + JSON.stringify(r);
-        if (sig !== body._evalSig) {
-          body._evalSig = sig;
-          body.innerHTML = evalHTML(r);
-        }
+        evalLastData = r;
+        renderEvalDOM(r, reqWin);
       } else if (which === "memory") {
         const r = await read("/api/super/memory?meta=1");
         if (!canRender()) return;

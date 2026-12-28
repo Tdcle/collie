@@ -778,6 +778,8 @@
         monTip.style.top = `${Math.round(y)}px`;
 
         const svg = target.closest?.(".mon-line-svg");
+        page.querySelectorAll?.(".mon-crosshair")?.forEach((el) => { el.setAttribute("hidden", ""); });
+        page.querySelectorAll?.(".mon-pt.is-active")?.forEach((el) => el.classList.remove("is-active"));
         if (svg && target.dataset.monIdx != null) {
           const idx = target.dataset.monIdx;
           const chLine = svg.querySelector(".mon-crosshair");
@@ -786,11 +788,7 @@
             chLine.setAttribute("x2", target.dataset.monX);
             chLine.removeAttribute("hidden");
           }
-          svg.querySelectorAll(".mon-pt.is-active").forEach((el) => el.classList.remove("is-active"));
           svg.querySelectorAll(`.mon-pt[data-mon-pt="${idx}"]`).forEach((el) => el.classList.add("is-active"));
-        } else {
-          page.querySelectorAll?.(".mon-crosshair")?.forEach((el) => el.setAttribute("hidden", ""));
-          page.querySelectorAll?.(".mon-pt.is-active")?.forEach((el) => el.classList.remove("is-active"));
         }
         return;
       }
@@ -905,12 +903,14 @@
       }
       return;
     }
-    // Eval health panel: window switch, refresh, and CLI hint copy
+    // Eval health panel: window switch, refresh, issue toggle, CLI copy, and one-click Collie diagnose
     const evalWinBtn = e.target.closest("[data-eval-win]");
     if (evalWinBtn) {
       const nextWin = evalWinBtn.dataset.evalWin;
       if (["24h", "7d", "all"].includes(nextWin) && nextWin !== evalWindow) {
         evalWindow = nextWin;
+        evalIssuesExpanded = false;
+        evalOpenIssueKeys.clear();
         store.set("evalWindow", nextWin);
         $("#panel-body")._evalSig = "";
         loadPanel("eval");
@@ -920,6 +920,43 @@
     if (e.target.closest("[data-eval-refresh]")) {
       $("#panel-body")._evalSig = "";
       loadPanel("eval");
+      return;
+    }
+    const evalIssueToggle = e.target.closest("[data-eval-issue-toggle]");
+    if (evalIssueToggle) {
+      const key = evalIssueToggle.dataset.evalIssueToggle || "";
+      if (key) {
+        if (evalOpenIssueKeys.has(key)) evalOpenIssueKeys.delete(key);
+        else evalOpenIssueKeys.add(key);
+        renderEvalDOM(evalLastData, evalWindow);
+      }
+      return;
+    }
+    if (e.target.closest("[data-eval-issues-more]")) {
+      evalIssuesExpanded = !evalIssuesExpanded;
+      renderEvalDOM(evalLastData, evalWindow);
+      return;
+    }
+    if (e.target.closest("[data-eval-diagnose]")) {
+      const prompt = buildEvalDiagnosePrompt(evalLastData, { mode: "top" });
+      queueCollieDiagnose(prompt);
+      return;
+    }
+    const evalDiagIssueBtn = e.target.closest("[data-eval-diagnose-issue]");
+    if (evalDiagIssueBtn) {
+      const key = evalDiagIssueBtn.dataset.evalDiagnoseIssue || "";
+      const issue = evalLastIssues.find((it) => it.key === key);
+      if (issue) {
+        const prompt = buildEvalDiagnosePrompt(evalLastData, { mode: "issue", issue });
+        queueCollieDiagnose(prompt);
+      }
+      return;
+    }
+    const evalDiagUtilBtn = e.target.closest("[data-eval-diagnose-util]");
+    if (evalDiagUtilBtn) {
+      const utilKind = evalDiagUtilBtn.dataset.evalDiagnoseUtil || "";
+      const prompt = buildEvalDiagnosePrompt(evalLastData, { mode: "utility", utilKind });
+      queueCollieDiagnose(prompt);
       return;
     }
     const evalCopyBtn = e.target.closest("[data-eval-copy]");
