@@ -885,6 +885,10 @@ dialog.sheet.mini-sheet .field input:focus {
   background: color-mix(in srgb, var(--bg-2) 26%, var(--surface));
 }
 .qp-account > .qp-agent { border-bottom: 0; background: transparent; }
+.qp-account-label {
+  min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  font-size: 12px; line-height: 1.4; color: var(--fg-2);
+}
 .qp-head {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   padding: 13px 15px 11px; border-bottom: 1px solid var(--line);

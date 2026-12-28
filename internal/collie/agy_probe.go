@@ -49,34 +49,41 @@ func agyBlobNonEmpty(blob []byte) bool {
 	return len(bytes.TrimSpace(bytes.ReplaceAll(blob, []byte{0}, nil))) > 0
 }
 
+var agyCredentialFiles = []string{
+	"antigravity-cli/antigravity-oauth-token",
+	"antigravity-cli/antigravity-oauth-token-unified",
+	"antigravity/antigravity-oauth-token",
+	"antigravity/antigravity-oauth-token-unified",
+	"antigravity-cli/auth.json",
+	"antigravity-cli/oauth_creds.json",
+	"antigravity-cli/credentials.json",
+}
+
+func readAgyCredentialFile(home, file string) ([]byte, int64) {
+	path := filepath.Join(home, ".gemini", file)
+	st, err := os.Stat(path)
+	if err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
+		return nil, 0
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || len(bytes.TrimSpace(data)) == 0 || strings.HasSuffix(file, ".json") && !agyJSONHasToken(data) {
+		return nil, 0
+	}
+	return data, st.ModTime().UnixNano()
+}
+
 // Only explicit login material authorizes a background CLI invocation.
 // Use a process-local key so replacing a token also bypasses stale caches.
 func agyCredentialKey(home string) string {
 	mac := hmac.New(sha256.New, probeSalt)
 	found := false
 	if home != "" {
-		for _, file := range []string{
-			"antigravity-cli/antigravity-oauth-token",
-			"antigravity-cli/antigravity-oauth-token-unified",
-			"antigravity/antigravity-oauth-token",
-			"antigravity/antigravity-oauth-token-unified",
-			"antigravity-cli/auth.json",
-			"antigravity-cli/oauth_creds.json",
-			"antigravity-cli/credentials.json",
-		} {
-			path := filepath.Join(home, ".gemini", file)
-			st, err := os.Stat(path)
-			if err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
+		for _, file := range agyCredentialFiles {
+			data, modified := readAgyCredentialFile(home, file)
+			if data == nil {
 				continue
 			}
-			data, err := os.ReadFile(path)
-			if err != nil || len(bytes.TrimSpace(data)) == 0 {
-				continue
-			}
-			if strings.HasSuffix(file, ".json") && !agyJSONHasToken(data) {
-				continue
-			}
-			fmt.Fprintf(mac, "%s:%d:%d:", file, st.ModTime().UnixNano(), len(data))
+			fmt.Fprintf(mac, "%s:%d:%d:", file, modified, len(data))
 			mac.Write(data)
 			found = true
 		}

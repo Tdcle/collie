@@ -41,6 +41,7 @@ type AgentQuota struct {
 	Status       string        `json:"status"` // "ok" | "balance" | "exhausted" | "api_key" | "unauthed" | "offline_app" | "unsupported" | "error"
 	Plan         string        `json:"plan,omitempty"`
 	Provider     string        `json:"provider,omitempty"`
+	AccountLabel string        `json:"account_label,omitempty"`
 	Model        string        `json:"model,omitempty"`
 	Balance      string        `json:"balance,omitempty"`
 	BalanceOK    *bool         `json:"balance_ok,omitempty"`
@@ -160,6 +161,9 @@ func isQuotaTransientFailure(q AgentQuota) bool {
 // out the quota panel. Explicit auth/config transitions (e.g. unauthed) are
 // never masked.
 func mergeStaleAgentQuota(prev, cur AgentQuota, now time.Time) AgentQuota {
+	if cur.AccountLabel != "" && !strings.EqualFold(cur.AccountLabel, prev.AccountLabel) {
+		return cur
+	}
 	if (cur.Scope == nil) != (prev.Scope == nil) || cur.Scope != nil && (cur.Scope.Account == "" || cur.Scope.key("") != prev.Scope.key("")) {
 		return cur
 	}
@@ -879,6 +883,9 @@ func (s *Server) fetchRemoteQuota(parent context.Context, machine string, fresh 
 		return mq, err
 	}
 	mq.Agents = slices.DeleteFunc(mq.Agents, func(a AgentQuota) bool { return kinds[a.Kind] == "" })
+	for i := range mq.Agents {
+		mq.Agents[i].AccountLabel = quotaEmail(mq.Agents[i].AccountLabel)
+	}
 	return mq, nil
 }
 
@@ -1024,8 +1031,20 @@ func (s *Server) collectCodexQuota(ctx context.Context) AgentQuota {
 	codexHome := s.codexHome()
 
 	// 1. Try live RPC via app-server socket or short-lived `codex app-server`.
-	if raw := s.readCodexRateLimitsRPC(ctx); len(raw) > 0 {
+	raw := s.readCodexRateLimitsRPC(ctx)
+	var auth struct {
+		APIKey string          `json:"OPENAI_API_KEY"`
+		Tokens json.RawMessage `json:"tokens"`
+	}
+	data, err := os.ReadFile(filepath.Join(codexHome, "auth.json"))
+	hasAuth := err == nil && json.Unmarshal(data, &auth) == nil
+	apiKey := hasAuth && strings.TrimSpace(auth.APIKey) != ""
+	if hasAuth && !apiKey {
+		q.AccountLabel = codexQuotaEmail(auth.Tokens)
+	}
+	if len(raw) > 0 {
 		if parsed, ok := parseCodexRateLimitsResponse(raw); ok {
+			parsed.AccountLabel = q.AccountLabel
 			parsed.Source = "live"
 			parsed.UpdatedAt = time.Now()
 			return parsed
@@ -1035,6 +1054,7 @@ func (s *Server) collectCodexQuota(ctx context.Context) AgentQuota {
 	// 2. Fallback: scan latest rollout-*.jsonl in ~/.codex/sessions for `rate_limits`.
 	if snap, ts, ok := readLatestCodexRolloutRateLimits(codexHome); ok {
 		out := buildCodexQuotaFromSnapshots([]codexRateSnapshot{snap}, nil, 0)
+		out.AccountLabel = q.AccountLabel
 		out.Source = "session_log"
 		if !ts.IsZero() {
 			out.UpdatedAt = ts
@@ -1044,28 +1064,13 @@ func (s *Server) collectCodexQuota(ctx context.Context) AgentQuota {
 		return out
 	}
 
-	// 3. Inspect auth.json / config.toml to distinguish API-key vs unauthenticated.
-	authPath := filepath.Join(codexHome, "auth.json")
-	if b, err := os.ReadFile(authPath); err == nil {
-		var auth struct {
-			APIKey string          `json:"OPENAI_API_KEY"`
-			Tokens json.RawMessage `json:"tokens"`
-		}
-		if json.Unmarshal(b, &auth) == nil {
-			if strings.TrimSpace(auth.APIKey) != "" {
-				q.Status = "api_key"
-				q.Plan = "API Key"
-				q.Note = "使用 OpenAI API Key 按量计费"
-				return q
-			}
-			if len(auth.Tokens) > 2 && string(auth.Tokens) != "null" {
-				q.Status = "error"
-				q.Note = "暂时无法连接 Codex 用量服务"
-				return q
-			}
-		}
+	// 3. Distinguish a failed subscription probe from API-key and logged-out modes.
+	if hasAuth && !apiKey && len(auth.Tokens) > 2 && string(auth.Tokens) != "null" {
+		q.Status = "error"
+		q.Note = "暂时无法连接 Codex 用量服务"
+		return q
 	}
-	if os.Getenv("OPENAI_API_KEY") != "" {
+	if apiKey || os.Getenv("OPENAI_API_KEY") != "" {
 		q.Status = "api_key"
 		q.Plan = "API Key"
 		q.Note = "使用 OpenAI API Key 按量计费"
@@ -1382,11 +1387,14 @@ func (s *Server) collectAgyQuota(ctx context.Context) AgentQuota {
 		case err == context.DeadlineExceeded || ctx.Err() != nil:
 			q.Note = "读取 Antigravity CLI 额度超时"
 		case err == nil:
-			return parseAgyCLIQuota(stdout)
+			q = parseAgyCLIQuota(stdout)
 		case err == errAgyAPIKey:
 			q.Status, q.Note = "api_key", "API Key 计费，无订阅额度窗口"
 		case legacy:
 			return s.collectAgyDesktopQuota(ctx)
+		}
+		if q.Status != "api_key" && q.Status != "unauthed" {
+			q.AccountLabel = s.agyCLIAccountLabel()
 		}
 		return q
 	}
@@ -1478,6 +1486,7 @@ func (s *Server) collectAgyDesktopQuota(ctx context.Context) AgentQuota {
 func parseAgyQuota(status, summary json.RawMessage) AgentQuota {
 	var info struct {
 		UserStatus struct {
+			Email      string `json:"email"`
 			PlanStatus struct {
 				PlanInfo struct {
 					PlanName string `json:"planName"`
@@ -1492,11 +1501,14 @@ func parseAgyQuota(status, summary json.RawMessage) AgentQuota {
 			} `json:"cascadeModelConfigData"`
 		} `json:"userStatus"`
 	}
-	_ = json.Unmarshal(status, &info)
+	statusErr := json.Unmarshal(status, &info)
 	u := info.UserStatus
 	q := AgentQuota{
 		Kind: "agy", Provider: "Google", Source: "live", Status: "ok", UpdatedAt: time.Now(),
 		Plan: firstNonEmpty(u.UserTier.Name, firstNonEmpty(u.PlanStatus.PlanInfo.PlanName, u.G1Tier)),
+	}
+	if statusErr == nil {
+		q.AccountLabel = quotaEmail(u.Email)
 	}
 
 	var usage struct {

@@ -7,13 +7,9 @@
   const NON_MERGE_STATUS = new Set(["unauthed", "error", "unsupported", "unavailable", "offline", "disabled", "missing"]);
   const RESET_JITTER_MS = 5000;
 
-  const normQuotaKind = (k) => (k === "antigravity" ? "agy" : String(k || "").trim().toLowerCase());
   const normQuotaText = (s) => String(s || "").trim().toLowerCase();
-
-  function explicitAccountId(a) {
-    const raw = a?.scope?.account || a?.account_id || a?.account || a?.email || "";
-    return String(raw).trim();
-  }
+  const normQuotaKind = (k) => normQuotaText(k) === "antigravity" ? "agy" : normQuotaText(k);
+  const accountLabel = (a) => typeof a?.account_label === "string" ? a.account_label.trim() : "";
 
   function validResetEntries(a) {
     const out = [];
@@ -58,9 +54,10 @@
     if (normQuotaKind(a.kind) !== normQuotaKind(b.kind)) return false;
     if (normQuotaText(a.provider) !== normQuotaText(b.provider)) return false;
     if (normQuotaText(a.plan) !== normQuotaText(b.plan)) return false;
-    const idA = explicitAccountId(a);
-    const idB = explicitAccountId(b);
-    if (idA && idB && idA === idB) return true;
+    // scope.account is salted per process and cannot identify a cross-machine account.
+    const idA = normQuotaText(accountLabel(a));
+    const idB = normQuotaText(accountLabel(b));
+    if (idA && idB) return idA === idB;
     return resetWindowsMatch(a, b);
   }
 
@@ -83,6 +80,7 @@
 
   function aggregateQuotaAccounts(machines) {
     const cards = [];
+    const entries = [];
     for (const m of (machines || [])) {
       const mInfo = {
         id: m.id || "hub",
@@ -92,29 +90,31 @@
         online: !!m.online,
         cached: !!m.cached,
       };
-      for (const a of (m.agents || [])) {
-        const entry = { machine: mInfo, agent: a };
-        const mergeable = isMergeableQuotaAgent(a);
-        let hit = null;
-        if (mergeable) {
-          hit = cards.find((c) => c.mergeable && sameQuotaAccount(c.agent, a));
-        }
-        if (hit) {
-          if (!hit.machines.some((x) => x.id === mInfo.id)) hit.machines.push(mInfo);
-          hit.entries.push(entry);
-          if (isNewerEntry(entry, hit.best)) {
-            hit.best = entry;
-            hit.agent = a;
-          }
-        } else {
-          cards.push({
-            mergeable,
-            agent: a,
-            best: entry,
-            machines: [mInfo],
-            entries: [entry],
-          });
-        }
+      for (const agent of (m.agents || [])) {
+        entries.push({ machine: mInfo, agent, label: accountLabel(agent) });
+      }
+    }
+    // Group known accounts first. A legacy node must never bridge two different
+    // labels, even if it has the newest reading and both reset windows match.
+    entries.sort((a, b) => Number(!!b.label) - Number(!!a.label));
+    for (const entry of entries) {
+      const { machine, agent, label } = entry;
+      const mergeable = isMergeableQuotaAgent(agent);
+      // Only named readings can attach another legacy node to a known account.
+      // Otherwise repeated five-second jitter could drift beyond the window.
+      const matches = mergeable ? cards.filter((c) => c.mergeable && (c.label
+        ? c.entries.some((e) => e.label && sameQuotaAccount(e.agent, agent))
+        : sameQuotaAccount(c.agent, agent))) : [];
+      const hit = matches.length === 1 ? matches[0] : null;
+      if (!hit) {
+        cards.push({ mergeable, label, agent, best: entry, machines: [machine], entries: [entry] });
+        continue;
+      }
+      if (!hit.machines.some((x) => x.id === machine.id)) hit.machines.push(machine);
+      hit.entries.push(entry);
+      if (isNewerEntry(entry, hit.best)) {
+        hit.best = entry;
+        hit.agent = agent;
       }
     }
     cards.sort((x, y) => Number(y.mergeable) - Number(x.mergeable));
@@ -276,6 +276,7 @@
                     ${a.balance ? `<span class="qp-bal${balCls}">${esc(a.balance)}</span>` : ""}
                     ${machinesHTML}
                   </div>
+                  ${card.label ? `<div class="qp-account-label" title="${esc(card.label)}">${esc(card.label)}</div>` : ""}
                   ${!hasRich && a.note ? `<div class="qp-note"><span>${esc(a.note)}</span></div>` : ""}
                   ${buckets.length ? `<div class="qp-buckets">${buckets.map((b) => {
                     const rem = Math.max(0, Math.min(100, Number(b.remaining_pct) || 0));

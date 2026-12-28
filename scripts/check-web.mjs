@@ -6232,7 +6232,7 @@ async function runLayoutRelocationAndQuotaDedupTests() {
   qCtx.window = qCtx;
   vm.createContext(qCtx);
   vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), qCtx, { filename: "web/quota.js" });
-  const { aggregateQuotaAccounts, initQuotaUI } = qCtx.window.CollieQuota;
+  const { aggregateQuotaAccounts, sameQuotaAccount, initQuotaUI } = qCtx.window.CollieQuota;
 
   const resetA = "2027-01-03T12:00:00.000Z";
   const resetAJitter = "2027-01-03T12:00:03.000Z"; // 3s jitter <= 5s
@@ -6292,7 +6292,31 @@ async function runLayoutRelocationAndQuotaDedupTests() {
   const abnormalCards = cards.filter((c) => !c.mergeable);
   assert.equal(abnormalCards.length, 2, "error and unauthed entries must stay isolated and never merge with healthy accounts");
 
+  const alice = { ...machines[0].agents[0], account_label: "  Alice+work@Example.org " };
+  const otherWindow = { ...machines[1].agents[0], account_label: "alice+work@example.org", buckets: [] };
+  const bob = { ...alice, account_label: "bob@example.org" };
+  assert(sameQuotaAccount(alice, otherWindow), "Label wins over different scope and missing windows");
+  assert(!sameQuotaAccount(alice, bob), "Matching scope and windows cannot override different emails");
+  for (const change of [{ kind: "codex" }, { provider: "other" }, { plan: "Free" }, { status: "error" }]) {
+    assert(!sameQuotaAccount(alice, { ...alice, ...change }), "Label must respect provider, kind, plan and status");
+  }
+  const legacy = { ...machines[1].agents[0], account_label: " " };
+  const group = (...agents) => aggregateQuotaAccounts(agents.map((agent, i) => ({ id: String(i), online: true, agents: [agent] })));
+  for (const mixed of [[legacy, alice, bob], [alice, legacy, bob], [bob, alice, legacy]]) {
+    assert.equal(group(...mixed).length, 3, "Ambiguous legacy snapshot must not join either named account");
+  }
+  const mixed = group(legacy, alice, otherWindow);
+  assert.equal(mixed.length, 1, "Legacy reset match should work alongside a precise label match");
+  assert.equal(mixed[0].label, "Alice+work@Example.org", "Newer legacy data must not erase account identity");
+  assert.equal(mixed[0].agent, legacy, "Freshest rich usage should still win");
+  const drift = { ...legacy, buckets: [{ ...legacy.buckets[0], resets_at: "2027-01-03T12:00:06.000Z" }] };
+  assert.equal(group(alice, legacy, drift).length, 2, "Legacy jitter must not extend a named account's match window");
+
   // Verify rendered popover uses upward anchoring above composer button and displays merged machine chips
+  machines[0].agents[0] = alice;
+  const longLabel = "a".repeat(60) + "@example.org";
+  machines[1].agents[1].account_label = longLabel;
+  machines[0].agents[1].account_label = '"><img src=x>';
   const mk = (id) => ({
     id, hidden: id === "#quota-pop" || id === "#quota-dot", innerHTML: "", title: "", className: "",
     style: {}, classList: { toggle() {} }, setAttribute() {}, addEventListener() {},
@@ -6302,7 +6326,8 @@ async function runLayoutRelocationAndQuotaDedupTests() {
   const ui = initQuotaUI({
     $: (s) => qEls[s] || null,
     api: async () => ({ machines, updated_at: "2026-12-28T07:12:00.000Z" }),
-    toast() {}, esc: String, hhmm: () => "15:12", osGlyph: () => "", GLYPHS: { agy: "", codex: "", agent: "" },
+    toast() {}, esc: (s) => String(s).replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;"),
+    hhmm: () => "15:12", osGlyph: () => "", GLYPHS: { agy: "", codex: "", agent: "" },
     AGENT_LABEL: { agy: "Antigravity", codex: "Codex" },
     getHubs: () => [], tagged: (x) => x,
     quotaTarget: () => ({ machine: "wlc", kind: "agy", model: "gemini" }),
@@ -6313,6 +6338,12 @@ async function runLayoutRelocationAndQuotaDedupTests() {
   assert.equal(qEls["#quota-pop"].style.top, "auto", "Composer quota popover must anchor upward (top: auto)");
   assert(String(qEls["#quota-pop"].style.bottom || "").endsWith("px"), "Composer quota popover must set bottom offset above #quota-btn");
   assert(qEls["#quota-pop"].innerHTML.includes("全部账号 (5)") && qEls["#quota-pop"].innerHTML.includes("Hub") && qEls["#quota-pop"].innerHTML.includes("Win"), "Quota popover must render deduplicated account count and shared machine chips");
+  const html = qEls["#quota-pop"].innerHTML;
+  assert.equal((html.match(/class="qp-account-label"/g) || []).length, 3, "Omit empty labels");
+  for (const label of ["Alice+work@Example.org", longLabel, "&quot;&gt;&lt;img src=x&gt;"]) {
+    assert(html.includes(`title="${label}">${label}</div>`), "Expected complete escaped label and tooltip");
+  }
+  assert(!html.includes("<img") && !html.includes("salted-"), "Do not render markup or internal account scopes");
 }
 
 await runLayoutRelocationAndQuotaDedupTests();
