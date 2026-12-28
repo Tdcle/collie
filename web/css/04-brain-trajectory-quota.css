@@ -832,49 +832,29 @@ dialog.sheet.mini-sheet .field input:focus {
 .update-cmd { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line); display: grid; gap: 6px; }
 .update-cmd .pair-hint { margin: 0; }
 
-/* ─── Top-Right Model Quota Pill & Popover ─── */
-.head-quota {
-  display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px;
-  border-radius: 999px; border: 1px solid var(--line);
-  background: color-mix(in srgb, var(--bg-2) 72%, var(--surface));
-  font: 500 12px/1 var(--sans); color: var(--fg-2); cursor: pointer;
-  white-space: nowrap; transition: background .12s, border-color .12s, color .12s, box-shadow .12s;
+/* ─── Composer Quota Icon & Account-Aggregated Popover ─── */
+.composer-quota {
+  position: relative; width: 32px; height: 32px; border-radius: 9px; flex: none;
+  color: var(--fg-3);
 }
-.head-quota svg { width: 14.5px; height: 14.5px; stroke-width: 1.9; flex: none; color: var(--fg-3); transition: color .12s; }
-.head-quota:hover { background: var(--surface); border-color: var(--line-2); color: var(--fg); }
-.head-quota:hover svg { color: var(--fg-2); }
-.head-quota.active {
-  background: var(--surface); color: var(--signal);
-  border-color: color-mix(in srgb, var(--signal) 45%, var(--line));
-  box-shadow: 0 0 0 2px var(--signal-soft);
+.composer-quota svg { width: 16px; height: 16px; stroke-width: 1.85; }
+.composer-quota:hover { background: var(--bg-2); color: var(--fg); }
+.composer-quota.active {
+  background: var(--signal-soft); color: var(--signal);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--signal) 38%, transparent);
 }
-.head-quota.active svg { color: var(--signal); }
-.head-quota .hq-pill {
-  font: 650 11px/1 var(--mono); font-variant-numeric: tabular-nums;
-  padding: 2.5px 5.5px; border-radius: 999px;
-  background: color-mix(in srgb, var(--ok) 14%, transparent);
-  color: var(--ok);
+.composer-quota .hq-dot {
+  position: absolute; top: 5px; right: 5px;
+  width: 6px; height: 6px; border-radius: 50%; pointer-events: none;
+  background: var(--err); box-shadow: 0 0 0 2px var(--surface);
 }
-.head-quota .hq-pill.warn {
-  background: var(--attn-soft); color: var(--attn);
-}
-.head-quota .hq-pill.danger {
-  background: var(--err-soft); color: var(--err);
-}
-.head-quota .hq-dot {
-  width: 6.5px; height: 6.5px; border-radius: 50%; flex: none;
-  background: var(--err); box-shadow: 0 0 0 2.5px var(--err-soft);
-}
-.head-quota .hq-dot[hidden], .head-quota .hq-pill[hidden] { display: none; }
-@media (max-width: 680px) {
-  .head-quota .hq-label { display: none; }
-  .head-quota { padding: 0 8px; }
-}
+.composer-quota .hq-dot.warn { background: var(--attn); }
+.composer-quota .hq-dot[hidden] { display: none; }
 
 .quota-pop {
   position: fixed; z-index: 96;
   width: min(432px, calc(100vw - 20px));
-  max-height: min(78vh, 660px);
+  max-height: min(74vh, 620px);
   display: flex; flex-direction: column;
   border-radius: 16px; border: 1px solid var(--line-2);
   background: var(--surface);
@@ -884,9 +864,27 @@ dialog.sheet.mini-sheet .field input:focus {
 }
 .quota-pop[hidden] { display: none; }
 @keyframes qp-in {
-  from { opacity: 0; transform: translateY(-5px) scale(.985); }
+  from { opacity: 0; transform: translateY(5px) scale(.985); }
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
+.qp-acct-machines {
+  margin-left: auto; display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap;
+}
+.qp-m-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 6.5px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--bg-2);
+  font-size: 10.5px; font-weight: 550; color: var(--fg-2); white-space: nowrap;
+}
+.qp-m-chip .conn { width: 5.5px; height: 5.5px; box-shadow: none; }
+.qp-account {
+  border: 1px solid var(--line); border-radius: 13px;
+  background: var(--surface); overflow: hidden;
+}
+.qp-account.is-muted {
+  background: color-mix(in srgb, var(--bg-2) 26%, var(--surface));
+}
+.qp-account > .qp-agent { border-bottom: 0; background: transparent; }
 .qp-head {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   padding: 13px 15px 11px; border-bottom: 1px solid var(--line);

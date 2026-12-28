@@ -6208,4 +6208,113 @@ async function runNotebookPolishAndProjectsCollapseTests() {
 
 await runNotebookPolishAndProjectsCollapseTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse).");
+// 17. Compact header/composer layout relocation + account-based quota deduplication
+async function runLayoutRelocationAndQuotaDedupTests() {
+  const idxHTML = fs.readFileSync("web/index.html", "utf8");
+  const sideHeadMatch = /<header class="side-head">([\s\S]*?)<\/header>/.exec(idxHTML);
+  assert(sideHeadMatch && sideHeadMatch[1].includes('id="nav-devices"') && sideHeadMatch[1].includes('id="fleet-status"') && sideHeadMatch[1].includes('id="side-toggle-btn"'), "#nav-devices must live inside .side-head beside Collie brand and #side-toggle-btn");
+
+  const topToolsMatch = /<div class="top-tools" id="top-tools">([\s\S]*?)<\/div>/.exec(idxHTML);
+  assert(topToolsMatch && !topToolsMatch[1].includes('id="nav-devices"') && !topToolsMatch[1].includes('id="quota-btn"'), "#top-tools must no longer contain #nav-devices or #quota-btn");
+
+  const superStageMatch = /<div class="super-stage">([\s\S]*?)<div class="viewer chatbg">/.exec(idxHTML);
+  assert(superStageMatch && superStageMatch[1].includes('id="notebook-btn"') && superStageMatch[1].includes('class="nb-float"') && superStageMatch[1].includes('id="notebook-dot"'), "#notebook-btn must float inside .super-stage above .viewer.chatbg");
+
+  const cbarMatch = /<form class="composer" id="super-composer">[\s\S]*?<div class="cbar">([\s\S]*?)<\/div>\s*<\/div>/.exec(idxHTML);
+  assert(cbarMatch && cbarMatch[1].includes('id="quota-btn"') && cbarMatch[1].includes('id="quota-dot"') && !cbarMatch[1].includes("hq-label") && !cbarMatch[1].includes("quota-pill"), "#quota-btn must be icon-only in #super-composer .cbar without text label or pill");
+  assert(cbarMatch[1].indexOf('id="quota-btn"') < cbarMatch[1].indexOf('id="super-send"'), "#quota-btn must sit immediately to the left of #super-send");
+
+  // Account-based quota deduplication & upward popover positioning
+  const qCtx = {
+    window: {}, document: { addEventListener() {}, activeElement: null },
+    innerWidth: 1440, innerHeight: 900, addEventListener() {},
+  };
+  qCtx.window = qCtx;
+  vm.createContext(qCtx);
+  vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), qCtx, { filename: "web/quota.js" });
+  const { aggregateQuotaAccounts, initQuotaUI } = qCtx.window.CollieQuota;
+
+  const resetA = "2027-01-03T12:00:00.000Z";
+  const resetAJitter = "2027-01-03T12:00:03.000Z"; // 3s jitter <= 5s
+  const resetB = "2027-01-20T00:00:00.000Z";
+  const resetC = "2026-12-28T20:00:00.000Z";
+  const machines = [
+    {
+      id: "hub", name: "Hub", os: "linux/amd64", online: true,
+      agents: [
+        {
+          kind: "agy", provider: "Google", plan: "Pro", status: "ok", stale: true,
+          scope: { account: "salted-hub-aaa" },
+          updated_at: "2026-12-28T07:00:00.000Z",
+          buckets: [{ id: "g", label: "Gemini · 每周额度", remaining_pct: 70, resets_at: resetA }],
+        },
+        {
+          kind: "codex", provider: "OpenAI", plan: "Free", status: "ok",
+          scope: { account: "salted-hub-free" },
+          buckets: [{ id: "m", label: "30天额度", remaining_pct: 90, resets_at: resetB }],
+        },
+        {
+          kind: "agy", provider: "Google", plan: "Pro", status: "error", note: "临时探测失败",
+        },
+      ],
+    },
+    {
+      id: "wlc", name: "Win", os: "windows/amd64", online: true,
+      agents: [
+        {
+          kind: "agy", provider: "Google", plan: "Pro", status: "ok", stale: false,
+          scope: { account: "salted-win-zzz" }, // different random salt, same resets_at within 3s
+          updated_at: "2026-12-28T07:10:00.000Z",
+          buckets: [{ id: "g", label: "Gemini · 每周额度", remaining_pct: 84, resets_at: resetAJitter }],
+        },
+        {
+          kind: "codex", provider: "OpenAI", plan: "Plus", status: "ok",
+          scope: { account: "salted-win-plus" },
+          buckets: [{ id: "w", label: "5h / 每周额度", remaining_pct: 62, resets_at: resetC }],
+        },
+        {
+          kind: "codex", provider: "OpenAI", plan: "", status: "unauthed", note: "未登录",
+        },
+      ],
+    },
+  ];
+
+  const cards = aggregateQuotaAccounts(machines);
+  // Expect 5 cards: 1 merged agy Pro (Hub + Win), 1 Hub codex Free, 1 Win codex Plus, 1 Hub error, 1 Win unauthed
+  assert.equal(cards.length, 5, "Expected 1 merged same-account card + 2 distinct plan cards + 2 isolated abnormal cards");
+  const mergedAgy = cards.find((c) => c.mergeable && c.agent.kind === "agy");
+  assert(mergedAgy, "Merged agy Pro card must exist");
+  assert.deepEqual([...mergedAgy.machines.map((m) => m.name)], ["Hub", "Win"], "Same Google agy account across Hub & Win must merge machines");
+  assert.equal(mergedAgy.agent.buckets[0].remaining_pct, 84, "Merged card must prefer freshest non-stale bucket data (84% from Win)");
+
+  const codexCards = cards.filter((c) => c.mergeable && c.agent.kind === "codex");
+  assert.equal(codexCards.length, 2, "Hub Codex Free and Win Codex Plus must stay separate account cards");
+  const abnormalCards = cards.filter((c) => !c.mergeable);
+  assert.equal(abnormalCards.length, 2, "error and unauthed entries must stay isolated and never merge with healthy accounts");
+
+  // Verify rendered popover uses upward anchoring above composer button and displays merged machine chips
+  const mk = (id) => ({
+    id, hidden: id === "#quota-pop" || id === "#quota-dot", innerHTML: "", title: "", className: "",
+    style: {}, classList: { toggle() {} }, setAttribute() {}, addEventListener() {},
+    getBoundingClientRect: () => ({ left: 820, right: 852, top: 820, bottom: 852, width: 32, height: 32 }),
+  });
+  const qEls = { "#quota-btn": mk("#quota-btn"), "#quota-dot": mk("#quota-dot"), "#quota-pop": mk("#quota-pop") };
+  const ui = initQuotaUI({
+    $: (s) => qEls[s] || null,
+    api: async () => ({ machines, updated_at: "2026-12-28T07:12:00.000Z" }),
+    toast() {}, esc: String, hhmm: () => "15:12", osGlyph: () => "", GLYPHS: { agy: "", codex: "", agent: "" },
+    AGENT_LABEL: { agy: "Antigravity", codex: "Codex" },
+    getHubs: () => [], tagged: (x) => x,
+    quotaTarget: () => ({ machine: "wlc", kind: "agy", model: "gemini" }),
+    modelsFor: async () => ({}),
+  });
+  await ui.loadQuotas(false);
+  ui.toggleQuotaPop(true);
+  assert.equal(qEls["#quota-pop"].style.top, "auto", "Composer quota popover must anchor upward (top: auto)");
+  assert(String(qEls["#quota-pop"].style.bottom || "").endsWith("px"), "Composer quota popover must set bottom offset above #quota-btn");
+  assert(qEls["#quota-pop"].innerHTML.includes("全部账号 (5)") && qEls["#quota-pop"].innerHTML.includes("Hub") && qEls["#quota-pop"].innerHTML.includes("Win"), "Quota popover must render deduplicated account count and shared machine chips");
+}
+
+await runLayoutRelocationAndQuotaDedupTests();
+
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup).");

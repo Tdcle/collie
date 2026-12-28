@@ -715,7 +715,7 @@
     const top = Math.min(innerHeight - 160, Math.max(8, r.bottom + 8));
     pop.style.left = `${left}px`;
     pop.style.top = `${top}px`;
-    pop.style.maxHeight = "calc(100vh - 96px)";
+    pop.style.maxHeight = `${Math.max(200, innerHeight - top - 14)}px`;
   }
   function renderNotebookPop({ keepSearchFocus = false } = {}) {
     const pop = $("#notebook-pop");

@@ -4,6 +4,123 @@
 (() => {
   "use strict";
 
+  const NON_MERGE_STATUS = new Set(["unauthed", "error", "unsupported", "unavailable", "offline", "disabled", "missing"]);
+  const RESET_JITTER_MS = 5000;
+
+  const normQuotaKind = (k) => (k === "antigravity" ? "agy" : String(k || "").trim().toLowerCase());
+  const normQuotaText = (s) => String(s || "").trim().toLowerCase();
+
+  function explicitAccountId(a) {
+    const raw = a?.scope?.account || a?.account_id || a?.account || a?.email || "";
+    return String(raw).trim();
+  }
+
+  function validResetEntries(a) {
+    const out = [];
+    for (const b of (a?.buckets || [])) {
+      if (!b?.resets_at) continue;
+      const ms = Date.parse(b.resets_at);
+      if (!Number.isFinite(ms)) continue;
+      out.push({ id: normQuotaText(b.id), label: normQuotaText(b.label), ms });
+    }
+    return out;
+  }
+
+  function resetWindowsMatch(a, b) {
+    const ra = validResetEntries(a);
+    const rb = validResetEntries(b);
+    if (!ra.length || !rb.length) return false;
+    // Try matching by bucket id or label first; require at least one matched pair and zero mismatches.
+    let matched = 0;
+    for (const xa of ra) {
+      const xb = (xa.id && rb.find((x) => x.id === xa.id)) || (xa.label && rb.find((x) => x.label === xa.label));
+      if (!xb) continue;
+      if (Math.abs(xa.ms - xb.ms) > RESET_JITTER_MS) return false;
+      matched++;
+    }
+    if (matched > 0) return matched === Math.min(ra.length, rb.length);
+    // Fallback when bucket ids/labels differ across machines: compare sorted timestamps if counts match.
+    if (ra.length !== rb.length) return false;
+    const sa = ra.map((x) => x.ms).sort((x, y) => x - y);
+    const sb = rb.map((x) => x.ms).sort((x, y) => x - y);
+    return sa.every((ms, i) => Math.abs(ms - sb[i]) <= RESET_JITTER_MS);
+  }
+
+  function isMergeableQuotaAgent(a) {
+    if (!a) return false;
+    const st = normQuotaText(a.status);
+    if (NON_MERGE_STATUS.has(st)) return false;
+    return st === "ok" || st === "exhausted" || st === "api_key" || Boolean((a.buckets && a.buckets.length) || a.balance);
+  }
+
+  function sameQuotaAccount(a, b) {
+    if (!isMergeableQuotaAgent(a) || !isMergeableQuotaAgent(b)) return false;
+    if (normQuotaKind(a.kind) !== normQuotaKind(b.kind)) return false;
+    if (normQuotaText(a.provider) !== normQuotaText(b.provider)) return false;
+    if (normQuotaText(a.plan) !== normQuotaText(b.plan)) return false;
+    const idA = explicitAccountId(a);
+    const idB = explicitAccountId(b);
+    if (idA && idB && idA === idB) return true;
+    return resetWindowsMatch(a, b);
+  }
+
+  function entryFreshnessRank(entry) {
+    const online = entry.machine?.online ? 2 : 0;
+    const fresh = entry.agent?.stale ? 0 : 1;
+    const ts = Date.parse(entry.agent?.updated_at || entry.agent?.fetched_at || entry.machine?.updated_at || "") || 0;
+    const rich = (entry.agent?.buckets?.length || 0) + (entry.agent?.balance ? 1 : 0);
+    return [online + fresh, ts, rich];
+  }
+
+  function isNewerEntry(cand, cur) {
+    const a = entryFreshnessRank(cand);
+    const b = entryFreshnessRank(cur);
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return a[i] > b[i];
+    }
+    return false;
+  }
+
+  function aggregateQuotaAccounts(machines) {
+    const cards = [];
+    for (const m of (machines || [])) {
+      const mInfo = {
+        id: m.id || "hub",
+        name: m.name || m.id || "本地电脑",
+        os: m.os || "",
+        relay: !!m.relay,
+        online: !!m.online,
+        cached: !!m.cached,
+      };
+      for (const a of (m.agents || [])) {
+        const entry = { machine: mInfo, agent: a };
+        const mergeable = isMergeableQuotaAgent(a);
+        let hit = null;
+        if (mergeable) {
+          hit = cards.find((c) => c.mergeable && sameQuotaAccount(c.agent, a));
+        }
+        if (hit) {
+          if (!hit.machines.some((x) => x.id === mInfo.id)) hit.machines.push(mInfo);
+          hit.entries.push(entry);
+          if (isNewerEntry(entry, hit.best)) {
+            hit.best = entry;
+            hit.agent = a;
+          }
+        } else {
+          cards.push({
+            mergeable,
+            agent: a,
+            best: entry,
+            machines: [mInfo],
+            entries: [entry],
+          });
+        }
+      }
+    }
+    cards.sort((x, y) => Number(y.mergeable) - Number(x.mergeable));
+    return cards;
+  }
+
   function initQuotaUI(deps) {
     const { $, api, toast, esc, hhmm, osGlyph, GLYPHS, AGENT_LABEL, getHubs, tagged, quotaTarget, modelsFor } = deps;
     const quotaBtn = $("#quota-btn"), quotaPill = $("#quota-pill"), quotaDot = $("#quota-dot"), quotaPop = $("#quota-pop");
@@ -66,21 +183,28 @@
     }
 
     function renderQuotaBtn() {
-      if (!quotaBtn || !quotaPill) return;
+      if (!quotaBtn) return;
       const { machine, agent, bucket } = currentQuota();
       const exhausted = agent?.balance_ok === false || (!bucket && agent?.status === "exhausted");
       const value = bucket ? `${bucket.remaining_pct}%` : agent?.balance || (exhausted ? "不足" : "");
       const tone = exhausted ? "danger" : bucket ? pctTone(bucket.remaining_pct) : "";
-      quotaPill.hidden = !value;
-      quotaPill.textContent = value;
-      quotaPill.className = "hq-pill" + (tone ? " " + tone : "");
+      if (quotaPill) {
+        quotaPill.hidden = !value;
+        quotaPill.textContent = value;
+        quotaPill.className = "hq-pill" + (tone ? " " + tone : "");
+      }
       const otherIssue = quotaData.machines.some(m => m.online && m.agents?.some(a =>
         a !== agent && (a.status === "exhausted" || a.balance_ok === false)));
-      if (quotaDot) quotaDot.hidden = !otherIssue;
+      const anyDanger = tone === "danger" || otherIssue;
+      const showDot = anyDanger || tone === "warn";
+      if (quotaDot) {
+        quotaDot.hidden = !showDot;
+        quotaDot.className = "hq-dot" + (!anyDanger && tone === "warn" ? " warn" : "");
+      }
       const details = [machine?.name, target?.model || AGENT_LABEL[target?.kind], bucket?.label,
         bucket ? "剩余 " + value : value || "配额待确认", agent?.stale || machine?.cached ? "缓存快照" : "",
         otherIssue ? "其他账户额度不足" : ""];
-      quotaBtn.title = details.filter(Boolean).join(" · ") + "（点击查看各池详情）";
+      quotaBtn.title = details.filter(Boolean).join(" · ") + "（点击查看各账号用量）";
     }
 
     function positionQuotaPop() {
@@ -88,10 +212,19 @@
       const r = quotaBtn.getBoundingClientRect();
       const popW = Math.min(432, innerWidth - 20);
       const left = Math.max(10, Math.min(innerWidth - popW - 10, r.right - popW));
-      const top = Math.min(innerHeight - 120, Math.max(8, r.bottom + 8));
+      const availAbove = Math.max(0, r.top - 16);
+      const availBelow = Math.max(0, innerHeight - r.bottom - 16);
       quotaPop.style.left = `${left}px`;
-      quotaPop.style.top = `${top}px`;
-      quotaPop.style.maxHeight = `${Math.max(220, innerHeight - top - 14)}px`;
+      if (availAbove >= 220 || availAbove >= availBelow) {
+        quotaPop.style.top = "auto";
+        quotaPop.style.bottom = `${Math.max(8, innerHeight - r.top + 8)}px`;
+        quotaPop.style.maxHeight = `${Math.min(620, Math.max(200, availAbove))}px`;
+      } else {
+        const top = Math.min(innerHeight - 120, Math.max(8, r.bottom + 8));
+        quotaPop.style.bottom = "auto";
+        quotaPop.style.top = `${top}px`;
+        quotaPop.style.maxHeight = `${Math.min(620, Math.max(200, innerHeight - top - 14))}px`;
+      }
     }
 
     function renderQuotaPop() {
@@ -101,11 +234,14 @@
       if (quotaMachineTab !== "all" && !ms.some((m) => (m.id || "hub") === quotaMachineTab)) {
         quotaMachineTab = "all";
       }
-      const visible = quotaMachineTab === "all" ? ms : ms.filter((m) => (m.id || "hub") === quotaMachineTab);
+      const allCards = aggregateQuotaAccounts(ms);
+      const visibleCards = quotaMachineTab === "all"
+        ? allCards
+        : allCards.filter((c) => c.machines.some((m) => m.id === quotaMachineTab));
       const updTxt = quotaLoading ? "正在刷新…" : quotaData.updated_at ? `${hhmm(quotaData.updated_at)} 更新` : "";
 
       const tabsHTML = ms.length > 1 ? `<div class="qp-tabs">
-        <button type="button" class="qp-tab ${quotaMachineTab === "all" ? "on" : ""}" data-qtab="all">全部 (${ms.length})</button>
+        <button type="button" class="qp-tab ${quotaMachineTab === "all" ? "on" : ""}" data-qtab="all">全部账号 (${allCards.length})</button>
         ${ms.map((m) => {
           const mid = m.id || "hub";
           return `<button type="button" class="qp-tab ${quotaMachineTab === mid ? "on" : ""}" data-qtab="${esc(mid)}">${osGlyph(m.os, !!m.relay)}<span>${esc(m.name || mid)}</span></button>`;
@@ -113,67 +249,62 @@
       </div>` : "";
 
       const bodyHTML = !ms.length
-        ? `<div class="qp-empty">${quotaLoading ? "正在读取各台电脑的模型剩余用量…" : "暂无已连接的电脑或可用 Agent"}</div>`
-        : visible.map((m) => {
-            const agents = m.agents || [];
-            const stTxt = m.online ? "在线" : m.cached ? "离线 · 上次记录" : "离线";
-            const agHTML = !agents.length
-              ? `<div class="qp-agent is-muted"><div class="qp-a-head"><span class="qp-a-name">未检测到已安装的编码 Agent</span></div></div>`
-              : agents.map((a) => {
-                  const buckets = a.buckets || [];
-                  const hasRich = buckets.length > 0 || !!a.balance || a.status === "exhausted" || a.status === "api_key";
-                  const mutedCls = hasRich ? "" : " is-muted";
-                  const planBadge = a.provider && a.plan && !["OpenAI", "Anthropic", "Google"].includes(a.provider)
-                    ? `${a.provider} · ${a.plan}`
-                    : (a.plan || (a.provider && a.status === "api_key" ? a.provider : ""));
-                  const balCls = a.balance_ok === false || a.status === "exhausted" ? " bad" : "";
-                  return `<div class="qp-agent${mutedCls}">
-                    <div class="qp-a-head">
-                      <span class="qp-a-ico">${GLYPHS[a.kind] || GLYPHS.agent}</span>
-                      <span class="qp-a-name">${esc(AGENT_LABEL[a.kind] || a.kind)}</span>
-                      ${planBadge ? `<span class="qp-badge">${esc(planBadge)}</span>` : ""}
-                      ${a.stale ? `<span class="qp-badge" title="最近一次刷新暂失败，当前展示上次有效快照">缓存快照</span>` : ""}
-                      ${a.reset_credits > 0 ? `<span class="qp-badge credit" title="拥有免费重置配额次数">可重置 ${a.reset_credits} 次</span>` : ""}
-                      ${a.balance ? `<span class="qp-bal${balCls}">${esc(a.balance)}</span>` : ""}
-                      ${!hasRich && a.note ? `<span class="qp-a-inline-note" title="${esc(a.note)}">${esc(a.note)}</span>` : ""}
-                    </div>
-                    ${buckets.length ? `<div class="qp-buckets">${buckets.map((b) => {
-                      const rem = Math.max(0, Math.min(100, Number(b.remaining_pct) || 0));
-                      const tone = pctTone(rem);
-                      const eta = formatResetEta(b.resets_at);
-                      const pctStr = Number.isInteger(rem) ? `${rem}%` : `${rem.toFixed(1)}%`;
-                      return `<div class="qp-bucket">
-                        <div class="qp-b-top">
-                          <span class="qp-b-label" title="${esc(b.model || b.label)}">${esc(b.label)}${b === selected ? " · 当前模型" : ""}</span>
-                          <span class="qp-b-meta">
-                            ${eta ? `<span class="qp-b-reset">${esc(eta)}</span>` : ""}
-                            <span class="qp-b-pct${tone ? " " + tone : ""}">剩余 ${pctStr}</span>
-                          </span>
-                        </div>
-                        <div class="qp-track"><div class="qp-fill${tone ? " " + tone : ""}" style="width:${rem}%"></div></div>
-                      </div>`;
-                    }).join("")}</div>` : ""}
-                    ${hasRich && (a.note || a.model) ? `<div class="qp-note${a.balance_ok === false || a.status === "exhausted" ? " bad" : ""}">
-                      <span>${esc(a.note || "")}</span>
-                      ${a.model && !(a.note || "").includes(a.model) ? `<span class="mono">${esc(a.model)}</span>` : ""}
-                    </div>` : ""}
-                  </div>`;
-                }).join("");
-
-            return `<section class="qp-machine">
-              <header class="qp-m-head">
-                <span class="qp-m-ico">${osGlyph(m.os, !!m.relay)}</span>
-                <span class="qp-m-name">${esc(m.name || m.id || "本地电脑")}</span>
-                <span class="qp-m-state"><span class="conn ${m.online ? "on" : "off"}"></span>${esc(stTxt)}</span>
-              </header>
-              <div class="qp-agents">${agHTML}</div>
-            </section>`;
-          }).join("");
+        ? `<div class="qp-empty">${quotaLoading ? "正在读取各账号的模型剩余用量…" : "暂无已连接的电脑或可用 Agent"}</div>`
+        : !visibleCards.length
+          ? `<div class="qp-empty">当前电脑暂无可展示的 Agent 用量记录</div>`
+          : visibleCards.map((card) => {
+              const a = card.agent;
+              const buckets = a.buckets || [];
+              const hasRich = buckets.length > 0 || !!a.balance || a.status === "exhausted" || a.status === "api_key";
+              const mutedCls = hasRich ? "" : " is-muted";
+              const planBadge = a.provider && a.plan && !["OpenAI", "Anthropic", "Google"].includes(a.provider)
+                ? `${a.provider} · ${a.plan}`
+                : (a.plan || (a.provider && a.status === "api_key" ? a.provider : ""));
+              const balCls = a.balance_ok === false || a.status === "exhausted" ? " bad" : "";
+              const machinesHTML = `<span class="qp-acct-machines">${card.machines.map((m) =>
+                `<span class="qp-m-chip" title="${esc(m.name + (m.online ? " · 在线" : m.cached ? " · 离线（缓存）" : " · 离线"))}"><span class="conn ${m.online ? "on" : "off"}"></span>${esc(m.name)}</span>`
+              ).join("")}</span>`;
+              const isSelectedBucket = (b) => b === selected || (selected && card.entries.some((en) => (en.agent?.buckets || []).includes(selected)) && b.id && selected.id && b.id === selected.id);
+              return `<section class="qp-account${mutedCls}">
+                <div class="qp-agent${mutedCls}">
+                  <div class="qp-a-head">
+                    <span class="qp-a-ico">${GLYPHS[a.kind] || GLYPHS.agent}</span>
+                    <span class="qp-a-name">${esc(AGENT_LABEL[a.kind] || a.kind)}</span>
+                    ${planBadge ? `<span class="qp-badge">${esc(planBadge)}</span>` : ""}
+                    ${a.stale ? `<span class="qp-badge" title="最近一次刷新暂失败，当前展示上次有效快照">缓存快照</span>` : ""}
+                    ${a.reset_credits > 0 ? `<span class="qp-badge credit" title="拥有免费重置配额次数">可重置 ${a.reset_credits} 次</span>` : ""}
+                    ${a.balance ? `<span class="qp-bal${balCls}">${esc(a.balance)}</span>` : ""}
+                    ${machinesHTML}
+                  </div>
+                  ${!hasRich && a.note ? `<div class="qp-note"><span>${esc(a.note)}</span></div>` : ""}
+                  ${buckets.length ? `<div class="qp-buckets">${buckets.map((b) => {
+                    const rem = Math.max(0, Math.min(100, Number(b.remaining_pct) || 0));
+                    const tone = pctTone(rem);
+                    const eta = formatResetEta(b.resets_at);
+                    const pctStr = Number.isInteger(rem) ? `${rem}%` : `${rem.toFixed(1)}%`;
+                    return `<div class="qp-bucket">
+                      <div class="qp-b-top">
+                        <span class="qp-b-label" title="${esc(b.model || b.label)}">${esc(b.label)}${isSelectedBucket(b) ? " · 当前模型" : ""}</span>
+                        <span class="qp-b-meta">
+                          ${eta ? `<span class="qp-b-reset">${esc(eta)}</span>` : ""}
+                          <span class="qp-b-pct${tone ? " " + tone : ""}">剩余 ${pctStr}</span>
+                        </span>
+                      </div>
+                      <div class="qp-track"><div class="qp-fill${tone ? " " + tone : ""}" style="width:${rem}%"></div></div>
+                    </div>`;
+                  }).join("")}</div>` : ""}
+                  ${hasRich && (a.note || a.model) ? `<div class="qp-note${a.balance_ok === false || a.status === "exhausted" ? " bad" : ""}">
+                    <span>${esc(a.note || "")}</span>
+                    ${a.model && !(a.note || "").includes(a.model) ? `<span class="mono">${esc(a.model)}</span>` : ""}
+                  </div>` : ""}
+                </div>
+              </section>`;
+            }).join("");
 
       quotaPop.innerHTML = `<header class="qp-head">
         <div class="qp-head-left">
           <b>模型剩余用量</b>
-          <span>按接入电脑与 Agent 实时汇总配额与余额（派活自动避开耗尽账户）</span>
+          <span>按账号自动去重汇总（多台电脑共用同一账号合并显示）</span>
         </div>
         <div class="qp-head-right">
           ${updTxt ? `<span class="qp-updated">${esc(updTxt)}</span>` : ""}
@@ -259,5 +390,5 @@
     return { loadQuotas, toggleQuotaPop, syncTarget };
   }
 
-  window.CollieQuota = { initQuotaUI };
+  window.CollieQuota = { initQuotaUI, aggregateQuotaAccounts, sameQuotaAccount };
 })();
