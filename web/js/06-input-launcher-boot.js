@@ -1008,19 +1008,59 @@
   });
 
   // Project editor and directory picker
+  const DEFAULT_PROJECT_NAME = "新项目";
   const sheet = $("#launch");
   const cwdInput = $("#l-cwd");
   const projNameInput = $("#l-proj-name");
+  const dirPickerDlg = $("#dir-picker-dlg");
+  const dirPickBtn = $("#dir-pick-btn");
+  const dirBrowseBtn = $("#dir-browse-btn");
   let projNameTouched = false;
   let editingProj = null;
+  let dirPickerPath = "~";
+  let dirPickBusy = false;
 
-  function suggestProjectNameFromCwd(p) {
-    if (projNameTouched && projNameInput.value.trim()) return;
-    const s = cleanPath(p || "").replace(/[\\/]+$/, "");
-    if (!s || s === "~" || s === "/") { projNameInput.value = "主目录"; return; }
-    if (/^[A-Za-z]:$/.test(s)) { projNameInput.value = s.toUpperCase(); return; }
-    projNameInput.value = s.split(/[\\/]/).pop() || s;
+  function selectedMachineHome() {
+    const m = (state.machines || []).find((x) => x.id === pickMachine);
+    return m?.home || treeMetaByMachine.get(pickMachine)?.home || "";
   }
+  function isGenericRootPath(p) {
+    const s = cleanPath(p || "").trim().replace(/[\\/]+$/, "");
+    if (!s || s === "~" || s === "/" || s === "\\") return true;
+    if (/^[A-Za-z]:$/.test(s)) return true;
+    const mHome = selectedMachineHome();
+    if (mHome) {
+      const hm = cleanPath(mHome).trim().replace(/[\\/]+$/, "");
+      if (hm && s.replace(/\//g, "\\").toLowerCase() === hm.replace(/\//g, "\\").toLowerCase()) return true;
+      if (tilde(s, mHome) === "~") return true;
+    }
+    return false;
+  }
+  function suggestProjectNameFromCwd(p) {
+    if (editingProj) return;
+    if (projNameTouched && projNameInput.value.trim()) return;
+    if (isGenericRootPath(p)) {
+      if (!projNameTouched) projNameInput.value = DEFAULT_PROJECT_NAME;
+      return;
+    }
+    const s = cleanPath(p || "").trim().replace(/[\\/]+$/, "");
+    const leaf = s.split(/[\\/]/).pop() || "";
+    projNameInput.value = leaf || DEFAULT_PROJECT_NAME;
+  }
+  function applySelectedDir(nextPath) {
+    const val = String(nextPath || "").trim() || "~";
+    cwdInput.value = val;
+    $("#launch-error").textContent = "";
+    suggestProjectNameFromCwd(val);
+  }
+  function syncDirPickerMode() {
+    const useNative = canPickLocalDir(pickMachine);
+    if (dirBrowseBtn) dirBrowseBtn.hidden = !useNative;
+    if (dirPickBtn) {
+      dirPickBtn.title = useNative ? "打开本机系统文件夹选择框" : "浏览并选择目标电脑上的目录";
+    }
+  }
+  document.addEventListener("collie:localhost", syncDirPickerMode);
 
   let launchSeq = 0;
   async function fillLaunchModels(presetModel, presetEffort) {
@@ -1053,6 +1093,7 @@
       effs.map((e) => `<option value="${esc(e)}" data-short="思考 · ${esc(EFFORT_LABEL[e] || e)}">${esc(EFFORT_LABEL[e] || e)}</option>`).join("");
     eSel.value = effs.includes(want) ? want : "";
     eSel.hidden = effs.length === 0;
+    $("#l-model-row")?.classList?.toggle("is-single", effs.length === 0);
     syncPick(eSel);
   }
   $("#l-model").addEventListener("change", () => {
@@ -1074,6 +1115,7 @@
     $("#l-machines").innerHTML = ms.map((m) => `<button type="button" class="${m.id === pickMachine ? "on" : ""}" data-m="${esc(m.id)}">
       ${osGlyph(m.os)}${esc(m.name)}${m.local ? "<small>hub</small>" : ""}</button>`).join("");
     markKinds(silent);
+    syncDirPickerMode();
   }
   function markKinds(silent = false) {
     const have = (state.machines || []).find((m) => m.id === pickMachine)?.agents;
@@ -1096,14 +1138,14 @@
     }
   }
 
-  // ── Multi-level Expandable Directory Tree (DirTree) ──
-  const treeCache = new Map();        // "machine::normKey" -> { path, display, parent, home, sep, drives, dirs }
+  // ── Multi-level Expandable Directory Tree inside secondary <dialog id="dir-picker-dlg"> ──
+  const treeCache = new Map();         // "machine::normKey" -> { path, display, parent, home, sep, drives, dirs }
   const treeMetaByMachine = new Map(); // machine -> { home, sep, drives }
-  const treeInFlight = new Map();     // "machine::normKey" -> Promise
-  const treeExpanded = new Set();     // set of normKeys currently expanded
+  const treeInFlight = new Map();      // "machine::normKey" -> Promise
+  const treeExpanded = new Set();      // set of normKeys currently expanded
   const treeLoading = new Set();
   let treeMeta = { home: "", sep: "/", drives: [] };
-  let treeRoot = "~";                 // active top root path ("~", "/", or "C:\\", "D:\\")
+  let treeRoot = "~";                  // active top root path ("~", "/", or "C:\\", "D:\\")
   let treeReqSeq = 0;
   let crumbsScrollRaf = 0;
 
@@ -1202,10 +1244,17 @@
     return { root: "/", chain };
   }
 
+  function syncDirPickerSelected() {
+    const selEl = $("#dp-selected");
+    if (!selEl) return;
+    selEl.textContent = dirPickerPath;
+    selEl.title = dirPickerPath;
+  }
+
   function renderDirToolbar() {
     const rootsEl = $("#dir-roots");
     const crumbsEl = $("#dir-crumbs");
-    const curKey = treeNormKey(cwdInput.value);
+    const curKey = treeNormKey(dirPickerPath);
     const roots = [{ label: "主目录 ~", path: "~" }];
     if (treeMeta.drives?.length) {
       for (const d of treeMeta.drives) roots.push({ label: d.replace(/\\$/, ""), path: d });
@@ -1218,7 +1267,7 @@
         return `<button type="button" class="dir-root-btn ${on ? "on" : ""}" data-root="${esc(rt.path)}">${esc(rt.label)}</button>`;
       }).join("");
     }
-    const { chain } = inferRootAndChain(cwdInput.value);
+    const { chain } = inferRootAndChain(dirPickerPath);
     if (crumbsEl) {
       crumbsEl.innerHTML = chain.map((cp, idx) => {
         const label = idx === 0 ? (cp === "~" ? "~" : cp.replace(/\\$/, "")) : cp.replace(/[\\/]+$/, "").split(/[\\/]/).pop();
@@ -1237,13 +1286,14 @@
       const atTop = curKey === "/" || (curKey === "~" && !treeMeta.home);
       upBtn.disabled = atTop;
     }
+    syncDirPickerSelected();
   }
 
   function renderDirTreeDOM() {
     renderDirToolbar();
     const box = $("#dir-tree");
     if (!box) return;
-    const selKey = treeNormKey(cwdInput.value);
+    const selKey = treeNormKey(dirPickerPath);
 
     const renderBranch = (nodePath, label, isRoot = false, depth = 0) => {
       if (depth > 18) return "";
@@ -1271,7 +1321,7 @@
           <button type="button" class="dt-chev ${chevCls}" data-dt-toggle="${esc(cached?.canonical || nodePath)}" tabindex="-1" aria-label="展开或收起">${CHEV_RIGHT_ICO}</button>
           <span class="dt-ico">${expanded || selected ? GLYPHS.folderOpen : GLYPHS.folder}</span>
           <span class="dt-label">${esc(label)}</span>
-          ${selected ? '<span class="dt-badge">当前目录</span>' : ""}
+          ${selected ? '<span class="dt-badge">当前</span>' : ""}
         </div>
         ${kidsHTML}
       </li>`;
@@ -1286,6 +1336,7 @@
     const raw = (targetPath || "~").trim() || "~";
     const prelim = inferRootAndChain(raw);
     treeRoot = prelim.root;
+    dirPickerPath = raw;
     for (const step of prelim.chain) treeExpanded.add(treeNormKey(step));
     const rootKey = pickMachine + "::" + treeNormKey("~");
     const rawKey = pickMachine + "::" + treeNormKey(raw);
@@ -1301,8 +1352,7 @@
       treeLoading.delete(treeNormKey(prelim.root));
       if (seq !== treeReqSeq) return;
       const disp = node.display && node.display.startsWith("~") ? node.display : node.path;
-      cwdInput.value = disp;
-      suggestProjectNameFromCwd(disp);
+      dirPickerPath = disp;
       const { root, chain } = inferRootAndChain(disp);
       treeRoot = root;
       const uncachedSteps = [];
@@ -1325,42 +1375,53 @@
       treeLoading.delete(treeNormKey(prelim.root));
       if (seq !== treeReqSeq) return;
       renderDirTreeDOM();
-      $("#launch-error").textContent = "读取目录失败：" + err.message;
+      $("#dir-picker-error").textContent = "读取目录失败：" + err.message;
     }
   }
 
   function renderRecentDirs() {
     const recent = store.get(recentKey(), []);
-    const chips = recent.slice(0, 5).map((d) => ({ label: d, path: d }));
+    const chips = (Array.isArray(recent) ? recent : []).filter(Boolean).slice(0, 3).map((d) => ({
+      label: tilde(d, selectedMachineHome()) || d,
+      path: d,
+    }));
     const recEl = $("#recent");
     if (!recEl) return;
     recEl.hidden = chips.length === 0;
     recEl.innerHTML = chips.length
-      ? `<span class="dr-lab">常用：</span>` + chips.map((c) => `<button type="button" data-d="${esc(c.path)}">${esc(c.label)}</button>`).join("")
+      ? chips.map((c) => `<button type="button" class="launch-rec-chip" data-d="${esc(c.path)}" title="${esc(c.path)}">${esc(c.label)}</button>`).join("")
       : "";
   }
 
-  function resetDir(initialPath) {
+  function openDirPickerDialog(initialPath) {
+    if (!dirPickerDlg) return;
     treeMeta = treeMetaByMachine.get(pickMachine) || { home: "", sep: "/", drives: [] };
     treeExpanded.clear();
-    const recent = store.get(recentKey(), []);
-    const start = initialPath || recent[0] || "~";
-    cwdInput.value = start;
-    renderRecentDirs();
-    navigateTreeTo(start);
+    $("#dir-mkdir-row").hidden = true;
+    $("#dir-picker-error").textContent = "";
+    const mp = $("#dp-machine-pill");
+    if (mp) {
+      const multi = runnableMachines(pickMachine).length > 1;
+      mp.hidden = !multi;
+      if (multi) mp.textContent = machineName(pickMachine);
+    }
+    dirPickerPath = String(initialPath || cwdInput.value || "~").trim() || "~";
+    syncDirPickerSelected();
+    if (!dirPickerDlg.open) dirPickerDlg.showModal();
+    navigateTreeTo(dirPickerPath);
   }
 
   $("#dir-roots")?.addEventListener("click", (e) => {
     const b = e.target.closest("[data-root]");
     if (!b) return;
-    $("#launch-error").textContent = "";
+    $("#dir-picker-error").textContent = "";
     treeRoot = b.dataset.root;
     navigateTreeTo(b.dataset.root);
   });
   $("#dir-crumbs")?.addEventListener("click", (e) => {
     const b = e.target.closest("[data-crumb]");
     if (!b) return;
-    $("#launch-error").textContent = "";
+    $("#dir-picker-error").textContent = "";
     navigateTreeTo(b.dataset.crumb);
   });
   $("#dir-tree")?.addEventListener("click", async (e) => {
@@ -1386,10 +1447,9 @@
     }
     const row = e.target.closest("[data-dt-path]");
     if (!row) return;
-    $("#launch-error").textContent = "";
+    $("#dir-picker-error").textContent = "";
     const p = row.dataset.dtPath, nk = treeNormKey(p);
-    cwdInput.value = p;
-    suggestProjectNameFromCwd(p);
+    dirPickerPath = p;
     if (!treeExpanded.has(nk)) {
       treeExpanded.add(nk);
       if (!treeCache.has(pickMachine + "::" + nk)) {
@@ -1403,12 +1463,12 @@
   });
 
   $("#dir-up")?.addEventListener("click", () => {
-    $("#launch-error").textContent = "";
-    const curNk = treeNormKey(cwdInput.value);
+    $("#dir-picker-error").textContent = "";
+    const curNk = treeNormKey(dirPickerPath);
     const cached = treeCache.get(pickMachine + "::" + curNk);
     let up = cached?.parent || "";
     if (!up || up === "/") {
-      const v = cwdInput.value.replace(/[\\/]+$/, "");
+      const v = dirPickerPath.replace(/[\\/]+$/, "");
       if (/^[A-Za-z]:$/.test(v)) {
         if (treeMeta.drives?.length > 1) return;
         up = v + "\\";
@@ -1421,23 +1481,6 @@
     navigateTreeTo(up);
   });
 
-  $("#dir-edit-btn")?.addEventListener("click", () => {
-    const row = $("#dir-path-row");
-    row.hidden = !row.hidden;
-    if (!row.hidden) { cwdInput.focus(); cwdInput.select(); }
-  });
-  $("#dir-go-btn")?.addEventListener("click", () => {
-    $("#launch-error").textContent = "";
-    navigateTreeTo(cwdInput.value);
-  });
-  cwdInput?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      $("#launch-error").textContent = "";
-      navigateTreeTo(cwdInput.value);
-    }
-  });
-
   $("#dir-mkdir-btn")?.addEventListener("click", () => {
     const row = $("#dir-mkdir-row"), inp = $("#dir-mkdir-input");
     row.hidden = !row.hidden;
@@ -1447,8 +1490,8 @@
   async function submitMkdir() {
     const inp = $("#dir-mkdir-input"), name = inp.value.trim();
     if (!name) return;
-    $("#launch-error").textContent = "";
-    const parent = cwdInput.value.trim() || "~";
+    $("#dir-picker-error").textContent = "";
+    const parent = dirPickerPath.trim() || "~";
     try {
       const r = await api("/api/dirs" + (pickMachine ? "?machine=" + encodeURIComponent(pickMachine) : ""), { body: { parent, name } });
       $("#dir-mkdir-row").hidden = true;
@@ -1457,12 +1500,62 @@
       const nextP = r.display && r.display.startsWith("~") ? r.display : r.path;
       await navigateTreeTo(nextP);
       toast(`已创建文件夹「${name}」`);
-    } catch (err) { $("#launch-error").textContent = err.message; }
+    } catch (err) { $("#dir-picker-error").textContent = err.message; }
   }
   $("#dir-mkdir-ok")?.addEventListener("click", submitMkdir);
   $("#dir-mkdir-input")?.addEventListener("keydown", (e) => {
     if (e.key === "Enter") { e.preventDefault(); submitMkdir(); }
   });
+
+  $("#dir-picker-confirm")?.addEventListener("click", () => {
+    applySelectedDir(dirPickerPath);
+    dirPickerDlg?.close();
+  });
+  $("#dir-picker-close")?.addEventListener("click", () => dirPickerDlg?.close());
+  $("#dir-picker-cancel")?.addEventListener("click", () => dirPickerDlg?.close());
+  dirPickerDlg?.addEventListener("click", (e) => {
+    if (e.target === dirPickerDlg) dirPickerDlg.close();
+  });
+
+  dirBrowseBtn?.addEventListener("click", () => openDirPickerDialog(cwdInput.value));
+  dirPickBtn?.addEventListener("click", async () => {
+    if (dirPickBusy) return;
+    if (!canPickLocalDir(pickMachine)) {
+      openDirPickerDialog(cwdInput.value);
+      return;
+    }
+    dirPickBusy = true;
+    const labelSpan = dirPickBtn.querySelector?.("span");
+    const prevLabel = labelSpan ? labelSpan.textContent : "";
+    dirPickBtn.disabled = true;
+    dirPickBtn.classList?.add("busy");
+    if (labelSpan) labelSpan.textContent = "选择中…";
+    try {
+      const res = await pickLocalDir(cwdInput.value);
+      if (!res.cancelled && res.path) {
+        applySelectedDir(res.path);
+      }
+    } catch (err) {
+      if (err?.status === 409 || err?.status === 401) {
+        toast(err.message || "打开系统目录选择框失败", "attn");
+      } else {
+        toast("系统目录框暂不可用，已切换为站内浏览");
+        openDirPickerDialog(cwdInput.value);
+      }
+    } finally {
+      dirPickBusy = false;
+      dirPickBtn.disabled = false;
+      dirPickBtn.classList?.remove("busy");
+      if (labelSpan) labelSpan.textContent = prevLabel || "选择目录";
+    }
+  });
+
+  const onCwdTyped = () => {
+    $("#launch-error").textContent = "";
+    suggestProjectNameFromCwd(cwdInput.value);
+  };
+  cwdInput?.addEventListener("input", onCwdTyped);
+  cwdInput?.addEventListener("change", onCwdTyped);
 
   $("#l-machines").addEventListener("click", (e) => {
     const b = e.target.closest("[data-m]");
@@ -1471,7 +1564,12 @@
     pickMachine = b.dataset.m;
     store.set("machine", pickMachine);
     renderMachinePick(true);
-    resetDir();
+    if (!editingProj) {
+      cwdInput.value = "~";
+      if (!projNameTouched) projNameInput.value = DEFAULT_PROJECT_NAME;
+    }
+    renderRecentDirs();
+    syncDirPickerMode();
     fillLaunchModels();
   });
 
@@ -1484,8 +1582,6 @@
     pickMachine = editingProj ? (editingProj.machine || "") : defaultM;
     $("#launch-title").textContent = editingProj ? "编辑项目设置" : "新建项目";
     $("#launch-go").textContent = editingProj ? "保存修改" : "创建项目";
-    $("#dir-path-row").hidden = true;
-    $("#dir-mkdir-row").hidden = true;
     renderMachinePick(true);
 
     const wantKind = editingProj?.kind || store.get("kind", "codex");
@@ -1495,8 +1591,16 @@
     markKinds(true);
 
     fillLaunchModels(editingProj?.model, editingProj?.effort);
-    projNameInput.value = editingProj?.name || "";
-    resetDir(editingProj?.cwd || "");
+    if (editingProj) {
+      projNameInput.value = editingProj.name || DEFAULT_PROJECT_NAME;
+      cwdInput.value = editingProj.cwd || "~";
+    } else {
+      projNameInput.value = DEFAULT_PROJECT_NAME;
+      cwdInput.value = "~";
+      if (!localHostProbed) probeLocalHost();
+    }
+    renderRecentDirs();
+    syncDirPickerMode();
     sheet.showModal();
   }
 
@@ -1505,7 +1609,7 @@
   projNameInput?.addEventListener("input", () => { projNameTouched = true; });
   $("#recent").addEventListener("click", (e) => {
     const d = e.target.closest("button")?.dataset.d;
-    if (d) { $("#launch-error").textContent = ""; navigateTreeTo(d); }
+    if (d) applySelectedDir(d);
   });
 
   $("#launch-form").addEventListener("submit", async (e) => {
@@ -1525,7 +1629,7 @@
       if (seq !== launchSeq || !sheet.open) return;
       const { model, effort } = modelChoice(info, $("#l-model").value, $("#l-effort").value);
       const projBody = {
-        name: projNameInput.value.trim(),
+        name: projNameInput.value.trim() || DEFAULT_PROJECT_NAME,
         machine: pickMachine,
         cwd,
         kind,

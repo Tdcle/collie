@@ -499,8 +499,6 @@
       <button class="icon-btn" value="cancel" formnovalidate title="关闭"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
     </header>
     <div class="sheet-body">
-      <p class="sheet-note muted">选择电脑、默认 Agent 和项目目录，已有会话将按项目归组。</p>
-
       <div class="field" id="l-machine-field" hidden>
         <label id="l-machine-label">目标电脑</label>
         <div class="machine-pick" id="l-machines"></div>
@@ -517,45 +515,28 @@
       </div>
 
       <div class="field" id="l-model-field">
-        <label for="l-model" id="l-model-label">模型与思考强度 <span class="muted">可选</span></label>
-        <div class="model-row"><select id="l-model"></select><select id="l-effort"></select></div>
+        <label for="l-model" id="l-model-label">模型与思考强度</label>
+        <div class="model-row" id="l-model-row"><select id="l-model"></select><select id="l-effort"></select></div>
       </div>
 
       <div class="field" id="l-dir-field">
-        <div class="dir-head-row">
+        <div class="dir-label-row">
           <label for="l-cwd" id="l-dir-label">项目目录</label>
-          <div class="dir-roots" id="dir-roots"></div>
+          <button type="button" class="dir-alt-link" id="dir-browse-btn" hidden title="使用站内目录树浏览文件夹">站内浏览</button>
         </div>
-        <div class="dtree-box">
-          <div class="dtree-bar">
-            <button type="button" class="dtree-tool" id="dir-up" title="返回上一级目录">
-              <svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg><span>上一级</span>
-            </button>
-            <div class="dtree-crumbs" id="dir-crumbs"></div>
-            <button type="button" class="dtree-tool" id="dir-edit-btn" title="手动输入或粘贴路径">
-              <svg viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
-            </button>
-            <button type="button" class="dtree-tool" id="dir-mkdir-btn" title="在当前选中目录下新建文件夹">
-              <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span>新建文件夹</span>
-            </button>
-          </div>
-          <div class="dtree-path-row" id="dir-path-row" hidden>
-            <input id="l-cwd" class="mono" value="~" placeholder="输入或粘贴路径，例如 ~/code 或 D:\Projects" autocomplete="off" autocapitalize="off" spellcheck="false">
-            <button type="button" class="btn small" id="dir-go-btn">定位</button>
-          </div>
-          <div class="dtree-mkdir-row" id="dir-mkdir-row" hidden>
-            <input id="dir-mkdir-input" type="text" placeholder="新文件夹名称…" autocomplete="off" spellcheck="false">
-            <button type="button" class="btn small primary" id="dir-mkdir-ok">创建</button>
-            <button type="button" class="btn small ghost" id="dir-mkdir-cancel">取消</button>
-          </div>
-          <div class="recent dtree-recent" id="recent" hidden></div>
-          <div class="dtree-scroll" id="dir-tree" role="tree" aria-label="目录树"></div>
+        <div class="dir-input-row">
+          <input id="l-cwd" class="mono" value="~" placeholder="例如 ~/code 或 D:\Projects" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <button type="button" class="btn dir-pick-btn" id="dir-pick-btn" title="选择项目目录">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6.5A2 2 0 0 1 5 4.5h4.2a2 2 0 0 1 1.56.75l1.18 1.5H19a2 2 0 0 1 2 2v8.75a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+            <span>选择目录</span>
+          </button>
         </div>
+        <div class="launch-recent" id="recent" hidden></div>
       </div>
 
       <div class="field">
         <label for="l-proj-name">项目名称</label>
-        <input id="l-proj-name" maxlength="60" placeholder="自动使用目录名，也可自定义名称" autocomplete="off">
+        <input id="l-proj-name" maxlength="60" placeholder="默认「新项目」，选定子目录时自动同步目录名" autocomplete="off">
       </div>
 
       <p class="form-error" id="launch-error"></p>
@@ -565,6 +546,47 @@
       <button class="btn primary" id="launch-go" value="go">创建项目</button>
     </footer>
   </form>
+</dialog>
+
+<!-- Secondary directory chooser dialog -->
+<dialog class="sheet dir-picker-sheet" id="dir-picker-dlg" aria-labelledby="dir-picker-title">
+  <div class="dp-wrap">
+    <header class="sheet-head dp-head">
+      <div class="dp-head-main">
+        <h3 id="dir-picker-title">选择目录</h3>
+        <span class="dp-machine-pill" id="dp-machine-pill" hidden></span>
+      </div>
+      <button type="button" class="icon-btn" id="dir-picker-close" title="关闭" aria-label="关闭"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    </header>
+    <div class="dp-roots-bar">
+      <div class="dir-roots" id="dir-roots"></div>
+      <div class="dp-tools">
+        <button type="button" class="dtree-tool" id="dir-up" title="返回上一级目录">
+          <svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg><span>上一级</span>
+        </button>
+        <button type="button" class="dtree-tool" id="dir-mkdir-btn" title="在当前选中目录下新建文件夹">
+          <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span>新建文件夹</span>
+        </button>
+      </div>
+    </div>
+    <div class="dp-crumbs-bar">
+      <div class="dtree-crumbs" id="dir-crumbs"></div>
+    </div>
+    <div class="dtree-mkdir-row" id="dir-mkdir-row" hidden>
+      <input id="dir-mkdir-input" type="text" placeholder="新文件夹名称…" autocomplete="off" spellcheck="false">
+      <button type="button" class="btn small primary" id="dir-mkdir-ok">创建</button>
+      <button type="button" class="btn small ghost" id="dir-mkdir-cancel">取消</button>
+    </div>
+    <div class="dtree-scroll dp-tree" id="dir-tree" role="tree" aria-label="目录树"></div>
+    <p class="form-error dp-error" id="dir-picker-error"></p>
+    <footer class="sheet-foot dp-foot">
+      <span class="dp-selected mono" id="dp-selected">~</span>
+      <div class="dp-foot-acts">
+        <button type="button" class="btn" id="dir-picker-cancel">取消</button>
+        <button type="button" class="btn primary" id="dir-picker-confirm">选择此目录</button>
+      </div>
+    </footer>
+  </div>
 </dialog>
 
 <!-- ───────────── command palette (⌘K / Ctrl+K) ───────────── -->

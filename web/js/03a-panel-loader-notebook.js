@@ -296,7 +296,7 @@
     memCreatingNote = false;
     memCreatingSkill = false;
     memArchiveGroupsOpen = { dreams: false, done: false, docs: false };
-    const panelEl = $("#panel");
+    const panelEl = $("#v-panel");
     if (panelEl) panelEl.dataset.panelView = which;
     const body = $("#panel-body");
     body.innerHTML = readStateHTML("loading");

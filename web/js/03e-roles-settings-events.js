@@ -299,6 +299,8 @@
   }
   function roleProfilesInnerHTML() {
     const roleIco = '<svg viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="9" cy="10.5" r="2"/><path d="M6.2 15.8c.7-1.4 1.7-2.1 2.8-2.1s2.1.7 2.8 2.1M14 9.5h3.5M14 13h3.5"/></svg>';
+    const editIco = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+    const delIco = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M8 6V4.5A1.5 1.5 0 0 1 9.5 3h5A1.5 1.5 0 0 1 16 4.5V6M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6M10 11v6M14 11v6"/></svg>';
     const listHTML = roleProfiles.length
       ? `<div class="role-list">${roleProfiles.map((r, i) => {
           const isEditing = roleEditor && roleEditor.mode === "edit" && roleEditor.index === i;
@@ -309,27 +311,23 @@
             r.effort ? `思考 ${EFFORT_LABEL[r.effort] || r.effort}` : "默认思考",
           ];
           return `<div class="role-card${isEditing ? " is-editing" : ""}" data-role-card="${i}">
-            <div class="role-main">
-              <div class="role-top">
-                <b class="role-name">${esc(r.name)}</b>
-                <span class="role-chip">${esc(roleMachineLabel(r.machine))}</span>
-              </div>
-              <div class="role-specs">${specParts.map((p, idx) => `<span class="role-spec${idx === 1 && r.model ? " mono" : ""}">${esc(p)}</span>`).join('<span class="role-sep" aria-hidden="true">·</span>')}</div>
-              ${r.note ? `<p class="role-note">${esc(r.note)}</p>` : ""}
+            <div class="role-line">
+              <b class="role-name">${esc(r.name)}</b>
+              <span class="role-chip">${esc(roleMachineLabel(r.machine))}</span>
+              <div class="role-specs mono">${specParts.map((p) => `<span class="role-spec">${esc(p)}</span>`).join('<span class="role-sep" aria-hidden="true">·</span>')}</div>
+              ${r.note ? `<span class="role-note" title="${esc(r.note)}">${esc(r.note)}</span>` : ""}
             </div>
             <div class="role-acts">
-              <button type="button" class="btn small ghost" data-role-edit="${i}" ${isDel ? "disabled" : ""}>编辑</button>
-              <button type="button" class="btn small ghost role-del-btn" data-role-del="${i}" ${isDel ? "disabled" : ""}>${isDel ? "删除中…" : "删除"}</button>
+              <button type="button" class="icon-btn role-ico-btn" data-role-edit="${i}" aria-label="编辑身份卡" title="编辑身份卡" ${isDel ? "disabled" : ""}>${editIco}</button>
+              <button type="button" class="icon-btn role-ico-btn role-del-btn" data-role-del="${i}" aria-label="${isDel ? "删除中…" : "删除身份卡"}" title="${isDel ? "删除中…" : "删除身份卡"}" ${isDel ? "disabled" : ""}>${delIco}</button>
             </div>
           </div>`;
         }).join("")}</div>`
       : (!roleEditor ? `<div class="role-empty">暂无身份卡，新增后可按用途固定引擎、模型与思考强度</div>` : "");
-    return `<header class="role-sec-head">
-        <span class="set-ico">${roleIco}</span>
-        <div class="set-head-txt">
-          <h4>身份卡</h4>
-          <p>按用途固定机器、引擎、模型与思考强度，派活时可直接按角色选用。</p>
-        </div>
+    return `<header class="set-card-head role-sec-head">
+        <span class="set-h-ico">${roleIco}</span>
+        <h4>身份卡</h4>
+        <span class="set-instant-badge">即时保存</span>
         <button type="button" class="btn small" id="role-add-btn" data-role-add>新增身份卡</button>
       </header>
       ${roleEditor ? roleProfileEditorHTML(roleEditor) : ""}
@@ -394,12 +392,45 @@
       syncPick(modelSel);
     };
   }
+  function settingsFormSnapshot(form) {
+    if (!form) return "";
+    const val = (el) => (el?.type === "checkbox" ? (el.checked ? "1" : "0") : String(el?.value ?? ""));
+    return JSON.stringify([
+      val(form.router_machine),
+      val(form.router_kind),
+      val(form.router_model),
+      val(form.router_effort),
+      val(form.router_args),
+      val(form.worker_machine),
+      val(form.worker_kind),
+      val(form.worker_model),
+      val(form.worker_effort),
+      val(form.worker_cwd),
+      val(form.rotate_pct),
+      val(form.dream_at),
+      val(form.notify_lark),
+      val(form.notify_level),
+      val(form.notify_webhook).trim(),
+    ]);
+  }
+  function syncSettingsDirty(form = $("#settings-form")) {
+    const bar = $("#settings-actions"), btn = $("#settings-save-btn"), hint = $("#settings-dirty-hint");
+    if (!form) return false;
+    const dirty = typeof form._cleanSnap === "string" && settingsFormSnapshot(form) !== form._cleanSnap;
+    bar?.classList?.toggle("is-dirty", dirty);
+    btn?.classList?.toggle("is-dirty", dirty);
+    if (hint) hint.textContent = dirty ? "有未保存的更改" : "已是最新";
+    return dirty;
+  }
   function bindSettings(form) {
     if (!form || form._bound) return;
     form._bound = true;
+    form._userEdited = false;
+    form._cleanSnap = settingsFormSnapshot(form);
+    const pendingModels = [];
     for (const who of ["router", "worker"]) {
-      fillModels(form, who);
-      form[who + "_kind"].addEventListener("change", () => {
+      pendingModels.push(fillModels(form, who));
+      form[who + "_kind"]?.addEventListener("change", () => {
         const m = form[who + "_machine"] ? form[who + "_machine"].value : "";
         const mem = getSavedModel(form[who + "_kind"].value, m);
         form[who + "_model"].dataset.value = mem?.model || "";
@@ -407,8 +438,19 @@
         fillModels(form, who);
       });
     }
+    Promise.all(pendingModels).finally(() => {
+      if (!form._userEdited) form._cleanSnap = settingsFormSnapshot(form);
+      syncSettingsDirty(form);
+    });
     form.router_machine?.addEventListener("change", () => fillModels(form, "router"));
     form.worker_machine?.addEventListener("change", () => fillModels(form, "worker"));
+    const onDirty = () => {
+      form._userEdited = true;
+      syncSettingsDirty(form);
+    };
+    form.addEventListener("input", onDirty);
+    form.addEventListener("change", onDirty);
+    syncSettingsDirty(form);
   }
 
   function settingsHTML(r) {
@@ -424,74 +466,97 @@
     const showRM = rMachines.length > 1 || (state.machines || []).some((m) => !m.local);
     const showWM = wMachines.length > 1 || (state.machines || []).some((m) => !m.local);
     const defWorkerM = s.worker_machine || preferredWorkMachine("");
+    const cpuIco = '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/></svg>';
+    const bellIco = '<svg viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>';
+    const hasArgs = Boolean((s.router_args || []).length);
     setTimeout(() => bindSettings($("#settings-form")));
     return `<div class="settings-stack">
       <section class="card set-sec role-sec" id="role-profiles-sec">
         ${roleProfilesInnerHTML()}
       </section>
       <form class="settings" id="settings-form">
-      <section class="card set-sec">
-        <header>
-          <span class="set-ico"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/></svg></span>
-          <div class="set-head-txt"><h4>Collie 协调大脑</h4><p>负责与你对话、理解意图、跨机拆解任务与汇总回报。手册与记忆保存在 <code>${esc(tilde(r.router_dir))}</code>，运行在其他电脑上时自动双向同步。</p></div>
+      <section class="card set-sec set-dispatch-sec">
+        <header class="set-card-head">
+          <span class="set-h-ico">${cpuIco}</span>
+          <h4>核心调度</h4>
+          ${r.router_dir ? `<span class="set-meta-pill mono" title="手册与记忆目录">${esc(tilde(r.router_dir))}</span>` : ""}
         </header>
-        <div class="set-grid ${showRM ? "" : "three"}">
-          ${showRM ? `<label>运行电脑<select name="router_machine" data-title="Collie 自己运行在哪台电脑"><option value="" data-sub="主脑机器和模型仅由你手动切换" ${!(s.router_machine || "") ? "selected" : ""}>Hub（本机）</option>${rMachines.map((m) => `<option value="${esc(m.id)}" data-os="${osKey(m.os)}" ${m.id === (s.router_machine || "") ? "selected" : ""}>${esc(m.name)}${m.local ? "（hub）" : m.online ? "" : "（离线）"}</option>`).join("")}</select></label>` : ""}
-          <label>Agent<select name="router_kind" data-title="Collie 自己用的 agent">${engineOptions(s.router_kind)}</select></label>
-          ${modelPick("router", s.router_model, s.router_effort)}
+        <div class="set-subsec">
+          <div class="set-subhead">
+            <span class="set-sub-title">Collie 协调大脑</span>
+            <span class="set-sub-note">对话拆解与跨机汇总</span>
+          </div>
+          <div class="set-grid-4${showRM ? "" : " cols-3"}">
+            ${showRM ? `<label>电脑<select name="router_machine" data-title="Collie 自己运行在哪台电脑"><option value="" data-sub="主脑机器和模型仅由你手动切换" ${!(s.router_machine || "") ? "selected" : ""}>Hub（本机）</option>${rMachines.map((m) => `<option value="${esc(m.id)}" data-os="${osKey(m.os)}" ${m.id === (s.router_machine || "") ? "selected" : ""}>${esc(m.name)}${m.local ? "（hub）" : m.online ? "" : "（离线）"}</option>`).join("")}</select></label>` : ""}
+            <label>Agent<select name="router_kind" data-title="Collie 自己用的 agent">${engineOptions(s.router_kind)}</select></label>
+            ${modelPick("router", s.router_model, s.router_effort)}
+          </div>
         </div>
-        <details class="set-adv" ${(s.router_args || []).length ? "open" : ""}><summary>更多启动参数</summary>
-          <label><input name="router_args" class="mono" value="${esc((s.router_args || []).join(" "))}" placeholder="例如 --permission-mode plan"><small>原样附加在启动命令末尾，一般无需填写</small></label>
-        </details>
-      </section>
-
-      <section class="card set-sec">
-        <header>
-          <span class="set-ico"><svg viewBox="0 0 24 24"><path d="M5 12h13M13 7l5 5-5 5"/><rect x="3" y="4" width="4" height="16" rx="1.5"/></svg></span>
-          <div class="set-head-txt"><h4>默认派活偏好（兜底默认）</h4><p>当对话未提及特定电脑上的项目、且输入框处于「自动派活」时优先使用的默认电脑与 Agent；若默认电脑离线会自动切至其他在线电脑。</p></div>
-        </header>
-        <div class="set-grid three">
-          <label>Agent<select name="worker_kind" data-title="派活默认用">${engineOptions(s.worker_kind)}</select></label>
-          ${modelPick("worker", s.worker_model, s.worker_effort)}
+        <div class="set-subsec">
+          <div class="set-subhead">
+            <span class="set-sub-title">默认派活偏好</span>
+            <span class="set-sub-note">自动派活兜底默认</span>
+          </div>
+          <div class="set-grid-4${showWM ? "" : " cols-3"}">
+            ${showWM ? `<label>电脑<select name="worker_machine" data-title="派活默认在哪台电脑">${wMachines.map((m) => `<option value="${esc(m.id)}" data-os="${osKey(m.os)}" ${m.id === defWorkerM ? "selected" : ""}>${esc(m.name)}${m.local ? "（hub）" : m.online ? "" : "（离线）"}</option>`).join("")}</select></label>` : ""}
+            <label>Agent<select name="worker_kind" data-title="派活默认用">${engineOptions(s.worker_kind)}</select></label>
+            ${modelPick("worker", s.worker_model, s.worker_effort)}
+          </div>
         </div>
-        <div class="set-grid three">
-          ${showWM ? `<label>执行电脑<select name="worker_machine" data-title="派活默认在哪台电脑">${wMachines.map((m) => `<option value="${esc(m.id)}" data-os="${osKey(m.os)}" ${m.id === defWorkerM ? "selected" : ""}>${esc(m.name)}${m.local ? "（hub）" : m.online ? "" : "（离线）"}</option>`).join("")}</select></label>` : ""}
-          <label class="${showWM ? "span2" : "span3"}">默认工作目录<input name="worker_cwd" class="mono" value="${esc(tilde(s.worker_cwd))}"></label>
-        </div>
-      </section>
-
-      <section class="card set-sec">
-        <header>
-          <span class="set-ico"><svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg></span>
-          <div class="set-head-txt"><h4>记忆轮转与夜间整理</h4><p>对话上下文较长时自动平滑交接至新会话，核心进展写入 <code>memory/</code> 继承；每晚自动回顾对话、去重压缩记忆。</p></div>
-        </header>
-        <div class="set-grid">
-          <label>上下文达到多少时平滑换新会话<select name="rotate_pct" data-title="上下文达到多少时换新会话">${[50, 60, 70, 80, -1].map((p) => `<option value="${p}" ${(s.rotate_pct || 60) === p ? "selected" : ""}>${p < 0 ? "从不自动轮转" : p + "%"}</option>`).join("")}</select><small>按当前 Agent 模型的上下文窗口容量计算</small></label>
-          <label>每晚自动整理记忆时间<select name="dream_at" data-title="每晚整理记忆时间">${["02:00", "04:00", "06:00", "off"].map((t) => `<option value="${t}" ${(s.dream_at || "04:00") === t ? "selected" : ""}>${t === "off" ? "关闭自动整理" : "每天 " + t}</option>`).join("")}</select><small>当天无新对话时自动跳过，不消耗额外 Token</small></label>
-        </div>
-      </section>
-
-      <section class="card set-sec">
-        <header>
-          <span class="set-ico"><svg viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg></span>
-          <div class="set-head-txt"><h4>外部消息通知</h4><p>当你离开网页时，自动通过飞书推送 Collie 总控汇报以及各项目独立会话的任务完成、待确认与异常提醒。</p></div>
-        </header>
-        <div class="set-grid">
-          <label class="check span3"><input type="checkbox" name="notify_lark" ${s.notify_lark ? "checked" : ""}> 使用 Hub 上的 lark-cli 发送飞书私聊提醒<small id="lark-who" class="muted">· 正在检测 Hub 上的 lark-cli 状态…</small></label>
-          <label>群机器人 Webhook<input name="notify_webhook" value="${esc(s.notify_webhook || "")}" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/…"><small>支持飞书 / Lark 群自定义机器人（发送带直达按钮的交互卡片）或 Slack Webhook</small></label>
-          <label>推送触发时机<select name="notify_level" data-title="推送触发时机"><option value="normal" ${(s.notify_level === "normal" || (!s.notify_webhook && !s.notify_lark)) ? "selected" : ""} data-sub="任务跑完、需要确认或报错时均推送飞书卡片">包含任务完成与需介入提醒</option><option value="quiet" ${(s.notify_level === "quiet" && (s.notify_webhook || s.notify_lark)) ? "selected" : ""} data-sub="平时静默，仅在任务阻塞待确认或报错时推送">仅在需要你介入时</option></select><small>当前浏览器前台打开 Collie 页面时自动静音免打扰</small></label>
-        </div>
-        <div class="notify-test-bar">
-          <button type="button" class="btn small" data-act="test-notify">发送测试通知</button>
-          <span class="muted" id="notify-test-msg">填好飞书群机器人 Webhook 后可直接点击测试（成功将自动保存通知配置）</span>
+        <div class="set-dispatch-extra">
+          <div class="set-kv-row is-compact">
+            <div class="set-kv-k"><span>默认工作目录</span></div>
+            <div class="set-kv-v is-wide"><input name="worker_cwd" class="mono" value="${esc(tilde(s.worker_cwd))}"></div>
+          </div>
+          <details class="set-adv"${hasArgs ? " open" : ""}><summary>更多启动参数</summary>
+            <label><input name="router_args" class="mono" value="${esc((s.router_args || []).join(" "))}" placeholder="例如 --permission-mode plan"><small>原样附加在启动命令末尾，一般无需填写</small></label>
+          </details>
         </div>
       </section>
 
-      <div class="set-actions">
+      <section class="card set-sec set-policy-sec">
+        <header class="set-card-head">
+          <span class="set-h-ico">${bellIco}</span>
+          <h4>策略与通知</h4>
+        </header>
+        <div class="set-kv-group">
+          <div class="set-subhead"><span class="set-sub-title">记忆轮转与夜间整理</span></div>
+          <div class="set-kv-row">
+            <div class="set-kv-k"><span>上下文自动轮转阈值</span><small>按当前模型上下文窗口容量计算</small></div>
+            <div class="set-kv-v"><select name="rotate_pct" data-title="上下文达到多少时换新会话">${[50, 60, 70, 80, -1].map((p) => `<option value="${p}" ${(s.rotate_pct || 60) === p ? "selected" : ""}>${p < 0 ? "从不自动轮转" : p + "%"}</option>`).join("")}</select></div>
+          </div>
+          <div class="set-kv-row">
+            <div class="set-kv-k"><span>每晚自动整理记忆</span><small>当天无新对话时自动跳过</small></div>
+            <div class="set-kv-v"><select name="dream_at" data-title="每晚整理记忆时间">${["02:00", "04:00", "06:00", "off"].map((t) => `<option value="${t}" ${(s.dream_at || "04:00") === t ? "selected" : ""}>${t === "off" ? "关闭自动整理" : "每天 " + t}</option>`).join("")}</select></div>
+          </div>
+        </div>
+        <div class="set-kv-group">
+          <div class="set-subhead"><span class="set-sub-title">外部消息通知</span></div>
+          <div class="set-kv-row is-switch">
+            <div class="set-kv-k"><span>Hub lark-cli 飞书私聊</span><small id="lark-who" class="muted">正在检测 Hub 上的 lark-cli 状态…</small></div>
+            <div class="set-kv-v is-auto">
+              <label class="set-switch-wrap" aria-label="启用 Hub lark-cli 飞书私聊"><input type="checkbox" name="notify_lark" ${s.notify_lark ? "checked" : ""}><span class="switch-track"></span></label>
+            </div>
+          </div>
+          <div class="set-kv-row">
+            <div class="set-kv-k"><span>推送触发时机</span><small>前台打开页面时自动静音</small></div>
+            <div class="set-kv-v"><select name="notify_level" data-title="推送触发时机"><option value="normal" ${(s.notify_level === "normal" || (!s.notify_webhook && !s.notify_lark)) ? "selected" : ""} data-sub="任务跑完、需要确认或报错时均推送飞书卡片">包含任务完成与需介入提醒</option><option value="quiet" ${(s.notify_level === "quiet" && (s.notify_webhook || s.notify_lark)) ? "selected" : ""} data-sub="平时静默，仅在任务阻塞待确认或报错时推送">仅在需要你介入时</option></select></div>
+          </div>
+          <div class="set-kv-row is-webhook">
+            <div class="set-kv-k"><span>群机器人 Webhook</span><small id="notify-test-msg" class="muted">飞书 / Slack Webhook，测试成功将自动保存</small></div>
+            <div class="set-kv-v is-webhook-ctl">
+              <input name="notify_webhook" value="${esc(s.notify_webhook || "")}" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/…">
+              <button type="button" class="btn small set-test-btn" data-act="test-notify">测试</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <div class="set-actions" id="settings-actions">
         <button type="button" class="btn small" data-act="router-restart">重启 Collie</button>
-        <span class="set-hint">保存后全局生效</span>
+        <span class="set-hint" id="settings-dirty-hint">已是最新</span>
         <span class="grow"></span>
-        <button class="btn primary small">保存全局设置</button>
+        <button type="submit" class="btn small set-save-btn" id="settings-save-btn">保存</button>
       </div>
     </form>
     </div>`;
@@ -636,6 +701,9 @@
         const relaunch = s.router_machine !== (cur.router_machine || "") || s.router_kind !== cur.router_kind || s.router_model !== (cur.router_model || "") || s.router_effort !== (cur.router_effort || "") || s.router_args.join(" ") !== (cur.router_args || []).join(" ");
         const shouldRestart = relaunch && !!(sup.router?.alive || sup.router?.status === "failed");
         const res = await api("/api/super/settings", { body: { settings: s, restart: shouldRestart } });
+        f._cleanSnap = settingsFormSnapshot(f);
+        f._userEdited = false;
+        syncSettingsDirty(f);
         renderTarget(true);
         toast(res.restarted ? "已保存，Collie 正在用新配置重启" : "已保存");
       }
@@ -1073,6 +1141,11 @@
         const res = await api("/api/super/notify/test", {
           body: { notify_webhook: webhook, notify_lark: useLark, notify_level: level, url: location.origin },
         });
+        if (f && typeof f._cleanSnap === "string") {
+          f._cleanSnap = settingsFormSnapshot(f);
+          f._userEdited = false;
+          syncSettingsDirty(f);
+        }
         const okMsg = res.warning ? `测试已部分送达（${res.warning}）` : "✓ 测试通知已送达飞书，通知配置已自动保存";
         if (msgEl) { msgEl.textContent = okMsg; msgEl.className = res.warning ? "attn-txt" : "ok-txt"; }
         toast(res.warning ? okMsg : "测试通知已送达飞书");

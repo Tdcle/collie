@@ -337,6 +337,12 @@
     if (!id || id.includes("!")) return false;
     return id === localHost.machine_id;
   };
+  const canPickLocalDir = (machine) => {
+    if (localHost?.can_pick_dir !== true || !localHost.machine_id) return false;
+    const id = String(machine || "");
+    if (!id || id.includes("!")) return false;
+    return id === localHost.machine_id;
+  };
   function refreshLocalButtons() {
     if (typeof document !== "undefined" && typeof document.dispatchEvent === "function" && typeof CustomEvent === "function") {
       document.dispatchEvent(new CustomEvent("collie:localhost"));
@@ -347,14 +353,14 @@
       localHostSeq++;
       localHostPromise = null;
       localHostProbed = true;
-      const had = Boolean(localHost?.can_open);
+      const had = Boolean(localHost?.can_open || localHost?.can_pick_dir);
       localHost = null;
       if (had) refreshLocalButtons();
       return Promise.resolve(false);
     }
     if (!force) {
       if (localHostPromise) return localHostPromise;
-      if (localHostProbed) return Promise.resolve(Boolean(localHost?.can_open));
+      if (localHostProbed) return Promise.resolve(Boolean(localHost?.can_open || localHost?.can_pick_dir));
     }
     const seq = ++localHostSeq;
     const prev = localHost;
@@ -368,14 +374,14 @@
           redirect: "manual",
           ...(ctrl ? { signal: ctrl.signal } : {}),
         });
-        if (seq !== localHostSeq) return Boolean(localHost?.can_open);
+        if (seq !== localHostSeq) return Boolean(localHost?.can_open || localHost?.can_pick_dir);
         if (!res.ok || res.type === "opaqueredirect") {
           localHost = null;
           return false;
         }
         const data = await res.json().catch(() => null);
-        if (seq !== localHostSeq) return Boolean(localHost?.can_open);
-        if (data && data.can_open && data.machine_id) {
+        if (seq !== localHostSeq) return Boolean(localHost?.can_open || localHost?.can_pick_dir);
+        if (data && (data.can_open || data.can_pick_dir) && data.machine_id) {
           localHost = data;
           return true;
         }
@@ -390,13 +396,30 @@
           if (localHostPromise === run) localHostPromise = null;
           localHostProbed = true;
           const changed = (prev?.machine_id || "") !== (localHost?.machine_id || "")
-            || Boolean(prev?.can_open) !== Boolean(localHost?.can_open);
+            || Boolean(prev?.can_open) !== Boolean(localHost?.can_open)
+            || Boolean(prev?.can_pick_dir) !== Boolean(localHost?.can_pick_dir);
           if (changed) refreshLocalButtons();
         }
       }
     })();
     localHostPromise = run;
     return run;
+  }
+  async function pickLocalDir(initialDir = "") {
+    const res = await fetch("/_local/pick-dir", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-Collie-Local": "1" },
+      body: JSON.stringify({ initial_dir: String(initialDir || "").trim() }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw Object.assign(new Error(data?.error || "打开系统目录选择框失败"), { status: res.status });
+    }
+    return {
+      path: typeof data?.path === "string" ? data.path.trim() : "",
+      cancelled: Boolean(data?.cancelled),
+    };
   }
   async function openLocalFile(path, action = "open", triggerBtn = null) {
     const clean = String(path || "").trim();

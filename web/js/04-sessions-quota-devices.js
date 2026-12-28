@@ -1067,40 +1067,39 @@
     const seg = (key, cur, opts) => `<div class="seg" data-pref="${key}">${opts.map(([v, label]) =>
       `<button type="button" data-v="${v}" class="${v === cur ? "on" : ""}">${label}</button>`).join("")}</div>`;
     const sw = (key, on) => `<button type="button" class="switch" role="switch" aria-checked="${on}" data-pref="${key}"></button>`;
-    const row = (title, sub, ctl) => `<div class="pref"><div class="pl"><span class="pref-title">${title}</span>${sub ? `<small>${sub}</small>` : ""}</div>${ctl}</div>`;
-    const perm = !("Notification" in window) ? "这个浏览器不支持通知（手机上通常要先添加到主屏幕）"
-      : Notification.permission === "denied" ? "浏览器已拒绝通知，需要在浏览器的网站设置里打开"
-      : "页面在后台时，agent 需要你确认或完成任务会弹通知";
+    const row = (title, sub, ctl, cls = "") => `<div class="pref${cls ? " " + cls : ""}"><div class="pl"><span class="pref-title">${title}</span>${sub ? `<small>${sub}</small>` : ""}</div>${ctl}</div>`;
+    const perm = !("Notification" in window) ? "浏览器不支持通知"
+      : Notification.permission === "denied" ? "浏览器已拒绝，请在站点设置开启"
+      : "后台时推送待确认与完成提醒";
     const mac = /Mac|iPhone|iPad/.test(navigator.platform);
+    const ico = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>';
     return `<div class="settings prefs">
-      <section class="card set-sec pref-sec">
-        <header>
-          <span class="set-ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg></span>
-          <div class="set-head-txt"><h4>外观与排版</h4><p>仅保存在当前浏览器的本地存储中，不同电脑或手机可各自保持独立阅读偏好。</p></div>
+      <section class="card set-sec prefs-card">
+        <header class="set-card-head">
+          <span class="set-h-ico">${ico}</span>
+          <h4>本机界面与通知</h4>
+          <span class="set-instant-badge">仅存本机 · 即时生效</span>
         </header>
-        <div class="pref-list">
-          ${row("外观主题", "跟随系统时，设备切换深浅色模式会自动同步", seg("theme", prefs.theme(), [["system", '<span class="theme-swatch system"></span>跟随系统'], ["light", '<span class="theme-swatch light"></span>浅色'], ["dark", '<span class="theme-swatch dark"></span>深色']]))}
-          ${row("对话文字字号", "调整聊天正文与输入框的阅读字号", seg("text", prefs.text(), [["small", "紧凑"], ["normal", "标准"], ["large", "大字号"]]))}
-          ${row("手机端整体缩放", "在手机浏览器中缩小界面元素，单屏查看更多对话与表格内容", seg("mobileScale", prefs.mobileScale(), [["100", "100%"], ["90", "90%"], ["82", "82%"], ["75", "75%"]]))}
+        <div class="pref-group">
+          <div class="pref-group-hd">外观与排版</div>
+          <div class="pref-list">
+            ${row("外观主题", "跟随系统时自动同步深浅色", seg("theme", prefs.theme(), [["system", '<span class="theme-swatch system"></span>跟随系统'], ["light", '<span class="theme-swatch light"></span>浅色'], ["dark", '<span class="theme-swatch dark"></span>深色']]))}
+            ${row("对话文字字号", "调整正文与输入框字号", seg("text", prefs.text(), [["small", "紧凑"], ["normal", "标准"], ["large", "大字号"]]))}
+            ${row("手机端缩放", "单屏显示更多对话内容", seg("mobileScale", prefs.mobileScale(), [["100", "100%"], ["90", "90%"], ["82", "82%"], ["75", "75%"]]))}
+          </div>
         </div>
-      </section>
-      <section class="card set-sec pref-sec">
-        <header>
-          <span class="set-ico"><svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2.5"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M8 15h8"/></svg></span>
-          <div class="set-head-txt"><h4>会话交互习惯</h4><p>定制消息发送按键与工具调用折叠展示方式。</p></div>
-        </header>
-        <div class="pref-list">
-          ${row("发送消息快捷键", "另一种按键组合用于换行；Shift + Enter 始终换行", seg("sendKey", prefs.sendKey(), [["enter", "Enter"], ["mod", mac ? "⌘ Enter" : "Ctrl Enter"]]))}
-          ${row("折叠连续的工具步骤", "连续工具调用超过 3 步时自动收拢，保持对话清爽", sw("fold", prefs.fold()))}
+        <div class="pref-group">
+          <div class="pref-group-hd">会话交互</div>
+          <div class="pref-list">
+            ${row("发送快捷键", "Shift + Enter 始终换行", seg("sendKey", prefs.sendKey(), [["enter", "Enter"], ["mod", mac ? "⌘ Enter" : "Ctrl Enter"]]))}
+            ${row("折叠连续工具步骤", "超过 3 步自动收拢", sw("fold", prefs.fold()), "is-switch")}
+          </div>
         </div>
-      </section>
-      <section class="card set-sec pref-sec">
-        <header>
-          <span class="set-ico"><svg viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg></span>
-          <div class="set-head-txt"><h4>本机桌面通知</h4><p>当浏览器处于后台标签页时接收待审核与结项提醒。</p></div>
-        </header>
-        <div class="pref-list">
-          ${row("浏览器通知提醒", esc(perm), sw("notify", prefs.notify() && (!("Notification" in window) || Notification.permission !== "denied")))}
+        <div class="pref-group">
+          <div class="pref-group-hd">桌面通知</div>
+          <div class="pref-list">
+            ${row("浏览器通知提醒", esc(perm), sw("notify", prefs.notify() && (!("Notification" in window) || Notification.permission !== "denied")), "is-switch")}
+          </div>
         </div>
       </section>
     </div>`;

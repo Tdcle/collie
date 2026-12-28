@@ -6915,4 +6915,396 @@ async function runFileLinksAndLightboxOpenTests() {
 
 await runFileLinksAndLightboxOpenTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open).");
+// 20. Compact New Project dialog + Win native/secondary dir picker + compact Settings workbench
+async function runCompactLauncherDirPickerAndSettingsWorkbenchTests() {
+  const idxHTML = fs.readFileSync("web/index.html", "utf8");
+  const cssAll = fs.readdirSync("web/css").filter((f) => f.endsWith(".css")).sort()
+    .map((f) => fs.readFileSync("web/css/" + f, "utf8")).join("\n");
+
+  // 20a. Static HTML & CSS contract checks for compact #launch and secondary #dir-picker-dlg
+  const launchMatch = /<dialog class="sheet launch-sheet" id="launch">([\s\S]*?)<\/dialog>/.exec(idxHTML);
+  assert(launchMatch, "Missing #launch dialog");
+  assert(!launchMatch[1].includes("sheet-note"), "#launch must remove redundant .sheet-note subtitle");
+  assert(!launchMatch[1].includes('id="dir-tree"'), "#dir-tree must move out of #launch into #dir-picker-dlg");
+  assert(launchMatch[1].includes('id="dir-pick-btn"') && launchMatch[1].includes('id="dir-browse-btn"'), "#launch must include #dir-pick-btn and fallback #dir-browse-btn");
+  assert(launchMatch[1].includes('id="l-model-row"'), "#launch must include #l-model-row grid container");
+
+  const dpMatch = /<dialog class="sheet dir-picker-sheet" id="dir-picker-dlg"[^>]*>([\s\S]*?)<\/dialog>/.exec(idxHTML);
+  assert(dpMatch, "Missing secondary #dir-picker-dlg dialog");
+  for (const id of ["dir-roots", "dir-up", "dir-mkdir-btn", "dir-crumbs", "dir-mkdir-row", "dir-tree", "dir-picker-confirm", "dir-picker-cancel", "dp-selected"]) {
+    assert(dpMatch[1].includes(`id="${id}"`), `#dir-picker-dlg must contain #${id}`);
+  }
+
+  assert.match(cssAll, /dialog\.sheet\.launch-sheet\s*\{[^}]*width:\s*min\(460px,\s*94vw\)/, ".launch-sheet must use min(460px, 94vw)");
+  assert.match(cssAll, /dialog\.sheet\.launch-sheet\s+\.sheet-head\s*\{[^}]*height:\s*44px/, ".launch-sheet header must be 44px");
+  assert.match(cssAll, /dialog\.sheet\.launch-sheet\s+\.sheet-foot\s*\{[^}]*height:\s*52px/, ".launch-sheet footer must be 52px");
+  assert.match(cssAll, /dialog\.sheet\.launch-sheet\s+\.sheet-body\s*\{[^}]*gap:\s*12px/, ".launch-sheet body field gap must be 12px");
+  assert.match(cssAll, /dialog\.sheet\.launch-sheet\s+input[^\{]*\{[^}]*height:\s*34px[^}]*font-size:\s*13px[^}]*border-radius:\s*8px/, ".launch-sheet inputs/.pick must be 34px/13px/8px");
+  assert.match(cssAll, /\.machine-pick\s+button\s*\{[^}]*height:\s*30px/, ".machine-pick buttons must be 30px pills");
+  assert.match(cssAll, /\.kind-card\s*\{[^}]*height:\s*36px/, ".kind-card must be 36px compact horizontal pill");
+  assert.match(cssAll, /dialog\.sheet\.launch-sheet\s+\.model-row\s*\{[^}]*1\.4fr\)\s+minmax\(0,\s*1fr\)/, ".launch-sheet .model-row must be 1.4fr : 1fr");
+  assert.match(cssAll, /dialog\.sheet\.dir-picker-sheet\s*\{[^}]*min\(480px,\s*94vw\)[^}]*min\(440px,/, "#dir-picker-dlg must target 480x440");
+
+  // 20b. CSS contract checks for compact Settings workbench (760px, 32px/38px, 28px seg, 34x20 switch, 4-col grid, 46px role row, sticky bar)
+  assert.match(cssAll, /#v-panel\[data-panel-view="settings"\]\s+\.auto-body\s*\{[^}]*760px/, "Settings container must narrow to 760px");
+  assert.match(cssAll, /#v-panel\[data-panel-view="settings"\]\s+input[^\{]*\{[^}]*height:\s*32px[^}]*font-size:\s*13px[^}]*border-radius:\s*8px/, "Settings desktop controls must be 32px/13px/8px");
+  assert.match(cssAll, /@media\s*\(max-width:\s*760px\)\s*\{[\s\S]*?#v-panel\[data-panel-view="settings"\]\s+input[^\{]*\{[^}]*height:\s*38px;\s*font-size:\s*16px;/, "Settings mobile controls must stay 38px/16px");
+  assert.match(cssAll, /#v-panel\[data-panel-view="settings"\]\s+\.seg\s*\{[^}]*height:\s*28px/, "Settings .seg must be 28px high");
+  assert.match(cssAll, /#v-panel\[data-panel-view="settings"\]\s+\.switch\s*\{[^}]*width:\s*34px;\s*height:\s*20px/, "Settings .switch must be 34x20");
+  assert.match(cssAll, /\.set-grid-4\s*\{[^}]*1\.1fr\)\s+minmax\(0,\s*1fr\)\s+minmax\(0,\s*1\.45fr\)\s+minmax\(0,\s*0\.9fr\)/, ".set-grid-4 must use 1.1fr 1fr 1.45fr 0.9fr");
+  assert.match(cssAll, /\.role-card\s*\{[^}]*min-height:\s*46px/, ".role-card must be compact 46px row");
+  assert.match(cssAll, /\.set-actions\s*\{[^}]*position:\s*sticky;\s*bottom:\s*0/, ".set-actions must be sticky bottom bar");
+
+  // 20c. Runtime test harness for launcher, native pick-dir, secondary dialog, and settings workbench
+  async function createHarness({ hostname = "127.0.0.1", canPickDir = true, machineId = "wlc", pickResult = { path: "D:\\Work\\Alpha", cancelled: false }, pickFail = false, hash = "#/collie" } = {}) {
+    const elListeners = new Map();
+    const docListeners = new Map();
+    const ls = new Map();
+    const calls = { pickDir: [], dirs: [], mkdir: [], projects: [], settingsPost: [] };
+    const makeEl = (id = "") => {
+      const classes = new Set();
+      const el = {
+        id, hidden: id === "#dir-browse-btn" || id === "#dp-machine-pill" || id === "#dir-mkdir-row" || id === "#recent",
+        value: id === "#l-cwd" ? "~" : "", textContent: "", innerHTML: "", title: "", href: "",
+        open: false, disabled: false, checked: false, type: "",
+        dataset: {}, style: { setProperty() {} },
+        classList: {
+          add(...cs) { cs.forEach((c) => classes.add(c)); },
+          remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+          toggle(c, force) {
+            const on = force === undefined ? !classes.has(c) : Boolean(force);
+            if (on) classes.add(c); else classes.delete(c);
+            return on;
+          },
+          contains(c) { return classes.has(c); },
+        },
+        children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 400, clientHeight: 400, offsetWidth: 260,
+        selectedOptions: [],
+        addEventListener(ev, fn) {
+          const k = `${id}:${ev}`;
+          if (!elListeners.has(k)) elListeners.set(k, []);
+          elListeners.get(k).push(fn);
+        },
+        removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+        setAttribute() {}, getAttribute: () => null, removeAttribute() {},
+        focus() {}, select() {}, click() {}, scrollTo() {}, scrollIntoView() {},
+        getBoundingClientRect: () => ({ left: 0, top: 0, right: 800, bottom: 40, width: 120, height: 32 }),
+        querySelector: (s) => {
+          if (s === "span" && id === "#dir-pick-btn") return getEl("#dir-pick-btn:span");
+          if (s === "small" && id === "kind-card") return getEl("kind-card:small");
+          return getEl(s);
+        },
+        querySelectorAll: () => [],
+        closest: () => null,
+        showModal() { this.open = true; },
+        close() { this.open = false; },
+      };
+      el.parentElement = el; el.parentNode = el;
+      return el;
+    };
+    const els = new Map();
+    const getEl = (s) => {
+      if (!els.has(s)) els.set(s, makeEl(s));
+      return els.get(s);
+    };
+    getEl("#dir-pick-btn:span").textContent = "选择目录";
+    ls.set("collie.recentDirs:wlc", JSON.stringify(["D:\\Projects\\One", "D:\\Projects\\Two", "D:\\Projects\\Three", "D:\\Projects\\Four"]));
+
+    const ctx = {
+      console,
+      confirm: () => true,
+      setTimeout: (fn) => { Promise.resolve().then(fn); return 1; },
+      clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+      requestAnimationFrame: (fn) => { fn(); return 1; }, cancelAnimationFrame() {},
+      URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
+      CustomEvent: class { constructor(type) { this.type = type; } },
+      innerWidth: 1440, innerHeight: 900, isSecureContext: true,
+      navigator: { platform: "Win32", userAgent: "Chrome", clipboard: { writeText: async () => {} } },
+      localStorage: {
+        getItem: (k) => ls.has(k) ? ls.get(k) : null,
+        setItem: (k, v) => ls.set(k, String(v)),
+      },
+      sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      location: {
+        href: `http://${hostname}:41234/${hash}`, origin: `http://${hostname}:41234`,
+        pathname: "/", search: "", hash, hostname, protocol: "http:",
+        replace(h) { this.hash = h; }, reload() {},
+      },
+      history: { state: null, replaceState(s, _t, h) { this.state = s; if (h) ctx.location.hash = h; } },
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+      MutationObserver: class { observe() {} },
+      EventSource: class {
+        static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
+        constructor() { this.readyState = 1; }
+        addEventListener() {} close() { this.readyState = 2; }
+      },
+      Event: class { constructor(t) { this.type = t; } },
+      dispatchEvent() {}, addEventListener() {},
+      document: {
+        hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null,
+        hasFocus: () => true,
+        getElementById: (id) => getEl("#" + id),
+        querySelector: (s) => s === "dialog[open]" ? null : getEl(s),
+        querySelectorAll: (s) => {
+          if (s === "input[name=kind]") return [getEl("kind-codex"), getEl("kind-agy")];
+          return [];
+        },
+        createElement: (t) => makeEl(t),
+        addEventListener(ev, fn) {
+          if (!docListeners.has(ev)) docListeners.set(ev, []);
+          docListeners.get(ev).push(fn);
+        },
+        dispatchEvent(ev) {
+          for (const fn of (docListeners.get(ev.type) || [])) fn(ev);
+        },
+      },
+      fetch: async (u, init = {}) => {
+        const s = String(u);
+        const method = String(init.method || "GET").toUpperCase();
+        if (s === "/_local/info") {
+          return {
+            ok: true, status: 200, type: "basic", headers: { get: () => "" },
+            json: async () => ({ machine_id: machineId, machine_name: "Win", os: "windows", can_open: true, can_pick_dir: canPickDir }),
+          };
+        }
+        if (s === "/_local/pick-dir" && method === "POST") {
+          calls.pickDir.push({ body: JSON.parse(init.body || "{}"), headers: init.headers || {} });
+          if (pickFail) {
+            const code = typeof pickFail === "number" ? pickFail : 500;
+            const msg = code === 409 ? "已有文件夹选择框打开，请先关闭它" : "picker unavailable";
+            return { ok: false, status: code, headers: { get: () => "" }, json: async () => ({ error: msg }) };
+          }
+          return { ok: true, status: 200, headers: { get: () => "" }, json: async () => pickResult };
+        }
+        if (s.startsWith("/api/dirs") && method === "GET") {
+          calls.dirs.push(s);
+          const q = new URL(s, "http://127.0.0.1").searchParams;
+          const p = q.get("path") || "~";
+          return {
+            ok: true, status: 200, headers: { get: () => "" },
+            json: async () => ({
+              path: p === "~" ? "C:\\Users\\alice" : p,
+              display: p === "~" ? "~" : p,
+              parent: p === "~" ? "C:\\Users" : "D:\\",
+              home: "C:\\Users\\alice",
+              sep: "\\",
+              drives: ["C:\\", "D:\\"],
+              dirs: p === "~" ? ["Projects"] : ["Collie", "Docs"],
+            }),
+          };
+        }
+        if (s.startsWith("/api/dirs") && method === "POST") {
+          const b = JSON.parse(init.body || "{}");
+          calls.mkdir.push(b);
+          return {
+            ok: true, status: 200, headers: { get: () => "" },
+            json: async () => ({ path: `${b.parent}\\${b.name}`, display: `${b.parent}\\${b.name}` }),
+          };
+        }
+        if (s === "/api/projects" && method === "POST") {
+          const b = JSON.parse(init.body || "{}");
+          calls.projects.push(b);
+          return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ project: { id: "p-new", ...b } }) };
+        }
+        if (s.includes("/api/super/settings")) {
+          if (method === "POST") {
+            const b = JSON.parse(init.body || "{}");
+            calls.settingsPost.push(b);
+            return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ settings: b.settings, restarted: false }) };
+          }
+          return {
+            ok: true, status: 200, headers: { get: () => "" },
+            json: async () => ({
+              settings: {
+                router_kind: "codex", router_machine: "", router_model: "gpt-5.4", router_effort: "medium",
+                worker_kind: "codex", worker_machine: "wlc", worker_cwd: "~", worker_model: "gpt-5.4", worker_effort: "medium",
+                rotate_pct: 60, dream_at: "04:00", notify_lark: true, notify_level: "normal", notify_webhook: "",
+                roles: [{ name: "前端", note: "负责 UI 与样式", machine: "wlc", kind: "codex", model: "gpt-5.4", effort: "high" }],
+              },
+              policies: [], router_dir: "/home/ubuntu/.collie",
+            }),
+          };
+        }
+        if (s.includes("/api/models?")) {
+          return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ default: "gpt-5.4", default_effort: "medium", models: [{ id: "gpt-5.4", label: "GPT-5.4", efforts: ["low", "medium", "high"] }] }) };
+        }
+        if (s.includes("/api/super/lark")) {
+          return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ready: true, who: "Alice" }) };
+        }
+        if (s.includes("/api/super")) {
+          return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ router: { alive: true, status: "idle", kind: "codex" }, entries: [], workers: [], pending: [] }) };
+        }
+        if (s.includes("/api/external")) {
+          return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ sessions: [] }) };
+        }
+        return {
+          ok: true, status: 200, headers: { get: () => "" },
+          json: async () => ({
+            ok: true,
+            machines: [
+              { id: "", name: "Hub", os: "linux/amd64", home: "/home/ubuntu", local: true, online: true, agents: ["codex", "agy"] },
+              { id: "wlc", name: "Win", os: "windows/amd64", home: "C:\\Users\\alice", local: false, online: true, agents: ["codex", "agy"] },
+            ],
+            agents: [], shells: [], projects: [], sessions: [], hubs: [], session_meta: {},
+          }),
+        };
+      },
+    };
+    const sf = getEl("#settings-form");
+    for (const k of ["router_machine", "router_kind", "router_model", "router_effort", "router_args", "worker_machine", "worker_kind", "worker_model", "worker_effort", "worker_cwd", "rotate_pct", "dream_at", "notify_lark", "notify_level", "notify_webhook"]) {
+      sf[k] = makeEl(`sf_${k}`);
+      if (k.endsWith("_kind")) sf[k].value = "codex";
+    }
+    const rCodex = getEl("kind-codex"); rCodex.value = "codex"; rCodex.checked = true; rCodex.closest = () => getEl("kind-card");
+    const rAgy = getEl("kind-agy"); rAgy.value = "antigravity"; rAgy.checked = false; rAgy.closest = () => getEl("kind-card");
+    getEl("kind-card").querySelector = () => getEl("kind-card:small");
+    ctx.window = ctx; ctx.self = ctx;
+    vm.createContext(ctx);
+    vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+    vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+    vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+    vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+    vm.runInContext(withFixture(appJS, "openLauncher, probeLocalHost, canPickLocalDir, settingsHTML, prefsHTML, bindSettings, syncSettingsDirty, openPanel"), ctx, { filename: "web/app.js" });
+    await new Promise((r) => setTimeout(r, 60));
+    return { ctx, getEl, makeEl, elListeners, calls, setPickResult: (r) => { pickResult = r; }, setPickFail: (f) => { pickFail = f; } };
+  }
+
+  // Case 1: Native picker enabled on loopback + matching machine ("wlc") + default name "新项目" rules
+  const nat = await createHarness({ hostname: "127.0.0.1", canPickDir: true, machineId: "wlc" });
+  assert.equal(nat.ctx.fixture.canPickLocalDir("wlc"), true, "canPickLocalDir must be true for matching local machine");
+  assert.equal(nat.ctx.fixture.canPickLocalDir(""), false, "canPickLocalDir must be false for Hub");
+  nat.ctx.fixture.openLauncher();
+  assert.equal(nat.getEl("#l-proj-name").value, "新项目", "New project must default name to 新项目 (not 主目录)");
+  assert.equal(nat.getEl("#l-cwd").value, "~", "New project must start with cwd ~");
+  assert.equal((nat.getEl("#recent").innerHTML.match(/launch-rec-chip/g) || []).length, 3, "Recent dir chips must be capped at 3");
+  // Switch target machine to "wlc"
+  for (const fn of (nat.elListeners.get("#l-machines:click") || [])) {
+    fn({ target: { closest: (s) => s === "[data-m]" ? { dataset: { m: "wlc" } } : null } });
+  }
+  assert.equal(nat.getEl("#dir-browse-btn").hidden, false, "#dir-browse-btn must be visible when native picker is active");
+  // Native pick returns concrete subdir -> updates cwd & leaf name
+  for (const fn of (nat.elListeners.get("#dir-pick-btn:click") || [])) await fn();
+  assert.equal(nat.calls.pickDir.length, 1, "Clicking #dir-pick-btn must POST /_local/pick-dir");
+  assert.equal(nat.calls.pickDir[0].headers["X-Collie-Local"], "1", "pick-dir must include X-Collie-Local: 1");
+  assert.equal(nat.calls.pickDir[0].body.initial_dir, "~");
+  assert.equal(nat.getEl("#l-cwd").value, "D:\\Work\\Alpha");
+  assert.equal(nat.getEl("#l-proj-name").value, "Alpha", "Selecting concrete subdir must sync leaf name");
+  // Native pick cancelled -> keeps path, no error
+  nat.setPickResult({ cancelled: true });
+  for (const fn of (nat.elListeners.get("#dir-pick-btn:click") || [])) await fn();
+  assert.equal(nat.getEl("#l-cwd").value, "D:\\Work\\Alpha", "Cancelled native pick must preserve path");
+  assert.equal(nat.getEl("#launch-error").textContent, "", "Cancelled native pick must show no error");
+  // Native pick returns generic root -> keeps name as 新项目 when untouched (reset first)
+  nat.ctx.fixture.openLauncher();
+  for (const fn of (nat.elListeners.get("#l-machines:click") || [])) {
+    fn({ target: { closest: (s) => s === "[data-m]" ? { dataset: { m: "wlc" } } : null } });
+  }
+  nat.setPickResult({ path: "D:\\", cancelled: false });
+  for (const fn of (nat.elListeners.get("#dir-pick-btn:click") || [])) await fn();
+  assert.equal(nat.getEl("#l-proj-name").value, "新项目", "Drive root must keep 新项目 default name");
+  // Manual edit to project name prevents auto-overwrite
+  nat.getEl("#l-proj-name").value = "我的项目";
+  for (const fn of (nat.elListeners.get("#l-proj-name:input") || [])) fn();
+  nat.setPickResult({ path: "D:\\Projects\\Collie", cancelled: false });
+  for (const fn of (nat.elListeners.get("#dir-pick-btn:click") || [])) await fn();
+  assert.equal(nat.getEl("#l-proj-name").value, "我的项目", "Manually edited project name must not be overwritten");
+  // Empty project name submission falls back to 新项目
+  nat.getEl("#l-proj-name").value = "   ";
+  for (const fn of (nat.elListeners.get("#launch-form:submit") || [])) {
+    await fn({ submitter: { value: "go" }, preventDefault() {} });
+  }
+  assert.equal(nat.calls.projects[0].name, "新项目", "Submitting empty name must send 新项目");
+
+  // Fallback link opens secondary dialog even when native picker is enabled
+  nat.ctx.fixture.openLauncher();
+  for (const fn of (nat.elListeners.get("#dir-browse-btn:click") || [])) fn();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(nat.getEl("#dir-picker-dlg").open, true, "Clicking #dir-browse-btn must open secondary #dir-picker-dlg");
+  assert(nat.getEl("#dir-roots").innerHTML.includes("C:") && nat.getEl("#dir-roots").innerHTML.includes("D:"), "Secondary dialog must render drive roots");
+  // Switch machine back to Hub -> #dir-browse-btn hidden & #dir-pick-btn opens secondary dialog without calling pick-dir
+  nat.getEl("#dir-picker-dlg").close();
+  for (const fn of (nat.elListeners.get("#l-machines:click") || [])) {
+    fn({ target: { closest: (s) => s === "[data-m]" ? { dataset: { m: "" } } : null } });
+  }
+  assert.equal(nat.getEl("#dir-browse-btn").hidden, true, "#dir-browse-btn must hide for remote/non-local machine");
+  const prevPickCalls = nat.calls.pickDir.length;
+  for (const fn of (nat.elListeners.get("#dir-pick-btn:click") || [])) await fn();
+  assert.equal(nat.calls.pickDir.length, prevPickCalls, "Selecting dir for Hub must NOT call /_local/pick-dir");
+  assert.equal(nat.getEl("#dir-picker-dlg").open, true, "Selecting dir for Hub must open #dir-picker-dlg directly");
+
+  // Native pick 409 (already open) shows toast without opening secondary dialog; 500 falls back to secondary dialog
+  nat.ctx.fixture.openLauncher();
+  for (const fn of (nat.elListeners.get("#l-machines:click") || [])) {
+    fn({ target: { closest: (s) => s === "[data-m]" ? { dataset: { m: "wlc" } } : null } });
+  }
+  nat.getEl("#dir-picker-dlg").close();
+  nat.setPickFail(409);
+  for (const fn of (nat.elListeners.get("#dir-pick-btn:click") || [])) await fn();
+  assert.equal(nat.getEl("#dir-picker-dlg").open, false, "HTTP 409 from pick-dir must NOT fall back to opening secondary dialog");
+  nat.setPickFail(500);
+  for (const fn of (nat.elListeners.get("#dir-pick-btn:click") || [])) await fn();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(nat.getEl("#dir-picker-dlg").open, true, "HTTP 500 from pick-dir must fall back to secondary dialog");
+  nat.setPickFail(false);
+  nat.getEl("#dir-picker-dlg").close();
+
+  // Case 2: can_pick_dir === false -> opens #dir-picker-dlg directly & Cancel preserves original cwd
+  const fb = await createHarness({ hostname: "127.0.0.1", canPickDir: false, machineId: "wlc" });
+  fb.ctx.fixture.openLauncher();
+  fb.getEl("#l-cwd").value = "D:\\KeepMe";
+  for (const fn of (fb.elListeners.get("#dir-pick-btn:click") || [])) await fn();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(fb.calls.pickDir.length, 0, "can_pick_dir=false must not call /_local/pick-dir");
+  assert.equal(fb.getEl("#dir-picker-dlg").open, true, "can_pick_dir=false must open secondary dialog");
+  for (const fn of (fb.elListeners.get("#dir-picker-cancel:click") || [])) fn();
+  assert.equal(fb.getEl("#dir-picker-dlg").open, false);
+  assert.equal(fb.getEl("#l-cwd").value, "D:\\KeepMe", "Cancelling secondary dialog must preserve #l-cwd");
+
+  // Case 3: Remote host (non-loopback) always uses secondary dialog
+  const rem = await createHarness({ hostname: "collie.example.com", canPickDir: true, machineId: "wlc" });
+  rem.ctx.fixture.openLauncher();
+  assert.equal(rem.getEl("#dir-browse-btn").hidden, true);
+  for (const fn of (rem.elListeners.get("#dir-pick-btn:click") || [])) await fn();
+  assert.equal(rem.calls.pickDir.length, 0);
+  assert.equal(rem.getEl("#dir-picker-dlg").open, true);
+
+  // Case 4: Settings compact workbench & single-card local prefs
+  const setEnv = await createHarness({ hash: "#/settings" });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(setEnv.getEl("#v-panel").dataset.panelView, "settings", "#v-panel must carry data-panel-view=\"settings\"");
+  const sHtml = setEnv.getEl("#panel-body").innerHTML;
+  assert(sHtml.includes("set-dispatch-sec") && sHtml.includes("set-grid-4"), "Settings must render merged Core Dispatch 4-col card");
+  assert(sHtml.includes("role-sec") && sHtml.includes("即时保存") && sHtml.includes("role-ico-btn"), "Role profiles must render 即时保存 badge and icon-only edit/delete buttons");
+  assert(sHtml.includes("set-policy-sec") && sHtml.includes("set-kv-row") && sHtml.includes("is-webhook-ctl") && sHtml.includes(">测试<"), "Settings must merge Policy & Notifications into KV rows with inline webhook test button");
+  assert(sHtml.includes('id="settings-actions"') && sHtml.includes("重启 Collie") && sHtml.includes('id="settings-save-btn"'), "Settings must render sticky bottom save bar with restart and save buttons");
+  const pHtml = setEnv.ctx.fixture.prefsHTML();
+  assert.equal((pHtml.match(/class="card set-sec prefs-card"/g) || []).length, 1, "Local prefs must merge 3 cards into 1 single card");
+  assert.equal((pHtml.match(/class="pref-group"/g) || []).length, 3, "Single prefs card must contain 3 hairline-separated groups");
+
+  // Dirty-state toggle verification
+  const mockForm = {
+    _bound: false, _userEdited: false,
+    _ev: {},
+    addEventListener(ev, fn) { (this._ev[ev] ||= []).push(fn); },
+  };
+  for (const [k, v] of [
+    ["router_machine", ""], ["router_kind", "codex"], ["router_model", "gpt-5.4"], ["router_effort", "medium"], ["router_args", ""],
+    ["worker_machine", "wlc"], ["worker_kind", "codex"], ["worker_model", "gpt-5.4"], ["worker_effort", "medium"], ["worker_cwd", "~"],
+    ["rotate_pct", "60"], ["dream_at", "04:00"], ["notify_level", "normal"], ["notify_webhook", ""],
+  ]) {
+    mockForm[k] = setEnv.makeEl("mf_" + k);
+    mockForm[k].value = v;
+  }
+  mockForm.notify_lark = { type: "checkbox", checked: true };
+  setEnv.ctx.fixture.bindSettings(mockForm);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(setEnv.getEl("#settings-actions").classList.contains("is-dirty"), false, "Fresh settings form must start clean");
+  mockForm.rotate_pct.value = "70";
+  for (const fn of (mockForm._ev.change || [])) fn();
+  assert.equal(setEnv.getEl("#settings-actions").classList.contains("is-dirty"), true, "Editing a field must mark save bar dirty");
+  assert.equal(setEnv.getEl("#settings-dirty-hint").textContent, "有未保存的更改");
+}
+
+await runCompactLauncherDirPickerAndSettingsWorkbenchTests();
+
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench).");
