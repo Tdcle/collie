@@ -2458,36 +2458,29 @@ await runMobileFullscreenScaleTests();
   assert(evalHTML7d.includes("eval-overall is-ok") && evalHTML7d.includes("<span>健康</span>"), "Expected switching to 7d to render 健康 status");
   assert(!evalHTML7d.includes("eval-issues"), "Expected empty anomalies array to omit pending issues section completely");
 
-  // Interactive test: expand 4th row, toggle detail, and one-click diagnose jumping to #/collie while preserving draft and stripping t123/t_99/e123
-  const diagApp = runScenario(true, "#/collie");
-  await new Promise((r) => setTimeout(r, 50));
-  const superInp = diagApp.getEl("#super-input");
-  superInp.value = "保留我的草稿";
-  const evScript = evalView.fixture;
-  // Open #/eval and swap payload with deduped 5 anomalies + full utility by triggering loadPanel via fixture-friendly DOM click
-  const diagView = (() => {
-    const saved = runScenario(true, "#/eval");
-    return saved;
-  })();
-  await new Promise((r) => setTimeout(r, 50));
-  // Override internal evalLastData/UI by rendering via a mocked fetch scenario:
+  // Interactive test: expand 4th row, toggle detail, Alpine Slate confirm dialog (cancel/confirm/auto-send/double-click guard/failure/draft preservation)
+  assert(html.includes('id="confirm-dlg"') && html.includes('id="confirm-form"') && html.includes('id="confirm-msg"'), "Expected lightweight Alpine Slate #confirm-dlg in web/index.html");
+  assert(!/window\.confirm|\bconfirm\s*\(/.test(fs.readFileSync("web/js/03b-monitor-eval.js", "utf8")), "03b-monitor-eval.js must not use native window.confirm");
+  assert(!/requestCollieDiagnose[\s\S]{0,600}\bconfirm\s*\(/.test(fs.readFileSync("web/js/02-collie-chat.js", "utf8")), "requestCollieDiagnose must use Alpine Slate confirm dialog, not native confirm()");
+
   const diagSc = (() => {
     const listeners = new Map();
     const els = new Map();
     const ss = new Map();
-    let focused = false;
+    const sayCalls = [];
+    const toasts = [];
+    let sayResponder = async () => ({ ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ entry: "e901" }) });
     const makeEl = (id = "") => {
       const el = {
-        id, hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false,
+        id, hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false, disabled: false,
         dataset: {}, style: { setProperty() {} },
         classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
         children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 0, clientHeight: 600, offsetWidth: 260,
         selectedOptions: [],
         addEventListener(ev, fn) { const k = `${id}:${ev}`; if (!listeners.has(k)) listeners.set(k, []); listeners.get(k).push(fn); },
-        removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+        removeEventListener() {}, append(node) { if (id === "#toasts" && node?.textContent) toasts.push(node.textContent); }, after() {}, remove() {}, insertAdjacentHTML() {},
         setAttribute() {}, removeAttribute() {},
-        focus() { if (id === "#super-input") focused = true; },
-        setSelectionRange() {}, select() {}, click() {}, scrollTo() {},
+        focus() {}, setSelectionRange() {}, select() {}, click() {}, scrollTo() {},
         getBoundingClientRect() { return { left: 0, top: 0, right: 900, bottom: 40, width: 80, height: 32 }; },
         querySelector: (s) => getEl(s), querySelectorAll: () => [], closest: () => null,
         showModal() { this.open = true; }, close() { this.open = false; },
@@ -2498,7 +2491,7 @@ await runMobileFullscreenScaleTests();
     const getEl = (s) => { if (!els.has(s)) els.set(s, makeEl(s)); return els.get(s); };
     const ctx = {
       console,
-      setTimeout: (fn) => { Promise.resolve().then(fn); return 1; }, clearTimeout() {},
+      setTimeout: (fn, ms = 0) => { if ((ms || 0) < 1000) Promise.resolve().then(fn); return 1; }, clearTimeout() {},
       setInterval: () => 1, clearInterval() {},
       requestAnimationFrame: (fn) => { fn(); return 1; }, cancelAnimationFrame() {},
       URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
@@ -2514,7 +2507,12 @@ await runMobileFullscreenScaleTests();
       Event: class { constructor(t) { this.type = t; } },
       dispatchEvent() {}, addEventListener() {},
       document: { hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null, hasFocus: () => true, getElementById: (id) => getEl("#" + id), querySelector: (s) => getEl(s), querySelectorAll: () => [], createElement: (t) => makeEl(t), addEventListener() {} },
-      fetch: async (u) => {
+      fetch: async (u, opts) => {
+        if (String(u).includes("/api/super/say")) {
+          const parsed = opts?.body ? JSON.parse(opts.body) : {};
+          sayCalls.push(parsed);
+          return sayResponder(parsed);
+        }
         if (String(u).includes("/api/super/eval")) return { ok: true, status: 200, headers: { get: () => "" }, json: async () => fullPayload };
         if (String(u).includes("/api/super")) return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ router: { alive: true, status: "idle", kind: "agy", model: "gemini-4-neon" }, entries: [], pending: [], workers: [] }) };
         return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true, machines: [{ id: "hub", name: "Hub", os: "linux", online: true, local: true }], agents: [], shells: [], projects: [], sessions: [], hubs: [], results: [] }) };
@@ -2527,57 +2525,108 @@ await runMobileFullscreenScaleTests();
     vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
     vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
     vm.runInContext(withFixture(appJS, "evalHTML"), ctx, { filename: "web/app.js" });
-    return { ctx, getEl, listeners, ss, wasFocused: () => focused, resetFocus: () => { focused = false; } };
+    return {
+      ctx, getEl, listeners, ss, sayCalls, toasts,
+      setSayResponder(fn) { sayResponder = fn; },
+      async clickPanel(matchSel, val) {
+        for (const fn of (listeners.get("#panel-body:click") || [])) {
+          await fn({ target: { closest: (s) => s === matchSel ? val : null } });
+        }
+      },
+      async submitConfirm() {
+        for (const fn of (listeners.get("#confirm-form:submit") || [])) {
+          await fn({ preventDefault() {} });
+        }
+      },
+      async cancelConfirm() {
+        for (const fn of (listeners.get("#confirm-cancel:click") || [])) {
+          await fn({ preventDefault() {} });
+        }
+      },
+    };
   })();
   await new Promise((r) => setTimeout(r, 60));
 
   // Click expand more -> reveals 4th item 告警三
-  for (const fn of (diagSc.listeners.get("#panel-body:click") || [])) {
-    await fn({ target: { closest: (s) => s === "[data-eval-issues-more]" ? {} : null } });
-  }
+  await diagSc.clickPanel("[data-eval-issues-more]", {});
   assert(diagSc.getEl("#panel-body").innerHTML.includes("告警三") && diagSc.getEl("#panel-body").innerHTML.includes("收起至前 3 项"), "Expected clicking expand-more to reveal 4th issue");
 
   // Toggle detail of crit_leak::t_99
-  for (const fn of (diagSc.listeners.get("#panel-body:click") || [])) {
-    await fn({ target: { closest: (s) => s === "[data-eval-issue-toggle]" ? { dataset: { evalIssueToggle: "crit_leak::t_99" } } : null } });
-  }
+  await diagSc.clickPanel("[data-eval-issue-toggle]", { dataset: { evalIssueToggle: "crit_leak::t_99" } });
   assert(diagSc.getEl("#panel-body").innerHTML.includes('aria-expanded="true"') && diagSc.getEl("#panel-body").innerHTML.includes('data-eval-copy="collie ledger events --task t_99"'), "Expected toggling issue row to expand details and CLI copy");
 
-  // Seed user draft and trigger single-issue diagnose -> must navigate to #/collie, preserve draft, focus input, strip t123/t_99/e123
+  // Seed user draft & persist it in sessionStorage
   diagSc.getEl("#super-input").value = "保留我的草稿";
-  diagSc.resetFocus();
-  for (const fn of (diagSc.listeners.get("#panel-body:click") || [])) {
-    await fn({ target: { closest: (s) => s === "[data-eval-diagnose-issue]" ? { dataset: { evalDiagnoseIssue: "dup_warn::t123" } } : null } });
-  }
-  assert.equal(diagSc.ctx.location.hash, "#/collie", "Expected one-click issue diagnose to navigate to #/collie");
-  assert.equal(diagSc.getEl("#v-collie").hidden, false, "Expected #v-collie visible after diagnose jump");
-  assert.equal(diagSc.wasFocused(), true, "Expected #super-input to be focused after diagnose jump");
-  const afterIssueDraft = diagSc.getEl("#super-input").value;
-  assert(afterIssueDraft.startsWith("保留我的草稿\n\n"), "Expected existing draft to be preserved and appended safely");
-  assert(afterIssueDraft.includes("24h") && afterIssueDraft.includes("重复告警") && afterIssueDraft.includes("已聚合 2 条"), "Expected structured issue diagnosis context");
-  assert(!/\bt123\b|\bt_99\b|\be123\b|\bt_42\b/.test(afterIssueDraft), "Diagnose prompt must never leak internal t123/t_99/e123 IDs");
-  assert((diagSc.ss.get("collie.superDraft") || "").includes("保留我的草稿"), "Expected appended draft persisted in sessionStorage");
+  diagSc.ss.set("collie.superDraft", JSON.stringify({ text: "保留我的草稿", re: null }));
 
-  // Trigger utility item diagnose (zombie30) -> appends cleanly without erasing prior draft
+  // 1) Cancel flow: opens #confirm-dlg with exact prompt, cancel does not navigate or send
+  await diagSc.clickPanel("[data-eval-diagnose-issue]", { dataset: { evalDiagnoseIssue: "dup_warn::t123" } });
+  assert.equal(diagSc.getEl("#confirm-dlg").open, true, "Clicking diagnose must open #confirm-dlg");
+  assert.equal(diagSc.getEl("#confirm-msg").textContent, "是否通过主脑进行问题诊断？", "Confirm dialog message mismatch");
+  assert.equal(diagSc.ctx.location.hash, "#/eval", "Must stay on #/eval before confirmation");
+  assert.equal(diagSc.sayCalls.length, 0, "Must not send before confirmation");
+  await diagSc.cancelConfirm();
+  assert.equal(diagSc.getEl("#confirm-dlg").open, false, "Cancel must close #confirm-dlg");
+  assert.equal(diagSc.ctx.location.hash, "#/eval", "Cancel must not navigate");
+  assert.equal(diagSc.sayCalls.length, 0, "Cancel must not send /api/super/say");
+  assert.equal(diagSc.getEl("#super-input").value, "保留我的草稿", "Cancel must preserve user draft");
+
+  // 2) Confirm + auto-send + duplicate-submit guard + draft preservation + ID sanitization
+  let releaseFirstSay;
+  diagSc.setSayResponder(() => new Promise((resolve) => { releaseFirstSay = () => resolve({ ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ entry: "e901" }) }); }));
+  await diagSc.clickPanel("[data-eval-diagnose-issue]", { dataset: { evalDiagnoseIssue: "dup_warn::t123" } });
+  assert.equal(diagSc.getEl("#confirm-dlg").open, true);
+  const p1 = diagSc.submitConfirm();
+  const p2 = diagSc.submitConfirm(); // double-submit while sending
+  await diagSc.clickPanel("[data-eval-diagnose]", { dataset: { evalDiagnose: "top" } }); // blocked while sending
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(diagSc.sayCalls.length, 1, "Double-click guard must only send one /api/super/say request");
+  assert.equal(diagSc.getEl("#confirm-dlg").open, false, "Confirm must close #confirm-dlg immediately");
+  assert.equal(diagSc.ctx.location.hash, "#/collie", "Confirm must navigate to #/collie");
+  assert.equal(diagSc.getEl("#v-collie").hidden, false, "#v-collie must be visible after confirm");
+  releaseFirstSay();
+  await Promise.all([p1, p2]);
+  const issueText = diagSc.sayCalls[0].text || "";
+  assert(issueText.includes("24h") && issueText.includes("重复告警") && issueText.includes("已聚合 2 条"), "Expected structured issue diagnosis context in sent payload");
+  assert(!/\bt123\b|\bt_99\b|\be123\b|\bt_42\b/.test(issueText), "Sent diagnosis must never leak internal t123/t_99/e123 IDs");
+  assert(diagSc.toasts.some((t) => t.includes("已发送诊断请求给主脑")), "Success must surface sent toast: " + JSON.stringify(diagSc.toasts));
+  assert.equal(diagSc.getEl("#super-input").value, "保留我的草稿", "Auto-send must NOT overwrite or pollute #super-input draft");
+  assert((diagSc.ss.get("collie.superDraft") || "").includes("保留我的草稿"), "User draft must remain in sessionStorage");
+  assert(diagSc.getEl("#super-thread").innerHTML.includes("重复告警"), "Auto-sent diagnostic message must appear in #super-thread");
+
+  // 3) Utility item (zombie30) + top diagnose confirm flows
+  diagSc.setSayResponder(async () => ({ ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ entry: "e902" }) }));
   diagSc.ctx.location.hash = "#/eval";
-  for (const fn of (diagSc.listeners.get("#panel-body:click") || [])) {
-    await fn({ target: { closest: (s) => s === "[data-eval-diagnose-util]" ? { dataset: { evalDiagnoseUtil: "zombie30" } } : null } });
-  }
-  const afterUtilDraft = diagSc.getEl("#super-input").value;
-  assert(afterUtilDraft.startsWith(afterIssueDraft + "\n\n") && afterUtilDraft.includes("notes/foo.md") && afterUtilDraft.includes("近 30 天"), "Expected utility diagnose to append zombie30 path & fixed window without overwriting draft");
+  await diagSc.clickPanel("[data-eval-diagnose-util]", { dataset: { evalDiagnoseUtil: "zombie30" } });
+  await diagSc.submitConfirm();
+  const utilText = diagSc.sayCalls[1].text || "";
+  assert(utilText.includes("notes/foo.md") && utilText.includes("近 30 天"), "Expected utility diagnose payload with path & fixed window");
+  assert.equal(diagSc.getEl("#super-input").value, "保留我的草稿");
 
-  // Trigger top diagnose -> includes core KPIs + readable paths without leaking IDs
-  diagSc.getEl("#super-input").value = "";
+  diagSc.setSayResponder(async () => ({ ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ entry: "e903" }) }));
   diagSc.ctx.location.hash = "#/eval";
-  for (const fn of (diagSc.listeners.get("#panel-body:click") || [])) {
-    await fn({ target: { closest: (s) => s === "[data-eval-diagnose]" ? { dataset: { evalDiagnose: "top" } } : null } });
-  }
-  const topPrompt = diagSc.getEl("#super-input").value;
-  assert(topPrompt.includes("24h") && topPrompt.includes("96.0% (24/25)") && topPrompt.includes("notes/foo.md") && topPrompt.includes("conventions/a") && topPrompt.includes("doc:path"), "Expected top diagnose prompt to carry window, metrics, and readable paths");
-  assert(!/\bt123\b|\bt_99\b|\be123\b|\bt_42\b/.test(topPrompt), "Top diagnose prompt must never leak internal IDs");
+  await diagSc.clickPanel("[data-eval-diagnose]", { dataset: { evalDiagnose: "top" } });
+  await diagSc.submitConfirm();
+  const topText = diagSc.sayCalls[2].text || "";
+  assert(topText.includes("24h") && topText.includes("96.0% (24/25)") && topText.includes("notes/foo.md") && topText.includes("conventions/a") && topText.includes("doc:path"), "Expected top diagnose payload to carry window, metrics, and readable paths");
+  assert(!/\bt123\b|\bt_99\b|\be123\b|\bt_42\b/.test(topText), "Top diagnose payload must never leak internal IDs");
+  assert.equal(diagSc.getEl("#super-input").value, "保留我的草稿");
 
-  // Silence unused smoke vars
-  void diagApp; void diagView; void evScript;
+  // 4) Failure feedback: HTTP 500 surfaces clear toast and keeps draft unpolluted, and HTTP 400 resets busy lock
+  diagSc.setSayResponder(async () => ({ ok: false, status: 500, statusText: "Internal Server Error", headers: { get: () => "" }, json: async () => ({ error: "boom 500" }) }));
+  diagSc.ctx.location.hash = "#/eval";
+  await diagSc.clickPanel("[data-eval-diagnose]", { dataset: { evalDiagnose: "top" } });
+  await diagSc.submitConfirm();
+  assert(diagSc.toasts.some((t) => t.includes("诊断请求发送失败") && t.includes("boom 500")), "HTTP 500 must surface clear failure toast: " + JSON.stringify(diagSc.toasts));
+  assert.equal(diagSc.getEl("#super-input").value, "保留我的草稿", "500 failure must not pollute user draft");
+
+  diagSc.setSayResponder(async () => ({ ok: false, status: 400, statusText: "Bad Request", headers: { get: () => "" }, json: async () => ({ error: "invalid body" }) }));
+  diagSc.ctx.location.hash = "#/eval";
+  await diagSc.clickPanel("[data-eval-diagnose]", { dataset: { evalDiagnose: "top" } });
+  assert.equal(diagSc.getEl("#confirm-dlg").open, true, "Busy lock must reset after 500 so dialog re-opens cleanly");
+  await diagSc.submitConfirm();
+  assert(diagSc.toasts.some((t) => t.includes("发送失败") && t.includes("invalid body")), "HTTP 400 must surface clear failure toast: " + JSON.stringify(diagSc.toasts));
+  assert.equal(diagSc.getEl("#super-input").value, "保留我的草稿", "400 failure must not pollute user draft");
 }
 
 // 8. P2 frontend: selection excerpt quotes + draft protection, memory meta=1 + ETag/304 cache,

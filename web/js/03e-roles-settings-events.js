@@ -939,7 +939,7 @@
     }
     if (e.target.closest("[data-eval-diagnose]")) {
       const prompt = buildEvalDiagnosePrompt(evalLastData, { mode: "top" });
-      queueCollieDiagnose(prompt);
+      requestCollieDiagnose(prompt, buildEvalDiagnoseSub(evalLastData, { mode: "top" }));
       return;
     }
     const evalDiagIssueBtn = e.target.closest("[data-eval-diagnose-issue]");
@@ -948,7 +948,7 @@
       const issue = evalLastIssues.find((it) => it.key === key);
       if (issue) {
         const prompt = buildEvalDiagnosePrompt(evalLastData, { mode: "issue", issue });
-        queueCollieDiagnose(prompt);
+        requestCollieDiagnose(prompt, buildEvalDiagnoseSub(evalLastData, { mode: "issue", issue }));
       }
       return;
     }
@@ -956,7 +956,7 @@
     if (evalDiagUtilBtn) {
       const utilKind = evalDiagUtilBtn.dataset.evalDiagnoseUtil || "";
       const prompt = buildEvalDiagnosePrompt(evalLastData, { mode: "utility", utilKind });
-      queueCollieDiagnose(prompt);
+      requestCollieDiagnose(prompt, buildEvalDiagnoseSub(evalLastData, { mode: "utility", utilKind }));
       return;
     }
     const evalCopyBtn = e.target.closest("[data-eval-copy]");

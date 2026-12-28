@@ -449,6 +449,26 @@
     lines.push(`请按「结论 → 证据/原因 → 建议方案与风险 → 下一步确认」回复。`);
     return lines.map((l) => sanitizeDiagText(l)).filter((l) => l.length > 0).join("\n");
   }
+  function buildEvalDiagnoseSub(r, opts = {}) {
+    const win = ["24h", "7d", "all"].includes(r?.window) ? r.window : evalWindow;
+    const mode = opts.mode || "top";
+    if (mode === "issue" && opts.issue) {
+      return sanitizeDiagText(`问题项：${opts.issue.title || "异常项"}（窗口 ${win}），确认后跳转主脑并自动发送，不影响已有草稿。`);
+    }
+    if (mode === "utility") {
+      const labelMap = {
+        zombie30: "僵尸笔记率（30 天）",
+        noise: "噪音条目",
+        evidence: "Evidence 失效率（当前）",
+        first: "首包完整率",
+        handover: "交接失效率",
+        dream: "Dream 异常与恢复",
+      };
+      return `记忆效用：${labelMap[opts.utilKind] || "效用异常"}（窗口 ${win}），确认后跳转主脑并自动发送，不影响已有草稿。`;
+    }
+    const issues = dedupeEvalAnomalies(r?.anomalies);
+    return `统计窗口 ${win}${issues.length ? ` · ${issues.length} 项待处理问题` : ""}，确认后跳转主脑并自动发送，不影响已有草稿。`;
+  }
 
   function evalPeriodTag(label, fixed = false) {
     return `<span class="mon-period-tag${fixed ? " is-fixed" : ""}">${esc(label)}</span>`;
@@ -1052,7 +1072,7 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.4 6.4L3 16"/><path d="M3 21v-5h5"/><path d="M3 12a9 9 0 0 1 15.4-6.4L21 8"/><path d="M21 3v5h-5"/></svg>
             <span>刷新</span>
           </button>
-          <button type="button" class="btn small eval-diag-top${diagAttn ? " is-attn" : ""}" data-eval-diagnose="top" title="携带当前窗口与异常摘要跳回主脑输入框（保留已有草稿）">
+          <button type="button" class="btn small eval-diag-top${diagAttn ? " is-attn" : ""}" data-eval-diagnose="top" title="确认后跳转主脑并自动发送当前窗口与异常诊断请求（不影响已有草稿）">
             ${EVAL_DIAG_ICO}<span>一键让主脑诊断</span>
           </button>
         </div>

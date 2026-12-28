@@ -2279,42 +2279,106 @@
       syncSuperDraftUI();
     } catch {}
   }
-  let pendingColliePrefill = null;
-  function applySuperPrefill(text) {
-    const inp = $("#super-input");
-    const chunk = String(text || "").trim();
-    if (!inp || !chunk) return false;
-    const existing = String(inp.value || "");
-    const hadDraft = existing.trim().length > 0;
-    inp.value = hadDraft ? `${existing.replace(/\s+$/, "")}\n\n${chunk}` : chunk;
-    saveSuperDraft();
-    grow(inp);
-    syncComposerBtn($("#super-composer"));
-    syncSuperRoleHighlight?.();
-    inp.focus?.();
-    const end = inp.value.length;
-    inp.setSelectionRange?.(end, end);
-    if (inp.scrollHeight > inp.clientHeight) inp.scrollTop = inp.scrollHeight;
-    if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => grow(inp));
-    toast(hadDraft ? "已将诊断请求追加到草稿末尾，确认后按 Enter 发送" : "已将诊断请求预填至主脑输入框，确认后按 Enter 发送");
+  let evalDiagSending = false;
+  let confirmState = null;
+  const confirmDlg = $("#confirm-dlg");
+  const confirmForm = $("#confirm-form");
+  const confirmTitleEl = $("#confirm-title");
+  const confirmMsgEl = $("#confirm-msg");
+  const confirmSubEl = $("#confirm-sub");
+  const confirmOkBtn = $("#confirm-ok");
+  const confirmCancelBtn = $("#confirm-cancel");
+  const confirmCloseBtn = $("#confirm-close");
+  function setConfirmBusy(busy, okText = "确认") {
+    if (confirmOkBtn) {
+      confirmOkBtn.disabled = busy;
+      confirmOkBtn.textContent = busy ? "发送中…" : okText;
+    }
+    if (confirmCancelBtn) confirmCancelBtn.disabled = busy;
+    if (confirmCloseBtn) confirmCloseBtn.disabled = busy;
+  }
+  function closeConfirmDialog() {
+    if (evalDiagSending) return;
+    confirmState = null;
+    setConfirmBusy(false, confirmOkBtn?.dataset?.okText || "确认");
+    if (confirmDlg?.open) confirmDlg.close();
+  }
+  function openConfirmDialog({ title, message, sub = "", okText = "确认", cancelText = "取消", onConfirm }) {
+    if (!confirmDlg || typeof onConfirm !== "function") return false;
+    if (confirmTitleEl) confirmTitleEl.textContent = title || "确认操作";
+    if (confirmMsgEl) confirmMsgEl.textContent = message || "";
+    if (confirmSubEl) {
+      confirmSubEl.textContent = sub || "";
+      confirmSubEl.hidden = !sub;
+    }
+    if (confirmOkBtn) {
+      confirmOkBtn.textContent = okText;
+      confirmOkBtn.dataset.okText = okText;
+    }
+    if (confirmCancelBtn) confirmCancelBtn.textContent = cancelText;
+    setConfirmBusy(false, okText);
+    confirmState = { onConfirm, okText };
+    if (!confirmDlg.open) confirmDlg.showModal();
+    confirmOkBtn?.focus?.();
     return true;
   }
-  function consumePendingColliePrefill() {
-    if (!pendingColliePrefill) return false;
-    const next = pendingColliePrefill;
-    pendingColliePrefill = null;
-    return applySuperPrefill(next.text);
-  }
-  function queueCollieDiagnose(promptText) {
+  confirmCancelBtn?.addEventListener("click", closeConfirmDialog);
+  confirmCloseBtn?.addEventListener("click", closeConfirmDialog);
+  confirmDlg?.addEventListener("click", (e) => {
+    if (e.target === confirmDlg) closeConfirmDialog();
+  });
+  confirmDlg?.addEventListener("cancel", (e) => {
+    e.preventDefault();
+    closeConfirmDialog();
+  });
+  confirmForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (evalDiagSending || !confirmState) return;
+    const { onConfirm, okText } = confirmState;
+    confirmState = null;
+    evalDiagSending = true;
+    setConfirmBusy(true, okText);
+    if (confirmDlg?.open) confirmDlg.close();
+    try {
+      await onConfirm();
+    } finally {
+      evalDiagSending = false;
+      setConfirmBusy(false, okText);
+    }
+  });
+  async function sendCollieDiagnose(promptText) {
     const chunk = String(promptText || "").trim();
     if (!chunk) return false;
-    pendingColliePrefill = { text: chunk, createdAt: Date.now() };
     if (location.hash !== "#/collie") location.hash = "#/collie";
-    if (view === "collie") {
-      return consumePendingColliePrefill();
+    if (view !== "collie") route();
+    try {
+      const mine = await sendSuper(chunk, null, null, "", "", { noRestoreDraft: true });
+      if (mine?.phase === "received") {
+        toast("已发送诊断请求给主脑");
+        return true;
+      }
+      toast("诊断请求发送失败：" + (mine?.lastError || "未收到回执，可在对话中点击重试"), "attn");
+      return false;
+    } catch (err) {
+      toast(err?.message || "诊断请求发送失败，请重试", "attn");
+      return false;
     }
-    route();
-    return true;
+  }
+  function requestCollieDiagnose(promptText, sub = "") {
+    const chunk = String(promptText || "").trim();
+    if (!chunk) return false;
+    if (evalDiagSending) {
+      toast("诊断请求正在发送中，请稍候", "attn");
+      return false;
+    }
+    return openConfirmDialog({
+      title: "主脑问题诊断",
+      message: "是否通过主脑进行问题诊断？",
+      sub,
+      okText: "确认诊断",
+      cancelText: "取消",
+      onConfirm: () => sendCollieDiagnose(chunk),
+    });
   }
   const setReply = (e, opts = {}) => {
     if (!e) {
@@ -2443,7 +2507,7 @@
   $("#super-thread")?.parentElement?.addEventListener("scroll", () => { if (pendingSelQuote) hideSelectionQuote(); }, { passive: true });
   document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && pendingSelQuote) hideSelectionQuote(); });
 
-  async function sendSuper(text, re, ov, decision = "", fileMachine = "") {
+  async function sendSuper(text, re, ov, decision = "", fileMachine = "", opts = {}) {
     const sendMachine = ov?.machine || "";
     const sendKind = ov?.kind || "";
     const sendModel = sendKind ? (ov?.model || "") : "";
@@ -2467,6 +2531,7 @@
     const mine = {
       id: "", role: "user", text, at: new Date().toISOString(), re: normRe, body, decision,
       ...(normFileMachine ? { machine: normFileMachine } : {}),
+      ...(opts?.noRestoreDraft ? { noRestoreDraft: true } : {}),
     };
     pendingSays.push(mine);
     await postSay(mine);
@@ -2476,6 +2541,7 @@
       target = null;
       renderTarget();
     }
+    return mine;
   }
 
   async function postSay(mine) {
@@ -2508,6 +2574,7 @@
         if (pick) pickedReplyOpts.delete(mine.body.re);
         throw new Error("发送失败：" + err.message);
       }
+      mine.lastError = err?.message || "";
       mine.phase = "uncertain";
     } finally {
       clearTimeout(timer);
@@ -2529,7 +2596,7 @@
             inlineDecisionDrafts.set(mine.body.re, mine.text);
             openInlineDecisionId = mine.body.re;
             renderSuper();
-          } else if (!mine.decision && !$("#super-input").value) { $("#super-input").value = mine.text; $("#super-input").dispatchEvent(new Event("input")); }
+          } else if (!mine.decision && !mine.noRestoreDraft && !$("#super-input").value) { $("#super-input").value = mine.text; $("#super-input").dispatchEvent(new Event("input")); }
           toast(err.message, "attn");
         }
       }
