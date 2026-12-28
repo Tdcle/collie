@@ -1120,7 +1120,7 @@
           if (q.worker && q.worker === lastEvent) return "";
         }
         if (q.entry && !isExcerpt) lastQuoted = q.entry;
-        const link = q.worker && workerHref(q.worker), past = q.worker && !link ? workerHist(q.worker, e.at) : null;
+        const link = q.worker && workerHref(q.worker, e.at), past = q.worker && !link ? workerHist(q.worker, e.at) : null;
         const attr = q.entry ? `href="#/collie?entry=${encodeURIComponent(q.entry)}" data-goto="${esc(q.entry)}"` : link ? `href="${link}"` : past ? `href="#/h/${encodeURIComponent(past.id)}"` : "";
         let qText = String(q.text || "");
         if (!isExcerpt && q.who === "你") {
@@ -1173,7 +1173,7 @@
         const xid = !hid && e.ref?.startsWith("x:") ? e.ref.slice(2) : "";
         const pid = !hid && !xid && e.ref?.startsWith("p:") ? e.ref.slice(2) : "";
         const past = !hid && !xid && !pid && e.ref && e.ref !== ROUTER ? workerHist(e.ref, e.at) : null;
-        const link = !hid && !xid && !pid && !past && e.ref ? workerHref(e.ref) : null;
+        const link = !hid && !xid && !pid && !past && e.ref ? workerHref(e.ref, e.at) : null;
         const href = hid ? `#/h/${encodeURIComponent(hid)}`
           : xid ? `#/x/${encodeURIComponent(xid)}`
           : pid ? `#/p/${encodeURIComponent(pid)}`

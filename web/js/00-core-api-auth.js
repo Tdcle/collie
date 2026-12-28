@@ -1518,7 +1518,7 @@
   const isStructuredWorker = (w) => Boolean(w && w.driver && w.driver !== "legacy" && w.driver !== "rpc");
   const workerExtId = (w) => {
     if (!w || !w.session) return "";
-    const prefix = w.driver === "acp" ? "ag-cli-" : "cx-";
+    const prefix = (w.driver === "acp" || (!w.driver && (w.kind === "agy" || w.kind === "antigravity"))) ? "ag-cli-" : "cx-";
     const local = prefix + w.session;
     return w.machine ? `${local}@${w.machine}` : local;
   };
@@ -1535,12 +1535,52 @@
     return false;
   }
   const isWorker = (name) => sup.workers.some((w) => w.name === name && workerActive(w));
-  function workerHref(name) {
-    const w = sup.workers.find((x) => x.name === name && workerActive(x));
-    const xid = isStructuredWorker(w) && workerExtId(w);
+  function workerSessionHref(w) {
+    const rw = typeof resolveWorker === "function" ? resolveWorker(w) : w;
+    if (!rw) return "";
+    if (typeof ext !== "undefined" && Array.isArray(ext)) {
+      const matched = ext.find((e) => workerMatchesExt(rw, e));
+      if (matched?.id) return "#/x/" + encodeURIComponent(matched.id);
+    }
+    const xid = (isStructuredWorker(rw) || Boolean(rw.session && (rw.kind === "codex" || rw.kind === "agy" || rw.kind === "antigravity"))) && workerExtId(rw);
     if (xid) return "#/x/" + encodeURIComponent(xid);
-    const pane = state.agents.find((a) => a.name === name)?.pane_id;
-    return pane ? "#/p/" + encodeURIComponent(pane) : "";
+    if (rw.pane_id && (state.agents || []).some((a) => a.pane_id === rw.pane_id)) {
+      return "#/p/" + encodeURIComponent(rw.pane_id);
+    }
+    return "";
+  }
+  function workerHref(name, at = null) {
+    if (!name) return "";
+    const workers = sup.workers || [];
+    const activeW = workers.find((x) => x.name === name && workerActive(x));
+    if (activeW) {
+      const href = workerSessionHref(activeW);
+      if (href) return href;
+    }
+    const pane = (state.agents || []).find((a) => a.name === name)?.pane_id;
+    if (pane) return "#/p/" + encodeURIComponent(pane);
+    const ended = workers.filter((x) => x.name === name && !workerActive(x));
+    if (!ended.length) return "";
+    const targetMs = at ? +new Date(at) : 0;
+    const stampOf = (w) => +new Date(w.ended_at || w.updated_at || w.created_at || 0) || 0;
+    const ordered = ended.map((w, idx) => {
+      const startMs = +new Date(w.created_at || 0) || 0;
+      const endMs = +new Date(w.ended_at || w.updated_at || 0) || startMs;
+      let score = 0;
+      if (targetMs > 0 && (startMs > 0 || endMs > 0)) {
+        const inWindow = startMs > 0 && endMs >= startMs && targetMs >= startMs - 60e3 && targetMs <= endMs + 60e3;
+        const dist = inWindow ? 0 : Math.min(startMs ? Math.abs(targetMs - startMs) : Infinity, endMs ? Math.abs(targetMs - endMs) : Infinity);
+        score = (inWindow ? 0 : 1e15) + dist;
+      } else {
+        score = -(stampOf(w) || idx);
+      }
+      return { w, score, idx };
+    }).sort((a, b) => a.score - b.score || b.idx - a.idx);
+    for (const { w } of ordered) {
+      const href = workerSessionHref(w);
+      if (href) return href;
+    }
+    return "";
   }
   // A worker's status as the sidebar shows it (which knows when it waits on
   // background work), else as Collie last saw it.

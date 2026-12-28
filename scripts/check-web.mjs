@@ -5816,4 +5816,193 @@ async function runSidebarCollapseTests() {
 
 await runSidebarCollapseTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse).");
+// 15. Ended & report worker event cards render clickable session links + widescreen split + no false stop button
+async function runEndedWorkerReportSplitTests() {
+  const docListeners = new Map();
+  const makeEl = (id = "") => {
+    const classes = new Set();
+    const el = {
+      id, hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false, disabled: false,
+      dataset: {}, style: { setProperty() {} },
+      classList: {
+        add(...cs) { cs.forEach((c) => classes.add(c)); },
+        remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+        toggle(c, force) {
+          const on = force === undefined ? !classes.has(c) : Boolean(force);
+          if (on) classes.add(c); else classes.delete(c);
+          return on;
+        },
+        contains(c) { return classes.has(c); },
+      },
+      children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 1000, clientHeight: 600, offsetWidth: 260,
+      selectedOptions: [],
+      addEventListener() {}, removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+      setAttribute() {}, removeAttribute() {}, focus() {}, select() {}, click() {}, scrollTo() {},
+      getBoundingClientRect() { return { left: 0, top: 0, right: 900, bottom: 40, width: 80, height: 32 }; },
+      querySelector(s) {
+        if (s === "[data-split-stop]") return getEl(id + ":stop");
+        if (s === "[data-split-unfold]") return getEl(id + ":unfold");
+        if (s === ".so-text") return getEl(id + ":sotext");
+        if (s === "[data-head-slot]") return getEl(id + ":slot");
+        return getEl(s);
+      },
+      querySelectorAll: () => [],
+      closest: () => null,
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+    };
+    el.parentElement = el;
+    el.parentNode = el;
+    return el;
+  };
+  const els = new Map();
+  const getEl = (s) => {
+    if (!els.has(s)) els.set(s, makeEl(s));
+    return els.get(s);
+  };
+
+  const t1 = "2026-12-28T06:00:00.000Z";
+  const t2 = "2026-12-28T07:00:00.000Z";
+  const ctx = {
+    console,
+    setTimeout: (fn) => { Promise.resolve().then(fn); return 1; },
+    clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+    requestAnimationFrame: (fn) => { fn(); return 1; }, cancelAnimationFrame() {},
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
+    innerWidth: 1440, innerHeight: 900, isSecureContext: true,
+    navigator: { platform: "Win32", clipboard: { writeText: async () => {} } },
+    localStorage: { getItem: () => null, setItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    location: {
+      href: "https://hub.example/#/collie", origin: "https://hub.example",
+      pathname: "/", search: "", hash: "#/collie", hostname: "hub.example", protocol: "https:",
+      replace(h) { this.hash = h; }, reload() {},
+    },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    MutationObserver: class { observe() {} },
+    EventSource: class {
+      static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
+      constructor() { this.readyState = 1; }
+      addEventListener() {} close() { this.readyState = 2; }
+    },
+    Event: class { constructor(t) { this.type = t; } },
+    dispatchEvent() {}, addEventListener() {},
+    document: {
+      hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null,
+      hasFocus: () => true,
+      getElementById: (id) => getEl("#" + id),
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      createElement: (t) => makeEl(t),
+      addEventListener(ev, fn) {
+        if (!docListeners.has(ev)) docListeners.set(ev, []);
+        docListeners.get(ev).push(fn);
+      },
+    },
+    fetch: async (u) => {
+      const s = String(u);
+      if (s.includes("/api/super")) {
+        return {
+          ok: true, status: 200, headers: { get: () => "" },
+          json: async () => ({
+            router: { alive: true, status: "idle", kind: "codex", machine: "mac" },
+            entries: [
+              { id: "u1", role: "user", text: "跑两项检查", at: t1 },
+              { id: "ev-spawn", role: "event", tone: "spawn", ref: "w-cx-done", text: "w-cx-done 启动：检查测试", at: t1 },
+              { id: "ev-done", role: "event", tone: "done", ref: "w-cx-done", text: "w-cx-done 回报：测试全部通过", at: t1 },
+              { id: "ev-err", role: "event", tone: "error", ref: "w-agy-done", text: "w-agy-done 异常：超时退出", at: t2 },
+              { id: "c1", role: "collie", text: "已完成汇总。", re: { worker: "w-cx-done", who: "w-cx-done", text: "测试全部通过" }, at: t2 },
+            ],
+            pending: [],
+            workers: [
+              { name: "w-cx-done", driver: "app-server", kind: "codex", machine: "mac", session: "s-cx-1", cwd: "/tmp/cx", task: "检查测试", status: "gone", ended: true, created_at: t1, ended_at: t1 },
+              { name: "w-cx-done", driver: "app-server", kind: "codex", machine: "mac", session: "s-cx-2", cwd: "/tmp/cx", task: "第二次检查", status: "gone", ended: true, created_at: t2, ended_at: t2 },
+              { name: "w-agy-done", driver: "acp", kind: "agy", machine: "mac", session: "s-agy-1", cwd: "/tmp/agy", task: "页面核验", status: "gone", ended: true, created_at: t2, ended_at: t2 },
+            ],
+          }),
+        };
+      }
+      if (s.includes("/api/external")) {
+        return {
+          ok: true, status: 200, headers: { get: () => "" },
+          json: async () => ({
+            sessions: [
+              { id: "cx-s-cx-1@mac", kind: "codex", machine: "mac", session: "s-cx-1", title: "已结束 Codex 助手", cwd: "/tmp/cx", live: false, status: "idle", can_send: true, updated: t1 },
+            ],
+          }),
+        };
+      }
+      if (s.includes("/api/history")) {
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ sessions: [] }) };
+      }
+      if (s.includes("/api/state")) {
+        return {
+          ok: true, status: 200, headers: { get: () => "" },
+          json: async () => ({
+            ok: true,
+            machines: [{ id: "mac", name: "Mac", os: "darwin/arm64", online: true, agents: ["codex", "agy"] }],
+            agents: [], shells: [], projects: [], sessions: [], hubs: [], session_meta: {},
+          }),
+        };
+      }
+      return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true, models: [], efforts: [], hubs: [] }) };
+    },
+  };
+  ctx.window = ctx; ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+  vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+  vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+  vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+  vm.runInContext(withFixture(appJS, "workerHref, isWorker, isSplitOpen"), ctx, { filename: "web/app.js" });
+  await new Promise((r) => setTimeout(r, 40));
+
+  // 1. isWorker stays active-only while workerHref resolves ended structured workers (including timestamp matching)
+  assert.equal(ctx.fixture.isWorker("w-cx-done"), false, "isWorker must remain false for ended workers");
+  assert.equal(ctx.fixture.isWorker("w-agy-done"), false);
+  assert.equal(ctx.fixture.workerHref("w-cx-done", t1), "#/x/cx-s-cx-1%40mac", "workerHref(name, t1) must match earlier ended worker session");
+  assert.equal(ctx.fixture.workerHref("w-cx-done", t2), "#/x/cx-s-cx-2%40mac", "workerHref(name, t2) must match later ended worker session");
+  assert.equal(ctx.fixture.workerHref("w-agy-done", t2), "#/x/ag-cli-s-agy-1%40mac", "workerHref must resolve ended ACP agy worker to #/x/ag-cli-...");
+
+  // 2. Super thread renders clickable session links on spawn(ended), report(done), error(ended), and quote
+  const html = getEl("#super-thread").innerHTML;
+  assert(html.includes('href="#/x/cx-s-cx-1%40mac"'), "Ended codex spawn/report/quote must render #/x/cx-s-cx-1@mac link");
+  assert(html.includes('href="#/x/ag-cli-s-agy-1%40mac"'), "Ended agy error event must render #/x/ag-cli-s-agy-1@mac link");
+  assert(html.includes("会话 →"), "Ended worker event cards must display 会话 → action link");
+
+  // 3. Widescreen click on ended continuable codex report opens right split pane with NO stop button & ended observer text
+  const fireDocClick = (matchMap) => {
+    let prevented = false;
+    const ev = {
+      button: 0, defaultPrevented: false,
+      preventDefault() { prevented = true; this.defaultPrevented = true; },
+      target: { closest: (sel) => matchMap[sel] || null },
+    };
+    for (const fn of (docListeners.get("click") || [])) fn(ev);
+    return prevented;
+  };
+  const intercepted = fireDocClick({ '#v-collie a[href^="#/"]': { getAttribute: () => "#/x/cx-s-cx-1%40mac" } });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(intercepted, true, "Widescreen click on ended report session link must open right split pane");
+  assert.equal(ctx.fixture.isSplitOpen(), true);
+  assert.equal(getEl("#v-collie").hidden, false);
+  assert.equal(getEl("#v-ext").hidden, false);
+  assert.equal(getEl("#x-observer-bar:stop").hidden, true, "Ended session must NEVER show stop button in observer bar");
+  assert.equal(getEl("#x-observer-bar").hidden, false, "Continuable ended session must show collapsed observer bar");
+  assert.equal(getEl("#x-composer").hidden, true, "Continuable ended session composer must stay collapsed until clicked");
+  assert.equal(getEl("#x-observer-bar:sotext").textContent, "会话已结束 · 点此展开继续对话");
+
+  // 4. Widescreen click on ended agy worker NOT listed in /api/external still renders clean header & hides stop/composer
+  fireDocClick({ '#v-collie a[href^="#/"]': { getAttribute: () => "#/x/ag-cli-s-agy-1%40mac" } });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(getEl("#x-name").textContent, "w-agy-done", "Fallback header must show ended worker name");
+  assert.equal(getEl("#x-status").textContent, "已结束", "Fallback header must show 已结束 status");
+  assert.equal(getEl("#x-observer-bar:stop").hidden, true, "Ended worker not in ext must hide stop button");
+  assert.equal(getEl("#x-observer-bar").hidden, true);
+  assert.equal(getEl("#x-composer").hidden, true);
+}
+
+await runEndedWorkerReportSplitTests();
+
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-right notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split).");

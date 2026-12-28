@@ -475,7 +475,11 @@
       const h = hist.find((x) => x.id === extCur.slice(2));
       const canResume = !!(h && histOnline(h) && h.session && h.kind === "codex");
       const stopBtn = xBar?.querySelector?.("[data-split-stop]");
+      const toggleBtn = xBar?.querySelector?.("[data-split-unfold]");
+      const soText = xBar?.querySelector?.(".so-text");
       if (stopBtn) stopBtn.hidden = true;
+      if (toggleBtn) toggleBtn.hidden = false;
+      if (soText) soText.textContent = "会话已结束 · 点此展开继续对话";
       if (!canResume) {
         if (xBar) xBar.hidden = true;
         if (xForm) xForm.hidden = true;
@@ -491,7 +495,13 @@
       const running = Boolean(e && on && e.live && e.status === "working" && (e.can_send || e.pid > 0 || e.kind === "agy"));
       const stopBtn = xBar?.querySelector?.("[data-split-stop]");
       const toggleBtn = xBar?.querySelector?.("[data-split-unfold]");
+      const soText = xBar?.querySelector?.(".so-text");
       if (stopBtn) stopBtn.hidden = !running;
+      if (soText) {
+        soText.textContent = e?.live
+          ? "旁观模式 · 点此直接插话（将绕过主控）"
+          : "会话已结束 · 点此展开继续对话";
+      }
       if (!e || (!canChat && !running)) {
         if (xBar) xBar.hidden = true;
         if (xForm) xForm.hidden = true;

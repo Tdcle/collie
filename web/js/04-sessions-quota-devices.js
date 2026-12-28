@@ -634,14 +634,27 @@
     if (extCur?.startsWith("h:")) return renderHistHead(extCur.slice(2));
     const e = ext.find((x) => x.id === extCur);
     if (!e) {
-      $("#x-status").textContent = gone ? "会话已结束" : "正在读取会话…";
-      $("#x-status").className = "status " + (gone ? "ended" : "unknown");
-      $("#x-tag").hidden = true;
+      const w = (sup.workers || []).find((x) => workerExtId(x) === extCur);
+      if (w) {
+        $("#x-name").textContent = w.name || "已结束的会话";
+        $("#x-kind").textContent = KIND_LABEL[w.kind] || w.kind || "";
+        const xTag = $("#x-tag");
+        xTag.className = "head-collie-wrap";
+        xTag.hidden = false;
+        xTag.innerHTML = collieMarkHTML();
+        $("#x-cwd").textContent = (w.machine ? machineName(w.machine) + " · " : "") + tilde(w.cwd || "");
+        $("#x-status").textContent = w.ended || w.stopped || gone ? "已结束" : (STATUS_LABEL[workerStatus(w)] || "正在读取会话…");
+        $("#x-status").className = "status " + (w.ended || w.stopped || gone ? "ended" : (workerStatus(w) || "unknown"));
+      } else {
+        $("#x-status").textContent = gone ? "会话已结束" : "正在读取会话…";
+        $("#x-status").className = "status " + (gone ? "ended" : "unknown");
+        $("#x-tag").hidden = true;
+      }
       $("#x-input").disabled = true;
       if ($("#x-chips")) $("#x-chips").hidden = true;
       syncComposerBtn($("#x-composer"));
       syncSplitComposerUI?.();
-      if (!gone) extSoon();
+      if (!gone && !(w && (w.ended || w.stopped))) extSoon();
       return;
     }
     markExtSeen(e);
