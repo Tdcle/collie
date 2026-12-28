@@ -469,12 +469,25 @@
     return null;
   }
   function syncSplitCrewHighlight() {
-    const crew = $("#crew");
-    if (!crew?.querySelectorAll) return;
     const activeHref = isSplitOpen() ? splitTarget.href : "";
-    for (const wrap of crew.querySelectorAll(".chip-wrap")) {
-      const a = wrap.querySelector?.("a.chip");
-      wrap.classList?.toggle("is-split-active", Boolean(activeHref && a?.getAttribute?.("href") === activeHref));
+    const crew = $("#crew");
+    if (crew?.querySelectorAll) {
+      for (const wrap of crew.querySelectorAll(".chip-wrap")) {
+        const a = wrap.querySelector?.("a.chip");
+        wrap.classList?.toggle("is-split-active", Boolean(activeHref && a?.getAttribute?.("href") === activeHref));
+      }
+    }
+    const pop = $("#crew-pop");
+    if (pop?.querySelectorAll) {
+      for (const item of pop.querySelectorAll(".crew-pop-item")) {
+        const a = item.querySelector?.("a.crew-pop-link");
+        item.classList?.toggle("is-split-active", Boolean(activeHref && a?.getAttribute?.("href") === activeHref));
+      }
+    }
+    const badge = $("#crew-badge-btn");
+    if (badge) {
+      const anyActive = Boolean(activeHref && (sup.workers || []).filter(workerActive).some((w) => workerHref(w.name) === activeHref));
+      badge.classList?.toggle("is-split-active", anyActive);
     }
   }
   function syncSplitComposerUI() {
@@ -689,7 +702,7 @@
       }
     }
     const a = e.target.closest('a[href^="#/"]');
-    if (a && a.getAttribute("href") === location.hash) e.preventDefault();
+    if (a && a.target !== "_blank" && a.getAttribute("href") === location.hash) e.preventDefault();
   });
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape" || !isSplitOpen() || e.defaultPrevented) return;
@@ -697,6 +710,7 @@
     if (document.querySelector("dialog[open]") || pickOpen) return;
     if ($("#file-view")?.hidden === false) return;
     if ($("#router-pop")?.hidden === false) return;
+    if ($("#crew-pop")?.hidden === false) return;
     if ($("#quota-pop")?.hidden === false) return;
     if ($("#notebook-pop")?.hidden === false) return;
     if ($("#mobile-scale-pop")?.hidden === false) return;
@@ -821,7 +835,7 @@
     if (view === "pane" && (next !== "pane" || id !== current)) closeStream();
     if (PANEL_VIEWS.has(view) && next !== view) { clearInterval(autoTimer); cancelPanelRead(); }
     if (view === "devices" && next !== "devices") clearInterval(devTimer);
-    if (next !== "collie") { pendingOpen = false; hideSelectionQuote?.(); toggleNotebookPop?.(false); }
+    if (next !== "collie") { pendingOpen = false; hideSelectionQuote?.(); toggleNotebookPop?.(false); toggleCrewPop?.(false, { restore: false }); }
     view = next;
     if (next === "collie" && splitTarget) {
       current = splitTarget.kind === "pane" ? splitTarget.id : null;

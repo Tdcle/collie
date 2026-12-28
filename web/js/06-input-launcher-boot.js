@@ -1616,6 +1616,7 @@
     try { r = await api("/api/local-app"); } catch { return; }
     if (!r.url) return;
     $("#local-app").hidden = false;
+    $("#local-app-open").href = r.url;
     $("#local-app-open").title = r.url;
     $("#local-app-open").onclick = async (e) => {
       e.preventDefault();

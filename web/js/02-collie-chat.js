@@ -183,15 +183,30 @@
   let composingInlineId = "";
   const inlineDecisionDrafts = new Map();
 
+  const INLINE_INPUT_MAX_H = 152;
+  function growInlineInput(el) {
+    if (!el || !el.style) return;
+    el.style.height = "auto";
+    const sh = Number(el.scrollHeight) || 0;
+    if (sh > 0) {
+      const h = Math.min(sh, INLINE_INPUT_MAX_H);
+      el.style.height = `${h}px`;
+      el.style.overflowY = sh > INLINE_INPUT_MAX_H ? "auto" : "hidden";
+    } else {
+      el.style.height = "";
+      el.style.overflowY = "hidden";
+    }
+  }
   function syncInlineDecisionInputs(root) {
     if (!root?.querySelectorAll) return;
-    for (const inp of root.querySelectorAll("input[data-inline-input]")) {
+    for (const inp of root.querySelectorAll("[data-inline-input]")) {
       const id = inp.dataset?.inlineInput;
       if (!id) continue;
       const draft = inlineDecisionDrafts.get(id) || "";
       if (document.activeElement !== inp && composingInlineId !== id && inp.value !== draft) {
         inp.value = draft;
       }
+      growInlineInput(inp);
       const btn = inp.closest?.("form.reply-inline")?.querySelector(".reply-inline-send");
       if (btn) btn.disabled = !inp.value.trim();
     }
@@ -201,7 +216,7 @@
     const ae = document.activeElement;
     if (ae && ae.dataset?.inlineInput && (!box.contains || box.contains(ae))) return ae;
     if (composingInlineId && box.querySelector) {
-      return box.querySelector(`input[data-inline-input="${CSS.escape(composingInlineId)}"]`);
+      return box.querySelector(`[data-inline-input="${CSS.escape(composingInlineId)}"]`);
     }
     return null;
   }
@@ -272,7 +287,7 @@
   const ICON_EDIT_MINI = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
   const ICON_SEND_MINI = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>`;
   let pendingOpen = false, pendingBarSig = "", pendingListSig = "", flashEntry = { id: "", until: 0 }, jumpSeq = 0, jumpBusy = false, jumpScrollUntil = 0;
-  let prevCrewSig = "";
+  let prevCrewSig = "", prevCrewPopSig = "", crewPopOpen = false;
 
   function optimisticallyResolved(id, list = liveEntries()) {
     if (dismissedLocal.has(id) || pickedReplyOpts.has(id)) return true;
@@ -887,6 +902,133 @@
     if (superRenderQueued) superRenderRAF = id;
   }
 
+  function workerTip(w, st = workerStatus(w)) {
+    const label = STATUS_LABEL[st] || st;
+    const kind = KIND_LABEL[w.kind] || w.kind || "";
+    const where = "@" + machineName(w.machine || "");
+    return [w.name, where, kind, label, w.task || ""].filter(Boolean).join(" · ");
+  }
+  function badgeDotFor(list) {
+    if (list.some((w) => workerStatus(w) === "blocked")) return "blocked";
+    if (list.some((w) => ["working", "starting"].includes(workerStatus(w)))) return "working";
+    return workerStatus(list[0]) || "unknown";
+  }
+  function syncCrewBadgeState() {
+    const btn = $("#crew-badge-btn");
+    if (!btn) return;
+    btn.classList?.toggle("open", crewPopOpen);
+    btn.setAttribute?.("aria-expanded", String(crewPopOpen));
+  }
+  function positionCrewPop() {
+    const pop = $("#crew-pop"), btn = $("#crew-badge-btn"), host = $("#v-collie");
+    if (!pop || !btn || !host || pop.hidden) return;
+    const hr = host.getBoundingClientRect?.();
+    const br = btn.getBoundingClientRect?.();
+    if (!hr || !br) return;
+    const popW = pop.offsetWidth || Math.min(340, Math.max(0, (hr.width || innerWidth) - 16));
+    const hostW = hr.width || innerWidth;
+    const rawLeft = br.right - hr.left - popW;
+    const left = Math.max(8, Math.min(rawLeft, Math.max(8, hostW - popW - 8)));
+    const top = Math.max(8, br.bottom - hr.top + 8);
+    if (pop.style) {
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.top = `${Math.round(top)}px`;
+      const hostH = hr.height || innerHeight;
+      pop.style.maxHeight = `${Math.max(120, Math.min(360, Math.round(hostH - top - 12)))}px`;
+    }
+  }
+  function renderCrewPop(active = (sup.workers || []).filter(workerActive)) {
+    const pop = $("#crew-pop");
+    if (!pop) return;
+    const activeSplitHref = isSplitOpen() ? splitTarget.href : "";
+    const sig = JSON.stringify([activeSplitHref, active.map((w) => [w.name, w.kind, w.machine, workerStatus(w), w.task || "", workerHref(w.name)])]);
+    if (sig === prevCrewPopSig) return;
+    prevCrewPopSig = sig;
+    pop.innerHTML = `<div class="crew-pop-head"><span>执行中助手</span><span class="crew-pop-cnt">${active.length}</span></div>`
+      + `<div class="crew-pop-list">${active.map((w) => {
+        const st = workerStatus(w);
+        const link = workerHref(w.name);
+        const tip = workerTip(w, st);
+        const splitCls = activeSplitHref && link === activeSplitHref ? " is-split-active" : "";
+        const mLabel = machineName(w.machine || "");
+        const kLabel = KIND_LABEL[w.kind] || w.kind || "";
+        const stLabel = STATUS_LABEL[st] || st;
+        const inner = `<span class="dot ${esc(st)}"></span><span class="crew-pop-main"><span class="crew-pop-name">${esc(w.name)}</span><span class="crew-pop-meta"><span class="crew-pop-m">@${esc(mLabel)}</span><span class="crew-pop-kind">${esc(kLabel)}</span><span class="crew-pop-st is-${esc(st)}">${esc(stLabel)}</span></span></span>`;
+        const linkHTML = link
+          ? `<a class="crew-pop-link" href="${link}" title="${esc(tip)}">${inner}</a>`
+          : `<div class="crew-pop-link" title="${esc(tip)}">${inner}</div>`;
+        return `<div class="crew-pop-item${splitCls}">${linkHTML}<button type="button" class="chip-stop crew-pop-stop" data-stop-worker="${esc(w.name)}" title="停止 ${esc(w.name)}" aria-label="停止 ${esc(w.name)}">×</button></div>`;
+      }).join("")}</div>`;
+  }
+  function toggleCrewPop(forceOpen, { restore = true } = {}) {
+    const pop = $("#crew-pop"), btn = $("#crew-badge-btn");
+    if (!pop) return;
+    const active = (sup.workers || []).filter(workerActive);
+    const next = forceOpen === undefined ? !crewPopOpen : Boolean(forceOpen);
+    if (next && (!active.length || !btn)) return;
+    if (next === crewPopOpen && pop.hidden === !next) return;
+    if (next) {
+      pop._return = document.activeElement === document.body ? btn : document.activeElement;
+      const rp = $("#router-pop");
+      if (rp && !rp.hidden) toggleRouterPop(false);
+      if (typeof toggleNotebookPop === "function") toggleNotebookPop(false);
+      if (typeof toggleQuotaPop === "function") toggleQuotaPop(false);
+    }
+    crewPopOpen = next;
+    pop.hidden = !next;
+    syncCrewBadgeState();
+    if (next) {
+      prevCrewPopSig = "";
+      renderCrewPop(active);
+      positionCrewPop();
+    } else {
+      if (restore) restoreFocus(pop._return || btn);
+      pop._return = null;
+    }
+  }
+  function renderCrewUI(active = (sup.workers || []).filter(workerActive)) {
+    const crewEl = $("#crew");
+    if (!crewEl) return false;
+    const activeSplitHref = isSplitOpen() ? splitTarget.href : "";
+    let crewHTML = "";
+    if (!active.length) {
+      if (crewPopOpen) toggleCrewPop(false, { restore: false });
+      prevCrewPopSig = "";
+      crewEl.hidden = true;
+    } else {
+      const useBadge = active.length >= 2 || narrow();
+      if (!useBadge) {
+        if (crewPopOpen) toggleCrewPop(false, { restore: false });
+        prevCrewPopSig = "";
+        const w = active[0];
+        const st = workerStatus(w);
+        const link = workerHref(w.name);
+        const tip = workerTip(w, st);
+        const splitCls = activeSplitHref && link === activeSplitHref ? " is-split-active" : "";
+        crewHTML = `<span class="chip-wrap crew-single${splitCls}"><a class="chip" ${link ? `href="${link}"` : ""} title="${esc(tip)}"><span class="dot ${esc(st)}"></span><span class="chip-name">${esc(w.name)}</span></a><button type="button" class="chip-stop" data-stop-worker="${esc(w.name)}" title="停止 ${esc(w.name)}" aria-label="停止 ${esc(w.name)}">×</button></span>`;
+      } else {
+        const badgeDot = badgeDotFor(active);
+        const anySplit = Boolean(activeSplitHref && active.some((w) => workerHref(w.name) === activeSplitHref));
+        const badgeTip = active.map((w) => workerTip(w, workerStatus(w))).join("\n");
+        crewHTML = `<button type="button" class="crew-badge${anySplit ? " is-split-active" : ""}" id="crew-badge-btn" aria-controls="crew-pop" aria-expanded="false" aria-haspopup="dialog" title="${esc(badgeTip)}"><span class="dot ${esc(badgeDot)}"></span><span class="crew-badge-label">执行中</span><span class="crew-badge-sep" aria-hidden="true">·</span><span class="crew-badge-cnt">${active.length}</span><svg class="crew-badge-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5"/></svg></button>`;
+      }
+      crewEl.hidden = false;
+    }
+    const crewChanged = crewHTML !== prevCrewSig;
+    if (crewChanged) {
+      prevCrewSig = crewHTML;
+      crewEl.innerHTML = crewHTML;
+    }
+    if (active.length && (active.length >= 2 || narrow())) {
+      syncCrewBadgeState();
+      if (crewPopOpen) {
+        renderCrewPop(active);
+        positionCrewPop();
+      }
+    }
+    return crewChanged;
+  }
+
   function renderSuper(force) {
     if (superRenderQueued && sideVersion !== sidebarVersion()) renderSide();
     const queuedOpts = superRenderPendingOpts;
@@ -965,24 +1107,12 @@
     const active = sup.workers.filter(workerActive);
     if (view === "collie") renderTarget();
     const multiM = runnableMachines().length > 1 || (state.machines || []).some((m) => !m.local);
-    const activeSplitHref = isSplitOpen() ? splitTarget.href : "";
-    const crewHTML = active.length ? `<span class="crew-label">执行中</span>` + active.map((w) => {
-      const link = workerHref(w.name);
-      const wWhere = multiM && w.machine ? `<span class="wm">@${esc(machineName(w.machine))}</span>` : "";
-      const tip = [STATUS_LABEL[workerStatus(w)] || workerStatus(w), w.task || ""].filter(Boolean).join(" · ");
-      const splitCls = activeSplitHref && link === activeSplitHref ? " is-split-active" : "";
-      return `<span class="chip-wrap${splitCls}"><a class="chip" ${link ? `href="${link}"` : ""} title="${esc(tip)}"><span class="dot ${esc(workerStatus(w))}"></span>${esc(w.name)}${wWhere}<span class="k">${esc(KIND_LABEL[w.kind] || w.kind)}</span></a><button type="button" class="chip-stop" data-stop-worker="${esc(w.name)}" title="停止 ${esc(w.name)}">×</button></span>`;
-    }).join("") : "";
     const box = $("#super-thread");
     const scroller = box.parentElement;
     bindSuperScrollGuard();
     const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
     const preAnchor = (!forceDom && !scrollBottom && !onRouteEnter && !jumpScrolling && (!atBottom || isDetached || preservePos)) ? captureSuperAnchor(box, scroller) : null;
-    const crewChanged = crewHTML !== prevCrewSig;
-    if (crewChanged) {
-      prevCrewSig = crewHTML;
-      $("#crew").innerHTML = crewHTML;
-    }
+    const crewChanged = renderCrewUI(active);
     const allEntries = chatEntries();
     let prevRole = "";
     const chunks = [];
@@ -1070,7 +1200,7 @@
             const savedDraft = inlineDecisionDrafts.get(e.id) || "";
             const hasDraft = !inlineOpen && savedDraft.trim().length > 0;
             return `<div class="decision-wrap${recCls}${inlineOpen ? " is-inline-open" : ""}" data-decision="${esc(e.id)}"><div class="reply-opts${recCls}" data-entry="${esc(e.id)}">${opts.map((o) =>
-              `<button type="button" class="reply-opt" data-opt="${esc(o)}"><span class="reply-opt-txt">${esc(o)}</span></button>`).join("")}<button type="button" class="reply-more-btn" data-toggle-inline="${esc(e.id)}" aria-expanded="${inlineOpen ? "true" : "false"}"${inlineOpen ? " hidden" : ""}>${ICON_EDIT_MINI}<span>补充一句</span>${hasDraft ? `<span class="draft-dot" aria-label="有草稿"></span>` : ""}</button><form class="reply-inline" data-inline-box="${esc(e.id)}"${inlineOpen ? "" : " hidden"}><input type="text" class="ri-input" data-inline-input="${esc(e.id)}" placeholder="自由输入回复…" autocomplete="off"><button type="button" class="reply-inline-cancel" data-inline-cancel="${esc(e.id)}" title="收起" aria-label="收起">${ICON_X}</button><button type="submit" class="reply-inline-send" title="发送" aria-label="发送" disabled>${ICON_SEND_MINI}</button></form></div></div>`;
+              `<button type="button" class="reply-opt" data-opt="${esc(o)}"><span class="reply-opt-txt">${esc(o)}</span></button>`).join("")}<button type="button" class="reply-more-btn" data-toggle-inline="${esc(e.id)}" aria-expanded="${inlineOpen ? "true" : "false"}"${inlineOpen ? " hidden" : ""}>${ICON_EDIT_MINI}<span>补充一句</span>${hasDraft ? `<span class="draft-dot" aria-label="有草稿"></span>` : ""}</button></div><form class="reply-inline" data-inline-box="${esc(e.id)}"${inlineOpen ? "" : " hidden"}><textarea class="ri-input" data-inline-input="${esc(e.id)}" rows="1" placeholder="自由输入回复…" autocomplete="off" enterkeyhint="send"></textarea><div class="reply-inline-acts"><button type="button" class="reply-inline-cancel" data-inline-cancel="${esc(e.id)}" title="收起" aria-label="收起">${ICON_X}</button><button type="submit" class="reply-inline-send" title="发送" aria-label="发送" disabled>${ICON_SEND_MINI}</button></div></form></div>`;
           }
           const res = resolveDecisionInfo(e, idx, allEntries);
           if (res) {
@@ -1441,7 +1571,7 @@
           box._livePlanKey = "";
           box._livePlanHtml = "";
           const dotSt = collieDot(r.status);
-          pushChunk("live", `<div class="collie-live"><span class="avatar"><img src="/icon.svg" alt=""></span><div class="collie-live-pill"><span class="dot ${esc(dotSt)}"></span><span>${esc(liveLabel)}</span></div></div>`);
+          pushChunk("live", `<div class="collie-live"><span class="avatar"><img src="/icon.svg" alt=""></span><div class="collie-live-pill"><span class="dot ${esc(dotSt)}"></span><span class="collie-live-text" title="${esc(liveLabel)}">${esc(liveLabel)}</span></div></div>`);
         }
       } else {
         box._livePlanKey = "";
@@ -1599,16 +1729,59 @@
     </div>`;
   }
 
-  $("#crew")?.addEventListener("click", async (e) => {
-    const stop = e.target.closest("[data-stop-worker]")?.dataset.stopWorker;
+  async function stopCrewWorker(stop) {
     if (!stop) return;
-    e.preventDefault();
     if (!confirm(`停止任务「${stop}」？`)) return;
     try {
       await api("/api/super/stop", { body: { worker: stop } });
       toast(`已停止 ${stop}`);
     } catch (err) { toast(err.message, "attn"); }
+  }
+  $("#crew")?.addEventListener("click", async (e) => {
+    const stop = e.target.closest("[data-stop-worker]")?.dataset.stopWorker;
+    if (stop) {
+      e.preventDefault();
+      e.stopPropagation();
+      await stopCrewWorker(stop);
+      return;
+    }
+    if (e.target.closest("#crew-badge-btn")) {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleCrewPop();
+    }
   });
+  $("#crew-pop")?.addEventListener("click", async (e) => {
+    const stop = e.target.closest("[data-stop-worker]")?.dataset.stopWorker;
+    if (stop) {
+      e.preventDefault();
+      e.stopPropagation();
+      await stopCrewWorker(stop);
+      return;
+    }
+    const link = e.target.closest(".crew-pop-link[href]");
+    if (link) {
+      toggleCrewPop(false, { restore: false });
+    }
+  });
+  document.addEventListener("click", (e) => {
+    if (crewPopOpen && !e.target?.closest?.("#crew, #crew-pop")) toggleCrewPop(false);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && crewPopOpen) {
+      e.preventDefault();
+      toggleCrewPop(false);
+    }
+  });
+  const syncCrewViewport = () => {
+    if (view === "collie") {
+      renderCrewUI((sup.workers || []).filter(workerActive));
+      if (crewPopOpen) positionCrewPop();
+      if (openInlineDecisionId) syncInlineDecisionInputs($("#super-thread"));
+    }
+  };
+  window.addEventListener("resize", syncCrewViewport, { passive: true });
+  matchMedia("(max-width: 760px)").addEventListener?.("change", syncCrewViewport);
 
   $("#super-thread").addEventListener("click", (e) => {
     if (e.target.closest("[data-load-older]")) {
@@ -1758,7 +1931,10 @@
     const pop = $("#router-pop"), btn = $("#router-cfg-btn");
     if (!pop) return;
     const open = forceOpen === undefined ? pop.hidden : !!forceOpen;
-    if (open && pop.hidden) pop._return = document.activeElement === document.body ? btn : document.activeElement;
+    if (open && pop.hidden) {
+      pop._return = document.activeElement === document.body ? btn : document.activeElement;
+      toggleCrewPop(false, { restore: false });
+    }
     pop.hidden = !open;
     btn?.classList.toggle("open", open);
     btn?.setAttribute("aria-expanded", String(open));
@@ -2337,8 +2513,9 @@
       if (!openInlineDecisionId) composingInlineId = "";
       renderSuper();
       if (openInlineDecisionId === id) {
-        const inp = $(`#super-thread input[data-inline-input="${CSS.escape(id)}"]`);
+        const inp = $(`#super-thread [data-inline-input="${CSS.escape(id)}"]`);
         if (inp) {
+          growInlineInput(inp);
           inp.focus();
           const len = inp.value?.length || 0;
           if (len && typeof inp.setSelectionRange === "function") inp.setSelectionRange(len, len);
@@ -2389,40 +2566,46 @@
     }
   }
   $("#super-thread").addEventListener("compositionstart", (ev) => {
-    const inp = ev.target.closest?.("input[data-inline-input]");
+    const inp = ev.target.closest?.("[data-inline-input]");
     if (inp) composingInlineId = inp.dataset.inlineInput || "";
   });
   $("#super-thread").addEventListener("compositionend", (ev) => {
-    const inp = ev.target.closest?.("input[data-inline-input]");
+    const inp = ev.target.closest?.("[data-inline-input]");
     if (!inp) return;
     const id = inp.dataset.inlineInput || "";
     if (composingInlineId === id) composingInlineId = "";
     inlineDecisionDrafts.set(id, inp.value);
+    growInlineInput(inp);
     const btn = inp.closest("form.reply-inline")?.querySelector(".reply-inline-send");
     if (btn) btn.disabled = !inp.value.trim();
   });
   $("#super-thread").addEventListener("input", (ev) => {
-    const inp = ev.target.closest?.("input[data-inline-input]");
+    const inp = ev.target.closest?.("[data-inline-input]");
     if (!inp) return;
     const id = inp.dataset.inlineInput;
     inlineDecisionDrafts.set(id, inp.value);
+    growInlineInput(inp);
     const btn = inp.closest("form.reply-inline")?.querySelector(".reply-inline-send");
     if (btn) btn.disabled = !inp.value.trim();
   });
   $("#super-thread").addEventListener("keydown", (ev) => {
-    const inp = ev.target.closest?.("input[data-inline-input]");
+    const inp = ev.target.closest?.("[data-inline-input]");
     if (!inp) return;
     const id = inp.dataset.inlineInput || "";
     const composing = Boolean(ev.isComposing || ev.keyCode === 229 || (id && composingInlineId === id));
-    if (composing) {
-      if (ev.key === "Enter") ev.preventDefault();
-      return;
-    }
+    if (composing) return;
     if (ev.key === "Escape") {
       ev.preventDefault();
       openInlineDecisionId = "";
       renderSuper();
       restoreFocus($(`[data-toggle-inline="${CSS.escape(id)}"]`));
+      return;
+    }
+    if (ev.key === "Enter" && !ev.shiftKey && !ev.altKey) {
+      ev.preventDefault();
+      const text = (inp.value || "").trim();
+      if (!text || composingInlineId === id) return;
+      submitDecision(id, text, true);
     }
   });
   $("#super-thread").addEventListener("submit", async (ev) => {
@@ -2430,7 +2613,7 @@
     if (!form) return;
     ev.preventDefault();
     const id = form.dataset.inlineBox;
-    const inp = form.querySelector("input[data-inline-input]");
+    const inp = form.querySelector("[data-inline-input]");
     const text = (inp?.value || "").trim();
     if (!text || composingInlineId === id) return;
     await submitDecision(id, text, true);

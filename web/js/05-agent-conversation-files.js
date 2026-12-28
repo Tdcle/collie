@@ -1017,7 +1017,7 @@
       }
     } else if (l.status === "working" && (l.tail || (!nextText && l.meta))) {
       box._planKey = "";
-      html = `<div class="live-working"><span class="dot working"></span><pre>${esc(l.tail || "正在生成回复…")}</pre>${l.meta ? `<span class="meta">${esc(l.meta)}</span>` : ""}</div>`;
+      html = `<div class="live-working"><span class="dot working"></span><pre title="${esc(l.tail || "正在生成回复…")}">${esc(l.tail || "正在生成回复…")}</pre>${l.meta ? `<span class="meta">${esc(l.meta)}</span>` : ""}</div>`;
     } else if (l.status === "blocked" && l.approval) {
       box._planKey = "";
       const v = find(current);
@@ -1353,6 +1353,9 @@
     if (img) { img.removeAttribute("src"); img.hidden = true; img.classList.remove("zoomed"); }
     syncLbZoomUI(false);
     if (lbUrl) { URL.revokeObjectURL(lbUrl); lbUrl = ""; }
+    const dl = $("#ilb-dl"), openBtn = $("#ilb-open");
+    if (dl) { dl.hidden = true; dl.removeAttribute("href"); }
+    if (openBtn) { openBtn.hidden = true; openBtn.removeAttribute("href"); }
     lbCurrent = null;
     syncLocalHeadButtons("ilb", null);
   }
@@ -1371,23 +1374,24 @@
     syncLbZoomUI(false);
     syncLbGalleryUI();
     dl.hidden = true;
-    if (openBtn) openBtn.hidden = true;
+    dl.removeAttribute("href");
+    if (openBtn) { openBtn.hidden = true; openBtn.removeAttribute("href"); }
     lbCurrent = null;
     syncLocalHeadButtons("ilb", null);
     if (lbUrl) { URL.revokeObjectURL(lbUrl); lbUrl = ""; }
 
-    const bindReady = (srcUrl) => {
+    const bindReady = (srcUrl, openUrl = srcUrl) => {
       note.hidden = true;
       img.src = srcUrl;
       img.hidden = false;
       dl.href = srcUrl;
       dl.download = fname;
       dl.hidden = false;
-      if (openBtn) { openBtn.href = srcUrl; openBtn.hidden = false; }
+      if (openBtn) { openBtn.href = openUrl; openBtn.hidden = false; }
     };
 
     if (isHttp) {
-      bindReady(path);
+      bindReady(path, path);
       if (!dlg.open) dlg.showModal();
       return;
     }
@@ -1414,7 +1418,7 @@
       $("#ilb-info").textContent = where + f.path + (f.size ? " · " + fmtSize(f.size) : "");
       const ext = fname.split(".").pop().toLowerCase();
       lbUrl = URL.createObjectURL(new Blob([f.blob], { type: IMG_TYPE[ext] || "image/" + ext }));
-      bindReady(lbUrl);
+      bindReady(lbUrl, wideFileHash(path, f.machine || ""));
     } catch (err) {
       if (seq !== lbSeq || signal.aborted) return;
       note.textContent = err.message || "原图读取失败";
@@ -1453,6 +1457,9 @@
     transfers.light?.abort();
     lbSeq++;
     if (lbUrl) { URL.revokeObjectURL(lbUrl); lbUrl = ""; }
+    const dl = $("#ilb-dl"), openBtn = $("#ilb-open");
+    if (dl) { dl.hidden = true; dl.removeAttribute("href"); }
+    if (openBtn) { openBtn.hidden = true; openBtn.removeAttribute("href"); }
     lbCurrent = null;
     syncLocalHeadButtons("ilb", null);
   });
@@ -2375,6 +2382,7 @@
     if (wideImg) { e.preventDefault(); openImageModal(wideImg.dataset.wideImg, wideImg); return; }
     const a = e.target.closest("a.fpath");
     if (!a) return;
+    if (e.defaultPrevented || (typeof e.button === "number" && e.button !== 0) || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
     const p = a.dataset.path;
     if (view === "file" && !IMG_EXT.test((p || "").split(/[?#]/)[0])) {
@@ -2627,7 +2635,17 @@
   const mdCache = new Map();
   const mdBudget = 4 << 20;
   let mdBytes = 0;
+  let mdMachinesSig = "";
   function md(src, streaming = false) {
+    const sig = (state.machines || [])
+      .filter((m) => m && !m.hub)
+      .map((m) => `${m.id || ""}:${m.os || ""}:${m.home || ""}:${m.local ? 1 : 0}`)
+      .join("|");
+    if (sig !== mdMachinesSig) {
+      mdMachinesSig = sig;
+      mdCache.clear();
+      mdBytes = 0;
+    }
     const key = String(src || "");
     if (streaming) return mdRender(key, true);
     const hit = mdCache.get(key);
@@ -2690,6 +2708,7 @@
         return false;
       }
     };
+    const fpathHref = (rawP) => esc(wideFileHash(rawP, inferMachineByPath(rawP) || ""));
     const inline = (s) => {
       const spans = [];
       const hold = (h) => `\u0001${spans.push(h) - 1}\u0001`;
@@ -2699,7 +2718,7 @@
           const cleanP = parseInlineCodePath(raw);
           if (cleanP) {
             const ep = esc(cleanP);
-            return hold(`<a class="fpath code-fpath" href="#" data-path="${ep}" title="打开 ${ep}"><code class="code-link">${c}</code></a>`);
+            return hold(`<a class="fpath code-fpath" href="${fpathHref(cleanP)}" data-path="${ep}" title="打开 ${ep}"><code class="code-link">${c}</code></a>`);
           }
           if (isPureHttpUrl(raw)) {
             const eu = esc(raw);
@@ -2729,14 +2748,14 @@
         .replace(/\[([^\]\n]+)\]\(&lt;(?:file:\/\/\/?)?((?:\/|~[\\/]|[A-Za-z]:[\\/])[^&#\r\n]*?(?:&amp;[^&#\r\n]*?)*)(?:#[^&\r\n]*)?&gt;\)/g, (_, label, p) => {
           p = p.replace(/&amp;/g, "&").replace(/:\d+(?:[-:]\d+)?$/, "");
           try { p = decodeURI(p); } catch {}
-          return hold(`<a class="fpath" href="#" data-path="${esc(p)}" title="${esc(p)}">${label}</a>`);
+          return hold(`<a class="fpath" href="${fpathHref(p)}" data-path="${esc(p)}" title="${esc(p)}">${label}</a>`);
         })
         .replace(/\[([^\]\n]+)\]\((?:file:\/\/\/?)?((?:\/|~[\\/]|[A-Za-z]:[\\/])[^)\s"#]+)(?:#[^)\s"]*)?\)/g, (_, label, p) => {
           p = p.replace(/&amp;/g, "&").replace(/:\d+(?:[-:]\d+)?$/, "");
           try { p = decodeURI(p); } catch {}
-          return hold(`<a class="fpath" href="#" data-path="${esc(p)}" title="${esc(p)}">${label}</a>`);
+          return hold(`<a class="fpath" href="${fpathHref(p)}" data-path="${esc(p)}" title="${esc(p)}">${label}</a>`);
         })
-        .replace(FILE_RE, (_, pre, p) => pre + hold(`<a class="fpath" href="#" data-path="${p}" title="打开这个文件">${p}</a>`))
+        .replace(FILE_RE, (_, pre, p) => pre + hold(`<a class="fpath" href="${fpathHref(unesc(p))}" data-path="${p}" title="打开这个文件">${p}</a>`))
         .replace(URL_RE, (rawU) => {
           const [u, tail] = trimBalancedURL(rawU);
           if (!u) return rawU;

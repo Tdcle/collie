@@ -518,7 +518,7 @@ const fakeSendBtn = { disabled: true };
 const fakeInp = {
   dataset: { inlineInput: "e2" },
   value: "先只跑息肉子集",
-  closest: (s) => s === "input[data-inline-input]" ? fakeInp : (s === "form.reply-inline" ? { querySelector: () => fakeSendBtn } : null),
+  closest: (s) => s === "[data-inline-input]" ? fakeInp : (s === "form.reply-inline" ? { querySelector: () => fakeSendBtn } : null),
 };
 for (const fn of (auth.listeners.get("#super-thread:input") || [])) {
   fn({ target: fakeInp });
@@ -623,7 +623,7 @@ async function runSSERecoveryTests() {
             dec.parentElement = row;
             dec.parentNode = row;
             if (chunk.includes("decision-wrap is-receded") || chunk.includes("is-receded")) dec.classList.add("is-receded");
-            const inp = makeNode("input");
+            const inp = makeNode("textarea");
             inp.dataset.inlineInput = decMatch[1];
             inp.parentElement = dec;
             inp.parentNode = dec;
@@ -689,7 +689,7 @@ async function runSSERecoveryTests() {
           const r = this._children.find((c) => c._decisionId === mDec[1]);
           return r?._decEl || null;
         }
-        const mInp = /input\[data-inline-input="([^"]+)"\]/.exec(sel);
+        const mInp = /\[data-inline-input="([^"]+)"\]/.exec(sel);
         if (mInp) {
           const r = this._children.find((c) => c._decisionId === mInp[1]);
           return r?._inlineInp || null;
@@ -698,13 +698,13 @@ async function runSSERecoveryTests() {
         return getEl(sel);
       },
       querySelectorAll(sel) {
-        if (sel === "input[data-inline-input]") {
+        if (sel === "[data-inline-input]") {
           return this._children.map((c) => c._inlineInp).filter(Boolean);
         }
         return [];
       },
       closest(sel) {
-        if (sel === "input[data-inline-input]" && this.dataset?.inlineInput) return this;
+        if (sel === "[data-inline-input]" && this.dataset?.inlineInput) return this;
         return null;
       },
       showModal() { this.open = true; },
@@ -858,7 +858,7 @@ async function runSSERecoveryTests() {
   for (const fn of (elListeners.get("#super-thread:click") || [])) {
     await fn({ preventDefault() {}, target: { closest: (s) => s === "[data-toggle-inline]" ? toggleBtn : null } });
   }
-  const activeInp = threadEl.querySelector('input[data-inline-input="e2"]');
+  const activeInp = threadEl.querySelector('[data-inline-input="e2"]');
   if (!activeInp) throw new Error("Expected live inline decision input for e2 in #super-thread");
   activeInp.focus();
   activeInp.value = "先只跑息肉";
@@ -1373,12 +1373,15 @@ async function runScrollAndWrapTests() {
   // 6a-2. Mobile header two-row anti-overlap & trajectory .event > .ev-row 4-col grid contracts.
   assert.match(cssAll, /\.router-pill\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*overflow:\s*hidden/, "Expected .router-pill to clamp width and clip overflow safely");
   assert.match(cssAll, /#v-collie\s+\.d-head,\s*#detail\s+\.d-head,\s*#v-ext\s+\.d-head\s*\{[^}]*flex-wrap:\s*wrap/, "Expected mobile .d-head across #v-collie/#detail/#v-ext to use two-row flex-wrap layout");
-  assert.match(cssAll, /#v-collie\s+\.router-pill\s*\{[^}]*order:\s*4;[^}]*min-width:\s*0/, "Expected #v-collie .router-pill on Row 2 with min-width:0 on mobile");
+  assert.match(cssAll, /#v-collie\s+\.router-pill\s*\{[^}]*order:\s*6;[^}]*min-width:\s*0/, "Expected #v-collie .router-pill on Row 2 with min-width:0 on mobile");
   assert.match(cssAll, /#detail\s+\.d-meta,\s*#v-ext\s+\.d-meta\s*\{[^}]*flex:\s*1\s+0\s+100%/, "Expected #detail/#v-ext .d-meta to wrap cleanly onto Row 2 on mobile");
   assert.match(cssAll, /\.event\s*>\s*\.ev-row\s*\{\s*grid-template-columns:\s*20px\s+auto\s+minmax\(0,\s*1fr\)\s+auto/, "Expected mobile .event > .ev-row to use 4-col grid so right-side status is never clipped");
   assert(!/\.event\s*\{\s*grid-template-columns:/.test(cssAll), "Regression: mobile 4-col grid must target .event > .ev-row, not .event");
   assert.match(cssAll, /\.event\s*\{\s*margin-inline:\s*0;/, "Expected mobile .event to remove negative margin-inline");
-  assert.match(cssAll, /\.crew\s*\{\s*padding:\s*6px\s+12px;/, "Expected compact mobile #crew padding");
+  assert.match(cssAll, /\.crew-head\s*\{/, "Expected header-integrated .crew-head rule");
+  assert.match(cssAll, /\.crew-badge\s*\{/, "Expected compact .crew-badge rule");
+  assert.match(cssAll, /\.crew-pop\s*\{/, "Expected .crew-pop dropdown rule");
+  assert(!/^\.crew\s*\{/m.test(cssAll), "Old full-width .crew bar rule must be removed");
 
   // 6b. Zero-build bundle module list check against web/bundle.go + assembled app.js syntax check.
   const bundleGo = fs.readFileSync("web/bundle.go", "utf8");
@@ -6372,4 +6375,544 @@ async function runLayoutRelocationAndQuotaDedupTests() {
 
 await runLayoutRelocationAndQuotaDedupTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup).");
+// 18. Composer send-hint removal, --opt inline textarea, flat live status rows, and header #crew / #crew-pop
+async function runHeaderCrewAndInlineTextareaPolishTests() {
+  const idxHTML = fs.readFileSync("web/index.html", "utf8");
+  const cssAll = fs.readdirSync("web/css").filter((f) => f.endsWith(".css")).sort()
+    .map((f) => fs.readFileSync("web/css/" + f, "utf8")).join("\n");
+  const js04 = fs.readFileSync("web/js/04-sessions-quota-devices.js", "utf8");
+
+  // Item 1: Remove send-hint text across markup, JS, and CSS while keeping icon-only quota + send button
+  assert(!idxHTML.includes("super-send-hint") && !idxHTML.includes("send-hint"), "web/index.html must not contain #super-send-hint or .send-hint");
+  assert(!js04.includes("super-send-hint"), "04-sessions-quota-devices.js must not reference #super-send-hint");
+  assert(!cssAll.includes(".send-hint"), "CSS must not retain .send-hint rules");
+  const cbarMatch = /<form class="composer" id="super-composer">[\s\S]*?<div class="cbar">([\s\S]*?)<\/div>\s*<\/div>/.exec(idxHTML);
+  assert(cbarMatch, "Missing #super-composer .cbar");
+  const afterSpacer = cbarMatch[1].split('<span class="spacer"></span>')[1] || "";
+  assert(afterSpacer.includes('id="quota-btn"') && afterSpacer.includes('id="super-send"') && !afterSpacer.includes("send-hint"), "Bottom-right of #super-composer .cbar must only keep icon-only #quota-btn and #super-send");
+
+  // Item 2 CSS checks: fixed/full-width auto-wrapping textarea
+  const inlineRule = cssAll.match(/\.reply-inline\s*\{[^}]+\}/)?.[0] || "";
+  const riInputRule = cssAll.match(/\.reply-inline\s+\.ri-input\s*\{[^}]+\}/)?.[0] || "";
+  assert.match(inlineRule, /max-width:\s*min\(560px,\s*100%\)/, ".reply-inline must clamp width inside message card");
+  assert.match(riInputRule, /white-space:\s*pre-wrap/, ".ri-input must wrap lines");
+  assert.match(riInputRule, /overflow-wrap:\s*anywhere/, ".ri-input must break long tokens");
+  assert.match(riInputRule, /resize:\s*none/, ".ri-input must disable manual resize handle");
+
+  // Item 3 CSS checks: flat live running status rows (no capsule background/border/radius/shadow, single-line ellipsis)
+  for (const [sel, re] of [
+    [".collie-live-pill", /^\.collie-live-pill\s*\{[^}]+\}/m],
+    [".live-working", /^\.live-working\s*\{[^}]+\}/m],
+    [".working-row", /^\.working-row\s*\{[^}]+\}/m],
+  ]) {
+    const block = cssAll.match(re)?.[0] || "";
+    assert(block, `Missing CSS block for ${sel}`);
+    assert.match(block, /background:\s*transparent/, `${sel} must remove background bubble`);
+    assert.match(block, /border:\s*0\b/, `${sel} must remove border`);
+    assert.match(block, /border-radius:\s*0\b/, `${sel} must remove border-radius`);
+    assert.match(block, /box-shadow:\s*none/, `${sel} must remove box-shadow`);
+  }
+  assert.match(cssAll, /\.collie-live-pill\s*>\s*\.collie-live-text[\s\S]*?text-overflow:\s*ellipsis/, ".collie-live-text must ellipsis long single-line status text");
+  const livePreRule = cssAll.match(/\.live-working\s+pre\s*\{[^}]+\}/)?.[0] || "";
+  assert.match(livePreRule, /white-space:\s*nowrap/, ".live-working pre must stay single-line");
+  assert.match(livePreRule, /text-overflow:\s*ellipsis/, ".live-working pre must ellipsis long commands");
+  const workTxtRule = cssAll.match(/\.working-row\s*>\s*\.working-row-text\s*\{[^}]+\}/)?.[0] || "";
+  assert.match(workTxtRule, /white-space:\s*nowrap/, ".working-row-text must stay single-line");
+  assert.match(workTxtRule, /text-overflow:\s*ellipsis/, ".working-row-text must ellipsis long single-line status text");
+
+  // Item 4 static HTML checks: #crew inside #v-collie header.d-head left of [data-head-slot], #crew-pop inside #v-collie
+  const vCollieMatch = /<section class="view" id="v-collie"[^>]*>([\s\S]*?)<\/section>/.exec(idxHTML);
+  assert(vCollieMatch, "Missing #v-collie section");
+  const dHeadMatch = /<header class="d-head">([\s\S]*?)<\/header>/.exec(vCollieMatch[1]);
+  assert(dHeadMatch, "Missing #v-collie header.d-head");
+  const crewPos = dHeadMatch[1].indexOf('id="crew"');
+  const slotPos = dHeadMatch[1].indexOf("data-head-slot");
+  assert(crewPos > -1 && slotPos > crewPos, "#crew must live inside #v-collie header.d-head to the left of [data-head-slot]");
+  assert(vCollieMatch[1].includes('id="crew-pop"'), "#crew-pop must live inside #v-collie");
+  assert(!idxHTML.includes('<div class="crew" id="crew"></div>'), "Standalone full-width #crew strip must be removed from web/index.html");
+
+  // Runtime checks for Item 2 (textarea key semantics), Item 3 (.collie-live-text), and Item 4 (0 / 1 desktop / 1 mobile / >=2 workers + Esc & outside close)
+  async function bootPolish({ isMobile = false, workers = [], router = { alive: true, status: "working", kind: "codex", machine: "mac", activity: "执行超长测试命令 go test ./internal/collie/... -count=1" } } = {}) {
+    const docListeners = new Map();
+    const elListeners = new Map();
+    const attrs = new Map();
+    const posted = [];
+    const makeEl = (id = "") => {
+      const classes = new Set();
+      const el = {
+        id, hidden: id === "#crew" || id === "#crew-pop" || id === "#router-pop" || id === "#quota-pop" || id === "#notebook-pop",
+        value: "", textContent: "", innerHTML: "", title: "", href: "", open: false, disabled: false,
+        dataset: {}, style: { setProperty() {} }, scrollHeight: 48,
+        classList: {
+          add(...cs) { cs.forEach((c) => classes.add(c)); },
+          remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+          toggle(c, force) {
+            const on = force === undefined ? !classes.has(c) : Boolean(force);
+            if (on) classes.add(c); else classes.delete(c);
+            return on;
+          },
+          contains(c) { return classes.has(c); },
+        },
+        children: [], childElementCount: 0, scrollTop: 0, clientHeight: 600, offsetWidth: 320,
+        selectedOptions: [],
+        addEventListener(ev, fn) {
+          const k = `${id}:${ev}`;
+          if (!elListeners.has(k)) elListeners.set(k, []);
+          elListeners.get(k).push(fn);
+        },
+        removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+        setAttribute(k, v) { attrs.set(`${id}:${k}`, String(v)); },
+        getAttribute(k) { return attrs.get(`${id}:${k}`) ?? null; },
+        removeAttribute(k) { attrs.delete(`${id}:${k}`); },
+        focus() { ctx.document.activeElement = this; }, select() {}, click() {}, scrollTo() {},
+        getBoundingClientRect() {
+          if (id === "#v-collie") return { left: 0, top: 0, right: isMobile ? 375 : 1440, bottom: 900, width: isMobile ? 375 : 1440, height: 900 };
+          if (id === "#crew-badge-btn") return { left: 200, top: 14, right: 290, bottom: 44, width: 90, height: 30 };
+          return { left: 0, top: 0, right: 900, bottom: 40, width: 80, height: 32 };
+        },
+        querySelector(s) {
+          if (s === "[data-head-slot]") return getEl(id + ":slot");
+          if (s === "[data-split-stop]") return getEl(id + ":stop");
+          if (s === "[data-split-unfold]") return getEl(id + ":unfold");
+          if (s.includes("data-inline-input")) return getEl("#inline-ta-e2");
+          if (s === ".reply-inline-send") return getEl("#inline-send-e2");
+          return getEl(s);
+        },
+        querySelectorAll: () => [],
+        closest: () => null,
+        showModal() { this.open = true; },
+        close() { this.open = false; },
+      };
+      el.parentElement = el;
+      el.parentNode = el;
+      return el;
+    };
+    const els = new Map();
+    const getEl = (s) => {
+      if (!els.has(s)) els.set(s, makeEl(s));
+      return els.get(s);
+    };
+    const ctx = {
+      console,
+      confirm: () => true,
+      setTimeout: (fn) => { Promise.resolve().then(fn); return 1; },
+      clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+      requestAnimationFrame: (fn) => { fn(); return 1; }, cancelAnimationFrame() {},
+      URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
+      innerWidth: isMobile ? 375 : 1440, innerHeight: isMobile ? 812 : 900, isSecureContext: true,
+      navigator: { platform: "Win32", clipboard: { writeText: async () => {} } },
+      localStorage: { getItem: () => null, setItem() {} },
+      sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      location: {
+        href: "https://hub.example/#/collie", origin: "https://hub.example",
+        pathname: "/", search: "", hash: "#/collie", hostname: "hub.example", protocol: "https:",
+        replace(h) { this.hash = h; }, reload() {},
+      },
+      history: { replaceState() {} },
+      matchMedia: (q) => ({ matches: isMobile && String(q).includes("760px"), addEventListener() {} }),
+      MutationObserver: class { observe() {} },
+      EventSource: class {
+        static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
+        constructor() { this.readyState = 1; }
+        addEventListener(name, fn) { if (name === "super") this._onSuper = fn; }
+        close() { this.readyState = 2; }
+      },
+      Event: class { constructor(t) { this.type = t; } },
+      dispatchEvent() {}, addEventListener() {},
+      document: {
+        hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null,
+        hasFocus: () => true,
+        getElementById: (id) => getEl("#" + id),
+        querySelector: (s) => s === "dialog[open]" ? null : getEl(s),
+        querySelectorAll: () => [],
+        createElement: (t) => makeEl(t),
+        addEventListener(ev, fn) {
+          if (!docListeners.has(ev)) docListeners.set(ev, []);
+          docListeners.get(ev).push(fn);
+        },
+      },
+      fetch: async (u, init = {}) => {
+        const s = String(u);
+        if (s === "/api/super/say" && init.method === "POST") {
+          posted.push(JSON.parse(init.body));
+          return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ entry: "u-new" }) };
+        }
+        if (s.includes("/api/super")) {
+          return {
+            ok: true, status: 200, headers: { get: () => "" },
+            json: async () => ({
+              router,
+              entries: [
+                { id: "e1", role: "user", text: "开始执行", at: new Date().toISOString() },
+                { id: "e2", role: "collie", text: "请选择方案：", options: ["方案 A", "方案 B"], at: new Date().toISOString() },
+              ],
+              pending: [{ id: "e2", at: new Date().toISOString(), summary: "请选择方案：", options: ["方案 A", "方案 B"] }],
+              workers,
+            }),
+          };
+        }
+        if (s.includes("/api/state")) {
+          return {
+            ok: true, status: 200, headers: { get: () => "" },
+            json: async () => ({
+              ok: true,
+              machines: [
+                { id: "mac", name: "Mac", os: "darwin/arm64", online: true, agents: ["codex", "agy"] },
+                { id: "wlc", name: "Win", os: "windows/amd64", online: true, agents: ["codex", "agy"] },
+              ],
+              agents: [{ pane_id: "p1", name: "worker-alpha-very-long-name", is_agent: true, kind: "codex", machine: "wlc", cwd: "/tmp/a", status: "working" }],
+              shells: [], projects: [], sessions: [], hubs: [], session_meta: {},
+            }),
+          };
+        }
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true, sessions: [], models: [], efforts: [], hubs: [] }) };
+      },
+    };
+    ctx.window = ctx; ctx.self = ctx;
+    vm.createContext(ctx);
+    vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+    vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+    vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+    vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+    vm.runInContext(withFixture(appJS, "openSplit, isSplitOpen, toggleCrewPop, renderCrewUI, renderSuper"), ctx, { filename: "web/app.js" });
+    await new Promise((r) => setTimeout(r, 40));
+    return { ctx, getEl, elListeners, docListeners, posted, attrs };
+  }
+
+  // Case A: 0 active workers -> #crew completely hidden & empty, live status text has .collie-live-text + title
+  const zero = await bootPolish({ workers: [] });
+  assert.equal(zero.getEl("#crew").hidden, true, "0 active workers must hide #crew");
+  assert.equal(zero.getEl("#crew").innerHTML, "", "0 active workers must leave #crew empty");
+  assert.equal(zero.getEl("#crew-pop").hidden, true, "0 active workers must keep #crew-pop hidden");
+  const zThread = zero.getEl("#super-thread").innerHTML;
+  assert(zThread.includes('class="collie-live-text"') && zThread.includes('title="执行超长测试命令'), "Live status row must render .collie-live-text with full title");
+  assert(zThread.includes('<textarea class="ri-input" data-inline-input="e2" rows="1"') && !zThread.includes('<input type="text" class="ri-input"'), "Inline --opt custom input must render as <textarea>, not <input>");
+  assert(zThread.indexOf("</div><form class=\"reply-inline\"") > -1, "form.reply-inline must sit as a sibling row after .reply-opts inside .decision-wrap");
+
+  // Item 2 keyboard semantics: Shift+Enter does NOT submit, IME Enter does NOT submit, Escape closes, plain Enter submits
+  for (const fn of (zero.elListeners.get("#super-thread:click") || [])) {
+    await fn({ preventDefault() {}, target: { closest: (s) => s === "[data-toggle-inline]" ? { dataset: { toggleInline: "e2" } } : null } });
+  }
+  const ta = zero.getEl("#inline-ta-e2");
+  ta.dataset.inlineInput = "e2";
+  ta.value = "第一行\n第二行";
+  ta.closest = (s) => s === "[data-inline-input]" ? ta : null;
+  // Shift+Enter
+  let prevented = false;
+  for (const fn of (zero.elListeners.get("#super-thread:keydown") || [])) {
+    fn({ key: "Enter", shiftKey: true, target: ta, preventDefault() { prevented = true; } });
+  }
+  assert.equal(prevented, false, "Shift+Enter in inline textarea must allow newline");
+  assert.equal(zero.posted.length, 0, "Shift+Enter must not submit decision");
+  // IME composing Enter
+  prevented = false;
+  for (const fn of (zero.elListeners.get("#super-thread:keydown") || [])) {
+    fn({ key: "Enter", isComposing: true, target: ta, preventDefault() { prevented = true; } });
+  }
+  assert.equal(prevented, false, "Enter during IME composition must not be swallowed");
+  assert.equal(zero.posted.length, 0, "Enter during IME composition must not submit");
+  // Escape closes inline input
+  for (const fn of (zero.elListeners.get("#super-thread:keydown") || [])) {
+    fn({ key: "Escape", target: ta, preventDefault() {} });
+  }
+  assert(!zero.getEl("#super-thread").innerHTML.includes("is-inline-open"), "Escape must close inline decision textarea");
+  // Re-open & plain Enter submits
+  for (const fn of (zero.elListeners.get("#super-thread:click") || [])) {
+    await fn({ preventDefault() {}, target: { closest: (s) => s === "[data-toggle-inline]" ? { dataset: { toggleInline: "e2" } } : null } });
+  }
+  prevented = false;
+  for (const fn of (zero.elListeners.get("#super-thread:keydown") || [])) {
+    fn({ key: "Enter", shiftKey: false, isComposing: false, target: ta, preventDefault() { prevented = true; } });
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(prevented, true, "Plain Enter must prevent newline and submit");
+  assert.equal(zero.posted.length, 1, "Plain Enter must POST /api/super/say");
+  assert.equal(zero.posted[0].text, "第一行\n第二行", "Submitted decision text must preserve multi-line content");
+
+  // Case B: 1 active worker on desktop -> single compact pill with .chip-name, full title, stop ×, split-active highlight
+  const oneW = [{ name: "worker-alpha-very-long-name", kind: "codex", machine: "wlc", pane_id: "p1", status: "working", task: "排查前端溢出问题" }];
+  const oneDesk = await bootPolish({ isMobile: false, workers: oneW });
+  assert.equal(oneDesk.getEl("#crew").hidden, false, "1 active worker must show #crew");
+  const oneHTML = oneDesk.getEl("#crew").innerHTML;
+  assert(oneHTML.includes("chip-wrap crew-single") && oneHTML.includes("chip-name") && oneHTML.includes("data-stop-worker=\"worker-alpha-very-long-name\""), "Desktop 1 worker must render compact single pill with stop button");
+  assert(oneHTML.includes("@Win") && oneHTML.includes("codex") && oneHTML.includes("排查前端溢出问题"), "Single pill title must include machine, engine, and task");
+  assert(!oneHTML.includes("crew-badge-btn"), "Desktop 1 worker must NOT collapse into multi-worker badge");
+  oneDesk.ctx.fixture.openSplit({ kind: "pane", id: "p1", href: "#/p/p1" });
+  oneDesk.ctx.fixture.renderSuper({ forceDom: true });
+  assert(oneDesk.getEl("#crew").innerHTML.includes("is-split-active"), "Single pill must carry .is-split-active when open in right split pane");
+
+  // Case C: 1 active worker on mobile -> collapses into 执行中 · 1 badge button
+  const oneMob = await bootPolish({ isMobile: true, workers: oneW });
+  const mobHTML = oneMob.getEl("#crew").innerHTML;
+  assert(mobHTML.includes("crew-badge-btn") && mobHTML.includes("执行中") && mobHTML.includes(">1<"), "Mobile 1 worker must collapse into 执行中 · 1 badge");
+
+  // Case D: >=2 active workers on desktop -> collapses into 执行中 · 2 badge, popover open/Esc/outside-click, Esc does NOT close split while pop open
+  const twoW = [
+    { name: "worker-alpha-very-long-name", kind: "codex", machine: "wlc", pane_id: "p1", status: "working", task: "任务一" },
+    { name: "worker-beta-second", kind: "agy", machine: "mac", pane_id: "p2", status: "blocked", task: "等待审批" },
+  ];
+  const multi = await bootPolish({ isMobile: false, workers: twoW });
+  const multiHTML = multi.getEl("#crew").innerHTML;
+  assert(multiHTML.includes("crew-badge-btn") && multiHTML.includes("执行中") && multiHTML.includes(">2<"), "Desktop >=2 workers must collapse into 执行中 · 2 badge");
+  multi.ctx.fixture.openSplit({ kind: "pane", id: "p1", href: "#/p/p1" });
+  // Open popover
+  for (const fn of (multi.elListeners.get("#crew:click") || [])) {
+    await fn({ preventDefault() {}, stopPropagation() {}, target: { closest: (s) => s === "#crew-badge-btn" ? multi.getEl("#crew-badge-btn") : null } });
+  }
+  assert.equal(multi.getEl("#crew-pop").hidden, false, "Clicking #crew-badge-btn must open #crew-pop");
+  const popHTML = multi.getEl("#crew-pop").innerHTML;
+  assert(popHTML.includes("worker-alpha-very-long-name") && popHTML.includes("worker-beta-second") && popHTML.includes("@Win") && popHTML.includes("@Mac") && popHTML.includes("antigravity") && popHTML.includes("is-split-active"), "#crew-pop must list all active workers with full name, @machine, engine, status, and split highlight");
+  assert.equal((popHTML.match(/data-stop-worker=/g) || []).length, 2, "#crew-pop must include independent stop buttons for each worker");
+  // Pressing Escape closes #crew-pop FIRST without closing split pane
+  for (const fn of (multi.docListeners.get("keydown") || [])) {
+    fn({ key: "Escape", defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } });
+  }
+  assert.equal(multi.getEl("#crew-pop").hidden, true, "Escape must close #crew-pop");
+  assert.equal(multi.ctx.fixture.isSplitOpen(), true, "Escape must NOT close split pane while #crew-pop was open");
+  // Open again & click outside closes #crew-pop
+  for (const fn of (multi.elListeners.get("#crew:click") || [])) {
+    await fn({ preventDefault() {}, stopPropagation() {}, target: { closest: (s) => s === "#crew-badge-btn" ? multi.getEl("#crew-badge-btn") : null } });
+  }
+  assert.equal(multi.getEl("#crew-pop").hidden, false);
+  for (const fn of (multi.docListeners.get("click") || [])) {
+    fn({ target: { closest: () => null } });
+  }
+  assert.equal(multi.getEl("#crew-pop").hidden, true, "Clicking outside must close #crew-pop");
+}
+
+await runHeaderCrewAndInlineTextareaPolishTests();
+
+// 19. Real #/file routes for .fpath, mdCache machine invalidation, #ilb-open same-origin route, and no href="#" placeholders
+async function runFileLinksAndLightboxOpenTests() {
+  const idxHTML = fs.readFileSync("web/index.html", "utf8");
+  assert(!/href=["']#["']/.test(idxHTML), "web/index.html must not contain placeholder href=\"#\"");
+  for (const f of jsFiles) {
+    const src = fs.readFileSync("web/js/" + f, "utf8");
+    assert(!/href=["']#["']/.test(src), `web/js/${f} must not contain placeholder href="#"`);
+  }
+
+  const docListeners = new Map();
+  const attrs = new Map();
+  const revoked = [];
+  let blobSeq = 0;
+  class TestURL extends URL {
+    static createObjectURL() { return `blob:mock-${++blobSeq}`; }
+    static revokeObjectURL(u) { revoked.push(u); }
+  }
+  const makeEl = (id = "") => {
+    const classes = new Set();
+    const el = {
+      id, hidden: id === "#local-app" || id === "#ilb-open" || id === "#ilb-dl",
+      value: "", textContent: "", innerHTML: "", title: "", href: "", download: "", src: "",
+      open: false, disabled: false, dataset: {}, style: { setProperty() {} },
+      classList: {
+        add(...cs) { cs.forEach((c) => classes.add(c)); },
+        remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+        toggle(c, force) {
+          const on = force === undefined ? !classes.has(c) : Boolean(force);
+          if (on) classes.add(c); else classes.delete(c);
+          return on;
+        },
+        contains(c) { return classes.has(c); },
+      },
+      addEventListener() {}, removeEventListener() {}, append() {}, after() {}, remove() {}, contains: () => false,
+      setAttribute(k, v) {
+        attrs.set(`${id}:${k}`, String(v));
+        if (k === "href") el.href = String(v);
+      },
+      getAttribute(k) { return attrs.get(`${id}:${k}`) ?? null; },
+      removeAttribute(k) {
+        attrs.delete(`${id}:${k}`);
+        if (k === "href") el.href = "";
+        if (k === "src") el.src = "";
+      },
+      focus() {}, select() {}, click() {}, scrollTo() {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 }),
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      closest: () => null,
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+    };
+    return el;
+  };
+  const els = new Map();
+  const getEl = (s) => {
+    if (!els.has(s)) els.set(s, makeEl(s));
+    return els.get(s);
+  };
+  const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ctx = {
+    console,
+    setTimeout: (fn) => { Promise.resolve().then(fn); return 1; },
+    clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+    requestAnimationFrame: (fn) => { fn(); return 1; }, cancelAnimationFrame() {},
+    URL: TestURL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
+    innerWidth: 1440, innerHeight: 900, isSecureContext: true,
+    navigator: { platform: "Win32", clipboard: { writeText: async () => {} } },
+    localStorage: { getItem: () => null, setItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    location: {
+      href: "https://hub.example/#/file?path=C%3A%5Ctmp%5Ca.png&machine=wlc",
+      origin: "https://hub.example",
+      pathname: "/", search: "",
+      hash: "#/file?path=C%3A%5Ctmp%5Ca.png&machine=wlc",
+      hostname: "hub.example", protocol: "https:",
+      replace(h) { this.hash = h; }, reload() {},
+    },
+    history: { replaceState() {} },
+    matchMedia: (q) => ({ matches: String(q).includes("pointer: fine"), addEventListener() {} }),
+    MutationObserver: class { observe() {} },
+    EventSource: class {
+      static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
+      constructor() { this.readyState = 1; }
+      addEventListener() {}
+      close() { this.readyState = 2; }
+    },
+    Event: class { constructor(t) { this.type = t; } },
+    dispatchEvent() {}, addEventListener() {},
+    document: {
+      hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null,
+      hasFocus: () => true,
+      getElementById: (id) => getEl("#" + id),
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      createElement: (t) => makeEl(t),
+      addEventListener(ev, fn) {
+        if (!docListeners.has(ev)) docListeners.set(ev, []);
+        docListeners.get(ev).push(fn);
+      },
+    },
+    fetch: async (u) => {
+      const s = String(u);
+      if (s.startsWith("/api/local-app")) {
+        return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ url: "http://127.0.0.1:41234" }) };
+      }
+      if (s.startsWith("/api/file") && s.includes("meta=1")) {
+        return {
+          ok: true, status: 200, headers: { get: () => "application/json" },
+          json: async () => ({ kind: "image", machine: "wlc", path: "C:\\tmp\\shot.png", size: pngBytes.length }),
+        };
+      }
+      if (s.startsWith("/api/file")) {
+        return {
+          ok: true, status: 200,
+          headers: { get: (k) => k.toLowerCase() === "content-type" ? "application/octet-stream" : "" },
+          blob: async () => new Blob([pngBytes], { type: "image/png" }),
+          arrayBuffer: async () => pngBytes.buffer,
+        };
+      }
+      if (s.includes("/api/state")) {
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true, machines: [], agents: [], shells: [], projects: [], sessions: [], hubs: [], session_meta: {} }) };
+      }
+      if (s.includes("/api/super")) {
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ router: {}, entries: [], pending: [], workers: [] }) };
+      }
+      return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true, sessions: [], models: [], efforts: [], hubs: [] }) };
+    },
+  };
+  ctx.window = ctx; ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+  vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+  vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+  vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+  vm.runInContext(withFixture(appJS, "md, setLocalState, openImageModal, closeImageModal, offerLocalApp"), ctx, { filename: "web/app.js" });
+  await new Promise((r) => setTimeout(r, 40));
+
+  // 1) Before state.machines loads: all 4 .fpath variants emit real #/file?path=...&machine=
+  const sampleMd = [
+    "内联：`C:\\Users\\alice\\notes\\a.md`",
+    "尖括号：[图](<C:/Users/alice/my docs/b.md#L1-L2>)",
+    "普通：[说明](C:/Users/alice/c.md#L5)",
+    "裸路径：C:\\Users\\alice\\bare.txt",
+  ].join("\n\n");
+  ctx.fixture.setLocalState({ ok: true, machines: [], agents: [], shells: [], projects: [], sessions: [], hubs: [], session_meta: {} });
+  const beforeHtml = ctx.fixture.md(sampleMd);
+  assert(!beforeHtml.includes('href="#"'), "Rendered markdown must not emit href=\"#\"");
+  const beforeLinks = [...beforeHtml.matchAll(/<a class="fpath[^"]*" href="([^"]+)"/g)].map((m) => m[1].replace(/&amp;/g, "&"));
+  assert.equal(beforeLinks.length, 4, `Expected 4 .fpath links, got ${beforeLinks.length}: ${beforeHtml}`);
+  for (const href of beforeLinks) {
+    assert(href.startsWith("#/file?path=") && href.includes("&machine="), `Unexpected .fpath href: ${href}`);
+  }
+  assert(beforeLinks.every((h) => h.endsWith("&machine=")), "Before machines load, machine query must be empty");
+
+  // 2) After state.machines gains a single Windows machine, md() cache must invalidate and resolve machine=wlc
+  ctx.fixture.setLocalState({
+    ok: true,
+    machines: [
+      { id: "hub", name: "Hub", os: "linux/amd64", local: true, online: true },
+      { id: "wlc", name: "Win", os: "windows/amd64", online: true },
+    ],
+    agents: [], shells: [], projects: [], sessions: [], hubs: [], session_meta: {},
+  });
+  const afterHtml = ctx.fixture.md(sampleMd);
+  const afterLinks = [...afterHtml.matchAll(/<a class="fpath[^"]*" href="([^"]+)"/g)].map((m) => m[1].replace(/&amp;/g, "&"));
+  assert.equal(afterLinks.length, 4, "Expected 4 .fpath links after machine load");
+  for (const href of afterLinks) {
+    assert(href.endsWith("&machine=wlc"), `Expected md() cache invalidation to resolve machine=wlc, got: ${href}`);
+  }
+
+  // 3) a.fpath click handler: plain left-click prevents default; modified/middle click does not
+  const fpathEl = { dataset: { path: "C:\\tmp\\a.md" }, getAttribute: () => "#/file?path=C%3A%5Ctmp%5Ca.md&machine=wlc", target: "" };
+  const fireClick = (opts = {}) => {
+    let prevented = false;
+    const ev = {
+      button: 0, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, defaultPrevented: false,
+      preventDefault() { prevented = true; this.defaultPrevented = true; },
+      target: { closest: (s) => s === "a.fpath" ? fpathEl : null },
+      ...opts,
+    };
+    for (const fn of (docListeners.get("click") || [])) fn(ev);
+    return prevented;
+  };
+  assert.equal(fireClick({ button: 0 }), true, "Plain left-click on a.fpath must preventDefault for inline preview");
+  assert.equal(fireClick({ ctrlKey: true }), false, "Ctrl+click on a.fpath must keep native new-tab link behavior");
+  assert.equal(fireClick({ metaKey: true }), false, "Cmd+click on a.fpath must keep native new-tab link behavior");
+  assert.equal(fireClick({ shiftKey: true }), false, "Shift+click on a.fpath must keep native link behavior");
+  assert.equal(fireClick({ button: 1 }), false, "Middle-click on a.fpath must keep native new-tab link behavior");
+
+  // 4) Same-hash router click must NOT block target="_blank"
+  const blankEl = { target: "_blank", getAttribute: (k) => k === "href" ? ctx.location.hash : null };
+  let blankPrevented = false;
+  for (const fn of (docListeners.get("click") || [])) {
+    fn({
+      button: 0, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, defaultPrevented: false,
+      preventDefault() { blankPrevented = true; },
+      target: { closest: (s) => s === 'a[href^="#/"]' ? blankEl : null },
+    });
+  }
+  assert.equal(blankPrevented, false, "Same-hash target=\"_blank\" link must not be prevented");
+
+  // 5) Lightbox #ilb-open uses #/file?path=...&machine=... for local images while #ilb-dl keeps blob: + download
+  await ctx.fixture.openImageModal("C:\\tmp\\shot.png", null, "wlc");
+  await new Promise((r) => setTimeout(r, 30));
+  const openBtn = getEl("#ilb-open"), dlBtn = getEl("#ilb-dl");
+  assert.equal(openBtn.hidden, false, "#ilb-open must be shown for local image");
+  assert.equal(dlBtn.hidden, false, "#ilb-dl must be shown for local image");
+  assert(openBtn.href.startsWith("#/file?path=") && openBtn.href.includes("machine=wlc"), `Expected #ilb-open to use #/file route, got ${openBtn.href}`);
+  assert(!openBtn.href.startsWith("blob:"), "#ilb-open must NOT bind blob: URL for local images");
+  assert(dlBtn.href.startsWith("blob:") && dlBtn.download === "shot.png", `Expected #ilb-dl to bind blob: + download, got href=${dlBtn.href} download=${dlBtn.download}`);
+
+  // 6) Lightbox HTTP image keeps raw URL on #ilb-open
+  await ctx.fixture.openImageModal("https://example.com/pic.png");
+  assert.equal(openBtn.href, "https://example.com/pic.png", "HTTP image must keep raw URL on #ilb-open");
+  assert.equal(dlBtn.href, "https://example.com/pic.png", "HTTP image must keep raw URL on #ilb-dl");
+
+  // 7) closeImageModal hides both buttons and clears href
+  ctx.fixture.closeImageModal();
+  assert.equal(openBtn.hidden, true, "closeImageModal must hide #ilb-open");
+  assert.equal(dlBtn.hidden, true, "closeImageModal must hide #ilb-dl");
+  assert.equal(openBtn.href, "", "closeImageModal must remove #ilb-open href");
+  assert.equal(dlBtn.href, "", "closeImageModal must remove #ilb-dl href");
+  assert(revoked.length >= 1, "Closing local image lightbox must revoke blob URL");
+
+  // 8) offerLocalApp sets real href on #local-app-open
+  await ctx.fixture.offerLocalApp();
+  assert.equal(getEl("#local-app").hidden, false, "#local-app should be visible when /api/local-app returns url");
+  assert.equal(getEl("#local-app-open").href, "http://127.0.0.1:41234", "#local-app-open must bind real r.url href");
+}
+
+await runFileLinksAndLightboxOpenTests();
+
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open).");

@@ -327,7 +327,14 @@ dialog.sheet.tm-modal > form {
 
 #update-bar { position: fixed; z-index: 80; left: 50%; top: max(12px, env(safe-area-inset-top)); transform: translateX(-50%); border: 0; border-radius: 999px; padding: 8px 18px; background: var(--signal); color: #fff; font-size: 13px; font-weight: 550; box-shadow: var(--shadow-lg); animation: rise .2s; }
 
-.working-row { display: flex; align-items: center; gap: 8px; margin-top: -12px; padding: 0 max(22px, calc((100% - var(--col)) / 2)) 24px; font-size: 13px; color: var(--fg-3); }
+.working-row {
+  display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%;
+  margin-top: -12px; padding: 0 max(22px, calc((100% - var(--col)) / 2)) 24px;
+  background: transparent; border: 0; border-radius: 0; box-shadow: none;
+  font-size: 13px; color: var(--fg-2);
+}
+.working-row > .dot { flex: none; }
+.working-row > .working-row-text { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .working-row.working { animation: workpulse 1.6s ease-in-out infinite; }
 @keyframes workpulse { 50% { opacity: .55; } }
 

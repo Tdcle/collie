@@ -798,6 +798,7 @@
       const rp = $("#router-pop");
       if (rp && !rp.hidden) toggleRouterPop(false);
       if (typeof toggleQuotaPop === "function") toggleQuotaPop(false);
+      toggleCrewPop?.(false, { restore: false });
       renderNotebookPop();
       $("#nb-close")?.focus?.({ preventScroll: true });
       loadNotebook();

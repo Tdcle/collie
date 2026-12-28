@@ -625,7 +625,7 @@
     }
     box._planKey = "";
     box.className = "working-row " + st;
-    box.innerHTML = `<span class="dot ${st}"></span>${esc(text)}`;
+    box.innerHTML = `<span class="dot ${st}"></span><span class="working-row-text" title="${esc(text)}">${esc(text)}</span>`;
     box.hidden = false;
     stick($("#x-thread"), was);
   }
@@ -875,8 +875,6 @@
   function syncShortcutsUI() {
     const kbd = $("#cmdk-kbd");
     if (kbd) kbd.textContent = isMac ? "⌘K" : "Ctrl K";
-    const sh = $("#super-send-hint");
-    if (sh) sh.textContent = prefs.sendKey() === "mod" ? (isMac ? "⌘↵ 发送" : "Ctrl↵ 发送") : "↵ 发送";
   }
   function applyLook() {
     const root = document.documentElement;
@@ -972,6 +970,7 @@
         rp.hidden = true;
         $("#router-cfg-btn")?.classList.remove("open");
       }
+      toggleCrewPop?.(false, { restore: false });
     }
     if (typeof setVH === "function") setVH();
   }

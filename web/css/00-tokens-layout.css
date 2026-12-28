@@ -559,7 +559,8 @@ kbd {
   display: inline-flex; align-items: center; gap: 4px; flex: none;
   padding-left: 8px; border-left: 1px solid var(--line);
 }
-.d-head > .d-title + .head-right > .top-tools { padding-left: 0; border-left: 0; }
+.d-head > .d-title + .head-right > .top-tools,
+.d-head > .crew-head[hidden] + .head-right > .top-tools { padding-left: 0; border-left: 0; }
 .head-status {
   display: inline-flex; align-items: center; gap: 7px; height: 30px; padding: 0 10px;
   border-radius: 999px; border: 1px solid var(--line);
@@ -672,9 +673,11 @@ kbd {
   .main.has-split > .view.is-docked .thread { padding: 20px 18px 20px; }
   .main.has-split > .view.is-docked .live { padding: 0 18px 14px; }
   .main.has-split > .view.is-docked .composer { padding: 6px 14px 12px; }
+  .main.has-split > .view.is-docked .working-row { padding: 0 18px 20px; }
+  .main.has-split > #v-collie .d-head { padding-inline: 14px; gap: 8px; }
+  .main.has-split > #v-collie .crew-head .chip-name { max-width: 120px; }
   .main.has-split > #v-collie .thread { padding-inline: max(18px, calc((100% - var(--col)) / 2)); }
   .main.has-split > #v-collie .composer { padding-inline: max(14px, calc((100% - var(--col) - 24px) / 2)); }
-  .main.has-split > #v-collie .crew { padding-inline: max(16px, calc((100% - var(--col)) / 2)); }
 }
 .d-head {
   display: flex; align-items: center; gap: 10px; padding: 11px 18px;
