@@ -227,7 +227,7 @@ func TestConsumeEnginePagePreDecodeAndNotify(t *testing.T) {
 
 func TestStreamEngineChatWakesOnConsumeNotification(t *testing.T) {
 	srv, sp := newTestServerEnv(t)
-	w := seedEngineTestWorker(t, sp, "w-chat", "h-chat-wake", "t-chat-wake", "a-chat-wake")
+	worker := *seedEngineTestWorker(t, sp, "w-chat", "h-chat-wake", "t-chat-wake", "a-chat-wake")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -237,7 +237,7 @@ func TestStreamEngineChatWakesOnConsumeNotification(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		srv.streamEngineChat(rec, req, *w)
+		srv.streamEngineChat(rec, req, worker)
 	}()
 
 	// Wait briefly for streamEngineChat to enter its select wait.
@@ -246,7 +246,7 @@ func TestStreamEngineChatWakesOnConsumeNotification(t *testing.T) {
 	start := time.Now()
 	raw, err := MarshalEngineEvent(&Delta{
 		EventHeader: EventHeader{
-			TurnRef:  TurnRef{SessionRef: w.engineRef(), TurnID: "turn-wake"},
+			TurnRef:  TurnRef{SessionRef: worker.engineRef(), TurnID: "turn-wake"},
 			Sequence: 1,
 		},
 		ItemID: "msg-1",
@@ -255,10 +255,10 @@ func TestStreamEngineChatWakesOnConsumeNotification(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if _, err := sp.ledger.consumeEnginePage(*w, EngineEventPage{
+	if _, err := sp.ledger.consumeEnginePage(worker, EngineEventPage{
 		Records:    []EngineRecord{{Cursor: 1, Event: raw}},
 		NextCursor: 1,
-	}, SessionSnapshot{SessionRef: w.engineRef(), Sequence: 1}); err != nil {
+	}, SessionSnapshot{SessionRef: worker.engineRef(), Sequence: 1}); err != nil {
 		t.Fatalf("consumeEnginePage: %v", err)
 	}
 
