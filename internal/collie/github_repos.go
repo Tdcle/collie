@@ -89,3 +89,53 @@ func (s *Server) githubRepos(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"items": items, "page": page, "per_page": size, "has_next": resp.next})
 }
+
+type githubBranchItem struct {
+	Name      string `json:"name"`
+	Protected bool   `json:"protected"`
+}
+
+func (s *Server) githubRepoBranches(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	fullName := r.PathValue("owner") + "/" + r.PathValue("repo")
+	if !validGithubRepo(fullName) {
+		githubError(w, "invalid_repo")
+		return
+	}
+	q := r.URL.Query()
+	page, e1 := strconv.Atoi(firstNonEmpty(q.Get("page"), "1"))
+	size, e2 := strconv.Atoi(firstNonEmpty(q.Get("per_page"), "30"))
+	if e1 != nil || e2 != nil || page < 1 || size < 1 || size > 50 {
+		githubError(w, "invalid_request")
+		return
+	}
+	g, code := s.githubSession()
+	if code != "" {
+		githubError(w, code)
+		return
+	}
+	if g.token == "" {
+		githubError(w, "token_required")
+		return
+	}
+	path := fmt.Sprintf("/repos/%s/branches?page=%d&per_page=%d", fullName, page, size)
+	resp, code := g.get(r.Context(), path, githubListTTL)
+	if code != "" {
+		githubError(w, code)
+		return
+	}
+	var items []githubBranchItem
+	if json.Unmarshal(resp.data, &items) != nil || items == nil || len(items) > size {
+		githubError(w, "github_response")
+		return
+	}
+	out := make([]githubBranchItem, 0, len(items))
+	for _, item := range items {
+		if !validComposerBranch(item.Name) {
+			githubError(w, "github_response")
+			return
+		}
+		out = append(out, githubBranchItem{Name: item.Name, Protected: item.Protected})
+	}
+	writeJSON(w, 200, map[string]any{"items": out, "page": page, "per_page": size, "has_next": resp.next})
+}

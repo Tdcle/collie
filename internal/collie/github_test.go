@@ -390,3 +390,121 @@ func TestGithubReposPageAndLiveBindings(t *testing.T) {
 		t.Fatal(calls)
 	}
 }
+
+func TestGithubRepoBranches(t *testing.T) {
+	f, h := githubFixture(t)
+	get := func(token, path string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest("GET", path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != want || (want != 403 && w.Header().Get("Cache-Control") != "no-store") {
+			t.Fatalf("GET %s: status=%d header=%v body=%s", path, w.Code, w.Header(), w.Body)
+		}
+		return w
+	}
+	get("win-fixture", "/api/github/repos/Team/Book/branches", 403)
+	for _, bad := range []string{"/api/github/repos/-bad/repo/branches", "/api/github/repos/owner/bad!repo/branches"} {
+		if !strings.Contains(get("fixture", bad, 400).Body.String(), "invalid_repo") {
+			t.Fatal(bad)
+		}
+	}
+	if !strings.Contains(get("fixture", "/api/github/repos/Team/Book/branches", 400).Body.String(), "token_required") {
+		t.Fatal("expected token_required")
+	}
+	for _, q := range []string{"page=0", "page=bad", "per_page=0", "per_page=51", "per_page=-1"} {
+		if !strings.Contains(get("fixture", "/api/github/repos/Team/Book/branches?"+q, 400).Body.String(), "invalid_request") {
+			t.Fatal(q)
+		}
+	}
+
+	const path = "/repos/Team/Book/branches?page=1&per_page=30"
+	calls := 0
+	f.hub.github.transport = &nodeHTTPTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Method != "GET" || r.URL.Host != "api.github.com" {
+			t.Fatal(r.URL)
+		}
+		switch calls {
+		case 1:
+			if r.URL.RequestURI() != path || r.Header.Get("Authorization") != "Bearer fake-pat-one" {
+				t.Fatal(r.URL)
+			}
+			w.Header().Set("Link", `<https://invalid.example/next>; rel="next"`)
+			w.Header().Set("ETag", `"b1"`)
+			fmt.Fprint(w, `[{"name":"main","protected":true,"commit":{"sha":"0123456789abcdef0123456789abcdef01234567"},"protection_url":"https://api.github.com/secret"},{"name":"feat/ui","protected":false}]`)
+		case 2:
+			if r.URL.RequestURI() != path || r.Header.Get("If-None-Match") != `"b1"` {
+				t.Fatal(r.URL)
+			}
+			w.WriteHeader(304)
+		case 3:
+			if r.URL.RequestURI() != path || r.Header.Get("If-None-Match") != "" || r.Header.Get("Authorization") != "Bearer fake-pat-two" {
+				t.Fatal(r.URL)
+			}
+			fmt.Fprint(w, `[{"name":"bad..name","protected":false}]`)
+		case 4:
+			if r.URL.RequestURI() != "/repos/Team/Missing/branches?page=1&per_page=30" {
+				t.Fatal(r.URL)
+			}
+			w.WriteHeader(404)
+		case 5:
+			if r.URL.RequestURI() != "/repos/Team/Book/branches?page=2&per_page=50" {
+				t.Fatal(r.URL)
+			}
+			w.WriteHeader(429)
+		default:
+			t.Fatal("unexpected call", calls, r.URL)
+		}
+	})}
+	setToken := func(token string) {
+		t.Helper()
+		if err := replacePAT(secretsDir(f.hub.home), token); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setToken("fake-pat-one")
+
+	raw := get("fixture", "/api/github/repos/Team/Book/branches", 200).Body.String()
+	want := `{"has_next":true,"items":[{"name":"main","protected":true},{"name":"feat/ui","protected":false}],"page":1,"per_page":30}`
+	if strings.TrimSpace(raw) != want || calls != 1 {
+		t.Fatalf("got %s (calls=%d)", raw, calls)
+	}
+	for _, leak := range []string{"commit", "protection_url", "fake-pat"} {
+		if strings.Contains(raw, leak) {
+			t.Fatalf("leaked %q in %s", leak, raw)
+		}
+	}
+
+	// Cache hit within TTL.
+	if raw = get("fixture", "/api/github/repos/Team/Book/branches", 200).Body.String(); strings.TrimSpace(raw) != want || calls != 1 {
+		t.Fatalf("expected cache hit, got %s (calls=%d)", raw, calls)
+	}
+	// Expired TTL revalidates with ETag / 304.
+	c := f.hub.github.client
+	expired := c.cache[path]
+	expired.expires = time.Time{}
+	c.cache[path] = expired
+	if raw = get("fixture", "/api/github/repos/Team/Book/branches", 200).Body.String(); strings.TrimSpace(raw) != want || calls != 2 {
+		t.Fatalf("expected 304 revalidation, got %s (calls=%d)", raw, calls)
+	}
+	// PAT rotation isolates cache; malformed branch name rejected with 502 github_response.
+	setToken("fake-pat-two")
+	if !strings.Contains(get("fixture", "/api/github/repos/Team/Book/branches", 502).Body.String(), "github_response") || calls != 3 {
+		t.Fatalf("expected 502 github_response on malformed upstream branch (calls=%d)", calls)
+	}
+	// 404 maps to github_not_found.
+	if !strings.Contains(get("fixture", "/api/github/repos/Team/Missing/branches", 404).Body.String(), "github_not_found") || calls != 4 {
+		t.Fatalf("expected 404 github_not_found (calls=%d)", calls)
+	}
+	// 429 rate-limit backoff prevents duplicate upstream requests.
+	for range 2 {
+		if !strings.Contains(get("fixture", "/api/github/repos/Team/Book/branches?page=2&per_page=50", 429).Body.String(), "rate_limited") {
+			t.Fatal("expected rate_limited")
+		}
+	}
+	if calls != 5 {
+		t.Fatalf("expected backoff to keep calls=5, got %d", calls)
+	}
+}

@@ -1766,6 +1766,7 @@ a.event:hover, .event.expandable:hover { background: var(--bg-2); border-color: 
   overflow: hidden;
   transition: border-color .14s, background .14s, color .14s, box-shadow .14s;
 }
+.composer-proj-wrap[data-has-branch="1"] { max-width: 248px; }
 .composer-proj-wrap:hover { border-color: var(--line-2); color: var(--fg); }
 .composer-proj-wrap[data-proj-mode="project"] {
   border-color: color-mix(in srgb, var(--signal) 36%, var(--line));

@@ -467,6 +467,72 @@ dialog.sheet.composer-proj-sheet {
 .cp-gh-more { display: flex; justify-content: center; padding-top: 2px; }
 .cp-rename-banner { gap: 8px; }
 
+.cp-ctx-bar {
+  display: grid; gap: 8px; padding: 10px 11px;
+  border: 1px solid color-mix(in srgb, var(--signal) 30%, var(--line));
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--signal-soft) 55%, var(--surface));
+  min-width: 0;
+}
+.cp-ctx-bar.is-offline {
+  border-color: color-mix(in srgb, var(--attn) 36%, var(--line));
+  background: color-mix(in srgb, var(--attn-soft) 58%, var(--surface));
+}
+.cp-ctx-main {
+  display: flex; align-items: center; gap: 9px; min-width: 0;
+}
+.cp-ctx-bar .cp-row-ico {
+  color: var(--signal);
+  border-color: color-mix(in srgb, var(--signal) 30%, var(--line));
+  background: var(--surface);
+}
+.cp-ctx-bar.is-offline .cp-row-ico {
+  color: var(--attn);
+  border-color: color-mix(in srgb, var(--attn) 36%, var(--line));
+}
+.cp-ctx-info {
+  flex: 1 1 auto; min-width: 0; display: grid; gap: 2px;
+}
+.cp-ctx-title-row {
+  display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap;
+}
+.cp-ctx-name {
+  min-width: 0; font-size: 13px; font-weight: 620; color: var(--fg);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.cp-ctx-sub {
+  font-size: 11px; color: var(--fg-3);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.cp-ctx-branch {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  padding-top: 7px; border-top: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
+  min-width: 0;
+}
+.cp-branch-ico {
+  display: inline-grid; place-items: center; flex: none;
+  width: 14px; height: 14px; color: var(--fg-2);
+}
+.cp-branch-ico svg { width: 13.5px; height: 13.5px; stroke-width: 1.85; }
+.cp-branch-select {
+  flex: 1 1 150px; min-width: 0; max-width: 280px; height: 28px;
+  padding: 0 24px 0 8px; border-radius: 7px;
+  border: 1px solid var(--line-2); background: var(--surface); color: var(--fg);
+  font-size: 12px;
+}
+.cp-branch-select:focus-visible { outline: 2px solid var(--signal); outline-offset: -1px; }
+.cp-branch-refresh { width: 28px; height: 28px; margin-left: auto; flex: none; }
+.cp-branch-more { height: 28px; padding: 0 8px; flex: none; }
+.cp-branch-hint { font-size: 11.5px; color: var(--fg-3); }
+.cp-branch-err {
+  font-size: 11.5px; color: var(--err); min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.cp-branch-link {
+  font-size: 11.5px; font-weight: 550; color: var(--signal); text-decoration: none;
+}
+.cp-branch-link:hover { text-decoration: underline; }
+
 @media (max-width: 760px) {
   dialog.sheet.composer-proj-sheet {
     width: 100vw; max-width: 100vw; max-height: 86dvh; border-radius: 18px 18px 0 0;
@@ -474,6 +540,8 @@ dialog.sheet.composer-proj-sheet {
   .cp-search-bar { flex-wrap: wrap; padding: 8px 12px; }
   .cp-search-bar input { font-size: 16px; height: 36px; }
   .cp-name-input { font-size: 16px; height: 36px; }
+  .cp-branch-select { max-width: none; height: 34px; font-size: 14px; }
+  .cp-branch-refresh { width: 34px; height: 34px; }
   .cp-dlg-body { padding: 10px 12px max(16px, env(safe-area-inset-bottom)); }
   .cp-proj-open { width: 38px; min-height: 40px; }
 }

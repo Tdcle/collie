@@ -175,6 +175,9 @@ func TestComposerProjectAndWorkspacePriority(t *testing.T) {
 	f.post(t, "say", chatRequest{Text: "继续", ProjectID: "hub-project"}, 200)
 	f.post(t, "say", chatRequest{Text: "临时", Machine: "hub", Cwd: "~/tmp folder", Kind: "agy", Model: "m", Effort: "low", FileMachine: "win"}, 200)
 	f.post(t, "say", chatRequest{Text: "分析", GitHubRepo: "org/remote"}, 200)
+	f.post(t, "say", chatRequest{Text: "项目分支", ProjectID: "p", Branch: "feat/reader"}, 200)
+	f.post(t, "say", chatRequest{Text: "临时分支", Machine: "hub", Cwd: "~/tmp folder", Branch: "fix/tmp"}, 200)
+	f.post(t, "say", chatRequest{Text: "远端分支", GitHubRepo: "org/remote", Branch: "release/v2"}, 200)
 	triggers := f.sp.st.Triggers
 	if !strings.Contains(triggers[1].Text, `--project-id hub-project --machine hub --cwd "~/writer"`) {
 		t.Fatal(triggers[1].Text)
@@ -187,6 +190,15 @@ func TestComposerProjectAndWorkspacePriority(t *testing.T) {
 	if !strings.Contains(remote, "github_repo=org/remote") || !strings.Contains(remote, "no local workspace") || strings.Contains(remote, "--machine") || strings.Contains(remote, "--cwd") || len(f.hub.projectsSnapshot()) != 2 {
 		t.Fatal(remote)
 	}
+	if !strings.Contains(triggers[4].Text, `github_repo=Team/Book, branch=feat/reader`) || f.sp.st.Entries[4].Text != "项目分支" {
+		t.Fatal(triggers[4].Text)
+	}
+	if !strings.Contains(triggers[5].Text, `--machine hub --cwd "~/tmp folder", branch=fix/tmp`) || f.sp.st.Entries[5].Text != "临时分支" {
+		t.Fatal(triggers[5].Text)
+	}
+	if !strings.Contains(triggers[6].Text, `github_repo=org/remote, branch=release/v2. Remote only`) || f.sp.st.Entries[6].Text != "远端分支" {
+		t.Fatal(triggers[6].Text)
+	}
 }
 
 func TestComposerRejectsAmbiguousOrUnavailableTargets(t *testing.T) {
@@ -197,6 +209,16 @@ func TestComposerRejectsAmbiguousOrUnavailableTargets(t *testing.T) {
 		{ProjectID: "p", GitHubRepo: "another/repo"}, {Cwd: "~/dir"}, {Machine: "auto", Cwd: "~/dir"},
 		{Machine: "missing", Cwd: "~/dir"}, {Machine: "win", Cwd: "relative"}, {Machine: "win", Cwd: "C:/bad\n--machine hub"},
 		{GitHubRepo: "https://github.com/test/repo"}, {GitHubRepo: "org/repo", Machine: "win", Cwd: "~/dir"},
+		{Branch: "main"},
+		{ProjectID: "p", Branch: "bad..name"},
+		{ProjectID: "p", Branch: "feat\n--machine hub"},
+		{ProjectID: "p", Branch: "has space"},
+		{ProjectID: "p", Branch: "-flag"},
+		{ProjectID: "p", Branch: "HEAD"},
+		{ProjectID: "p", Branch: "refs/heads/main"},
+		{ProjectID: "p", Branch: "a.lock"},
+		{ProjectID: "p", Branch: "a~1"},
+		{ProjectID: "p", Branch: " main"},
 	} {
 		b.Text = "check"
 		if res := f.post(t, "say", b, 400); res["error"] == nil {

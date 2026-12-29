@@ -160,8 +160,18 @@ func TestChatInboxComposerReceipt(t *testing.T) {
 	f.post(t, "say", b, 409)
 	b.Cwd, b.GitHubRepo = "", "org/repo"
 	f.post(t, "say", b, 409)
+	b.GitHubRepo, b.Branch = "", "dev"
+	f.post(t, "say", b, 409)
 	st, err := loadState(f.sp.db, f.hub.home)
 	if err != nil || len(st.Entries) != 1 || len(st.Triggers) != 1 || st.Entries[0].Text != b.Text || st.Entries[0].Machine != "hub" || !strings.Contains(st.Triggers[0].Text, `--machine win --cwd "C:/repo/project"`) {
 		t.Fatal("receipt or project pin lost", err)
 	}
+
+	b2 := chatRequest{ClientID: strings.Repeat("b", 32), Text: "切换分支", GitHubRepo: "org/repo", Branch: "feat/a"}
+	first2 := f.post(t, "say", b2, 200)
+	if got := f.post(t, "say", b2, 200); !reflect.DeepEqual(got, first2) {
+		t.Fatal(got)
+	}
+	b2.Branch = "feat/b"
+	f.post(t, "say", b2, 409)
 }

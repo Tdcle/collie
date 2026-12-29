@@ -2785,8 +2785,10 @@
       ...(normRe?.excerpt && normRe.text ? { quote_text: normRe.text } : {}),
       ...(normFileMachine ? { file_machine: normFileMachine } : {}),
     };
+    const sendBranch = String(projCtx?.branch || "").trim();
     if (projCtx?.type === "project" && projCtx.project_id) {
       body.project_id = String(projCtx.project_id);
+      if (sendBranch) body.branch = sendBranch;
       if (sendKind) {
         body.kind = sendKind;
         if (sendModel) body.model = sendModel;
@@ -2796,6 +2798,7 @@
     } else if (projCtx?.type === "temp_dir" && projCtx.cwd) {
       body.machine = typeof toWireMachineId === "function" ? toWireMachineId(projCtx.machine) : (projCtx.machine || "hub");
       body.cwd = String(projCtx.cwd);
+      if (sendBranch) body.branch = sendBranch;
       if (sendKind) {
         body.kind = sendKind;
         if (sendModel) body.model = sendModel;
@@ -2804,6 +2807,7 @@
       }
     } else if (projCtx?.type === "github_repo" && projCtx.github_repo) {
       body.github_repo = String(projCtx.github_repo);
+      if (sendBranch) body.branch = sendBranch;
       if (sendKind) {
         body.kind = sendKind;
         if (sendModel) body.model = sendModel;

@@ -26,15 +26,16 @@
 | 选择 | 请求 |
 | --- | --- |
 | 自动 | `{"text":"解释这段代码"}` |
-| 已登记项目 | `{"text":"检查测试","project_id":"prj_123","kind":"codex","model":"gpt-5.4","effort":"high","file_machine":"hub"}` |
-| 临时目录 | `{"text":"检查测试","machine":"win","cwd":"C:\\work\\book"}` |
-| 仅远端仓库 | `{"text":"分析仓库","github_repo":"owner/repo"}` |
+| 已登记项目 | `{"text":"检查测试","project_id":"prj_123","branch":"main","kind":"codex","model":"gpt-5.4","effort":"high","file_machine":"hub"}` |
+| 临时目录 | `{"text":"检查测试","machine":"win","cwd":"C:\\work\\book","branch":"topic"}` |
+| 仅远端仓库 | `{"text":"分析仓库","github_repo":"owner/repo","branch":"main"}` |
 
 正文明确指定的目标优先，其次是胶囊选择的项目、目录或仓库，再应用兼容的单次 `kind`、`model`、`effort`，最后自动派活。无胶囊时原有单次机器选择仍可使用。`file_machine` 只标记附件所在机器。用户消息保留原文，路由提示只进入触发器。
 
 - 选择项目时只需传 `project_id`。Hub 从登记记录取机器、目录和 GitHub 绑定。如果同时传 `machine`、`cwd` 或 `github_repo`，须与记录一致。路径按目标机器规范化，仓库名忽略大小写。
 - 临时目录和下文 `/api/git/inspect` 都要求显式在线机器 ID，Hub 传 `"hub"`，不可传空串、`"auto"` 或机器显示名。目录用目标机器的绝对路径或 `~`、`~/work`，不接受控制字符。临时目录不自动登记。
 - 仅远端仓库传 `owner/repo`，不附带机器或目录。Hub 提示暂无本地工作区，不自动选择同名项目、克隆或绑定。已有绑定时可从仓库列表选择对应的 `project_id`。
+- `branch` 为可选字段，可随已登记项目、临时本地 Git 目录或仅远端仓库一并提交。Hub 校验其为合法 Git 分支名（不含空白、控制字符、`..`、`//`、`@{`、前导/尾随 `/`、尾随 `.`、`.lock` 段或保留名），并在触发器上下文透传 `branch=<name>`；未选择项目、目录或仓库时不可单独传 `branch`。空值省略以兼容历史 `client_id` 摘要，非空时参与幂等冲突（409）判定。
 
 成功返回 `{"entry":"e123","trigger":"t124"}`。同一请求优先返回已有回执，即使项目后来被删除或目标离线。相同 `client_id` 改变请求内容返回 409。未知项目、选择冲突、目录无效或机器离线返回 400，不会切到其他机器。核对或保存失败返回 503。错误格式为 `{"error":"说明"}`。
 
@@ -62,6 +63,19 @@
 Hub 按最近推送时间降序读取一页 `/user/repos`，只根据 `Link` 的 `rel="next"` 返回 `has_next`。不自动翻页。浏览器响应使用 `Cache-Control: no-store`。Hub 按 PAT 隔离上游原始响应缓存，60 秒后用 ETag 重新验证，沿用限流退避。不会返回 PAT 或 clone URL。缺失的描述或推送时间为空串，描述按 UTF-8 截至 512 字节后加省略标记。展示时按不可信文本处理。
 
 每次响应都按当前项目快照计算 `project_ids`。仓库 ID 和名称同时匹配的项目在前，仅存仓库名的旧项目在后，名称比较忽略大小写。同名不同 ID 不匹配。无匹配返回 `[]`，多台机器的匹配全部保留，供用户选择。若同 ID 的绑定名称已过期，该项目不会列入匹配，响应头 `X-Collie-Repo-Renamed` 列出相关的十进制仓库 ID，多个用逗号分隔。可按 `github_repo_id` 找到旧项目，提示用户用下文的 `refresh` 刷新绑定。
+
+### 仓库分支列表
+
+`GET /api/github/repos/{owner}/{repo}/branches?page=1&per_page=30` 沿用所有者鉴权并需要 Hub 已配置 PAT，响应带 `Cache-Control: no-store`。
+
+- `owner/repo` 不合法返回 400 `invalid_repo`；`page`（默认 1，≥1）或 `per_page`（默认 30，1–50）越界返回 400 `invalid_request`；未配置 PAT 返回 400 `token_required`。
+- 成功裁剪上游字段，仅返回：
+
+```json
+{"items":[{"name":"main","protected":true}],"page":1,"per_page":30,"has_next":false}
+```
+
+Hub 复用 `/user/repos` 同款的 PAT 隔离 60 秒上游缓存、ETag/304 重新验证与 429 限流退避；上游返回非法分支名或越界页长返回 502 `github_response`。
 
 ## 项目绑定
 

@@ -15,6 +15,7 @@ func (s *Server) githubRoutes(mux *http.ServeMux) {
 		api(route, s.githubToken)
 	}
 	api("GET /api/github/repos", s.githubRepos)
+	api("GET /api/github/repos/{owner}/{repo}/branches", s.githubRepoBranches)
 	api("POST /api/git/inspect", s.gitInspect)
 	const project = "/api/projects/{id}/"
 	api("POST "+project+"github/bind", s.githubBind)

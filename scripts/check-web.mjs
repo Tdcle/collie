@@ -8640,6 +8640,8 @@ async function runComposerProjectCapsuleTests() {
     reposHeaders = {},
     reposErr = null,
     inspectHandler = null,
+    projectGitHandler = null,
+    repoBranchesHandler = null,
     registerHandler = null,
     bindHandler = null,
     sayHandler = null,
@@ -8656,6 +8658,8 @@ async function runComposerProjectCapsuleTests() {
     let curReposPages = reposPages;
     let curReposHeaders = reposHeaders;
     let curInspect = inspectHandler;
+    let curProjectGit = projectGitHandler;
+    let curRepoBranches = repoBranchesHandler;
     let curRegister = registerHandler;
     let curBind = bindHandler;
     let curSay = sayHandler;
@@ -8794,11 +8798,33 @@ async function runComposerProjectCapsuleTests() {
           headers: { get: (k) => hdrs[k] ?? hdrs[String(k).toLowerCase()] ?? "" },
           json: async () => data,
         });
+        const rbm = s.match(/^\/api\/github\/repos\/([^/]+)\/([^/]+)\/branches(?:\?(.*))?$/);
+        if (rbm && method === "GET") {
+          const owner = decodeURIComponent(rbm[1]);
+          const repo = decodeURIComponent(rbm[2]);
+          const qp = new URL(s, "https://127.0.0.1").searchParams;
+          const page = Number(qp.get("page") || "1");
+          const perPage = Number(qp.get("per_page") || "30");
+          if (curRepoBranches) {
+            const r = await curRepoBranches(owner, repo, page, perPage);
+            return jsonRes(r.status, r.data);
+          }
+          return jsonRes(200, { items: [{ name: "main", protected: true }, { name: "dev", protected: false }], page, per_page: perPage, has_next: false });
+        }
         if (s.startsWith("/api/github/repos")) {
           if (curReposErr) return jsonRes(curReposErr.status, { error_code: curReposErr.code });
           const qp = new URL(s, "https://127.0.0.1").searchParams;
           const page = qp.get("page") || "1";
           return jsonRes(200, curReposPages[page] || { items: [], page: Number(page), per_page: 30, has_next: false }, curReposHeaders);
+        }
+        const pgm = s.match(/^\/api\/projects\/([^/]+)\/git$/);
+        if (pgm && method === "GET") {
+          const pid = decodeURIComponent(pgm[1]);
+          if (curProjectGit) {
+            const r = await curProjectGit(pid);
+            return jsonRes(r.status, r.data);
+          }
+          return jsonRes(200, { head: "0123456789abcdef0123456789abcdef01234567", branch: "main", branches: ["main", "feat/ui"], dirty: false, remotes: { origin: "Tdcle/collie" } });
         }
         if (s === "/api/git/inspect" && method === "POST") {
           if (curInspect) {
@@ -8903,6 +8929,8 @@ async function runComposerProjectCapsuleTests() {
       setReposPages: (p) => { curReposPages = p; },
       setReposHeaders: (h) => { curReposHeaders = h; },
       setInspect: (fn) => { curInspect = fn; },
+      setProjectGit: (fn) => { curProjectGit = fn; },
+      setRepoBranches: (fn) => { curRepoBranches = fn; },
       setRegister: (fn) => { curRegister = fn; },
       setBind: (fn) => { curBind = fn; },
       setSay: (fn) => { curSay = fn; },
@@ -8964,7 +8992,7 @@ async function runComposerProjectCapsuleTests() {
   assert.equal(ins1.length, 1, "Confirming dir must probe /api/git/inspect exactly once");
   assert.deepEqual(ins1[0].body, { machine: "hub", cwd: "/home/ubuntu/collie" }, "Hub inspect must send explicit machine:'hub'");
   assert.equal(hLoc.getEl("#composer-proj-wrap").getAttribute("data-proj-mode"), "project", "Registered dir must auto-lock directly");
-  assert.equal(hLoc.getEl("#composer-proj-label").textContent, "CollieHub");
+  assert.equal(hLoc.getEl("#composer-proj-label").textContent, "CollieHub · main");
 
   // Switch machine clears old local draft and cache
   hLoc.ctx.fixture.openComposerProjectDialog();
@@ -9076,7 +9104,7 @@ async function runComposerProjectCapsuleTests() {
   await hGh.clickBody({ "[data-cp-gh-remote]": { dataset: { cpGhRemote: "Tdcle/unbound" } } });
   assert.equal(hGh.getEl("#composer-proj-wrap").getAttribute("data-proj-mode"), "github_repo");
   assert.equal(hGh.getEl("#composer-proj-kind").textContent, "远端");
-  assert.equal(hGh.getEl("#composer-proj-label").textContent, "Tdcle/unbound");
+  assert.equal(hGh.getEl("#composer-proj-label").textContent, "Tdcle/unbound · main");
   assert.equal(JSON.parse(hGh.localMap.get("collie.composerProject")), null, "Remote-only repo must NOT persist");
 
   // Unbound -> bind local: register succeeds, bind fails once -> keeps project and retries ONLY /github/bind
@@ -9109,7 +9137,7 @@ async function runComposerProjectCapsuleTests() {
   await new Promise((r) => setTimeout(r, 25));
   assert.equal(regCount, 1, "Retry bind must NOT re-POST /api/projects");
   assert.equal(bindAttempts, 2, "Retry bind must call /github/bind again");
-  assert.equal(hGh.getEl("#composer-proj-label").textContent, "unbound");
+  assert.equal(hGh.getEl("#composer-proj-label").textContent, "unbound · main");
 
   // 4) /api/super/say 4 payloads + retry client_id + renderTarget/renderModelChips + draft freeze + programmatic isolation
   const hSay = await createHarness();
@@ -9197,12 +9225,133 @@ async function runComposerProjectCapsuleTests() {
   // 5) 375px / 390px narrow-screen & Alpine Slate CSS contract assertions
   const convCSS = fs.readFileSync("web/css/01-conversation-composer.css", "utf8");
   assert(convCSS.includes(".cbar > .send, .cbar > .attach, .cbar > .composer-proj-wrap { flex: none; }"), "Attach/project/send must be flex:none");
+  assert(convCSS.includes('.composer-proj-wrap[data-has-branch="1"] { max-width: 248px; }'), "Desktop capsule should allow compact branch display");
   assert(convCSS.includes("#super-composer .dispatch-auto-pill small { display: none; }"), "Mobile must hide dispatch-auto-pill <small>");
   assert(convCSS.includes("#super-composer .composer-proj-wrap { max-width: 96px; }") && convCSS.includes("max-width: 90px;"), "Mobile capsule width must be capped at 88-96px");
   assert(convCSS.includes("text-overflow: ellipsis; white-space: nowrap;"), "Capsule label must single-line ellipsis");
   assert(convCSS.includes("min-width: 0; flex: 0 1 auto;") && convCSS.includes("overflow-x: auto;"), ".chips must remain min-width:0 and horizontally scrollable");
   const ghCSS = fs.readFileSync("web/css/06-project-github.css", "utf8");
   assert(!/drawer|side-sheet/i.test(ghCSS), "06-project-github.css must not contain drawer/side-sheet");
+
+  // 6) Branch picker: registered Git project, non-Git hiding, temp dir cache reuse, remote GitHub pagination, draft freeze & isolation
+  const hBr = await createHarness({
+    projectGitHandler: async (pid) => {
+      if (pid === "prj_win") return { status: 400, data: { error_code: "not_git_repo" } };
+      return { status: 200, data: { head: "0123456789abcdef0123456789abcdef01234567", branch: "main", branches: ["main", "feat/ui"], dirty: false, remotes: { origin: "Tdcle/collie" } } };
+    },
+    repoBranchesHandler: async (owner, repo, page, perPage) => {
+      if (repo === "no-pat") return { status: 400, data: { error_code: "token_required" } };
+      if (repo === "many") {
+        if (page === 1) return { status: 200, data: { items: [{ name: "main", protected: true }, { name: "dev", protected: false }], page: 1, per_page: perPage, has_next: true } };
+        return { status: 200, data: { items: [{ name: "release/v2", protected: true }], page: 2, per_page: perPage, has_next: false } };
+      }
+      return { status: 200, data: { items: [{ name: "main", protected: true }], page: 1, per_page: perPage, has_next: false } };
+    },
+  });
+  const brSayPayloads = () => hBr.calls.filter((c) => c.url === "/api/super/say" && c.method === "POST").map((c) => c.body);
+  const changeBranch = async (val) => {
+    const sel = { id: "cp-branch-select", value: val, closest: (s) => s === "[data-cp-branch-select]" ? sel : null };
+    await hBr.emit("#cp-dlg-body", "change", { target: sel });
+  };
+
+  // 6a) Registered Git project: load branches, select feat/ui, persist and restore
+  hBr.ctx.fixture.setComposerProject({ type: "project", project_id: "prj_hub" });
+  hBr.ctx.fixture.openComposerProjectDialog();
+  await new Promise((r) => setTimeout(r, 25));
+  assert(hBr.calls.some((c) => c.url === "/api/projects/prj_hub/git"), "Dialog must fetch GET /api/projects/{id}/git for registered project");
+  const brHtml1 = hBr.getEl("#cp-dlg-body").innerHTML;
+  assert(brHtml1.includes('id="cp-branch-select"') && brHtml1.includes('value="feat/ui"'), "Registered Git project must render branch <select>");
+  assert.equal(hBr.getEl("#composer-proj-label").textContent, "CollieHub · main");
+  await changeBranch("feat/ui");
+  assert.equal(hBr.getEl("#composer-proj-label").textContent, "CollieHub · feat/ui");
+  assert.equal(hBr.getEl("#composer-proj-wrap").getAttribute("data-has-branch"), "1");
+  assert.equal(JSON.parse(hBr.localMap.get("collie.composerProject")).branch, "feat/ui", "Selected branch for registered project must persist");
+
+  const hBrRestore = await createHarness({ localInit: { "collie.composerProject": hBr.localMap.get("collie.composerProject") } });
+  assert.equal(hBrRestore.getEl("#composer-proj-label").textContent, "CollieHub · feat/ui", "Reload must restore persisted branch");
+
+  // 6b) Draft freeze & programmatic isolation & auto mode omission
+  const frozenBr = hBr.ctx.fixture.takeSuperDraft();
+  await changeBranch("main");
+  await hBr.ctx.fixture.sendSuper("br msg", frozenBr.re, frozenBr.override, "", "", { projectContext: frozenBr.project });
+  assert.equal(brSayPayloads().at(-1).branch, "feat/ui", "takeSuperDraft must freeze selected branch");
+  assert.equal(hBr.getEl("#composer-proj-label").textContent, "CollieHub · main");
+  await hBr.ctx.fixture.sendCollieDiagnose("diag");
+  assert.equal(brSayPayloads().at(-1).branch, undefined, "sendCollieDiagnose must not inherit branch");
+  await hBr.ctx.fixture.submitDecision("e_card_br", "同意", false);
+  assert.equal(brSayPayloads().at(-1).branch, undefined, "submitDecision must not inherit branch");
+
+  // 6c) Non-Git registered project hides branch selector and omits branch from /say
+  hBr.ctx.fixture.setComposerProject({ type: "project", project_id: "prj_win" });
+  hBr.ctx.fixture.openComposerProjectDialog();
+  await new Promise((r) => setTimeout(r, 25));
+  assert(!hBr.getEl("#cp-dlg-body").innerHTML.includes("cp-branch-select"), "Non-Git registered project must hide branch <select>");
+  assert(!hBr.getEl("#cp-dlg-body").innerHTML.includes("cp-ctx-branch"), "Non-Git registered project must hide .cp-ctx-branch");
+  const fNonGit = hBr.ctx.fixture.takeSuperDraft();
+  await hBr.ctx.fixture.sendSuper("nongit msg", fNonGit.re, fNonGit.override, "", "", { projectContext: fNonGit.project });
+  assert.equal(brSayPayloads().at(-1).branch, undefined);
+
+  // 6d) Temp local Git dir reuses /api/git/inspect result without duplicate probe & never persists
+  hBr.setInspect(async () => ({ status: 200, data: { head: "0123456789abcdef0123456789abcdef01234567", branch: "main", branches: ["main", "topic/a"], dirty: false, remotes: {} } }));
+  hBr.ctx.fixture.openComposerProjectDialog();
+  await hBr.clickBody({ "[data-cp-local-machine]": { dataset: { cpLocalMachine: "wlc" } } });
+  await hBr.clickBody({ "[data-cp-pick-dir]": {} });
+  hBr.ctx.fixture.setDirPickerPath("C:\\tmp-git");
+  await hBr.emit("#dir-picker-confirm", "click");
+  await new Promise((r) => setTimeout(r, 25));
+  const inspectCallsBeforeTemp = hBr.calls.filter((c) => c.url === "/api/git/inspect").length;
+  await hBr.clickBody({ "[data-cp-use-temp]": {} });
+  assert.equal(hBr.getEl("#composer-proj-label").textContent, "tmp-git · main");
+  hBr.ctx.fixture.openComposerProjectDialog();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(hBr.calls.filter((c) => c.url === "/api/git/inspect").length, inspectCallsBeforeTemp, "Opening dialog must reuse fresh /api/git/inspect branch cache");
+  await changeBranch("topic/a");
+  assert.equal(JSON.parse(hBr.localMap.get("collie.composerProject")), null, "Temp dir branch must NOT persist");
+  const fTmpBr = hBr.ctx.fixture.takeSuperDraft();
+  await hBr.ctx.fixture.sendSuper("tmp br msg", fTmpBr.re, fTmpBr.override, "", "", { projectContext: fTmpBr.project });
+  assert.equal(brSayPayloads().at(-1).machine, "wlc");
+  assert.equal(brSayPayloads().at(-1).cwd, "C:\\tmp-git");
+  assert.equal(brSayPayloads().at(-1).branch, "topic/a");
+
+  // 6e) Non-Git temp dir hides branch selector
+  hBr.setInspect(async () => ({ status: 400, data: { error_code: "not_git_repo" } }));
+  await hBr.clickBody({ "[data-cp-pick-dir]": {} });
+  hBr.ctx.fixture.setDirPickerPath("C:\\tmp-plain");
+  await hBr.emit("#dir-picker-confirm", "click");
+  await new Promise((r) => setTimeout(r, 25));
+  await hBr.clickBody({ "[data-cp-use-temp]": {} });
+  hBr.ctx.fixture.openComposerProjectDialog();
+  await new Promise((r) => setTimeout(r, 25));
+  assert(!hBr.getEl("#cp-dlg-body").innerHTML.includes("cp-branch-select"), "Non-Git temp dir must hide branch <select>");
+
+  // 6f) Remote GitHub repo: default_branch, pagination (more), switch branch, send branch, and token_required hint
+  hBr.ctx.fixture.setComposerProject({ type: "github_repo", github_repo: "Tdcle/many", branch: "main", default_branch: "main" });
+  hBr.ctx.fixture.openComposerProjectDialog();
+  await new Promise((r) => setTimeout(r, 25));
+  assert(hBr.calls.some((c) => c.url === "/api/github/repos/Tdcle/many/branches?page=1&per_page=30"), "Remote GitHub repo must fetch branches page 1");
+  assert(hBr.getEl("#cp-dlg-body").innerHTML.includes("data-cp-branch-more"), "has_next=true must render 更多 button");
+  await hBr.clickBody({ "[data-cp-branch-more]": {} });
+  await new Promise((r) => setTimeout(r, 25));
+  assert(hBr.calls.some((c) => c.url === "/api/github/repos/Tdcle/many/branches?page=2&per_page=30"), "Clicking 更多 must fetch branches page 2");
+  assert(hBr.getEl("#cp-dlg-body").innerHTML.includes('value="release/v2"'));
+  await changeBranch("release/v2");
+  assert.equal(hBr.getEl("#composer-proj-label").textContent, "Tdcle/many · release/v2");
+  const fGhBr = hBr.ctx.fixture.takeSuperDraft();
+  await hBr.ctx.fixture.sendSuper("gh br msg", fGhBr.re, fGhBr.override, "", "", { projectContext: fGhBr.project });
+  assert.equal(brSayPayloads().at(-1).github_repo, "Tdcle/many");
+  assert.equal(brSayPayloads().at(-1).branch, "release/v2");
+  assert.equal(brSayPayloads().at(-1).machine, undefined);
+
+  hBr.ctx.fixture.setComposerProject({ type: "github_repo", github_repo: "Tdcle/no-pat", default_branch: "main" });
+  hBr.ctx.fixture.openComposerProjectDialog();
+  await new Promise((r) => setTimeout(r, 25));
+  assert(hBr.getEl("#cp-dlg-body").innerHTML.includes("#/settings/collie?focus=github"), "token_required branch error must guide to GitHub PAT settings");
+
+  // 6g) Auto mode omits branch
+  hBr.ctx.fixture.setComposerProject({ type: "auto" });
+  const fAuto = hBr.ctx.fixture.takeSuperDraft();
+  await hBr.ctx.fixture.sendSuper("auto again", fAuto.re, fAuto.override, "", "", { projectContext: fAuto.project });
+  assert.equal(brSayPayloads().at(-1).branch, undefined);
 }
 
 async function runWorkflowAndOctocatTests() {

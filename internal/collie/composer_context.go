@@ -37,6 +37,27 @@ func workspaceTarget(machines map[string]Machine, machine, cwd string) (Machine,
 	return m, ""
 }
 
+func validComposerBranch(name string) bool {
+	if reservedBranchName(name) {
+		return false
+	}
+	if strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") || strings.HasSuffix(name, ".") ||
+		strings.Contains(name, "..") || strings.Contains(name, "//") {
+		return false
+	}
+	for _, r := range name {
+		if r <= 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.IsSpace(r) || strings.ContainsRune("~^:?*[\\", r) {
+			return false
+		}
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if seg == "" || strings.HasPrefix(seg, ".") || strings.HasSuffix(seg, ".lock") {
+			return false
+		}
+	}
+	return true
+}
+
 // Resolve pins against a single snapshot, without adding inferred fields to
 // the request used for the chat receipt or changing attachment ownership.
 func (s *Server) resolveComposerContext(body chatRequest) (string, []*Project, error) {
@@ -45,7 +66,10 @@ func (s *Server) resolveComposerContext(body chatRequest) (string, []*Project, e
 	matchedProjs := matchProjectsInText(projects, body.Text)
 	text := matchedProjectHint(matchedProjs, machines)
 	machine := strings.TrimSpace(body.Machine)
-	cwd, repo := body.Cwd, body.GitHubRepo
+	cwd, repo, branch := body.Cwd, body.GitHubRepo, body.Branch
+	if branch != "" && !validComposerBranch(branch) {
+		return "", nil, errors.New("分支名格式无效，请重新选择")
+	}
 	var project *Project
 	if body.ProjectID != "" {
 		for _, p := range projects {
@@ -69,6 +93,9 @@ func (s *Server) resolveComposerContext(body chatRequest) (string, []*Project, e
 	if repo != "" && !validGithubRepo(repo) {
 		return "", nil, errors.New("GitHub 仓库名应为 owner/repo")
 	}
+	if branch != "" && project == nil && cwd == "" && repo == "" {
+		return "", nil, errors.New("指定分支时必须先选择项目、本地目录或 GitHub 仓库")
+	}
 
 	var hint []string
 	switch {
@@ -76,7 +103,11 @@ func (s *Server) resolveComposerContext(body chatRequest) (string, []*Project, e
 		if cwd != "" || machine != "" && machine != "auto" {
 			return "", nil, errors.New("仅远端仓库不能指定本地机器或目录，请选择已绑定项目")
 		}
-		text += "\n\n[Composer context (Tier 2, unless explicitly overridden by the message in Tier 1): github_repo=" + repo + ". Remote only, no local workspace. Do not assume a checkout.]"
+		remoteCtx := "github_repo=" + repo
+		if branch != "" {
+			remoteCtx += ", branch=" + branch
+		}
+		text += "\n\n[Composer context (Tier 2, unless explicitly overridden by the message in Tier 1): " + remoteCtx + ". Remote only, no local workspace. Do not assume a checkout.]"
 	case project != nil || cwd != "":
 		if machine == "" || machine == "auto" {
 			return "", nil, errors.New("临时目录必须指定机器，Hub 请传 hub")
@@ -98,6 +129,9 @@ func (s *Server) resolveComposerContext(body chatRequest) (string, []*Project, e
 			if repo != "" {
 				pin += ", github_repo=" + repo
 			}
+		}
+		if branch != "" {
+			pin += ", branch=" + branch
 		}
 		text += "\n\n[Composer context (Tier 2, unless explicitly overridden by the message in Tier 1): pin " + pin + ". If unavailable, tell the human. Never silently switch machines.]"
 	case machine != "" && machine != "auto":
