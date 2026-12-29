@@ -122,7 +122,7 @@
   }
 
   function initQuotaUI(deps) {
-    const { $, api, toast, esc, hhmm, osGlyph, GLYPHS, AGENT_LABEL, getHubs, tagged, quotaTarget, modelsFor } = deps;
+    const { $, api, toast, esc, hhmm, GLYPHS, AGENT_LABEL, getHubs, tagged, quotaTarget, modelsFor, onOpen } = deps;
     const quotaBtn = $("#quota-btn"), quotaPill = $("#quota-pill"), quotaDot = $("#quota-dot"), quotaPop = $("#quota-pop");
     let quotaData = { machines: [], updated_at: null };
     let quotaLoading = false, quotaFetchedAt = 0, quotaMachineTab = "all";
@@ -167,13 +167,76 @@
       const mins = Math.ceil(diffMs / 60000);
       if (mins < 60) return `${mins} 分钟后重置`;
       const hrs = Math.floor(mins / 60), remM = mins % 60;
-      if (hrs < 24) return remM >= 10 && hrs < 6 ? `${hrs} 小时 ${remM} 分后重置` : `${hrs} 小时后重置`;
+      if (hrs < 24) return remM > 0 ? `${hrs} 小时 ${remM} 分后重置` : `${hrs} 小时后重置`;
       const days = Math.floor(hrs / 24);
       if (days < 7) {
         const wk = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][d.getDay()];
         return `${wk} ${hhmm(d)} 重置`;
       }
       return `${d.getMonth() + 1}/${d.getDate()} ${hhmm(d)} 重置`;
+    }
+
+    function formatResetEtaShort(iso) {
+      if (!iso) return "";
+      const d = new Date(iso);
+      if (isNaN(d)) return "";
+      const diffMs = d - Date.now();
+      if (diffMs <= 0) return "即将";
+      const mins = Math.ceil(diffMs / 60000);
+      if (mins < 60) return `${mins}m`;
+      const hrs = Math.floor(mins / 60), remM = mins % 60;
+      if (hrs < 24) return remM > 0 ? `${hrs}h${remM}m` : `${hrs}h`;
+      const days = Math.floor(hrs / 24);
+      if (days < 7) {
+        const wk = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][d.getDay()];
+        return `${wk} ${hhmm(d)}`;
+      }
+      return `${d.getMonth() + 1}/${d.getDate()} ${hhmm(d)}`;
+    }
+
+    function shortWindowToken(raw) {
+      const s = String(raw || "").trim();
+      if (!s) return "";
+      if (/^5\s*h\s*\/\s*每周/i.test(s)) return "5h/周";
+      if (/^5\s*小时/.test(s) || /^5h$/i.test(s)) return "5h";
+      if (/^每周(额度|限额)?$/.test(s) || /^weekly$/i.test(s)) return "周";
+      if (/^每日(额度|限额)?$/.test(s) || /^daily$/i.test(s)) return "日";
+      let m = /^(\d+)\s*天(窗口|额度|限额)?$/.exec(s);
+      if (m) return `${m[1]}天`;
+      m = /^(\d+)\s*小时(窗口|额度|限额)?$/.exec(s);
+      if (m) return `${m[1]}h`;
+      m = /^(\d+)\s*分钟(窗口|额度|限额)?$/.exec(s);
+      if (m) return `${m[1]}m`;
+      if (s === "当前窗口") return "当前";
+      return s.replace(/(窗口|额度|限额)$/, "").trim() || s;
+    }
+
+    function shortGroupPrefix(raw) {
+      const s = String(raw || "").trim();
+      if (!s) return "";
+      const low = s.toLowerCase();
+      if (low === "gemini" || low === "gemini models") return "Gemini";
+      if (low === "claude / gpt" || low === "claude/gpt" || low === "claude and gpt models") return "Claude/GPT";
+      if (low.includes("spark")) return "Spark";
+      return s;
+    }
+
+    function shortBucketLabel(b, buckets) {
+      const raw = String(b?.label || "").trim();
+      if (!raw) return "当前";
+      const sep = raw.indexOf(" · ");
+      if (sep < 0) return shortWindowToken(raw);
+      const grp = shortGroupPrefix(raw.slice(0, sep));
+      const win = shortWindowToken(raw.slice(sep + 3));
+      if (grp === "Claude/GPT") {
+        const cgCount = (buckets || []).filter((x) => {
+          const xl = String(x?.label || "");
+          const xs = xl.indexOf(" · ");
+          return xs >= 0 && shortGroupPrefix(xl.slice(0, xs)) === "Claude/GPT";
+        }).length;
+        if (cgCount <= 1) return "Claude/GPT";
+      }
+      return win ? `${grp} ${win}` : grp;
     }
 
     function pctTone(pct) {
@@ -210,20 +273,22 @@
     function positionQuotaPop() {
       if (!quotaPop || quotaPop.hidden || !quotaBtn) return;
       const r = quotaBtn.getBoundingClientRect();
-      const popW = Math.min(432, innerWidth - 20);
-      const left = Math.max(10, Math.min(innerWidth - popW - 10, r.right - popW));
+      const margin = innerWidth <= 760 ? 10 : 12;
+      const popW = Math.min(392, innerWidth - margin * 2);
+      const left = Math.max(margin, Math.min(innerWidth - popW - margin, r.left));
       const availAbove = Math.max(0, r.top - 16);
       const availBelow = Math.max(0, innerHeight - r.bottom - 16);
       quotaPop.style.left = `${left}px`;
-      if (availAbove >= 220 || availAbove >= availBelow) {
-        quotaPop.style.top = "auto";
-        quotaPop.style.bottom = `${Math.max(8, innerHeight - r.top + 8)}px`;
-        quotaPop.style.maxHeight = `${Math.min(620, Math.max(200, availAbove))}px`;
-      } else {
-        const top = Math.min(innerHeight - 120, Math.max(8, r.bottom + 8));
+      quotaPop.style.right = "auto";
+      if (availBelow >= 180 || availBelow >= availAbove) {
+        const top = Math.max(8, Math.min(r.bottom + 8, innerHeight - 120));
         quotaPop.style.bottom = "auto";
         quotaPop.style.top = `${top}px`;
-        quotaPop.style.maxHeight = `${Math.min(620, Math.max(200, innerHeight - top - 14))}px`;
+        quotaPop.style.maxHeight = `${Math.min(640, Math.max(160, innerHeight - top - margin))}px`;
+      } else {
+        quotaPop.style.top = "auto";
+        quotaPop.style.bottom = `${Math.max(8, innerHeight - r.top + 8)}px`;
+        quotaPop.style.maxHeight = `${Math.min(640, Math.max(160, availAbove))}px`;
       }
     }
 
@@ -238,20 +303,25 @@
       const visibleCards = quotaMachineTab === "all"
         ? allCards
         : allCards.filter((c) => c.machines.some((m) => m.id === quotaMachineTab));
-      const updTxt = quotaLoading ? "正在刷新…" : quotaData.updated_at ? `${hhmm(quotaData.updated_at)} 更新` : "";
+      const refreshTitle = quotaLoading
+        ? "正在刷新实时配额…"
+        : quotaData.updated_at
+          ? `立即刷新实时配额（${hhmm(quotaData.updated_at)} 更新）`
+          : "立即刷新实时配额";
 
       const tabsHTML = ms.length > 1 ? `<div class="qp-tabs">
-        <button type="button" class="qp-tab ${quotaMachineTab === "all" ? "on" : ""}" data-qtab="all">全部账号 (${allCards.length})</button>
+        <button type="button" class="qp-tab ${quotaMachineTab === "all" ? "on" : ""}" data-qtab="all">全部(${allCards.length})</button>
         ${ms.map((m) => {
           const mid = m.id || "hub";
-          return `<button type="button" class="qp-tab ${quotaMachineTab === mid ? "on" : ""}" data-qtab="${esc(mid)}">${osGlyph(m.os, !!m.relay)}<span>${esc(m.name || mid)}</span></button>`;
+          const mLabel = m.name || mid;
+          return `<button type="button" class="qp-tab ${quotaMachineTab === mid ? "on" : ""}" data-qtab="${esc(mid)}" title="${esc(mLabel)}">${esc(mLabel)}</button>`;
         }).join("")}
       </div>` : "";
 
       const bodyHTML = !ms.length
-        ? `<div class="qp-empty">${quotaLoading ? "正在读取各账号的模型剩余用量…" : "暂无已连接的电脑或可用 Agent"}</div>`
+        ? `<div class="qp-empty">${quotaLoading ? "读取中…" : "暂无可用节点"}</div>`
         : !visibleCards.length
-          ? `<div class="qp-empty">当前电脑暂无可展示的 Agent 用量记录</div>`
+          ? `<div class="qp-empty">当前节点暂无用量记录</div>`
           : visibleCards.map((card) => {
               const a = card.agent;
               const buckets = a.buckets || [];
@@ -261,60 +331,52 @@
                 ? `${a.provider} · ${a.plan}`
                 : (a.plan || (a.provider && a.status === "api_key" ? a.provider : ""));
               const balCls = a.balance_ok === false || a.status === "exhausted" ? " bad" : "";
+              const headTitle = [AGENT_LABEL[a.kind] || a.kind, planBadge, a.model ? `模型 ${a.model}` : ""].filter(Boolean).join(" · ");
               const machinesHTML = `<span class="qp-acct-machines">${card.machines.map((m) =>
-                `<span class="qp-m-chip" title="${esc(m.name + (m.online ? " · 在线" : m.cached ? " · 离线（缓存）" : " · 离线"))}"><span class="conn ${m.online ? "on" : "off"}"></span>${esc(m.name)}</span>`
+                `<span class="qp-m-chip${m.online ? "" : " is-off"}" title="${esc(m.name + (m.online ? " · 在线" : m.cached ? " · 离线（缓存）" : " · 离线"))}">${esc(m.name)}</span>`
               ).join("")}</span>`;
               const isSelectedBucket = (b) => b === selected || (selected && card.entries.some((en) => (en.agent?.buckets || []).includes(selected)) && b.id && selected.id && b.id === selected.id);
+              const hasAnyReset = buckets.some((b) => Boolean(formatResetEtaShort(b.resets_at)));
               return `<section class="qp-account${mutedCls}">
                 <div class="qp-agent${mutedCls}">
                   <div class="qp-a-head">
-                    <span class="qp-a-ico">${GLYPHS[a.kind] || GLYPHS.agent}</span>
-                    <span class="qp-a-name">${esc(AGENT_LABEL[a.kind] || a.kind)}</span>
-                    ${planBadge ? `<span class="qp-badge">${esc(planBadge)}</span>` : ""}
-                    ${a.stale ? `<span class="qp-badge" title="最近一次刷新暂失败，当前展示上次有效快照">缓存快照</span>` : ""}
-                    ${a.reset_credits > 0 ? `<span class="qp-badge credit" title="拥有免费重置配额次数">可重置 ${a.reset_credits} 次</span>` : ""}
+                    <span class="qp-a-ico" title="${esc(headTitle)}">${GLYPHS[a.kind] || GLYPHS.agent}</span>
+                    <span class="qp-a-name" title="${esc(headTitle)}">${esc(AGENT_LABEL[a.kind] || a.kind)}</span>
+                    ${planBadge ? `<span class="qp-plan" title="${esc(headTitle)}">${esc(planBadge)}</span>` : ""}
+                    ${a.stale ? `<span class="qp-badge is-stale" title="最近一次刷新暂失败，当前展示上次有效快照">缓存</span>` : ""}
+                    ${a.reset_credits > 0 ? `<span class="qp-badge credit" title="拥有免费重置配额次数">×${a.reset_credits}</span>` : ""}
                     ${a.balance ? `<span class="qp-bal${balCls}">${esc(a.balance)}</span>` : ""}
+                    ${card.label ? `<span class="qp-account-label" title="${esc(card.label)}">${esc(card.label)}</span>` : ""}
                     ${machinesHTML}
                   </div>
-                  ${card.label ? `<div class="qp-account-label" title="${esc(card.label)}">${esc(card.label)}</div>` : ""}
-                  ${!hasRich && a.note ? `<div class="qp-note"><span>${esc(a.note)}</span></div>` : ""}
-                  ${buckets.length ? `<div class="qp-buckets">${buckets.map((b) => {
+                  ${buckets.length ? `<div class="qp-buckets${hasAnyReset ? "" : " no-reset"}">${buckets.map((b) => {
                     const rem = Math.max(0, Math.min(100, Number(b.remaining_pct) || 0));
                     const tone = pctTone(rem);
-                    const eta = formatResetEta(b.resets_at);
+                    const shortEta = formatResetEtaShort(b.resets_at);
+                    const fullEta = formatResetEta(b.resets_at);
                     const pctStr = Number.isInteger(rem) ? `${rem}%` : `${rem.toFixed(1)}%`;
-                    return `<div class="qp-bucket">
-                      <div class="qp-b-top">
-                        <span class="qp-b-label" title="${esc(b.model || b.label)}">${esc(b.label)}${isSelectedBucket(b) ? " · 当前模型" : ""}</span>
-                        <span class="qp-b-meta">
-                          ${eta ? `<span class="qp-b-reset">${esc(eta)}</span>` : ""}
-                          <span class="qp-b-pct${tone ? " " + tone : ""}">剩余 ${pctStr}</span>
-                        </span>
-                      </div>
+                    const shortLabel = shortBucketLabel(b, buckets);
+                    const cur = isSelectedBucket(b);
+                    const bucketTitle = [b.label, b.model && b.model !== b.label ? `(${b.model})` : "", cur ? "当前模型" : "", `剩余 ${pctStr}`, fullEta].filter(Boolean).join(" · ");
+                    return `<div class="qp-bucket${cur ? " is-current" : ""}" title="${esc(bucketTitle)}">
+                      <span class="qp-b-label">${esc(shortLabel)}</span>
                       <div class="qp-track"><div class="qp-fill${tone ? " " + tone : ""}" style="width:${rem}%"></div></div>
+                      <span class="qp-b-pct${tone ? " " + tone : ""}">${pctStr}</span>
+                      ${hasAnyReset ? `<span class="qp-b-reset">${esc(shortEta)}</span>` : ""}
                     </div>`;
                   }).join("")}</div>` : ""}
-                  ${hasRich && (a.note || a.model) ? `<div class="qp-note${a.balance_ok === false || a.status === "exhausted" ? " bad" : ""}">
-                    <span>${esc(a.note || "")}</span>
-                    ${a.model && !(a.note || "").includes(a.model) ? `<span class="mono">${esc(a.model)}</span>` : ""}
-                  </div>` : ""}
+                  ${a.note ? `<div class="qp-note${hasRich && (a.balance_ok === false || a.status === "exhausted") ? " bad" : ""}">${esc(a.note)}</div>` : ""}
                 </div>
               </section>`;
             }).join("");
 
-      quotaPop.innerHTML = `<header class="qp-head">
-        <div class="qp-head-left">
-          <b>模型剩余用量</b>
-          <span>按账号自动去重汇总（多台电脑共用同一账号合并显示）</span>
-        </div>
-        <div class="qp-head-right">
-          ${updTxt ? `<span class="qp-updated">${esc(updTxt)}</span>` : ""}
-          <button type="button" class="qp-refresh${quotaLoading ? " spinning" : ""}" id="qp-refresh-btn" title="立即刷新实时配额">
-            <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 1-15.4 6.4L3 16"/><path d="M3 21v-5h5"/><path d="M3 12a9 9 0 0 1 15.4-6.4L21 8"/><path d="M21 3v5h-5"/></svg>
-          </button>
-        </div>
+      quotaPop.innerHTML = `<header class="qp-head" aria-label="模型剩余用量">
+        <b class="qp-title" title="模型剩余用量（按账号自动去重汇总）">用量</b>
+        ${tabsHTML}
+        <button type="button" class="qp-refresh${quotaLoading ? " spinning" : ""}" id="qp-refresh-btn" aria-label="刷新用量" title="${esc(refreshTitle)}">
+          <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 1-15.4 6.4L3 16"/><path d="M3 21v-5h5"/><path d="M3 12a9 9 0 0 1 15.4-6.4L21 8"/><path d="M21 3v5h-5"/></svg>
+        </button>
       </header>
-      ${tabsHTML}
       <div class="qp-body">${bodyHTML}</div>`;
       positionQuotaPop();
     }
@@ -357,6 +419,7 @@
       quotaBtn.classList.toggle("active", want);
       quotaBtn.setAttribute("aria-expanded", String(want));
       if (want) {
+        onOpen?.();
         renderQuotaPop();
         if (!quotaFetchedAt || Date.now() - quotaFetchedAt > 30000) loadQuotas(false);
       }

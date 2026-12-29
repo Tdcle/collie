@@ -775,11 +775,16 @@ dialog.sheet.dir-picker-sheet {
 }
 .machine-pick button.on svg { color: var(--signal); }
 
-/* ─── notebook (对话区左上角悬浮小本本胶囊与浮卡) ─── */
+/* ─── stage-floats (对话区左上角悬浮组：小本本 + 用量) ─── */
 .super-stage { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.super-stage .thread { padding-top: 12px; }
+.super-stage .thread { padding-top: 20px; }
+.stage-floats {
+  position: absolute; top: 12px; left: 16px; z-index: 14;
+  display: flex; flex-direction: column; align-items: flex-start; gap: 6px;
+  pointer-events: none;
+}
 .nb-float {
-  position: relative; left: 16px; align-self: flex-start; margin: 12px 0 4px; z-index: 14;
+  position: relative; pointer-events: auto;
   display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 11px;
   border-radius: 999px; border: 1px solid var(--line);
   background: color-mix(in srgb, var(--surface) 88%, var(--bg));
@@ -806,6 +811,12 @@ dialog.sheet.dir-picker-sheet {
 .nb-dot.is-active { background: var(--fg-3); opacity: .72; }
 .nb-dot.is-attn { background: var(--attn); box-shadow: 0 0 0 2.5px var(--attn-soft); }
 .nb-dot[hidden] { display: none; }
+.nb-float .hq-dot {
+  width: 6.5px; height: 6.5px; border-radius: 50%; flex: none; pointer-events: none;
+  background: var(--err); box-shadow: 0 0 0 2px var(--err-soft);
+}
+.nb-float .hq-dot.warn { background: var(--attn); box-shadow: 0 0 0 2px var(--attn-soft); }
+.nb-float .hq-dot[hidden] { display: none; }
 
 .nb-backdrop { display: none; }
 .nb-backdrop[hidden] { display: none !important; }
@@ -1007,9 +1018,21 @@ dialog.sheet.dir-picker-sheet {
 }
 
 @media (max-width: 760px) {
+  .stage-floats {
+    top: 8px; left: 10px; gap: 5px;
+  }
   .nb-float {
-    margin-top: 8px;
-    height: 28px; padding: 0 9px; gap: 4px; font-size: 11.5px;
+    width: 30px; height: 30px; padding: 0; gap: 0;
+    justify-content: center;
+    background: color-mix(in srgb, var(--surface) 84%, var(--bg));
+  }
+  .nb-float::after { content: ""; position: absolute; inset: -4px; }
+  .nb-float .sf-label { display: none; }
+  .nb-float .nb-dot,
+  .nb-float .hq-dot {
+    position: absolute; top: 3px; right: 3px;
+    width: 6px; height: 6px;
+    box-shadow: 0 0 0 1.5px var(--surface);
   }
   .nb-backdrop {
     display: block; position: fixed; inset: 0; z-index: 94;
@@ -1020,9 +1043,6 @@ dialog.sheet.dir-picker-sheet {
     border-radius: 16px;
   }
   .nb-search { font-size: 14px; }
-}
-@media (max-width: 420px) {
-  .nb-float { padding: 0 8px; }
 }
 
 

@@ -229,11 +229,18 @@
       <div id="router-wait" class="muted" role="status" hidden></div>
 
       <div class="super-stage">
-        <button type="button" class="nb-float" id="notebook-btn" aria-expanded="false" aria-controls="notebook-pop" title="打开小本本">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4.5A2.5 2.5 0 0 1 7.5 2H19v18H7.5A2.5 2.5 0 0 0 5 22.5z"/><path d="M5 19.5A2.5 2.5 0 0 1 7.5 17H19"/><path d="M9 7.5h6M9 11.5h4.5"/></svg>
-          <span>小本本</span>
-          <span class="nb-dot" id="notebook-dot" hidden></span>
-        </button>
+        <div class="stage-floats">
+          <button type="button" class="nb-float stage-float" id="notebook-btn" aria-expanded="false" aria-controls="notebook-pop" aria-label="打开小本本" title="打开小本本">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4.5A2.5 2.5 0 0 1 7.5 2H19v18H7.5A2.5 2.5 0 0 0 5 22.5z"/><path d="M5 19.5A2.5 2.5 0 0 1 7.5 17H19"/><path d="M9 7.5h6M9 11.5h4.5"/></svg>
+            <span class="sf-label">小本本</span>
+            <span class="nb-dot" id="notebook-dot" hidden></span>
+          </button>
+          <button type="button" class="nb-float stage-float quota-float" id="quota-btn" aria-controls="quota-pop" aria-expanded="false" aria-label="模型剩余用量" title="查看模型剩余用量">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.4 16.4a8.6 8.6 0 1 1 15.2 0"/><path d="M12 13l3.6-3.8"/><circle cx="12" cy="13" r="1.4"/></svg>
+            <span class="sf-label">用量</span>
+            <span class="hq-dot" id="quota-dot" hidden></span>
+          </button>
+        </div>
         <div class="viewer chatbg">
           <div class="thread" id="super-thread"></div>
         </div>
@@ -292,10 +299,6 @@
               <button type="button" class="chip-reset" id="t-reset" hidden title="取消本次指定，恢复自动派活">× 自动</button>
             </div>
             <span class="spacer"></span>
-            <button type="button" class="icon-btn composer-quota" id="quota-btn" aria-controls="quota-pop" aria-expanded="false" aria-label="模型剩余用量" title="查看模型剩余用量">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.4 16.4a8.6 8.6 0 1 1 15.2 0"/><path d="M12 13l3.6-3.8"/><circle cx="12" cy="13" r="1.4"/></svg>
-              <span class="hq-dot" id="quota-dot" hidden></span>
-            </button>
             <button class="send" id="super-send" type="submit" title="发送"><svg class="ico-send" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg><svg class="ico-stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2.8"/></svg></button>
           </div>
         </div>

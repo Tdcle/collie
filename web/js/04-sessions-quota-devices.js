@@ -1126,6 +1126,12 @@
     ? window.CollieQuota.initQuotaUI({
         $, api, toast, esc, hhmm, osGlyph, GLYPHS, AGENT_LABEL,
         getHubs: () => hubs, tagged, quotaTarget, modelsFor,
+        onOpen: () => {
+          if (typeof toggleNotebookPop === "function") toggleNotebookPop(false);
+          toggleCrewPop?.(false, { restore: false });
+          const rp = $("#router-pop");
+          if (rp && !rp.hidden && typeof toggleRouterPop === "function") toggleRouterPop(false);
+        },
       })
     : { loadQuotas: async () => {}, toggleQuotaPop: () => {}, syncTarget: () => {} };
   const loadQuotas = (fresh = false) => quotaUI.loadQuotas(fresh);

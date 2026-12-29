@@ -6533,16 +6533,22 @@ async function runLayoutRelocationAndQuotaDedupTests() {
   assert(topToolsMatch && !topToolsMatch[1].includes('id="nav-devices"') && !topToolsMatch[1].includes('id="quota-btn"'), "#top-tools must no longer contain #nav-devices or #quota-btn");
 
   const superStageMatch = /<div class="super-stage">([\s\S]*?)<div class="viewer chatbg">/.exec(idxHTML);
-  assert(superStageMatch && superStageMatch[1].includes('id="notebook-btn"') && superStageMatch[1].includes('class="nb-float"') && superStageMatch[1].includes('id="notebook-dot"'), "#notebook-btn must float inside .super-stage above .viewer.chatbg");
+  assert(superStageMatch && superStageMatch[1].includes('class="stage-floats"'), ".super-stage must contain .stage-floats above .viewer.chatbg");
+  assert(superStageMatch[1].includes('id="notebook-btn"') && superStageMatch[1].includes('class="nb-float stage-float"') && superStageMatch[1].includes('id="notebook-dot"') && superStageMatch[1].includes('<span class="sf-label">小本本</span>'), "#notebook-btn must float inside .stage-floats with .sf-label and #notebook-dot");
+  assert(superStageMatch[1].includes('id="quota-btn"') && superStageMatch[1].includes('quota-float') && superStageMatch[1].includes('id="quota-dot"') && superStageMatch[1].includes('<span class="sf-label">用量</span>'), "#quota-btn must float inside .stage-floats with .sf-label and #quota-dot");
+  assert(superStageMatch[1].indexOf('id="notebook-btn"') < superStageMatch[1].indexOf('id="quota-btn"'), "#quota-btn must sit immediately below #notebook-btn in .stage-floats");
   const panels = fs.readFileSync("web/css/02-panels-overlays.css", "utf8");
-  assert.match(panels, /\.nb-float\s*\{[^}]*left:\s*16px;[^}]*align-self:\s*flex-start;/, "Reserve space at the top left of the chat for the notebook");
-  assert.doesNotMatch(panels, /\.nb-float\s*\{[^}]*\bright:/, "Mobile must not re-anchor the notebook on the right");
+  assert.match(panels, /\.stage-floats\s*\{[^}]*position:\s*absolute;[^}]*top:\s*12px;[^}]*left:\s*16px;[^}]*flex-direction:\s*column;[^}]*gap:\s*6px;/, ".stage-floats must stack vertically top-left with 6px gap");
+  assert.doesNotMatch(panels, /\.nb-float\s*\{[^}]*\bright:/, "Mobile must not re-anchor floating buttons on the right");
+  const mobilePanelsMatch = /@media\s*\(max-width:\s*760px\)\s*\{\s*(\.stage-floats\s*\{[\s\S]*?)\.nb-backdrop\s*\{/.exec(panels);
+  assert(mobilePanelsMatch && /\.nb-float\s*\{[^}]*width:\s*30px;\s*height:\s*30px;\s*padding:\s*0;/.test(mobilePanelsMatch[1]), "Mobile <=760px must collapse .nb-float buttons to 30x30 icon-only");
+  assert(mobilePanelsMatch[1].includes(".nb-float .sf-label { display: none; }"), "Mobile <=760px must hide .sf-label text on top-left float buttons");
+  assert(!/@media\s*\(max-width:\s*420px\)\s*\{\s*\.nb-float\s*\{\s*padding:\s*0\s*8px;/.test(panels), "Narrow phone media query must not re-add horizontal padding to icon-only .nb-float");
 
   const cbarMatch = /<form class="composer" id="super-composer">[\s\S]*?<div class="cbar">([\s\S]*?)<\/div>\s*<\/div>/.exec(idxHTML);
-  assert(cbarMatch && cbarMatch[1].includes('id="quota-btn"') && cbarMatch[1].includes('id="quota-dot"') && !cbarMatch[1].includes("hq-label") && !cbarMatch[1].includes("quota-pill"), "#quota-btn must be icon-only in #super-composer .cbar without text label or pill");
-  assert(cbarMatch[1].indexOf('id="quota-btn"') < cbarMatch[1].indexOf('id="super-send"'), "#quota-btn must sit immediately to the left of #super-send");
+  assert(cbarMatch && !cbarMatch[1].includes('id="quota-btn"') && !cbarMatch[1].includes('id="quota-dot"'), "#quota-btn and #quota-dot must be removed from #super-composer .cbar");
 
-  // Account-based quota deduplication & upward popover positioning
+  // Account-based quota deduplication & compact downward popover positioning
   const qCtx = {
     window: {}, document: { addEventListener() {}, activeElement: null },
     innerWidth: 1440, innerHeight: 900, addEventListener() {},
@@ -6630,38 +6636,109 @@ async function runLayoutRelocationAndQuotaDedupTests() {
   const drift = { ...legacy, buckets: [{ ...legacy.buckets[0], resets_at: "2027-01-03T12:00:06.000Z" }] };
   assert.equal(group(alice, legacy, drift).length, 2, "Legacy jitter must not extend a named account's match window");
 
-  // Verify rendered popover uses upward anchoring above composer button and displays merged machine chips
+  // Verify rendered popover anchors downward from top-left #quota-btn, stays compact, and preserves escaped labels
   machines[0].agents[0] = alice;
   const longLabel = "a".repeat(60) + "@example.org";
   machines[1].agents[1].account_label = longLabel;
   machines[0].agents[1].account_label = '"><img src=x>';
+  let btnRect = { left: 320, right: 384, top: 104, bottom: 134, width: 64, height: 30 };
+  let openedCount = 0;
   const mk = (id) => ({
     id, hidden: id === "#quota-pop" || id === "#quota-dot", innerHTML: "", title: "", className: "",
     style: {}, classList: { toggle() {} }, setAttribute() {}, addEventListener() {},
-    getBoundingClientRect: () => ({ left: 820, right: 852, top: 820, bottom: 852, width: 32, height: 32 }),
+    getBoundingClientRect: () => btnRect,
   });
   const qEls = { "#quota-btn": mk("#quota-btn"), "#quota-dot": mk("#quota-dot"), "#quota-pop": mk("#quota-pop") };
+  let resolveSlowFetch;
+  let quotaPayload = { machines, updated_at: "2026-12-28T07:12:00.000Z" };
+  let slowMode = false;
   const ui = initQuotaUI({
     $: (s) => qEls[s] || null,
-    api: async () => ({ machines, updated_at: "2026-12-28T07:12:00.000Z" }),
+    api: () => slowMode ? new Promise((res) => { resolveSlowFetch = res; }) : Promise.resolve(quotaPayload),
     toast() {}, esc: (s) => String(s).replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;"),
     hhmm: () => "15:12", osGlyph: () => "", GLYPHS: { agy: "", codex: "", agent: "" },
     AGENT_LABEL: { agy: "Antigravity", codex: "Codex" },
     getHubs: () => [], tagged: (x) => x,
     quotaTarget: () => ({ machine: "wlc", kind: "agy", model: "gemini" }),
     modelsFor: async () => ({}),
+    onOpen: () => { openedCount++; },
   });
   await ui.loadQuotas(false);
   ui.toggleQuotaPop(true);
-  assert.equal(qEls["#quota-pop"].style.top, "auto", "Composer quota popover must anchor upward (top: auto)");
-  assert(String(qEls["#quota-pop"].style.bottom || "").endsWith("px"), "Composer quota popover must set bottom offset above #quota-btn");
-  assert(qEls["#quota-pop"].innerHTML.includes("全部账号 (5)") && qEls["#quota-pop"].innerHTML.includes("Hub") && qEls["#quota-pop"].innerHTML.includes("Win"), "Quota popover must render deduplicated account count and shared machine chips");
+  assert.equal(openedCount, 1, "Opening #quota-pop must invoke onOpen to close sibling popovers");
+  assert.equal(qEls["#quota-pop"].style.bottom, "auto", "Top-left quota popover must anchor downward (bottom: auto)");
+  assert.equal(qEls["#quota-pop"].style.top, "142px", "Top-left quota popover must open 8px below #quota-btn");
+  assert.equal(qEls["#quota-pop"].style.left, "320px", "Desktop quota popover must left-align to #quota-btn");
   const html = qEls["#quota-pop"].innerHTML;
+  assert(html.includes("全部(5)") && html.includes(">Hub</button>") && html.includes(">Win</button>") && html.includes('id="qp-refresh-btn"'), "Compact single-line header must show 用量 + 全部(5) + Hub + Win + icon refresh button");
+  assert(!html.includes("按账号自动去重汇总（多台电脑共用同一账号合并显示）"), "Verbose header subtitle must be removed");
+  assert(!html.includes("正在刷新…"), "Header must not show verbose refreshing text");
   assert.equal((html.match(/class="qp-account-label"/g) || []).length, 3, "Omit empty labels");
   for (const label of ["Alice+work@Example.org", longLabel, "&quot;&gt;&lt;img src=x&gt;"]) {
-    assert(html.includes(`title="${label}">${label}</div>`), "Expected complete escaped label and tooltip");
+    assert(html.includes(`<span class="qp-account-label" title="${label}">${label}</span>`), "Expected single-line escaped label and tooltip");
   }
   assert(!html.includes("<img") && !html.includes("salted-"), "Do not render markup or internal account scopes");
+  assert(!/class="qp-m-chip[^"]*"[^>]*><span class="conn/.test(html), ".qp-m-chip must not render redundant conn dot");
+  assert(html.includes(">30天</span>") && html.includes(">5h/周</span>"), "Codex window labels must be compacted");
+  assert(!/class="qp-b-pct[^"]*">剩余 /.test(html) && !/class="qp-b-reset">[^<]*后重置/.test(html), "Compact bucket rows must omit '剩余' and '后重置' modifiers");
+
+  // Verify loading state spins refresh button without rendering verbose "正在刷新…" text
+  slowMode = true;
+  const pendingLoad = ui.loadQuotas(true);
+  assert(qEls["#quota-pop"].innerHTML.includes("qp-refresh spinning") && !qEls["#quota-pop"].innerHTML.includes("正在刷新…"), "Refreshing must spin icon without verbose text");
+  resolveSlowFetch(quotaPayload);
+  await pendingLoad;
+  slowMode = false;
+
+  // Mobile <=760px downward clamped positioning
+  qCtx.innerWidth = 390;
+  qCtx.innerHeight = 844;
+  btnRect = { left: 10, right: 40, top: 111, bottom: 141, width: 30, height: 30 };
+  qCtx.window.dispatchEvent?.();
+  ui.toggleQuotaPop(false);
+  ui.toggleQuotaPop(true);
+  assert.equal(qEls["#quota-pop"].style.left, "10px", "Mobile quota popover must clamp left edge to 10px");
+  assert.equal(qEls["#quota-pop"].style.top, "149px", "Mobile quota popover must open below icon button");
+  assert.equal(qEls["#quota-pop"].style.bottom, "auto", "Mobile quota popover must anchor downward");
+
+  // 3-bucket Antigravity card + Codex model without note (model must not waste standalone .qp-note row)
+  const eta3h24m = new Date(Date.now() + (3 * 60 + 23) * 60000 + 30000).toISOString();
+  quotaPayload = {
+    updated_at: "2026-12-29T08:00:00.000Z",
+    machines: [{
+      id: "hub", name: "Hub", os: "linux/amd64", online: true,
+      agents: [
+        {
+          kind: "agy", provider: "Google", plan: "Pro", status: "ok",
+          account_label: "dev@example.org",
+          buckets: [
+            { id: "g5", label: "Gemini · 5 小时窗口", remaining_pct: 16, resets_at: eta3h24m },
+            { id: "gw", label: "Gemini · 每周额度", remaining_pct: 79, resets_at: resetA },
+            { id: "cw", label: "Claude / GPT · 每周额度", remaining_pct: 42, resets_at: resetB },
+          ],
+        },
+        {
+          kind: "codex", provider: "OpenAI", plan: "Free", status: "ok",
+          model: "gpt-5.4",
+          account_label: "free@example.org",
+          buckets: [{ id: "m", label: "30天额度", remaining_pct: 90, resets_at: resetB }],
+        },
+      ],
+    }],
+  };
+  await ui.loadQuotas(false);
+  const denseHtml = qEls["#quota-pop"].innerHTML;
+  assert(denseHtml.includes(">Gemini 5h</span>") && denseHtml.includes(">Gemini 周</span>") && denseHtml.includes(">Claude/GPT</span>"), "3-bucket Antigravity labels must compact cleanly");
+  assert(denseHtml.includes(">16%</span>") && denseHtml.includes(">3h24m</span>"), "Bucket row must render compact pct and short ETA");
+  assert(denseHtml.includes("Gemini · 5 小时窗口") && denseHtml.includes("剩余 16%") && denseHtml.includes("后重置"), "Full Chinese explanation must remain in title tooltip");
+  assert(!denseHtml.includes('class="qp-note"') && denseHtml.includes("模型 gpt-5.4"), "a.model without a.note must move to head title instead of standalone .qp-note row");
+
+  // CSS contract: no per-card internal clipping/max-height, single-line grid bucket row, compact 5px track
+  const quotaCss = fs.readFileSync("web/css/04-brain-trajectory-quota.css", "utf8");
+  const acctRule = /\.qp-account\s*\{([^}]+)\}/.exec(quotaCss)?.[1] || "";
+  assert(acctRule.includes("overflow: visible") && !acctRule.includes("max-height") && !acctRule.includes("overflow: hidden"), ".qp-account must not clip or scroll internally");
+  assert(/\.qp-bucket\s*\{[^}]*display:\s*grid;/.test(quotaCss), ".qp-bucket must use single-line grid layout");
+  assert(/\.qp-track\s*\{[^}]*height:\s*5px;/.test(quotaCss), ".qp-track must use compact 5px height");
 }
 
 await runLayoutRelocationAndQuotaDedupTests();
@@ -6680,7 +6757,7 @@ async function runHeaderCrewAndInlineTextareaPolishTests() {
   const cbarMatch = /<form class="composer" id="super-composer">[\s\S]*?<div class="cbar">([\s\S]*?)<\/div>\s*<\/div>/.exec(idxHTML);
   assert(cbarMatch, "Missing #super-composer .cbar");
   const afterSpacer = cbarMatch[1].split('<span class="spacer"></span>')[1] || "";
-  assert(afterSpacer.includes('id="quota-btn"') && afterSpacer.includes('id="super-send"') && !afterSpacer.includes("send-hint"), "Bottom-right of #super-composer .cbar must only keep icon-only #quota-btn and #super-send");
+  assert(!afterSpacer.includes('id="quota-btn"') && afterSpacer.includes('id="super-send"') && !afterSpacer.includes("send-hint"), "Bottom-right of #super-composer .cbar must only keep #super-send");
 
   // Item 2 CSS checks: fixed/full-width auto-wrapping textarea
   const inlineRule = cssAll.match(/\.reply-inline\s*\{[^}]+\}/)?.[0] || "";
@@ -9119,7 +9196,7 @@ async function runComposerProjectCapsuleTests() {
 
   // 5) 375px / 390px narrow-screen & Alpine Slate CSS contract assertions
   const convCSS = fs.readFileSync("web/css/01-conversation-composer.css", "utf8");
-  assert(convCSS.includes(".cbar > .send, .cbar > .attach, .cbar > .composer-quota, .cbar > .composer-proj-wrap { flex: none; }"), "Attach/project/quota/send must be flex:none");
+  assert(convCSS.includes(".cbar > .send, .cbar > .attach, .cbar > .composer-proj-wrap { flex: none; }"), "Attach/project/send must be flex:none");
   assert(convCSS.includes("#super-composer .dispatch-auto-pill small { display: none; }"), "Mobile must hide dispatch-auto-pill <small>");
   assert(convCSS.includes("#super-composer .composer-proj-wrap { max-width: 96px; }") && convCSS.includes("max-width: 90px;"), "Mobile capsule width must be capped at 88-96px");
   assert(convCSS.includes("text-overflow: ellipsis; white-space: nowrap;"), "Capsule label must single-line ellipsis");

@@ -853,7 +853,7 @@
     if (view === "pane" && (next !== "pane" || id !== current)) closeStream();
     if (PANEL_VIEWS.has(view) && next !== view) { clearInterval(autoTimer); cancelPanelRead(); }
     if (view === "devices" && next !== "devices") clearInterval(devTimer);
-    if (next !== "collie") { pendingOpen = false; hideSelectionQuote?.(); toggleNotebookPop?.(false); toggleCrewPop?.(false, { restore: false }); }
+    if (next !== "collie") { pendingOpen = false; hideSelectionQuote?.(); toggleNotebookPop?.(false); if (typeof toggleQuotaPop === "function") toggleQuotaPop(false); toggleCrewPop?.(false, { restore: false }); }
     view = next;
     projectViewId = next === "project" ? (id || "") : "";
     if (next === "collie" && splitTarget) {
