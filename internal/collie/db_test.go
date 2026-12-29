@@ -12,6 +12,7 @@ import (
 
 // Everything the super-agent keeps must survive a restart.
 func TestStateRoundTrip(t *testing.T) {
+	t.Parallel()
 	db, err := openDB(filepath.Join(t.TempDir(), "herd.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -50,6 +51,7 @@ func TestStateRoundTrip(t *testing.T) {
 }
 
 func TestLoadStateRetiresLegacyWorkers(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	workers := []Worker{
 		{Name: "old-agy", Kind: "agy", Driver: "legacy"},
@@ -111,6 +113,7 @@ func TestLoadStateRetiresLegacyWorkers(t *testing.T) {
 }
 
 func TestLegacyExecutionSettingsRoundTrip(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	legacy := map[string]any{
 		"reply_chars": 800, "reply_words": 400, "stall_minutes": 12,
@@ -175,6 +178,7 @@ func TestLegacyExecutionSettingsRoundTrip(t *testing.T) {
 }
 
 func TestSchemaIndexesExist(t *testing.T) {
+	t.Parallel()
 	db, err := openDB(filepath.Join(t.TempDir(), "herd.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -202,6 +206,7 @@ func TestSchemaIndexesExist(t *testing.T) {
 }
 
 func TestIncrementalSaveStateDelta(t *testing.T) {
+	t.Parallel()
 	db, err := openDB(filepath.Join(t.TempDir(), "herd.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -290,6 +295,7 @@ func TestIncrementalSaveStateDelta(t *testing.T) {
 }
 
 func TestTrimAndLoadBoundedWorkersAndDismissed(t *testing.T) {
+	t.Parallel()
 	db, err := openDB(filepath.Join(t.TempDir(), "herd.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -381,6 +387,7 @@ func TestTrimAndLoadBoundedWorkersAndDismissed(t *testing.T) {
 }
 
 func TestOpenDBDualStateProjectMemoryCompat(t *testing.T) {
+	t.Parallel()
 	removedObjects := []string{
 		"project_memory_docs", "project_memory_revisions", "project_memory_proposals",
 		"dream_trace", "proposal_clock", "context_packets", "memory_review_events",

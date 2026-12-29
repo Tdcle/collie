@@ -64,7 +64,7 @@ func (sp *Super) machineCanRun(m *Machine, wantKind string, checkQuota ...bool) 
 	strictQuota := len(checkQuota) == 0 || checkQuota[0]
 	have := m.Agents
 	if m.Local {
-		have = localAgents(sp.s.home, false)
+		have = sp.s.fleet.localAgents(sp.s.home, false)
 		if len(have) == 0 {
 			return false, ""
 		}
@@ -107,7 +107,7 @@ func (sp *Super) healthyFallbackKindOn(m *Machine, skipKind string) string {
 	}
 	have := m.Agents
 	if m.Local {
-		have = localAgents(sp.s.home, false)
+		have = sp.s.fleet.localAgents(sp.s.home, false)
 	}
 	skipCanon := kinds[skipKind]
 	for _, cand := range []string{"codex", "claude", "agy"} {
@@ -205,6 +205,18 @@ func (sp *Super) resolveAutoWorkerTarget(requestedKind string) (machineID, resol
 	return defM, wantK
 }
 
+func (st Settings) workerRunDefaults(role, kind, model, effort string, sources map[string]string) (string, string) {
+	if role == "" && kinds[kind] == kinds[st.WorkerKind] {
+		if model == "" && sources["model"] != "explicit" {
+			model = st.WorkerModel
+		}
+		if effort == "" && sources["effort"] != "explicit" {
+			effort = st.WorkerEffort
+		}
+	}
+	return model, effort
+}
+
 func (sp *Super) Spawn(kind, cwd, task, thread, name, by, machine, model, effort string, extraArgs []string, subscribe bool, resume string, explicitMachine ...bool) (*Worker, <-chan error, error) {
 	sp.spawnMu.Lock()
 	defer sp.spawnMu.Unlock()
@@ -283,7 +295,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	if !m.Local && !m.Online {
 		return nil, nil, fmt.Errorf("machine %s (%s) is currently offline", m.Name, m.ID)
 	}
-	if m.Local && !m.Online && len(localAgents(sp.s.home, false)) == 0 {
+	if m.Local && !m.Online && len(sp.s.fleet.localAgents(sp.s.home, false)) == 0 {
 		return nil, nil, fmt.Errorf("hub is relay-only (no local agents); pick an online computer from `collie list`")
 	}
 
@@ -300,7 +312,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	}
 	have := m.Agents
 	if m.Local {
-		have = localAgents(sp.s.home, false)
+		have = sp.s.fleet.localAgents(sp.s.home, false)
 	}
 	if have != nil && !slices.Contains(have, kinds[kind]) {
 		// If kind wasn't explicitly specified, fall back to an installed healthy agent on m.
@@ -411,14 +423,7 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 			w.OriginEntry = batch[0].Ref
 		}
 	}
-	if id.Role == "" && kinds[kind] == kinds[sp.st.Settings.WorkerKind] {
-		if model == "" && identity.Sources["model"] != "explicit" {
-			model = sp.st.Settings.WorkerModel
-		}
-		if effort == "" && identity.Sources["effort"] != "explicit" {
-			effort = sp.st.Settings.WorkerEffort
-		}
-	}
+	model, effort = sp.st.Settings.workerRunDefaults(id.Role, kind, model, effort, identity.Sources)
 	actualModel, actualEffort := model, effort
 	if (model != "" || effort != "") && sp.s != nil {
 		sp.mu.Unlock()

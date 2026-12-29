@@ -16,6 +16,7 @@ import (
 )
 
 func TestSweepRetainedWorktreeBeyondHistory(t *testing.T) {
+	t.Parallel()
 	_, sp := newTestServerEnv(t)
 	base := time.Now()
 	old := &Worker{Name: "old", Ended: true, CreatedAt: base, WorktreeRetained: true,
@@ -47,6 +48,7 @@ func TestSweepRetainedWorktreeBeyondHistory(t *testing.T) {
 }
 
 func TestSweepRetainedWorktreeRemote(t *testing.T) {
+	t.Parallel()
 	s, sp := newTestServerEnv(t)
 	now := time.Now()
 	sp.nowFn = func() time.Time { return now }
@@ -86,6 +88,7 @@ func TestSweepRetainedWorktreeRemote(t *testing.T) {
 }
 
 func TestStopWorktreeSaveFailureCanFlushLater(t *testing.T) {
+	t.Parallel()
 	for name, result := range map[string]worktreeRemoveResp{
 		"retained": {Retained: true, Hint: "unmerged"},
 		"removed":  {Removed: true},
@@ -124,6 +127,7 @@ func TestStopWorktreeSaveFailureCanFlushLater(t *testing.T) {
 }
 
 func TestWorkspacePathsOverlap(t *testing.T) {
+	t.Parallel()
 	// Same directory
 	if !workspacePathsOverlap("/tmp/repo", "/tmp/repo/") {
 		t.Fatal("expected identical paths to overlap")
@@ -149,6 +153,7 @@ func TestWorkspacePathsOverlap(t *testing.T) {
 }
 
 func TestWorkspaceLeaseConflictAndAllowSharedCwd(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	sub := filepath.Join(dir, "sub")
 	if err := os.MkdirAll(sub, 0o755); err != nil {
@@ -183,6 +188,7 @@ func TestWorkspaceLeaseConflictAndAllowSharedCwd(t *testing.T) {
 }
 
 func TestSpawnWorkspaceLeaseAndWorktree(t *testing.T) {
+	t.Parallel()
 	// Create a real temporary git repo.
 	repo := t.TempDir()
 	runGit := func(args ...string) {
@@ -330,6 +336,7 @@ func TestSpawnWorkspaceLeaseAndWorktree(t *testing.T) {
 }
 
 func TestSuperSpawnLeaseEnforcementAndAllowSharedCwd(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	f.machine.Agents = []string{"codex"}
 	f.machine.EngineCaps = []string{identityCap, engineCapability}
@@ -373,6 +380,7 @@ func TestSuperSpawnLeaseEnforcementAndAllowSharedCwd(t *testing.T) {
 }
 
 func TestNodeWorktreeHTTPEndpoints(t *testing.T) {
+	t.Parallel()
 	repo := t.TempDir()
 	runGit := func(dir string, args ...string) {
 		t.Helper()

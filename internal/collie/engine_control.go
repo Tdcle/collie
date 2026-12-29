@@ -40,11 +40,11 @@ func (s *Server) initEngines() {
 		_ = l.SweepOrphans()
 		setDefaultProcessLedger(l)
 	}
-	m, err := NewEngineManager(16, 512, func() EngineDriver { return NewCodexAppServerDriver(findBin("codex", s.home)) })
+	m, err := NewEngineManager(16, 512, func() EngineDriver { return NewCodexAppServerDriver(s.fleet.findBin("codex", s.home)) })
 	if err != nil {
 		panic(err)
 	}
-	m.factories[acpDriver] = func() EngineDriver { return NewAgyAcpDriver(findBin("agy", s.home)) }
+	m.factories[acpDriver] = func() EngineDriver { return NewAgyAcpDriver(s.fleet.findBin("agy", s.home)) }
 	m.journal = s.receipts
 	s.engines = m
 	_ = expireReplay(s.receipts, time.Now())
@@ -78,7 +78,7 @@ func (s *Server) engineCapabilities() []string {
 	if s.engines != nil {
 		caps = append(caps, receiptCap, batchCap, replayCap)
 		for _, kind := range []string{"codex", "agy"} {
-			if findBin(kind, s.home) != "" {
+			if s.fleet.findBin(kind, s.home) != "" {
 				caps = append(caps, kind+":"+engineDriverName(kind)+":v1")
 			}
 		}

@@ -3,6 +3,7 @@ package collie
 import (
 	"bufio"
 	"encoding/json"
+	"flag"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +16,7 @@ import (
 )
 
 func TestChatRoleMentions(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	send := func(text string) string {
 		t.Helper()
@@ -60,6 +62,7 @@ func TestChatRoleMentions(t *testing.T) {
 }
 
 func TestRoleSettingsBroadcastToBrowser(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	f.hub.sseTick = time.Hour // a settings save must wake the open stream
 	ts := httptest.NewServer(http.HandlerFunc(f.hub.streamState))
@@ -243,6 +246,13 @@ func TestSpawnRolePriority(t *testing.T) {
 		projectStore.Unlock()
 	})
 
+	srv, sp := newTestServerEnv(t)
+	for _, name := range []string{"pinned", "wlc", "win"} {
+		srv.fleet.attach(&Machine{ID: name, OS: "windows", Online: true, Agents: []string{"codex", "agy"}, EngineCaps: []string{engineCapability, "agy:acp:v1"}})
+	}
+	contract := ledgerContract()
+	contract.TaskID, contract.ProjectID, contract.ThreadID, contract.Goal = "bound-task", "p1", mainThread, "检查"
+	ledgerOK[TaskReceipt](t)(sp.ledger.Dispatch("issue-bound", contract))
 	for _, tc := range []struct {
 		name, role, brief            string
 		flags                        []string
@@ -262,56 +272,82 @@ func TestSpawnRolePriority(t *testing.T) {
 		{"without role", "", "检查", nil, "win", "agy", "global", "medium"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := engineFixture(t, 16)
-			roleTestCLI(t, f)
-			if tc.machine == "" {
-				f.hub.initReceipts(t.TempDir())
-				t.Cleanup(func() { f.hub.receipts.Close() })
-				f.hub.initEngines()
-				dir := t.TempDir()
-				f.hub.engines.factories[appDriver] = func() EngineDriver { return mockDriver("integration", dir) }
-				t.Cleanup(f.hub.closeEngines)
-				f.hub.fleet.local.EngineCaps = []string{engineCapability}
-				localAgents(f.hub.home, true)
-			}
-			if slices.Contains(tc.flags, "--task-id") {
-				contract := ledgerContract()
-				contract.TaskID, contract.ProjectID, contract.ThreadID, contract.Goal = "bound-task", "p1", mainThread, tc.brief
-				ledgerOK[TaskReceipt](t)(f.sp.ledger.Dispatch("issue-bound", contract))
-			}
-			f.node.engines.factories[acpDriver] = func() EngineDriver { return newStubRouterDriver("role-agy-worker") }
-			f.machine.Agents = []string{"codex", "agy"}
-			if !slices.Contains(f.machine.EngineCaps, "agy:acp:v1") {
-				f.machine.EngineCaps = append(f.machine.EngineCaps, "agy:acp:v1")
-			}
-			for _, id := range []string{"wlc", "pinned"} {
-				m := *f.machine
-				m.ID, m.Name = id, id
-				f.hub.fleet.attach(&m)
-			}
-			st := &f.sp.st.Settings
+			st := &sp.st.Settings
 			st.WorkerMachine, st.WorkerKind, st.WorkerModel, st.WorkerEffort = "win", "agy", "global", "medium"
 			st.Roles = []RoleProfile{{Name: "前端", Kind: "codex", Machine: "wlc", Model: "card", Effort: "high"}, {Name: "独立验收", Kind: "codex"}}
 			if strings.HasPrefix(tc.name, "project ") || tc.name == "bound task" {
 				st.Roles[0].Machine = ""
 			}
-			if tc.name == "project on hub" {
-				projectStore.Lock()
-				projectStore.list[1].Cwd = f.hub.home
-				projectStore.Unlock()
-			}
-			args := []string{"--name", "worker"}
+			var role RoleProfile
+			var err error
 			if tc.role != "" {
-				args = append(args, "--role", tc.role)
+				role, err = st.lookupRole(tc.role)
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
-			args = append(args, tc.flags...)
-			err := cliSpawn(append(args, tc.brief))
+			flags := flag.NewFlagSet(tc.name, flag.ContinueOnError)
+			for _, key := range []string{"machine", "kind", "model", "effort", "task-id", "cwd"} {
+				flags.String(key, "", "")
+			}
+			if err := flags.Parse(tc.flags); err != nil {
+				t.Fatal(err)
+			}
+			explicit := map[string]*string{}
+			id := dispatchIdentity{Sources: map[string]string{}}
+			flags.Visit(func(f *flag.Flag) { v := f.Value.String(); explicit[f.Name] = &v; id.Sources[f.Name] = "explicit" })
+			kind, model, effort := st.spawnRun(role, explicit["kind"], explicit["model"], explicit["effort"], id.Sources)
+			cwd := flags.Lookup("cwd").Value.String()
+			machine := explicit["machine"]
+			p, err := srv.dispatchProject(flags.Lookup("task-id").Value.String(), "", cwd, tc.brief, machine)
+			if err == nil {
+				machine, _, err = id.spawnTarget(role, p, machine, cwd)
+			}
 			if tc.name == "ambiguous project" || tc.name == "profile conflict" {
-				if err == nil || !strings.Contains(err.Error(), "--machine") || len(f.sp.st.Workers) != 0 {
+				if err == nil || !strings.Contains(err.Error(), "--machine") {
 					t.Fatal("expected explicit selection", err)
 				}
 				return
 			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var target string
+			if machine == nil {
+				target, kind = sp.resolveAutoWorkerTarget(kind)
+			} else {
+				target = srv.machineByName(*machine)
+			}
+			model, effort = st.workerRunDefaults(role.Name, kind, model, effort, id.Sources)
+			if target != tc.machine || kind != tc.kind || model != tc.model || effort != tc.effort {
+				t.Fatalf("resolved %s/%s/%s/%s, want %s/%s/%s/%s", target, kind, model, effort, tc.machine, tc.kind, tc.model, tc.effort)
+			}
+
+			// Exercise CLI omission, explicit empty flags and overrides through persistence.
+			switch tc.name {
+			case "all explicit", "project on hub", "explicit empty":
+			default:
+				return
+			}
+			f := engineFixture(t, 16)
+			roleTestCLI(t, f)
+			f.sp.st.Settings = *st
+			if tc.machine == "" {
+				projectStore.Lock()
+				projectStore.list[1].Cwd = f.hub.home
+				projectStore.Unlock()
+				dir := t.TempDir()
+				f.hub.engines.factories[appDriver] = func() EngineDriver { return mockDriver("integration", dir) }
+				f.hub.fleet.local.EngineCaps = []string{engineCapability}
+			}
+			f.node.engines.factories[acpDriver] = func() EngineDriver { return newStubRouterDriver("role-agy-worker") }
+			f.machine.Agents = []string{"codex", "agy"}
+			f.machine.EngineCaps = append(f.machine.EngineCaps, "agy:acp:v1")
+			m := *f.machine
+			m.ID, m.Name = "wlc", "wlc"
+			f.hub.fleet.attach(&m)
+			args := append([]string{"--name", "worker", "--role", tc.role}, tc.flags...)
+			err = cliSpawn(append(args, tc.brief))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -332,6 +368,7 @@ func TestSpawnRolePriority(t *testing.T) {
 }
 
 func TestUnknownSpawnRole(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	f.sp.st.Settings.Roles = []RoleProfile{{Name: "前端", Kind: "agy"}, {Name: "后端", Kind: "codex"}}
 	res := f.post(t, "spawn", map[string]string{"role": "missing", "task": "work"}, 400)

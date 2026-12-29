@@ -70,6 +70,7 @@ func evalTask(t *testing.T, l *TaskLedger, id string, at time.Time, latency time
 }
 
 func TestEvalIdleAndHealthy(t *testing.T) {
+	t.Parallel()
 	s, sp := newTestServerEnv(t)
 	r := getEval(t, s, "")
 	if r.Window != "24h" || r.OverallStatus != "idle" || len(r.Anomalies) != 0 {
@@ -120,6 +121,7 @@ func TestEvalIdleAndHealthy(t *testing.T) {
 }
 
 func TestEvalWindowsAndAlerts(t *testing.T) {
+	t.Parallel()
 	s, sp := newTestServerEnv(t)
 	now := time.Now()
 	at := now.Add(-time.Hour)
@@ -216,6 +218,7 @@ func TestEvalWindowsAndAlerts(t *testing.T) {
 }
 
 func TestEvalWindowsTunnelIdentity(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, os, home string }{
 		{"short", "Win", ""},
 		{"node handshake", "windows/amd64", ""},
@@ -245,6 +248,7 @@ func TestEvalWindowsTunnelIdentity(t *testing.T) {
 }
 
 func TestEvalRuntimeRetention(t *testing.T) {
+	t.Parallel()
 	var h flushHistory
 	now := time.Now()
 	for i := range 300 {
@@ -273,6 +277,7 @@ func TestEvalRuntimeRetention(t *testing.T) {
 }
 
 func TestEvalReconciledAttemptAndClosedRequest(t *testing.T) {
+	t.Parallel()
 	s, sp := newTestServerEnv(t)
 	l := sp.ledger
 	evalTask(t, l, "t", time.Now().Add(-time.Hour), -1, "unconfirmed")
@@ -305,6 +310,7 @@ func TestEvalReconciledAttemptAndClosedRequest(t *testing.T) {
 }
 
 func TestEvalPendingLaunchAndFlush(t *testing.T) {
+	t.Parallel()
 	s, sp := newTestServerEnv(t)
 	l := sp.ledger
 	ok := ledgerOK[TaskReceipt](t)
@@ -428,6 +434,7 @@ func TestLedgerAcceptCLI(t *testing.T) {
 }
 
 func TestEvalMemorySectionAndChartsSkipProjectsDir(t *testing.T) {
+	t.Parallel()
 	s, sp := newTestServerEnv(t)
 	if err := os.MkdirAll(filepath.Join(sp.memDir(), "notes"), 0o700); err != nil {
 		t.Fatal(err)

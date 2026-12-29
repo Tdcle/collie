@@ -33,6 +33,7 @@ func blockStateFlush(t *testing.T, sp *Super) (func(), <-chan error) {
 }
 
 func TestFlushUnlockedAndOrdered(t *testing.T) {
+	t.Parallel()
 	_, sp := newTestServerEnv(t)
 	sp.mu.Lock()
 	e := sp.addEntryOptsLocked("user", mainThread, "old", "", "", &Quote{Text: "old"}, []string{"old"})
@@ -67,6 +68,7 @@ func TestFlushUnlockedAndOrdered(t *testing.T) {
 }
 
 func TestFlushFailureMergesConcurrentMarks(t *testing.T) {
+	t.Parallel()
 	_, sp := newTestServerEnv(t)
 	exec := func(q string) { t.Helper(); ledgerOK[sql.Result](t)(sp.db.Exec(q)) }
 	exec(`INSERT INTO timers VALUES ('m1','{}'),('m2','{}');
@@ -102,6 +104,7 @@ func TestFlushFailureMergesConcurrentMarks(t *testing.T) {
 }
 
 func TestFlushFullSnapshotAndFailure(t *testing.T) {
+	t.Parallel()
 	_, sp := newTestServerEnv(t)
 	sp.st.Workers["w"] = &Worker{Name: "w", Identity: &dispatchIdentity{Sources: map[string]string{"k": "old"}}, EngineOpen: &OpenSpec{Identity: &dispatchIdentity{Sources: map[string]string{"k": "old"}}}, Artifacts: []ReportArtifact{{Name: "old"}}}
 	sp.st.WorkerStarts["a"] = map[string]workerStart{"k": {Name: "old"}}
@@ -132,6 +135,7 @@ func TestFlushFullSnapshotAndFailure(t *testing.T) {
 }
 
 func TestFlushNoImplicitFullWrite(t *testing.T) {
+	t.Parallel()
 	_, sp := newTestServerEnv(t)
 	sp.st.Workers["untouched"] = &Worker{Name: "untouched"}
 	ledgerOK[sql.Result](t)(sp.db.Exec("CREATE TRIGGER reject_full BEFORE INSERT ON workers BEGIN SELECT RAISE(ABORT,'unexpected worker write'); END"))

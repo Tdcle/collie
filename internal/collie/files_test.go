@@ -143,6 +143,7 @@ func TestVideoOriginalAcrossHub(t *testing.T) {
 }
 
 func TestReadFileHTMLSandboxAndAttachmentDisposition(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	srv := &Server{home: dir}
 
@@ -203,6 +204,7 @@ func TestReadFileHTMLSandboxAndAttachmentDisposition(t *testing.T) {
 }
 
 func TestFileTargetAndSlice(t *testing.T) {
+	t.Parallel()
 	s := &Server{home: t.TempDir()}
 	read := func(p, q string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
@@ -291,6 +293,7 @@ func TestRoutedNormalizesHubAndLocalMachine(t *testing.T) {
 }
 
 func TestFileImageRevalidationAfterAuth(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	h := f.hub.Routes()
 	path := filepath.Join(f.hub.home, "缩略图.png")

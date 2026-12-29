@@ -50,15 +50,50 @@ func branchGit(ctx context.Context, dir string, args ...string) (string, error) 
 	return strings.TrimRight(string(out), "\r\n"), err
 }
 
+// Git still validates the full ref syntax with check-ref-format.
+func reservedBranchName(name string) bool {
+	return name == "" || len(name) > 255 || strings.HasPrefix(name, "-") || name == "@" || name == "HEAD" || strings.HasPrefix(name, "refs/") || strings.Contains(name, "@{")
+}
+
+func (st branchState) checkChange(op string, q branchChange) string {
+	if st.Dirty {
+		return "dirty_worktree"
+	}
+	if st.Head == "" || q.ExpectedHead != st.Head || !isValidGitSHA(st.Head) {
+		return "head_changed"
+	}
+	exists := slices.Contains(st.Branches, q.Name)
+	switch op {
+	case "switch":
+		if !exists {
+			return "branch_not_found"
+		}
+	case "create":
+		if exists {
+			return "branch_exists"
+		}
+	default:
+		return "invalid_request"
+	}
+	return ""
+}
+
+func gitOperationInProgress(gitDir string) bool {
+	for _, marker := range []string{"index.lock", "MERGE_HEAD", "rebase-apply", "rebase-merge", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer", "BISECT_LOG"} {
+		if _, err := os.Lstat(filepath.Join(gitDir, marker)); !os.IsNotExist(err) {
+			return true
+		}
+	}
+	return false
+}
+
 func gitDirty(ctx context.Context, dir string) (bool, string) {
 	gitDir, err := branchGit(ctx, dir, "rev-parse", "--absolute-git-dir")
 	if err != nil || gitDir == "" {
 		return false, "git_failed"
 	}
-	for _, marker := range []string{"index.lock", "MERGE_HEAD", "rebase-apply", "rebase-merge", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer", "BISECT_LOG"} {
-		if _, err := os.Lstat(filepath.Join(gitDir, marker)); !os.IsNotExist(err) {
-			return true, ""
-		}
+	if gitOperationInProgress(gitDir) {
+		return true, ""
 	}
 	out, err := branchGit(ctx, dir, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none")
 	if err != nil {
@@ -90,7 +125,7 @@ func (s *Server) runBranch(ctx context.Context, op string, q nodeGitRequest) (br
 				return st, "workspace_busy"
 			}
 		}
-		if q.Name == "" || len(q.Name) > 255 || strings.HasPrefix(q.Name, "-") || q.Name == "@" || q.Name == "HEAD" || strings.HasPrefix(q.Name, "refs/") || strings.Contains(q.Name, "@{") {
+		if reservedBranchName(q.Name) {
 			return st, "invalid_branch"
 		}
 		name, err := branchGit(ctx, root, "check-ref-format", "--branch", q.Name)
@@ -121,26 +156,13 @@ func (s *Server) runBranch(ctx context.Context, op string, q nodeGitRequest) (br
 	if op == "inspect" {
 		return st, ""
 	}
-	if st.Dirty {
-		return st, "dirty_worktree"
+	if code := st.checkChange(op, q.branchChange); code != "" {
+		return st, code
 	}
-	if st.Head == "" || q.ExpectedHead != st.Head || !isValidGitSHA(st.Head) {
-		return st, "head_changed"
-	}
-	exists := slices.Contains(st.Branches, q.Name)
-	switch op {
-	case "switch":
-		if !exists {
-			return st, "branch_not_found"
-		}
+	if op == "switch" {
 		_, err = branchGit(ctx, root, "switch", "--no-guess", q.Name)
-	case "create":
-		if exists {
-			return st, "branch_exists"
-		}
+	} else {
 		_, err = branchGit(ctx, root, "switch", "-c", q.Name, q.ExpectedHead)
-	default:
-		return st, "invalid_request"
 	}
 	if err != nil {
 		return st, "git_failed"

@@ -9,13 +9,14 @@
 - `scripts/`：`check-web.mjs`（前端冒烟）、`check-upstream.sh`（上游只读巡检）、`release.sh`（多平台构建）；`docs/UPSTREAM_SYNC.md` 同步台账；`.agents/skills/collie-dual-release/` 双端发布流程。
 
 ## 校验命令
-- Go 全量单测：`go test ./... -count=1`；并发/锁/竞态验证（Linux）：`go test -race ./... -count=1`。
+- **单次测试**。在哪改代码，就在哪测试、提交并推送。开发端在提交前对最终代码跑一次 `go test ./... -count=1`，将结果关联到提交的完整 SHA。代码变动后重新验证。各发布端核对同一已验证 SHA 后只编译、切版和验收，不跨机重跑全量。
+- 仅当开发端是无 CGO 的 Windows 且改动涉及并发、锁或 SQLite 时，由 Hub 在同一 SHA 上补跑受影响包的 `-race` 小子集，按测试名精确筛选并确认命中。2C/1.8G Hub 严禁全量 `-race`，避免内存耗尽和 Swap 抖动。
 - Windows 交叉编译：`CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o /dev/null .`。
 - 前端校验：`node scripts/check-web.mjs` 与 `for f in web/js/*.js; do node --check "$f"; done`。
 
 ## Win / Linux 工具链差异
 - **Hub（Linux）**：`/usr/local/go/bin/go` 支持 CGO 与 `-race`；系统 `/usr/bin/python3` 为 3.6（`subprocess` 无 `text=True`）；直连 GitHub SSH DNS 偶发失败时经 `127.0.0.1:18793` + `socat`（勿用 `nc`）走 `ssh.github.com:443`。
-- **Win（`wlc`）**：Go 位于 `C:\Users\26422\Documents\Collie-repair-tools\go\bin\go.exe`（不在默认 PATH），无 CGO 编译器，不支持 `-race`；并发改动须在 Linux 补跑 `-race`。
+- **Win（`wlc`）**：Go 位于 `C:\Users\26422\Documents\Collie-repair-tools\go\bin\go.exe`（不在默认 PATH），无 CGO 编译器，按上面的条件补验。
 - **跨平台契约**：发布二进制统一 `CGO_ENABLED=0`；前端测试与脚本须兼容 CRLF；`ROUTER.md` 渲染体积硬上限 8 KB（须兼容 Windows 长路径）。
 - **SQLite 与并发护栏**：打开 `herd.db` 前独占 `hub.lock`；单写连接设 `WAL`/`busy_timeout`/`IMMEDIATE`（回执库 `FULL`），读请求走 `readDB()`，保留 16 MiB `PASSIVE` 检查点；落库遵循 `flushMu → sp.mu` 采快照并在提交前释放 `sp.mu`；Storage GC 写连接执行 `PRAGMA incremental_vacuum(256)` 须用 `QueryContext` 排空 `rows.Next()`；离线派活走 `dispatchInTx`，汇报走 `appendReportInTx` 在 `sp.mu` 外落库后复核内存。
 - **主脑记忆与交接预算**：云端记忆仅服务主脑（项目规范由仓库 `AGENTS.md` / `.agents/skills/` 自带）；公共常驻预算 12 KiB，新会话首轮内联单文件 8 KiB / 合计 16 KiB，原生交接 4 KiB（一次性消费，软顶 60%/272K 后静默 5m/2m 预轮转，人工入队锁内取消）；Handover/Dream 差异存 Hub 本地 `router/.memory-history.git`；纯 webhook 批次校验 `instructions.md` SHA-256。

@@ -12,6 +12,64 @@ import (
 	"time"
 )
 
+func TestGitBranchValidation(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"", "--force", "@", "@{-1}", "name@{0}", "HEAD", "refs/heads/main", strings.Repeat("a", 256)} {
+		if !reservedBranchName(name) {
+			t.Errorf("accepted %q", name)
+		}
+	}
+	for _, name := range []string{"feature/test", strings.Repeat("a", 255)} {
+		if reservedBranchName(name) {
+			t.Errorf("rejected %q", name)
+		}
+	}
+	head := strings.Repeat("a", 40)
+	for _, tc := range []struct {
+		op, name, expected string
+		dirty              bool
+		code               string
+		status             int
+	}{
+		{"switch", "elsewhere", head, false, "branch_not_found", 404},
+		{"create", "test", "badd00d", false, "head_changed", 409},
+		{"create", "main", head, false, "branch_exists", 409},
+		{"create", "test", "badd00d", true, "dirty_worktree", 409},
+		{"delete", "main", head, false, "invalid_request", 400},
+		{"create", "test", head, false, "", 200},
+		{"switch", "main", head, false, "", 200},
+	} {
+		st := branchState{Head: head, Branches: []string{"main"}, Dirty: tc.dirty}
+		got := st.checkChange(tc.op, branchChange{Name: tc.name, ExpectedHead: tc.expected})
+		if got != tc.code || got != "" && githubHTTPStatus(got) != tc.status {
+			t.Errorf("%+v: %q", tc, got)
+		}
+	}
+	if githubHTTPStatus("invalid_branch") != 400 || githubHTTPStatus("git_failed") != 502 {
+		t.Error("branch error status")
+	}
+}
+
+func TestGitBranchOperationMarkers(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	for _, marker := range []string{"index.lock", "MERGE_HEAD", "rebase-apply", "rebase-merge", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer", "BISECT_LOG"} {
+		path := filepath.Join(dir, marker)
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if !gitOperationInProgress(dir) {
+			t.Errorf("ignored %s", marker)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if gitOperationInProgress(dir) {
+		t.Fatal("clean directory treated as busy")
+	}
+}
+
 func TestGitBranchControlledOperations(t *testing.T) {
 	f, h := githubFixture(t)
 	dir, head := initTestGitRepo(t)
@@ -26,14 +84,11 @@ func TestGitBranchControlledOperations(t *testing.T) {
 	}
 	t.Setenv("GIT_DIR", filepath.Join(dir, "missing"))
 	t.Setenv("GIT_CONFIG_COUNT", "999")
-	change("create", "--force", head, "invalid_branch", 400)
-	change("create", "@{-1}", head, "invalid_branch", 400)
-	change("switch", "elsewhere", head, "branch_not_found", 404)
-	change("create", "test", "badd00d", "head_changed", 409)
+	change("create", "bad..name", head, "invalid_branch", 400)
 	f.sp.st.Workers["reader"] = &Worker{Name: "reader", Cwd: filepath.Join(dir, "sub"), EngineOpen: &OpenSpec{Sandbox: "read-only"}}
 	change("create", "test", head, "workspace_busy", 409)
 	f.sp.st.Workers["reader"].Ended = true
-	for _, path := range []string{"untracked", ".git/index.lock", ".git/MERGE_HEAD", ".git/rebase-merge"} {
+	for _, path := range []string{"untracked", ".git/index.lock"} {
 		path = filepath.Join(dir, path)
 		if err := os.WriteFile(path, []byte(head), 0600); err != nil {
 			t.Fatal(err)
@@ -44,7 +99,6 @@ func TestGitBranchControlledOperations(t *testing.T) {
 		}
 	}
 	change("create", "test", head, `"branch":"test"`, 200)
-	change("create", "test", head, "branch_exists", 409)
 	change("switch", "main", head, `"branch":"main"`, 200)
 	if err := os.WriteFile(filepath.Join(dir, "app.txt"), []byte("changed"), 0600); err != nil {
 		t.Fatal(err)
@@ -103,6 +157,7 @@ func TestGitBranchLinkedWorktreeAndNode(t *testing.T) {
 }
 
 func TestGitBranchReservation(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	_, release := f.sp.reserveBranchOperation("win")
 	if release == nil {
@@ -119,6 +174,7 @@ func TestGitBranchReservation(t *testing.T) {
 }
 
 func TestGitBranchSubmoduleAndHookGuards(t *testing.T) {
+	t.Parallel()
 	dir, _ := initTestGitRepo(t)
 	sub, _ := initTestGitRepo(t)
 	for _, args := range [][]string{

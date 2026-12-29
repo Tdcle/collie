@@ -28,7 +28,8 @@ import (
 )
 
 type Server struct {
-	github githubState
+	sessionMeta *sessionMetadata // Optional private store for isolated runtimes.
+	github      githubState
 	// Optional quota source for isolated runtimes. Defaults to the Hub cache.
 	dispatchQuota func(string) (MachineQuota, bool)
 	// Optional model probe source for isolated runtimes. Defaults to local/remote /api/models.

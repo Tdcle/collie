@@ -33,7 +33,7 @@ type larkTarget struct {
 	checked time.Time
 }
 
-var lark larkTarget
+var lark = &larkTarget{}
 
 // get says who lark-cli would write to, looking again every 10 minutes (or
 // at once when asked), so installing or logging in later just works.
@@ -42,14 +42,14 @@ func (l *larkTarget) get(fresh bool) (bin, openID, who, problem string) {
 	defer l.mu.Unlock()
 	if fresh || time.Since(l.checked) > 10*time.Minute {
 		l.checked = time.Now()
-		l.bin, l.openID, l.who, l.err = larkLookup()
+		home, _ := os.UserHomeDir()
+		l.bin, l.openID, l.who, l.err = larkLookup(findBin("lark-cli", home))
 	}
 	return l.bin, l.openID, l.who, l.err
 }
 
-func larkLookup() (bin, openID, who, problem string) {
-	home, _ := os.UserHomeDir()
-	if bin = findBin("lark-cli", home); bin == "" {
+func larkLookup(bin string) (string, string, string, string) {
+	if bin == "" {
 		return "", "", "", "hub 上没有 lark-cli"
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

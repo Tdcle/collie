@@ -9,6 +9,7 @@ import (
 )
 
 func TestBuildContextRoleNoteFirstTurnOnly(t *testing.T) {
+	t.Parallel()
 	note := "Line 1: 只做架构与代码审查\n\nLine 2: 严禁修改任何源码文件\nLine 3: 结论需附具体文件路径\nLine 4: should be truncated"
 
 	got := roleConstraintContext("审稿人", note, "Review internal/collie/super.go")
@@ -30,6 +31,7 @@ func TestBuildContextRoleNoteFirstTurnOnly(t *testing.T) {
 }
 
 func TestRoleProfileCeilingMappingAndDriftProtection(t *testing.T) {
+	t.Parallel()
 	// Validation of sandbox & permission ceiling in normalizeRoles.
 	bad := []RoleProfile{{Name: "bad", Kind: "codex", Sandbox: "root-everything"}}
 	if err := normalizeRoles(bad); err == nil {
@@ -77,6 +79,7 @@ func TestRoleProfileCeilingMappingAndDriftProtection(t *testing.T) {
 }
 
 func TestSpawnRoleProfileCeilingAndNoteEndToEnd(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	f.machine.Agents = []string{"codex", "agy"}
 	f.machine.EngineCaps = []string{identityCap, engineCapability, "agy:" + acpDriver + ":v1"}
@@ -153,6 +156,7 @@ func (c *captureOpenDriver) Open(ctx context.Context, s OpenSpec) (SessionRef, e
 }
 
 func TestReadOnlySandboxFailClosedAndCodexResumeSandbox(t *testing.T) {
+	t.Parallel()
 	// read-only + conflicting --mode default must fail-closed (never silently downgrade).
 	if _, _, _, err := resolveDriverSandboxCeiling(acpDriver, "read-only", "default", nil); err == nil {
 		t.Fatal("expected error for agy read-only + --mode default")

@@ -14,6 +14,7 @@ import (
 )
 
 func TestPlanUpdateProtocolAndNormalize(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"completed":   "completed",
 		"done":        "completed",
@@ -68,6 +69,7 @@ func TestPlanUpdateProtocolAndNormalize(t *testing.T) {
 }
 
 func TestAgyPlanUpdatesACPAndToolCall(t *testing.T) {
+	t.Parallel()
 	d := NewAgyAcpDriver("agy")
 	d.session = SessionRef{WorkerID: "w-agy", HandleID: "h-agy", Epoch: 1, ThreadID: "sess-1"}
 	d.turn = &engineTurn{id: "turn-1"}
@@ -153,6 +155,7 @@ func TestAgyPlanUpdatesACPAndToolCall(t *testing.T) {
 }
 
 func TestCodexTurnPlanUpdatedAndItemPlan(t *testing.T) {
+	t.Parallel()
 	d := NewCodexAppServerDriver("codex")
 	d.session = SessionRef{WorkerID: "w-cx", HandleID: "h-cx", Epoch: 1, ThreadID: "thr-1"}
 	d.turn = &engineTurn{id: "turn-1"}
@@ -408,6 +411,7 @@ func TestEngineChatSSEPlanAndClearOnTurnCompleted(t *testing.T) {
 }
 
 func TestExternalTranscriptPlanExtractionAndClear(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	// 1) Codex JSONL: update_plan + turn/plan/updated + task_complete clear

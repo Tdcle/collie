@@ -14,6 +14,7 @@ import (
 )
 
 func TestHubDirectoryExclusiveLock(t *testing.T) {
+	t.Parallel()
 	const env = "GO_TEST_COLLIE_LOCK_DIR"
 	if dir := os.Getenv(env); dir != "" {
 		if f, err := acquireHubDirLock(dir); err == nil {
@@ -46,6 +47,7 @@ func TestHubDirectoryExclusiveLock(t *testing.T) {
 }
 
 func TestSQLiteReconnectImmediateAndPragmas(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "herd.db")
 	db, err := openDB(path)
 	if err != nil {
@@ -117,6 +119,7 @@ func (c cancelOnStmt) QueryContext(ctx context.Context, a []driver.NamedValue) (
 	return r, err
 }
 func TestSQLiteCancelledRowsReleaseWAL(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "herd.db")
 	db, err := openDB(path)
 	if err != nil {
@@ -170,6 +173,7 @@ func TestSQLiteCancelledRowsReleaseWAL(t *testing.T) {
 }
 
 func TestChatInboxWriterContention(t *testing.T) {
+	t.Parallel()
 	s, sp := newTestServerEnv(t)
 	body := chatRequest{ClientID: inboxID, Text: "hello"}
 	conn, err := sp.db.Conn(t.Context())
@@ -214,6 +218,7 @@ func TestChatInboxWriterContention(t *testing.T) {
 }
 
 func TestSQLitePinnedReaderAllowsChatAndPassiveCheckpoint(t *testing.T) {
+	t.Parallel()
 	s, sp := newTestServerEnv(t)
 	tx, err := sp.readDB().Begin()
 	if err != nil {
@@ -248,6 +253,7 @@ func TestSQLitePinnedReaderAllowsChatAndPassiveCheckpoint(t *testing.T) {
 }
 
 func TestNotebookCacheReaderReplacement(t *testing.T) {
+	t.Parallel()
 	_, sp := newTestServerEnv(t)
 	db := sp.readDB()
 	idx, err := sp.notebookCache.read(t.Context(), db)

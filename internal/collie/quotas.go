@@ -228,7 +228,7 @@ func (s *Server) localMachineQuota(parent context.Context, fresh bool) MachineQu
 		prevByKind[a.Kind] = a
 	}
 
-	agents := localAgents(s.home, fresh)
+	agents := s.fleet.localAgents(s.home, fresh)
 	results := make([]AgentQuota, len(agents))
 	var wg sync.WaitGroup
 	for i, kind := range agents {
@@ -388,7 +388,7 @@ func (s *Server) collectClusterQuotas(parent context.Context, fresh bool) ([]Mac
 	}
 
 	// Include Hub itself if it has local agents/engines or if there are no paired remote machines.
-	hasLocalAgents := len(localAgents(s.home, false)) > 0
+	hasLocalAgents := len(s.fleet.localAgents(s.home, false)) > 0
 	includeHub := hasLocalAgents || len(paired) == 0
 
 	type slot struct {
@@ -1203,7 +1203,7 @@ func (s *Server) readCodexRateLimitsRPC(ctx context.Context) json.RawMessage {
 		}
 	}
 
-	bin := findBin("codex", s.home)
+	bin := s.fleet.findBin("codex", s.home)
 	if bin == "" {
 		return nil
 	}
@@ -1373,7 +1373,7 @@ func agyQuotaCommand(ctx context.Context, bin string, args ...string) *exec.Cmd 
 }
 
 func (s *Server) collectAgyQuota(ctx context.Context) AgentQuota {
-	if bin := findBin("agy", s.home); bin != "" {
+	if bin := s.fleet.findBin("agy", s.home); bin != "" {
 		stdout, err := s.runAgyProbe(ctx, bin, "usage", "--json")
 		legacy := err == errAgyLegacy
 		if legacy {

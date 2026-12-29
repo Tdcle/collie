@@ -6,6 +6,7 @@ import (
 )
 
 func TestControlledRestartDrainsAndRestores(t *testing.T) {
+	t.Parallel()
 	srv, sp := newTestServerEnv(t)
 	sent := sp.Ingest("chat", mainThread, "you", "first", "", "", "e1")
 	queued := sp.Ingest("chat", mainThread, "you", "second", "", "", "e2")
@@ -49,6 +50,7 @@ func TestControlledRestartDrainsAndRestores(t *testing.T) {
 	}
 }
 func TestControlledRestartAtomicCheckpoint(t *testing.T) {
+	t.Parallel()
 	_, sp := newTestServerEnv(t)
 	sp.Ingest("chat", mainThread, "you", "unsaved", "", "", "")
 	if _, err := sp.db.Exec("CREATE TRIGGER fail_save BEFORE INSERT ON triggers BEGIN SELECT RAISE(ABORT,'test failure'); END"); err != nil {

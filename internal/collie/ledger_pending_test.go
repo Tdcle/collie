@@ -18,6 +18,7 @@ func readReviewJSON(t *testing.T, f *runtimeFixture, path string, target any) {
 	}
 }
 func TestPendingAndManualReview(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	id := submitForReview(t, f)
 	var got struct{ Pending []pendingReview }
@@ -53,6 +54,7 @@ func TestPendingAndManualReview(t *testing.T) {
 }
 
 func TestAuthorizedReview(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	id := f.post(t, "spawn", map[string]any{"task_id": "task", "machine": "win", "kind": "codex", "task": "release", "name": "worker", "high_impact": true, "acceptance": []AcceptanceCriterion{{"test", "check"}}}, 202)["attempt_id"].(string)
 	f.report(t, id, "result", "ready")

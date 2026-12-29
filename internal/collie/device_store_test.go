@@ -2,10 +2,23 @@ package collie
 
 import (
 	"context"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 )
+
+func deviceStoreAuth(t *testing.T) *Auth {
+	t.Helper()
+	db, err := openDB(filepath.Join(t.TempDir(), "herd.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	a := newAuth(db, "fixture")
+	a.devices[hashToken("win-fixture")] = &Device{ID: "win", Kind: "machine"}
+	return a
+}
 
 func pairedDevice(t *testing.T, a *Auth) (*Device, string) {
 	t.Helper()
@@ -18,7 +31,8 @@ func pairedDevice(t *testing.T, a *Auth) (*Device, string) {
 }
 
 func TestDeviceStoreFailureAndRevokeRetry(t *testing.T) {
-	a := newRuntimeFixture(t).hub.auths
+	t.Parallel()
+	a := deviceStoreAuth(t)
 	d, token := pairedDevice(t, a)
 	life := a.credentialContext(d.Hash)
 	if _, err := a.db.Exec(`CREATE TRIGGER fail_devices BEFORE INSERT ON kv WHEN NEW.k='devices' BEGIN SELECT RAISE(ABORT,'full'); END`); err != nil {
@@ -49,11 +63,13 @@ func TestDeviceStoreFailureAndRevokeRetry(t *testing.T) {
 }
 
 func TestDeviceLateWriterCannotResurrect(t *testing.T) {
-	a := newRuntimeFixture(t).hub.auths
+	t.Parallel()
+	a := deviceStoreAuth(t)
 	d, token := pairedDevice(t, a)
 	a.mu.Lock()
 	a.markDirtyLocked()
 	a.mu.Unlock()
+	life := a.credentialContext(d.Hash)
 	// Occupy the only database connection until the old snapshot is in flight.
 	conn, err := a.db.Conn(context.Background())
 	if err != nil {
@@ -71,14 +87,13 @@ func TestDeviceLateWriterCannotResurrect(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	go func() { _, err := a.remove(d.ID); done <- err }()
-	for {
-		if _, dev := a.who(token); dev == nil {
-			break
+	select {
+	case <-life.Done():
+		if _, dev := a.who(token); dev != nil {
+			t.Fatal("revoked token still accepted")
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("revoke blocked")
-		}
-		time.Sleep(time.Millisecond)
+	case <-time.After(time.Until(deadline)):
+		t.Fatal("revoke blocked")
 	}
 	conn.Close()
 	for range 2 {
@@ -92,7 +107,8 @@ func TestDeviceLateWriterCannotResurrect(t *testing.T) {
 }
 
 func TestDeviceConcurrentRenameAndRestart(t *testing.T) {
-	a := newRuntimeFixture(t).hub.auths
+	t.Parallel()
+	a := deviceStoreAuth(t)
 	d, token := pairedDevice(t, a)
 	var wg sync.WaitGroup
 	for range 8 {

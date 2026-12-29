@@ -40,6 +40,7 @@ func TestRouterSafetyHeadroom(t *testing.T) {
 }
 
 func TestRouterPreemptionDistinguishesSoftCap(t *testing.T) {
+	t.Parallel()
 	u := ctxUsage{Window: 1000000, Used: 180000, AutoCompactWindow: 350000}
 	f, _ := setupHandoverTestEnv(t, u, time.Now())
 	sp := f.sp

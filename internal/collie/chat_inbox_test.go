@@ -12,6 +12,7 @@ import (
 const inboxID = "1234567890abcdef1234567890abcdef"
 
 func TestChatInboxRollbackDecisionAndRetry(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	sp := f.sp
 	card, _ := sp.Reply(mainThread, "choose", "", []string{"yes", "no"}, false)
@@ -69,6 +70,7 @@ func TestChatInboxLostResponseAndRestart(t *testing.T) {
 	}
 }
 func TestChatInboxLegacyReceipt(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	body := chatRequest{Text: "hello", ClientID: inboxID}
 	want := f.post(t, "say", body, 200)
@@ -88,6 +90,7 @@ func TestChatInboxLegacyReceipt(t *testing.T) {
 }
 
 func TestChatInboxFileMachinePersistence(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 
 	// 1. Remote file_machine persists on user Entry.Machine without bleeding into dispatch override.

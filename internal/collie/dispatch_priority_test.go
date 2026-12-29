@@ -9,6 +9,7 @@ import (
 )
 
 func TestBrowserSayReceiptSurvivesRetry(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	srv := &Server{fleet: newFleet("hub", dir), home: dir}
 	sp := openTestSuper(t, srv, dir)

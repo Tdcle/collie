@@ -13,15 +13,7 @@ import (
 func TestCodexQuotaAccountLabel(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("CODEX_HOME", home)
-	old, found := binCache.Swap("codex", "")
-	t.Cleanup(func() {
-		if found {
-			binCache.Store("codex", old)
-		} else {
-			binCache.Delete("codex")
-		}
-	})
-	s := &Server{home: t.TempDir()}
+	s := &Server{home: t.TempDir(), fleet: &Fleet{bins: map[string]string{}}}
 	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"email":" User+one@example.org ","account_id":"private-marker"}`))
 	auth := `{"tokens":{"id_token":"header.` + payload + `.signature","access_token":"private-marker","refresh_token":"private-marker"}}`
 	if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(auth), 0600); err != nil {

@@ -103,16 +103,8 @@ func agyProbeFixture(t *testing.T) (*Server, string, func() int) {
 	t.Setenv("GO_TEST_COLLIE_AGY_CALLS", calls)
 	oldPlatformCreds := agyPlatformCredentials
 	agyPlatformCredentials = func() []agyOSCredential { return nil }
-	old, ok := binCache.Swap("agy", os.Args[0])
-	t.Cleanup(func() {
-		agyPlatformCredentials = oldPlatformCreds
-		if ok {
-			binCache.Store("agy", old)
-		} else {
-			binCache.Delete("agy")
-		}
-	})
-	return &Server{home: home}, dir, func() int {
+	t.Cleanup(func() { agyPlatformCredentials = oldPlatformCreds })
+	return &Server{home: home, fleet: &Fleet{bins: map[string]string{"agy": os.Args[0]}}}, dir, func() int {
 		data, err := os.ReadFile(calls)
 		if err != nil && !os.IsNotExist(err) {
 			t.Fatal(err)

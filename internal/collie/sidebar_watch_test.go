@@ -13,6 +13,7 @@ import (
 )
 
 func TestSidebarTurnEvidence(t *testing.T) {
+	t.Parallel()
 	start := time.Unix(200, 0)
 	user := sidebarRecord{"user", inputDigest("dispatch"), ""}
 	other := sidebarRecord{"user", inputDigest("human"), ""}
@@ -70,6 +71,7 @@ func TestSidebarTurnEvidence(t *testing.T) {
 }
 
 func TestSidebarOwnerCursor(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ kind, input, answer string }{
 		{"codex", `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"dispatch"}]}}`, `{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"text":"answer"}]}}`},
 		{"agy", `{"type":"USER_INPUT","content":"dispatch"}`, `{"type":"PLANNER_RESPONSE","content":"answer","status":"DONE"}`},
@@ -129,6 +131,7 @@ func TestSidebarOwnerCursor(t *testing.T) {
 }
 
 func TestSidebarDurableConsumption(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	open := func() (*Server, *Super) {
 		t.Helper()
@@ -214,6 +217,7 @@ func TestSidebarDurableConsumption(t *testing.T) {
 }
 
 func TestSidebarObserveEndpoint(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	db, e := openSendReceipts(dir)
 	if e != nil {
@@ -252,6 +256,7 @@ func TestSidebarObserveEndpoint(t *testing.T) {
 }
 
 func TestSidebarReceiptSources(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	db, err := openSendReceipts(dir)
 	if err != nil {
@@ -284,6 +289,7 @@ func TestSidebarReceiptSources(t *testing.T) {
 }
 
 func TestSidebarManagedPaneUsesWorkerMonitor(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	r, err := openSendReceipts(dir)
 	if err != nil {

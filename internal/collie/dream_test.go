@@ -12,10 +12,13 @@ import (
 	"time"
 )
 
+func skipDreamHistory(context.Context, string) bool { return false }
+
 func TestDreamCatchUpBackoffAndOfflineDeferral(t *testing.T) {
 	dir := t.TempDir()
 	srv := &Server{fleet: newFleet("hub", dir), home: dir}
 	sp := openTestSuper(t, srv, dir)
+	sp.snapshotHistoryFn = skipDreamHistory
 	srv.sup = sp
 
 	loc := time.Local
@@ -134,6 +137,7 @@ func TestDreamCatchUpBackoffAndOfflineDeferral(t *testing.T) {
 }
 
 func TestRecoverInterruptedDreamSingleRetryAndStopLoss(t *testing.T) {
+	t.Parallel()
 	loc := time.UTC
 	newEnv := func(now time.Time) (*Super, string) {
 		t.Helper()
@@ -144,7 +148,9 @@ func TestRecoverInterruptedDreamSingleRetryAndStopLoss(t *testing.T) {
 			dispatchQuota: func(string) (MachineQuota, bool) { return MachineQuota{}, false },
 		}
 		sp := openTestSuper(t, srv, dir)
+		sp.snapshotHistoryFn = skipDreamHistory
 		srv.sup = sp
+		srv.fleet.bins = map[string]string{"codex": "fixture-codex"}
 		sp.nowFn = func() time.Time { return now }
 		sp.mu.Lock()
 		sp.st.Settings.DreamAt = "04:00"
@@ -371,6 +377,8 @@ func newDreamE2EHarness(t *testing.T, startNow time.Time) *dreamE2EHarness {
 	}
 	srv, sp := newRouterEngineTestSuper(t, dir, factory)
 	srv.fleet = newFleet("hub", dir)
+	srv.fleet.bins = map[string]string{"codex": "fixture-codex"}
+	sp.snapshotHistoryFn = skipDreamHistory
 	srv.dispatchQuota = func(string) (MachineQuota, bool) { return MachineQuota{}, false }
 	sp.nowFn = func() time.Time {
 		h.clockMu.Lock()
@@ -463,9 +471,19 @@ func (h *dreamE2EHarness) waitDreamIdle() {
 
 func (h *dreamE2EHarness) emitEvent(drv *dreamStubDriver, ev EngineEvent) {
 	h.t.Helper()
+	handle, ok := h.srv.engines.Lookup(dreamName)
+	if !ok || handle.driver != drv {
+		h.t.Fatal("dream handle missing")
+	}
 	drv.emit(ev)
-	// Allow EngineManager event consumer goroutine to record the event in its buffer.
-	time.Sleep(25 * time.Millisecond)
+	// Each dream has a fresh handle and emits one terminal event.
+	deadline := time.Now().Add(5 * time.Second)
+	for len(handle.After(0, 1).Records) == 0 {
+		if time.Now().After(deadline) {
+			h.t.Fatal("dream event not published")
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func TestDreamErrorClassification(t *testing.T) {
@@ -504,152 +522,74 @@ func TestDreamErrorClassification(t *testing.T) {
 	}
 }
 
+func TestDreamNightlyRetryBudget(t *testing.T) {
+	t.Parallel()
+	slot := time.Date(2026, 12, 17, 4, 0, 0, 0, time.UTC)
+	key := slot.Format(time.RFC3339)
+	end := slot.Add(dreamCatchUpWindow)
+	for _, tc := range []struct {
+		name, code, message string
+		used                int
+		now                 time.Time
+		wait                time.Duration
+		permanent           bool
+	}{
+		{"first", "turn_failed", "HTTP 429 Too Many Requests", 0, slot, 5 * time.Minute, false},
+		{"second", "process_exited", "process exited unexpectedly", 1, slot.Add(6 * time.Minute), 20 * time.Minute, false},
+		{"exhausted", "turn_failed", "HTTP 429 Too Many Requests", 2, slot.Add(27 * time.Minute), 0, false},
+		{"auth", "turn_failed", "OAuth token expired, please run /login", 0, slot, 0, true},
+		{"hard quota", "turn_failed", "insufficient_quota: You exceeded your current quota", 0, slot, 0, true},
+		{"at edge", "turn_failed", "HTTP 429", 1, end.Add(-20 * time.Minute), 20 * time.Minute, false},
+		{"past edge", "turn_failed", "HTTP 429", 1, end.Add(-20*time.Minute + time.Second), 0, false},
+		{"expired", "process_exited", "", 0, end.Add(time.Second), 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := openDB(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			sp := &Super{db: db, st: &State{Settings: Settings{DreamAt: "04:00"}}}
+			yesterday := slot.AddDate(0, 0, -1)
+			sp.setLastDream(yesterday)
+			if tc.used > 0 {
+				sp.saveDreamRetryRecord(dreamRecoveryRetry{Slot: key, Total: tc.used})
+			}
+			if _, err := db.Exec("INSERT INTO kv(k,v) VALUES(?,?)", dreamDispatchedSlotKVKey, key); err != nil {
+				t.Fatal(err)
+			}
+			retry, permanent, attempt, wait := sp.handleNightlyDreamFailure(slot, key, tc.now, true, tc.code, tc.message)
+			if retry != (tc.wait != 0) || permanent != tc.permanent || wait != tc.wait || sp.loadDreamDispatchedSlot() != "" {
+				t.Fatalf("retry=%v permanent=%v wait=%v marker=%q", retry, permanent, wait, sp.loadDreamDispatchedSlot())
+			}
+			total := sp.loadDreamRetryRecord(key).effectiveTotal()
+			if retry {
+				if attempt != tc.used+1 || total != attempt || sp.dreamFailures != attempt || !sp.dreamFailAt.Equal(tc.now) || !sp.lastDream().Equal(yesterday) || !sp.dueDreamSlot(tc.now.Add(wait)).Equal(slot) {
+					t.Fatalf("retry %d persisted=%d failures=%d last=%v", attempt, total, sp.dreamFailures, sp.lastDream())
+				}
+				// A premature dispatch would advance last_dream on this quiet day.
+				sp.nowFn = func() time.Time { return tc.now.Add(wait - time.Second) }
+				sp.checkDream(t.Context(), nil, false)
+				if !sp.lastDream().Equal(yesterday) || sp.dreaming() {
+					t.Fatal("backoff ignored")
+				}
+				return
+			}
+			want := tc.now
+			if want.After(end) {
+				want = slot
+			}
+			if total != 0 || !sp.lastDream().Equal(want) || !sp.dueDreamSlot(tc.now.Add(time.Hour)).IsZero() {
+				t.Fatalf("stop-loss last=%v total=%d", sp.lastDream(), total)
+			}
+		})
+	}
+}
+
 func TestDreamSchedulingEndToEnd(t *testing.T) {
-	loc := time.UTC
-	slot := time.Date(2026, 12, 17, 4, 0, 0, 0, loc)
+	t.Parallel()
+	slot := time.Date(2026, 12, 17, 4, 0, 0, 0, time.UTC)
 	slotStr := slot.Format(time.RFC3339)
-
-	t.Run("retryable_429_and_process_exit_backoff_then_stop_loss", func(t *testing.T) {
-		ctx := context.Background()
-		start := slot.Add(1 * time.Minute)
-		yesterday := start.AddDate(0, 0, -1)
-		h := newDreamE2EHarness(t, start)
-
-		// Attempt #1: dispatched, slot marker persisted, then fails with HTTP 429 and no journal.
-		h.sp.checkDream(ctx, map[string]liveAgent{}, false)
-		drv1, _ := h.waitDreamStarted(1)
-		if got := h.sp.loadDreamDispatchedSlot(); got != slotStr {
-			t.Fatalf("expected dream_dispatched_slot=%q while running, got %q", slotStr, got)
-		}
-		drv1.clearActiveTurn()
-		h.emitEvent(drv1, TurnCompleted{
-			EventHeader: EventHeader{TurnRef: TurnRef{SessionRef: drv1.ref, TurnID: "turn-1"}, Sequence: 1},
-			Status:      "failed",
-			Error:       json.RawMessage(`{"message":"HTTP 429 Too Many Requests"}`),
-		})
-		h.sp.checkDream(ctx, map[string]liveAgent{}, false)
-		h.waitDreamIdle()
-
-		if got := h.sp.loadDreamDispatchedSlot(); got != "" {
-			t.Fatalf("retryable failure must release dream_dispatched_slot, got %q", got)
-		}
-		if got := h.sp.lastDream(); !got.Equal(yesterday) {
-			t.Fatalf("retryable failure #1 must not advance last_dream: got %v, want %v", got, yesterday)
-		}
-		if rec := h.sp.loadDreamRetryRecord(slotStr); rec.effectiveTotal() != 1 {
-			t.Fatalf("expected persisted retry total=1, got %+v", rec)
-		}
-
-		// Before 5m backoff elapses: must NOT re-dispatch.
-		h.advance(4 * time.Minute)
-		h.sp.checkDream(ctx, map[string]liveAgent{}, false)
-		if h.sp.dreaming() || h.dreamLaunchCount() != 1 {
-			t.Fatalf("must respect 5m backoff before retry #1 (dreaming=%v launches=%d)", h.sp.dreaming(), h.dreamLaunchCount())
-		}
-
-		// After 5m backoff: Retry #1 dispatches, then fails via Fault process_exited without journal.
-		h.advance(2 * time.Minute)
-		h.sp.checkDream(ctx, map[string]liveAgent{}, false)
-		drv2, _ := h.waitDreamStarted(2)
-		drv2.clearActiveTurn()
-		h.emitEvent(drv2, Fault{
-			EventHeader: EventHeader{TurnRef: TurnRef{SessionRef: drv2.ref, TurnID: "turn-1"}, Sequence: 1},
-			Code:        "process_exited",
-			Message:     "process exited unexpectedly",
-		})
-		h.sp.checkDream(ctx, map[string]liveAgent{}, false)
-		h.waitDreamIdle()
-
-		if got := h.sp.loadDreamDispatchedSlot(); got != "" {
-			t.Fatalf("retryable process_exited must release dream_dispatched_slot, got %q", got)
-		}
-		if got := h.sp.lastDream(); !got.Equal(yesterday) {
-			t.Fatalf("retryable failure #2 must not advance last_dream yet: got %v, want %v", got, yesterday)
-		}
-		if rec := h.sp.loadDreamRetryRecord(slotStr); rec.effectiveTotal() != 2 {
-			t.Fatalf("expected persisted retry total=2, got %+v", rec)
-		}
-
-		// Before 20m backoff elapses: must NOT re-dispatch.
-		h.advance(19 * time.Minute)
-		h.sp.checkDream(ctx, map[string]liveAgent{}, false)
-		if h.sp.dreaming() || h.dreamLaunchCount() != 2 {
-			t.Fatalf("must respect 20m backoff before retry #2 (dreaming=%v launches=%d)", h.sp.dreaming(), h.dreamLaunchCount())
-		}
-
-		// After 20m backoff: Retry #2 dispatches, fails again -> budget exhausted -> stop-loss!
-		h.advance(2 * time.Minute)
-		h.sp.checkDream(ctx, map[string]liveAgent{}, false)
-		drv3, _ := h.waitDreamStarted(3)
-		drv3.clearActiveTurn()
-		h.emitEvent(drv3, TurnCompleted{
-			EventHeader: EventHeader{TurnRef: TurnRef{SessionRef: drv3.ref, TurnID: "turn-1"}, Sequence: 1},
-			Status:      "failed",
-			Error:       json.RawMessage(`{"message":"HTTP 429 Too Many Requests"}`),
-		})
-		h.sp.checkDream(ctx, map[string]liveAgent{}, false)
-		h.waitDreamIdle()
-
-		if got := h.sp.lastDream(); !got.Equal(h.now()) {
-			t.Fatalf("exhausted retries must stop-loss advance last_dream to %v, got %v", h.now(), got)
-		}
-		if got := h.sp.loadDreamDispatchedSlot(); got != "" {
-			t.Fatalf("stop-loss must clear dream_dispatched_slot, got %q", got)
-		}
-		if rec := h.sp.loadDreamRetryRecord(slotStr); rec.effectiveTotal() != 0 {
-			t.Fatalf("stop-loss must clear persisted retry record, got %+v", rec)
-		}
-
-		// No further launches even after waiting an hour.
-		h.advance(1 * time.Hour)
-		h.sp.checkDream(ctx, map[string]liveAgent{}, false)
-		if h.sp.dreaming() || h.dreamLaunchCount() != 3 {
-			t.Fatalf("must not re-dispatch after stop-loss (dreaming=%v launches=%d)", h.sp.dreaming(), h.dreamLaunchCount())
-		}
-	})
-
-	t.Run("permanent_auth_and_hard_quota_stop_loss_immediately", func(t *testing.T) {
-		for _, tc := range []struct {
-			name string
-			err  string
-		}{
-			{"auth_expired", `{"message":"OAuth token expired, please run /login"}`},
-			{"hard_quota", `{"message":"insufficient_quota: You exceeded your current quota"}`},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				ctx := context.Background()
-				start := slot.Add(2 * time.Minute)
-				h := newDreamE2EHarness(t, start)
-
-				h.sp.checkDream(ctx, map[string]liveAgent{}, false)
-				drv, _ := h.waitDreamStarted(1)
-				drv.clearActiveTurn()
-				h.emitEvent(drv, TurnCompleted{
-					EventHeader: EventHeader{TurnRef: TurnRef{SessionRef: drv.ref, TurnID: "turn-1"}, Sequence: 1},
-					Status:      "failed",
-					Error:       json.RawMessage(tc.err),
-				})
-				h.sp.checkDream(ctx, map[string]liveAgent{}, false)
-				h.waitDreamIdle()
-
-				if got := h.sp.lastDream(); !got.Equal(h.now()) {
-					t.Fatalf("permanent failure must immediately advance last_dream to %v, got %v", h.now(), got)
-				}
-				if got := h.sp.loadDreamDispatchedSlot(); got != "" {
-					t.Fatalf("permanent stop-loss must clear dream_dispatched_slot, got %q", got)
-				}
-				if rec := h.sp.loadDreamRetryRecord(slotStr); rec.effectiveTotal() != 0 {
-					t.Fatalf("permanent stop-loss must not persist retry count, got %+v", rec)
-				}
-
-				h.advance(30 * time.Minute)
-				h.sp.checkDream(ctx, map[string]liveAgent{}, false)
-				if h.sp.dreaming() || h.dreamLaunchCount() != 1 {
-					t.Fatalf("permanent failure must never re-dispatch (dreaming=%v launches=%d)", h.sp.dreaming(), h.dreamLaunchCount())
-				}
-			})
-		}
-	})
 
 	t.Run("running_and_unknown_state_forbid_redispatch", func(t *testing.T) {
 		ctx := context.Background()
@@ -769,20 +709,27 @@ func TestDreamSchedulingEndToEnd(t *testing.T) {
 		h.sp.checkDream(ctx, map[string]liveAgent{}, false)
 		h.waitDreamIdle()
 
+		if h.sp.loadDreamDispatchedSlot() != "" || h.sp.loadDreamRetryRecord(slotStr).effectiveTotal() != 1 {
+			t.Fatal("429 did not release slot and persist retry")
+		}
 		// 2) Retry #1 dispatches (dream_dispatched_slot = slotStr), then Hub restarts mid-run.
 		h.advance(6 * time.Minute)
 		h.sp.checkDream(ctx, map[string]liveAgent{}, false)
 		_, _ = h.waitDreamStarted(2)
 
+		if got := h.sp.loadDreamDispatchedSlot(); got != slotStr {
+			t.Fatalf("in-flight marker=%q", got)
+		}
 		// Simulate Hub restart: fresh Super sharing the same DB.
 		restartAt := h.now().Add(2 * time.Minute)
 		sp2 := &Super{
-			s:     h.srv,
-			db:    h.sp.db,
-			dir:   h.sp.dir,
-			st:    h.sp.st,
-			subs:  map[chan struct{}]bool{},
-			nowFn: func() time.Time { return restartAt },
+			s:                 h.srv,
+			db:                h.sp.db,
+			dir:               h.sp.dir,
+			st:                h.sp.st,
+			subs:              map[chan struct{}]bool{},
+			nowFn:             func() time.Time { return restartAt },
+			snapshotHistoryFn: skipDreamHistory,
 		}
 		if retrying := sp2.recoverInterruptedDream(); !retrying {
 			t.Fatal("expected restart recovery to be allowed when total=1 < cap=2")
@@ -969,6 +916,7 @@ func TestDreamSchedulingEndToEnd(t *testing.T) {
 }
 
 func TestDreamChatAndEventBuckets(t *testing.T) {
+	t.Parallel()
 	entries := []*Entry{{Role: "user", Text: "keep human"}, {Role: "collie", Text: "keep reply"}}
 	for i := 0; i < 310; i++ {
 		entries = append(entries, &Entry{Role: "event", Text: fmt.Sprint(i)})
@@ -999,6 +947,7 @@ func TestDreamChatAndEventBuckets(t *testing.T) {
 }
 
 func TestDreamWindowBudget(t *testing.T) {
+	t.Parallel()
 	for tokens, kib := range map[int]int{0: 240, 349999: 240, 350000: 384, 499999: 384, 500000: 576, 899999: 576, 900000: 640, 1000000: 640} {
 		if got := dreamSessionLogBudget(tokens); got != kib<<10 {
 			t.Errorf("%d: %d bytes", tokens, got)
@@ -1015,6 +964,7 @@ func TestDreamWindowBudget(t *testing.T) {
 }
 
 func TestDreamReadsPastTrimmedTail(t *testing.T) {
+	t.Parallel()
 	_, sp := newTestServerEnv(t)
 	sp.mu.Lock()
 	sp.addEntryLocked("user", mainThread, "early request", "", "")
@@ -1035,6 +985,7 @@ func TestDreamReadsPastTrimmedTail(t *testing.T) {
 }
 
 func TestCharBigramDice(t *testing.T) {
+	t.Parallel()
 	if s := charBigramDice("核心配置端口18793", "核心配置端口18793"); s != 1.0 {
 		t.Fatalf("identical dice = %v, want 1.0", s)
 	}

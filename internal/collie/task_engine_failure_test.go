@@ -66,6 +66,7 @@ func checkFailureWake(t *testing.T, l *TaskLedger, w Worker, status, delivery st
 }
 
 func TestEngineTerminalDedup(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name            string
 		events          []string
@@ -102,6 +103,7 @@ func TestEngineTerminalDedup(t *testing.T) {
 }
 
 func TestEngineFailureRollsBackRequestsAndCursor(t *testing.T) {
+	t.Parallel()
 	l, w := failureWorker(t)
 	ok := ledgerOK[string](t)
 	ok(l.consumeEnginePage(w, failurePage(t, w, 1, "request"), SessionSnapshot{}))
@@ -132,6 +134,7 @@ func TestEngineFailureRollsBackRequestsAndCursor(t *testing.T) {
 }
 
 func TestEngineLateFailureAfterResult(t *testing.T) {
+	t.Parallel()
 	l, w := failureWorker(t)
 	ledgerOK[TaskReceipt](t)(l.Report(ReportPayloadV1{TaskID: "t", AttemptID: "a", EventID: "final", Seq: 1, Kind: "result", Summary: "done"}))
 	ledgerOK[string](t)(l.consumeEnginePage(w, failurePage(t, w, 1, "failed", "transport_closed", "done"), SessionSnapshot{}))
@@ -143,6 +146,7 @@ func TestEngineLateFailureAfterResult(t *testing.T) {
 }
 
 func TestEngineFailureIdentity(t *testing.T) {
+	t.Parallel()
 	l, w := failureWorker(t)
 	stale := w
 	stale.Epoch--
@@ -165,6 +169,7 @@ func TestEngineFailureIdentity(t *testing.T) {
 }
 
 func TestEngineFailureDiagnostics(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ raw, want string }{
 		{"null", "engine turn failed"}, {`[]`, "engine turn failed"}, {`"rpc failed"`, "rpc failed"},
 		{`{"message":"one\n\u001b two"}`, "one two"}, {`{"message":"Authorization: Bearer abc"}`, "Authorization: Bearer [***]"},
@@ -177,6 +182,7 @@ func TestEngineFailureDiagnostics(t *testing.T) {
 }
 
 func TestFieldLevelCredentialRedactionAndFailureTaxonomy(t *testing.T) {
+	t.Parallel()
 	// 1. Real secrets must be redacted in-place to [***], keeping surrounding message readable
 	secretCases := []struct {
 		name     string
@@ -252,6 +258,7 @@ func TestFieldLevelCredentialRedactionAndFailureTaxonomy(t *testing.T) {
 }
 
 func TestEngineFailureToRouter(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ kind, mode, needle string }{
 		{"codex", "completion-routing", "workspace routing discovery failed"},
 		{"agy", "limit", "ACP stopReason: max_tokens"},
@@ -318,6 +325,7 @@ func TestEngineFailureToRouter(t *testing.T) {
 }
 
 func TestEngineIntentionalStop(t *testing.T) {
+	t.Parallel()
 	f := engineFixture(t, 32)
 	f.post(t, "spawn", map[string]string{"machine": "win", "kind": "codex", "task": "fixture", "name": "runner"}, 202)
 	w := waitEngine(t, f, "runner", func(w Worker) bool { return w.Status == "blocked" })
@@ -332,6 +340,7 @@ func TestEngineIntentionalStop(t *testing.T) {
 }
 
 func TestEngineFailureRestart(t *testing.T) {
+	t.Parallel()
 	f := engineFixture(t, 32)
 	f.post(t, "spawn", map[string]string{"machine": "win", "kind": "codex", "task": "fixture", "name": "runner"}, 202)
 	w := waitEngine(t, f, "runner", func(w Worker) bool { return w.Status == "blocked" })
@@ -372,6 +381,7 @@ func TestEngineFailureRestart(t *testing.T) {
 }
 
 func TestEngineLostHandle(t *testing.T) {
+	t.Parallel()
 	f := engineFixture(t, 32)
 	f.post(t, "spawn", map[string]string{"machine": "win", "kind": "codex", "task": "fixture", "name": "runner"}, 202)
 	w := waitEngine(t, f, "runner", func(w Worker) bool { return w.Status == "blocked" })
@@ -397,6 +407,7 @@ func TestEngineLostHandle(t *testing.T) {
 }
 
 func TestEngineFailureDuringStopDrain(t *testing.T) {
+	t.Parallel()
 	f := engineFixture(t, 32)
 	dir := t.TempDir()
 	f.node.engines.factories[appDriver] = func() EngineDriver { return mockDriver("completion-routing", dir) }
@@ -427,6 +438,7 @@ func waitEngineBoundary(t *testing.T, f *runtimeFixture, w Worker) {
 }
 
 func TestEngineFailureControlRejection(t *testing.T) {
+	t.Parallel()
 	for _, op := range []string{"open", "send"} {
 		t.Run(op, func(t *testing.T) {
 			f := engineFixture(t, 32)
@@ -462,6 +474,7 @@ func TestEngineFailureControlRejection(t *testing.T) {
 }
 
 func TestEngineFailureOldTurnOnNewAttempt(t *testing.T) {
+	t.Parallel()
 	l, w := failureWorker(t)
 	ok := ledgerOK[string](t)
 	ok(l.consumeEnginePage(w, failurePage(t, w, 1, "failed"), SessionSnapshot{}))

@@ -50,6 +50,7 @@ func ledgerAxes(t *testing.T, l *TaskLedger, s ScheduleState, r ReviewState) Tas
 }
 
 func TestTaskLedgerMigrationAndReplay(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "herd.db")
 	legacy := ledgerOK[*sql.DB](t)(sql.Open("sqlite", sqliteURI(path, "")))
 	ledgerOK[sql.Result](t)(legacy.Exec(schema))
@@ -102,6 +103,7 @@ func TestTaskLedgerMigrationAndReplay(t *testing.T) {
 }
 
 func TestTaskLedgerWorkState(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		s    ScheduleState
 		r    ReviewState
@@ -121,6 +123,7 @@ func TestTaskLedgerWorkState(t *testing.T) {
 }
 
 func TestTaskLedgerAttemptsReportsAndReview(t *testing.T) {
+	t.Parallel()
 	l := testActiveLedger(t)
 	ok := ledgerOK[TaskReceipt](t)
 	attempt := ledgerOK[TaskAttempt](t)
@@ -193,6 +196,7 @@ func TestTaskLedgerAttemptsReportsAndReview(t *testing.T) {
 }
 
 func TestTaskLedgerExplicitReportsAfterNativeResult(t *testing.T) {
+	t.Parallel()
 	l := testActiveLedger(t)
 	ok := ledgerOK[TaskReceipt](t)
 	events := func() []TaskEvent { return ledgerOK[[]TaskEvent](t)(l.TaskEvents("t")) }
@@ -249,6 +253,7 @@ func TestTaskLedgerExplicitReportsAfterNativeResult(t *testing.T) {
 }
 
 func TestTaskLedgerExplicitBlockedAfterSubmission(t *testing.T) {
+	t.Parallel()
 	l := testActiveLedger(t)
 	ok := ledgerOK[TaskReceipt](t)
 	p := ReportPayloadV1{TaskID: "t", AttemptID: "a", EventID: "native-result", Seq: 1, Kind: "result"}
@@ -266,6 +271,7 @@ func TestTaskLedgerExplicitBlockedAfterSubmission(t *testing.T) {
 }
 
 func TestTaskLedgerReworkAndReportOrder(t *testing.T) {
+	t.Parallel()
 	l := testActiveLedger(t)
 	ok := ledgerOK[TaskReceipt](t)
 	p := ReportPayloadV1{TaskID: "t", AttemptID: "a", Kind: "progress", Seq: 2, EventID: "progress"}
@@ -311,6 +317,7 @@ func assertLedgerCard(t *testing.T, l *TaskLedger, key, status string) {
 }
 
 func TestTaskLedgerRequests(t *testing.T) {
+	t.Parallel()
 	l := testActiveLedger(t)
 	ok := ledgerOK[TaskReceipt](t)
 	question := ledgerRequest("q", "question", false)
@@ -355,6 +362,7 @@ func TestTaskLedgerRequests(t *testing.T) {
 }
 
 func TestTaskLedgerRetiresRequests(t *testing.T) {
+	t.Parallel()
 	for _, transition := range []string{"terminate", "result", "supersede"} {
 		t.Run(transition, func(t *testing.T) {
 			l := testActiveLedger(t)
@@ -392,6 +400,7 @@ func TestTaskLedgerRetiresRequests(t *testing.T) {
 }
 
 func TestTaskLedgerConcurrentReplayAndAnswers(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "herd.db")
 	a, b := testLedgerAt(t, path), testLedgerAt(t, path)
 	type outcome struct {
@@ -443,6 +452,7 @@ func TestTaskLedgerConcurrentReplayAndAnswers(t *testing.T) {
 }
 
 func TestTaskLedgerRollback(t *testing.T) {
+	t.Parallel()
 	l := testActiveLedger(t)
 	ok := ledgerOK[TaskReceipt](t)
 	ok(l.OpenTaskRequest("card/q", ledgerRequest("q", "question", true)))
@@ -478,6 +488,7 @@ func TestTaskLedgerRollback(t *testing.T) {
 }
 
 func TestTaskLedgerTaskAndAttemptIsolation(t *testing.T) {
+	t.Parallel()
 	l := testActiveLedger(t)
 	ok := ledgerOK[TaskReceipt](t)
 	other := ledgerContract()
@@ -508,6 +519,7 @@ func TestTaskLedgerTaskAndAttemptIsolation(t *testing.T) {
 }
 
 func TestEngineCompletionRollsBackAndRestoresWorker(t *testing.T) {
+	t.Parallel()
 	l := testLedgerAt(t, filepath.Join(t.TempDir(), "herd.db"))
 	ok := ledgerOK[TaskReceipt](t)
 	ok(l.Dispatch("dispatch", ledgerContract()))

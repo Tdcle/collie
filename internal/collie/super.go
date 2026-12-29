@@ -113,6 +113,7 @@ type Super struct {
 	dreamFailAt         time.Time        // when the latest dream attempt failed
 	dreamFailures       int              // consecutive failures for dreamFailSlot
 	nowFn               func() time.Time // optional test clock override
+	snapshotHistoryFn   func(context.Context, string) bool
 	transcripts         map[string]*transcript
 	noAgent             map[string]time.Time          // worker → since when its pane has had no agent in it
 	workerAskedAt       map[string]time.Time          // worker → when its latest prompt was delivered
@@ -2177,7 +2178,7 @@ func (sp *Super) list(opts listOptions) string {
 		state := "online"
 		have := m.Agents
 		if m.Local {
-			have = localAgents(sp.s.home, false)
+			have = sp.s.fleet.localAgents(sp.s.home, false)
 			if !m.Online {
 				state = "offline"
 				if have != nil && len(have) == 0 {
@@ -2234,7 +2235,7 @@ func (sp *Super) list(opts listOptions) string {
 			if m := mByID[p.Machine]; m != nil {
 				mName = m.Name
 				if m.Local {
-					if !m.Online && len(localAgents(sp.s.home, false)) == 0 {
+					if !m.Online && len(sp.s.fleet.localAgents(sp.s.home, false)) == 0 {
 						mState = "relay-only"
 					}
 				} else if !m.Online {

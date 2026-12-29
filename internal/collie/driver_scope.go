@@ -87,7 +87,7 @@ func (s *Server) scopeFor(kind string) driverScope {
 		account = "local-" + hex.EncodeToString(mac.Sum(nil)[:8])
 	}
 	driver := kind + ":" + firstNonEmpty(engineDriverName(kind), "native") + ":v1"
-	if st, e := os.Stat(findBin(kind, s.home)); e == nil {
+	if st, e := os.Stat(s.fleet.findBin(kind, s.home)); e == nil {
 		driver += fmt.Sprintf("/%x-%x", st.Size(), st.ModTime().UnixNano())
 	}
 	perms := []string{"full-access"}
@@ -304,7 +304,7 @@ func (s *Server) backfillACPModels(machineID string, models []ModelOpt, defaultM
 		key := firstNonEmpty(machineID, "hub") + "\x00agy"
 		s.cacheMachineModels(key, info)
 		if machineID == "" || machineID == "hub" || (s.fleet != nil && func() bool { m, e := s.fleet.machine(machineID); return e == nil && m.Local }()) {
-			cacheLiveACPModelOpts(s.home, models, defaultModel, "")
+			cacheLiveACPModelOpts(s.fleet, s.home, models, defaultModel, "")
 		}
 	}
 }

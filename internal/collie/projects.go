@@ -661,6 +661,7 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
+	sessionMetaStore := s.sessionStore()
 	id := strings.TrimSpace(r.PathValue("id"))
 	projectStore.Lock()
 	s.loadProjectsLocked()
@@ -723,6 +724,7 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) bindPaneProject(paneID, projectID string) {
+	sessionMetaStore := s.sessionStore()
 	paneID = strings.TrimSpace(paneID)
 	projectID = strings.TrimSpace(projectID)
 	if paneID == "" || projectID == "" || s.node {
@@ -730,7 +732,7 @@ func (s *Server) bindPaneProject(paneID, projectID string) {
 	}
 	sessionMetaStore.Lock()
 	s.loadSessionMetaLocked()
-	upsertMetaKey("p:"+paneID, func(m *SessionMeta) {
+	sessionMetaStore.upsertMetaKey("p:"+paneID, func(m *SessionMeta) {
 		m.ProjectID = projectID
 	})
 	s.saveSessionMetaLocked()
@@ -741,6 +743,7 @@ func (s *Server) bindPaneProject(paneID, projectID string) {
 }
 
 func (s *Server) promotePaneProjectToSession(paneID, kind, machine, session string) {
+	sessionMetaStore := s.sessionStore()
 	if s.node || paneID == "" || session == "" {
 		return
 	}
@@ -754,7 +757,7 @@ func (s *Server) promotePaneProjectToSession(paneID, kind, machine, session stri
 	if pm != nil && pm.ProjectID != "" {
 		cm := sessionMetaStore.byKey[ckey]
 		if cm == nil || cm.ProjectID == "" {
-			upsertMetaKey(ckey, func(m *SessionMeta) {
+			sessionMetaStore.upsertMetaKey(ckey, func(m *SessionMeta) {
 				m.ProjectID = pm.ProjectID
 			})
 			s.saveSessionMetaLocked()
@@ -766,6 +769,7 @@ func (s *Server) promotePaneProjectToSession(paneID, kind, machine, session stri
 // assignSessionProject explicitly binds a session to a project (or "-" to detach
 // it from automatic folder-based project grouping).
 func (s *Server) assignSessionProject(w http.ResponseWriter, r *http.Request) {
+	sessionMetaStore := s.sessionStore()
 	var body struct {
 		Key       string `json:"key"`
 		PaneID    string `json:"pane_id"`
@@ -784,7 +788,7 @@ func (s *Server) assignSessionProject(w http.ResponseWriter, r *http.Request) {
 	sessionMetaStore.Lock()
 	s.loadSessionMetaLocked()
 	for _, k := range []string{body.Key, ckey, prefixKey("p:", body.PaneID), prefixKey("x:", body.ExtID), prefixKey("h:", body.HistID)} {
-		upsertMetaKey(k, func(m *SessionMeta) {
+		sessionMetaStore.upsertMetaKey(k, func(m *SessionMeta) {
 			m.ProjectID = pid
 		})
 	}
@@ -815,6 +819,7 @@ func sessionMetaKeyMatchesMachine(k, machine string) bool {
 // session snapshots, history entries, and machine settings bound to a removed
 // machine so deleting a computer leaves zero orphaned records behind.
 func (s *Server) purgeMachineData(machine string) {
+	sessionMetaStore := s.sessionStore()
 	machine = strings.TrimSpace(machine)
 	if machine == "" {
 		return

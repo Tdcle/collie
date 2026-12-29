@@ -179,6 +179,7 @@ func TestWorkerQueueBatchDequeueAndOrder(t *testing.T) {
 }
 
 func TestWorkerQueueBatchCaps(t *testing.T) {
+	t.Parallel()
 	// 1. Count cap: 13 queued follow-ups split into 10 + 3.
 	f := engineFixture(t, 128)
 	f.post(t, "spawn", map[string]string{
@@ -247,6 +248,7 @@ func TestWorkerQueueBatchCaps(t *testing.T) {
 }
 
 func TestWorkerQueueBatchSpecialTriggerIsolation(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 	mkFollowup := func(id, text string) *Trigger {
 		return &Trigger{ID: id, Source: "router", From: routerName, Targets: []string{"w"}, Status: "queued", At: now, Text: text}
@@ -407,6 +409,7 @@ func TestWorkerQueueBatchCrashRecoveryAndLostACK(t *testing.T) {
 }
 
 func TestWorkerQueueBatchConcurrentRace(t *testing.T) {
+	t.Parallel()
 	f := engineFixture(t, 128)
 	f.post(t, "spawn", map[string]string{
 		"resume": "cx-" + fixtureNativeThread + "@win",

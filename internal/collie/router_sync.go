@@ -362,7 +362,7 @@ func (sp *Super) resolveRouterTarget(st Settings) (*Machine, string, error) {
 	}
 	have := m.Agents
 	if m.Local {
-		have = localAgents(m.Home, true)
+		have = sp.s.fleet.localAgents(m.Home, true)
 	}
 	if have != nil && !slices.Contains(have, canonical) {
 		return nil, kind, fmt.Errorf("selected router %s @ %s unavailable", kind, firstNonEmpty(id, "hub"))

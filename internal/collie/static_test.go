@@ -14,6 +14,7 @@ import (
 )
 
 func TestStaticRepresentations(t *testing.T) {
+	t.Parallel()
 	h := (&Server{web: web.FS}).static()
 	get := func(path, accept, validator string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("GET", path, nil)
@@ -66,6 +67,7 @@ func TestStaticRepresentations(t *testing.T) {
 }
 
 func TestStaticGzipDoesNotWrapEvents(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	f.hub.web = web.FS
 	ts := httptest.NewServer(f.hub.Routes())

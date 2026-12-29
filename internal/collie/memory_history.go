@@ -30,6 +30,9 @@ func memoryGitEnv() []string {
 }
 
 func (sp *Super) snapshotMemoryHistory(ctx context.Context, label string) bool {
+	if sp.snapshotHistoryFn != nil {
+		return sp.snapshotHistoryFn(ctx, label)
+	}
 	if sp.dir == "" {
 		return false
 	}

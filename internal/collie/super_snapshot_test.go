@@ -9,6 +9,7 @@ import (
 )
 
 func TestSuperSnapshotBroadcastETagAndInvalidation(t *testing.T) {
+	t.Parallel()
 	s, sp := newTestServerEnv(t)
 	sp.st.Workers["done"] = &Worker{Name: "done", Ended: true, CreatedAt: time.Now(), Task: "full-detail"}
 	b := s.stateHub()
@@ -57,6 +58,7 @@ func TestSuperSnapshotBroadcastETagAndInvalidation(t *testing.T) {
 }
 
 func TestSuperSnapshotWorkerSummaryFields(t *testing.T) {
+	t.Parallel()
 	s, sp := newTestServerEnv(t)
 	created := time.Date(2026, 12, 29, 3, 0, 0, 0, time.UTC)
 	run := [2]string{"gpt-6.3-astra", "high"}

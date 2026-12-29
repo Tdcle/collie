@@ -11,6 +11,7 @@ import (
 )
 
 func TestPairInvalidInputNeverIssuesCode(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	for _, body := range []string{"", "{", "null", "{}{}", `{"kind":1}`, `{"kind":null}`, `{"kind":"other"}`, `{"kind":"machine"} xxx`} {
 		w := httptest.NewRecorder()
@@ -22,6 +23,7 @@ func TestPairInvalidInputNeverIssuesCode(t *testing.T) {
 }
 
 func TestPairLegacyRefreshRemoteAndRevoke(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	f.hub.hubRoutes(f.api)
 	for _, body := range []string{"{}", `{"kind":""}`, `{"kind":"browser"}`, `{"kind":"machine"}`} {
@@ -64,6 +66,7 @@ func TestPairLegacyRefreshRemoteAndRevoke(t *testing.T) {
 }
 
 func TestNoQueryCredentialsOrBannerSecrets(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	r := httptest.NewRequest("GET", "/api/events?access_token=fixture", nil)
 	r.Header.Set("Accept", "text/event-stream")

@@ -9,6 +9,7 @@ import (
 )
 
 func TestReviewCriteriaRollbackProgressAndPersistence(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "ledger.db")
 	l := testLedgerAt(t, path)
 	ok := ledgerOK[TaskReceipt](t)
@@ -75,6 +76,7 @@ func TestReviewCriteriaRollbackProgressAndPersistence(t *testing.T) {
 }
 
 func TestReviewMigrationPreservesPhase2TaskAndAttempt(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "herd.db")
 	db := ledgerOK[*sql.DB](t)(sql.Open("sqlite", sqliteURI(path, "")))
 	_, err := db.Exec(taskLedgerSchema + `
@@ -97,6 +99,7 @@ func TestReviewMigrationPreservesPhase2TaskAndAttempt(t *testing.T) {
 }
 
 func TestAutoAcceptOnStopAndStaleBatchAccept(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	f.machine.EngineCaps = []string{identityCap, engineCapability}
 

@@ -28,6 +28,8 @@ func mockEngine(mode string) error {
 		}
 		Main("test-version")
 		return nil
+	case "lark-cli":
+		return mockLark()
 	case "agy-probe":
 		return mockAgyProbe()
 	}

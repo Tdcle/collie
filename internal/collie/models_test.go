@@ -28,7 +28,7 @@ func writeFailingAgyStub(t *testing.T, dir, markerFile string) string {
 	return stubBin
 }
 
-func setupAgyModelTestHome(t *testing.T) (string, *Server, string) {
+func setupAgyModelTestHome(t *testing.T, bin string) (string, *Server, string) {
 	t.Helper()
 	home := t.TempDir()
 	cliDir := filepath.Join(home, ".gemini", "antigravity-cli")
@@ -39,6 +39,9 @@ func setupAgyModelTestHome(t *testing.T) (string, *Server, string) {
 		t.Fatal(err)
 	}
 	srv := &Server{home: home}
+	if bin != "" {
+		srv.fleet = &Fleet{bins: map[string]string{"agy": bin}}
+	}
 	scope := srv.scopeFor("agy")
 	if scope.Account == "" {
 		t.Fatalf("expected non-empty agy account scope for %s", home)
@@ -53,22 +56,10 @@ func setupAgyModelTestHome(t *testing.T) (string, *Server, string) {
 }
 
 func TestProbeModelsFallbackToStaleCacheOnEmptyProbe(t *testing.T) {
-	// Point binCache("agy") to a stub script BEFORE computing scope/key so
-	// scope.Binary matches during probeModels().
 	stubDir := t.TempDir()
 	countFile := filepath.Join(stubDir, "calls.txt")
 	stubBin := writeFailingAgyStub(t, stubDir, countFile)
-	prevBin, hadPrevBin := binCache.Load("agy")
-	binCache.Store("agy", stubBin)
-	t.Cleanup(func() {
-		if hadPrevBin {
-			binCache.Store("agy", prevBin)
-		} else {
-			binCache.Delete("agy")
-		}
-	})
-
-	_, srv, key := setupAgyModelTestHome(t)
+	_, srv, key := setupAgyModelTestHome(t, stubBin)
 
 	cached := &ModelInfo{
 		Kind:          "agy",
@@ -121,21 +112,10 @@ func TestProbeModelsFallbackToStaleCacheOnEmptyProbe(t *testing.T) {
 }
 
 func TestProbeModelsReusesLiveAgyACPSession(t *testing.T) {
-	_, srv, _ := setupAgyModelTestHome(t)
-
-	// Point binCache("agy") to a stub that fails the test if invoked.
 	stubDir := t.TempDir()
 	calledFile := filepath.Join(stubDir, "called")
 	stubBin := writeFailingAgyStub(t, stubDir, calledFile)
-	prevBin, hadPrevBin := binCache.Load("agy")
-	binCache.Store("agy", stubBin)
-	t.Cleanup(func() {
-		if hadPrevBin {
-			binCache.Store("agy", prevBin)
-		} else {
-			binCache.Delete("agy")
-		}
-	})
+	_, srv, _ := setupAgyModelTestHome(t, stubBin)
 
 	drv := NewAgyAcpDriver("agy")
 	drv.availableModels = []ModelOpt{
@@ -159,7 +139,7 @@ func TestProbeModelsReusesLiveAgyACPSession(t *testing.T) {
 }
 
 func TestCacheLiveACPModelsNormalizesConfigOptions(t *testing.T) {
-	home, srv, _ := setupAgyModelTestHome(t)
+	home, srv, _ := setupAgyModelTestHome(t, "")
 
 	var sess acpSession
 	sess.Models.CurrentModelID = "gemini-4-neon-high"

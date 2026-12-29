@@ -17,10 +17,17 @@ var agentKinds = []string{"claude", "codex", "agy"}
 
 var agentNames = map[string]string{"claude": "Claude Code", "codex": "Codex", "agy": "Antigravity"}
 
-func detectAgents(home string) []string {
+func (f *Fleet) findBin(name, home string) string {
+	if f != nil && f.bins != nil {
+		return f.bins[name]
+	}
+	return findBin(name, home)
+}
+
+func detectAgents(home string, lookup func(string, string) string) []string {
 	out := []string{}
 	for _, k := range agentKinds {
-		if findBin(k, home) != "" {
+		if lookup(k, home) != "" {
 			out = append(out, k)
 		}
 	}
@@ -60,13 +67,20 @@ var localAgentList struct {
 
 // localAgents is this computer's list: nil until the first look ends, unless
 // wait, which looks now if there is nothing fresh.
+func (f *Fleet) localAgents(home string, wait bool) []string {
+	if f != nil && f.bins != nil {
+		return detectAgents(home, f.findBin)
+	}
+	return localAgents(home, wait)
+}
+
 func localAgents(home string, wait bool) []string {
 	c := &localAgentList
 	c.Lock()
 	stale := time.Since(c.at) > time.Minute
 	if stale && wait {
 		c.Unlock()
-		l := detectAgents(home)
+		l := detectAgents(home, findBin)
 		c.Lock()
 		c.list, c.at = l, time.Now()
 		defer c.Unlock()
@@ -76,7 +90,7 @@ func localAgents(home string, wait bool) []string {
 	if stale && !c.busy {
 		c.busy = true
 		go func() {
-			l := detectAgents(home)
+			l := detectAgents(home, findBin)
 			c.Lock()
 			c.list, c.at, c.busy = l, time.Now(), false
 			c.Unlock()
@@ -93,7 +107,7 @@ func (s *Server) agentMissing(machine, kind string) error {
 		return fmt.Errorf("unsupported agent kind %q", kind)
 	}
 	if machine == "" {
-		if findBin(kind, s.home) != "" {
+		if s.fleet.findBin(kind, s.home) != "" {
 			return nil
 		}
 		return fmt.Errorf("这台电脑上没装 %s（找不到 %s 命令）", name, kind)

@@ -14,6 +14,7 @@ import (
 func setupHandoverTestEnv(t *testing.T, usage ctxUsage, now time.Time) (*runtimeFixture, *int) {
 	t.Helper()
 	f := newRuntimeFixture(t)
+	f.sp.snapshotHistoryFn = skipDreamHistory
 	f.sp.nowFn = func() time.Time { return now }
 	f.sp.st.Settings.RouterMachine = "win"
 	f.sp.st.Settings.RouterKind = "codex"

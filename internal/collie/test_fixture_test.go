@@ -31,6 +31,7 @@ func openTestSuper(t *testing.T, srv *Server, dir string) *Super {
 }
 
 func TestSuperClosesBothPools(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	var sp *Super
 	t.Run("open", func(t *testing.T) {
@@ -44,19 +45,44 @@ func TestSuperClosesBothPools(t *testing.T) {
 	}
 }
 
-func newTestServerEnv(t *testing.T) (*Server, *Super) {
+func newTestServer(t *testing.T) *Server {
 	t.Helper()
 	home := t.TempDir()
-	dir := filepath.Join(home, ".collie")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	srv := &Server{
+		sessionMeta:    &sessionMetadata{},
 		fleet:          newFleet("hub", home),
 		home:           home,
 		web:            fstest.MapFS{},
 		dispatchQuota:  func(string) (MachineQuota, bool) { return MachineQuota{}, false },
 		dispatchModels: func(context.Context, string, string) (*ModelInfo, error) { return nil, nil },
+	}
+	srv.fleet.bins = map[string]string{"codex": "fixture-codex", "agy": "fixture-agy"}
+	return srv
+}
+
+func TestFixtureAgentAndSessionIsolation(t *testing.T) {
+	t.Parallel()
+	a, b := newTestServer(t), newTestServer(t)
+	a.fleet.bins["codex"] = "first"
+	delete(a.fleet.bins, "agy")
+	if got := a.fleet.localAgents(a.home, true); len(got) != 1 || got[0] != "codex" || a.agentMissing("", "agy") == nil {
+		t.Fatalf("first fleet agents = %v", got)
+	}
+	if b.fleet.findBin("codex", b.home) != "fixture-codex" || b.agentMissing("", "agy") != nil {
+		t.Fatal("binary overrides escaped their fleet")
+	}
+	a.markCollieWorkerSession("codex", "win", "same", "")
+	if !a.isCollieWorkerSession("codex", "win", "same", "") || b.isCollieWorkerSession("codex", "win", "same", "") {
+		t.Fatal("session metadata crossed fixtures")
+	}
+}
+
+func newTestServerEnv(t *testing.T) (*Server, *Super) {
+	t.Helper()
+	srv := newTestServer(t)
+	dir := filepath.Join(srv.home, ".collie")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
 	}
 	sp := openTestSuper(t, srv, dir)
 	srv.sup = sp
@@ -119,14 +145,15 @@ func newRuntimeFixture(t *testing.T) *runtimeFixture {
 		_ = hubEM.Close(ctx)
 	})
 	sp.mu.Lock()
+	// Ticks in dispatch tests must not start a nightly run based on wall time.
+	sp.st.Settings.DreamAt = "off"
 	sp.st.Settings.RouterKind = "codex"
 	sp.mu.Unlock()
 	if _, err := sp.openRouterEngine(context.Background(), &Machine{ID: "", Name: "hub", Local: true, Online: true}, "codex", sp.routerDir(), "", ""); err != nil {
 		t.Fatalf("open fixture router engine: %v", err)
 	}
-	node, _ := newTestServerEnv(t)
+	node := newTestServer(t)
 	node.node = true
-	node.sup = nil
 	receiptDir := t.TempDir()
 	node.initReceipts(receiptDir)
 	if node.receipts == nil {
@@ -141,16 +168,6 @@ func newRuntimeFixture(t *testing.T) *runtimeFixture {
 	em.journal = node.receipts
 	node.engines = em
 	t.Cleanup(node.closeEngines)
-	for _, kind := range []string{"codex", "agy"} {
-		old, ok := binCache.Swap(kind, "fixture-"+kind)
-		t.Cleanup(func() {
-			if ok {
-				binCache.Store(kind, old)
-			} else {
-				binCache.Delete(kind)
-			}
-		})
-	}
 	tunnel := &nodeHTTPTransport{handler: node.NodeRoutes()}
 	machine := &Machine{
 		ID:              "win",
@@ -170,7 +187,25 @@ func newRuntimeFixture(t *testing.T) *runtimeFixture {
 	hub.auths = newAuth(sp.db, hub.token)
 	hub.auths.devices[hashToken("win-fixture")] = &Device{ID: "win", Kind: "machine"}
 	hub.superRoutes(api)
+	t.Cleanup(func() { waitRouterLaunch(t, sp) })
 	return &runtimeFixture{hub, node, sp, routerDrv, tunnel, receiptDir, api, machine}
+}
+
+func waitRouterLaunch(t *testing.T, sp *Super) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		sp.mu.Lock()
+		busy := sp.routerLaunching
+		sp.mu.Unlock()
+		if !busy {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("router launch did not settle")
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func (f *runtimeFixture) post(t *testing.T, path string, body any, status int) map[string]any {

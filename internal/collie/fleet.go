@@ -46,6 +46,7 @@ func (e *MachineError) Error() string { return e.Code + ": " + e.Message }
 
 // Fleet tracks the hub's local machine and every connected remote node.
 type Fleet struct {
+	bins           map[string]string // Optional fixed local executables, set before use. Nil uses host discovery.
 	mu             sync.RWMutex
 	local          *Machine
 	remote         map[string]*Machine
@@ -106,7 +107,7 @@ func (f *Fleet) Machines() []Machine {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	out := []Machine{cloneMachine(f.local)}
-	out[0].Agents = localAgents(f.local.Home, false)
+	out[0].Agents = f.localAgents(f.local.Home, false)
 	var rs []Machine
 	for _, m := range f.remote {
 		rs = append(rs, cloneMachine(m))

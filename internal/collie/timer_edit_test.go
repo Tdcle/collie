@@ -11,6 +11,7 @@ import (
 )
 
 func TestTimerEditAPI(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	db, err := openDB(filepath.Join(dir, "herd.db"))
 	if err != nil {
@@ -125,6 +126,7 @@ func TestTimerEditAPI(t *testing.T) {
 }
 
 func TestOnRestartTimerIsConsumedOnceAfterStartup(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	db, err := openDB(filepath.Join(dir, "herd.db"))
 	if err != nil {

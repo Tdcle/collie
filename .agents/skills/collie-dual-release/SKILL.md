@@ -17,15 +17,22 @@ description: 在 Tdcle/collie 的 main 分支发布单项或合批改动时使�
 | 涉及 `desktop/` | 在 Win 单独构建 `collie-desk.exe`，仅改壳时无需重启 Hub 或节点 |
 
 - 用 `git remote -v`、`git status --short --branch`、`git fetch origin main` 和 `git log --left-right --oneline main...origin/main` 核对起点。干净且落后时先 `git merge --ff-only origin/main`。分叉或范围不明先查清，保留无关改动、未跟踪脚本和已有 worktree。
-- 只在 `main` 按路径暂存，查 `git diff --cached` 后提交。逐项验证，取最终 `git rev-parse HEAD` 的完整 SHA。私有版本固定 `private-<SHA 前 7 位>`，不要依赖 `git rev-parse --short` 的默认长度。
+- 只在 `main` 按路径暂存，查 `git diff --cached` 后提交。提交前完成第 2 节开发端验证，记录结果与最终 `git rev-parse HEAD` 的完整 SHA。私有版本固定 `private-<SHA 前 7 位>`，不要依赖 `git rev-parse --short` 的默认长度。
 - 所有网络命令设显式超时。HTTPS Git 用 `git -c http.lowSpeedLimit=1 -c http.lowSpeedTime=30 …`，SSH 设 `ConnectTimeout` 并限制总时长。核准后执行 `git push origin main`，再用 `git ls-remote origin refs/heads/main` 核对完整 SHA。拒推时不强推。**确认推送成功且远端一致后，才可清理本次用完的 `/tmp` 临时克隆**。
 - 各端在干净构建目录核对 `HEAD` 等于该 SHA、`git status --porcelain` 为空。检查失败就停，不留本地回滚备份。回滚时从 Git 历史选已验收版本重新构建、部署和复验。
 
-## 2. 校验与 Win 候选
+## 2. 开发端单次测试与 Win 候选
 
-根模块跑 `go test ./... -count=1`。Win 无 CGO，涉及并发、锁或竞态时在 Hub 用 `CGO_ENABLED=1 go test -race ./... -count=1` 补验。发布构建一律 `CGO_ENABLED=0`。
+在哪改代码，就在哪测试、提交并推送。开发端在提交前对最终代码跑一次根模块 `go test ./... -count=1`。涉及桌面壳时，在开发端的 `desktop/` 独立模块也只跑一次全量。记录开发端、测试结果和对应的完整提交 SHA。代码变动后重新验证。各发布端核对同一已验证 SHA 后只编译、切版和验收，不跨机重复全量测试。发布构建一律 `CGO_ENABLED=0`。
 
-Web 跑 `node scripts/check-web.mjs` 做拼装后的运行时冒烟，另逐文件验语法。`node --check web/js/*.js` 在 Bash 展开后只检查首个文件。用 `for f in web/js/*.js; do node --check "$f" || exit 1; done`，或在 PowerShell 中执行 `Get-ChildItem web/js/*.js | ForEach-Object { node --check $_.FullName; if ($LASTEXITCODE) { throw $_.Name } }`。
+仅当开发端是无 CGO 的 Windows 且改动涉及并发、锁或 SQLite 时，推送后在 Hub 核对该 SHA，切版前补跑受影响的 `-race` 小子集并记录结果。按实际改动选择包和精确测试名，检查输出确认命中。2C/1.8G Hub 严禁全量 `-race`，避免内存耗尽和 Swap 抖动。下例仅覆盖写池竞争和状态刷盘。
+
+```bash
+CGO_ENABLED=1 GOMAXPROCS=2 go test -race -p 1 -parallel 1 -count=1 -v ./internal/collie \
+  -run '^(TestChatInboxWriterContention|TestFlushUnlockedAndOrdered)$'
+```
+
+开发端改动 Web 时跑 `node scripts/check-web.mjs` 做拼装后的运行时冒烟，另逐文件验语法。`node --check web/js/*.js` 在 Bash 展开后只检查首个文件。用 `for f in web/js/*.js; do node --check "$f" || exit 1; done`，或在 PowerShell 中执行 `Get-ChildItem web/js/*.js | ForEach-Object { node --check $_.FullName; if ($LASTEXITCODE) { throw $_.Name } }`。
 
 ### Win 构建环境
 
@@ -78,8 +85,6 @@ if ((Get-FileHash -LiteralPath $pending -Algorithm SHA256).Hash -ne $winHash) { 
 $desk = Join-Path $out 'collie-desk.exe'
 Push-Location desktop
 try {
-    go test ./... -count=1
-    if ($LASTEXITCODE) { throw '桌面壳测试失败' }
     go build -buildvcs=true -trimpath -ldflags "-s -w -H=windowsgui" -o $desk .
     if ($LASTEXITCODE) { throw '桌面壳编译失败' }
 } finally { Pop-Location }
@@ -128,8 +133,7 @@ cd "$DIR"
 test "$(git rev-parse HEAD)" = "$SHA"
 test -z "$(git status --porcelain)"
 export PATH="/usr/local/go/bin:$PATH"
-go test ./... -count=1
-# 在此完成第 2 节适用的 -race 和 Web 检查，再编译
+# 仅在符合第 2 节补验条件且该 SHA 尚未补验时，先跑受影响的 -race 小子集
 STAGE=$(mktemp /root/.local/bin/.collie-release.XXXXXXXX)
 trap 'rm -f -- "$STAGE"' EXIT
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=true -trimpath \

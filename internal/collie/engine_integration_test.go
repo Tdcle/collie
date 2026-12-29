@@ -263,6 +263,8 @@ func TestEngineHubLocalDispatch(t *testing.T) {
 	f := engineFixture(t, 16)
 	f.hub.initReceipts(t.TempDir())
 	defer f.hub.receipts.Close()
+	previous := getDefaultProcessLedger()
+	t.Cleanup(func() { setDefaultProcessLedger(previous) })
 	f.hub.initEngines()
 	if f.hub.engines == nil {
 		t.Fatal("hub engine manager missing")
@@ -271,7 +273,6 @@ func TestEngineHubLocalDispatch(t *testing.T) {
 	f.hub.engines.factories[appDriver] = func() EngineDriver { return mockDriver("integration", dir) }
 	defer f.hub.closeEngines()
 	f.hub.fleet.local.EngineCaps = []string{engineCapability}
-	localAgents(f.hub.home, true)
 	f.post(t, "spawn", map[string]string{"kind": "codex", "machine": "hub", "cwd": f.hub.home, "task": "test local", "name": "localworker"}, 202)
 	w := waitEngine(t, f, "localworker", func(w Worker) bool { return w.Status == "blocked" })
 	if w.HandleID == "" || w.Machine != "" || w.PaneID != "" {
@@ -372,6 +373,7 @@ func TestEnginePromptMemoryAndCriteria(t *testing.T) {
 }
 
 func TestEngineCompletionOutcomes(t *testing.T) {
+	t.Parallel()
 	for _, status := range []string{"explicit", "progress", "failed", "interrupted", "empty"} {
 		t.Run(status, func(t *testing.T) {
 			f := engineFixture(t, 32)
@@ -494,6 +496,7 @@ func TestDefaultAgyWorkerDispatch(t *testing.T) {
 }
 
 func TestRetiredWorkerHistorySurvivesResume(t *testing.T) {
+	t.Parallel()
 	f := engineFixture(t, 16)
 	const name = "codex-1"
 	raw := `{"name":"codex-1","kind":"codex","driver":"","machine":"win","pane":"old:p1@win","workspace_id":"old@win","status":"done","ended":true,"launch_pending":true,"session":"` + fixtureNativeThread + `","last_report":"saved report","thread":"chat:main"}`

@@ -3,6 +3,7 @@ package collie
 import "testing"
 
 func TestHistoricalWorkerEvidence(t *testing.T) {
+	t.Parallel()
 	e := &Entry{ID: "e1", Role: "user", Thread: mainThread, Topic: "A"}
 	w := &Worker{Name: "w", Thread: mainThread, Topic: "B", AttemptID: "a"}
 	report := &Trigger{ID: "t2", Source: "worker", Ref: "w", SourceAttemptID: "a", Thread: mainThread}

@@ -8,6 +8,7 @@ import (
 )
 
 func TestStartupQuotaClassification(t *testing.T) {
+	t.Parallel()
 	for _, msg := range []string{"API Error: 429 You've hit your usage limit · resets 14:00 UTC", "insufficient_quota", "credit balance is too low", "RESOURCE_EXHAUSTED: daily limit exceeded", "配额已耗尽", "5-hour limit: 0% remaining"} {
 		if !startupQuotaExhausted(msg) || classifyWorkerAPIError(msg).Retryable || classifyEngineFailure("open_rejected", msg) != FailureQuotaExceeded {
 			t.Error(msg)
@@ -26,6 +27,7 @@ func TestStartupQuotaClassification(t *testing.T) {
 }
 
 func TestStartupQuotaOpenFailureLedger(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		status            int
 		message, category string
@@ -55,6 +57,7 @@ func TestStartupQuotaOpenFailureLedger(t *testing.T) {
 }
 
 func TestNativeProgressProtectsLongTurn(t *testing.T) {
+	t.Parallel()
 	sp, w, s := watchFixture(t)
 	h := emptyEvent(w, 1).EventHeader
 	s.ActiveTurn = &h.TurnRef
@@ -97,6 +100,7 @@ func TestNativeProgressProtectsLongTurn(t *testing.T) {
 }
 
 func TestNativeProgressParallelTools(t *testing.T) {
+	t.Parallel()
 	sp, w, s := watchFixture(t)
 	d := NewAgyAcpDriver("")
 	d.session = w.engineRef()

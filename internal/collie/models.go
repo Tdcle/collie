@@ -248,10 +248,10 @@ func cacheLiveACPModels(home string, sess *acpSession) {
 		defaultModel = strings.TrimSpace(sess.Models.CurrentModelID)
 	}
 	defaultEffort := sess.currentConfigValue("thought_level")
-	cacheLiveACPModelOpts(home, sess.availableModelOpts(), defaultModel, defaultEffort)
+	cacheLiveACPModelOpts(nil, home, sess.availableModelOpts(), defaultModel, defaultEffort)
 }
 
-func cacheLiveACPModelOpts(home string, models []ModelOpt, defaultModel, defaultEffort string) {
+func cacheLiveACPModelOpts(fleet *Fleet, home string, models []ModelOpt, defaultModel, defaultEffort string) {
 	if len(models) == 0 {
 		return
 	}
@@ -261,7 +261,7 @@ func cacheLiveACPModelOpts(home string, models []ModelOpt, defaultModel, default
 	if home == "" {
 		return
 	}
-	srv := &Server{home: home}
+	srv := &Server{home: home, fleet: fleet}
 	scope := srv.scopeFor("agy")
 	key := scope.key(home)
 	now := time.Now()
@@ -343,7 +343,7 @@ func (s *Server) claudeModels(ctx context.Context, info *ModelInfo) {
 		add(o)
 	}
 	add(ModelOpt{ID: cfg.Model})
-	native := claudeModelList(ctx, findBin("claude", s.home))
+	native := claudeModelList(ctx, s.fleet.findBin("claude", s.home))
 	levels := make(map[string][]string)
 	for _, m := range native {
 		if m.ID == "default" {
@@ -437,7 +437,7 @@ func (s *Server) codexConfigDefaults() (model, effort string) {
 
 func (s *Server) codexModels(ctx context.Context, info *ModelInfo) {
 	info.Default, info.DefaultEffort = s.codexConfigDefaults()
-	bin := findBin("codex", s.home)
+	bin := s.fleet.findBin("codex", s.home)
 	if bin != "" {
 		codexModelList(ctx, bin, info)
 	}
@@ -546,7 +546,7 @@ func agyModelsCommand(ctx context.Context, bin string) *exec.Cmd {
 }
 
 func (s *Server) agyModels(ctx context.Context, info *ModelInfo) {
-	bin := findBin("agy", s.home)
+	bin := s.fleet.findBin("agy", s.home)
 	if bin == "" {
 		return
 	}

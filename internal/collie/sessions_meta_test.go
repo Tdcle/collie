@@ -683,7 +683,7 @@ func TestCollieWorkerPersistenceAndBackfill(t *testing.T) {
 	}
 
 	sessionMetaStore.Lock()
-	upsertMetaKey("s:codex:mac:sess-yesterday", func(m *SessionMeta) {
+	sessionMetaStore.upsertMetaKey("s:codex:mac:sess-yesterday", func(m *SessionMeta) {
 		m.Title = ""
 		m.Pinned = false
 	})

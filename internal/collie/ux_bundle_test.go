@@ -18,6 +18,7 @@ import (
 )
 
 func TestTaskCircuitBreakerConsecutiveFailuresAndSameParam(t *testing.T) {
+	t.Parallel()
 	l := testLedgerAt(t, filepath.Join(t.TempDir(), "ledger.db"))
 	ok := ledgerOK[TaskReceipt](t)
 
@@ -86,6 +87,7 @@ func runGitCmd(t *testing.T, dir string, args ...string) string {
 }
 
 func TestWorktreePreDispatchGuardrails(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not installed")
 	}
@@ -155,6 +157,7 @@ func TestWorktreePreDispatchGuardrails(t *testing.T) {
 }
 
 func TestApprovalCallerSeparationAndDeclineReason(t *testing.T) {
+	t.Parallel()
 	f := engineFixture(t, 32)
 	browserTok := "browser-tok"
 	f.hub.auths.devices[hashToken(browserTok)] = &Device{ID: "phone", Kind: "browser"}
@@ -349,6 +352,7 @@ func TestCompactShowAndSpawnOutput(t *testing.T) {
 }
 
 func TestPassiveProgressZeroWakeAndUrgentOverrides(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	f.spawn(t, "prog-w", "long task")
 	f.sp.mu.Lock()

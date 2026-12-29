@@ -1,8 +1,10 @@
 package collie
 
 import (
+	"flag"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -41,6 +43,13 @@ func TestMain(m *testing.M) {
 			code = 2
 		}
 	} else {
+		// Concurrent WAL setup saturates Windows disk I/O long before all
+		// logical CPUs are busy. Explicit -parallel still wins at flag.Parse.
+		if runtime.GOOS == "windows" && runtime.GOMAXPROCS(0) > 8 {
+			if err := flag.Set("test.parallel", "8"); err != nil {
+				panic(err)
+			}
+		}
 		code = m.Run()
 	}
 	os.RemoveAll(home)

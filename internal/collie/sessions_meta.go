@@ -23,11 +23,20 @@ type SessionMeta struct {
 	UpdatedAt    time.Time `json:"updated_at"`
 }
 
-var sessionMetaStore = struct {
+type sessionMetadata struct {
 	sync.Mutex
 	byKey  map[string]*SessionMeta
 	loaded bool
-}{}
+}
+
+var sessionMetaStore sessionMetadata
+
+func (s *Server) sessionStore() *sessionMetadata {
+	if s != nil && s.sessionMeta != nil {
+		return s.sessionMeta
+	}
+	return &sessionMetaStore
+}
 
 func normSessionKind(kind string) string {
 	k := strings.ToLower(strings.TrimSpace(kind))
@@ -46,6 +55,7 @@ func canonicalSessionKey(kind, machine, session string) string {
 }
 
 func (s *Server) loadSessionMetaLocked() {
+	sessionMetaStore := s.sessionStore()
 	if sessionMetaStore.loaded {
 		return
 	}
@@ -64,6 +74,7 @@ func (s *Server) loadSessionMetaLocked() {
 }
 
 func (s *Server) saveSessionMetaLocked() {
+	sessionMetaStore := s.sessionStore()
 	if s.sup == nil || s.sup.db == nil {
 		return
 	}
@@ -74,6 +85,7 @@ func (s *Server) saveSessionMetaLocked() {
 }
 
 func (s *Server) sessionMetaSnapshot() map[string]*SessionMeta {
+	sessionMetaStore := s.sessionStore()
 	if s.node {
 		return nil
 	}
@@ -95,6 +107,7 @@ func (s *Server) sessionMetaSnapshot() map[string]*SessionMeta {
 }
 
 func (s *Server) isSessionDeleted(kind, machine, session string) bool {
+	sessionMetaStore := s.sessionStore()
 	key := canonicalSessionKey(kind, machine, session)
 	if key == "" {
 		return false
@@ -107,6 +120,7 @@ func (s *Server) isSessionDeleted(kind, machine, session string) bool {
 }
 
 func (s *Server) clearSessionArchivedOrDeleted(kind, machine, session string) {
+	sessionMetaStore := s.sessionStore()
 	key := canonicalSessionKey(kind, machine, session)
 	if key == "" {
 		return
@@ -130,7 +144,7 @@ func (s *Server) clearSessionArchivedOrDeleted(kind, machine, session string) {
 	}
 }
 
-func upsertMetaKey(key string, fn func(m *SessionMeta)) {
+func (sessionMetaStore *sessionMetadata) upsertMetaKey(key string, fn func(m *SessionMeta)) {
 	key = strings.TrimSpace(key)
 	if key == "" {
 		return
@@ -148,6 +162,7 @@ func upsertMetaKey(key string, fn func(m *SessionMeta)) {
 }
 
 func (s *Server) isCollieWorkerSession(kind, machine, session, fallbackKey string) bool {
+	sessionMetaStore := s.sessionStore()
 	if s == nil || s.node {
 		return false
 	}
@@ -173,6 +188,7 @@ func (s *Server) isCollieWorkerSession(kind, machine, session, fallbackKey strin
 }
 
 func (s *Server) markCollieWorkerSession(kind, machine, session, fallbackKey string) {
+	sessionMetaStore := s.sessionStore()
 	if s == nil || s.node {
 		return
 	}
@@ -191,7 +207,7 @@ func (s *Server) markCollieWorkerSession(kind, machine, session, fallbackKey str
 		if existing := sessionMetaStore.byKey[k]; existing != nil && existing.CollieWorker {
 			continue
 		}
-		upsertMetaKey(k, func(m *SessionMeta) {
+		sessionMetaStore.upsertMetaKey(k, func(m *SessionMeta) {
 			m.CollieWorker = true
 		})
 		changed = true
@@ -206,6 +222,7 @@ func (s *Server) markCollieWorkerSession(kind, machine, session, fallbackKey str
 // Collie-spawned workers in SQLite and ended_sessions so "Collie 派出" badges
 // and sidebar filters never expire with worker runtime TTLs.
 func (s *Server) backfillCollieWorkers() {
+	sessionMetaStore := s.sessionStore()
 	if s == nil || s.node || s.sup == nil {
 		return
 	}
@@ -286,7 +303,7 @@ func (s *Server) backfillCollieWorkers() {
 			if m := sessionMetaStore.byKey[k]; m != nil && m.CollieWorker {
 				continue
 			}
-			upsertMetaKey(k, func(m *SessionMeta) {
+			sessionMetaStore.upsertMetaKey(k, func(m *SessionMeta) {
 				m.CollieWorker = true
 			})
 			metaChanged = true
@@ -300,6 +317,7 @@ func (s *Server) backfillCollieWorkers() {
 
 // pinSession pins or unpins a standalone session at the top of the sidebar.
 func (s *Server) pinSession(w http.ResponseWriter, r *http.Request) {
+	sessionMetaStore := s.sessionStore()
 	var body struct {
 		Key     string `json:"key"`
 		PaneID  string `json:"pane_id"`
@@ -318,7 +336,7 @@ func (s *Server) pinSession(w http.ResponseWriter, r *http.Request) {
 	sessionMetaStore.Lock()
 	s.loadSessionMetaLocked()
 	for _, k := range []string{body.Key, ckey, prefixKey("p:", body.PaneID), prefixKey("x:", body.ExtID), prefixKey("h:", body.HistID)} {
-		upsertMetaKey(k, func(m *SessionMeta) {
+		sessionMetaStore.upsertMetaKey(k, func(m *SessionMeta) {
 			m.Pinned = body.Pinned
 			if body.Pinned {
 				m.PinnedAt = nowMS
@@ -339,6 +357,7 @@ func (s *Server) pinSession(w http.ResponseWriter, r *http.Request) {
 
 // renameSession sets or clears a custom display title for any session.
 func (s *Server) renameSession(w http.ResponseWriter, r *http.Request) {
+	sessionMetaStore := s.sessionStore()
 	var body struct {
 		Key         string `json:"key"`
 		PaneID      string `json:"pane_id"`
@@ -361,7 +380,7 @@ func (s *Server) renameSession(w http.ResponseWriter, r *http.Request) {
 	sessionMetaStore.Lock()
 	s.loadSessionMetaLocked()
 	for _, k := range []string{body.Key, ckey, prefixKey("p:", body.PaneID), prefixKey("x:", body.ExtID), prefixKey("h:", body.HistID)} {
-		upsertMetaKey(k, func(m *SessionMeta) { m.Title = title })
+		sessionMetaStore.upsertMetaKey(k, func(m *SessionMeta) { m.Title = title })
 	}
 	s.saveSessionMetaLocked()
 	sessionMetaStore.Unlock()
@@ -386,6 +405,7 @@ func (s *Server) renameSession(w http.ResponseWriter, r *http.Request) {
 
 // archiveSession archives or unarchives a session.
 func (s *Server) archiveSession(w http.ResponseWriter, r *http.Request) {
+	sessionMetaStore := s.sessionStore()
 	var body struct {
 		Key         string `json:"key"`
 		PaneID      string `json:"pane_id"`
@@ -407,7 +427,7 @@ func (s *Server) archiveSession(w http.ResponseWriter, r *http.Request) {
 	sessionMetaStore.Lock()
 	s.loadSessionMetaLocked()
 	for _, k := range []string{body.Key, ckey, prefixKey("x:", body.ExtID), prefixKey("h:", body.HistID)} {
-		upsertMetaKey(k, func(m *SessionMeta) {
+		sessionMetaStore.upsertMetaKey(k, func(m *SessionMeta) {
 			m.Archived = body.Archived
 			if body.Archived {
 				m.Deleted = false
@@ -437,6 +457,7 @@ func (s *Server) archiveSession(w http.ResponseWriter, r *http.Request) {
 // deleteSession closes any live workspace, drops history records, and writes a
 // deleted tombstone so disk-backed external conversations stay hidden.
 func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
+	sessionMetaStore := s.sessionStore()
 	var body struct {
 		Key         string `json:"key"`
 		PaneID      string `json:"pane_id"`
@@ -454,7 +475,7 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
 	sessionMetaStore.Lock()
 	s.loadSessionMetaLocked()
 	for _, k := range []string{body.Key, ckey, prefixKey("p:", body.PaneID), prefixKey("x:", body.ExtID), prefixKey("h:", body.HistID)} {
-		upsertMetaKey(k, func(m *SessionMeta) {
+		sessionMetaStore.upsertMetaKey(k, func(m *SessionMeta) {
 			m.Deleted = true
 			m.Archived = false
 		})

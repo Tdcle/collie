@@ -155,6 +155,7 @@ func TestNotebookAggregation(t *testing.T) {
 }
 
 func TestNotebookTextExtraction(t *testing.T) {
+	t.Parallel()
 	body := "memory/okr.md notes/collie.md [手册](<./docs/my report.pdf>) [表](data.csv) /root/.collie/router/memory/instructions.md\n" +
 		"````md\n```json\nC:\\repo\\report.pdf\nC:\\DeskBox\\code-only.pdf\n```\n/reports/still-in-fence.md\n````\n" +
 		"~~~sh\n/reports/tilde-fence.md\n~~~\n" +
@@ -180,6 +181,7 @@ func TestNotebookTextExtraction(t *testing.T) {
 }
 
 func TestNotebookDeliverableFilter(t *testing.T) {
+	t.Parallel()
 	n := notebookFiles{files: map[[2]string]notebookFile{}}
 	for _, ext := range strings.Fields("md tex pdf docx doc xlsx xls csv tsv pptx ppt png jpg jpeg webp svg gif HTML htm txt rtf zip TAR.GZ tgz") {
 		raw := "/reports/final." + ext
@@ -213,6 +215,7 @@ func TestNotebookDeliverableFilter(t *testing.T) {
 }
 
 func TestNotebookIdenticalPathsOnDifferentMachines(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	p := `D:\DeskBox\文件夹\大论文\fig5.png`
 	f.sp.mu.Lock()
@@ -233,6 +236,7 @@ func TestNotebookIdenticalPathsOnDifferentMachines(t *testing.T) {
 }
 
 func TestNotebookCredentialsAndContract(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	f.hub.auths.devices[hashToken("browser")] = &Device{ID: "phone", Kind: "browser"}
 	h := f.hub.Routes()
@@ -256,6 +260,7 @@ func TestNotebookCredentialsAndContract(t *testing.T) {
 }
 
 func TestNotebookActive(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	h := f.hub.Routes()
 	dir := filepath.Join(f.sp.memDir(), "tasks")
@@ -424,6 +429,7 @@ func TestNotebookDaySplitAndSearch(t *testing.T) {
 }
 
 func TestNotebookDirtyReplacementsDoNotFlush(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	h := f.hub.Routes()
 	f.sp.mu.Lock()

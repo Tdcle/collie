@@ -13,6 +13,7 @@ import (
 )
 
 func TestRetentionReplica(t *testing.T) {
+	t.Parallel()
 	l, w := failureWorker(t)
 	db := l.db
 	now := time.Date(2026, 12, 12, 2, 0, 0, 0, time.Local)
@@ -120,6 +121,7 @@ func TestRetentionReplica(t *testing.T) {
 	}
 }
 func TestStorageBusyAndWatermarkRollback(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "ledger.db")
 	db := testLedgerAt(t, path).db
 	other := ledgerOK[*sql.DB](t)(openObservedSQLite(sqliteURI(path, "_pragma=busy_timeout(1)")))
@@ -174,6 +176,7 @@ func BenchmarkEngineWatermark(b *testing.B) {
 }
 
 func TestToolActivityPreWriteTruncation(t *testing.T) {
+	t.Parallel()
 	_, sp := newTestServerEnv(t)
 	w := seedEngineTestWorker(t, sp, "w-trunc", "h-trunc", "t-trunc", "a-trunc")
 
@@ -232,6 +235,7 @@ func TestToolActivityPreWriteTruncation(t *testing.T) {
 }
 
 func TestStorageGCCandidateScansLeaveWriterFree(t *testing.T) {
+	t.Parallel()
 	_, sp := newTestServerEnv(t)
 	writer := ledgerOK[*sql.Conn](t)(sp.db.Conn(t.Context()))
 	defer writer.Close()
@@ -244,6 +248,7 @@ func TestStorageGCCandidateScansLeaveWriterFree(t *testing.T) {
 }
 
 func TestStorageGCReclaimsIdleFreelist(t *testing.T) {
+	t.Parallel()
 	_, sp := newTestServerEnv(t)
 	pragma := func(name string) int {
 		t.Helper()
@@ -268,6 +273,7 @@ func TestStorageGCReclaimsIdleFreelist(t *testing.T) {
 }
 
 func TestStorageAutoGCCompacts48hToolAndDeletes7dDelta(t *testing.T) {
+	t.Parallel()
 	l, w := failureWorker(t)
 	db := l.db
 	sp := &Super{db: db}
@@ -394,6 +400,7 @@ func TestAutoStorageGCBackgroundAndPostWithoutDigest(t *testing.T) {
 }
 
 func TestOpenDBMigratesLegacyAutoVacuumAndShrinksPages(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "legacy.db")
 
 	// Construct a legacy SQLite file with auto_vacuum=0 (NONE) and freed pages.
@@ -484,6 +491,7 @@ func TestOpenDBMigratesLegacyAutoVacuumAndShrinksPages(t *testing.T) {
 }
 
 func TestRetentionPreviewReportsAutoVacuumWarning(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "no-autovac.db")
 	rawDB, err := sql.Open("sqlite", sqliteURI(path, "_pragma=busy_timeout(5000)"))
 	if err != nil {
@@ -501,6 +509,7 @@ func TestRetentionPreviewReportsAutoVacuumWarning(t *testing.T) {
 }
 
 func TestOpenDBJournalSizeLimitAndPassiveWALCheckpoint(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "wal-limit.db")
 	db, err := openDB(path)
 	if err != nil {
@@ -545,6 +554,7 @@ func TestOpenDBJournalSizeLimitAndPassiveWALCheckpoint(t *testing.T) {
 }
 
 func TestRetentionNarrowedExclusions(t *testing.T) {
+	t.Parallel()
 	l, w := failureWorker(t)
 	db := l.db
 	now := time.Date(2026, 12, 27, 10, 0, 0, 0, time.Local)

@@ -44,6 +44,7 @@ func assertWatch(t *testing.T, sp *Super, n int) {
 }
 
 func TestWatchEmptyAfterFormalResult(t *testing.T) {
+	t.Parallel()
 	for i := range 6 {
 		sp, w, s := watchFixture(t)
 		now := time.Now().Add(time.Second)
@@ -61,6 +62,7 @@ func TestWatchEmptyAfterFormalResult(t *testing.T) {
 	}
 }
 func TestWatchEmptyProgressOnly(t *testing.T) {
+	t.Parallel()
 	sp, w, s := watchFixture(t)
 	reportWatch(t, sp, w, "progress")
 	watchEvent(t, sp, w, emptyEvent(w, 1))
@@ -74,6 +76,7 @@ func TestWatchEmptyProgressOnly(t *testing.T) {
 	}
 }
 func TestWatchEmptyNeedsTwoFreshSnapshots(t *testing.T) {
+	t.Parallel()
 	sp, w, s := watchFixture(t)
 	watchEvent(t, sp, w, emptyEvent(w, 1))
 	now := time.Now().Add(time.Second)
@@ -96,6 +99,7 @@ func TestWatchEmptyNeedsTwoFreshSnapshots(t *testing.T) {
 	}
 }
 func TestWatchEmptyPendingInput(t *testing.T) {
+	t.Parallel()
 	sp, w, s := watchFixture(t)
 	ledgerOK[string](t)(sp.ledger.consumeEnginePage(*w, failurePage(t, *w, 1, "request"), SessionSnapshot{}))
 	watchEvent(t, sp, w, emptyEvent(w, 2))
@@ -106,6 +110,7 @@ func TestWatchEmptyPendingInput(t *testing.T) {
 	assertWatch(t, sp, 0)
 }
 func TestWatchEmptyDuringStop(t *testing.T) {
+	t.Parallel()
 	sp, w, s := watchFixture(t)
 	w.Stopped = true
 	watchEvent(t, sp, w, emptyEvent(w, 1))
@@ -115,6 +120,7 @@ func TestWatchEmptyDuringStop(t *testing.T) {
 	assertWatch(t, sp, 0)
 }
 func TestWatchEmptyReusedHandle(t *testing.T) {
+	t.Parallel()
 	sp, w, s := watchFixture(t)
 	watchEvent(t, sp, w, emptyEvent(w, 1))
 	reportWatch(t, sp, w, "result")
@@ -134,6 +140,7 @@ func TestWatchEmptyReusedHandle(t *testing.T) {
 	assertWatch(t, sp, 0)
 }
 func TestWatchSilentActiveTurn(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []string{"工具仍在运行", "任务阻塞", "离线", "活动轮无新事件"} {
 		t.Run(tc, func(t *testing.T) {
 			sp, w, s := watchFixture(t)
@@ -168,6 +175,7 @@ func TestWatchSilentActiveTurn(t *testing.T) {
 	}
 }
 func TestWatchStartupMissingBinding(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	l := testLedgerAt(t, filepath.Join(dir, "herd.db"))
 	ok := ledgerOK[TaskReceipt](t)
@@ -186,6 +194,7 @@ func TestWatchStartupMissingBinding(t *testing.T) {
 }
 
 func TestWatchSilentReadFailureProbe(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	sp, w, s := watchFixture(t)
 	sp.s = f.hub
@@ -219,6 +228,7 @@ func TestWatchSilentReadFailureProbe(t *testing.T) {
 }
 
 func TestWatchSleepJumpResetsSilence(t *testing.T) {
+	t.Parallel()
 	sp, w, s := watchFixture(t)
 	h := emptyEvent(w, 1).EventHeader
 	s.ActiveTurn = &h.TurnRef
@@ -248,6 +258,7 @@ func TestWatchSleepJumpResetsSilence(t *testing.T) {
 }
 
 func TestWatchStallAutoAbortAfter15Minutes(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	sp, w, s := watchFixture(t)
 	sp.s = f.hub
@@ -299,6 +310,7 @@ func TestWatchStallAutoAbortAfter15Minutes(t *testing.T) {
 }
 
 func TestToolOutputIndicatesFailure(t *testing.T) {
+	t.Parallel()
 	pad := strings.Repeat("a", 40*1024) // > 32 KB
 
 	cases := []struct {
@@ -364,6 +376,7 @@ func mustJSONString(s string) string {
 }
 
 func TestWorkerNonRetryableOverloadErrors(t *testing.T) {
+	t.Parallel()
 	nonRetryable := []string{
 		"API error: 413 Request Entity Too Large",
 		"HTTP 413 Payload Too Large",
@@ -383,6 +396,7 @@ func TestWorkerNonRetryableOverloadErrors(t *testing.T) {
 }
 
 func TestWatchConsecutiveToolErrorStreakAndReset(t *testing.T) {
+	t.Parallel()
 	sp, w, s := watchFixture(t)
 	h := emptyEvent(w, 1).EventHeader
 	s.ActiveTurn = &h.TurnRef
@@ -448,6 +462,7 @@ func TestWatchConsecutiveToolErrorStreakAndReset(t *testing.T) {
 }
 
 func TestWatchHardTurnDurationGuard(t *testing.T) {
+	t.Parallel()
 	sp, w, s := watchFixture(t)
 	h := emptyEvent(w, 1).EventHeader
 	s.ActiveTurn = &h.TurnRef

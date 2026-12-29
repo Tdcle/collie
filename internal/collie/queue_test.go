@@ -24,6 +24,7 @@ func getTriggerFeed(t *testing.T, s *Server, query string, status int) string {
 }
 
 func TestQueuedTriggersPagination(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 	st := &State{Triggers: []*Trigger{
 		{ID: "t2", Status: "queued", Targets: []string{"w"}, At: now},
@@ -71,6 +72,7 @@ func TestQueuedTriggersPagination(t *testing.T) {
 }
 
 func TestQueuedTriggersRouterAndLimits(t *testing.T) {
+	t.Parallel()
 	st := &State{}
 	for i := 1; i <= queueMaxLimit+1; i++ {
 		st.Triggers = append(st.Triggers, &Trigger{ID: fmt.Sprintf("t%d", i), Status: "queued", At: time.Now()})
@@ -98,6 +100,7 @@ func TestQueuedTriggersRouterAndLimits(t *testing.T) {
 }
 
 func TestSuperTriggersDefaultFeed(t *testing.T) {
+	t.Parallel()
 	st := &State{Threads: make(map[string]*Thread)}
 	for i := 1; i <= 121; i++ {
 		st.Triggers = append(st.Triggers, &Trigger{ID: fmt.Sprintf("t%d", i), Status: "delivered", Text: strings.Repeat("x", 700)})

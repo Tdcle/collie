@@ -8,6 +8,7 @@ import (
 )
 
 func TestEngineUncertainClaim(t *testing.T) {
+	t.Parallel()
 	f := engineFixture(t, 16)
 	db := f.node.receipts
 	exec := func(q string, args ...any) {

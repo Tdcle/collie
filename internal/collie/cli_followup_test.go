@@ -49,6 +49,7 @@ func TestSpawnOrSendNativeWorker(t *testing.T) {
 }
 
 func TestSpawnOrSendEndedWorker(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	old := &Worker{Name: "previous", Kind: "codex", Driver: appDriver, Thread: "prior", Cwd: "C:/repo", Machine: "win", Session: "fixture-worker-session", Ended: true, Stopped: true}
 	f.sp.st.Workers[old.Name] = old

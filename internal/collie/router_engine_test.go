@@ -140,10 +140,13 @@ func newRouterEngineTestSuper(t *testing.T, dir string, factory func() EngineDri
 
 	sp := openTestSuper(t, srv, dir)
 	srv.sup = sp
+	sp.st.Settings.DreamAt = "off"
+	t.Cleanup(func() { waitRouterLaunch(t, sp) })
 	return srv, sp
 }
 
 func TestRouterEngineLifecycleAndAutoResume(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	var driversMu sync.Mutex
 	var drivers []*stubRouterDriver
@@ -316,6 +319,7 @@ func TestRouterEngineLifecycleAndAutoResume(t *testing.T) {
 }
 
 func TestRouterEngineBusyDeliveryQueuesAndFlushes(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	var driversMu sync.Mutex
 	var drivers []*stubRouterDriver
@@ -448,6 +452,7 @@ func TestRouterEngineBusyDeliveryQueuesAndFlushes(t *testing.T) {
 }
 
 func TestRouterEngineLegacySettingsJSONCompat(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	factory := func() EngineDriver {
 		return newStubRouterDriver("native-router-compat-1")

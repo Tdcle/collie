@@ -14,14 +14,15 @@ import (
 )
 
 type syncResponseWriter struct {
-	mu     sync.Mutex
-	header http.Header
-	buf    bytes.Buffer
-	code   int
+	mu      sync.Mutex
+	header  http.Header
+	buf     bytes.Buffer
+	code    int
+	flushed chan struct{}
 }
 
 func newSyncResponseWriter() *syncResponseWriter {
-	return &syncResponseWriter{header: make(http.Header)}
+	return &syncResponseWriter{header: make(http.Header), flushed: make(chan struct{}, 1)}
 }
 
 func (w *syncResponseWriter) Header() http.Header { return w.header }
@@ -35,7 +36,23 @@ func (w *syncResponseWriter) Write(p []byte) (int, error) {
 	defer w.mu.Unlock()
 	return w.buf.Write(p)
 }
-func (w *syncResponseWriter) Flush() {}
+func (w *syncResponseWriter) Flush() {
+	select {
+	case w.flushed <- struct{}{}:
+	default:
+	}
+}
+func (w *syncResponseWriter) waitFor(t *testing.T, text string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.After(timeout)
+	for !strings.Contains(w.String(), text) {
+		select {
+		case <-w.flushed:
+		case <-deadline:
+			t.Fatalf("waiting for %q: %q", text, w.String())
+		}
+	}
+}
 func (w *syncResponseWriter) String() string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -72,6 +89,7 @@ func seedEngineTestWorker(t *testing.T, sp *Super, name, handleID, taskID, attem
 }
 
 func TestDeliverBoundUnlocksRequestsDuringWakeSend(t *testing.T) {
+	t.Parallel()
 	for _, target := range []string{routerName, "worker"} {
 		t.Run(target, func(t *testing.T) {
 			s, sp := newTestServerEnv(t)
@@ -111,6 +129,7 @@ func TestDeliverBoundUnlocksRequestsDuringWakeSend(t *testing.T) {
 }
 
 func TestOpenReadOnlyDBPoolAndMemoryFallback(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "herd.db")
 	rw, err := openDB(path)
 	if err != nil {
@@ -181,6 +200,7 @@ func TestOpenReadOnlyDBPoolAndMemoryFallback(t *testing.T) {
 }
 
 func TestConsumeEnginePagePreDecodeAndNotify(t *testing.T) {
+	t.Parallel()
 	_, sp := newTestServerEnv(t)
 	w := seedEngineTestWorker(t, sp, "w1", "h-notify", "t-notify", "a-notify")
 
@@ -226,11 +246,11 @@ func TestConsumeEnginePagePreDecodeAndNotify(t *testing.T) {
 }
 
 func TestStreamEngineChatWakesOnConsumeNotification(t *testing.T) {
+	t.Parallel()
 	srv, sp := newTestServerEnv(t)
 	worker := *seedEngineTestWorker(t, sp, "w-chat", "h-chat-wake", "t-chat-wake", "a-chat-wake")
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	req := httptest.NewRequest("GET", "/api/ext/chat", nil).WithContext(ctx)
 	rec := newSyncResponseWriter()
 
@@ -240,8 +260,9 @@ func TestStreamEngineChatWakesOnConsumeNotification(t *testing.T) {
 		srv.streamEngineChat(rec, req, worker)
 	}()
 
-	// Wait briefly for streamEngineChat to enter its select wait.
-	time.Sleep(60 * time.Millisecond)
+	defer func() { cancel(); <-done }()
+	// Initial status follows subscription and the first catch-up query.
+	rec.waitFor(t, "event: status", 3*time.Second)
 
 	start := time.Now()
 	raw, err := MarshalEngineEvent(&Delta{
@@ -263,26 +284,15 @@ func TestStreamEngineChatWakesOnConsumeNotification(t *testing.T) {
 	}
 
 	// Must wake well before the 3s fallback heartbeat.
-	deadline := time.Now().Add(1 * time.Second)
-	for time.Now().Before(deadline) {
-		if strings.Contains(rec.String(), "instant-wake-payload") {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+	rec.waitFor(t, "instant-wake-payload", time.Second)
 	elapsed := time.Since(start)
-	cancel()
-	<-done
-
-	if !strings.Contains(rec.String(), "instant-wake-payload") {
-		t.Fatalf("streamEngineChat did not receive delta within 1s; body=%q", rec.String())
-	}
 	if elapsed >= 2*time.Second {
 		t.Fatalf("expected notification wake << 3s fallback, got %v", elapsed)
 	}
 }
 
 func TestApplyEnginePageConcurrentStateAccess(t *testing.T) {
+	t.Parallel()
 	_, sp := newTestServerEnv(t)
 	w := seedEngineTestWorker(t, sp, "w-conc", "h-conc", "t-conc", "a-conc")
 
@@ -325,6 +335,7 @@ func TestApplyEnginePageConcurrentStateAccess(t *testing.T) {
 }
 
 func TestWorkerHistoryBypassesBusyWriter(t *testing.T) {
+	t.Parallel()
 	s, sp := newTestServerEnv(t)
 	sp.st.Workers["old"] = &Worker{Name: "old", Task: "archived task", Ended: true, Session: "saved"}
 	if err := saveState(sp.db, sp.st, nil); err != nil {
@@ -366,6 +377,7 @@ func TestWorkerHistoryBypassesBusyWriter(t *testing.T) {
 }
 
 func TestShowBlockedReaderRechecksWorkerWithoutHoldingMutex(t *testing.T) {
+	t.Parallel()
 	_, sp := newTestServerEnv(t)
 	sp.roDB.SetMaxOpenConns(1)
 	reader, err := sp.roDB.Conn(t.Context())
@@ -398,6 +410,7 @@ func TestShowBlockedReaderRechecksWorkerWithoutHoldingMutex(t *testing.T) {
 }
 
 func TestEngineUnavailableAndShowUnlockedConcurrency(t *testing.T) {
+	t.Parallel()
 	_, sp := newTestServerEnv(t)
 	w := seedEngineTestWorker(t, sp, "w-unavail", "h-unavail", "t-unavail", "a-unavail")
 

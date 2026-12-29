@@ -477,7 +477,7 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 				mName = m.Name
 				if !m.Local && !m.Online {
 					mState = "offline"
-				} else if m.Local && !m.Online && len(localAgents(s.home, false)) == 0 {
+				} else if m.Local && !m.Online && len(s.fleet.localAgents(s.home, false)) == 0 {
 					mState = "relay-only"
 				}
 			} else if mid != "" {
@@ -598,6 +598,67 @@ func (st Settings) lookupRole(name string) (RoleProfile, error) {
 		names = append(names, role.Name)
 	}
 	return RoleProfile{}, fmt.Errorf("unknown role %q (available roles: %s)", name, firstNonEmpty(strings.Join(names, ", "), "(none)"))
+}
+
+func (settings Settings) spawnRun(role RoleProfile, explicitKind, explicitModel, explicitEffort *string, sources map[string]string) (string, string, string) {
+	kind := spawnValue(explicitKind, role.Kind)
+	if role.Kind != "" && kinds[kind] != kinds[role.Kind] {
+		role.Model, role.Effort = "", ""
+	}
+	for k, v := range map[string]string{"model": role.Model, "effort": role.Effort} {
+		if sources[k] == "explicit" {
+			continue
+		}
+		if v != "" {
+			sources[k] = "profile"
+		} else if kinds[kind] == kinds[settings.WorkerKind] || kind == "" {
+			if k == "model" && settings.WorkerModel != "" {
+				role.Model = settings.WorkerModel
+				sources[k] = "settings"
+			}
+			if k == "effort" && settings.WorkerEffort != "" {
+				role.Effort = settings.WorkerEffort
+				sources[k] = "settings"
+			}
+		}
+	}
+	model := spawnValue(explicitModel, role.Model)
+	effort := spawnValue(explicitEffort, role.Effort)
+	if role.Name == "" {
+		if explicitModel == nil {
+			model = ""
+		}
+		if explicitEffort == nil {
+			effort = ""
+		}
+	}
+	return kind, model, effort
+}
+
+func (frozen *dispatchIdentity) spawnTarget(role RoleProfile, project *Project, machine *string, cwd string) (*string, string, error) {
+	sources := frozen.Sources
+	if project != nil {
+		frozen.ProjectID = project.ID
+		if sources["project"] == "" {
+			sources["project"] = "binding"
+		}
+		target := firstNonEmpty(project.Machine, "hub")
+		if machine == nil || *machine == "auto" {
+			if role.Machine != "" && role.Machine != target && machine == nil {
+				return nil, "", fmt.Errorf("project %s requires %s, profile pins %s; select --machine explicitly", project.ID, target, role.Machine)
+			}
+			sources["machine"] = "project"
+			machine = &target
+		}
+		if cwd == "" {
+			cwd = project.Cwd
+			sources["cwd"] = "project"
+		}
+	} else if machine == nil && role.Machine != "" {
+		machine = &role.Machine
+		sources["machine"] = "profile"
+	}
+	return machine, cwd, nil
 }
 
 func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
@@ -730,37 +791,7 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 			sources["kind"] = "profile"
 		}
 	}
-	kind := spawnValue(body.Kind, role.Kind)
-	if role.Kind != "" && kinds[kind] != kinds[role.Kind] {
-		role.Model, role.Effort = "", ""
-	}
-	for k, v := range map[string]string{"model": role.Model, "effort": role.Effort} {
-		if sources[k] == "explicit" {
-			continue
-		}
-		if v != "" {
-			sources[k] = "profile"
-		} else if kinds[kind] == kinds[settings.WorkerKind] || kind == "" {
-			if k == "model" && settings.WorkerModel != "" {
-				role.Model = settings.WorkerModel
-				sources[k] = "settings"
-			}
-			if k == "effort" && settings.WorkerEffort != "" {
-				role.Effort = settings.WorkerEffort
-				sources[k] = "settings"
-			}
-		}
-	}
-	model := spawnValue(body.Model, role.Model)
-	effort := spawnValue(body.Effort, role.Effort)
-	if id.Role == "" {
-		if body.Model == nil {
-			model = ""
-		}
-		if body.Effort == nil {
-			effort = ""
-		}
-	}
+	kind, model, effort := settings.spawnRun(role, body.Kind, body.Model, body.Effort, sources)
 	session := ""
 	if nativeKind, sessionID, m := nativeResumeTarget(body.Resume); nativeKind != "" {
 		session = sessionID
@@ -850,27 +881,10 @@ func (s *Server) superSpawn(w http.ResponseWriter, r *http.Request) {
 		runtimeHTTPError(w, err)
 		return
 	}
-	if project != nil {
-		frozen.ProjectID = project.ID
-		if sources["project"] == "" {
-			sources["project"] = "binding"
-		}
-		target := firstNonEmpty(project.Machine, "hub")
-		if body.Machine == nil || *body.Machine == "auto" {
-			if role.Machine != "" && role.Machine != target && body.Machine == nil {
-				runtimeHTTPError(w, fmt.Errorf("project %s requires %s, profile pins %s; select --machine explicitly", project.ID, target, role.Machine))
-				return
-			}
-			sources["machine"] = "project"
-			body.Machine = &target
-		}
-		if body.Cwd == "" {
-			body.Cwd = project.Cwd
-			sources["cwd"] = "project"
-		}
-	} else if body.Machine == nil && role.Machine != "" {
-		body.Machine = &role.Machine
-		sources["machine"] = "profile"
+	body.Machine, body.Cwd, err = frozen.spawnTarget(role, project, body.Machine, body.Cwd)
+	if err != nil {
+		runtimeHTTPError(w, err)
+		return
 	}
 	if session != "" {
 		machine = *body.Machine // an id already

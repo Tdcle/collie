@@ -21,6 +21,7 @@ func signGitHubPayload(secret string, body []byte) string {
 }
 
 func TestWebhookHMACVerificationAndKeyCompat(t *testing.T) {
+	t.Parallel()
 	s, sp := newTestServerEnv(t)
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /webhook/{source}", s.webhook)
@@ -105,6 +106,7 @@ func TestWebhookHMACVerificationAndKeyCompat(t *testing.T) {
 }
 
 func TestTriggerKeyMigrationDedupAndPersistentIdempotency(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "legacy-herd.db")
 
 	// Seed a legacy triggers table WITHOUT the `key` column and WITH duplicate non-empty keys.
@@ -200,6 +202,7 @@ func TestTriggerKeyMigrationDedupAndPersistentIdempotency(t *testing.T) {
 }
 
 func TestPolicyObservePersistsWithoutWakingRouter(t *testing.T) {
+	t.Parallel()
 	s, sp := newTestServerEnv(t)
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/super/settings", s.superSaveSettings)

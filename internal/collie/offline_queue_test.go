@@ -8,7 +8,38 @@ import (
 	"time"
 )
 
+// Removing the queue row precedes the asynchronous engine acknowledgement.
+// Wait for both the acknowledgement and release of the launch slot before teardown.
+func waitOfflineLaunch(t *testing.T, sp *Super, name string) {
+	t.Helper()
+	wake, unsubscribe := sp.subscribe()
+	defer unsubscribe()
+	deadline := time.After(5 * time.Second)
+	for {
+		sp.slots.mu.Lock()
+		changed := sp.slots.changed
+		sp.slots.mu.Unlock()
+		sp.mu.Lock()
+		w := sp.st.Workers[name]
+		ready := w != nil && !w.LaunchPending && w.HandleID != ""
+		sp.mu.Unlock()
+		sp.slots.mu.Lock()
+		active := sp.slots.active[name]
+		sp.slots.mu.Unlock()
+		if ready && !active {
+			return
+		}
+		select {
+		case <-wake:
+		case <-changed:
+		case <-deadline:
+			t.Fatalf("offline launch did not finish: %s", name)
+		}
+	}
+}
+
 func TestOfflineQueueEnqueueDebounceFIFOAndIdempotency(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	f.machine.EngineCaps = []string{identityCap, engineCapability}
 	f.sp.offlineQueueDebounce = 80 * time.Millisecond
@@ -67,6 +98,8 @@ func TestOfflineQueueEnqueueDebounceFIFOAndIdempotency(t *testing.T) {
 		t.Fatalf("expected offline queue drained, remaining=%d", f.sp.offlineQueueCount())
 	}
 
+	waitOfflineLaunch(t, f.sp, "q-first")
+	waitOfflineLaunch(t, f.sp, "q-second")
 	// Verify both tasks launched and FIFO order (q-first started before or equal q-second).
 	f.sp.mu.Lock()
 	w1 := f.sp.st.Workers["q-first"]
@@ -96,6 +129,7 @@ func TestOfflineQueueEnqueueDebounceFIFOAndIdempotency(t *testing.T) {
 }
 
 func TestOfflineQueueTTLExpiryCancelsAndNotifiesThread(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	f.machine.Online = false
 
@@ -135,6 +169,7 @@ func TestOfflineQueueTTLExpiryCancelsAndNotifiesThread(t *testing.T) {
 }
 
 func TestFleetDetachStaleConnDoesNotCancelNewWakeTimer(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	f.machine.EngineCaps = []string{identityCap, engineCapability}
 	f.sp.offlineQueueDebounce = 80 * time.Millisecond
@@ -180,6 +215,7 @@ func TestFleetDetachStaleConnDoesNotCancelNewWakeTimer(t *testing.T) {
 		t.Fatalf("expected queued task to drain via newConn wake timer, remaining=%d", f.sp.offlineQueueCount())
 	}
 
+	waitOfflineLaunch(t, f.sp, "q-stale-detach")
 	// Detaching the active online instance must return true.
 	if detached := f.hub.fleet.detach("win", newConn); !detached {
 		t.Fatalf("expected active detach(newConn) to return true")
@@ -191,6 +227,7 @@ func TestFleetDetachStaleConnDoesNotCancelNewWakeTimer(t *testing.T) {
 }
 
 func TestOfflineQueueOrphanClaimRecoveryAndPeriodicSweep(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	f.machine.EngineCaps = []string{identityCap, engineCapability}
 	f.machine.Online = false
@@ -219,6 +256,7 @@ func TestOfflineQueueOrphanClaimRecoveryAndPeriodicSweep(t *testing.T) {
 	}
 	f.machine.Online = true
 	f.sp.sweepOfflineQueues(now)
+	waitOfflineLaunch(t, f.sp, "q-orphan")
 
 	if f.sp.offlineQueueCount() != 0 {
 		t.Fatalf("expected orphan task drained by sweep, remaining=%d", f.sp.offlineQueueCount())
@@ -234,6 +272,7 @@ func TestOfflineQueueOrphanClaimRecoveryAndPeriodicSweep(t *testing.T) {
 }
 
 func TestOfflineQueuePreservesPermissionCeilingAndSerializesDrain(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	f.machine.EngineCaps = []string{identityCap, engineCapability}
 	f.machine.Online = false
@@ -270,6 +309,7 @@ func TestOfflineQueuePreservesPermissionCeilingAndSerializesDrain(t *testing.T) 
 		}()
 	}
 	wg.Wait()
+	waitOfflineLaunch(t, f.sp, "q-ro-ceil")
 
 	if f.sp.offlineQueueCount() != 0 {
 		t.Fatalf("expected offline queue empty after concurrent drains, remaining=%d", f.sp.offlineQueueCount())

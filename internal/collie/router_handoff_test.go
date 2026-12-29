@@ -23,6 +23,7 @@ func TestNativeHandoffTurnOne(t *testing.T) {
 				return first
 			}
 			srv, sp := newRouterEngineTestSuper(t, dir, factory)
+			sp.snapshotHistoryFn = skipDreamHistory
 			srv.engines.factories[acpDriver] = factory
 			srv.fleet = newFleet("hub", dir)
 			sp.st.Settings.RouterKind = kind
@@ -79,6 +80,7 @@ func TestNativeHandoffTurnOne(t *testing.T) {
 }
 
 func TestHandoffCleanDelta(t *testing.T) {
+	t.Parallel()
 	for _, s := range []string{"好的，收到。", "交接完成！", "OK", "Done, saved.", "Nothing to hand off.", "## Open\n- 无", "## Active\n- [none]", "API error: bad", "已取消", "Draft: partial", "## Open\n- important\nError: stopped", "--- collie:hub-memory end ---", "\x00"} {
 		if got := handoffDelta(s); got != "" {
 			t.Errorf("%q survived: %s", s, got)
@@ -95,6 +97,7 @@ func TestHandoffCleanDelta(t *testing.T) {
 }
 
 func TestHandoffRejectsAbnormalTranscript(t *testing.T) {
+	t.Parallel()
 	ref := SessionRef{WorkerID: routerName, HandleID: "old", Epoch: 1, ThreadID: "session"}
 	for _, mode := range []string{"interrupted", "unconfirmed", "failed", "wrong session", "wrong turn", "error", "cancel", "tool", "fault", "draft"} {
 		h := handover{marker: handoffRecord{Source: ref}, turn: "t"}
@@ -125,6 +128,7 @@ func TestHandoffRejectsAbnormalTranscript(t *testing.T) {
 }
 
 func TestHandoffRestartAndSessionIsolation(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	srv := &Server{home: dir}
 	h := &handover{marker: handoffRecord{ID: "id", Source: SessionRef{ThreadID: "old", HandleID: "one"}, Started: time.Now(), Kind: "codex"}, completed: true, turn: "t", reply: "- pending"}
@@ -174,6 +178,7 @@ func TestHandoffRestartAndSessionIsolation(t *testing.T) {
 }
 
 func TestHandoffQuietWindowAndHumanReservation(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		used  int
 		delay time.Duration

@@ -11,6 +11,7 @@ import (
 )
 
 func TestReplayDriverBoundaries(t *testing.T) {
+	t.Parallel()
 	cx, agy := NewCodexAppServerDriver(""), NewAgyAcpDriver("")
 	for name, d := range map[string]*stdioEngine{"codex": cx.stdioEngine, "agy": agy.stdioEngine} {
 		t.Run(name, func(t *testing.T) {
@@ -85,6 +86,7 @@ func TestReplayDriverBoundaries(t *testing.T) {
 	}
 }
 func TestUnknownStopAndEOF(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"codex", "agy"} {
 		t.Run(kind, func(t *testing.T) {
 			l, w := failureWorker(t)
@@ -119,6 +121,7 @@ func TestUnknownStopAndEOF(t *testing.T) {
 	}
 }
 func TestReplayMergeBarriers(t *testing.T) {
+	t.Parallel()
 	d := NewAgyAcpDriver("")
 	d.turn = &engineTurn{id: "turn", cancel: func() {}}
 	m := EngineManager{}

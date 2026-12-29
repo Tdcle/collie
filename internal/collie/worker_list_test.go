@@ -9,6 +9,7 @@ import (
 )
 
 func TestListOverviewReduction(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	sp := f.sp
 	var old strings.Builder
@@ -49,6 +50,7 @@ func TestListOverviewReduction(t *testing.T) {
 }
 
 func TestUniqueContextAndMandatoryConstraints(t *testing.T) {
+	t.Parallel()
 	c := ledgerContract()
 	c.Acceptance = append(c.Acceptance, c.Acceptance[0])
 	brief := uniqueBrief(c.Goal + "\n\n" + c.Goal)

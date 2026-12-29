@@ -7,6 +7,7 @@ import (
 )
 
 func TestTerminalFailureFollowupNotice(t *testing.T) {
+	t.Parallel()
 	for _, code := range []string{"open_rejected", "handle_lost", "engine_exited", "send_rejected", "stop"} {
 		t.Run(code, func(t *testing.T) {
 			_, sp := newTestServerEnv(t)
@@ -62,6 +63,7 @@ func TestTerminalFailureFollowupNotice(t *testing.T) {
 }
 
 func TestStartupFailureSingleRouterWakeWithFollowup(t *testing.T) {
+	t.Parallel()
 	f := engineFixture(t, 32)
 	original := f.tunnel.handler
 	f.tunnel.handler = http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
@@ -87,6 +89,7 @@ func TestStartupFailureSingleRouterWakeWithFollowup(t *testing.T) {
 }
 
 func TestLateEngineEOFUpdatesExistingFailure(t *testing.T) {
+	t.Parallel()
 	_, sp := newTestServerEnv(t)
 	w := &Worker{Name: "runner", Thread: mainThread, AttemptID: "a", Driver: appDriver}
 	sp.st.Workers[w.Name] = w

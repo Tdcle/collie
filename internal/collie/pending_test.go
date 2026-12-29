@@ -11,6 +11,7 @@ import (
 )
 
 func TestLongReplyOptionsRoundTrip(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	srv := &Server{home: dir}
 	sp := openTestSuper(t, srv, dir)
@@ -41,6 +42,7 @@ func TestLongReplyOptionsRoundTrip(t *testing.T) {
 }
 
 func TestParseReplyOptionsAndCheck(t *testing.T) {
+	t.Parallel()
 	body, err := parseReply([]string{"--re", "t42", "--opt", "停掉它", "--opt", "不用", "要不要先停掉服务？"}, nil, true)
 	if err != nil {
 		t.Fatalf("parseReply failed: %v", err)
@@ -71,6 +73,7 @@ func TestParseReplyOptionsAndCheck(t *testing.T) {
 }
 
 func TestRouterActivityNeverLeaksStaleTerminalTitleAndRecordsSidebarDispatch(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	srv := &Server{home: dir}
 	sp := openTestSuper(t, srv, dir)
@@ -102,6 +105,7 @@ func TestRouterActivityNeverLeaksStaleTerminalTitleAndRecordsSidebarDispatch(t *
 }
 
 func TestPendingResolutionDismissAndPersistence(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	srv := &Server{home: dir}
 	sp := openTestSuper(t, srv, dir)
@@ -146,6 +150,7 @@ func TestPendingResolutionDismissAndPersistence(t *testing.T) {
 }
 
 func TestSortedTimersOrder(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 	t1 := now.Add(-10 * time.Minute)
 	t2 := now.Add(-2 * time.Minute)
@@ -165,6 +170,7 @@ func TestSortedTimersOrder(t *testing.T) {
 }
 
 func TestLarkCardNeedsYouWithOptions(t *testing.T) {
+	t.Parallel()
 	ns := []notice{{
 		text:     "要先停掉测试容器吗？",
 		options:  []string{"停掉", "保留"},
@@ -178,6 +184,7 @@ func TestLarkCardNeedsYouWithOptions(t *testing.T) {
 }
 
 func TestCodexStreamDeltaCapture(t *testing.T) {
+	t.Parallel()
 	thread := "test-stream-thread-001"
 	clearCodexStream(thread)
 	appendCodexStreamDelta(thread, "item-1", "第一句流式输出，", "final_answer")

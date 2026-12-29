@@ -7,6 +7,7 @@ import (
 )
 
 func TestSelectionQuoteAPIAndPendingOwner(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	excerpt := strings.Repeat("🌲界", 180)
 	first, _ := f.sp.Reply(mainThread, "prefix "+excerpt+" suffix", "", nil, true)
@@ -43,6 +44,7 @@ func TestSelectionQuoteAPIAndPendingOwner(t *testing.T) {
 	t.Fatal("selection missing from persisted history")
 }
 func TestSelectionQuoteRequiresTarget(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	v := f.post(t, "say", map[string]string{"text": "hello", "re": "unknown", "quote_text": "forged"}, 200)
 	if f.sp.historyEntryLocked(v["entry"].(string)).Re != nil || strings.Contains(f.sp.st.trigger(v["trigger"].(string)).Text, "forged") {
@@ -56,6 +58,7 @@ func TestSelectionQuoteRequiresTarget(t *testing.T) {
 }
 
 func TestSelectionQuoteHistoricalProject(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	task := ledgerContract()
 	task.ProjectID = "repo-a"

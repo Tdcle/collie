@@ -10,6 +10,7 @@ import (
 )
 
 func TestOfflineQueueFailureRollsBackDispatch(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	f.machine.Online = false
 	db := f.sp.db
@@ -31,6 +32,7 @@ func TestOfflineQueueFailureRollsBackDispatch(t *testing.T) {
 }
 
 func TestOfflineQueueReplayBeforeAndAfterReconnect(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	f.machine.Online = false
 	body := map[string]any{"machine": "win", "kind": "codex", "task": "original", "queue_if_offline": true, "request_id": "retry", "queue_ttl_sec": 3600}
@@ -63,6 +65,7 @@ func TestOfflineQueueReplayBeforeAndAfterReconnect(t *testing.T) {
 }
 
 func TestConcurrentOfflineQueueReplay(t *testing.T) {
+	t.Parallel()
 	_, sp := newTestServerEnv(t)
 	p := queuedSpawnPayload{Task: "offline", Machine: "win", Kind: "codex", Identity: spawnIdentity{RequestID: "hub/concurrent"}}
 	var wg sync.WaitGroup
@@ -92,6 +95,7 @@ func TestConcurrentOfflineQueueReplay(t *testing.T) {
 }
 
 func TestReportWaitsOutsideSuperLock(t *testing.T) {
+	t.Parallel()
 	for _, pool := range []string{"reader", "writer"} {
 		t.Run(pool, func(t *testing.T) {
 			_, sp := newTestServerEnv(t)
@@ -132,6 +136,7 @@ func TestReportWaitsOutsideSuperLock(t *testing.T) {
 }
 
 func TestConcurrentNativeAndManualReportSequence(t *testing.T) {
+	t.Parallel()
 	_, sp := newTestServerEnv(t)
 	w := *seedEngineTestWorker(t, sp, "reporter", "handle", "task", "attempt")
 	event := emptyEvent(&w, 1)

@@ -106,6 +106,7 @@ func TestNativeQueuePolicyAndCancel(t *testing.T) {
 }
 
 func TestQueueRouterScopeAndIdle(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	sp := f.sp
 	f.hub.token = "fixture"

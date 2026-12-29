@@ -17,9 +17,10 @@ import (
 )
 
 func TestSlowMachineIsolation(t *testing.T) {
+	t.Parallel()
 	for _, count := range []int{1, 4, 16} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
-			f := newRuntimeFixture(t)
+			hub, sp := newTestServerEnv(t)
 			var active atomic.Int32
 			blocked := make(chan struct{}, 2)
 			slow := &nodeHTTPTransport{handler: http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
@@ -34,31 +35,31 @@ func TestSlowMachineIsolation(t *testing.T) {
 				<-r.Context().Done()
 				http.Error(out, "cancelled", 503)
 			})}
-			f.hub.fleet.attach(&Machine{ID: "slow", Online: true, client: &http.Client{Transport: slow}})
+			hub.fleet.attach(&Machine{ID: "slow", Online: true, client: &http.Client{Transport: slow}})
 			for i := range 4 {
 				name := fmt.Sprintf("a%d", i)
-				f.sp.st.Workers[name] = &Worker{Name: name, Machine: "slow", HandleID: name, Epoch: 1, Driver: appDriver}
+				sp.st.Workers[name] = &Worker{Name: name, Machine: "slow", HandleID: name, Epoch: 1, Driver: appDriver}
 			}
 			got := make(chan string, 128)
-			f.machine.EngineCaps = []string{batchCap}
-			f.tunnel.handler = http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
+			fast := &nodeHTTPTransport{handler: http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
 				if r.URL.Path != enginePath+"batch" {
 					t.Error(r.URL.Path)
 				}
 				name := r.URL.Query().Get("worker")
 				got <- name
 				writeJSON(out, 200, engineBatch{Snapshot: SessionSnapshot{SessionRef: SessionRef{name, name, 1, "test"}}})
-			})
+			})}
+			hub.fleet.attach(&Machine{ID: "win", Online: true, EngineCaps: []string{batchCap}, client: &http.Client{Transport: fast}})
 			for i := range count {
 				name := fmt.Sprintf("b%d", i)
-				f.sp.st.Workers[name] = &Worker{Name: name, Machine: "win", HandleID: name, Epoch: 1, Session: "test", Driver: appDriver}
+				sp.st.Workers[name] = &Worker{Name: name, Machine: "win", HandleID: name, Epoch: 1, Session: "test", Driver: appDriver}
 			}
 			ctx, cancel := context.WithCancel(t.Context())
 			done := make(chan struct{})
 			wake := make(chan struct{}, 1)
-			f.sp.engineWake = wake
+			sp.engineWake = wake
 			start := time.Now()
-			go func() { defer close(done); f.sp.runEnginePolls(ctx, wake) }()
+			go func() { defer close(done); sp.runEnginePolls(ctx, wake) }()
 			defer func() { cancel(); <-done }()
 			seen := map[string]bool{}
 			deadline := time.After(3 * time.Second)
@@ -153,6 +154,7 @@ func TestBridgeDisconnect100(t *testing.T) {
 }
 
 func TestBatchBoundsAndCursor(t *testing.T) {
+	t.Parallel()
 	h := &EngineHandle{driver: newSnapshotDriver{}, latest: 3, done: make(chan struct{})}
 	event := json.RawMessage(`"` + strings.Repeat("x", batchBytes/2) + `"`)
 	for i := range 3 {

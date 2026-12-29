@@ -40,6 +40,7 @@ func initTestGitRepo(t *testing.T) (string, string) {
 }
 
 func TestTaskAttemptsGitAnchorIdempotentMigration(t *testing.T) {
+	t.Parallel()
 	p := filepath.Join(t.TempDir(), "legacy.db")
 	rawDB, err := sql.Open("sqlite", sqliteURI(p, ""))
 	if err != nil {
@@ -103,6 +104,7 @@ INSERT INTO task_attempts VALUES('a1','t1',1,'','codex','m','','','w1','','','',
 }
 
 func TestGitAnchorRecordingDriftDetectionAndShow(t *testing.T) {
+	t.Parallel()
 	repo, baseSHA := initTestGitRepo(t)
 	nonGit := t.TempDir()
 
@@ -189,6 +191,7 @@ func TestGitAnchorRecordingDriftDetectionAndShow(t *testing.T) {
 }
 
 func TestReworkResetWorktreeGuardsAndExecution(t *testing.T) {
+	t.Parallel()
 	repo, baseSHA := initTestGitRepo(t)
 	wtDir := filepath.Join(t.TempDir(), "wt-worker")
 	created, err := createGitWorktree(context.Background(), worktreeCreateReq{
@@ -327,6 +330,7 @@ func TestReworkResetWorktreeGuardsAndExecution(t *testing.T) {
 }
 
 func TestHandoffBriefTailTruncationPreservesRootCause(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	l := testLedgerAt(t, filepath.Join(dir, "herd.db"))
 	sp := &Super{db: l.db, dir: dir, ledger: l}

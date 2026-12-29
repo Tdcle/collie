@@ -10,6 +10,7 @@ import (
 )
 
 func TestOneShotOffTimersAutoPrunedAndRecurringKept(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	sp := openTestSuper(t, &Server{home: dir}, dir)
 
@@ -59,6 +60,7 @@ func TestOneShotOffTimersAutoPrunedAndRecurringKept(t *testing.T) {
 }
 
 func TestStartupPrunesHistoricalOffOneShotTimers(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	db, err := openDB(filepath.Join(dir, "herd.db"))
 	if err != nil {
@@ -91,6 +93,7 @@ func TestStartupPrunesHistoricalOffOneShotTimers(t *testing.T) {
 }
 
 func TestCLIDBSQLReadOnlyAndWriteRejected(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "herd.db")
 	db, err := openDB(dbPath)

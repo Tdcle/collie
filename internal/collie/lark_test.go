@@ -3,65 +3,44 @@ package collie
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
 
-// A fake lark-cli: says who is logged in, and writes what it was asked to send.
-func fakeLark(t *testing.T) string {
-	dir := t.TempDir()
-	sent := filepath.Join(dir, "sent")
-	if runtime.GOOS == "windows" {
-		src := filepath.Join(dir, "fake_lark.go")
-		code := `package main
-import ("fmt"; "os")
-func main() {
+func mockLark() error {
 	if len(os.Args) > 1 && os.Args[1] == "auth" {
-		fmt.Println("{\"identities\":{\"bot\":{\"available\":true},\"user\":{\"openId\":\"ou_test\",\"userName\":\"T\"}}}")
-		return
+		fmt.Println(`{"identities":{"bot":{"available":true},"user":{"openId":"ou_test","userName":"T"}}}`)
+		return nil
 	}
-	f, err := os.OpenFile(` + fmtSprintfGoString(sent) + `, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil { os.Exit(1) }
-	for _, a := range os.Args[1:] { fmt.Fprintln(f, a) }
-	f.Close()
-}
-`
-		if err := os.WriteFile(src, []byte(code), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if out, err := exec.Command("go", "build", "-o", filepath.Join(dir, "lark-cli.exe"), src).CombinedOutput(); err != nil {
-			t.Fatalf("build fake lark-cli: %v\n%s", err, out)
-		}
-	} else {
-		script := `#!/bin/sh
-if [ "$1" = auth ]; then echo '{"identities":{"bot":{"available":true},"user":{"openId":"ou_test","userName":"T"}}}'; exit 0; fi
-printf '%s\n' "$@" >> "` + sent + `"
-`
-		if err := os.WriteFile(filepath.Join(dir, "lark-cli"), []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
+	f, err := os.OpenFile(os.Getenv("GO_TEST_COLLIE_LARK_SENT"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
 	}
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	binCache.Delete("lark-cli")
-	lark.get(true)
-	t.Cleanup(func() { binCache.Delete("lark-cli"); lark.get(true) })
-	return sent
-}
-
-func fmtSprintfGoString(s string) string {
-	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
+	_, err = fmt.Fprintln(f, strings.Join(os.Args[1:], "\n"))
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	return err
 }
 
 func TestLarkNotify(t *testing.T) {
-	sent := fakeLark(t)
+	sent := filepath.Join(t.TempDir(), "sent")
+	t.Setenv(mockEngineEnv, "lark-cli")
+	t.Setenv("GO_TEST_COLLIE_LARK_SENT", sent)
+	previous := lark
+	t.Cleanup(func() { lark = previous })
+	bin, id, who, problem := larkLookup(os.Args[0])
+	if problem != "" || who != "T" {
+		t.Fatal(who, problem)
+	}
+	lark = &larkTarget{bin: bin, openID: id, who: who, checked: time.Now()}
 	sp := &Super{st: &State{Settings: Settings{NotifyLark: true, NotifyLevel: "normal"}}}
 
 	// Looking at Collie: held back.
@@ -195,4 +174,3 @@ func TestFeishuBotWebhookAndTestNotifyEndpoint(t *testing.T) {
 		t.Fatalf("expected superTestNotify to auto-persist webhook & level, got %+v", sp.st.Settings)
 	}
 }
-

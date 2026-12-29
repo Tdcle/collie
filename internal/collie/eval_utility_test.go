@@ -23,6 +23,7 @@ func readUtility(t *testing.T, sp *Super, since, now int64) memoryUtility {
 }
 
 func TestMemoryUtilityEmpty(t *testing.T) {
+	t.Parallel()
 	s, _ := newTestServerEnv(t)
 	u := getEval(t, s, "").Utility
 	if u.Explore == nil || u.Zombie30.N+u.Dream.Runs+u.Rewrite7+u.Handover.N != 0 {
@@ -31,6 +32,7 @@ func TestMemoryUtilityEmpty(t *testing.T) {
 }
 
 func TestMemoryUtilityWorkerBeforeTruncationAndArchive(t *testing.T) {
+	t.Parallel()
 	sp, w, _ := watchFixture(t)
 	w.Cwd = "C:/repo"
 	seq := uint64(0)
@@ -79,6 +81,7 @@ func TestMemoryUtilityWorkerBeforeTruncationAndArchive(t *testing.T) {
 }
 
 func TestMemoryUtilityExploreTasksFallback(t *testing.T) {
+	t.Parallel()
 	_, sp := newTestServerEnv(t)
 	at := time.Now().UnixMilli()
 	c := ledgerContract()
@@ -95,6 +98,7 @@ func TestMemoryUtilityExploreTasksFallback(t *testing.T) {
 }
 
 func TestMemoryUtilityShellMetadata(t *testing.T) {
+	t.Parallel()
 	for cmd, want := range map[string]string{
 		`bash -lc 'head -n 10 memory/notes/a.md'`:                           "memory/notes/a.md",
 		`Get-Content -Encoding utf8 -LiteralPath "memory/notes/my note.md"`: "memory/notes/my note.md",
@@ -110,6 +114,7 @@ func TestMemoryUtilityShellMetadata(t *testing.T) {
 }
 
 func TestMemoryUtilityExploreNoWriteAndRanks(t *testing.T) {
+	t.Parallel()
 	sp, w, _ := watchFixture(t)
 	watchEvent(t, sp, w, ToolActivity{emptyEvent(w, 1).EventHeader, "r", "search", "completed", json.RawMessage(`{}`)})
 	end := emptyEvent(w, 2)
@@ -131,6 +136,7 @@ func TestMemoryUtilityExploreNoWriteAndRanks(t *testing.T) {
 }
 
 func TestMemoryUtilityMissingWorkerHistory(t *testing.T) {
+	t.Parallel()
 	sp, w, _ := watchFixture(t)
 	watchEvent(t, sp, w, ToolActivity{emptyEvent(w, 1).EventHeader, "r", "read", "completed", json.RawMessage(`{"path":"a.go"}`)})
 	// Simulate an upgrade part way through the first turn.
@@ -144,6 +150,7 @@ func TestMemoryUtilityMissingWorkerHistory(t *testing.T) {
 }
 
 func TestMemoryUtilityNativeRouter(t *testing.T) {
+	t.Parallel()
 	d := newStubRouterDriver("watch")
 	_, sp := newRouterEngineTestSuper(t, t.TempDir(), func() EngineDriver { return d })
 	sp.st.Settings.RouterKind = "codex"
@@ -185,6 +192,7 @@ func TestMemoryUtilityNativeRouter(t *testing.T) {
 }
 
 func TestMemoryUtilityNoteCoverage(t *testing.T) {
+	t.Parallel()
 	_, sp := newTestServerEnv(t)
 	ctx := context.Background()
 	now := time.Now()
@@ -226,6 +234,7 @@ func TestMemoryUtilityNoteCoverage(t *testing.T) {
 }
 
 func TestMemoryUtilityHandover(t *testing.T) {
+	t.Parallel()
 	_, sp := newTestServerEnv(t)
 	now := time.Now().UnixMilli()
 	for i, tc := range []struct {
@@ -260,6 +269,7 @@ func TestMemoryUtilityHandover(t *testing.T) {
 }
 
 func TestMemoryUtilityRewrite(t *testing.T) {
+	t.Parallel()
 	_, sp := newTestServerEnv(t)
 	putPublicMemory(t, sp, "memory/instructions.md", "original")
 	sp.watchInstructions()
@@ -294,6 +304,7 @@ func TestMemoryUtilityRewrite(t *testing.T) {
 }
 
 func TestMemoryUtilityDreamGuard(t *testing.T) {
+	t.Parallel()
 	_, sp := newTestServerEnv(t)
 	sp.st.Settings.RouterKind = ""
 	ctx := context.Background()
@@ -316,6 +327,7 @@ func TestMemoryUtilityDreamGuard(t *testing.T) {
 }
 
 func TestMemoryUtilityConcurrentReplay(t *testing.T) {
+	t.Parallel()
 	_, sp := newTestServerEnv(t)
 	var wg sync.WaitGroup
 	at := time.Now().UnixMilli()

@@ -853,7 +853,7 @@ func (s *Server) listDevices(w http.ResponseWriter, r *http.Request) {
 		out = append(out, v)
 	}
 	local := s.fleet.Machines()[0]
-	localAgentList := localAgents(local.Home, true)
+	localAgentList := s.fleet.localAgents(local.Home, true)
 	writeJSON(w, 200, map[string]any{
 		"devices":   out,
 		"hub":       map[string]any{"name": local.Name, "os": runtime.GOOS + "/" + runtime.GOARCH, "home": local.Home, "version": version, "agents": localAgentList, "engine_caps": local.EngineCaps},

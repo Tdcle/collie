@@ -8,6 +8,7 @@ import (
 )
 
 func TestDeliveryMetricsReviewHistoryAndEngines(t *testing.T) {
+	t.Parallel()
 	s, sp := newTestServerEnv(t)
 	l := sp.ledger
 	ok := ledgerOK[TaskReceipt](t)
@@ -75,6 +76,7 @@ func TestDeliveryMetricsReviewHistoryAndEngines(t *testing.T) {
 }
 
 func TestDeliveryLatencyThresholds(t *testing.T) {
+	t.Parallel()
 	s, sp := newTestServerEnv(t)
 	at := time.Now().Add(-time.Hour)
 	evalTask(t, sp.ledger, "cold", at, 0, "confirmed")
@@ -94,6 +96,7 @@ func TestDeliveryLatencyThresholds(t *testing.T) {
 }
 
 func TestEvalQuotaPctPrefersModelBucket(t *testing.T) {
+	t.Parallel()
 	ag := AgentQuota{Kind: "agy", Status: "ok", Buckets: []QuotaBucket{
 		{ID: "3p-weekly", Label: "Claude / GPT · weekly", RemainingPct: 0},
 		{ID: "gemini-5h", Label: "Gemini · 5h", RemainingPct: 90},
@@ -111,6 +114,7 @@ func TestEvalQuotaPctPrefersModelBucket(t *testing.T) {
 }
 
 func TestEvalOutcomeDenominatorsAndWakeReceipt(t *testing.T) {
+	t.Parallel()
 	s, sp := newTestServerEnv(t)
 	exec := ledgerOK[sql.Result](t)
 	now := time.Now().Add(-time.Minute).UnixMilli()
@@ -151,6 +155,7 @@ func TestEvalOutcomeDenominatorsAndWakeReceipt(t *testing.T) {
 }
 
 func TestEvalResultDeliverySplit(t *testing.T) {
+	t.Parallel()
 	s, sp := newTestServerEnv(t)
 	exec := ledgerOK[sql.Result](t)
 	evalTask(t, sp.ledger, "task", time.Now().Add(-time.Hour), time.Second, "confirmed")
@@ -196,6 +201,7 @@ func TestEvalResultDeliverySplit(t *testing.T) {
 }
 
 func TestResultWaitAcrossTurnsAndWakeRetry(t *testing.T) {
+	t.Parallel()
 	s, sp := newTestServerEnv(t)
 	evalTask(t, sp.ledger, "t", time.Now().Add(-time.Hour), time.Second, "confirmed")
 	now := time.Now().UnixMilli()
@@ -229,8 +235,10 @@ func TestResultWaitAcrossTurnsAndWakeRetry(t *testing.T) {
 }
 
 func TestRouterBusyTimingForChatAndHandover(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	sp := f.sp
+	sp.snapshotHistoryFn = skipDreamHistory
 	if err := sp.sendRouterEngine(t.Context(), "chat", nil, false); err != nil {
 		t.Fatal(err)
 	}

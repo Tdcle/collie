@@ -12,6 +12,7 @@ import (
 )
 
 func TestHubCredentialMatrix(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	f.hub.auths.devices[hashToken("browser")] = &Device{ID: "phone", Kind: "browser"}
 	h := f.hub.Routes()
@@ -191,6 +192,7 @@ func TestNodeCLIReportWithArtifactAndLedger(t *testing.T) {
 }
 
 func TestNodeAttemptScope(t *testing.T) {
+	t.Parallel()
 	f := newRuntimeFixture(t)
 	id := submitForReview(t, f)
 	f.hub.auths.devices[hashToken("peer")] = &Device{ID: "peer", Kind: "machine"}
