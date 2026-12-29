@@ -396,7 +396,7 @@
         </div>
         <input type="search" class="gh-search" id="gh-search" placeholder="筛选标题、#编号或作者…" value="${esc(st.search)}" autocomplete="off" ${unbound ? "disabled" : ""}>
         <div class="gh-repo-acts">
-          ${boundRepo ? `<span class="gh-repo-pill mono" title="已绑定仓库">${esc(boundRepo)}</span>
+          ${boundRepo ? `<span class="gh-repo-pill mono" title="已绑定仓库">${GH_ICO}<span>${esc(boundRepo)}</span></span>
             <button type="button" class="btn small ghost" data-gh-bind-refresh title="按仓库 ID 刷新仓库名">刷新仓库</button>
             <button type="button" class="btn small ghost" data-gh-act="bind-toggle">换绑</button>
             <button type="button" class="btn small ghost danger-ghost" data-gh-unbind>解绑</button>` : ""}

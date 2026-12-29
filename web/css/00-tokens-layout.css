@@ -171,6 +171,12 @@ button, input, textarea, select { font: inherit; color: inherit; }
 button { cursor: pointer; }
 svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; flex: none; }
 svg.svg-fill { fill: currentColor; stroke: none; }
+svg.ico-github {
+  fill: currentColor !important;
+  stroke: none !important;
+  stroke-width: 0 !important;
+  shape-rendering: geometricPrecision;
+}
 .muted { color: var(--fg-3); }
 .mono { font-family: var(--mono); }
 a { color: inherit; }

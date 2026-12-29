@@ -346,6 +346,7 @@ func loadState(db *sql.DB, home string) (*State, error) {
 		if s.WorkerKind == "gemini" {
 			s.WorkerKind, s.WorkerModel, s.WorkerEffort = "codex", "", ""
 		}
+		s.Workflow = normalizeWorkflow(s.Workflow)
 	}
 	if v, ok := kv["policies"]; ok {
 		json.Unmarshal([]byte(v), &st.Policies)

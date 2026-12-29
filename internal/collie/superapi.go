@@ -452,6 +452,7 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 	text += hint
 	sp.flushMu.Lock()
 	sp.mu.Lock()
+	text = workflowTriggerHeader(sp.st.Settings.Workflow) + "\n" + text
 	text += roleMentionHint(body.Text, sp.st.Settings.Roles)
 	receipt, err := sp.commitChatLocked(body, re, text, matchedProjs)
 	sp.mu.Unlock()
@@ -1894,11 +1895,13 @@ func (s *Server) hookKey() string {
 // can likewise omit roles. Responses always include roles explicitly.
 type settingsPayload struct {
 	*Settings
-	Roles []RoleProfile `json:"roles"`
+	Roles    []RoleProfile   `json:"roles"`
+	Workflow *WorkflowConfig `json:"workflow,omitempty"`
 }
 
 func (st Settings) payload() settingsPayload {
-	return settingsPayload{Settings: &st, Roles: st.Roles}
+	wf := normalizeWorkflow(st.Workflow)
+	return settingsPayload{Settings: &st, Roles: st.Roles, Workflow: &wf}
 }
 
 func (s *Server) superSettings(w http.ResponseWriter, r *http.Request) {
@@ -2130,6 +2133,7 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	if base != nil {
 		ns := *base
 		ns.Roles = old.Roles
+		ns.Workflow = normalizeWorkflow(old.Workflow)
 		if _, ok := kinds[ns.RouterKind]; !ok {
 			ns.RouterKind = old.RouterKind
 		}
@@ -2179,6 +2183,11 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Settings.Roles != nil {
 		draft.Settings.Roles = body.Settings.Roles
+	}
+	if body.Settings.Workflow != nil {
+		draft.Settings.Workflow = normalizeWorkflow(*body.Settings.Workflow)
+	} else {
+		draft.Settings.Workflow = normalizeWorkflow(draft.Settings.Workflow)
 	}
 	if body.Policies != nil {
 		valid := []Policy{}

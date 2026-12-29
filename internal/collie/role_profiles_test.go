@@ -26,7 +26,7 @@ func TestChatRoleMentions(t *testing.T) {
 		}
 		return f.sp.st.Triggers[len(f.sp.st.Triggers)-1].Text
 	}
-	if got := send("让@前端把UI改一下"); got != "让@前端把UI改一下" {
+	if got := send("让@前端把UI改一下"); got != "[Workflow: fast]\n让@前端把UI改一下" {
 		t.Fatalf("no configured roles: %q", got)
 	}
 	roles := []RoleProfile{
@@ -50,7 +50,7 @@ func TestChatRoleMentions(t *testing.T) {
 		{"只看前端", ""},
 	} {
 		t.Run(tc.text, func(t *testing.T) {
-			want := tc.text
+			want := "[Workflow: fast]\n" + tc.text
 			if tc.lines != "" {
 				want += "\n\n[Role profile matched from @mention (use `collie spawn --role <name>`):\n" + tc.lines + "]"
 			}

@@ -392,6 +392,80 @@
       syncPick(modelSel);
     };
   }
+  const WORKFLOW_STEPS = [
+    { key: "plan_first", title: "方案与摸底", fastDesc: "直接开工", rigorousDesc: "先只读出方案" },
+    { key: "split_roles", title: "会话分工", fastDesc: "单会话一把梭", rigorousDesc: "按身份卡拆工" },
+    { key: "full_test", title: "测试力度", fastDesc: "改动定向单测", rigorousDesc: "全量与并发验证" },
+    { key: "release_smoke", title: "上线核验", fastDesc: "快速编译直发", rigorousDesc: "全项现网冒烟" },
+    { key: "chrome_qa", title: "界面验收", fastDesc: "直接上手看", rigorousDesc: "无头 Chrome 双视口" },
+  ];
+  function deriveWorkflowMode(steps = {}) {
+    let rig = 0;
+    for (const st of WORKFLOW_STEPS) {
+      if (steps[st.key] === "rigorous") rig++;
+    }
+    if (rig === 0) return "fast";
+    if (rig === WORKFLOW_STEPS.length) return "rigorous";
+    return "custom";
+  }
+  function normalizeWorkflowClient(raw = {}) {
+    const modeIn = String(raw?.mode || "").trim().toLowerCase();
+    const stepsIn = raw?.steps && typeof raw.steps === "object" ? raw.steps : {};
+    let fastCount = 0, rigCount = 0;
+    const parsed = {};
+    for (const st of WORKFLOW_STEPS) {
+      const v = String(stepsIn[st.key] || "").trim().toLowerCase();
+      if (v === "fast") { parsed[st.key] = "fast"; fastCount++; }
+      else if (v === "rigorous") { parsed[st.key] = "rigorous"; rigCount++; }
+      else parsed[st.key] = "";
+    }
+    const mixed = fastCount > 0 && rigCount > 0;
+    if (!mixed && (modeIn === "fast" || modeIn === "rigorous")) {
+      const aligned = {};
+      for (const st of WORKFLOW_STEPS) aligned[st.key] = modeIn;
+      return { mode: modeIn, steps: aligned };
+    }
+    const steps = {};
+    for (const st of WORKFLOW_STEPS) steps[st.key] = parsed[st.key] || "fast";
+    return { mode: deriveWorkflowMode(steps), steps };
+  }
+  function readWorkflowFromForm(form, fallback = null) {
+    if (!form || !WORKFLOW_STEPS.some((st) => form["wf_" + st.key])) {
+      return normalizeWorkflowClient(fallback || {});
+    }
+    const steps = {};
+    for (const st of WORKFLOW_STEPS) {
+      const el = form["wf_" + st.key];
+      steps[st.key] = el?.value === "rigorous" ? "rigorous" : "fast";
+    }
+    return { mode: deriveWorkflowMode(steps), steps };
+  }
+  function syncWorkflowControls(form, displayMode = null) {
+    if (!form) return;
+    const wf = readWorkflowFromForm(form);
+    const shownMode = displayMode === "custom" ? "custom" : wf.mode;
+    if (form.workflow_mode) form.workflow_mode.value = wf.mode;
+    form._wfDisplayMode = shownMode;
+    const sec = $("#workflow-sec", form) || $("#workflow-sec");
+    if (!sec) return;
+    $$("[data-wf-mode]", sec).forEach((btn) => {
+      const on = btn.dataset.wfMode === shownMode;
+      btn.classList?.toggle("on", on);
+      btn.setAttribute?.("aria-pressed", on ? "true" : "false");
+    });
+    for (const st of WORKFLOW_STEPS) {
+      const curVal = wf.steps[st.key];
+      const row = $(`[data-wf-row="${st.key}"]`, sec);
+      if (!row) continue;
+      $$(`[data-wf-step="${st.key}"]`, row).forEach((btn) => {
+        const on = btn.dataset.wfVal === curVal;
+        btn.classList?.toggle("on", on);
+        btn.setAttribute?.("aria-pressed", on ? "true" : "false");
+      });
+      $(".wf-opt-fast", row)?.classList?.toggle("is-active", curVal === "fast");
+      $(".wf-opt-rig", row)?.classList?.toggle("is-active", curVal === "rigorous");
+    }
+  }
   function settingsFormSnapshot(form) {
     if (!form) return "";
     const val = (el) => (el?.type === "checkbox" ? (el.checked ? "1" : "0") : String(el?.value ?? ""));
@@ -411,6 +485,7 @@
       val(form.notify_lark),
       val(form.notify_level),
       val(form.notify_webhook).trim(),
+      ...WORKFLOW_STEPS.map((st) => val(form["wf_" + st.key])),
     ]);
   }
   function syncSettingsDirty(form = $("#settings-form")) {
@@ -467,7 +542,9 @@
     const showWM = wMachines.length > 1 || (state.machines || []).some((m) => !m.local);
     const defWorkerM = s.worker_machine || preferredWorkMachine("");
     const cpuIco = '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/></svg>';
+    const wfIco = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h10M18 18h2"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="16" cy="18" r="2"/></svg>';
     const bellIco = '<svg viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>';
+    const wf = normalizeWorkflowClient(s?.workflow);
     const hasArgs = Boolean((s.router_args || []).length);
     setTimeout(() => bindSettings($("#settings-form")));
     return `<div class="settings-stack">
@@ -511,6 +588,35 @@
           <details class="set-adv"${hasArgs ? " open" : ""}><summary>更多启动参数</summary>
             <label><input name="router_args" class="mono" value="${esc((s.router_args || []).join(" "))}" placeholder="例如 --permission-mode plan"><small>原样附加在启动命令末尾，一般无需填写</small></label>
           </details>
+        </div>
+      </section>
+
+      <section class="card set-sec set-workflow-sec" id="workflow-sec">
+        <input type="hidden" name="workflow_mode" value="${esc(wf.mode)}">
+        ${WORKFLOW_STEPS.map((st) => `<input type="hidden" name="wf_${st.key}" value="${esc(wf.steps[st.key])}">`).join("")}
+        <header class="set-card-head wf-head">
+          <span class="set-h-ico">${wfIco}</span>
+          <h4>工作流模式</h4>
+          <div class="seg wf-mode-seg" role="group" aria-label="工作流模式">
+            <button type="button" class="${wf.mode === "fast" ? "on" : ""}" data-wf-mode="fast" aria-pressed="${wf.mode === "fast"}">快速</button>
+            <button type="button" class="${wf.mode === "rigorous" ? "on" : ""}" data-wf-mode="rigorous" aria-pressed="${wf.mode === "rigorous"}">严谨</button>
+            <button type="button" class="${wf.mode === "custom" ? "on" : ""}" data-wf-mode="custom" aria-pressed="${wf.mode === "custom"}">自定义</button>
+          </div>
+        </header>
+        <div class="wf-list">
+          ${WORKFLOW_STEPS.map((st) => {
+            const val = wf.steps[st.key];
+            return `<div class="wf-row" data-wf-row="${st.key}">
+              <div class="wf-row-k">
+                <span class="wf-row-title">${esc(st.title)}</span>
+                <small class="wf-row-desc"><span class="wf-opt-fast${val === "fast" ? " is-active" : ""}">${esc(st.fastDesc)}</span><span class="wf-sep" aria-hidden="true"> / </span><span class="wf-opt-rig${val === "rigorous" ? " is-active" : ""}">${esc(st.rigorousDesc)}</span></small>
+              </div>
+              <div class="seg wf-step-seg" role="group" aria-label="${esc(st.title)}">
+                <button type="button" class="${val === "fast" ? "on" : ""}" data-wf-step="${st.key}" data-wf-val="fast" aria-pressed="${val === "fast"}">快速</button>
+                <button type="button" class="${val === "rigorous" ? "on" : ""}" data-wf-step="${st.key}" data-wf-val="rigorous" aria-pressed="${val === "rigorous"}">严谨</button>
+              </div>
+            </div>`;
+          }).join("")}
         </div>
       </section>
 
@@ -694,6 +800,7 @@
           worker_machine: f.worker_machine ? f.worker_machine.value : (cur.worker_machine || ""),
           rotate_pct: +f.rotate_pct.value, dream_at: f.dream_at.value,
           notify_webhook: f.notify_webhook.value.trim(), notify_lark: f.notify_lark.checked, notify_level: f.notify_level.value,
+          workflow: readWorkflowFromForm(f, cur.workflow),
         };
         delete s.router_engine;
         delete s.reply_chars;
@@ -705,6 +812,13 @@
         const relaunch = s.router_machine !== (cur.router_machine || "") || s.router_kind !== cur.router_kind || s.router_model !== (cur.router_model || "") || s.router_effort !== (cur.router_effort || "") || s.router_args.join(" ") !== (cur.router_args || []).join(" ");
         const shouldRestart = relaunch && !!(sup.router?.alive || sup.router?.status === "failed");
         const res = await api("/api/super/settings", { body: { settings: s, restart: shouldRestart } });
+        if (res?.settings?.workflow && WORKFLOW_STEPS.some((st) => f["wf_" + st.key])) {
+          const savedWf = normalizeWorkflowClient(res.settings.workflow);
+          for (const st of WORKFLOW_STEPS) {
+            if (f["wf_" + st.key]) f["wf_" + st.key].value = savedWf.steps[st.key];
+          }
+          syncWorkflowControls(f);
+        }
         f._cleanSnap = settingsFormSnapshot(f);
         f._userEdited = false;
         syncSettingsDirty(f);
@@ -1008,6 +1122,36 @@
         if (key === "theme" || key === "text" || key === "mobileScale" || key === "sendKey") applyLook();
       }
       loadPanel("settings");
+      return;
+    }
+
+    const wfModeBtn = e.target.closest("[data-wf-mode]");
+    if (wfModeBtn) {
+      const f = $("#settings-form");
+      if (!f) return;
+      const mode = wfModeBtn.dataset.wfMode;
+      if (mode === "fast" || mode === "rigorous") {
+        for (const st of WORKFLOW_STEPS) {
+          if (f["wf_" + st.key]) f["wf_" + st.key].value = mode;
+        }
+        syncWorkflowControls(f);
+        f._userEdited = true;
+        syncSettingsDirty(f);
+      } else if (mode === "custom") {
+        syncWorkflowControls(f, "custom");
+      }
+      return;
+    }
+    const wfStepBtn = e.target.closest("[data-wf-step]");
+    if (wfStepBtn) {
+      const f = $("#settings-form");
+      if (!f) return;
+      const key = wfStepBtn.dataset.wfStep;
+      const val = wfStepBtn.dataset.wfVal === "rigorous" ? "rigorous" : "fast";
+      if (f["wf_" + key]) f["wf_" + key].value = val;
+      syncWorkflowControls(f);
+      f._userEdited = true;
+      syncSettingsDirty(f);
       return;
     }
 

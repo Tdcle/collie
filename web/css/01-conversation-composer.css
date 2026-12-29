@@ -1800,6 +1800,7 @@ a.event:hover, .event.expandable:hover { background: var(--bg-2); border-color: 
 }
 .composer-proj-pill .cp-ico { display: inline-grid; place-items: center; flex: none; width: 13px; height: 13px; }
 .composer-proj-pill .cp-ico svg { width: 12.5px; height: 12.5px; stroke-width: 1.9; }
+.composer-proj-pill .cp-ico svg.ico-github { width: 14px; height: 14px; }
 .composer-proj-pill .cp-kind {
   flex: none; padding: 1px 4.5px; border-radius: 4px;
   background: color-mix(in srgb, var(--bg-3) 78%, transparent);

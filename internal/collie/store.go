@@ -247,9 +247,137 @@ func normalizeRoles(roles []RoleProfile) error {
 	return nil
 }
 
+const (
+	WorkflowFast     = "fast"
+	WorkflowRigorous = "rigorous"
+	WorkflowCustom   = "custom"
+)
+
+type WorkflowSteps struct {
+	PlanFirst    string `json:"plan_first"`
+	SplitRoles   string `json:"split_roles"`
+	FullTest     string `json:"full_test"`
+	ReleaseSmoke string `json:"release_smoke"`
+	ChromeQA     string `json:"chrome_qa"`
+}
+
+type WorkflowConfig struct {
+	Mode  string        `json:"mode"`
+	Steps WorkflowSteps `json:"steps"`
+}
+
+func defaultWorkflowConfig() WorkflowConfig {
+	return WorkflowConfig{
+		Mode: WorkflowFast,
+		Steps: WorkflowSteps{
+			PlanFirst:    WorkflowFast,
+			SplitRoles:   WorkflowFast,
+			FullTest:     WorkflowFast,
+			ReleaseSmoke: WorkflowFast,
+			ChromeQA:     WorkflowFast,
+		},
+	}
+}
+
+func normalizeWorkflow(in WorkflowConfig) WorkflowConfig {
+	mode := strings.ToLower(strings.TrimSpace(in.Mode))
+	raw := [5]string{
+		in.Steps.PlanFirst,
+		in.Steps.SplitRoles,
+		in.Steps.FullTest,
+		in.Steps.ReleaseSmoke,
+		in.Steps.ChromeQA,
+	}
+	var parsed [5]string
+	fastCount, rigCount := 0, 0
+	for i, v := range raw {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case WorkflowFast:
+			parsed[i] = WorkflowFast
+			fastCount++
+		case WorkflowRigorous:
+			parsed[i] = WorkflowRigorous
+			rigCount++
+		}
+	}
+	mixed := fastCount > 0 && rigCount > 0
+	if !mixed && (mode == WorkflowFast || mode == WorkflowRigorous) {
+		return WorkflowConfig{
+			Mode: mode,
+			Steps: WorkflowSteps{
+				PlanFirst:    mode,
+				SplitRoles:   mode,
+				FullTest:     mode,
+				ReleaseSmoke: mode,
+				ChromeQA:     mode,
+			},
+		}
+	}
+	for i := range parsed {
+		if parsed[i] == "" {
+			parsed[i] = WorkflowFast
+		}
+	}
+	out := WorkflowConfig{
+		Steps: WorkflowSteps{
+			PlanFirst:    parsed[0],
+			SplitRoles:   parsed[1],
+			FullTest:     parsed[2],
+			ReleaseSmoke: parsed[3],
+			ChromeQA:     parsed[4],
+		},
+	}
+	rigTotal := 0
+	for _, v := range parsed {
+		if v == WorkflowRigorous {
+			rigTotal++
+		}
+	}
+	switch rigTotal {
+	case 0:
+		out.Mode = WorkflowFast
+	case len(parsed):
+		out.Mode = WorkflowRigorous
+	default:
+		out.Mode = WorkflowCustom
+	}
+	return out
+}
+
+func workflowTriggerHeader(in WorkflowConfig) string {
+	w := normalizeWorkflow(in)
+	switch w.Mode {
+	case WorkflowFast:
+		return "[Workflow: fast]"
+	case WorkflowRigorous:
+		return "[Workflow: rigorous]"
+	default:
+		items := []struct {
+			key string
+			val string
+		}{
+			{"plan_first", w.Steps.PlanFirst},
+			{"split_roles", w.Steps.SplitRoles},
+			{"full_test", w.Steps.FullTest},
+			{"release_smoke", w.Steps.ReleaseSmoke},
+			{"chrome_qa", w.Steps.ChromeQA},
+		}
+		var rig, fast []string
+		for _, it := range items {
+			if it.val == WorkflowRigorous {
+				rig = append(rig, it.key)
+			} else {
+				fast = append(fast, it.key)
+			}
+		}
+		return fmt.Sprintf("[Workflow: custom | rigorous=%s | fast=%s]", strings.Join(rig, ","), strings.Join(fast, ","))
+	}
+}
+
 type Settings struct {
-	Roles         []RoleProfile `json:"roles,omitempty"`
-	RouterKind    string        `json:"router_kind"`
+	Roles         []RoleProfile  `json:"roles,omitempty"`
+	Workflow      WorkflowConfig `json:"workflow"`
+	RouterKind    string         `json:"router_kind"`
 	RouterMachine string        `json:"router_machine,omitempty"`
 	RouterArgs    []string      `json:"router_args,omitempty"`
 	// Model and thinking effort, "" for the agent's own default.
@@ -310,6 +438,7 @@ func defaultState(home string) *State {
 		},
 		Settings: Settings{
 			Roles: []RoleProfile{},
+			Workflow: defaultWorkflowConfig(),
 			RouterKind: "codex", WorkerKind: "codex", WorkerCwd: home,
 			NotifyLevel: "normal",
 		},

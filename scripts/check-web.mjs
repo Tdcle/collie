@@ -9128,8 +9128,313 @@ async function runComposerProjectCapsuleTests() {
   assert(!/drawer|side-sheet/i.test(ghCSS), "06-project-github.css must not contain drawer/side-sheet");
 }
 
+async function runWorkflowAndOctocatTests() {
+  const wfKeys = ["plan_first", "split_roles", "full_test", "release_smoke", "chrome_qa"];
+  const wfTitles = ["方案与摸底", "会话分工", "测试力度", "上线核验", "界面验收"];
+  const savedBodies = [];
+  const docListeners = new Map();
+  const elListeners = new Map();
+  const els = new Map();
+  const makeClassList = () => {
+    const s = new Set();
+    return {
+      add: (...xs) => xs.forEach((x) => s.add(x)),
+      remove: (...xs) => xs.forEach((x) => s.delete(x)),
+      toggle: (x, force) => {
+        const on = force === undefined ? !s.has(x) : Boolean(force);
+        if (on) s.add(x); else s.delete(x);
+        return on;
+      },
+      contains: (x) => s.has(x),
+    };
+  };
+  const makeEl = (id = "") => {
+    const listenId = id;
+    const attrs = new Map();
+    const el = {
+      id: id.startsWith("#") ? id.slice(1) : id,
+      tagName: "DIV", hidden: false, open: false, disabled: false, value: "", checked: false,
+      textContent: "", innerHTML: "", title: "", href: "", dataset: {}, classList: makeClassList(),
+      style: { setProperty() {}, removeProperty() {}, getPropertyValue: () => "" },
+      children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 800, clientHeight: 600, offsetWidth: 260,
+      selectedOptions: [], selectionStart: 0, selectionEnd: 0,
+      addEventListener(ev, fn) {
+        const k = `${listenId}:${ev}`;
+        if (!elListeners.has(k)) elListeners.set(k, []);
+        elListeners.get(k).push(fn);
+      },
+      removeEventListener() {},
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      append() {}, appendChild() {}, after() {}, insertAdjacentHTML() {}, remove() {},
+      focus() { ctx.document.activeElement = el; }, blur() {}, select() {}, click() {}, scrollTo() {}, scrollIntoView() {},
+      setSelectionRange(s, e) { el.selectionStart = s; el.selectionEnd = e; },
+      getBoundingClientRect: () => ({ top: 0, left: 0, right: 100, bottom: 30, width: 100, height: 30 }),
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      closest: () => null,
+      showModal() { el.open = true; },
+      close() { el.open = false; },
+    };
+    el.parentElement = el;
+    el.parentNode = el;
+    return el;
+  };
+  const getEl = (s) => {
+    if (!els.has(s)) els.set(s, makeEl(s));
+    return els.get(s);
+  };
+  for (const id of [
+    "#app", "#login", "#v-collie", "#v-panel", "#v-devices", "#v-ext", "#detail", "#panel-body",
+    "#settings-form", "#settings-actions", "#settings-dirty-hint", "#settings-save-btn",
+    "#github-pat-sec", "#gh-pat-input", "#workflow-sec", "#composer-proj-wrap", "#composer-proj-btn",
+    "#composer-proj-ico", "#composer-proj-kind", "#composer-proj-label", "#composer-proj-badge",
+    "#composer-proj-clear", "#super-input", "#toasts",
+  ]) {
+    getEl(id);
+  }
+  const sf = getEl("#settings-form");
+  for (const k of [
+    "router_machine", "router_kind", "router_model", "router_effort", "router_args",
+    "worker_machine", "worker_kind", "worker_model", "worker_effort", "worker_cwd",
+    "rotate_pct", "dream_at", "notify_lark", "notify_level", "notify_webhook",
+    "workflow_mode", ...wfKeys.map((k2) => "wf_" + k2),
+  ]) {
+    sf[k] = makeEl(`sf_${k}`);
+    if (k.endsWith("_kind")) sf[k].value = "codex";
+    if (k.endsWith("_model")) sf[k].value = "gpt-5.4";
+    if (k.endsWith("_effort")) sf[k].value = "medium";
+    if (k === "worker_machine") sf[k].value = "wlc";
+    if (k === "rotate_pct") sf[k].value = "60";
+    if (k === "dream_at") sf[k].value = "04:00";
+    if (k === "notify_level") sf[k].value = "normal";
+    if (k === "worker_cwd") sf[k].value = "~";
+    if (k === "workflow_mode") sf[k].value = "fast";
+    if (k.startsWith("wf_")) sf[k].value = "fast";
+  }
+  const wfSec = getEl("#workflow-sec");
+  const wfModeBtns = ["fast", "rigorous", "custom"].map((mode) => {
+    const b = makeEl(`wf-mode-${mode}`);
+    b.dataset.wfMode = mode;
+    if (mode === "fast") b.classList.add("on");
+    b.setAttribute("aria-pressed", mode === "fast" ? "true" : "false");
+    return b;
+  });
+  const wfRows = new Map();
+  for (const key of wfKeys) {
+    const row = makeEl(`wf-row-${key}`);
+    const fastBtn = makeEl(`wf-step-${key}-fast`);
+    fastBtn.dataset.wfStep = key; fastBtn.dataset.wfVal = "fast";
+    fastBtn.classList.add("on"); fastBtn.setAttribute("aria-pressed", "true");
+    const rigBtn = makeEl(`wf-step-${key}-rigorous`);
+    rigBtn.dataset.wfStep = key; rigBtn.dataset.wfVal = "rigorous";
+    rigBtn.setAttribute("aria-pressed", "false");
+    const fastDesc = makeEl(`wf-desc-fast-${key}`);
+    fastDesc.classList.add("is-active");
+    const rigDesc = makeEl(`wf-desc-rig-${key}`);
+    row.querySelector = (s) => s === ".wf-opt-fast" ? fastDesc : s === ".wf-opt-rig" ? rigDesc : null;
+    row.querySelectorAll = (s) => s === `[data-wf-step="${key}"]` ? [fastBtn, rigBtn] : [];
+    wfRows.set(key, { row, fastBtn, rigBtn, fastDesc, rigDesc });
+  }
+  wfSec.querySelector = (s) => {
+    const m = s.match(/^\[data-wf-row="([^"]+)"\]$/);
+    return m ? (wfRows.get(m[1])?.row || null) : null;
+  };
+  wfSec.querySelectorAll = (s) => s === "[data-wf-mode]" ? wfModeBtns : [];
+  sf.querySelector = (s) => s === "#workflow-sec" ? wfSec : null;
+
+  let curSettings = {
+    router_kind: "codex", router_machine: "", router_model: "gpt-5.4", router_effort: "medium",
+    worker_kind: "codex", worker_machine: "wlc", worker_cwd: "~", worker_model: "gpt-5.4", worker_effort: "medium",
+    rotate_pct: 60, dream_at: "04:00", notify_lark: false, notify_level: "normal", notify_webhook: "",
+    roles: [],
+  };
+  const jsonRes = (status, data) => ({
+    ok: status >= 200 && status < 300, status,
+    headers: { get: () => "application/json" },
+    async json() { return data; },
+    async text() { return JSON.stringify(data); },
+  });
+  const loc = {
+    href: "https://127.0.0.1/#/settings", origin: "https://127.0.0.1",
+    pathname: "/", search: "", hash: "#/settings", hostname: "127.0.0.1", protocol: "https:",
+    replace(h) { this.hash = h; }, reload() {},
+  };
+  const ctx = {
+    console,
+    setTimeout: (fn, ms) => {
+      if (ms >= 1000) { const t = globalThis.setTimeout(fn, ms); t.unref?.(); return t; }
+      return ms > 0 ? globalThis.setTimeout(fn, Math.min(ms, 5)) : (Promise.resolve().then(fn), 1);
+    },
+    clearTimeout: (id) => globalThis.clearTimeout(id),
+    setInterval: () => 1, clearInterval() {},
+    requestAnimationFrame: (fn) => { fn(); return 1; }, cancelAnimationFrame() {},
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController,
+    crypto: globalThis.crypto, CSS: { escape: (s) => s },
+    innerWidth: 1440, innerHeight: 900, isSecureContext: true,
+    navigator: { platform: "Win32", clipboard: { writeText: async () => {} } },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    location: loc,
+    history: { state: { collieIdx: 0 }, replaceState(st, _, h) { if (h) loc.hash = h.startsWith("#") ? h : loc.hash; } },
+    matchMedia: (q) => ({ matches: q.includes("min-width: 1200"), addEventListener() {} }),
+    MutationObserver: class { observe() {} },
+    EventSource: class {
+      static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
+      constructor() { this.readyState = 1; }
+      addEventListener() {} close() { this.readyState = 2; }
+    },
+    Event: class { constructor(t) { this.type = t; } },
+    CustomEvent: class { constructor(t, o) { this.type = t; this.detail = o?.detail; } },
+    dispatchEvent() {},
+    addEventListener() {},
+    removeEventListener() {},
+    document: {
+      hidden: false, title: "Collie", documentElement: getEl("html"), body: getEl("body"), activeElement: null,
+      hasFocus: () => true,
+      getElementById: (id) => getEl("#" + id),
+      querySelector: (s) => els.get(s) || getEl(s),
+      querySelectorAll: () => [],
+      createElement: (t) => { const e = makeEl(t); e.tagName = t.toUpperCase(); return e; },
+      createDocumentFragment: () => makeEl("frag"),
+      addEventListener(ev, fn) {
+        if (!docListeners.has(ev)) docListeners.set(ev, []);
+        docListeners.get(ev).push(fn);
+      },
+      removeEventListener() {},
+      dispatchEvent() {},
+    },
+    fetch: async (url, init = {}) => {
+      const s = String(url);
+      const method = String(init.method || "GET").toUpperCase();
+      const body = init.body && typeof init.body === "string" ? JSON.parse(init.body) : null;
+      if (s.includes("/api/super/settings")) {
+        if (method === "POST" || method === "PUT") {
+          savedBodies.push(body);
+          curSettings = { ...curSettings, ...body.settings };
+          return jsonRes(200, { settings: curSettings, policies: [], restarted: false });
+        }
+        return jsonRes(200, { settings: curSettings, policies: [], router_dir: "/home/ubuntu/.collie" });
+      }
+      if (s.includes("/api/github/status")) {
+        return jsonRes(200, { configured: true, masked: "****abcd", login: "tdcle", ok: true, error_code: "" });
+      }
+      if (s.includes("/api/models?")) return jsonRes(200, { default: "gpt-5.4", default_effort: "medium", models: [{ id: "gpt-5.4", label: "GPT-5.4", efforts: ["medium"] }] });
+      if (s.includes("/api/super/lark")) return jsonRes(200, { ready: false });
+      if (s.includes("/api/super")) return jsonRes(200, { router: { alive: true, status: "idle", kind: "codex" }, entries: [], workers: [], pending: [] });
+      if (s.includes("/api/external")) return jsonRes(200, { sessions: [] });
+      if (s.includes("/api/history")) return jsonRes(200, { sessions: [] });
+      if (s.includes("/api/quotas")) return jsonRes(200, { machines: [] });
+      return jsonRes(200, { ok: true, machines: [{ id: "", name: "Hub", local: true, online: true, os: "linux", agents: ["codex"] }], projects: [], agents: [], shells: [], hubs: [], session_meta: {} });
+    },
+  };
+  ctx.window = ctx; ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+  vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+  vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+  vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+  vm.runInContext(withFixture(appJS, "route, settingsHTML, bindSettings, settingsFormSnapshot, syncSettingsDirty, setComposerProject, GH_ICO, LINK_ICONS"), ctx, { filename: "web/app.js" });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const emitPanel = async (ev, payload) => {
+    if (payload?.target && typeof payload.target.closest !== "function") payload.target.closest = () => null;
+    for (const fn of (elListeners.get(`#panel-body:${ev}`) || [])) await fn(payload);
+  };
+  const clickMode = (mode) => emitPanel("click", {
+    target: { closest: (s) => s === "[data-wf-mode]" ? { dataset: { wfMode: mode } } : null },
+  });
+  const clickStep = (key, val) => emitPanel("click", {
+    target: { closest: (s) => s === "[data-wf-step]" ? { dataset: { wfStep: key, wfVal: val } } : null },
+  });
+
+  // 1) Initial #/settings render defaults safely to fast mode when workflow is absent
+  const renderedSettings = getEl("#panel-body").innerHTML;
+  const wfIdx = renderedSettings.indexOf('id="workflow-sec"');
+  assert(wfIdx > renderedSettings.indexOf('id="settings-form"') && wfIdx < renderedSettings.indexOf("</form>"),
+    "#workflow-sec must sit inside #settings-form");
+  for (const title of wfTitles) {
+    assert(renderedSettings.includes(title), `Workflow card missing step label: ${title}`);
+  }
+  assert.equal(getEl("#settings-actions").classList.contains("is-dirty"), false, "Initial settings must be clean");
+  assert.equal(wfModeBtns.find((b) => b.dataset.wfMode === "fast").classList.contains("on"), true);
+
+  // 2) Top mode buttons & 5-step linkage
+  await clickMode("rigorous");
+  for (const k of wfKeys) assert.equal(sf["wf_" + k].value, "rigorous", `rigorous preset must set ${k}=rigorous`);
+  assert.equal(wfModeBtns.find((b) => b.dataset.wfMode === "rigorous").classList.contains("on"), true);
+  assert.equal(getEl("#settings-actions").classList.contains("is-dirty"), true, "Switching to rigorous must mark dirty");
+
+  await clickMode("fast");
+  for (const k of wfKeys) assert.equal(sf["wf_" + k].value, "fast", `fast preset must set ${k}=fast`);
+  assert.equal(wfModeBtns.find((b) => b.dataset.wfMode === "fast").classList.contains("on"), true);
+  assert.equal(getEl("#settings-actions").classList.contains("is-dirty"), false, "Reverting to fast must clear dirty");
+
+  await clickMode("custom");
+  assert.equal(wfModeBtns.find((b) => b.dataset.wfMode === "custom").classList.contains("on"), true, "custom click must highlight 自定义");
+  for (const k of wfKeys) assert.equal(sf["wf_" + k].value, "fast", "custom click must keep step values unchanged");
+  assert.equal(getEl("#settings-actions").classList.contains("is-dirty"), false, "custom click without step edits must not dirty");
+
+  await clickStep("plan_first", "rigorous");
+  await clickStep("chrome_qa", "rigorous");
+  assert.equal(sf.workflow_mode.value, "custom");
+  assert.equal(wfModeBtns.find((b) => b.dataset.wfMode === "custom").classList.contains("on"), true);
+  assert.equal(getEl("#settings-actions").classList.contains("is-dirty"), true);
+
+  await emitPanel("submit", { target: sf, preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(savedBodies.length, 1);
+  assert.equal(savedBodies[0].restart, false, "Saving workflow settings must not trigger restart");
+  assert.deepEqual(savedBodies[0].settings.workflow, {
+    mode: "custom",
+    steps: {
+      plan_first: "rigorous",
+      split_roles: "fast",
+      full_test: "fast",
+      release_smoke: "fast",
+      chrome_qa: "rigorous",
+    },
+  });
+  assert.equal(getEl("#settings-actions").classList.contains("is-dirty"), false, "Successful save must clear dirty");
+
+  await clickStep("split_roles", "rigorous");
+  await clickStep("full_test", "rigorous");
+  await clickStep("release_smoke", "rigorous");
+  assert.equal(wfModeBtns.find((b) => b.dataset.wfMode === "rigorous").classList.contains("on"), true, "All 5 rigorous must auto-highlight 严谨");
+  for (const k of wfKeys) await clickStep(k, "fast");
+  assert.equal(wfModeBtns.find((b) => b.dataset.wfMode === "fast").classList.contains("on"), true, "All 5 fast must auto-highlight 快速");
+
+  // 3) Octocat SVG & CSS assertions
+  const ghIco = ctx.fixture.GH_ICO;
+  for (const attr of ['class="ico-github"', 'viewBox="0 0 24 24"', 'fill="currentColor"', 'stroke="none"']) {
+    assert(ghIco.includes(attr), `GH_ICO missing ${attr}`);
+  }
+  assert.equal(ctx.fixture.LINK_ICONS.github, ghIco, "LINK_ICONS.github must reuse GH_ICO");
+  assert(renderedSettings.includes('class="ico-github"'), "Settings GitHub PAT card must render Octocat icon");
+  ctx.fixture.setComposerProject({ type: "github_repo", github_repo: "Tdcle/collie" });
+  assert(getEl("#composer-proj-ico").innerHTML.includes('class="ico-github"'), "Composer capsule must render Octocat in github_repo mode");
+
+  const js03d = fs.readFileSync("web/js/03d-timers-hooks.js", "utf8");
+  const js03f = fs.readFileSync("web/js/03f-project-github.js", "utf8");
+  const js04 = fs.readFileSync("web/js/04-sessions-quota-devices.js", "utf8");
+  const js06 = fs.readFileSync("web/js/06-input-launcher-boot.js", "utf8");
+  assert(js03d.includes('<span class="hook-ep-ico">${GH_ICO}</span>'), "Hooks GitHub card must use GH_ICO");
+  assert(js03f.includes('gh-repo-pill mono" title="已绑定仓库">${GH_ICO}'), "Project repo pill must use GH_ICO");
+  assert(js04.includes('proj-repo-btn" data-proj-repo="${esc(p.id)}"') && js04.includes("${GH_ICO}</button>"), "Sidebar repo button must use GH_ICO");
+  assert(js06.includes('key: "project-repo/" + p.id, ico: GH_ICO'), "CmdK project-repo entry must use GH_ICO");
+
+  const css00 = fs.readFileSync("web/css/00-tokens-layout.css", "utf8");
+  assert(css00.includes("svg.ico-github") && css00.includes("fill: currentColor !important;") && css00.includes("stroke: none !important;"),
+    "00-tokens-layout.css must override fill/stroke for svg.ico-github");
+  const css03 = fs.readFileSync("web/css/03-devices-pickers-memory.css", "utf8");
+  assert(css03.includes(".set-workflow-sec") && css03.includes(".wf-row"), "03-devices-pickers-memory.css must style workflow mode card");
+  assert(!/drawer|side-sheet/i.test(css03), "03-devices-pickers-memory.css must not introduce drawer/side-sheet");
+}
+
 await runGithubPatAndProjectRepoTests();
 await runDualStateStreamingAndRecoveryTests();
 await runComposerProjectCapsuleTests();
+await runWorkflowAndOctocatTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery + composer-project-capsule).");
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery + composer-project-capsule + workflow-mode-octocat).");

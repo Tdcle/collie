@@ -653,8 +653,30 @@ svg.mem-flow-svg text {
 #settings-form.settings { display: contents; }
 .set-dispatch-sec { order: 1; }
 #role-profiles-sec { order: 2; }
-.set-policy-sec { order: 3; }
-.set-actions { order: 4; }
+.set-workflow-sec { order: 3; }
+.set-policy-sec { order: 4; }
+.set-actions { order: 5; }
+
+/* Workflow Mode Card */
+.wf-head { flex-wrap: wrap; gap: 8px 10px; }
+.wf-mode-seg { margin-left: auto; }
+.wf-mode-seg button[data-wf-mode="rigorous"].on,
+.wf-step-seg button[data-wf-val="rigorous"].on {
+  color: var(--signal); font-weight: 600;
+}
+.wf-list { display: grid; gap: 0; min-width: 0; }
+.wf-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 8px 0; border-top: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  min-width: 0;
+}
+.wf-list > .wf-row:first-child { border-top: 0; padding-top: 2px; }
+.wf-list > .wf-row:last-child { padding-bottom: 2px; }
+.wf-row-k { flex: 1 1 auto; min-width: 0; display: grid; gap: 2px; }
+.wf-row-title { font-size: 13px; font-weight: 500; color: var(--fg); line-height: 1.3; }
+.wf-row-desc { font-size: 11.5px; color: var(--fg-3); line-height: 1.35; overflow-wrap: anywhere; }
+.wf-row-desc .is-active { color: var(--fg-2); font-weight: 500; }
+.wf-step-seg { flex: none; }
 
 .set-sec {
   margin: 0; padding: 14px 16px; display: grid; gap: 12px;
@@ -894,6 +916,9 @@ svg.mem-flow-svg text {
   #v-panel[data-panel-view="settings"] .set-test-btn { height: 38px; }
   #v-panel[data-panel-view="settings"] .seg { height: 32px; }
   #v-panel[data-panel-view="settings"] .seg button { height: 26px; padding: 0 9px; font-size: 12.5px; }
+  .wf-mode-seg { max-width: 100%; }
+  .wf-row { gap: 8px; }
+  .wf-step-seg button { padding: 0 8px; font-size: 12px; }
 }
 @media (max-width: 680px) {
   .set-grid-4, .set-grid-4.cols-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -909,4 +934,9 @@ svg.mem-flow-svg text {
 }
 @media (max-width: 440px) {
   .set-grid-4, .set-grid-4.cols-3 { grid-template-columns: minmax(0, 1fr); }
+  .wf-head { gap: 8px; }
+  .wf-mode-seg { margin-left: 0; width: 100%; display: flex; }
+  .wf-mode-seg button { flex: 1 1 0; }
+  .wf-row-title { font-size: 12.5px; }
+  .wf-row-desc { font-size: 11px; }
 }

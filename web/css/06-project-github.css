@@ -1,8 +1,8 @@
 /* GitHub PAT card & Project Repository page (#/project/<id>) — Alpine Slate */
 
 /* Settings grid order: keep GitHub PAT as an independent instant-save card before sticky .set-actions */
-#github-pat-sec { order: 4; }
-.set-actions { order: 5; }
+#github-pat-sec { order: 5; }
+.set-actions { order: 6; }
 
 .gh-pat-sec { gap: 10px; transition: border-color .18s, box-shadow .18s; }
 .gh-pat-sec.is-focus {
@@ -160,9 +160,13 @@
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-left: auto; min-width: 0;
 }
 .gh-repo-pill {
+  display: inline-flex; align-items: center; gap: 5px;
   font-size: 11.5px; color: var(--fg-2); padding: 3px 8px; border-radius: 999px;
   border: 1px solid var(--line); background: var(--bg-2); white-space: nowrap;
 }
+.gh-repo-pill svg.ico-github { width: 14px; height: 14px; }
+.set-h-ico svg.ico-github { width: 15px; height: 15px; }
+.proj-repo-btn svg.ico-github { width: 14.5px; height: 14.5px; }
 
 .gh-empty-state {
   display: grid; gap: 10px; padding: 18px 14px; border-radius: 10px;

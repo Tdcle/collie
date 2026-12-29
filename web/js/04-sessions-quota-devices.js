@@ -534,7 +534,7 @@
               </span>
               ${collapsedDot}
               <span class="proj-acts">
-                <button type="button" class="proj-act proj-repo-btn" data-proj-repo="${esc(p.id)}" title="仓库（分支与 PR/Issue）" aria-label="打开 ${esc(p.name)} 仓库">${BRANCH_ICO}</button>
+                <button type="button" class="proj-act proj-repo-btn" data-proj-repo="${esc(p.id)}" title="仓库（分支与 PR/Issue）" aria-label="打开 ${esc(p.name)} 仓库">${GH_ICO}</button>
                 <button type="button" class="proj-act" data-pmenu="${esc(p.id)}" title="项目管理">${MORE_ICO}</button>
               </span>
             </div>
