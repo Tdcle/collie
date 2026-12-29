@@ -1576,8 +1576,10 @@
     if (isExtActive() && extCur && !extCur.startsWith("h:")) markExtSeen(ext.find((x) => x.id === extCur));
   });
 
+  const hasAndroidNotify = () => typeof window.CollieAndroid?.notify === "function";
+
   async function allowNotifications() {
-    if (localHost?.notify) return true;
+    if (localHost?.notify || hasAndroidNotify()) return true;
     if (!window.Notification) return false;
     return Notification.permission === "granted" ||
       (Notification.permission === "default" && await Notification.requestPermission() === "granted");
@@ -1591,6 +1593,12 @@
         body: JSON.stringify({ title, body, hash, tag }),
       });
       if (!res.ok) throw new Error("Windows 桌面通知发送失败");
+      return;
+    }
+    if (hasAndroidNotify()) {
+      if (window.CollieAndroid.notify(String(title || ""), String(body || ""), String(hash || "#/collie"), String(tag || "")) === false) {
+        throw new Error("Android 通知未开启，请在系统设置允许通知");
+      }
       return;
     }
     if (window.Notification?.permission !== "granted") throw new Error("浏览器没有允许通知");

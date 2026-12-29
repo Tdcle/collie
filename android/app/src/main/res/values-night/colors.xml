@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="collie_bg">#0D1016</color>
+    <color name="collie_bg_2">#12161F</color>
+    <color name="collie_surface">#151A24</color>
+    <color name="collie_line">#212837</color>
+    <color name="collie_line_2">#2E384C</color>
+    <color name="collie_fg">#EDF0F7</color>
+    <color name="collie_fg_2">#9BA6B9</color>
+    <color name="collie_fg_3">#647086</color>
+    <color name="collie_accent">#E9EDF5</color>
+    <color name="collie_on_accent">#0D1016</color>
+    <color name="collie_signal">#6692FF</color>
+    <color name="collie_err">#FB7185</color>
+</resources>

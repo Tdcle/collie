@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Collie</string>
+    <string name="setup_title">连接 Collie Hub</string>
+    <string name="setup_subtitle">输入你的 Hub 访问地址，仅保存在本机。配对一次后 Cookie 自动持久免登。</string>
+    <string name="setup_label">Hub 地址</string>
+    <string name="setup_hint">https://&lt;your-hub-host&gt;</string>
+    <string name="setup_tip">支持 http:// 与 https:// 地址，外链将自动交由系统浏览器打开。</string>
+    <string name="btn_connect">连接控制台</string>
+    <string name="btn_cancel">返回</string>
+    <string name="error_title">无法连接到 Collie Hub</string>
+    <string name="error_ssl_prefix">TLS 证书校验失败</string>
+    <string name="error_network_prefix">网络连接异常</string>
+    <string name="btn_retry">重试连接</string>
+    <string name="btn_change_hub">修改 Hub 地址</string>
+    <string name="shell_menu_cd">Collie 壳菜单</string>
+    <string name="menu_reload">重新加载</string>
+    <string name="menu_change_hub">切换 Hub 地址</string>
+    <string name="menu_open_browser">在系统浏览器中打开</string>
+    <string name="menu_notifications">通知权限设置</string>
+    <string name="exit_confirm_toast">再按一次返回退出 Collie</string>
+    <string name="file_picker_title">选择图片或文件</string>
+    <string name="file_picker_unavailable">未找到可用的文件或相册应用</string>
+    <string name="notif_channel_name">Collie 提醒</string>
+    <string name="notif_channel_desc">App 挂在后台时提示新回复、待确认和执行异常</string>
+    <string name="shortcut_change_hub">切换 Hub 地址</string>
+    <string name="err_hub_empty">请输入 Hub 地址</string>
+    <string name="err_hub_scheme">地址必须以 http:// 或 https:// 开头</string>
+    <string name="err_hub_invalid">地址格式无效，例如 https://&lt;your-hub-host&gt;</string>
+    <string name="download_started">已开始下载：%1$s</string>
+    <string name="open_external_failed">无法打开外部链接</string>
+</resources>

@@ -7433,7 +7433,7 @@ async function runCompactLauncherDirPickerAndSettingsWorkbenchTests() {
   assert.match(cssAll, /\.set-actions\s*\{[^}]*position:\s*sticky;\s*bottom:\s*0/, ".set-actions must be sticky bottom bar");
 
   // 20c. Runtime test harness for launcher, native pick-dir, secondary dialog, and settings workbench
-  async function createHarness({ hostname = "127.0.0.1", canPickDir = true, machineId = "wlc", pickResult = { path: "D:\\Work\\Alpha", cancelled: false }, pickFail = false, hash = "#/collie", desktop = false } = {}) {
+  async function createHarness({ hostname = "127.0.0.1", canPickDir = true, machineId = "wlc", pickResult = { path: "D:\\Work\\Alpha", cancelled: false }, pickFail = false, hash = "#/collie", desktop = false, androidNotify = null } = {}) {
     const elListeners = new Map();
     const docListeners = new Map();
     const ls = new Map();
@@ -7635,6 +7635,7 @@ async function runCompactLauncherDirPickerAndSettingsWorkbenchTests() {
     };
     const sf = getEl("#settings-form");
     if (desktop) ctx.collieDesktopToken = "desk";
+    if (androidNotify) ctx.CollieAndroid = { notify: androidNotify };
     for (const k of ["router_machine", "router_kind", "router_model", "router_effort", "router_args", "worker_machine", "worker_kind", "worker_model", "worker_effort", "worker_cwd", "rotate_pct", "dream_at", "notify_lark", "notify_level", "notify_webhook"]) {
       sf[k] = makeEl(`sf_${k}`);
       if (k.endsWith("_kind")) sf[k].value = "codex";
@@ -7648,7 +7649,7 @@ async function runCompactLauncherDirPickerAndSettingsWorkbenchTests() {
     vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
     vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
     vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
-    vm.runInContext(withFixture(appJS, "openLauncher, probeLocalHost, canPickLocalDir, settingsHTML, prefsHTML, bindSettings, syncSettingsDirty, openPanel"), ctx, { filename: "web/app.js" });
+    vm.runInContext(withFixture(appJS, "openLauncher, probeLocalHost, canPickLocalDir, settingsHTML, prefsHTML, bindSettings, syncSettingsDirty, openPanel, deliverNotification"), ctx, { filename: "web/app.js" });
     await new Promise((r) => setTimeout(r, 60));
     return { ctx, getEl, makeEl, elListeners, calls, setPickResult: (r) => { pickResult = r; }, setPickFail: (f) => { pickFail = f; } };
   }
@@ -7733,6 +7734,51 @@ async function runCompactLauncherDirPickerAndSettingsWorkbenchTests() {
     assert.equal(calls.notify.length, 0);
     shown[0].onclick();
     assert.equal(ctx.location.hash, "#/collie");
+  }
+  {
+    const androidCalls = [];
+    let nextResult = true;
+    const { ctx, calls, elListeners } = await createHarness({
+      hostname: "hub.example.com",
+      androidNotify: (...args) => { androidCalls.push(args); return nextResult; },
+    });
+    ctx.Notification = undefined;
+    const prefsHtml = ctx.fixture.prefsHTML();
+    assert.match(prefsHtml, /已接入 Android 原生通知/);
+    assert.match(prefsHtml, /aria-checked="true"[^>]*data-pref="notify"/);
+    calls.stream.emit("super", { entries: [{ id: "e1", role: "collie", text: "基线" }] });
+    ctx.document.hidden = true;
+    calls.stream.emit("super", { entries: [{ id: "e1", role: "collie", text: "基线" }, { id: "e2", role: "collie", text: "Android 后台回复" }] });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(calls.notify.length, 0);
+    assert.equal(androidCalls.length, 1);
+    assert.deepEqual(androidCalls[0], ["Collie 新回复", "Android 后台回复", "#/collie", "collie-reply"]);
+    const notifySwitch = {
+      classList: { contains: c => c === "switch" },
+      dataset: { pref: "notify" },
+      getAttribute: k => k === "aria-checked" ? "false" : null,
+      closest: s => s.includes("button.switch[data-pref]") ? notifySwitch : null,
+    };
+    for (const click of elListeners.get("#panel-body:click")) await click({ target: notifySwitch });
+    assert.equal(ctx.localStorage.getItem("collie.notify"), "true");
+    nextResult = false;
+    await assert.rejects(
+      () => ctx.fixture.deliverNotification("Collie 提醒", "内容", "#/collie", "tag-1"),
+      /Android 通知未开启/,
+    );
+  }
+  {
+    const androidCalls = [];
+    const { ctx, calls } = await createHarness({
+      desktop: true,
+      androidNotify: (...args) => { androidCalls.push(args); return true; },
+    });
+    calls.stream.emit("super", { entries: [{ id: "e1", role: "collie", text: "基线" }] });
+    ctx.document.hidden = true;
+    calls.stream.emit("super", { entries: [{ id: "e1", role: "collie", text: "基线" }, { id: "e2", role: "collie", text: "桌面优先" }] });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(calls.notify.length, 1);
+    assert.equal(androidCalls.length, 0);
   }
 
   // Case 1: Native picker enabled on loopback + matching machine ("wlc") + default name "新项目" rules

@@ -1143,11 +1143,12 @@
     const sw = (key, on) => `<button type="button" class="switch" role="switch" aria-checked="${on}" data-pref="${key}"></button>`;
     const row = (title, sub, ctl, cls = "") => `<div class="pref${cls ? " " + cls : ""}"><div class="pl"><span class="pref-title">${title}</span>${sub ? `<small>${sub}</small>` : ""}</div>${ctl}</div>`;
     const perm = localHost?.notify ? "已接入 Windows 桌面原生通知"
+      : hasAndroidNotify() ? "已接入 Android 原生通知"
       : !window.Notification ? "浏览器不支持通知"
       : Notification.permission === "denied" ? "浏览器已拒绝，请在站点设置开启"
       : Notification.permission === "default" ? "开启时请求浏览器通知权限"
       : "窗口在后台时提醒新回复、待确认、完成和失败";
-    const notifyEnabled = prefs.notify() && (localHost?.notify || window.Notification?.permission === "granted");
+    const notifyEnabled = prefs.notify() && (localHost?.notify || hasAndroidNotify() || window.Notification?.permission === "granted");
     const mac = /Mac|iPhone|iPad/.test(navigator.platform);
     const ico = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>';
     return `<div class="settings prefs">

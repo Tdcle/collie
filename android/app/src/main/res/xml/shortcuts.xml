@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutId="change_hub"
+        android:shortcutShortLabel="@string/shortcut_change_hub">
+        <intent
+            android:action="io.collie.android.action.CHANGE_HUB"
+            android:targetClass="io.collie.android.MainActivity"
+            android:targetPackage="io.collie.android" />
+    </shortcut>
+</shortcuts>
