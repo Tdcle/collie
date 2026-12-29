@@ -7658,7 +7658,10 @@ async function runCompactLauncherDirPickerAndSettingsWorkbenchTests() {
     const { ctx, calls, elListeners } = await createHarness({ desktop: true });
     const { stream, notify } = calls;
     ctx.Notification = class { static permission = "denied"; };
-    assert.match(ctx.fixture.prefsHTML(), /已接入 Windows 桌面原生通知.*测试通知/);
+    const prefsHtml = ctx.fixture.prefsHTML();
+    assert.match(prefsHtml, /已接入 Windows 桌面原生通知/);
+    assert.match(prefsHtml, /data-pref="notify"/);
+    assert.doesNotMatch(prefsHtml, /data-test-notification|测试通知/);
     const entries = [];
     const push = (entry) => {
       entries.push({ id: "e" + (entries.length + 1), role: "collie", ...entry });
@@ -7697,12 +7700,22 @@ async function runCompactLauncherDirPickerAndSettingsWorkbenchTests() {
     assert.equal(notify.length, 6);
     ctx.localStorage.setItem("collie.notify", "false");
     push({ text: "静音" });
-    ctx.document.hidden = false;
+    assert.equal(notify.length, 6);
     const button = { closest: s => s === "[data-test-notification]" ? button : null };
     for (const click of elListeners.get("#panel-body:click")) await click({ target: button });
+    assert.equal(notify.length, 6);
+    const notifySwitch = {
+      classList: { contains: c => c === "switch" },
+      dataset: { pref: "notify" },
+      getAttribute: k => k === "aria-checked" ? "false" : null,
+      closest: s => s.includes("button.switch[data-pref]") ? notifySwitch : null,
+    };
+    for (const click of elListeners.get("#panel-body:click")) await click({ target: notifySwitch });
+    assert.equal(ctx.localStorage.getItem("collie.notify"), "true");
+    assert.match(ctx.fixture.prefsHTML(), /aria-checked="true"[^>]*data-pref="notify"/);
+    push({ text: "恢复提醒" });
     assert.equal(notify.length, 7);
-    assert.equal(notify[6].tag, "collie-test");
-    assert.equal(button.disabled, false);
+    assert.equal(notify[6].body, "恢复提醒");
   }
   {
     const { ctx, calls } = await createHarness();

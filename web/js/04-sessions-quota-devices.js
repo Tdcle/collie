@@ -1145,7 +1145,7 @@
     const perm = localHost?.notify ? "已接入 Windows 桌面原生通知"
       : !window.Notification ? "浏览器不支持通知"
       : Notification.permission === "denied" ? "浏览器已拒绝，请在站点设置开启"
-      : Notification.permission === "default" ? "开启或测试时请求浏览器通知权限"
+      : Notification.permission === "default" ? "开启时请求浏览器通知权限"
       : "窗口在后台时提醒新回复、待确认、完成和失败";
     const notifyEnabled = prefs.notify() && (localHost?.notify || window.Notification?.permission === "granted");
     const mac = /Mac|iPhone|iPad/.test(navigator.platform);
@@ -1175,7 +1175,7 @@
         <div class="pref-group">
           <div class="pref-group-hd">桌面通知</div>
           <div class="pref-list">
-            ${row("浏览器/桌面通知提醒", esc(perm), `<button type="button" class="btn small set-test-btn" data-test-notification>测试通知</button>${sw("notify", notifyEnabled)}`, "is-switch")}
+            ${row("浏览器/桌面通知提醒", esc(perm), sw("notify", notifyEnabled), "is-switch")}
           </div>
         </div>
       </section>
