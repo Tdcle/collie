@@ -897,7 +897,174 @@
     const label = STATUS_LABEL[st] || st;
     const kind = KIND_LABEL[w.kind] || w.kind || "";
     const where = "@" + machineName(w.machine || "");
-    return [w.name, where, kind, label, w.task || ""].filter(Boolean).join(" · ");
+    return [w.name, where, kind, label].filter(Boolean).join(" · ");
+  }
+  let crewHoverName = "";
+  let crewHoverAnchor = null;
+  let crewHoverShowTimer = 0;
+  let crewHoverHideTimer = 0;
+  let crewHoverTick = 0;
+  const crewHoverDisabled = () => Boolean(typeof matchMedia === "function" && matchMedia("(hover: none), (pointer: coarse)")?.matches);
+  function workerStartMs(w) {
+    const n = Number(w?.started_at);
+    if (Number.isFinite(n) && n > 0) return n;
+    const parsed = Date.parse(w?.created_at || "");
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  }
+  function formatWorkerElapsed(startMs, now = Date.now()) {
+    const start = Number(startMs);
+    if (!Number.isFinite(start) || start <= 0) return "";
+    const sec = Math.max(0, Math.floor((now - start) / 1000));
+    if (sec < 60) return `已运行 ${sec}s`;
+    if (sec < 3600) return `已运行 ${Math.floor(sec / 60)}m ${sec % 60}s`;
+    return `已运行 ${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m ${sec % 60}s`;
+  }
+  function workerModelLine(w) {
+    const kind = KIND_LABEL[w?.kind] || w?.kind || "";
+    const agent = (state.agents || []).find((a) => (w?.pane_id && a.pane_id === w.pane_id) || (w?.name && a.name === w.name && (a.machine || "") === (w?.machine || "")));
+    const rawModel = String(w?.actual_model || w?.run?.[0] || agent?.run?.[0] || w?.model || "").trim();
+    const rawEffort = String(w?.actual_effort || w?.run?.[1] || agent?.run?.[1] || w?.effort || "").trim();
+    const cleanId = rawModel.replace(/^models\//i, "");
+    const mKey = engineKey(w?.kind) + "@" + (w?.machine || "");
+    const cached = modelInfo[mKey]?.resolved;
+    const modelLabel = cleanId && cached?.models?.find((m) => m.id === rawModel || m.id === cleanId)?.label || cleanId;
+    const hasEffortInName = Boolean(rawEffort && modelLabel && new RegExp(`\\(${rawEffort.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\)$`, "i").test(modelLabel));
+    const modelText = modelLabel
+      ? `${modelLabel}${rawEffort && !hasEffortInName ? " " + rawEffort : ""}`
+      : (rawEffort ? `默认模型 ${rawEffort}` : "默认模型");
+    return [kind, modelText].filter(Boolean).join(" · ");
+  }
+  function workerRoleLabel(w) {
+    const role = String(w?.role || "").trim();
+    if (!role) return "";
+    const roles = Array.isArray(sup?.roles) ? sup.roles : [];
+    const hit = roles.find((r) => r && (r.id === role || r.name === role));
+    if (!hit) return "@" + role;
+    const name = hit.name || role;
+    return hit.label && hit.label !== name ? `@${name} · ${hit.label}` : "@" + name;
+  }
+  function workerWorkspaceSummary(w) {
+    const dir = String(w?.worktree_repo || w?.cwd || "").trim();
+    const proj = dir ? projectOfSession(w?.kind, w?.machine || "", w?.session || "", dir, "w:" + (w?.name || "")) : null;
+    const mach = (state.machines || []).find((m) => (m.id || "") === (w?.machine || ""));
+    const path = dir ? tilde(dir, mach?.home || "") : "";
+    return { project: proj?.name || "", path, branch: String(w?.worktree_branch || "").trim() };
+  }
+  function workerTaskExcerpt(w) {
+    const raw = String(w?.task || w?.topic || w?.note || "").replace(/\r\n?/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+    if (!raw) return "";
+    const chars = Array.from(raw);
+    return chars.length > 240 ? chars.slice(0, 240).join("").trimEnd() + "…" : raw;
+  }
+  function renderCrewHoverCard(w) {
+    const card = $("#crew-hover-card");
+    if (!card || !w) return;
+    const st = workerStatus(w);
+    const stLabel = STATUS_LABEL[st] || st;
+    const startMs = workerStartMs(w);
+    const elapsed = formatWorkerElapsed(startMs);
+    const mLabel = machineName(w.machine || "");
+    const modelLine = workerModelLine(w);
+    const roleLabel = workerRoleLabel(w);
+    const ws = workerWorkspaceSummary(w);
+    const excerpt = workerTaskExcerpt(w);
+    const wsHTML = (ws.project || ws.path || ws.branch)
+      ? `<div class="chc-row"><span class="chc-k">工作区</span><span class="chc-v"><span class="chc-ws-main">${ws.project ? `<span class="chc-tag">${esc(ws.project)}</span>` : ""}${ws.branch ? `<span class="chc-tag mono">${esc(ws.branch)}</span>` : ""}${ws.path ? `<span class="chc-path">${esc(ws.path)}</span>` : ""}</span></span></div>`
+      : "";
+    card.innerHTML = `<div class="chc-head">`
+      + `<div class="chc-name">${esc(w.name)}</div>`
+      + `<div class="chc-badges"><span class="chc-status is-${esc(st)}"><span class="dot ${esc(st)}"></span>${esc(stLabel)}</span>`
+      + `${elapsed ? `<span class="chc-elapsed" data-worker-started="${Math.floor(startMs)}">${esc(elapsed)}</span>` : ""}`
+      + `</div></div>`
+      + `<div class="chc-meta">`
+      + `<div class="chc-row"><span class="chc-k">节点</span><span class="chc-v">${esc(mLabel)}</span></div>`
+      + `<div class="chc-row"><span class="chc-k">模型</span><span class="chc-v mono">${esc(modelLine)}</span></div>`
+      + `${roleLabel ? `<div class="chc-row"><span class="chc-k">角色</span><span class="chc-v"><span class="chc-tag">${esc(roleLabel)}</span></span></div>` : ""}`
+      + `${wsHTML}`
+      + `</div>`
+      + `${excerpt ? `<div class="chc-task"><div class="chc-task-label">任务摘要</div><div class="chc-task-text">${esc(excerpt)}</div></div>` : ""}`;
+  }
+  function positionCrewHoverCard(anchor = crewHoverAnchor) {
+    const card = $("#crew-hover-card"), host = $("#v-collie");
+    if (!card || !anchor || !host || card.hidden) return;
+    const hr = host.getBoundingClientRect?.();
+    const br = anchor.getBoundingClientRect?.();
+    if (!hr || !br) return;
+    const hostW = hr.width || innerWidth;
+    const hostH = hr.height || innerHeight;
+    const cardW = card.offsetWidth || Math.min(344, Math.max(0, hostW - 16));
+    const cardH = card.offsetHeight || 180;
+    const rawLeft = br.right - hr.left - cardW;
+    const left = Math.max(8, Math.min(rawLeft, Math.max(8, hostW - cardW - 8)));
+    let top = br.bottom - hr.top + 8;
+    if (top + cardH > hostH - 8 && br.top - hr.top - cardH - 8 >= 8) {
+      top = br.top - hr.top - cardH - 8;
+    }
+    top = Math.max(8, Math.min(top, Math.max(8, hostH - cardH - 8)));
+    if (card.style) {
+      card.style.left = `${Math.round(left)}px`;
+      card.style.top = `${Math.round(top)}px`;
+    }
+  }
+  function syncCrewHoverElapsed() {
+    const card = $("#crew-hover-card");
+    if (!card || card.hidden || document.hidden) return;
+    const el = card.querySelector?.(".chc-elapsed");
+    if (!el) return;
+    const started = Number(el.dataset?.workerStarted || el.getAttribute?.("data-worker-started"));
+    const next = formatWorkerElapsed(started);
+    if (next && el.textContent !== next) el.textContent = next;
+  }
+  function clearCrewHoverTimers() {
+    if (crewHoverShowTimer) { clearTimeout(crewHoverShowTimer); crewHoverShowTimer = 0; }
+    if (crewHoverHideTimer) { clearTimeout(crewHoverHideTimer); crewHoverHideTimer = 0; }
+  }
+  function stopCrewHoverTick() {
+    if (crewHoverTick) { clearInterval(crewHoverTick); crewHoverTick = 0; }
+  }
+  function hideCrewHoverCard({ immediate = false } = {}) {
+    if (crewHoverShowTimer) { clearTimeout(crewHoverShowTimer); crewHoverShowTimer = 0; }
+    const doHide = () => {
+      crewHoverHideTimer = 0;
+      stopCrewHoverTick();
+      const card = $("#crew-hover-card");
+      if (card) card.hidden = true;
+      crewHoverAnchor?.removeAttribute?.("aria-describedby");
+      crewHoverAnchor = null;
+      crewHoverName = "";
+    };
+    if (immediate) {
+      if (crewHoverHideTimer) { clearTimeout(crewHoverHideTimer); crewHoverHideTimer = 0; }
+      doHide();
+    } else if (!crewHoverHideTimer && crewHoverName) {
+      crewHoverHideTimer = setTimeout(doHide, 140);
+    }
+  }
+  function showCrewHoverCard(name, anchor, { immediate = false } = {}) {
+    if (!name || !anchor || crewHoverDisabled() || view !== "collie" || document.hidden) return;
+    if (crewHoverHideTimer) { clearTimeout(crewHoverHideTimer); crewHoverHideTimer = 0; }
+    const openNow = () => {
+      crewHoverShowTimer = 0;
+      if (crewHoverDisabled() || view !== "collie" || document.hidden) return;
+      const w = (sup.workers || []).find((x) => x.name === name && workerActive(x));
+      const card = $("#crew-hover-card");
+      if (!w || !card) { hideCrewHoverCard({ immediate: true }); return; }
+      if (crewHoverAnchor && crewHoverAnchor !== anchor) crewHoverAnchor.removeAttribute?.("aria-describedby");
+      crewHoverName = w.name;
+      crewHoverAnchor = anchor;
+      renderCrewHoverCard(w);
+      card.hidden = false;
+      anchor.setAttribute?.("aria-describedby", "crew-hover-card");
+      positionCrewHoverCard(anchor);
+      if (!crewHoverTick) crewHoverTick = setInterval(syncCrewHoverElapsed, 1000);
+    };
+    if (immediate || (crewHoverName && !$("#crew-hover-card")?.hidden)) {
+      if (crewHoverShowTimer) { clearTimeout(crewHoverShowTimer); crewHoverShowTimer = 0; }
+      openNow();
+    } else {
+      if (crewHoverShowTimer) clearTimeout(crewHoverShowTimer);
+      crewHoverShowTimer = setTimeout(openNow, 110);
+    }
   }
   function badgeDotFor(list) {
     if (list.some((w) => workerStatus(w) === "blocked")) return "blocked";
@@ -939,15 +1106,14 @@
       + `<div class="crew-pop-list">${active.map((w) => {
         const st = workerStatus(w);
         const link = workerHref(w.name);
-        const tip = workerTip(w, st);
         const splitCls = activeSplitHref && link === activeSplitHref ? " is-split-active" : "";
         const mLabel = machineName(w.machine || "");
         const kLabel = KIND_LABEL[w.kind] || w.kind || "";
         const stLabel = STATUS_LABEL[st] || st;
         const inner = `<span class="dot ${esc(st)}"></span><span class="crew-pop-main"><span class="crew-pop-name">${esc(w.name)}</span><span class="crew-pop-meta"><span class="crew-pop-m">@${esc(mLabel)}</span><span class="crew-pop-kind">${esc(kLabel)}</span><span class="crew-pop-st is-${esc(st)}">${esc(stLabel)}</span></span></span>`;
         const linkHTML = link
-          ? `<a class="crew-pop-link" href="${link}" title="${esc(tip)}">${inner}</a>`
-          : `<div class="crew-pop-link" title="${esc(tip)}">${inner}</div>`;
+          ? `<a class="crew-pop-link" href="${link}" data-crew-worker="${esc(w.name)}">${inner}</a>`
+          : `<div class="crew-pop-link" data-crew-worker="${esc(w.name)}">${inner}</div>`;
         return `<div class="crew-pop-item${splitCls}">${linkHTML}<button type="button" class="chip-stop crew-pop-stop" data-stop-worker="${esc(w.name)}" title="停止 ${esc(w.name)}" aria-label="停止 ${esc(w.name)}">×</button></div>`;
       }).join("")}</div>`;
   }
@@ -964,6 +1130,8 @@
       if (rp && !rp.hidden) toggleRouterPop(false);
       if (typeof toggleNotebookPop === "function") toggleNotebookPop(false);
       if (typeof toggleQuotaPop === "function") toggleQuotaPop(false);
+    } else {
+      hideCrewHoverCard({ immediate: true });
     }
     crewPopOpen = next;
     pop.hidden = !next;
@@ -994,14 +1162,12 @@
         const w = active[0];
         const st = workerStatus(w);
         const link = workerHref(w.name);
-        const tip = workerTip(w, st);
         const splitCls = activeSplitHref && link === activeSplitHref ? " is-split-active" : "";
-        crewHTML = `<span class="chip-wrap crew-single${splitCls}"><a class="chip" ${link ? `href="${link}"` : ""} title="${esc(tip)}"><span class="dot ${esc(st)}"></span><span class="chip-name">${esc(w.name)}</span></a><button type="button" class="chip-stop" data-stop-worker="${esc(w.name)}" title="停止 ${esc(w.name)}" aria-label="停止 ${esc(w.name)}">×</button></span>`;
+        crewHTML = `<span class="chip-wrap crew-single${splitCls}"><a class="chip" ${link ? `href="${link}"` : ""} data-crew-worker="${esc(w.name)}" aria-label="${esc(w.name)}（${esc(STATUS_LABEL[st] || st)}）"><span class="dot ${esc(st)}"></span><span class="chip-name">${esc(w.name)}</span></a><button type="button" class="chip-stop" data-stop-worker="${esc(w.name)}" title="停止 ${esc(w.name)}" aria-label="停止 ${esc(w.name)}">×</button></span>`;
       } else {
         const badgeDot = badgeDotFor(active);
         const anySplit = Boolean(activeSplitHref && active.some((w) => workerHref(w.name) === activeSplitHref));
-        const badgeTip = active.map((w) => workerTip(w, workerStatus(w))).join("\n");
-        crewHTML = `<button type="button" class="crew-badge${anySplit ? " is-split-active" : ""}" id="crew-badge-btn" aria-controls="crew-pop" aria-expanded="false" aria-haspopup="dialog" title="${esc(badgeTip)}"><span class="dot ${esc(badgeDot)}"></span><span class="crew-badge-label">执行中</span><span class="crew-badge-sep" aria-hidden="true">·</span><span class="crew-badge-cnt">${active.length}</span><svg class="crew-badge-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5"/></svg></button>`;
+        crewHTML = `<button type="button" class="crew-badge${anySplit ? " is-split-active" : ""}" id="crew-badge-btn" aria-controls="crew-pop" aria-expanded="false" aria-haspopup="dialog" aria-label="查看 ${active.length} 个执行中助手"><span class="dot ${esc(badgeDot)}"></span><span class="crew-badge-label">执行中</span><span class="crew-badge-sep" aria-hidden="true">·</span><span class="crew-badge-cnt">${active.length}</span><svg class="crew-badge-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5"/></svg></button>`;
       }
       crewEl.hidden = false;
     }
@@ -1015,6 +1181,21 @@
       if (crewPopOpen) {
         renderCrewPop(active);
         positionCrewPop();
+      }
+    }
+    if (crewHoverName) {
+      const hovered = active.find((w) => w.name === crewHoverName);
+      if (!hovered || crewHoverDisabled() || (!crewPopOpen && active.length >= 2)) {
+        hideCrewHoverCard({ immediate: true });
+      } else {
+        renderCrewHoverCard(hovered);
+        const freshAnchor = [...(crewEl.querySelectorAll?.("[data-crew-worker]") || []), ...($("#crew-pop")?.querySelectorAll?.("[data-crew-worker]") || [])]
+          .find((el) => el.dataset?.crewWorker === crewHoverName);
+        if (freshAnchor) {
+          crewHoverAnchor = freshAnchor;
+          freshAnchor.setAttribute?.("aria-describedby", "crew-hover-card");
+        }
+        positionCrewHoverCard(crewHoverAnchor);
       }
     }
     return crewChanged;
@@ -1731,7 +1912,40 @@
       toast(`已停止 ${stop}`);
     } catch (err) { toast(err.message, "attn"); }
   }
+  const bindCrewHoverEvents = (root) => {
+    if (!root) return;
+    root.addEventListener("mouseover", (e) => {
+      const target = e.target?.closest?.("[data-crew-worker]");
+      if (target && !crewHoverDisabled()) showCrewHoverCard(target.dataset.crewWorker, target);
+    });
+    root.addEventListener("mouseout", (e) => {
+      const target = e.target?.closest?.("[data-crew-worker]");
+      if (!target) return;
+      const rel = e.relatedTarget;
+      if (rel?.closest?.("[data-crew-worker]") === target || rel?.closest?.("#crew-hover-card")) return;
+      hideCrewHoverCard();
+    });
+    root.addEventListener("focusin", (e) => {
+      const target = e.target?.closest?.("[data-crew-worker]");
+      if (!target || crewHoverDisabled()) return;
+      if (typeof target.matches === "function" && !target.matches(":focus-visible")) return;
+      showCrewHoverCard(target.dataset.crewWorker, target, { immediate: true });
+    });
+    root.addEventListener("focusout", (e) => {
+      const target = e.target?.closest?.("[data-crew-worker]");
+      if (!target) return;
+      if (e.relatedTarget?.closest?.("#crew-hover-card")) return;
+      hideCrewHoverCard({ immediate: true });
+    });
+  };
+  bindCrewHoverEvents($("#crew"));
+  bindCrewHoverEvents($("#crew-pop"));
+  $("#crew-hover-card")?.addEventListener("mouseenter", () => {
+    if (crewHoverHideTimer) { clearTimeout(crewHoverHideTimer); crewHoverHideTimer = 0; }
+  });
+  $("#crew-hover-card")?.addEventListener("mouseleave", () => hideCrewHoverCard());
   $("#crew")?.addEventListener("click", async (e) => {
+    hideCrewHoverCard({ immediate: true });
     const stop = e.target.closest("[data-stop-worker]")?.dataset.stopWorker;
     if (stop) {
       e.preventDefault();
@@ -1746,6 +1960,7 @@
     }
   });
   $("#crew-pop")?.addEventListener("click", async (e) => {
+    hideCrewHoverCard({ immediate: true });
     const stop = e.target.closest("[data-stop-worker]")?.dataset.stopWorker;
     if (stop) {
       e.preventDefault();
@@ -1762,16 +1977,29 @@
     if (crewPopOpen && !e.target?.closest?.("#crew, #crew-pop")) toggleCrewPop(false);
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && crewPopOpen) {
+    if (e.key === "Escape" && (crewPopOpen || crewHoverName)) {
       e.preventDefault();
-      toggleCrewPop(false);
+      if (crewHoverName) hideCrewHoverCard({ immediate: true });
+      if (crewPopOpen) toggleCrewPop(false);
     }
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) hideCrewHoverCard({ immediate: true });
+  });
+  window.addEventListener("hashchange", () => {
+    hideCrewHoverCard({ immediate: true });
   });
   const syncCrewViewport = () => {
     if (view === "collie") {
       renderCrewUI((sup.workers || []).filter(workerActive));
       if (crewPopOpen) positionCrewPop();
+      if (crewHoverName && crewHoverAnchor) {
+        if (crewHoverDisabled()) hideCrewHoverCard({ immediate: true });
+        else positionCrewHoverCard(crewHoverAnchor);
+      }
       if (openInlineDecisionId) syncInlineDecisionInputs($("#super-thread"));
+    } else if (crewHoverName) {
+      hideCrewHoverCard({ immediate: true });
     }
   };
   window.addEventListener("resize", syncCrewViewport, { passive: true });
@@ -1901,6 +2129,7 @@
       const entry = { expires: Date.now() + 600000 };
       entry.data = api("/api/models?" + q).then(info => {
         const res = agy ? agyCatalog(info) : info;
+        entry.resolved = res;
         if (!(res && res.models && res.models.length)) entry.expires = Date.now() + 10000;
         return res;
       }).catch(() => {

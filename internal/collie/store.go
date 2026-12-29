@@ -87,6 +87,7 @@ type Worker struct {
 	WorkspaceID string    `json:"workspace_id,omitempty"`
 	CreatedBy   string    `json:"created_by"`
 	CreatedAt   time.Time `json:"created_at"`
+	StartedAt   int64     `json:"started_at,omitempty"`
 	Model        string    `json:"model,omitempty"`         // asked for when spawned (empty: the default)
 	Effort       string    `json:"effort,omitempty"`        // likewise
 	ActualModel  string    `json:"actual_model,omitempty"`  // canonical model resolved by preflight or engine

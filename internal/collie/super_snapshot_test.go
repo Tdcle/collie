@@ -1,6 +1,7 @@
 package collie
 
 import (
+	"encoding/json"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -52,5 +53,72 @@ func TestSuperSnapshotBroadcastETagAndInvalidation(t *testing.T) {
 	b.fullSnapshot.data = []byte("expired")
 	if get("", "").Body.String() == "expired" {
 		t.Fatal("stale cache")
+	}
+}
+
+func TestSuperSnapshotWorkerSummaryFields(t *testing.T) {
+	s, sp := newTestServerEnv(t)
+	created := time.Date(2026, 12, 29, 3, 0, 0, 0, time.UTC)
+	run := [2]string{"gpt-6.3-astra", "high"}
+	sp.st.Workers["be"] = &Worker{
+		Name:      "be",
+		Kind:      "codex",
+		Machine:   "wlc",
+		Role:      "backend",
+		Cwd:       `C:\repo\collie`,
+		Task:      "implement summary fields",
+		Model:     "gpt-6.3-astra",
+		Effort:    "medium",
+		Run:       &run,
+		CreatedAt: created,
+		Status:    "working",
+	}
+	sp.st.Workers["fe"] = &Worker{
+		Name:        "fe",
+		Kind:        "agy",
+		Machine:     "",
+		Role:        "frontend",
+		Cwd:         "/home/ubuntu/collie",
+		Task:        "polish hover card",
+		ActualModel: "Orchestrator (Neon)",
+		CreatedAt:   created.Add(time.Minute),
+		Status:      "working",
+	}
+	get := func(etag string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", "/api/super?workers=index", nil)
+		if etag != "" {
+			r.Header.Set("If-None-Match", etag)
+		}
+		w := httptest.NewRecorder()
+		s.superSnapshot(w, r)
+		return w
+	}
+	rec1 := get("")
+	if rec1.Code != 200 {
+		t.Fatalf("expected 200, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+	var v superView
+	if err := json.Unmarshal(rec1.Body.Bytes(), &v); err != nil {
+		t.Fatalf("decode superView: %v", err)
+	}
+	byName := map[string]*Worker{}
+	for _, w := range v.Workers {
+		byName[w.Name] = w
+	}
+	be := byName["be"]
+	if be == nil || be.StartedAt != created.UnixMilli() || be.ActualModel != "gpt-6.3-astra" || be.ActualEffort != "high" ||
+		be.Model != "gpt-6.3-astra" || be.Effort != "medium" || be.Role != "backend" || be.Cwd != `C:\repo\collie` || be.Task != "implement summary fields" {
+		t.Fatalf("unexpected be worker view: %+v", be)
+	}
+	fe := byName["fe"]
+	if fe == nil || fe.StartedAt != created.Add(time.Minute).UnixMilli() || fe.ActualModel != "Orchestrator (Neon)" || fe.Role != "frontend" {
+		t.Fatalf("unexpected fe worker view: %+v", fe)
+	}
+	etag := rec1.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("expected ETag header")
+	}
+	if rec2 := get(etag); rec2.Code != 304 {
+		t.Fatalf("expected 304 Not Modified on unchanged worker summary, got %d", rec2.Code)
 	}
 }

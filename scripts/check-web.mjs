@@ -6721,18 +6721,38 @@ async function runHeaderCrewAndInlineTextareaPolishTests() {
   const slotPos = dHeadMatch[1].indexOf("data-head-slot");
   assert(crewPos > -1 && slotPos > crewPos, "#crew must live inside #v-collie header.d-head to the left of [data-head-slot]");
   assert(vCollieMatch[1].includes('id="crew-pop"'), "#crew-pop must live inside #v-collie");
+  assert(vCollieMatch[1].includes('id="crew-hover-card"'), "#crew-hover-card must live inside #v-collie");
+  assert(cssAll.includes(".crew-hover-card") && cssAll.includes("-webkit-line-clamp: 3") && /@media\s*\(hover:\s*none\)/.test(cssAll),
+    "Expected .crew-hover-card styles with 3-line clamp and touch media guard");
   assert(!idxHTML.includes('<div class="crew" id="crew"></div>'), "Standalone full-width #crew strip must be removed from web/index.html");
 
-  // Runtime checks for Item 2 (textarea key semantics), Item 3 (.collie-live-text), and Item 4 (0 / 1 desktop / 1 mobile / >=2 workers + Esc & outside close)
-  async function bootPolish({ isMobile = false, workers = [], router = { alive: true, status: "working", kind: "codex", machine: "mac", activity: "执行超长测试命令 go test ./internal/collie/... -count=1" } } = {}) {
+  // Runtime checks for Item 2 (textarea key semantics), Item 3 (.collie-live-text), and Item 4 (0 / 1 desktop / 1 mobile / >=2 workers + hover card + Esc & outside close)
+  async function bootPolish({
+    isMobile = false,
+    isTouch = false,
+    workers = [],
+    roles = [],
+    projects = [],
+    nowMs = 1_900_000_000_000,
+    anchorRect = null,
+    router = { alive: true, status: "working", kind: "codex", machine: "mac", activity: "执行超长测试命令 go test ./internal/collie/... -count=1" },
+  } = {}) {
     const docListeners = new Map();
     const elListeners = new Map();
     const attrs = new Map();
     const posted = [];
+    const intervals = [];
+    let clearedIntervals = 0;
+    let curNow = nowMs;
+    const RealDate = Date;
+    class FakeDate extends RealDate {
+      constructor(...a) { super(...(a.length ? a : [curNow])); }
+      static now() { return curNow; }
+    }
     const makeEl = (id = "") => {
       const classes = new Set();
       const el = {
-        id, hidden: id === "#crew" || id === "#crew-pop" || id === "#router-pop" || id === "#quota-pop" || id === "#notebook-pop",
+        id, hidden: id === "#crew" || id === "#crew-pop" || id === "#crew-hover-card" || id === "#router-pop" || id === "#quota-pop" || id === "#notebook-pop",
         value: "", textContent: "", innerHTML: "", title: "", href: "", open: false, disabled: false,
         dataset: {}, style: { setProperty() {} }, scrollHeight: 48,
         classList: {
@@ -6760,12 +6780,14 @@ async function runHeaderCrewAndInlineTextareaPolishTests() {
         getBoundingClientRect() {
           if (id === "#v-collie") return { left: 0, top: 0, right: isMobile ? 375 : 1440, bottom: 900, width: isMobile ? 375 : 1440, height: 900 };
           if (id === "#crew-badge-btn") return { left: 200, top: 14, right: 290, bottom: 44, width: 90, height: 30 };
+          if (anchorRect && id === "#crew-hover-anchor") return anchorRect;
           return { left: 0, top: 0, right: 900, bottom: 40, width: 80, height: 32 };
         },
         querySelector(s) {
           if (s === "[data-head-slot]") return getEl(id + ":slot");
           if (s === "[data-split-stop]") return getEl(id + ":stop");
           if (s === "[data-split-unfold]") return getEl(id + ":unfold");
+          if (s === ".chc-elapsed") return getEl("#crew-hover-elapsed");
           if (s.includes("data-inline-input")) return getEl("#inline-ta-e2");
           if (s === ".reply-inline-send") return getEl("#inline-send-e2");
           return getEl(s);
@@ -6785,10 +6807,15 @@ async function runHeaderCrewAndInlineTextareaPolishTests() {
       return els.get(s);
     };
     const ctx = {
-      console,
+      console, Date: FakeDate,
       confirm: () => true,
       setTimeout: (fn) => { Promise.resolve().then(fn); return 1; },
-      clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+      clearTimeout() {},
+      setInterval: (fn, ms) => { const id = intervals.length + 1; intervals.push({ id, fn, ms, active: true }); return id; },
+      clearInterval: (id) => {
+        const it = intervals.find((x) => x.id === id);
+        if (it && it.active) { it.active = false; clearedIntervals++; }
+      },
       requestAnimationFrame: (fn) => { fn(); return 1; }, cancelAnimationFrame() {},
       URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
       innerWidth: isMobile ? 375 : 1440, innerHeight: isMobile ? 812 : 900, isSecureContext: true,
@@ -6801,7 +6828,10 @@ async function runHeaderCrewAndInlineTextareaPolishTests() {
         replace(h) { this.hash = h; }, reload() {},
       },
       history: { replaceState() {} },
-      matchMedia: (q) => ({ matches: isMobile && String(q).includes("760px"), addEventListener() {} }),
+      matchMedia: (q) => ({
+        matches: (isMobile && String(q).includes("760px")) || (isTouch && (String(q).includes("hover: none") || String(q).includes("pointer: coarse"))),
+        addEventListener() {},
+      }),
       MutationObserver: class { observe() {} },
       EventSource: class {
         static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
@@ -6834,6 +6864,7 @@ async function runHeaderCrewAndInlineTextareaPolishTests() {
             ok: true, status: 200, headers: { get: () => "" },
             json: async () => ({
               router,
+              roles,
               entries: [
                 { id: "e1", role: "user", text: "开始执行", at: new Date().toISOString() },
                 { id: "e2", role: "collie", text: "请选择方案：", options: ["方案 A", "方案 B"], at: new Date().toISOString() },
@@ -6850,10 +6881,10 @@ async function runHeaderCrewAndInlineTextareaPolishTests() {
               ok: true,
               machines: [
                 { id: "mac", name: "Mac", os: "darwin/arm64", online: true, agents: ["codex", "agy"] },
-                { id: "wlc", name: "Win", os: "windows/amd64", online: true, agents: ["codex", "agy"] },
+                { id: "wlc", name: "Win", os: "windows/amd64", home: "C:\\Users\\alice", online: true, agents: ["codex", "agy"] },
               ],
               agents: [{ pane_id: "p1", name: "worker-alpha-very-long-name", is_agent: true, kind: "codex", machine: "wlc", cwd: "/tmp/a", status: "working" }],
-              shells: [], projects: [], sessions: [], hubs: [], session_meta: {},
+              shells: [], projects, sessions: [], hubs: [], session_meta: {},
             }),
           };
         }
@@ -6866,9 +6897,13 @@ async function runHeaderCrewAndInlineTextareaPolishTests() {
     vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
     vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
     vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
-    vm.runInContext(withFixture(appJS, "openSplit, isSplitOpen, toggleCrewPop, renderCrewUI, renderSuper"), ctx, { filename: "web/app.js" });
+    vm.runInContext(withFixture(appJS, "openSplit, isSplitOpen, toggleCrewPop, renderCrewUI, renderSuper, workerModelLine, formatWorkerElapsed"), ctx, { filename: "web/app.js" });
     await new Promise((r) => setTimeout(r, 40));
-    return { ctx, getEl, elListeners, docListeners, posted, attrs };
+    return {
+      ctx, getEl, elListeners, docListeners, posted, attrs, intervals,
+      advanceMs: (ms) => { curNow += ms; },
+      getClearedIntervals: () => clearedIntervals,
+    };
   }
 
   // Case A: 0 active workers -> #crew completely hidden & empty, live status text has .collie-live-text + title
@@ -6921,22 +6956,94 @@ async function runHeaderCrewAndInlineTextareaPolishTests() {
   assert.equal(zero.posted.length, 1, "Plain Enter must POST /api/super/say");
   assert.equal(zero.posted[0].text, "第一行\n第二行", "Submitted decision text must preserve multi-line content");
 
-  // Case B: 1 active worker on desktop -> single compact pill with .chip-name, full title, stop ×, split-active highlight
-  const oneW = [{ name: "worker-alpha-very-long-name", kind: "codex", machine: "wlc", pane_id: "p1", status: "working", task: "排查前端溢出问题" }];
-  const oneDesk = await bootPolish({ isMobile: false, workers: oneW });
+  // Case B: 1 active worker on desktop -> single compact pill WITHOUT giant native title, stop ×, split-active highlight
+  const longTask = ("排查前端溢出问题与流式卡顿，请逐项核对顶栏胶囊、悬停卡片定位、深浅色主题适配及长文本截断。\n\n").repeat(18);
+  const baseNow = 1_900_000_000_000;
+  const oneW = [{
+    name: "worker-alpha-very-long-name",
+    kind: "codex",
+    machine: "wlc",
+    pane_id: "p1",
+    status: "working",
+    role: "backend",
+    actual_model: "gpt-6.3-astra",
+    actual_effort: "high",
+    cwd: "C:\\Users\\alice\\repo\\collie",
+    started_at: baseNow - (32 * 60 + 14) * 1000,
+    task: longTask,
+  }];
+  const oneDesk = await bootPolish({
+    isMobile: false,
+    nowMs: baseNow,
+    workers: oneW,
+    roles: [{ id: "backend", name: "backend", label: "后端" }],
+    projects: [{ id: "prj_c", name: "Collie", machine: "wlc", cwd: "C:\\Users\\alice\\repo\\collie" }],
+    anchorRect: { left: 100, top: 14, right: 200, bottom: 44, width: 100, height: 30 },
+  });
   assert.equal(oneDesk.getEl("#crew").hidden, false, "1 active worker must show #crew");
   const oneHTML = oneDesk.getEl("#crew").innerHTML;
   assert(oneHTML.includes("chip-wrap crew-single") && oneHTML.includes("chip-name") && oneHTML.includes("data-stop-worker=\"worker-alpha-very-long-name\""), "Desktop 1 worker must render compact single pill with stop button");
-  assert(oneHTML.includes("@Win") && oneHTML.includes("codex") && oneHTML.includes("排查前端溢出问题"), "Single pill title must include machine, engine, and task");
+  assert(oneHTML.includes('data-crew-worker="worker-alpha-very-long-name"'), "Single pill must expose data-crew-worker for hover card");
+  assert(!oneHTML.includes("排查前端溢出问题"), "Single pill native title must NOT contain the long task brief");
   assert(!oneHTML.includes("crew-badge-btn"), "Desktop 1 worker must NOT collapse into multi-worker badge");
   oneDesk.ctx.fixture.openSplit({ kind: "pane", id: "p1", href: "#/p/p1" });
   oneDesk.ctx.fixture.renderSuper({ forceDom: true });
   assert(oneDesk.getEl("#crew").innerHTML.includes("is-split-active"), "Single pill must carry .is-split-active when open in right split pane");
 
+  // Hover card opens on focusin with elapsed time, node, model/effort, role, workspace, truncated summary, and viewport clamp
+  const anchor = oneDesk.getEl("#crew-hover-anchor");
+  anchor.dataset = { crewWorker: "worker-alpha-very-long-name" };
+  anchor.matches = (s) => s === ":focus-visible";
+  for (const fn of (oneDesk.elListeners.get("#crew:focusin") || [])) {
+    fn({ target: { closest: (s) => s === "[data-crew-worker]" ? anchor : null } });
+  }
+  const hoverCard = oneDesk.getEl("#crew-hover-card");
+  assert.equal(hoverCard.hidden, false, "Focusing worker pill must open #crew-hover-card");
+  const hcHTML = hoverCard.innerHTML;
+  assert(hcHTML.includes("worker-alpha-very-long-name") && hcHTML.includes("工作中") && hcHTML.includes("已运行 32m 14s"), "Hover card must render full name, status, and elapsed time");
+  assert(hcHTML.includes("Win") && hcHTML.includes("codex · gpt-6.3-astra high") && hcHTML.includes("@backend") && hcHTML.includes("Collie"), "Hover card must render node, engine/model/effort, role, and project");
+  assert(hcHTML.includes("任务摘要") && hcHTML.includes("…") && hcHTML.length < longTask.length + 1200, "Hover card must truncate long task brief");
+  const cardLeft = parseInt(hoverCard.style.left, 10);
+  assert(cardLeft >= 8 && cardLeft + 320 <= 1440 - 8, `Hover card left must stay within viewport, got ${hoverCard.style.left}`);
+
+  // 1s tick refreshes only .chc-elapsed
+  const elapsedEl = oneDesk.getEl("#crew-hover-elapsed");
+  elapsedEl.dataset = { workerStarted: String(oneW[0].started_at) };
+  oneDesk.advanceMs(2000);
+  const tickIt = oneDesk.intervals.find((x) => x.ms === 1000 && x.active);
+  assert(tickIt, "Expected active 1s elapsed timer while hover card is open");
+  tickIt.fn();
+  assert.equal(elapsedEl.textContent, "已运行 32m 16s", "1s interval must advance hover card elapsed time");
+
+  // Escape closes hover card and clears 1s timer without closing split pane
+  for (const fn of (oneDesk.docListeners.get("keydown") || [])) {
+    fn({ key: "Escape", defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } });
+  }
+  assert.equal(hoverCard.hidden, true, "Escape must hide #crew-hover-card");
+  assert.equal(oneDesk.ctx.fixture.isSplitOpen(), true, "Escape must NOT close split pane while #crew-hover-card was open");
+  assert(oneDesk.getClearedIntervals() >= 1, "Hiding #crew-hover-card must clear the 1s timer");
+
+  // Antigravity model display keeps Orchestrator (Neon) cleanly
+  assert.equal(
+    oneDesk.ctx.fixture.workerModelLine({ kind: "agy", actual_model: "Orchestrator (Neon)" }),
+    "antigravity · Orchestrator (Neon)"
+  );
+
+  // Touch device (@media (hover: none)) must NOT open #crew-hover-card on mouseover
+  const touchDesk = await bootPolish({ isMobile: false, isTouch: true, workers: oneW });
+  const tAnchor = touchDesk.getEl("#crew-hover-anchor");
+  tAnchor.dataset = { crewWorker: "worker-alpha-very-long-name" };
+  for (const fn of (touchDesk.elListeners.get("#crew:mouseover") || [])) {
+    fn({ target: { closest: (s) => s === "[data-crew-worker]" ? tAnchor : null } });
+  }
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(touchDesk.getEl("#crew-hover-card").hidden, true, "Touch devices must not pop hover card on mouseover");
+
   // Case C: 1 active worker on mobile -> collapses into 执行中 · 1 badge button
   const oneMob = await bootPolish({ isMobile: true, workers: oneW });
   const mobHTML = oneMob.getEl("#crew").innerHTML;
   assert(mobHTML.includes("crew-badge-btn") && mobHTML.includes("执行中") && mobHTML.includes(">1<"), "Mobile 1 worker must collapse into 执行中 · 1 badge");
+  assert(!mobHTML.includes("排查前端溢出问题"), "Mobile badge must NOT expose long native title");
 
   // Case D: >=2 active workers on desktop -> collapses into 执行中 · 2 badge, popover open/Esc/outside-click, Esc does NOT close split while pop open
   const twoW = [
@@ -6946,6 +7053,7 @@ async function runHeaderCrewAndInlineTextareaPolishTests() {
   const multi = await bootPolish({ isMobile: false, workers: twoW });
   const multiHTML = multi.getEl("#crew").innerHTML;
   assert(multiHTML.includes("crew-badge-btn") && multiHTML.includes("执行中") && multiHTML.includes(">2<"), "Desktop >=2 workers must collapse into 执行中 · 2 badge");
+  assert(!multiHTML.includes("任务一") && !multiHTML.includes("等待审批"), "#crew-badge-btn must NOT contain giant native title");
   multi.ctx.fixture.openSplit({ kind: "pane", id: "p1", href: "#/p/p1" });
   // Open popover
   for (const fn of (multi.elListeners.get("#crew:click") || [])) {
@@ -6954,6 +7062,7 @@ async function runHeaderCrewAndInlineTextareaPolishTests() {
   assert.equal(multi.getEl("#crew-pop").hidden, false, "Clicking #crew-badge-btn must open #crew-pop");
   const popHTML = multi.getEl("#crew-pop").innerHTML;
   assert(popHTML.includes("worker-alpha-very-long-name") && popHTML.includes("worker-beta-second") && popHTML.includes("@Win") && popHTML.includes("@Mac") && popHTML.includes("antigravity") && popHTML.includes("is-split-active"), "#crew-pop must list all active workers with full name, @machine, engine, status, and split highlight");
+  assert(!popHTML.includes("任务一") && !popHTML.includes("等待审批"), "#crew-pop links must NOT contain native task title");
   assert.equal((popHTML.match(/data-stop-worker=/g) || []).length, 2, "#crew-pop must include independent stop buttons for each worker");
   // Pressing Escape closes #crew-pop FIRST without closing split pane
   for (const fn of (multi.docListeners.get("keydown") || [])) {

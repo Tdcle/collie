@@ -244,11 +244,9 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 	var endedWorkers []*Worker
 	for _, w := range sp.st.Workers {
 		if !w.Ended {
-			cp := *w
-			v.Workers = append(v.Workers, &cp)
+			v.Workers = append(v.Workers, enrichWorkerView(w))
 		} else if time.Since(w.CreatedAt) < 14*24*time.Hour {
-			cp := *w
-			endedWorkers = append(endedWorkers, &cp)
+			endedWorkers = append(endedWorkers, enrichWorkerView(w))
 		}
 	}
 	sort.Slice(endedWorkers, func(i, j int) bool { return endedWorkers[i].CreatedAt.After(endedWorkers[j].CreatedAt) })
@@ -277,6 +275,20 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 		}
 	}
 	return v
+}
+
+func enrichWorkerView(w *Worker) *Worker {
+	cp := *w
+	if cp.StartedAt == 0 && !cp.CreatedAt.IsZero() {
+		cp.StartedAt = cp.CreatedAt.UnixMilli()
+	}
+	if cp.ActualModel == "" && cp.Run != nil && cp.Run[0] != "" {
+		cp.ActualModel = cp.Run[0]
+	}
+	if cp.ActualEffort == "" && cp.Run != nil && cp.Run[1] != "" {
+		cp.ActualEffort = cp.Run[1]
+	}
+	return &cp
 }
 
 func (v *superView) indexEndedWorkers() {

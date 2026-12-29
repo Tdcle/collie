@@ -1426,6 +1426,93 @@ a.event:hover, .event.expandable:hover { background: var(--bg-2); border-color: 
 .crew-pop-st.is-failed, .crew-pop-st.is-error { color: var(--err); font-weight: 550; }
 .crew-pop-stop { margin-right: 2px; width: 26px; height: 26px; }
 
+/* refined Alpine Slate hover info card for active worker pills */
+.crew-hover-card {
+  position: absolute; z-index: 45;
+  width: min(344px, calc(100% - 16px)); max-width: 356px;
+  border: 1px solid var(--line-2); border-radius: 13px;
+  background: var(--surface); box-shadow: var(--shadow-lg);
+  overflow: hidden; animation: pick-in .12s ease-out;
+}
+.crew-hover-card[hidden] { display: none !important; }
+.chc-head {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+  padding: 10px 12px; border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--bg-2) 55%, var(--surface));
+}
+.chc-name {
+  min-width: 0; flex: 1 1 auto;
+  font-size: 13px; font-weight: 650; line-height: 1.35; color: var(--fg);
+  overflow-wrap: anywhere; word-break: break-word;
+}
+.chc-badges {
+  display: inline-flex; flex-direction: column; align-items: flex-end; gap: 4px; flex: none;
+}
+.chc-status {
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 20px; padding: 0 7px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--surface);
+  font-size: 11px; font-weight: 600; line-height: 1; color: var(--fg-2);
+  white-space: nowrap;
+}
+.chc-status .dot { width: 6px; height: 6px; flex: none; }
+.chc-status.is-working, .chc-status.is-starting {
+  color: var(--signal); border-color: color-mix(in srgb, var(--signal) 32%, var(--line)); background: var(--signal-soft);
+}
+.chc-status.is-blocked {
+  color: var(--attn); border-color: color-mix(in srgb, var(--attn) 38%, var(--line)); background: var(--attn-soft);
+}
+.chc-status.is-failed, .chc-status.is-error {
+  color: var(--err); border-color: color-mix(in srgb, var(--err) 35%, var(--line)); background: var(--err-soft);
+}
+.chc-status.is-done {
+  color: var(--ok); border-color: color-mix(in srgb, var(--ok) 32%, var(--line)); background: var(--ok-soft);
+}
+.chc-elapsed {
+  font: 500 10.5px/1 var(--mono); color: var(--fg-3);
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.chc-meta {
+  display: grid; gap: 6px; padding: 9px 12px;
+}
+.chc-row {
+  display: grid; grid-template-columns: 44px minmax(0, 1fr); align-items: baseline; gap: 8px;
+}
+.chc-k {
+  font-size: 11px; font-weight: 500; color: var(--fg-3); white-space: nowrap;
+}
+.chc-v {
+  min-width: 0; font-size: 12px; line-height: 1.4; color: var(--fg);
+  overflow-wrap: anywhere; word-break: break-word;
+}
+.chc-v.mono { font-family: var(--mono); font-size: 11.5px; }
+.chc-tag {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 1px 6px; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--bg-2);
+  font-size: 11px; font-weight: 550; color: var(--fg-2);
+}
+.chc-ws-main {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px;
+}
+.chc-path { font-family: var(--mono); font-size: 11px; color: var(--fg-2); }
+.chc-task {
+  padding: 9px 12px 10px; border-top: 1px solid var(--line);
+  background: color-mix(in srgb, var(--bg-2) 28%, var(--surface));
+}
+.chc-task-label {
+  font-size: 10.5px; font-weight: 600; letter-spacing: .02em; color: var(--fg-3);
+  margin-bottom: 4px;
+}
+.chc-task-text {
+  display: -webkit-box; -webkit-line-clamp: 3; line-clamp: 3; -webkit-box-orient: vertical;
+  overflow: hidden; font-size: 12px; line-height: 1.5; color: var(--fg-2);
+  overflow-wrap: anywhere; word-break: break-word;
+}
+@media (hover: none), (pointer: coarse) {
+  .crew-hover-card { display: none !important; }
+}
+
 /* empty state for Collie */
 .hello { margin: auto; max-width: 560px; text-align: center; padding: 28px 12px; }
 .hello img { width: 64px; height: 64px; border-radius: 18px; border: 1px solid var(--line); background: var(--surface); box-shadow: var(--shadow-sm); }
