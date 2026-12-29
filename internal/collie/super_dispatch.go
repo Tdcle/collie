@@ -594,11 +594,6 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		rollbackWorktree()
 		return nil, nil, err
 	}
-	if err := sp.pinWorkerMemory(w); err != nil {
-		sp.mu.Unlock()
-		rollbackWorktree()
-		return nil, nil, err
-	}
 	sp.installWorkerGenerationLocked(w)
 	sp.st.recordWorkerStart(w, "starting", "")
 	sp.markKVDirtyLocked("worker_starts")

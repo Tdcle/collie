@@ -18,7 +18,7 @@ const memoryLayout = `memory/
   instructions.md   standing instructions and preferences.
   notes/index.md    one line per global note. Read topic files on demand.
   notes/<topic>.md  shared machine facts, agent quirks and reusable how-tos. Date
-                    changing facts. Keep project decisions in project-memory.
+                    changing facts. Keep project conventions in each repo's AGENTS.md.
   tasks/<slug>.md   one file per open task: goal, thread, agents, status, blockers,
                     pending acceptance and next step. Hub summarizes these at startup.
                     Read details on demand. Do not create a task index.
@@ -142,24 +142,6 @@ func (sp *Super) legacyMemory() bool {
 
 const migrateNote = "memory.md (and memory-archive.md, if present) are the old single-file memory. Move their contents into memory/ as laid out in ROUTER.md (instructions, notes with an index, one file per open task, finished work to tasks/done/), then delete those two files."
 
-func (sp *Super) routerMemoryBinding(list []*Trigger) (ProjectBinding, error) {
-	var ids []string
-	allExact := true
-	for _, t := range list {
-		b, err := sp.s.ResolveProjectBinding(ProjectBindingQuery{ProjectID: t.MemoryProject, TaskID: t.MemoryTask})
-		if err != nil {
-			return ProjectBinding{}, err
-		}
-		if b.ProjectID != "" {
-			ids = append(ids, b.ProjectID)
-			continue
-		}
-		allExact = false
-		ids = append(ids, t.MemoryHints...)
-	}
-	return bindingCandidates(ids, allExact), nil
-}
-
 // sessionStart is the preamble of a fresh session's first prompt.
 func (sp *Super) sessionStart(messages string) string {
 	m := sp.publicMemory()
@@ -180,7 +162,16 @@ func (sp *Super) memFiles(meta bool) []*memFile {
 	var out []*memFile
 	root := sp.memDir()
 	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(p, ".md") {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if p != root && strings.EqualFold(d.Name(), "projects") && filepath.Dir(p) == root {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(p, ".md") {
 			return nil
 		}
 		if f := readMemFile(p, meta); f != nil {

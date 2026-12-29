@@ -67,20 +67,13 @@ type evalDreamDay struct {
 }
 
 type evalMemoryChart struct {
-	UpfrontBytes      int64          `json:"upfront_bytes"`
-	UpfrontBudget     int64          `json:"upfront_budget"`
-	TotalBytes        int64          `json:"total_bytes"`
-	NotesCount        int            `json:"notes_count"`
-	OpenTasks         int            `json:"open_tasks"`
-	DoneTasks         int            `json:"done_tasks"`
-	BudgetP95Pct      *float64       `json:"budget_p95_pct,omitempty"`
-	ProjectHitPct     *float64       `json:"project_hit_pct,omitempty"`
-	CrossProjectLeaks int            `json:"cross_project_leaks"`
-	PendingProposals  int            `json:"pending_proposals"`
-	OverdueProposals  int            `json:"overdue_proposals"`
-	ConflictReverts   int            `json:"conflict_reverts"`
-	DreamArchiveCount int            `json:"dream_archive_count"`
-	DreamDays         []evalDreamDay `json:"dream_days"`
+	UpfrontBytes  int64          `json:"upfront_bytes"`
+	UpfrontBudget int64          `json:"upfront_budget"`
+	TotalBytes    int64          `json:"total_bytes"`
+	NotesCount    int            `json:"notes_count"`
+	OpenTasks     int            `json:"open_tasks"`
+	DoneTasks     int            `json:"done_tasks"`
+	DreamDays     []evalDreamDay `json:"dream_days"`
 }
 
 type evalQuotaItem struct {
@@ -175,17 +168,6 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 	c.Latency.ResultP95S = metricVal("result_delivery_p95_s")
 	c.Latency.SQLiteLastMS = metricVal("sqlite_flush_last_ms")
 	c.Latency.SQLiteP95MS = metricVal("sqlite_flush_p95_ms")
-	c.Memory.BudgetP95Pct = metricVal("memory_budget_p95_pct")
-	c.Memory.ProjectHitPct = metricVal("memory_project_hit_pct")
-	if v := metricVal("memory_cross_project_leaks"); v != nil {
-		c.Memory.CrossProjectLeaks = int(*v)
-	}
-	if v := metricVal("memory_conflict_reverts"); v != nil {
-		c.Memory.ConflictReverts = int(*v)
-	}
-	if v := metricVal("dream_archive_count"); v != nil {
-		c.Memory.DreamArchiveCount = int(*v)
-	}
 	for _, sec := range r.Sections {
 		for _, m := range sec.Metrics {
 			if m.ID == "delivery_engine_breakdown" && len(m.Engines) > 0 {
@@ -291,11 +273,6 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 			}
 		}
 
-		// Pending & overdue (>7d) memory proposals + pending outbox count.
-		overdueCut := nowMS - (7 * 24 * time.Hour).Milliseconds()
-		_ = roDB.QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (WHERE pc.observed_at <= ?)
-			FROM project_memory_proposals p LEFT JOIN proposal_clock pc ON pc.proposal_id = p.proposal_id
-			WHERE p.status='pending'`, overdueCut).Scan(&c.Memory.PendingProposals, &c.Memory.OverdueProposals)
 		_ = roDB.QueryRowContext(ctx, `SELECT count(*) FROM task_outbox WHERE status='pending'`).Scan(&c.Brain.PendingOutbox)
 
 		if sizes, wal, ok := s.cachedStorageSizes(ctx); ok {
@@ -342,7 +319,13 @@ func (s *Server) buildEvalCharts(ctx context.Context, r *evalReport, since int64
 			}
 		}
 		_ = filepath.WalkDir(memDir, func(p string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				if p != memDir && strings.EqualFold(d.Name(), "projects") && filepath.Dir(p) == memDir {
+					return filepath.SkipDir
+				}
 				return nil
 			}
 			if strings.Contains(d.Name(), ".conflict-") {

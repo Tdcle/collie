@@ -74,12 +74,14 @@ func TestRouterAndDreamSelfContainedGuidance(t *testing.T) {
 		"weave worker",
 		"decisions or clear actionable next steps",
 		`"self-contained text"`,
-		"project-wide, cross-session architectural hard constraints and recurring pitfalls",
-		"reject single-change changelogs, local UI details, or one-off test commands",
+		"Project conventions and workflows belong in each repository's `AGENTS.md` and `.agents/skills/`, not Hub memory.",
 	} {
 		if !strings.Contains(routerDoc, want) {
 			t.Fatalf("routerDoc missing %q", want)
 		}
+	}
+	if strings.Contains(routerDoc, "project-memory") {
+		t.Fatal("routerDoc still mentions project-memory")
 	}
 
 	if !strings.Contains(dreamPrompt, "Write saved skills, notes, tasks, and rules in positive, self-contained form so fresh sessions can execute them standalone.") {

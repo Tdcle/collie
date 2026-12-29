@@ -147,9 +147,13 @@ func (s *Server) superEval(w http.ResponseWriter, req *http.Request) {
 	}
 	r := evalReport{StartedAt: hubStartedAt, Window: window, GeneratedAt: now, OverallStatus: "idle", Anomalies: []evalAnomaly{}, Sections: []evalSection{
 		{"dispatch", "调度闭环健康", true, []Metric{}}, {"runtime", "底层运行水位", true, []Metric{}},
-		{"memory", "记忆与注入效果", true, []Metric{}}, {"delivery", "模型交付与效率", true, []Metric{}},
+		{"memory", "记忆健康", true, []Metric{}}, {"delivery", "模型交付与效率", true, []Metric{}},
 	}}
-	if err := r.readLedger(req.Context(), s.sup.readDB(), since, s.sup.busySnapshot()); err != nil {
+	var upfrontBytes int64
+	if s.sup != nil && s.sup.dir != "" {
+		upfrontBytes = s.sup.publicMemory().size()
+	}
+	if err := r.readLedger(req.Context(), s.sup.readDB(), since, s.sup.busySnapshot(), upfrontBytes); err != nil {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
@@ -158,7 +162,7 @@ func (s *Server) superEval(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, 200, r)
 }
 
-func (r *evalReport) readLedger(ctx context.Context, db *sql.DB, since int64, busy routerBusyClock) error {
+func (r *evalReport) readLedger(ctx context.Context, db *sql.DB, since int64, busy routerBusyClock, upfrontBytes int64) error {
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
@@ -205,12 +209,10 @@ func (r *evalReport) readLedger(ctx context.Context, db *sql.DB, since int64, bu
 	if err := r.outcomeMetrics(ctx, tx, since, now, busy); err != nil {
 		return err
 	}
-	if err := r.memoryMetrics(ctx, tx, since, now); err != nil {
-		return err
-	}
 	if err := r.Utility.read(ctx, tx, since, now); err != nil {
 		return err
 	}
+	r.memoryMetrics(upfrontBytes)
 	if err := r.deliveryMetrics(ctx, tx, since, now, n); err != nil {
 		return err
 	}

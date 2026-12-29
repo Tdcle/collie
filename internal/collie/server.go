@@ -206,17 +206,10 @@ func (s *Server) machineAllowed(r *http.Request, d *Device) bool {
 	case "GET /api/super/triggers":
 		return r.URL.Query().Get("queued") == "1" && s.activeRouterGrant(d.ID, "router/cli/", r.Header.Get("X-Collie-Router-CLI"))
 	case "POST /api/super/report", "GET /api/super/eval", "GET /api/super/list",
-		"GET /api/super/ledger/events", "POST /api/super/ledger/rework",
-		"GET /api/super/project-memory/search", "GET /api/super/project-memory/show", "GET /api/super/project-memory/proposals":
-		// Project memory enforces the attempt binding or review grant in its handlers.
+		"GET /api/super/ledger/events", "POST /api/super/ledger/rework":
 		return true
 	case "POST /api/super/tasks/{task}/{decision}":
 		return r.PathValue("decision") == "accept" || r.PathValue("decision") == "rework"
-	case "POST /api/super/project-memory/{action}":
-		switch r.PathValue("action") {
-		case "write", "propose", "commit", "approve", "reject", "revert", "restore":
-			return true
-		}
 	case "GET /api/super/ledger/pending", "POST /api/super/ledger/accept-stale", "POST /api/super/spawn", "POST /api/super/reply", "POST /api/super/send", "OPTIONS /api/super/send",
 		"PUT /api/super/sends/{id}", "GET /api/super/sends/{id}", "POST /api/super/subscribe",
 		"POST /api/super/queue/cancel/{id}", "POST /api/super/stop", "POST /api/super/answer", "GET /api/super/show/{id}",

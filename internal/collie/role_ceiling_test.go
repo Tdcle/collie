@@ -11,43 +11,21 @@ import (
 func TestBuildContextRoleNoteFirstTurnOnly(t *testing.T) {
 	note := "Line 1: 只做架构与代码审查\n\nLine 2: 严禁修改任何源码文件\nLine 3: 结论需附具体文件路径\nLine 4: should be truncated"
 
-	// First turn without project binding still injects 1-3 line role constraints.
-	pkt := BuildContext(ContextRequest{
-		Brief:    "Review internal/collie/super.go",
-		RoleName: "审稿人",
-		RoleNote: note,
-	})
-	if !strings.Contains(pkt.Text, "Role constraints (审稿人):") {
-		t.Fatalf("expected role constraint header, got %q", pkt.Text)
+	got := roleConstraintContext("审稿人", note, "Review internal/collie/super.go")
+	if !strings.Contains(got, "Role constraints (审稿人):") {
+		t.Fatalf("expected role constraint header, got %q", got)
 	}
-	if !strings.Contains(pkt.Text, "Line 1:") || !strings.Contains(pkt.Text, "Line 2:") || !strings.Contains(pkt.Text, "Line 3:") {
-		t.Fatalf("expected lines 1-3 in role constraints, got %q", pkt.Text)
+	if !strings.Contains(got, "Line 1:") || !strings.Contains(got, "Line 2:") || !strings.Contains(got, "Line 3:") {
+		t.Fatalf("expected lines 1-3 in role constraints, got %q", got)
 	}
-	if strings.Contains(pkt.Text, "Line 4:") {
-		t.Fatalf("expected role constraints capped at 3 lines, got %q", pkt.Text)
+	if strings.Contains(got, "Line 4:") {
+		t.Fatalf("expected role constraints capped at 3 lines, got %q", got)
 	}
-
-	// Subsequent turn (Previous != nil) must NOT re-inject role constraints.
-	pkt2 := BuildContext(ContextRequest{
-		Brief:    "Follow-up question",
-		RoleName: "审稿人",
-		RoleNote: note,
-		Previous: map[string]int64{},
-	})
-	if strings.Contains(pkt2.Text, "Role constraints") {
-		t.Fatalf("expected no role constraints on follow-up turn, got %q", pkt2.Text)
+	if dup := roleConstraintContext("审稿人", note, "Review"+got); dup != "" {
+		t.Fatalf("expected duplicate role constraint suppressed, got %q", dup)
 	}
-
-	// First turn WITH project memory docs includes both role constraints and memory.
-	pkt3 := BuildContext(ContextRequest{
-		Binding:   ProjectBinding{ProjectID: "proj1"},
-		Documents: []ProjectMemoryDoc{{ProjectMemoryKey: ProjectMemoryKey{ProjectID: "proj1", Layer: "current", Slug: "state"}, Rev: 1, Content: "Active branch main"}},
-		Brief:     "Review code",
-		RoleName:  "审稿人",
-		RoleNote:  "只读审查，禁止写文件",
-	})
-	if !strings.Contains(pkt3.Text, "Role constraints (审稿人):\n只读审查，禁止写文件") || !strings.Contains(pkt3.Text, "Active branch main") {
-		t.Fatalf("expected both role constraints and project memory, got %q", pkt3.Text)
+	if empty := roleConstraintContext("审稿人", "   \n\n  ", "brief"); empty != "" {
+		t.Fatalf("expected empty note to return empty string, got %q", empty)
 	}
 }
 

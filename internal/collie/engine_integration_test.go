@@ -358,14 +358,17 @@ func assertEngineReport(t *testing.T, f *runtimeFixture, w Worker, want string, 
 func TestEnginePromptMemoryAndCriteria(t *testing.T) {
 	f := engineFixture(t, 32)
 	memoryCatalog(t, f)
-	f.post(t, "project-memory/commit", memoryCommand{Project: "project", Layer: "current", Slug: "current", Content: "approved fixture memory", Reason: "checked"}, 200)
 	f.post(t, "spawn", map[string]any{"name": "runner", "machine": "win", "kind": "codex", "cwd": "C:/repo", "task": "inspect the checkout", "acceptance": []AcceptanceCriterion{{ID: "proof", Check: "show the test result"}}}, 202)
 	w := waitEngine(t, f, "runner", func(w Worker) bool { return w.FirstTurn == "delivered" })
+	task, err := f.sp.ledger.GetTask(w.TaskID)
+	if err != nil || task.ProjectID != "project" {
+		t.Fatalf("tasks.project_id = %q err=%v, want project", task.ProjectID, err)
+	}
 	var prompt string
 	if err := f.sp.db.QueryRow("SELECT text FROM engine_prompts WHERE handle_id=?", w.HandleID).Scan(&prompt); err != nil {
 		t.Fatal(err)
 	}
-	requireContent(t, prompt, []string{"approved fixture memory", "inspect the checkout", `"id":"proof","check":"show the test result"`}, []string{"You are worker", "How this works:", " report --attempt-id ", "BLOCKED:"})
+	requireContent(t, prompt, []string{"inspect the checkout", `"id":"proof","check":"show the test result"`}, []string{"[Committed project memory:", "collie project-memory", "Propose evidence-backed", "You are worker", "How this works:", " report --attempt-id ", "BLOCKED:"})
 }
 
 func TestEngineCompletionOutcomes(t *testing.T) {

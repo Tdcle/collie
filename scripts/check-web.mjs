@@ -480,6 +480,9 @@ if (!memView.getEl("#panel-body").innerHTML.includes("<strong>详细数据与入
 if (!memHTML.includes("mem-flow-svg") || !memHTML.includes("mem-ins-list") || !memHTML.includes("mem-infer-tag") || !memHTML.includes("data-mem-note=\"notes/sfd-net.md\"")) {
   throw new Error("Expected #/memory active tab to render SVG flowchart, compact instructions list, inferred tag, and clickable note links");
 }
+if (!memHTML.includes("云端记忆仅服务主脑；项目规范由仓库 AGENTS.md / .agents/skills/ 自带")) {
+  throw new Error("Expected #/memory active tab to explain Hub memory vs repo AGENTS.md/.agents/skills/");
+}
 for (const fn of (memView.listeners.get("#panel-body:click") || [])) {
   await fn({ target: { closest: (s) => s === "[data-mem-jump]" ? { dataset: { memJump: "skills" } } : null } });
 }
@@ -2329,11 +2332,6 @@ await runMobileFullscreenScaleTests();
     const view = evalView.fixture.evalHTML({ charts: { latency: { sqlite_p95_ms: ms } } });
     assert(view.includes(`<span>SQLite 刷盘 P95</span><b class="is-${status}">`), `SQLite P95 at ${ms} ms`);
   }
-  for (const [pct, status] of [[null, "nodata"], [98, "ok"], [100, "ok"], [100.1, "err"]]) {
-    const view = evalView.fixture.evalHTML({ charts: { memory: { budget_p95_pct: pct } } });
-    const display = pct == null ? "—" : pct.toFixed(1) + "%";
-    assert(view.includes(`<span>首包预算占比 P95</span><b class="is-${status}">${display}</b>`), `First-packet budget P95 at ${pct}%`);
-  }
   const memoryView = evalView.fixture.evalHTML({ charts: { memory: { upfront_budget: 13312, upfront_bytes: 13313 } } });
   assert(memoryView.includes('公共常驻记忆（建议上限 13.0 KB）</span><b class="is-err">'), "Monitor must use the API budget");
 
@@ -2352,7 +2350,11 @@ await runMobileFullscreenScaleTests();
   assert(evalHTML24.includes('data-eval-diagnose="top"') && evalHTML24.includes("一键让主脑诊断"), "Expected top one-click Collie diagnose button");
   assert(!evalHTML24.includes("trace-list") && !evalHTML24.includes("tc-steps"), "Expected zero timeline or raw event stream markup in #/eval");
 
-  // Full utility payload, 5-panel order (utility first), fixed-window badges, SVG explore trend, zero-denominator em-dash, and legacy Hub fallback
+  const ghCss = fs.readFileSync("web/css/06-project-github.css", "utf8");
+  assert(/\.gh-branch-acts\s*:is\(select,\s*\.pick\)\s*\{[^}]*width:\s*auto;/.test(ghCss), "Desktop .gh-branch-acts picker must use width: auto so it stays on one line");
+  assert(/@media\s*\(max-width:\s*760px\)\s*\{[\s\S]*\.gh-pat-label\s*\{\s*flex:\s*0\s+0\s+auto;\s*\}/.test(ghCss), "Mobile .gh-pat-label must reset flex-basis to avoid tall blank gap");
+
+  // Full memory-health payload, 3 live panels (主脑记忆水位 · 交接与 Dream · 仓库规范效用), zero zombie indicators, SVG explore trend, zero-denominator em-dash, and legacy Hub fallback
   const fullPayload = {
     window: "24h",
     overall_status: "warn",
@@ -2362,8 +2364,10 @@ await runMobileFullscreenScaleTests();
         { id: "result_delivery_p95_s", label: "系统投递 P95", value: 12.3, display: "12.300s", expected: "<30s", status: "ok", sample_count: 10 },
         { id: "result_queue_p95_s", label: "主脑排队 P95", value: 154.6, display: "154.600s", expected: "观察值", status: "ok", sample_count: 3 },
       ] },
-      { id: "memory", label: "记忆与注入效果", active: true, metrics: [
-        { id: "memory_proposal_accept_pct", label: "记忆提议采纳率", value: 80, display: "80.0% (4/5)", expected: "观察值", status: "ok", sample_count: 5 },
+      { id: "memory", label: "记忆健康", active: true, metrics: [
+        { id: "memory_upfront_pct", label: "主脑常驻记忆水位", value: 66.7, display: "66.7% (8.0/12 KiB)", expected: "≤100%", status: "ok", sample_count: 1 },
+        { id: "memory_handover_fail_pct", label: "交接失效率", value: 12.5, display: "12.5% (1/8)", expected: "= 0%", status: "warn", sample_count: 8 },
+        { id: "memory_zombie_notes_pct", label: "僵尸笔记率（30 天）", value: 10.0, display: "10.0% (2/20)", expected: "<20%", status: "ok", sample_count: 20 },
       ] },
       { id: "delivery", label: "模型交付与效率", active: true, metrics: [
         { id: "delivery_first_pass_pct", label: "首交验收通过率", value: 85, display: "85.0% (17/20)", expected: "≥75%", status: "ok", sample_count: 20 },
@@ -2376,28 +2380,25 @@ await runMobileFullscreenScaleTests();
       engines: [{ engine: "codex", tasks: 12, outcomes: 10, accepted: 9, success_pct: 90, timed_tasks: 10, total_s: 320 }],
       nodes: [{ name: "Hub", os: "linux", local: true, online: true }],
       storage: { total_bytes: 102400, wal_bytes: 4096, engine_events_bytes: 51200, entries_bytes: 30000, triggers_bytes: 10000, other_bytes: 11200, wait_count: 0, busy_count: 0, max_tx_ms: 4.2 },
-      memory: { upfront_bytes: 8192, upfront_budget: 12288, total_bytes: 24576, notes_count: 20, open_tasks: 3, done_tasks: 8, budget_p95_pct: 84, project_hit_pct: 95, cross_project_leaks: 0, pending_proposals: 1, overdue_proposals: 0, dream_archive_count: 2, dream_days: [{ label: "12-28", ran: true, at: "04:00", bytes: 512 }] },
+      memory: { upfront_bytes: 8192, upfront_budget: 12288, total_bytes: 24576, notes_count: 20, open_tasks: 3, done_tasks: 8, dream_days: [{ label: "12-28", ran: true, at: "04:00", bytes: 512 }] },
       brain: { kind: "agy", machine: "Hub", model: "gemini-4-neon", effort: "high", queued_triggers: 0, pending_outbox: 0, dream_at: "04:00", quotas: [] },
       automation: { timers_enabled: 2, timers_total: 2, skills_count: 3, sync_conflicts: 0 },
       infra: { proxy_addr: "127.0.0.1:18793", proxy_up: true, cert_days_left: 5.2 },
     },
     utility: {
       zombie30: { bad: 2, n: 20, items: ["notes/foo.md"] },
-      first: { complete: 18, cut: 2, n: 20 },
       explore: [
         { project: "collie", day: "2026-12-27", p50: 2, p90: 6, n: 10 },
         { project: "collie", day: "2026-12-28", p50: 3, p90: 8, n: 12 },
       ],
-      noise: [{ project: "collie", doc: "conventions/a", rev: 2, miss: 10 }],
       handover: { bad: 1, n: 8 },
       rewrite7: 2,
       dream: { abnormal: 1, restored: 1, runs: 7 },
-      evidence: { bad: 2, n: 30, unknown: 3, items: ["doc:path"] },
     },
     anomalies: [
       { id: "dup_warn", severity: "warn", title: "重复告警", detail: "第一次出现 t123 e123", task_id: "t123", cli_hint: "collie ledger events --task t123" },
       { id: "dup_warn", severity: "warn", title: "重复告警", detail: "第二次出现 t123", task_id: "t123", cli_hint: "collie ledger events --task t123" },
-      { id: "crit_leak", severity: "crit", title: "跨项目误注", detail: "检测到误注 e123", task_id: "t_99", cli_hint: "collie ledger events --task t_99" },
+      { id: "crit_err", severity: "crit", title: "关键异常", detail: "检测到故障 e123", task_id: "t_99", cli_hint: "collie ledger events --task t_99" },
       { id: "warn_two", severity: "warn", title: "告警二", detail: "详情二", task_id: "t_2", cli_hint: "collie eval --window 24h" },
       { id: "warn_three", severity: "warn", title: "告警三", detail: "详情三", task_id: "t_3", cli_hint: "collie eval --window 24h" },
     ],
@@ -2414,48 +2415,45 @@ await runMobileFullscreenScaleTests();
   const idxBrain = fullHTML.indexOf('data-eval-panel="brain"');
   const idxNodes = fullHTML.indexOf('data-eval-panel="nodes"');
   const idxStor = fullHTML.indexOf('data-eval-panel="storage"');
-  assert(idxUtil > 0 && idxUtil < idxDeliv && idxDeliv < idxBrain && idxBrain < idxNodes && idxNodes < idxStor, "Expected 5 panels ordered: 记忆效用 -> 交付 -> 主脑 -> 节点 -> 存储");
-  for (const stage of ["供给", "效用", "摩擦", "腐化"]) {
-    assert(fullHTML.includes(`<span class="mon-stage-tag">${stage}</span>`), `Expected utility stage ${stage}`);
+  assert(idxUtil > 0 && idxUtil < idxDeliv && idxDeliv < idxBrain && idxBrain < idxNodes && idxNodes < idxStor, "Expected 5 panels ordered: 记忆健康 -> 交付 -> 主脑 -> 节点 -> 存储");
+  assert(fullHTML.includes("<h3>记忆健康</h3>") && fullHTML.includes("mon-util-stages is-3"), "Expected 3-block 记忆健康 panel");
+  for (const stage of ["主脑记忆水位", "交接与 Dream", "仓库规范效用"]) {
+    assert(fullHTML.includes(`<span class="mon-stage-tag">${stage}</span>`), `Expected memory health block ${stage}`);
   }
-  assert(fullHTML.includes("mon-util-stages") && fullHTML.includes("90.0%") && fullHTML.includes("完整 18/20 · 截断 2"), "Expected first packet complete rate");
-  assert(fullHTML.includes("提案采纳率") && fullHTML.includes("80.0%"), "Expected reused memory_proposal_accept_pct");
+  for (const zombie of ["首包完整率", "提案采纳率", "首包预算占比 P95", "项目命中", "跨项误注", "待审提案", "噪音条目", "Evidence 失效率"]) {
+    assert(!fullHTML.includes(zombie), `Zombie indicator ${zombie} must be removed from #/eval`);
+  }
   assert(fullHTML.includes("mon-explore-svg") && fullHTML.includes("mon-explore-grad") && fullHTML.includes("探索步数 · 2026-12-28") && fullHTML.includes("data-mon-tip-rows="), "Expected native SVG explore trend with tooltip metadata");
-  assert(fullHTML.includes("collie · conventions/a") && fullHTML.includes("rev 2 · miss 10"), "Expected noise item breakdown");
   assert(fullHTML.includes("12.5%") && fullHTML.includes("异常 1/8"), "Expected handover failure rate");
   assert(fullHTML.includes("2 次") && fullHTML.includes(">7 天</span>"), "Expected rewrite7 with fixed 7d badge");
   assert(fullHTML.includes("1 异常") && fullHTML.includes("共 7 次 · 恢复 1"), "Expected dream abnormal/restored metric");
   assert(fullHTML.includes("10.0%") && fullHTML.includes("2/20 篇") && fullHTML.includes("notes/foo.md") && fullHTML.includes(">30 天</span>"), "Expected zombie30 with fixed 30d badge and item chip");
-  assert(fullHTML.includes("6.7%") && fullHTML.includes("失效 2/30 · 未覆盖 3") && fullHTML.includes("doc:path") && fullHTML.includes(">当前</span>"), "Expected evidence failure rate with fixed current badge and item chip");
 
   // Dedup + severity sort + default 3-row cap
   assert(fullHTML.includes("4 项 · 已聚合 5 条"), "Expected 5 anomalies with duplicate (id,task_id) merged to 4 items");
   assert(fullHTML.includes("eval-issue-dup") && fullHTML.includes("×2"), "Expected duplicate count badge ×2");
-  assert(fullHTML.indexOf("跨项目误注") < fullHTML.indexOf("重复告警"), "Expected crit issue sorted above warn issues");
+  assert(fullHTML.indexOf("关键异常") < fullHTML.indexOf("重复告警"), "Expected crit issue sorted above warn issues");
   assert(fullHTML.includes("展开其余 1 项问题") && !fullHTML.includes("告警三"), "Expected default compact view to cap at 3 rows");
 
-  // Zero-denominator & uncovered display as "—"
+  // Zero-denominator display as "—"
   const zeroHTML = evalView.fixture.evalHTML({
     window: "24h",
     utility: {
       zombie30: { bad: 0, n: 0, items: [] },
-      first: { complete: 0, cut: 0, n: 0 },
       explore: [],
-      noise: [],
       handover: { bad: 0, n: 0 },
       rewrite7: 0,
       dream: { abnormal: 0, restored: 0, runs: 0 },
-      evidence: { bad: 0, n: 0, unknown: 3, items: [] },
     },
   });
-  assert(zeroHTML.includes("当前窗口暂无探索步数样本") && zeroHTML.includes("未覆盖 3 项") && (zeroHTML.match(/mon-util-val is-nodata">—</g) || []).length >= 5, "Expected zero denominators and uncovered evidence to render em-dash");
+  assert(zeroHTML.includes("当前窗口暂无探索步数样本") && (zeroHTML.match(/mon-util-val is-nodata">—</g) || []).length >= 3, "Expected zero denominators to render em-dash");
 
   // Legacy Hub fallback (missing utility field)
   const legacyPayload = { ...fullPayload };
   delete legacyPayload.utility;
   const legacyHTML = evalView.fixture.evalHTML(legacyPayload);
   assert(!legacyHTML.includes("mon-util-stages") && legacyHTML.includes("mon-panel-utility is-legacy"), "Expected legacy Hub without utility to hide new utility stages");
-  assert(legacyHTML.includes("公共常驻记忆（建议上限 12.0 KB）") && legacyHTML.includes("首包预算占比 P95") && legacyHTML.includes("近 7 天夜间 Dream 打卡"), "Expected legacy Hub fallback to keep Memory & Dream overview");
+  assert(legacyHTML.includes("公共常驻记忆（建议上限 12.0 KB）") && legacyHTML.includes("近 7 天夜间 Dream 打卡") && !legacyHTML.includes("首包预算占比 P95"), "Expected legacy Hub fallback to keep slim Memory & Dream overview");
 
   // Switch window to 7d (healthy, empty anomalies -> anomaly block omitted)
   for (const fn of (evalView.listeners.get("#panel-body:click") || [])) {
@@ -2559,8 +2557,8 @@ await runMobileFullscreenScaleTests();
   await diagSc.clickPanel("[data-eval-issues-more]", {});
   assert(diagSc.getEl("#panel-body").innerHTML.includes("告警三") && diagSc.getEl("#panel-body").innerHTML.includes("收起至前 3 项"), "Expected clicking expand-more to reveal 4th issue");
 
-  // Toggle detail of crit_leak::t_99
-  await diagSc.clickPanel("[data-eval-issue-toggle]", { dataset: { evalIssueToggle: "crit_leak::t_99" } });
+  // Toggle detail of crit_err::t_99
+  await diagSc.clickPanel("[data-eval-issue-toggle]", { dataset: { evalIssueToggle: "crit_err::t_99" } });
   assert(diagSc.getEl("#panel-body").innerHTML.includes('aria-expanded="true"') && diagSc.getEl("#panel-body").innerHTML.includes('data-eval-copy="collie ledger events --task t_99"'), "Expected toggling issue row to expand details and CLI copy");
 
   // Seed user draft & persist it in sessionStorage
@@ -2616,7 +2614,8 @@ await runMobileFullscreenScaleTests();
   await diagSc.clickPanel("[data-eval-diagnose]", { dataset: { evalDiagnose: "top" } });
   await diagSc.submitConfirm();
   const topText = diagSc.sayCalls[2].text || "";
-  assert(topText.includes("24h") && topText.includes("96.0% (24/25)") && topText.includes("notes/foo.md") && topText.includes("conventions/a") && topText.includes("doc:path"), "Expected top diagnose payload to carry window, metrics, and readable paths");
+  assert(topText.includes("24h") && topText.includes("96.0% (24/25)") && topText.includes("66.7% (8.0/12 KiB)") && topText.includes("notes/foo.md"), "Expected top diagnose payload to carry window, metrics, and readable paths");
+  assert(!topText.includes("conventions/a") && !topText.includes("doc:path"), "Top diagnose payload must omit removed noise/evidence items");
   assert(!/\bt123\b|\bt_99\b|\be123\b|\bt_42\b/.test(topText), "Top diagnose payload must never leak internal IDs");
   assert.equal(diagSc.getEl("#super-input").value, "保留我的草稿");
 

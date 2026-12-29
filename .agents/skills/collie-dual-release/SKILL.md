@@ -29,7 +29,7 @@ Web 跑 `node scripts/check-web.mjs` 做拼装后的运行时冒烟，另逐文�
 
 ### Win 构建环境
 
-用 `git clone -c core.autocrlf=false -c core.eol=lf --branch main --single-branch https://github.com/Tdcle/collie.git <新临时目录>` 建独立 `.git` 克隆，超时同上。避免默认 CRLF 检出和 linked worktree 缺失 `vcs.revision`。在克隆根目录核对提交后，按需选下面的构建步骤。输出放在仓库外，验收后清理本次构建目录和临时克隆。
+用 `git clone -c core.autocrlf=false -c core.eol=lf --branch main --single-branch https://github.com/Tdcle/collie.git <新临时目录>` 建独立 `.git` 克隆，超时同上。Win 端 Go 1.25.14 在 linked worktree 可能省略 `vcs.revision`，独立克隆可同时避免默认 CRLF 检出和缺失 `vcs.revision`。在克隆根目录核对提交后，按需选下面的构建步骤。输出放在仓库外，验收后清理本次构建目录和临时克隆。
 
 ```powershell
 $ErrorActionPreference = 'Stop'

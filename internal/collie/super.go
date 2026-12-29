@@ -41,10 +41,6 @@ type Super struct {
 	restoredWorkerRetries []string
 	recoverySeq           int
 	routerRetryPane       string
-	memoryMu              sync.Mutex // serialize project memory commits through projection publication
-	quietProjectMu        sync.Mutex
-	quietProjectLoaded    bool
-	quietProjectTurns     map[string]int
 	spawnMu               sync.Mutex
 	gitOperations         map[string]bool // protected by mu, reserved under spawnMu
 	requestMu             sync.Mutex
@@ -191,9 +187,6 @@ func newSuper(s *Server, dir string) (*Super, error) {
 	}
 	sp.ledger = NewTaskLedger(db)
 	sp.ledger.SetReadDB(roDB)
-	if err := sp.rebuildProjectMemoryProjections(); err != nil {
-		log.Printf("project memory projections: %v", err)
-	}
 	if sp.st, err = loadState(db, s.home); err != nil {
 		_ = sp.closeDB()
 		return nil, err
@@ -1696,24 +1689,10 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 		}
 	}
 
-	var packetKey string
-	if sp.db != nil && (target == routerName || contextWorker.AttemptID != "") {
-		session := ""
-		if len(nativeSession) > 0 {
-			session = nativeSession[0]
-		}
-		d, e := sp.memoryDelivery(target, pane, session, list, contextWorker, fresh || firstBrief, b.String())
-		if e != nil {
-			log.Printf("resolve prompt memory: %v", e)
-			return
-		}
-		packet, e := sp.prepareMemory(d)
-		if e != nil {
-			log.Printf("prepare prompt memory: %v", e)
-			return
-		}
-		b.WriteString(packet.Text)
-		packetKey = d.key
+	firstAttempt := firstBrief && contextWorker.AttemptID != ""
+	isRework := contextWorker.ReworkMode != "" && firstBrief || (len(list) > 0 && strings.HasPrefix(list[0].Key, "rework/"))
+	if target != routerName && firstBrief && !isRework && contextWorker.Role != "" && contextWorker.RoleNote != "" {
+		b.WriteString(roleConstraintContext(contextWorker.Role, contextWorker.RoleNote, b.String()))
 	}
 	if target == routerName {
 		sp.mu.Lock()
@@ -1727,13 +1706,20 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 	}
 	routerWake := target == routerName && slices.ContainsFunc(list, func(t *Trigger) bool { return t.OutboxID != "" })
 	var err error
-	firstAttempt := firstBrief && contextWorker.AttemptID != ""
 	if structuredDriver(contextWorker.Driver) {
 		triggerIDs := make([]string, 0, len(list))
 		for _, t := range list {
 			triggerIDs = append(triggerIDs, t.ID)
 		}
-		err = sp.engineSend(ctx, contextWorker, packetKey, triggerIDs, b.String(), firstAttempt)
+		opID := ""
+		if contextWorker.AttemptID != "" {
+			if firstAttempt {
+				opID = "brief/" + contextWorker.AttemptID
+			} else {
+				opID = "worker/" + contextWorker.AttemptID + "/" + strings.Join(triggerIDs, ",")
+			}
+		}
+		err = sp.engineSend(ctx, contextWorker, opID, triggerIDs, b.String(), firstAttempt)
 	} else if target == routerName {
 		err = sp.sendRouterEngine(ctx, b.String(), list, routerWake)
 	} else {
@@ -1792,11 +1778,6 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 	}
 	sp.mu.Lock()
 	var routerSessionToSave *routerEngineSession
-	if packetKey != "" && !firstAttempt {
-		if e := sp.acknowledgeMemory(packetKey, workerMemorySession(contextWorker)); e != nil {
-			log.Printf("acknowledge prompt memory: %v", e)
-		}
-	}
 	if fresh {
 		sp.routerFresh = false
 	}
@@ -2134,15 +2115,6 @@ func (sp *Super) showWorkerOrEvent(id string, fold bool) (string, bool) {
 	if wSnap.LastReport != "" {
 		// Never truncate the latest report body.
 		fmt.Fprintf(&b, "\nlast report (%s):\n%s\n", wSnap.ReportAt.Format("01-02 15:04"), wSnap.LastReport)
-	}
-	if !fold {
-		if roDB := sp.readDB(); roDB != nil && wSnap.AttemptID != "" {
-			var raw []byte
-			var packet ContextPacket
-			if roDB.QueryRow("SELECT packet FROM context_packets WHERE packet_key=?", "brief/"+wSnap.AttemptID).Scan(&raw) == nil && json.Unmarshal(raw, &packet) == nil && len(packet.Reasons) > 0 {
-				fmt.Fprintf(&b, "\ncontext %d/%d: %s\n", packet.Tokens, packet.Budget, strings.Join(packet.Reasons, ", "))
-			}
-		}
 	}
 	if wSnap.Note != "" {
 		fmt.Fprintf(&b, "\nnote: %s\n", wSnap.Note)

@@ -1033,3 +1033,24 @@ func TestDreamReadsPastTrimmedTail(t *testing.T) {
 		t.Fatalf("lines=%v err=%v", lines, err)
 	}
 }
+
+func TestCharBigramDice(t *testing.T) {
+	if s := charBigramDice("核心配置端口18793", "核心配置端口18793"); s != 1.0 {
+		t.Fatalf("identical dice = %v, want 1.0", s)
+	}
+	if s := charBigramDice("保留这一段\r\n\r\n核心配置", "保留这一段 核心配置"); s != 1.0 {
+		t.Fatalf("whitespace-normalized dice = %v, want 1.0", s)
+	}
+	if s := charBigramDice("保留这一段核心配置与端口18793", "保留这一段"); s >= dreamArchiveDiceThreshold {
+		t.Fatalf("truncated content dice = %v, want < %v", s, dreamArchiveDiceThreshold)
+	}
+	if s := charBigramDice("", ""); s != 1.0 {
+		t.Fatalf("empty dice = %v, want 1.0", s)
+	}
+	if s := charBigramDice("核心内容", ""); s != 0.0 {
+		t.Fatalf("non-empty vs empty dice = %v, want 0.0", s)
+	}
+	if c := charBigramCoverage("保留这一段核心配置", "其它说明 保留这一段核心配置 尾注"); c != 1.0 {
+		t.Fatalf("coverage = %v, want 1.0", c)
+	}
+}

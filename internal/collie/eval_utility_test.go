@@ -5,8 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -24,39 +22,11 @@ func readUtility(t *testing.T, sp *Super, since, now int64) memoryUtility {
 	return u
 }
 
-func utilityPacket(t *testing.T, sp *Super, key, session string, at int64, first bool, p ContextPacket) {
-	t.Helper()
-	b := ledgerOK[[]byte](t)(json.Marshal(p))
-	ledgerOK[sql.Result](t)(sp.db.Exec(`INSERT INTO context_packets(packet_key,session_key,project_id,first_turn,packet,versions,delivered_at)
- VALUES(?,?,'project',?,?,'{}',?)`, key, session, first, string(b), at))
-}
-
-func TestMemoryUtilityEmptyAndFirst(t *testing.T) {
-	s, sp := newTestServerEnv(t)
+func TestMemoryUtilityEmpty(t *testing.T) {
+	s, _ := newTestServerEnv(t)
 	u := getEval(t, s, "").Utility
-	if u.Noise == nil || u.Explore == nil || u.First.N+u.Zombie30.N+u.Dream.Runs+u.Rewrite7+u.Handover.N+u.Evidence.N+u.Evidence.Unknown != 0 {
+	if u.Explore == nil || u.Zombie30.N+u.Dream.Runs+u.Rewrite7+u.Handover.N != 0 {
 		t.Fatal(u)
-	}
-	now := time.Now()
-	src := ContextSource{"project", "current", "state", 1}
-	p := ContextPacket{Match: "exact", Sources: []ContextSource{src}}
-	utilityPacket(t, sp, "complete", "router/r", now.UnixMilli(), true, p)
-	utilityPacket(t, sp, "late", "router/r", now.UnixMilli(), false, p)
-	utilityPacket(t, sp, "unconfirmed", "router/r", 0, true, p)
-	utilityPacket(t, sp, "old", "router/r", now.Add(-48*time.Hour).UnixMilli(), true, p)
-	p.Partial = map[string]contextProgress{"current/state": {Rev: 1}}
-	utilityPacket(t, sp, "partial", "router/r", now.UnixMilli(), true, p)
-	p = ContextPacket{Match: "exact"}
-	utilityPacket(t, sp, "empty", "router/r", now.UnixMilli(), true, p)
-	p.Reasons = []string{"budget: current/state"}
-	utilityPacket(t, sp, "budget", "router/r", now.UnixMilli(), true, p)
-	p.Match = "ambiguous"
-	utilityPacket(t, sp, "notExact", "router/r", now.UnixMilli(), true, p)
-	if got := getEval(t, s, "").Utility.First; got.N != 3 || got.Cut != 2 || got.Complete != 1 {
-		t.Fatal(got)
-	}
-	if got := getEval(t, s, "?window=7d").Utility.First; got.N != 4 {
-		t.Fatal(got)
 	}
 }
 
@@ -92,16 +62,35 @@ func TestMemoryUtilityWorkerBeforeTruncationAndArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 	ledgerOK[sql.Result](t)(sp.db.Exec("UPDATE engine_events SET event=? WHERE seq=5", compact))
-	var a workerObservation
 	if err = sp.db.QueryRow("SELECT data FROM memory_obs WHERE k='worker/a'").Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
-	if err = json.Unmarshal(raw, &a); err != nil || !a.Paths["lib/w.go"] || !a.Paths["lib/a.go"] || !a.Paths["b.md"] {
+	if strings.Contains(string(raw), `"Paths"`) {
+		t.Fatalf("workerObservation must not store Paths anymore: %s", raw)
+	}
+	var a workerObservation
+	if err = json.Unmarshal(raw, &a); err != nil || a.Steps != 3 || !a.Wrote {
 		t.Fatal(a, err)
 	}
 	u := readUtility(t, sp, 0, time.Now().UnixMilli())
 	if len(u.Explore) != 1 || u.Explore[0].N != 1 || u.Explore[0].P50 != 3 || u.Explore[0].P90 != 3 {
 		t.Fatal(u)
+	}
+}
+
+func TestMemoryUtilityExploreTasksFallback(t *testing.T) {
+	_, sp := newTestServerEnv(t)
+	at := time.Now().UnixMilli()
+	c := ledgerContract()
+	c.TaskID, c.ProjectID = "t-exp", "proj-fallback"
+	ledgerOK[TaskReceipt](t)(sp.ledger.Dispatch("d-exp", c))
+	ledgerOK[TaskReceipt](t)(sp.ledger.StartAttempt("s-exp", AttemptSpec{TaskID: "t-exp", AttemptID: "a-exp"}))
+	if err := putObservation(sp.db, "explore", "a-exp", "", at, 4); err != nil {
+		t.Fatal(err)
+	}
+	u := readUtility(t, sp, at, at)
+	if len(u.Explore) != 1 || u.Explore[0].Project != "proj-fallback" || u.Explore[0].P50 != 4 || u.Explore[0].P90 != 4 || u.Explore[0].N != 1 {
+		t.Fatalf("explore fallback = %+v", u.Explore)
 	}
 }
 
@@ -193,40 +182,6 @@ func TestMemoryUtilityNativeRouter(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("router did not consume observations")
-}
-
-func TestMemoryUtilityNoiseByRevision(t *testing.T) {
-	sp, w, _ := watchFixture(t)
-	watchEvent(t, sp, w, ToolActivity{emptyEvent(w, 1).EventHeader, "read", "read", "completed", json.RawMessage(`{"path":"lib/hit.go"}`)})
-	end := emptyEvent(w, 2)
-	end.FinalText = "done"
-	watchEvent(t, sp, w, end)
-	src := ContextSource{"project", "conventions", "a", 2}
-	add := func(i int, ref string) {
-		p := ContextPacket{Match: "exact", Sources: []ContextSource{src}, Text: "\nEvidence (conventions/a): " + ref}
-		utilityPacket(t, sp, fmt.Sprint(i), "worker/a", int64(i), false, p)
-	}
-	for i := 1; i <= 9; i++ {
-		add(i, "lib/miss.go:7")
-	}
-	add(10, "https://example.com/x")
-	src.Rev++
-	add(11, "lib/miss.go")
-	src.Rev--
-	if got := readUtility(t, sp, 0, 11).Noise; len(got) != 0 {
-		t.Fatal(got)
-	}
-	add(12, "lib/miss.go")
-	if got := readUtility(t, sp, 0, 12).Noise; len(got) != 1 || got[0].Rev != 2 || got[0].Miss != 10 {
-		t.Fatal(got)
-	}
-	if got := readUtility(t, sp, 2, 12).Noise; len(got) != 0 {
-		t.Fatal(got)
-	}
-	add(13, "./lib/hit.go#L5")
-	if got := readUtility(t, sp, 0, 13).Noise; len(got) != 0 {
-		t.Fatal(got)
-	}
 }
 
 func TestMemoryUtilityNoteCoverage(t *testing.T) {
@@ -356,64 +311,6 @@ func TestMemoryUtilityDreamGuard(t *testing.T) {
 	}
 	sp.finishDream(ctx, &dreamRun{at: time.Now(), reason: "manual"})
 	if got := readUtility(t, sp, 0, time.Now().UnixMilli()).Dream; got.Runs != 1 || got.Abnormal != 1 || got.Restored != 1 {
-		t.Fatal(got)
-	}
-}
-
-func TestMemoryUtilityEvidence(t *testing.T) {
-	sp := testProjectMemory(t)
-	s := &Server{home: t.TempDir(), sup: sp, fleet: newFleet("hub", "")}
-	sp.s = s
-	ctx := context.Background()
-	local := &Project{Cwd: s.home}
-	if err := os.WriteFile(s.home+"/ok.go", []byte("ok"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if s.probeEvidence(ctx, local, "ok.go") != 200 || s.probeEvidence(ctx, local, "missing.go") != 404 {
-		t.Fatal("local")
-	}
-	p := &Project{ID: "project", Machine: "node", Cwd: "/repo"}
-	if s.probeEvidence(ctx, p, "missing.go") != 0 {
-		t.Fatal("offline")
-	}
-	projectStore.Lock()
-	old, loaded := projectStore.list, projectStore.loaded
-	projectStore.list, projectStore.loaded = []*Project{p}, true
-	projectStore.Unlock()
-	defer func() {
-		projectStore.Lock()
-		projectStore.list, projectStore.loaded = old, loaded
-		projectStore.Unlock()
-	}()
-	calls := 0
-	tr := &nodeHTTPTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		if r.URL.Path != "/api/file" || r.URL.Query().Get("meta") != "1" || r.URL.Query().Get("project_root") != "/repo" {
-			t.Fatal(r.URL)
-		}
-		w.WriteHeader(map[string]int{"/repo/gone.go": 404, "/repo/ok.go": 200, "/repo/private.go": 403, "/repo/busy.go": 503}[r.URL.Query().Get("path")])
-	})}
-	s.fleet.attach(&Machine{ID: "node", Online: true, client: &http.Client{Transport: tr}})
-	ledgerOK[TaskReceipt](t)(sp.ledger.Dispatch("d", ledgerContract()))
-	ledgerOK[TaskReceipt](t)(sp.ledger.StartAttempt("a", AttemptSpec{TaskID: "t", AttemptID: "a", WorkerName: testWorker.Name}))
-	edit := memoryEdit("current", "reviewed")
-	edit.SourceTaskID, edit.SourceAttemptID = "t", "a"
-	proposal := ledgerOK[string](t)(sp.SubmitProposal(testWorker, edit, []string{"gone.go:42", "ok.go", "private.go", "busy.go", "git/abcdef", "https://example.org/doc.md"}))
-	ledgerOK[string](t)(sp.ApproveProposal(testReviewer, proposal, ProjectMemoryReview{Reason: "ok"}))
-	for range 2 {
-		if err := sp.refreshEvidence(ctx); err != nil {
-			t.Fatal(err)
-		}
-	}
-	now := time.Now()
-	if got := readUtility(t, sp, 0, now.UnixMilli()).Evidence; got.N != 2 || got.Bad != 1 || got.Unknown != 4 || len(got.Items) != 1 || calls != 4 {
-		t.Fatal(got, calls)
-	}
-	if got := readUtility(t, sp, 0, now.Add(2*evidenceTTL).UnixMilli()).Evidence; got.N != 0 || got.Unknown != 6 {
-		t.Fatal(got)
-	}
-	ledgerOK[sql.Result](t)(sp.db.Exec("UPDATE project_memory_docs SET rev=2"))
-	if got := readUtility(t, sp, 0, now.UnixMilli()).Evidence; got.N+got.Unknown != 0 {
 		t.Fatal(got)
 	}
 }

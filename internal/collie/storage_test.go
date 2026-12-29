@@ -72,7 +72,6 @@ func TestRetentionReplica(t *testing.T) {
 		"UPDATE task_outbox SET status='pending'",
 		"UPDATE task_attempts SET ended_at=0",
 		"UPDATE tasks SET updated_at=9999999999999",
-		"INSERT INTO project_memory_proposals VALUES('p','project','tasks','slug',0,'','[]','pending','w','t','a',NULL,NULL)",
 		"INSERT INTO task_requests(request_id,task_id,attempt_id,kind,blocking,prompt,native_request_id,dialog_fingerprint,status,version,created_at) VALUES('q','t','a','approval',1,'','','','open',1,1)",
 	} {
 		exec(q)
@@ -82,7 +81,6 @@ func TestRetentionReplica(t *testing.T) {
 		if _, err := retention(t.Context(), db, now, p.Digest); err == nil {
 			t.Fatal("stale plan")
 		}
-		exec("DELETE FROM project_memory_proposals")
 		exec("DELETE FROM task_requests")
 		age()
 	}
@@ -574,25 +572,7 @@ func TestRetentionNarrowedExclusions(t *testing.T) {
 		return ledgerOK[retentionPlan](t)(retention(t.Context(), db, now, ""))
 	}
 
-	// 1. project_memory_revisions no longer blocks terminal task eligibility.
-	exec("INSERT INTO project_memory_revisions(rev_id,project_id,layer,slug,base_rev,new_rev,before_hash,after_hash,before_content,after_content,author,reviewer,source_task_id,source_attempt_id,reason,created_at) VALUES('rev-1','p','conventions','s',0,1,'','h1','','body','router','router','t','a','init',?)", old)
-	if p := preview(); p.Rows != 2 {
-		t.Fatalf("revisions should not block retention, got %+v", p)
-	}
-
-	// 2. Only pending proposals block; approved/rejected proposals do not.
-	exec("INSERT INTO project_memory_proposals VALUES('p-app','p','conventions','s',1,'b','[]','approved','w','t','a',?,?)", old, old)
-	exec("INSERT INTO project_memory_proposals VALUES('p-rej','p','conventions','s',1,'b','[]','rejected','w','t','a',?,?)", old, old)
-	if p := preview(); p.Rows != 2 {
-		t.Fatalf("approved/rejected proposals should not block retention, got %+v", p)
-	}
-	exec("INSERT INTO project_memory_proposals VALUES('p-pend','p','conventions','s',1,'b','[]','pending','w','t','a',?,NULL)", old)
-	if p := preview(); p.Rows != 0 {
-		t.Fatalf("pending proposal must still block retention, got %+v", p)
-	}
-	exec("DELETE FROM project_memory_proposals WHERE proposal_id='p-pend'")
-
-	// 3. Shared handle_id blocks only when related task y is active or ended_at >= cutoff.
+	// Shared handle_id blocks only when related task y is active or ended_at >= cutoff.
 	ledgerOK[TaskReceipt](t)(l.Dispatch("d2", DispatchContractV1{TaskID: "t2", ThreadID: mainThread, Role: "worker", ContractVersion: 1, Goal: "followup"}))
 	ledgerOK[TaskReceipt](t)(l.StartAttempt("s2", AttemptSpec{TaskID: "t2", AttemptID: "a2", Driver: appDriver, HandleID: w.HandleID, Epoch: w.Epoch, Machine: w.Machine, Engine: "codex", WorkerName: w.Name}))
 	// Active y (status=starting, ended_at=0) -> blocks.

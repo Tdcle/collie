@@ -181,7 +181,6 @@ type workerObservation struct {
 	Cwd        string
 	Pending    map[string]memoryTool `json:",omitempty"`
 	Seen       map[string]bool       `json:",omitempty"`
-	Paths      map[string]bool       `json:",omitempty"`
 	Steps      int
 	Wrote, Gap bool
 	First      int64
@@ -219,9 +218,6 @@ func (m *ledgerMutation) observeWorker(w Worker, events []decodedEngineRecord, g
 	if a.Seen == nil {
 		a.Seen = map[string]bool{}
 	}
-	if a.Paths == nil {
-		a.Paths = map[string]bool{}
-	}
 	for _, d := range events {
 		v, ok := d.event.(*ToolActivity)
 		if !ok {
@@ -253,14 +249,6 @@ func (m *ledgerMutation) observeWorker(w Worker, events []decodedEngineRecord, g
 			continue
 		}
 		delete(a.Pending, id)
-		if t.Failed || !(t.Read || t.Write) {
-			continue
-		}
-		for _, p := range t.Paths {
-			if name := observedPath(a.Cwd, p); name != "" {
-				a.Paths[name] = true
-			}
-		}
 	}
 	return putObservation(m.tx, "worker", w.AttemptID, m.task.ProjectID, m.now, a)
 }

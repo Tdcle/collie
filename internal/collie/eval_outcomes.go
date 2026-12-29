@@ -30,6 +30,10 @@ func metricBasis(id, window string) (string, string) {
 		return scope + "与本次运行交集", "最近至多 256 次成功事务"
 	case "win_connections", "win_reconnects":
 		return scope + "与本次运行交集", "Windows 隧道连接"
+	case "memory_upfront_pct":
+		return "当前", "12 KiB 常驻预算"
+	case "memory_zombie_notes_pct":
+		return "近 30 天", "连续存在满 30 天的专题笔记"
 	}
 	return scope, map[string]string{
 		"dispatch_first_success": "已有启动结论的首次尝试",
@@ -40,11 +44,9 @@ func metricBasis(id, window string) (string, string) {
 		"receipt_conflicts":     "账本事件", "duplicate_wakes": "唤醒及重复回执",
 		"delivery_first_pass_pct": "首次验收任务", "delivery_avg_rework_rounds": "首次验收任务",
 		"delivery_escalation_count": "验收决定", "delivery_review_isolation_count": "新派任务",
-		"dream_archive_count": "归档记录", "delivery_engine_breakdown": "各引擎已验或故障任务",
-		"memory_budget_p95_pct": "含来源的已投递首包", "memory_project_hit_pct": "有项目意图的已投递首包",
-		"memory_cross_project_leaks": "已投递记忆包", "memory_proposal_accept_pct": "已审核提议",
-		"memory_conflict_reverts": "修订、冲突和拒绝记录",
-		"execution_failures":      "启动尝试", "active_cancellations": "启动尝试", "awaiting_review": "启动尝试",
+		"delivery_engine_breakdown": "各引擎已验或故障任务",
+		"memory_handover_fail_pct":  "已完成两轮观测的交接",
+		"execution_failures":        "启动尝试", "active_cancellations": "启动尝试", "awaiting_review": "启动尝试",
 	}[id]
 }
 

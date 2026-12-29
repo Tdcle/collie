@@ -25,7 +25,7 @@ var cliCommands = map[string]func([]string) error{
 	"accept": func(args []string) error { return cliReview("accept", args) }, "rework": func(args []string) error { return cliReview("rework", args) },
 	"subscribe": cliSubscribe, "stop": cliStop, "answer": cliAnswer, "show": cliShow, "list": cliList,
 	"timer": cliTimer, "say": cliSay, "hook": cliHook, "pair": cliPair, "exec": cliExec,
-	"eval": cliEval, "ledger": cliLedger, "project-memory": cliProjectMemory, "db": cliDB,
+	"eval": cliEval, "ledger": cliLedger, "db": cliDB,
 }
 
 func collieDir() string {
@@ -70,12 +70,8 @@ func cliRequest(method, path string, body any) (*http.Response, error) {
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Content-Type", "application/json")
 	if cwd, _ := os.Getwd(); strings.HasPrefix(path, "/api/super/") && samePath(cwd, filepath.Join(collieDir(), "router")) {
-		file, header := routerCLIGrantFile, "X-Collie-Router-CLI"
-		if strings.HasPrefix(path, "/api/super/project-memory/") {
-			file, header = reviewGrantFile, "X-Collie-Memory-Review"
-		}
-		if grant, e := os.ReadFile(filepath.Join(cwd, file)); e == nil && len(grant) == 64 {
-			req.Header.Set(header, string(grant))
+		if grant, e := os.ReadFile(filepath.Join(cwd, routerCLIGrantFile)); e == nil && len(grant) == 64 {
+			req.Header.Set("X-Collie-Router-CLI", string(grant))
 		}
 	}
 	client := &http.Client{Timeout: 30 * time.Second, Transport: hubDirectTransport()}
@@ -1002,7 +998,7 @@ You are the single always-on router between one human and coding-agent workers a
 {{LAYOUT}}
 Update ` + "`instructions.md`" + ` and ` + "`tasks/`" + ` as you go (move finished tasks to ` + "`tasks/done/`" + `); save reusable findings to ` + "`memory/notes/`" + ` and agent quirks to ` + "`memory/notes/agents.md`" + `.
 Log user-defined terms in topic notes and check them before heavy work.
-For project-scoped memory use ` + "`project-memory write|show|search|proposals|approve|revert|restore`" + ` (` + "`--help`" + ` for flags); write or approve only project-wide, cross-session architectural hard constraints and recurring pitfalls (reject single-change changelogs, local UI details, or one-off test commands).
+Project conventions and workflows belong in each repository's ` + "`AGENTS.md`" + ` and ` + "`.agents/skills/`" + `, not Hub memory.
 
 ## Tools (CLI binary: ` + "`{{BIN}}`" + `; run ` + "`<cmd> --help`" + ` for full flags)
 - ` + "`reply [--re WORKER] [--interim] [--opt \"choice\"]... [--check] - <<'EOF'`" + ` — ` + "`--opt`" + `: decisions or actionable next steps (2–4 buttons, recommended first); ` + "`--check`" + `: needs human action without ` + "`--opt`" + `.

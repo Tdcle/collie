@@ -46,7 +46,7 @@ func checkMemoryPath(root, rel string) error {
 
 func (s *Server) writableMemoryRel(w http.ResponseWriter, rel string) bool {
 	if projectMemoryRel(rel) {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": ErrProjectMemoryReadOnly.Error()})
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "legacy project memory directory is read-only"})
 		return false
 	}
 	if !filepath.IsLocal(rel) {

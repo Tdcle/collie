@@ -249,7 +249,6 @@ func (sp *Super) pushRouterToNode(ctx context.Context, machine string) (string, 
 		return "", err
 	}
 	if sp.s.token != "" {
-		files = append(files, routerSyncItem{reviewGrantFile, sp.s.reviewGrant(machine)})
 		files = append(files, routerSyncItem{routerCLIGrantFile, sp.s.machineGrant("router/cli/", machine)})
 	}
 	m, err := sp.outbound(files, false)

@@ -104,11 +104,8 @@ WITH eligible AS MATERIALIZED (
  AND NOT EXISTS(SELECT 1 FROM task_requests r WHERE r.task_id=t.task_id AND r.status='open')
  AND NOT EXISTS(SELECT 1 FROM task_outbox o WHERE o.task_id=t.task_id AND o.status='pending')
  AND NOT EXISTS(SELECT 1 FROM tasks x WHERE x.parent_task_id=t.task_id OR x.review_of_task_id=t.task_id)
- AND NOT EXISTS(SELECT 1 FROM project_memory_docs d WHERE d.project_id=t.project_id AND d.layer='tasks' AND d.slug=t.task_id)
- AND NOT EXISTS(SELECT 1 FROM project_memory_proposals x WHERE x.source_task_id=t.task_id AND x.status='pending')
  AND NOT EXISTS(SELECT 1 FROM task_attempts x WHERE x.task_id=t.task_id AND (
  EXISTS(SELECT 1 FROM triggers g WHERE g.status='queued' AND (json_extract(g.data,'$.memory_task')=t.task_id OR x.attempt_id IN (json_extract(g.data,'$.attempt_id'),json_extract(g.data,'$.source_attempt_id'))))
- OR EXISTS(SELECT 1 FROM context_packets p WHERE p.packet_key='brief/'||x.attempt_id AND delivered_at=0)
  OR EXISTS(SELECT 1 FROM workers w WHERE coalesce(json_extract(w.data,'$.ended'),0)=0 AND (json_extract(w.data,'$.attempt_id')=x.attempt_id OR json_extract(w.data,'$.handle_id')=x.handle_id))
  OR EXISTS(SELECT 1 FROM notebook_pins p WHERE p.worker=x.worker_name AND p.worker<>'')
  OR EXISTS(SELECT 1 FROM task_attempts y WHERE y.task_id<>x.task_id AND (y.previous_attempt_id=x.attempt_id OR (x.handle_id<>'' AND y.handle_id=x.handle_id AND (y.ended_at<=0 OR y.ended_at>=?1 OR y.status NOT IN ('completed','cancelled','failed','interrupted','superseded')))))

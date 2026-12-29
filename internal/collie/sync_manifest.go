@@ -342,7 +342,7 @@ func (sp *Super) outbound(files []routerSyncItem, skills bool) (treeManifest, er
 
 func hubGenerated(p string) bool {
 	switch p {
-	case "ROUTER.md", "CLAUDE.md", "AGENTS.md", ".claude/settings.json", "memory/messages.md", reviewGrantFile, routerCLIGrantFile:
+	case "ROUTER.md", "CLAUDE.md", "AGENTS.md", ".claude/settings.json", "memory/messages.md", ".collie-memory-review", routerCLIGrantFile:
 		return true
 	}
 	return false

@@ -380,3 +380,173 @@ func TestTrimAndLoadBoundedWorkersAndDismissed(t *testing.T) {
 	}
 }
 
+func TestOpenDBDualStateProjectMemoryCompat(t *testing.T) {
+	removedObjects := []string{
+		"project_memory_docs", "project_memory_revisions", "project_memory_proposals",
+		"dream_trace", "proposal_clock", "context_packets", "memory_review_events",
+		"proposal_stamp", "memory_proposal_rejected",
+	}
+
+	t.Run("fresh_db_skips_removed_schema_keeps_memory_obs", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "fresh.db")
+		db, err := openDB(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var obsCount int
+		if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='memory_obs'`).Scan(&obsCount); err != nil || obsCount != 1 {
+			t.Fatalf("memory_obs missing: count=%d err=%v", obsCount, err)
+		}
+		var idxCount int
+		if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='index' AND name='memory_obs_window'`).Scan(&idxCount); err != nil || idxCount != 1 {
+			t.Fatalf("memory_obs_window missing: count=%d err=%v", idxCount, err)
+		}
+		for _, name := range removedObjects {
+			var n int
+			if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name=?`, name).Scan(&n); err != nil || n != 0 {
+				t.Fatalf("fresh db must not create removed object %s: count=%d err=%v", name, n, err)
+			}
+		}
+		s := &Server{sup: &Super{dir: t.TempDir(), db: db, roDB: db, ledger: NewTaskLedger(db), st: defaultState("")}}
+		_ = getEval(t, s, "")
+		if _, err := s.sup.runStorageGC(t.Context(), time.Now(), 10, 1); err != nil {
+			t.Fatalf("runStorageGC on fresh db: %v", err)
+		}
+		if _, err := retention(t.Context(), db, time.Now(), ""); err != nil {
+			t.Fatalf("retention on fresh db: %v", err)
+		}
+		if _, err := s.sup.listWork(listOptions{}); err != nil {
+			t.Fatalf("listWork on fresh db: %v", err)
+		}
+		if err := s.sup.inventoryNotes(t.Context(), time.Now()); err != nil {
+			t.Fatalf("inventoryNotes on fresh db: %v", err)
+		}
+	})
+
+	t.Run("legacy_db_preserves_old_tables_and_unblocks_gc", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "legacy.db")
+		legacyDB, err := openDB(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const legacyDDL = `
+CREATE TABLE project_memory_docs (
+ project_id TEXT NOT NULL, layer TEXT NOT NULL, slug TEXT NOT NULL, content TEXT NOT NULL,
+ rev INTEGER NOT NULL, content_hash TEXT NOT NULL, PRIMARY KEY(project_id,layer,slug)
+);
+CREATE TABLE project_memory_revisions (
+ rev_id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL, layer TEXT NOT NULL, slug TEXT NOT NULL,
+ base_rev INTEGER NOT NULL, new_rev INTEGER NOT NULL, before_hash TEXT NOT NULL, after_hash TEXT NOT NULL,
+ before_content TEXT NOT NULL, after_content TEXT NOT NULL, author TEXT NOT NULL, reviewer TEXT NOT NULL,
+ source_task_id TEXT NOT NULL, source_attempt_id TEXT NOT NULL, reason TEXT NOT NULL, created_at INTEGER NOT NULL,
+ proposal_id TEXT, reverts_rev_id TEXT
+);
+CREATE TABLE project_memory_proposals (
+ proposal_id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL, layer TEXT NOT NULL, slug TEXT NOT NULL,
+ base_rev INTEGER NOT NULL, proposed_content TEXT NOT NULL, evidence_refs TEXT NOT NULL, status TEXT NOT NULL,
+ author TEXT NOT NULL, source_task_id TEXT NOT NULL, source_attempt_id TEXT NOT NULL, reviewer TEXT, reason TEXT
+);
+CREATE VIEW dream_trace AS SELECT project_id, rev_id AS archive, rev_id AS original, rev_id AS source_edit FROM project_memory_revisions;
+CREATE TABLE proposal_clock(proposal_id TEXT PRIMARY KEY, observed_at INTEGER NOT NULL, legacy INTEGER NOT NULL);
+CREATE TRIGGER proposal_stamp AFTER INSERT ON project_memory_proposals BEGIN
+ INSERT INTO proposal_clock VALUES(new.proposal_id, 1, 0);
+END;
+CREATE TABLE context_packets (
+ packet_key TEXT PRIMARY KEY, session_key TEXT NOT NULL, project_id TEXT NOT NULL,
+ native_session TEXT NOT NULL DEFAULT '', first_turn INTEGER NOT NULL, packet TEXT NOT NULL,
+ versions TEXT NOT NULL, delivered_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE memory_review_events (kind TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TRIGGER memory_proposal_rejected AFTER UPDATE OF status ON project_memory_proposals
+ WHEN old.status='pending' AND new.status='rejected' BEGIN
+ INSERT INTO memory_review_events VALUES('rejected', 1);
+END;`
+		if _, err := legacyDB.Exec(legacyDDL); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		old := now.Add(-10 * 24 * time.Hour).UnixMilli()
+		l := NewTaskLedger(legacyDB)
+		d := ledgerContract()
+		d.TaskID, d.ProjectID = "t-old", "proj"
+		if _, err := l.Dispatch("d-old", d); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.StartAttempt("s-old", AttemptSpec{TaskID: "t-old", AttemptID: "a-old", Driver: appDriver, HandleID: "h-old", Epoch: 1, Machine: "win", Engine: "codex", WorkerName: "w-old"}); err != nil {
+			t.Fatal(err)
+		}
+		evRaw, err := MarshalEngineEvent(&ToolActivity{
+			EventHeader: EventHeader{TurnRef: TurnRef{SessionRef: SessionRef{WorkerID: "w-old", HandleID: "h-old", Epoch: 1}, TurnID: "turn-1"}, Sequence: 1},
+			ItemID:      "tool-1", Type: "shell", Phase: "completed", Item: json.RawMessage(`{"aggregatedOutput":"` + strings.Repeat("x", 1200) + `"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		endRaw, err := MarshalEngineEvent(&TurnCompleted{
+			EventHeader: EventHeader{TurnRef: TurnRef{SessionRef: SessionRef{WorkerID: "w-old", HandleID: "h-old", Epoch: 1}, TurnID: "turn-1"}, Sequence: 2},
+			Status:      "completed", FinalText: "done",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, stmt := range []struct {
+			q    string
+			args []any
+		}{
+			{`INSERT INTO engine_events VALUES('win','a-old','h-old',1,1,1,?)`, []any{evRaw}},
+			{`INSERT INTO engine_events VALUES('win','a-old','h-old',1,2,2,?)`, []any{endRaw}},
+			{`UPDATE tasks SET schedule_state='terminal', updated_at=? WHERE task_id='t-old'`, []any{old}},
+			{`UPDATE task_attempts SET status='completed', ended_at=? WHERE attempt_id='a-old'`, []any{old}},
+			{`UPDATE task_outbox SET status='delivered' WHERE task_id='t-old'`, nil},
+			{`INSERT INTO project_memory_docs VALUES('proj','tasks','t-old','old task doc',1,'h1')`, nil},
+			{`INSERT INTO project_memory_proposals VALUES('prop-1','proj','tasks','t-old',1,'pending body','[]','pending','w-old','t-old','a-old',NULL,NULL)`, nil},
+			{`INSERT INTO context_packets VALUES('brief/a-old','worker/a-old','proj','',1,'{}','{}',0)`, nil},
+		} {
+			if _, err := legacyDB.Exec(stmt.q, stmt.args...); err != nil {
+				t.Fatalf("%s: %v", stmt.q, err)
+			}
+		}
+		if err := legacyDB.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Reopen with current openDB: never drops legacy objects, integrity ok, GC unblocked.
+		reopened, err := openDB(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened.Close()
+		var integrity string
+		if err := reopened.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil || integrity != "ok" {
+			t.Fatalf("integrity_check = %q err=%v", integrity, err)
+		}
+		for _, name := range removedObjects {
+			var n int
+			if err := reopened.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name=?`, name).Scan(&n); err != nil || n != 1 {
+				t.Fatalf("legacy object %s must remain untouched: count=%d err=%v", name, n, err)
+			}
+		}
+		var docCnt, propCnt, pktCnt int
+		if err := reopened.QueryRow(`SELECT (SELECT count(*) FROM project_memory_docs),(SELECT count(*) FROM project_memory_proposals),(SELECT count(*) FROM context_packets)`).Scan(&docCnt, &propCnt, &pktCnt); err != nil || docCnt != 1 || propCnt != 1 || pktCnt != 1 {
+			t.Fatalf("legacy rows mutated: docs=%d props=%d pkts=%d err=%v", docCnt, propCnt, pktCnt, err)
+		}
+		plan, err := retention(t.Context(), reopened, now, "")
+		if err != nil || plan.Rows != 1 {
+			t.Fatalf("legacy project_memory/context_packets rows must not block retention: plan=%+v err=%v", plan, err)
+		}
+		s := &Server{sup: &Super{dir: t.TempDir(), db: reopened, roDB: reopened, ledger: NewTaskLedger(reopened), st: defaultState("")}}
+		_ = getEval(t, s, "")
+		gcPlan, err := s.sup.runStorageGC(t.Context(), now, 10, 1)
+		if err != nil || gcPlan.CompactedRows != 1 {
+			t.Fatalf("legacy rows must not block runStorageGC: plan=%+v err=%v", gcPlan, err)
+		}
+		if _, err := s.sup.listWork(listOptions{}); err != nil {
+			t.Fatalf("listWork on legacy db: %v", err)
+		}
+		if err := s.sup.inventoryNotes(t.Context(), now); err != nil {
+			t.Fatalf("inventoryNotes on legacy db: %v", err)
+		}
+	})
+}
+

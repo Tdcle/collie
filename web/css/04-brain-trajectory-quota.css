@@ -794,6 +794,7 @@ dialog.sheet.tm-modal > form {
 .mon-node-foot { font-size: 11.5px; color: var(--fg-3); padding: 2px 2px 0; font-variant-numeric: tabular-nums; }
 
 .mon-pill-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.mon-pill-grid.is-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .mon-mini-stat {
   display: flex; align-items: baseline; justify-content: space-between; gap: 6px;
   padding: 8px 10px; border-radius: 10px; background: var(--bg-2); border: 1px solid var(--line);
@@ -806,10 +807,11 @@ dialog.sheet.tm-modal > form {
 .mon-mini-stat[data-mon-tip-rows] { cursor: default; transition: border-color .12s; }
 .mon-mini-stat[data-mon-tip-rows]:hover { border-color: var(--line-2); }
 
-/* Memory Utility 4-Stage Panel (供给 → 效用 → 摩擦 → 腐化) */
+/* Memory Health 3-Block Panel (主脑记忆水位 · 交接与 Dream · 仓库规范效用) */
 .mon-util-stages {
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; min-width: 0;
 }
+.mon-util-stages.is-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .mon-util-stage {
   display: flex; flex-direction: column; gap: 9px; min-width: 0;
   padding: 12px 13px; border-radius: 12px;
@@ -888,14 +890,6 @@ dialog.sheet.tm-modal > form {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .mon-util-chip.is-more { color: var(--fg-3); font-family: var(--mono); flex: none; }
-.mon-noise-list { display: grid; gap: 4px; margin-top: 2px; min-width: 0; }
-.mon-noise-row {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0;
-  padding: 4px 7px; border-radius: 6px; background: var(--bg-2); border: 1px solid var(--line);
-  font-size: 11px;
-}
-.mon-noise-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-2); }
-.mon-noise-meta { flex: none; color: var(--fg-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .mon-dream-block { margin-top: auto; padding-top: 2px; }
 
 /* 7-day Dream Streak Strip */
@@ -934,7 +928,7 @@ dialog.sheet.tm-modal > form {
   .mon-kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (max-width: 960px) {
-  .mon-grid, .mon-split, .mon-util-stages { grid-template-columns: 1fr; }
+  .mon-grid, .mon-split, .mon-util-stages, .mon-util-stages.is-3 { grid-template-columns: 1fr; }
 }
 @media (max-width: 640px) {
   .mon-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

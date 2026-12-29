@@ -46,17 +46,15 @@ func (r *evalReport) deliveryMetrics(ctx context.Context, tx *sql.Tx, since, now
 		status = "warn"
 	}
 	r.add(3, metric("delivery_avg_rework_rounds", "平均返工轮数", "≤1.2 轮", "这批首验任务截至当前的返工决定数 / 首验任务数。", avg, fmt.Sprintf("%.2f 轮", avg), status, reviewed), "")
-	var escalation, reviews, isolated, archived int
+	var escalation, reviews, isolated int
 	err = tx.QueryRowContext(ctx, `SELECT count(*),count(*) FILTER(WHERE payload_json->>'escalation_suggested'=1),
- (SELECT count(*) FROM tasks WHERE review_of_task_id!='' AND created_at BETWEEN ?1 AND ?2),
- (SELECT count(*) FROM memory_review_events WHERE kind='dream_archive' AND created_at BETWEEN ?1 AND ?2)
- FROM task_events WHERE kind='reviewed' AND NOT audit_only AND created_at BETWEEN ?1 AND ?2`, since, now).Scan(&reviews, &escalation, &isolated, &archived)
+ (SELECT count(*) FROM tasks WHERE review_of_task_id!='' AND created_at BETWEEN ?1 AND ?2)
+ FROM task_events WHERE kind='reviewed' AND NOT audit_only AND created_at BETWEEN ?1 AND ?2`, since, now).Scan(&reviews, &escalation, &isolated)
 	if err != nil {
 		return err
 	}
 	r.add(3, countMetric("delivery_escalation_count", "无进展返工升级次数", "窗口内验收决定触发无进展升级的次数。", escalation, reviews, 1), "")
 	r.add(3, metric("delivery_review_isolation_count", "独立复核任务数", "观察值", "窗口内新派发且绑定原任务的独立复核任务。", float64(isolated), fmt.Sprint(isolated), "ok", dispatched), "")
-	r.add(3, metric("dream_archive_count", "Dream 增量归档次数", "观察值", "窗口内成功提交的源文档归档次数。", float64(archived), fmt.Sprint(archived), "ok", archived), "")
 	return r.engineMetrics(ctx, tx, since, now)
 }
 

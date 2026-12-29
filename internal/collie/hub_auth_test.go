@@ -32,12 +32,7 @@ func TestHubCredentialMatrix(t *testing.T) {
 		{"POST", "/api/super/requests/test/resolve", "{", 400, 403, 401},
 		{"GET", "/api/super/ledger/events", "", 200, 200, 401},
 		{"GET", "/api/super/eval", "", 200, 200, 401},
-		{"GET", "/api/super/project-memory/proposals", "", 200, 403, 401},
-		{"POST", "/api/super/project-memory/commit", "{}", 400, 403, 401},
 		{"POST", "/api/super/report", "{", 400, 400, 401},
-		{"GET", "/api/super/project-memory/search", "", 400, 400, 401},
-		{"GET", "/api/super/project-memory/show", "", 400, 400, 401},
-		{"POST", "/api/super/project-memory/propose", "{", 400, 400, 401},
 		{"POST", "/api/super/tasks/task/accept", "{", 400, 400, 401},
 		{"POST", "/api/super/ledger/rework", "{", 400, 400, 401},
 		{"POST", "/api/super/exec", "{", 400, 403, 401},
@@ -93,7 +88,7 @@ func TestRemoteRouterCLIScope(t *testing.T) {
 		grant string
 		want  int
 	}{
-		{f.hub.reviewGrant("win"), 403},
+		{f.hub.machineGrant("wrong/purpose/", "win"), 403},
 		{f.hub.machineGrant("router/cli/", "other"), 403},
 		{f.hub.machineGrant("router/cli/", "win"), 204},
 	} {
@@ -109,7 +104,7 @@ func TestRemoteRouterCLIScope(t *testing.T) {
 			t.Fatalf("send negotiation: got %s, want %d", resp.Status, tc.want)
 		}
 	}
-	for _, path := range []string{"/api/super/settings", "/api/super/project-memory/proposals"} {
+	for _, path := range []string{"/api/super/settings"} {
 		if _, err := cliCall("GET", path, nil); err == nil {
 			t.Fatalf("router CLI grant authorized %s", path)
 		}

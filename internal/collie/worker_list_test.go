@@ -52,17 +52,13 @@ func TestUniqueContextAndMandatoryConstraints(t *testing.T) {
 	c := ledgerContract()
 	c.Acceptance = append(c.Acceptance, c.Acceptance[0])
 	brief := uniqueBrief(c.Goal + "\n\n" + c.Goal)
-	d := ProjectMemoryDoc{ProjectMemoryKey: ProjectMemoryKey{"project", "current", "live"}, Rev: 1, Content: "facts", Evidence: []string{"source-1", "source-1"}}
-	req := ContextRequest{Binding: ProjectBinding{ProjectID: "project"}, Brief: brief, Contract: c, Documents: []ProjectMemoryDoc{d, d}}
-	got := BuildContext(req)
-	for _, s := range []string{"verify ledger", "go test -race", "source-1", "facts"} {
-		if strings.Count(brief+got.Text, s) != 1 {
-			t.Fatal(got)
+	got := contractContext(c, brief)
+	for _, s := range []string{"verify ledger", "go test -race", "Permission ceiling"} {
+		if strings.Count(brief+got, s) != 1 {
+			t.Fatalf("expected %q once in %q", s, brief+got)
 		}
 	}
-	req.Brief = strings.Repeat("must keep constraints ", 400)
-	got = BuildContext(req)
-	if got.Tokens > got.Budget || len(got.Sources) == 0 || !strings.Contains(got.Text, "Permission ceiling") || !strings.Contains(got.Text, "go test -race") || !strings.Contains(got.Text, "facts") {
-		t.Fatal(got)
+	if uniq := uniqueCriteria(c.Acceptance); len(uniq) != 1 {
+		t.Fatalf("expected deduplicated criteria, got %+v", uniq)
 	}
 }

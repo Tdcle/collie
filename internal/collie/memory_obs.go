@@ -54,9 +54,6 @@ func (sp *Super) runMemoryInventory(ctx context.Context) {
 		if err := sp.inventoryNotes(ctx, time.Now()); err != nil && ctx.Err() == nil {
 			log.Printf("note inventory: %v", err)
 		}
-		if err := sp.refreshEvidence(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("memory evidence: %v", err)
-		}
 		select {
 		case <-ctx.Done():
 			return

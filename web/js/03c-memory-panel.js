@@ -288,7 +288,7 @@
           <text class="mf-edge sig" x="715" y="156" text-anchor="middle">同步</text>
 
           <!-- Right Column: 2 Runtime Targets -->
-          <g class="mf-node" data-mf-title="Collie 主脑新会话" data-mf-tip="仅新建会话时按限额内联公共记忆和近期回复，超限文件通过路径补读。项目记忆按项目绑定单独注入。">
+          <g class="mf-node" data-mf-title="Collie 主脑新会话" data-mf-tip="云端记忆仅服务主脑；仅新建会话时按限额内联公共记忆和近期回复，超限文件通过路径补读。项目规范由仓库 AGENTS.md / .agents/skills/ 自带。">
             <rect class="mf-card" x="758" y="48" width="154" height="58" rx="12"/>
             <text class="mf-title" x="776" y="73">Collie 主脑</text>
             <text class="mf-cap" x="776" y="92">开场预载 + 按需查</text>
@@ -300,6 +300,7 @@
             <text class="mf-cap" x="776" y="176">共享 Skill 下发</text>
           </g>
         </svg>
+        <p class="mem-arch-note muted">云端记忆仅服务主脑；项目规范由仓库 AGENTS.md / .agents/skills/ 自带。</p>
         <div class="mem-flow-tip" id="mem-flow-tip" hidden></div>
       </div>
     </details>`;

@@ -4,8 +4,8 @@
 
 ## 核心目录
 - `main.go`、`cmd/collie/`：CLI 与守护进程入口（Go module `github.com/lihuanyu0w0/collie`，内置 `modernc.org/sqlite`）。
-- `internal/collie/`：平台无关核心编排层（Hub/Node、原生结构化驱动 `codex app-server` / `agy acp`、SQLite 持久化、`ROUTER.md` / Dream / 项目记忆 / 验收台账）。
-- `web/`：零构建前端，`web/bundle.go` 按序内存拼装 `web/js/00..06*.js` 与 `web/css/00..05*.css` 为虚拟 `/app.js`、`/app.css`（每份 `web/js/*.js` 须独立通过 `node --check`）。
+- `internal/collie/`：平台无关核心编排层（Hub/Node、原生结构化驱动 `codex app-server` / `agy acp`、SQLite 持久化、`ROUTER.md` / Dream / 验收台账）。
+- `web/`：零构建前端，`web/bundle.go` 按序内存拼装 `web/js/00..06*.js` 与 `web/css/00..06*.css` 为虚拟 `/app.js`、`/app.css`（每份 `web/js/*.js` 须独立通过 `node --check`）。
 - `scripts/`：`check-web.mjs`（前端冒烟）、`check-upstream.sh`（上游只读巡检）、`release.sh`（多平台构建）；`docs/UPSTREAM_SYNC.md` 同步台账；`.agents/skills/collie-dual-release/` 双端发布流程。
 
 ## 校验命令
@@ -17,11 +17,16 @@
 - **Hub（Linux）**：`/usr/local/go/bin/go` 支持 CGO 与 `-race`；系统 `/usr/bin/python3` 为 3.6（`subprocess` 无 `text=True`）；直连 GitHub SSH DNS 偶发失败时经 `127.0.0.1:18793` + `socat`（勿用 `nc`）走 `ssh.github.com:443`。
 - **Win（`wlc`）**：Go 位于 `C:\Users\26422\Documents\Collie-repair-tools\go\bin\go.exe`（不在默认 PATH），无 CGO 编译器，不支持 `-race`；并发改动须在 Linux 补跑 `-race`。
 - **跨平台契约**：发布二进制统一 `CGO_ENABLED=0`；前端测试与脚本须兼容 CRLF；`ROUTER.md` 渲染体积硬上限 8 KB（须兼容 Windows 长路径）。
+- **SQLite 与并发护栏**：打开 `herd.db` 前独占 `hub.lock`；单写连接设 `WAL`/`busy_timeout`/`IMMEDIATE`（回执库 `FULL`），读请求走 `readDB()`，保留 16 MiB `PASSIVE` 检查点；落库遵循 `flushMu → sp.mu` 采快照并在提交前释放 `sp.mu`；Storage GC 写连接执行 `PRAGMA incremental_vacuum(256)` 须用 `QueryContext` 排空 `rows.Next()`；离线派活走 `dispatchInTx`，汇报走 `appendReportInTx` 在 `sp.mu` 外落库后复核内存。
+- **主脑记忆与交接预算**：云端记忆仅服务主脑（项目规范由仓库 `AGENTS.md` / `.agents/skills/` 自带）；公共常驻预算 12 KiB，新会话首轮内联单文件 8 KiB / 合计 16 KiB，原生交接 4 KiB（一次性消费，软顶 60%/272K 后静默 5m/2m 预轮转，人工入队锁内取消）；Handover/Dream 差异存 Hub 本地 `router/.memory-history.git`；纯 webhook 批次校验 `instructions.md` SHA-256。
+- **`agy` 后台探测与配额**：额度和模型探测统一走 `runAgyProbe`（仅子进程，禁浏览器/自更新），登录提示或超时退避 30m、普通失败 60s；Win 经零 CGO `CredReadW("gemini:antigravity")` 读凭据，`agyProbeEnv()` 必须剥离且禁注 `SSH_CONNECTION`/`SSH_CLIENT`/`SSH_TTY`（否则 `agy 1.6.4` 报 `please sign in`）；`/api/quotas` 绝不打印凭据，同 `kind/provider/plan` 优先按 `account_label` 合并。
+- **Web 宽屏分栏**：宽屏（`>=1200px`）右侧分栏复用单一 `#detail`/`#v-ext` 视图与 SSE 管线，不复制渲染器、不引入重型抽屉，默认折叠直发输入防双头指挥。
 
 ## 分支、版本与发布约定
 - 单一 `main` 分支：仅提交并推送 `Tdcle/collie` 的 `origin/main`，禁止强推，严禁 `git merge upstream/main`（上游仅经 `scripts/check-upstream.sh` 巡检后单点移植）。
 - 版本打标：私有双端构建使用 `private-<7位短SHA>`，编译加 `-buildvcs=true -trimpath -ldflags "-s -w -X main.version=private-<short7>"`；正式发版由 `scripts/release.sh vX.Y.Z` 打 tag。
 - 双端各自经 GitHub 拉取并本地编译，禁用 Win→Hub `scp/ssh` 传二进制，不留本地回滚备份；绝不改动 `collie-egress.service` 或 `/root/.ssh/id_ed25519`。
+- Win 发布检出与在线验收：Go 1.25.14 在 linked worktree 可能省略 `vcs.revision` 且默认 CRLF 检出易踩坑，发布编译须建独立 `.git` 临时克隆（`core.autocrlf=false`、`core.eol=lf`），加 `-buildvcs=true` 编译并经 `go version -m` 核验 `vcs.revision`、`vcs.modified=false` 与 SHA-256；勿删主工作区未提交的 `switch-wlc-hidden.vbs` / `switch-wlc.ps1`（校验 `Schedule`/`taskeng` 经 `wscript` 启动会话 1）；`wlc` 机器凭据调 `GET /api/devices` 与 `/api/version` 返 403，须由所有者会话查 `GET /api/devices` 核验双端版本与在线态（流程见 `.agents/skills/collie-dual-release/SKILL.md`）。
 
 ## 自研红线
 - 保持低饱和 Alpine Slate 风格、零构建零重型 vendor（不引入 `xterm.js` / `mermaid` / `katex` / 上游 drawer 体系）。

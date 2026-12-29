@@ -43,7 +43,6 @@ func TestDeliveryMetricsReviewHistoryAndEngines(t *testing.T) {
 	exec(sp.db.Exec("UPDATE task_events SET created_at=? WHERE scope_key='review/old/1'", time.Now().Add(-25*time.Hour).UnixMilli()))
 	now := time.Now().UnixMilli()
 	exec(sp.db.Exec("UPDATE task_attempts SET started_at=?,ended_at=? WHERE attempt_id IN ('first','old','redo')", now-2000, now))
-	exec(sp.db.Exec("INSERT INTO memory_review_events VALUES('dream_archive',?),('dream_archive',?)", now, time.Now().Add(-25*time.Hour).UnixMilli()))
 	r := getEval(t, s, "")
 	for _, sec := range r.Sections {
 		if !sec.Active {
@@ -54,7 +53,6 @@ func TestDeliveryMetricsReviewHistoryAndEngines(t *testing.T) {
 	assertMetric(t, r, "delivery_avg_rework_rounds", "warn", 1.5)
 	assertMetric(t, r, "delivery_escalation_count", "crit", 1)
 	assertMetric(t, r, "delivery_review_isolation_count", "ok", 1)
-	assertMetric(t, r, "dream_archive_count", "ok", 1)
 	m := assertMetric(t, r, "delivery_engine_breakdown", "ok", 4)
 	if len(m.Engines) != 2 {
 		t.Fatal(m)
@@ -73,7 +71,6 @@ func TestDeliveryMetricsReviewHistoryAndEngines(t *testing.T) {
 		}
 	}
 	all := getEval(t, s, "?window=all")
-	assertMetric(t, all, "dream_archive_count", "ok", 2)
 	assertMetric(t, all, "delivery_first_pass_pct", "warn", 100.0/3)
 }
 
@@ -110,62 +107,6 @@ func TestEvalQuotaPctPrefersModelBucket(t *testing.T) {
 	}
 	if evalQuotaPct(AgentQuota{}) != nil {
 		t.Fatal("empty quota should have no percentage")
-	}
-}
-
-func TestProjectIntentDenominator(t *testing.T) {
-	f := newRuntimeFixture(t)
-	memoryCatalog(t, f)
-	for _, tc := range []struct {
-		cwd, home string
-		intent    bool
-	}{
-		{"/root", "", false}, {"/", "", false}, {"~", "/root", false}, {"/home/alice", "", false}, {"C:/Users/Alice", "", false},
-		{"D:/custom", "D:/custom", false}, {"C:/", "", false}, {"C:/repo", "", true}, {"/root/checkout", "", true},
-		{"/tmp", "", false}, {"/tmp/clone", "", false}, {"/var/tmp/build", "", false}, {"/private/tmp/repo", "", false},
-		{"~/.collie/router", "", false}, {"/root/.collie/router/check", "/root", false},
-		{`C:\Users\Alice\AppData\Local\Temp\clone`, "", false}, {`D:\Temp\work`, "", false},
-		{`C:\Users\Alice\.Collie\Router\check`, "", false}, {"/tmp-project", "", true},
-		{"/srv/tmp/repo", "", true}, {"/root/.collie/router-tools", "", true},
-	} {
-		if got := explicitProjectPath(tc.cwd, tc.home); got != tc.intent {
-			t.Errorf("%q home %q: %v", tc.cwd, tc.home, got)
-		}
-	}
-	now := time.Now().UnixMilli()
-	for i, test := range []struct{ cwd, project string }{
-		{"/root", ""}, {"/srv/unregistered", ""}, {"C:/repo", "project"},
-		{"/tmp/clone", ""}, {"/root/.collie/router", ""},
-	} {
-		id := fmt.Sprint(i)
-		contract := ledgerContract()
-		contract.TaskID, contract.ProjectID = id, test.project
-		ledgerOK[TaskReceipt](t)(f.sp.ledger.Dispatch("dispatch/"+id, contract))
-		ledgerOK[TaskReceipt](t)(f.sp.ledger.StartAttempt("start/"+id, AttemptSpec{TaskID: id, AttemptID: id, Cwd: test.cwd}))
-		packet := "{\"Match\":\"miss\"}"
-		if test.project != "" {
-			packet = "{\"Match\":\"exact\"}"
-		}
-		ledgerOK[sql.Result](t)(f.sp.db.Exec(`INSERT INTO context_packets(packet_key,session_key,project_id,first_turn,packet,versions,delivered_at)
- VALUES(?,?,?,1,?,'{}',?)`, id, "worker/"+id, test.project, packet, now))
-	}
-	m := assertMetric(t, getEval(t, f.hub, ""), "memory_project_hit_pct", "crit", 50)
-	if m.SampleCount != 2 {
-		t.Fatal(m)
-	}
-	// Explicit router intent still counts when the registry has no such project.
-	tr := &Trigger{ID: "unknown", MemoryProject: "not-registered"}
-	d := ledgerOK[memoryDelivery](t)(f.sp.memoryDelivery(routerName, "pane", "session", []*Trigger{tr}, Worker{}, true, ""))
-	p := ledgerOK[ContextPacket](t)(f.sp.prepareMemory(d))
-	if !p.ProjectIntent || p.Match != "miss" {
-		t.Fatal(p)
-	}
-	if err := f.sp.acknowledgeMemory(d.key, ""); err != nil {
-		t.Fatal(err)
-	}
-	m = assertMetric(t, getEval(t, f.hub, ""), "memory_project_hit_pct", "crit", 100.0/3)
-	if m.SampleCount != 3 {
-		t.Fatal(m)
 	}
 }
 

@@ -50,65 +50,10 @@ CREATE TABLE IF NOT EXISTS notebook_pins (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS notebook_entry_pin ON notebook_pins(entry_id) WHERE kind='entry';
 CREATE UNIQUE INDEX IF NOT EXISTS notebook_file_pin ON notebook_pins(machine,path_key) WHERE kind='file';
-`
-
-const projectMemorySchema = `
-BEGIN IMMEDIATE;
-CREATE TABLE IF NOT EXISTS project_memory_docs (
- project_id TEXT NOT NULL, layer TEXT NOT NULL CHECK(layer IN ('current','decisions','conventions','tasks','archive')),
- slug TEXT NOT NULL, content TEXT NOT NULL CHECK(length(CAST(content AS BLOB)) <= 65536),
- rev INTEGER NOT NULL CHECK(rev > 0), content_hash TEXT NOT NULL,
- PRIMARY KEY(project_id,layer,slug)
-);
-CREATE TABLE IF NOT EXISTS project_memory_revisions (
- rev_id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL, layer TEXT NOT NULL, slug TEXT NOT NULL,
- base_rev INTEGER NOT NULL, new_rev INTEGER NOT NULL CHECK(new_rev = base_rev + 1),
- before_hash TEXT NOT NULL, after_hash TEXT NOT NULL, before_content TEXT NOT NULL, after_content TEXT NOT NULL,
- author TEXT NOT NULL, reviewer TEXT NOT NULL, source_task_id TEXT NOT NULL, source_attempt_id TEXT NOT NULL,
- reason TEXT NOT NULL, created_at INTEGER NOT NULL, proposal_id TEXT, reverts_rev_id TEXT,
- UNIQUE(project_id,layer,slug,new_rev)
-);
-CREATE INDEX IF NOT EXISTS memory_task_source ON project_memory_revisions(project_id,source_task_id) WHERE layer='tasks';
-CREATE TABLE IF NOT EXISTS project_memory_proposals (
- proposal_id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL, layer TEXT NOT NULL, slug TEXT NOT NULL,
- base_rev INTEGER NOT NULL CHECK(base_rev >= 0), proposed_content TEXT NOT NULL CHECK(length(CAST(proposed_content AS BLOB)) <= 65536),
- evidence_refs TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('pending','approved','rejected')),
- author TEXT NOT NULL, source_task_id TEXT NOT NULL, source_attempt_id TEXT NOT NULL,
- reviewer TEXT, reason TEXT
-);
-CREATE VIEW IF NOT EXISTS dream_trace AS
- SELECT a.project_id,a.rev_id AS archive,o.rev_id AS original,s.rev_id AS source_edit
- FROM project_memory_revisions a JOIN project_memory_revisions o
- ON o.project_id=a.project_id AND o.rev_id=substr(a.slug,7)
- JOIN project_memory_revisions s ON (s.project_id,s.layer,s.slug,s.base_rev)=(o.project_id,o.layer,o.slug,o.new_rev)
- WHERE a.layer='archive' AND a.slug GLOB 'dream-*' AND a.new_rev=1 AND o.layer IN ('current','tasks')
- AND a.author='collie-dream' AND s.author=a.author AND s.reviewer=a.reviewer
- AND a.reason='Dream incremental archive' AND s.reason=a.reason AND s.before_hash=o.after_hash;
-CREATE TABLE IF NOT EXISTS proposal_clock(proposal_id TEXT PRIMARY KEY, observed_at INTEGER NOT NULL, legacy INTEGER NOT NULL);
-CREATE TRIGGER IF NOT EXISTS proposal_stamp AFTER INSERT ON project_memory_proposals BEGIN
- INSERT INTO proposal_clock VALUES(new.proposal_id,CAST(unixepoch('subsec')*1000 AS INTEGER),0);
-END;
-INSERT OR IGNORE INTO proposal_clock SELECT proposal_id,CAST(unixepoch('subsec')*1000 AS INTEGER),1 FROM project_memory_proposals;
-CREATE INDEX IF NOT EXISTS project_memory_proposal_queue ON project_memory_proposals(project_id,status);
-CREATE TABLE IF NOT EXISTS context_packets (
- packet_key TEXT PRIMARY KEY, session_key TEXT NOT NULL, project_id TEXT NOT NULL,
- native_session TEXT NOT NULL DEFAULT '', first_turn INTEGER NOT NULL, packet TEXT NOT NULL, versions TEXT NOT NULL,
- delivered_at INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS context_session ON context_packets(session_key,project_id,delivered_at);
-CREATE INDEX IF NOT EXISTS context_window ON context_packets(delivered_at);
 CREATE TABLE IF NOT EXISTS memory_obs (
  k TEXT PRIMARY KEY, at INTEGER, kind TEXT, project TEXT, data TEXT
 );
 CREATE INDEX IF NOT EXISTS memory_obs_window ON memory_obs(kind,at);
-CREATE TABLE IF NOT EXISTS memory_review_events (
- kind TEXT NOT NULL, created_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS memory_review_window ON memory_review_events(created_at);
-CREATE TRIGGER IF NOT EXISTS memory_proposal_rejected AFTER UPDATE OF status ON project_memory_proposals
- WHEN old.status='pending' AND new.status='rejected' BEGIN
- INSERT INTO memory_review_events VALUES('rejected',CAST(unixepoch('subsec')*1000 AS INTEGER)); END;
-COMMIT;
 `
 
 const writerOptions = "_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=auto_vacuum(INCREMENTAL)" +
@@ -123,7 +68,7 @@ func openDB(path string) (*sql.DB, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(schema + taskLedgerSchema + projectMemorySchema + storageSchema); err != nil {
+	if _, err := db.Exec(schema + taskLedgerSchema + storageSchema); err != nil {
 		db.Close()
 		return nil, err
 	}

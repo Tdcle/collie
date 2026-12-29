@@ -1,9 +1,7 @@
 package collie
 
 import (
-	"database/sql"
 	"encoding/json"
-	"errors"
 	"net/http/httptest"
 	"reflect"
 	"testing"
@@ -72,50 +70,5 @@ func TestAuthorizedReview(t *testing.T) {
 	var count int
 	if err := f.sp.db.QueryRow("SELECT count(*) FROM task_events WHERE kind='reviewed' AND payload_json->>'review_mode'='evidence' AND payload_json->>'reviewer'='hub' AND payload_json->>'base_revision'=?", task.Revision).Scan(&count); err != nil || count != 1 {
 		t.Fatal(count, err)
-	}
-}
-func TestProposalQueueAndDreamRecovery(t *testing.T) {
-	f := newRuntimeFixture(t)
-	memoryCatalog(t, f)
-	sp := f.sp
-	edit := memoryEdit("current", "[stale] old\n\nactive")
-	id := ledgerOK[string](t)(sp.SubmitProposal(testWorker, edit, []string{"test"}))
-	ledgerOK[sql.Result](t)(sp.db.Exec("UPDATE proposal_clock SET observed_at=1 WHERE proposal_id=?", id))
-	f.post(t, "project-memory/approve", memoryCommand{Project: "other", Proposal: id, Reason: "wrong"}, 409)
-	f.post(t, "project-memory/reject", memoryCommand{Project: "project", Proposal: id, Reason: " "}, 400)
-	base := ledgerOK[string](t)(sp.CommitProjectMemory(testReviewer, edit, ProjectMemoryReview{Reason: "checked"}))
-	var list struct{ Proposals []memoryProposal }
-	readReviewJSON(t, f, "project-memory/proposals?project_id=project&status=pending", &list)
-	if len(list.Proposals) != 1 || !list.Proposals[0].Conflict || !list.Proposals[0].Overdue || list.Proposals[0].Head != 1 {
-		t.Fatal(list)
-	}
-	f.post(t, "project-memory/approve", memoryCommand{Project: "project", Proposal: id, Reason: "stale"}, 409)
-	f.post(t, "project-memory/reject", memoryCommand{Project: "project", Proposal: id, Reason: "superseded"}, 200)
-	if err := sp.archiveDreamChanges(); err != nil {
-		t.Fatal(err)
-	}
-	docs := ledgerOK[[]ProjectMemoryDoc](t)(sp.ProjectMemoryDocs("project", true))
-	var archive string
-	for _, d := range docs {
-		if d.Layer == "archive" && d.SourceRevision == base && d.RestoreRevision != "" {
-			archive = d.RevisionID
-		}
-	}
-	if archive == "" {
-		t.Fatal(docs)
-	}
-	if _, err := sp.restoreDream(testReviewer, "other", archive, "cross-project"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatal(err)
-	}
-	f.post(t, "project-memory/restore", memoryCommand{Project: "project", Revision: archive, Reason: "still relevant"}, 200)
-	if err := sp.archiveDreamChanges(); err != nil {
-		t.Fatal(err)
-	}
-	current := ledgerOK[[]ProjectMemoryDoc](t)(sp.ProjectMemoryDocs("project", false))
-	if len(current) != 1 || current[0].Content != edit.Content || current[0].Rev != 3 {
-		t.Fatal(current)
-	}
-	if _, err := sp.restoreDream(testReviewer, "project", archive, "retry"); !errors.Is(err, ErrProjectMemoryRevertConflict) {
-		t.Fatal(err)
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Dreaming: while Collie sleeps (nightly, or on demand) a separate session
@@ -86,7 +87,13 @@ func snapshotDreamMemory(memDir string) *dreamMemorySnapshot {
 		return snap
 	}
 	_ = filepath.WalkDir(memDir, func(p string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if p != memDir && strings.EqualFold(d.Name(), "projects") && filepath.Dir(p) == memDir {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if !strings.HasSuffix(strings.ToLower(d.Name()), ".md") {
@@ -109,6 +116,102 @@ func snapshotDreamMemory(memDir string) *dreamMemorySnapshot {
 		return nil
 	})
 	return snap
+}
+
+const dreamArchiveDiceThreshold = 0.6
+
+// normalizeForDice collapses whitespace runs to single spaces and trims ends.
+func normalizeForDice(s string) []rune {
+	var out []rune
+	inSpace := true
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			if !inSpace {
+				out = append(out, ' ')
+				inSpace = true
+			}
+			continue
+		}
+		out = append(out, r)
+		inSpace = false
+	}
+	if len(out) > 0 && out[len(out)-1] == ' ' {
+		out = out[:len(out)-1]
+	}
+	return out
+}
+
+// charBigramDice computes the Sørensen-Dice similarity over character bigrams.
+func charBigramDice(a, b string) float64 {
+	ra := normalizeForDice(a)
+	rb := normalizeForDice(b)
+	if len(ra) == 0 && len(rb) == 0 {
+		return 1.0
+	}
+	if len(ra) == 0 || len(rb) == 0 {
+		return 0.0
+	}
+	if len(ra) == 1 && len(rb) == 1 {
+		if ra[0] == rb[0] {
+			return 1.0
+		}
+		return 0.0
+	}
+	if len(ra) < 2 || len(rb) < 2 {
+		return 0.0
+	}
+	counts := make(map[[2]rune]int, len(ra)-1)
+	for i := 0; i < len(ra)-1; i++ {
+		counts[[2]rune{ra[i], ra[i+1]}]++
+	}
+	inter := 0
+	for i := 0; i < len(rb)-1; i++ {
+		bg := [2]rune{rb[i], rb[i+1]}
+		if counts[bg] > 0 {
+			counts[bg]--
+			inter++
+		}
+	}
+	return float64(2*inter) / float64((len(ra)-1)+(len(rb)-1))
+}
+
+// charBigramCoverage computes the fraction of src character bigrams present in
+// dst (recall). Used by the Dream anti-loss guard to verify whether content
+// removed from an active memory file was preserved in archive additions.
+func charBigramCoverage(src, dst string) float64 {
+	ra := normalizeForDice(src)
+	rb := normalizeForDice(dst)
+	if len(ra) == 0 {
+		return 1.0
+	}
+	if len(rb) == 0 {
+		return 0.0
+	}
+	if len(ra) == 1 {
+		for _, r := range rb {
+			if r == ra[0] {
+				return 1.0
+			}
+		}
+		return 0.0
+	}
+	if len(rb) < 2 {
+		return 0.0
+	}
+	dstCounts := make(map[[2]rune]int, len(rb)-1)
+	for i := 0; i < len(rb)-1; i++ {
+		dstCounts[[2]rune{rb[i], rb[i+1]}]++
+	}
+	matched := 0
+	total := len(ra) - 1
+	for i := 0; i < total; i++ {
+		bg := [2]rune{ra[i], ra[i+1]}
+		if dstCounts[bg] > 0 {
+			dstCounts[bg]--
+			matched++
+		}
+	}
+	return float64(matched) / float64(total)
 }
 
 // guardDreamMemoryLoss compares active memory/*.md files after Dream against
@@ -1105,10 +1208,6 @@ func (sp *Super) finishDream(ctx context.Context, d *dreamRun) {
 	var retryWait time.Duration
 
 	if ok {
-		if err := sp.archiveDreamChanges(); err != nil {
-			log.Printf("dream: project archive: %v", err)
-			summary += "（项目归档未完成，见 Hub 日志）"
-		}
 		sp.setLastDream(doneAt)
 		sp.clearDreamDispatchedSlot()
 		sp.clearDreamRecoveryRetries()
@@ -1515,7 +1614,7 @@ const dreamPrompt = `[collie] Dream. You are Collie's memory keeper, running whi
 - dreams/: earlier dream journals, if any.
 Run ` + "`{{BIN}} list`" + ` to see which agents and active timers are actually still around.
 {{MIGRATE}}
-Tidy global memory only. The Hub handles memory/projects/ from committed revisions. Leave its projections and proposals alone. Fresh sessions receive inline instructions.md, notes/index.md and dynamic task summaries. Keep these under ~{{BUDGET}} KiB together. Never write a task index. Hub manages messages.md separately. Slim open tasks over {{TASK_KIB}} KiB to goal, status, blockers, acceptance, next step and pointers. Split topic notes over {{NOTE_KIB}} KiB and keep their history reachable. Preserve work awaiting sign-off.
+Tidy Collie's Hub memory (instructions.md, notes/, tasks/). Project conventions live in each repository's AGENTS.md and .agents/skills/. Fresh sessions receive inline instructions.md, notes/index.md and dynamic task summaries. Keep these under ~{{BUDGET}} KiB together. Never write a task index. Hub manages messages.md separately. Slim open tasks over {{TASK_KIB}} KiB to goal, status, blockers, acceptance, next step and pointers. Split topic notes over {{NOTE_KIB}} KiB and keep their history reachable. Preserve work awaiting sign-off.
 Write saved skills, notes, tasks, and rules in positive, self-contained form so fresh sessions can execute them standalone.
 1. Replace stale entries: tasks with clear evidence of completion or abandonment go to tasks/done/ with a last line on how they ended; facts the logs show have changed get fixed.
 2. Rewrite instructions.md line by line. Each line is one rule or preference, at most about 80 Chinese characters: what to do, not why, not the incidents behind it, not the steps. Move the steps, examples, dates and history into the note the line points to ("见 notes/x.md"). Recurring automation that already has an active timer and its workflow in notes/ can be removed directly from instructions.md (exempt from rule 6): its schedule lives in the timer and its how-to in its note, not duplicated here. Merge lines that say the same thing.

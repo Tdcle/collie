@@ -387,26 +387,13 @@
       if (taskLabel) lines.push(`- 关联任务：${taskLabel}`);
     } else if (mode === "utility" && util) {
       const k = opts.utilKind || "";
-      lines.push(`请基于「运行健康 → 记忆效用」中的以下异常项做诊断，并给出精简或修复建议（先给方案，待我确认后再执行）：`);
+      lines.push(`请基于「运行健康 → 记忆健康」中的以下异常项做诊断，并给出精简或修复建议（先给方案，待我确认后再执行）：`);
       lines.push(`- 统计窗口：${winTxt}`);
       if (k === "zombie30" && util.zombie30) {
         const z = util.zombie30;
         const pct = z.n > 0 ? `${((z.bad * 100) / z.n).toFixed(1)}%` : "—";
         lines.push(`- 指标：僵尸笔记率（固定窗口：近 30 天）= ${pct}（${z.bad ?? 0}/${z.n ?? 0} 篇，建议尽量低）`);
         if (Array.isArray(z.items) && z.items.length) lines.push(`- 涉及路径：${z.items.slice(0, 12).join("、")}`);
-      } else if (k === "noise" && Array.isArray(util.noise)) {
-        lines.push(`- 指标：噪音条目（${winTxt}）共 ${util.noise.length} 条`);
-        const items = util.noise.slice(0, 10).map((x) => `${x.project || "默认"}:${x.doc || ""} (rev ${x.rev ?? 0}, miss ${x.miss ?? 0})`);
-        if (items.length) lines.push(`- 涉及条目：${items.join("；")}`);
-      } else if (k === "evidence" && util.evidence) {
-        const ev = util.evidence;
-        const pct = ev.n > 0 ? `${((ev.bad * 100) / ev.n).toFixed(1)}%` : "—";
-        lines.push(`- 指标：Evidence 失效率（固定窗口：当前）= ${pct}（失效 ${ev.bad ?? 0}/${ev.n ?? 0}，未覆盖 ${ev.unknown ?? 0}）`);
-        if (Array.isArray(ev.items) && ev.items.length) lines.push(`- 失效条目：${ev.items.slice(0, 12).join("、")}`);
-      } else if (k === "first" && util.first) {
-        const f = util.first;
-        const pct = f.n > 0 ? `${((f.complete * 100) / f.n).toFixed(1)}%` : "—";
-        lines.push(`- 指标：首包完整率（${winTxt}）= ${pct}（完整 ${f.complete ?? 0}/${f.n ?? 0}，截断 ${f.cut ?? 0}）`);
       } else if (k === "handover" && util.handover) {
         const h = util.handover;
         const pct = h.n > 0 ? `${((h.bad * 100) / h.n).toFixed(1)}%` : "—";
@@ -418,7 +405,7 @@
     } else {
       lines.push(`请对当前「运行健康」做一次系统诊断，识别根因并给出按优先级排序的改进方案（先给分析与方案，待我确认后再动手）：`);
       lines.push(`- 统计窗口：${winTxt} | 整体状态：${ov.label} | 待处理问题：${issues.length} 项`);
-      const kpiIds = ["dispatch_first_success", "result_delivery_p95_s", "result_queue_p95_s", "delivery_first_pass_pct", "memory_budget_p95_pct", "memory_proposal_accept_pct"];
+      const kpiIds = ["dispatch_first_success", "result_delivery_p95_s", "result_queue_p95_s", "delivery_first_pass_pct", "memory_upfront_pct", "memory_handover_fail_pct", "memory_zombie_notes_pct"];
       const snap = [];
       for (const id of kpiIds) {
         const m = metricMap.get(id);
@@ -438,12 +425,9 @@
       if (util) {
         const utilBits = [];
         if (util.zombie30?.bad > 0) utilBits.push(`僵尸笔记 ${util.zombie30.bad}/${util.zombie30.n}（近 30 天）${util.zombie30.items?.length ? " [" + util.zombie30.items.slice(0, 5).join(", ") + "]" : ""}`);
-        if (Array.isArray(util.noise) && util.noise.length) utilBits.push(`噪音条目 ${util.noise.length} 条 [${util.noise.slice(0, 4).map((x) => `${x.project || "默认"}:${x.doc || ""}`).join(", ")}]`);
-        if (util.evidence?.bad > 0) utilBits.push(`失效 Evidence ${util.evidence.bad}/${util.evidence.n}（当前）${util.evidence.items?.length ? " [" + util.evidence.items.slice(0, 5).join(", ") + "]" : ""}`);
-        if (util.first?.cut > 0) utilBits.push(`首包截断 ${util.first.cut}/${util.first.n}`);
         if (util.handover?.bad > 0) utilBits.push(`交接失效 ${util.handover.bad}/${util.handover.n}`);
         if (util.dream?.abnormal > 0) utilBits.push(`Dream 异常 ${util.dream.abnormal}/${util.dream.runs}（已恢复 ${util.dream.restored ?? 0}）`);
-        if (utilBits.length) lines.push(`- 记忆效用异常：${utilBits.join("；")}`);
+        if (utilBits.length) lines.push(`- 记忆健康异常：${utilBits.join("；")}`);
       }
     }
     lines.push(`请按「结论 → 证据/原因 → 建议方案与风险 → 下一步确认」回复。`);
@@ -458,13 +442,10 @@
     if (mode === "utility") {
       const labelMap = {
         zombie30: "僵尸笔记率（30 天）",
-        noise: "噪音条目",
-        evidence: "Evidence 失效率（当前）",
-        first: "首包完整率",
         handover: "交接失效率",
         dream: "Dream 异常与恢复",
       };
-      return `记忆效用：${labelMap[opts.utilKind] || "效用异常"}（窗口 ${win}），确认后跳转主脑并自动发送，不影响已有草稿。`;
+      return `记忆健康：${labelMap[opts.utilKind] || "健康异常"}（窗口 ${win}），确认后跳转主脑并自动发送，不影响已有草稿。`;
     }
     const issues = dedupeEvalAnomalies(r?.anomalies);
     return `统计窗口 ${win}${issues.length ? ` · ${issues.length} 项待处理问题` : ""}，确认后跳转主脑并自动发送，不影响已有草稿。`;
@@ -490,9 +471,6 @@
     const upPct = upBudget ? Math.min(100, (upBytes / upBudget) * 100) : 0;
     const upLimit = upBudget ? monFmtBytes(upBudget) : "—";
     const upCls = !upBudget ? "is-nodata" : upBytes > upBudget ? "is-err" : (upBytes > upBudget * 0.85 ? "is-warn" : "is-ok");
-    const budP95 = mem && mem.budget_p95_pct != null ? Number(mem.budget_p95_pct) : null;
-    const budCls = budP95 == null ? "is-nodata" : (budP95 > 100 ? "is-err" : "is-ok");
-    const hitPct = mem && mem.project_hit_pct != null ? Number(mem.project_hit_pct) : null;
     const dreamDays = Array.isArray(mem?.dream_days) ? mem.dream_days : [];
     const dreamRan = dreamDays.filter((d) => d.ran).length;
     const dreamCells = dreamDays.map((d) => {
@@ -504,26 +482,19 @@
         <span class="mon-dream-lbl">${esc((d.label || "").slice(-2))}</span>
       </div>`;
     }).join("");
-    const mAccept = metricMap.get("memory_proposal_accept_pct");
-    const hasAccept = Boolean(mAccept && mAccept.status !== "nodata" && (mAccept.sample_count ?? 0) > 0 && mAccept.value != null);
     const memMetersHTML = mem ? `<div class="mon-meters">
-      <div class="mon-meter-row" data-mon-tip-title="公共常驻记忆" data-mon-tip-rows="当前体积|${monFmtBytes(upBytes)}|${upCls.replace("is-", "")};建议上限|${upLimit}|;活跃任务|${mem.open_tasks || 0} 项|;已归档|${mem.done_tasks || 0} 项|">
+      <div class="mon-meter-row" data-mon-tip-title="公共常驻记忆" data-mon-tip-rows="当前体积|${monFmtBytes(upBytes)}|${upCls.replace("is-", "")};建议上限|${upLimit}|;笔记|${mem.notes_count || 0} 篇|;活跃任务|${mem.open_tasks || 0} 项|;已归档|${mem.done_tasks || 0} 项|">
         <div class="mon-meter-head"><span>公共常驻记忆（建议上限 ${upLimit}）</span><b class="${upCls}">${monFmtBytes(upBytes)}</b></div>
         <div class="mon-meter-track"><span class="mon-meter-fill ${upCls}" style="width:${upPct.toFixed(1)}%"></span></div>
       </div>
-      <div class="mon-meter-row" data-mon-tip-title="首包预算占比 P95" data-mon-tip-rows="预算占比|${budP95 == null ? "—" : budP95.toFixed(1) + "%"}|${budCls.replace("is-", "")};正常|≤ 100%|;样本|含记忆来源的已确认首包|;项目命中|${hitPct == null ? "—" : hitPct.toFixed(1) + "%"}|ok;跨项目误注|${mem.cross_project_leaks || 0} 次|${(mem.cross_project_leaks || 0) > 0 ? "err" : "ok"}">
-        <div class="mon-meter-head"><span>首包预算占比 P95</span><b class="${budCls}">${budP95 == null ? "—" : `${budP95.toFixed(1)}%`}</b></div>
-        <div class="mon-meter-track"><span class="mon-meter-fill ${budCls}" style="width:${Math.min(100, budP95 || 0).toFixed(1)}%"></span></div>
-      </div>
     </div>` : "";
-    const memPillsHTML = mem ? `<div class="mon-pill-grid">
-      <div class="mon-mini-stat"><span>项目命中</span><b class="is-ok">${hitPct == null ? "—" : `${hitPct.toFixed(0)}%`}</b></div>
-      <div class="mon-mini-stat"><span>跨项误注</span><b class="${(mem.cross_project_leaks || 0) > 0 ? "is-err" : "is-ok"}">${mem.cross_project_leaks ?? 0}</b></div>
-      <div class="mon-mini-stat"><span>待审提案</span><b class="${(mem.overdue_proposals || 0) > 0 ? "is-warn" : ""}">${mem.pending_proposals ?? 0}${mem.overdue_proposals ? ` (${mem.overdue_proposals}逾期)` : ""}</b></div>
-      <div class="mon-mini-stat"><span>活跃/归档</span><b>${mem.open_tasks ?? 0} / ${mem.done_tasks ?? 0}</b></div>
+    const memPillsHTML = mem ? `<div class="mon-pill-grid is-3">
+      <div class="mon-mini-stat"><span>笔记</span><b>${mem.notes_count ?? 0}</b></div>
+      <div class="mon-mini-stat"><span>在途</span><b>${mem.open_tasks ?? 0}</b></div>
+      <div class="mon-mini-stat"><span>归档</span><b>${mem.done_tasks ?? 0}</b></div>
     </div>` : "";
     const dreamStripHTML = mem ? `<div class="mon-dream-block">
-      <div class="mon-sub-lbl">近 7 天夜间 Dream 打卡（${dreamRan}/${dreamDays.length || 7} 天 · 归档 ${mem.dream_archive_count ?? 0}）</div>
+      <div class="mon-sub-lbl">近 7 天夜间 Dream 打卡（${dreamRan}/${dreamDays.length || 7} 天）</div>
       <div class="mon-dream-strip">${dreamCells || `<div class="mon-chart-empty">暂无 Dream 日志</div>`}</div>
     </div>` : "";
     const subParts = [];
@@ -531,161 +502,96 @@
       subParts.push(`总计 ${monFmtBytes(mem.total_bytes || 0)}`);
       subParts.push(`${mem.notes_count || 0} 篇笔记`);
     }
-    if (util) subParts.push("供给 → 效用 → 摩擦 → 腐化");
+    if (util) subParts.push("主脑水位 · 交接与 Dream · 仓库规范效用");
 
-    // Legacy Hub without utility payload: keep original Memory & Dream overview cleanly hidden from new utility stages.
+    // Legacy Hub without utility payload: keep minimal Memory & Dream overview.
     if (!util) {
       return `<section class="mon-panel mon-panel-wide mon-panel-utility is-legacy" data-eval-panel="utility">
-        <header class="mon-panel-head"><h3>记忆效用</h3><span class="mon-panel-sub">${esc(subParts.join(" · "))}</span></header>
+        <header class="mon-panel-head"><h3>记忆健康</h3><span class="mon-panel-sub">${esc(subParts.join(" · "))}</span></header>
         <div class="mon-split">
           <div class="mon-col" style="gap:10px">
             ${memMetersHTML}
             ${memPillsHTML}
           </div>
           <div class="mon-col" style="gap:10px">
-            ${hasAccept ? `<div class="mon-mini-stat"><span>提案采纳率</span><b class="is-ok">${esc(mAccept.display || `${Number(mAccept.value).toFixed(1)}%`)}</b></div>` : ""}
             ${dreamStripHTML}
           </div>
         </div>
       </section>`;
     }
 
-    // 1. Supply: first + reused proposal acceptance + existing memory baseline
-    const uFirst = util.first || null;
-    const fN = Number(uFirst?.n) || 0;
-    const fComplete = Number(uFirst?.complete) || 0;
-    const fCut = Number(uFirst?.cut) || 0;
-    const fPct = fN > 0 ? (fComplete * 100) / fN : null;
-    const fCls = fPct == null ? "is-nodata" : (fCut === 0 ? "is-ok" : (fPct >= 85 ? "is-warn" : "is-err"));
-    const acceptVal = hasAccept ? `${Number(mAccept.value).toFixed(1)}%` : "—";
-    const acceptSub = hasAccept ? (mAccept.display || `样本 ${mAccept.sample_count}`) : "暂无已审核提案";
+    const uZombie = util.zombie30 || null;
+    const zN = Number(uZombie?.n) || 0;
+    const zBad = Number(uZombie?.bad) || 0;
+    const zItems = Array.isArray(uZombie?.items) ? uZombie.items : [];
+    const zPct = zN > 0 ? (zBad * 100) / zN : null;
+    const zCls = zPct == null ? "is-nodata" : (zBad === 0 ? "is-ok" : (zPct >= 20 ? "is-warn" : "is-ok"));
 
-    // 2. Utility: explore trend + noise items
-    const exploreDays = groupExploreByDay(util.explore).filter((d) => d.n > 0);
-    const lastExplore = exploreDays.length ? exploreDays[exploreDays.length - 1] : null;
-    const exploreSummary = lastExplore ? `P50 ${fmtExploreStep(lastExplore.p50)} · P90 ${fmtExploreStep(lastExplore.p90)}` : "—";
-    const hasNoise = Array.isArray(util.noise);
-    const noiseList = hasNoise ? util.noise : [];
-    const maxNoiseMiss = noiseList.reduce((mx, x) => Math.max(mx, Number(x?.miss) || 0), 0);
-    const noiseCls = !hasNoise ? "is-nodata" : (noiseList.length === 0 ? "is-ok" : (noiseList.length >= 3 || maxNoiseMiss >= 20 ? "is-err" : "is-warn"));
+    const hasRewrite = util.rewrite7 != null && util.rewrite7 !== "" && Number.isFinite(Number(util.rewrite7));
+    const rwCount = hasRewrite ? Number(util.rewrite7) : null;
+    const rwCls = rwCount == null ? "is-nodata" : (rwCount <= 2 ? "is-ok" : (rwCount <= 5 ? "is-warn" : "is-err"));
 
-    // 3. Friction: handover + rewrite7 (fixed 7d) + dream abnormal/restored
     const uHand = util.handover || null;
     const hN = Number(uHand?.n) || 0;
     const hBad = Number(uHand?.bad) || 0;
     const hPct = hN > 0 ? (hBad * 100) / hN : null;
     const hCls = hPct == null ? "is-nodata" : (hBad === 0 ? "is-ok" : (hPct >= 20 ? "is-err" : "is-warn"));
-    const hasRewrite = util.rewrite7 != null && util.rewrite7 !== "" && Number.isFinite(Number(util.rewrite7));
-    const rwCount = hasRewrite ? Number(util.rewrite7) : null;
-    const rwCls = rwCount == null ? "is-nodata" : (rwCount <= 2 ? "is-ok" : (rwCount <= 5 ? "is-warn" : "is-err"));
+
     const uDream = util.dream || null;
     const dRuns = Number(uDream?.runs) || 0;
     const dAbn = Number(uDream?.abnormal) || 0;
     const dRes = Number(uDream?.restored) || 0;
     const dCls = dRuns <= 0 ? "is-nodata" : (dAbn === 0 ? "is-ok" : (dAbn > dRes ? "is-err" : "is-warn"));
 
-    // 4. Decay: zombie30 (fixed 30d) + evidence (fixed current)
-    const uZombie = util.zombie30 || null;
-    const zN = Number(uZombie?.n) || 0;
-    const zBad = Number(uZombie?.bad) || 0;
-    const zItems = Array.isArray(uZombie?.items) ? uZombie.items : [];
-    const zPct = zN > 0 ? (zBad * 100) / zN : null;
-    const zCls = zPct == null ? "is-nodata" : (zBad === 0 ? "is-ok" : (zPct >= 20 ? "is-err" : "is-warn"));
-    const uEv = util.evidence || null;
-    const eN = Number(uEv?.n) || 0;
-    const eBad = Number(uEv?.bad) || 0;
-    const eUnk = Number(uEv?.unknown) || 0;
-    const eItems = Array.isArray(uEv?.items) ? uEv.items : [];
-    const ePct = eN > 0 ? (eBad * 100) / eN : null;
-    const eCls = ePct == null ? "is-nodata" : (eBad === 0 ? "is-ok" : (ePct >= 15 ? "is-err" : "is-warn"));
-
-    const noiseRowsHTML = noiseList.length
-      ? `<div class="mon-noise-list">${noiseList.slice(0, 3).map((x) => {
-          const name = `${x.project || "默认"} · ${x.doc || ""}`;
-          return `<div class="mon-noise-row" title="${esc(name)}">
-            <span class="mon-noise-name mono">${esc(name)}</span>
-            <span class="mon-noise-meta mono">rev ${esc(String(x.rev ?? 0))} · miss ${esc(String(x.miss ?? 0))}</span>
-          </div>`;
-        }).join("")}${noiseList.length > 3 ? `<div class="mon-util-sub">+ 其余 ${noiseList.length - 3} 条噪音条目</div>` : ""}</div>`
-      : "";
+    const exploreDays = groupExploreByDay(util.explore).filter((d) => d.n > 0);
+    const lastExplore = exploreDays.length ? exploreDays[exploreDays.length - 1] : null;
+    const exploreSummary = lastExplore ? `P50 ${fmtExploreStep(lastExplore.p50)} · P90 ${fmtExploreStep(lastExplore.p90)}` : "—";
 
     return `<section class="mon-panel mon-panel-wide mon-panel-utility" data-eval-panel="utility">
       <header class="mon-panel-head">
-        <h3>记忆效用</h3>
+        <h3>记忆健康</h3>
         <span class="mon-panel-sub">${esc(subParts.join(" · "))}</span>
       </header>
-      <div class="mon-util-stages">
-        <div class="mon-util-stage" data-util-stage="supply">
+      <div class="mon-util-stages is-3">
+        <div class="mon-util-stage" data-util-stage="brain-memory">
           <div class="mon-util-stage-head">
-            <span class="mon-stage-tag">供给</span>
-            <span class="mon-stage-desc">首包完整性、预算与提案采纳</span>
-          </div>
-          <div class="mon-util-metrics">
-            <div class="mon-util-card" data-util-metric="first">
-              <div class="mon-util-top"><span>首包完整率</span>${evalPeriodTag(win)}</div>
-              <div class="mon-util-val ${fCls}">${esc(fPct == null ? "—" : `${fPct.toFixed(1)}%`)}</div>
-              <div class="mon-util-foot">
-                <span class="mon-util-sub">${esc(fN > 0 ? `完整 ${fComplete}/${fN}${fCut > 0 ? ` · 截断 ${fCut}` : ""}` : "暂无首包样本")}</span>
-                ${fCut > 0 ? `<button type="button" class="mon-util-diag" data-eval-diagnose-util="first">让主脑诊断</button>` : ""}
-              </div>
-            </div>
-            <div class="mon-util-card" data-util-metric="accept">
-              <div class="mon-util-top"><span>提案采纳率</span>${evalPeriodTag(win)}</div>
-              <div class="mon-util-val ${hasAccept ? "is-ok" : "is-nodata"}">${esc(acceptVal)}</div>
-              <div class="mon-util-foot">
-                <span class="mon-util-sub">${esc(acceptSub)}</span>
-              </div>
-            </div>
+            <span class="mon-stage-tag">主脑记忆水位</span>
+            <span class="mon-stage-desc">常驻预算、笔记与规则波动</span>
           </div>
           ${memMetersHTML}
           ${memPillsHTML}
-        </div>
-
-        <div class="mon-util-stage" data-util-stage="utility">
-          <div class="mon-util-stage-head">
-            <span class="mon-stage-tag">效用</span>
-            <span class="mon-stage-desc">探索步数收敛与低命中噪音</span>
-          </div>
-          <div class="mon-util-card" data-util-metric="explore">
-            <div class="mon-util-top">
-              <span>探索步数趋势</span>
-              <span class="mon-util-inline-meta">${esc(exploreSummary)}${evalPeriodTag(win)}</span>
-            </div>
-            ${monExploreTrendSVG(util.explore)}
-          </div>
-          <div class="mon-util-card" data-util-metric="noise">
-            <div class="mon-util-top">
-              <span>噪音条目</span>
-              <span class="mon-util-inline-meta">${evalPeriodTag(win)}</span>
-            </div>
-            <div class="mon-util-row">
-              <b class="mon-util-val-sm ${noiseCls}">${esc(hasNoise ? `${noiseList.length} 条` : "—")}</b>
-              <span class="mon-util-sub">${esc(!hasNoise ? "暂无统计" : (noiseList.length === 0 ? "当前无高频未命中文档" : "高 miss 文档建议精简或拆分"))}</span>
-              ${noiseList.length > 0 ? `<button type="button" class="mon-util-diag" data-eval-diagnose-util="noise">让主脑诊断</button>` : ""}
-            </div>
-            ${noiseRowsHTML}
-          </div>
-        </div>
-
-        <div class="mon-util-stage" data-util-stage="friction">
-          <div class="mon-util-stage-head">
-            <span class="mon-stage-tag">摩擦</span>
-            <span class="mon-stage-desc">交接中断、规则 churn 与 Dream 稳定性</span>
-          </div>
-          <div class="mon-util-metrics is-3">
-            <div class="mon-util-card" data-util-metric="handover">
-              <div class="mon-util-top"><span>交接失效率</span>${evalPeriodTag(win)}</div>
-              <div class="mon-util-val ${hCls}">${esc(hPct == null ? "—" : `${hPct.toFixed(1)}%`)}</div>
+          <div class="mon-util-metrics">
+            <div class="mon-util-card" data-util-metric="zombie30">
+              <div class="mon-util-top"><span>僵尸笔记率</span>${evalPeriodTag("30 天", true)}</div>
+              <div class="mon-util-val ${zCls}">${esc(zPct == null ? "—" : `${zPct.toFixed(1)}%`)}</div>
               <div class="mon-util-foot">
-                <span class="mon-util-sub">${esc(hN > 0 ? `异常 ${hBad}/${hN}` : "暂无交接样本")}</span>
-                ${hBad > 0 ? `<button type="button" class="mon-util-diag" data-eval-diagnose-util="handover">诊断</button>` : ""}
+                <span class="mon-util-sub">${esc(zN > 0 ? `${zBad}/${zN} 篇` : "暂无笔记样本")}</span>
+                ${(zBad > 0 || zItems.length > 0) ? `<button type="button" class="mon-util-diag" data-eval-diagnose-util="zombie30">诊断</button>` : ""}
               </div>
+              ${evalUtilItemsHTML(zItems)}
             </div>
             <div class="mon-util-card" data-util-metric="rewrite7">
               <div class="mon-util-top"><span>规则改写</span>${evalPeriodTag("7 天", true)}</div>
               <div class="mon-util-val ${rwCls}">${esc(rwCount == null ? "—" : `${rwCount} 次`)}</div>
               <div class="mon-util-foot">
                 <span class="mon-util-sub">${esc(rwCount == null ? "暂无统计" : (rwCount <= 2 ? "规则稳定" : "留意频繁变动"))}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="mon-util-stage" data-util-stage="stability">
+          <div class="mon-util-stage-head">
+            <span class="mon-stage-tag">交接与 Dream</span>
+            <span class="mon-stage-desc">轮转交接、异常恢复与 7 天打卡</span>
+          </div>
+          <div class="mon-util-metrics">
+            <div class="mon-util-card" data-util-metric="handover">
+              <div class="mon-util-top"><span>交接失效率</span>${evalPeriodTag(win)}</div>
+              <div class="mon-util-val ${hCls}">${esc(hPct == null ? "—" : `${hPct.toFixed(1)}%`)}</div>
+              <div class="mon-util-foot">
+                <span class="mon-util-sub">${esc(hN > 0 ? `异常 ${hBad}/${hN}` : "暂无交接样本")}</span>
+                ${hBad > 0 ? `<button type="button" class="mon-util-diag" data-eval-diagnose-util="handover">诊断</button>` : ""}
               </div>
             </div>
             <div class="mon-util-card" data-util-metric="dream">
@@ -700,30 +606,17 @@
           ${dreamStripHTML}
         </div>
 
-        <div class="mon-util-stage" data-util-stage="decay">
+        <div class="mon-util-stage" data-util-stage="repo-utility">
           <div class="mon-util-stage-head">
-            <span class="mon-stage-tag">腐化</span>
-            <span class="mon-stage-desc">长期未用笔记与失效 Evidence 指针</span>
+            <span class="mon-stage-tag">仓库规范效用</span>
+            <span class="mon-stage-desc">Worker 首轮探索步数收敛</span>
           </div>
-          <div class="mon-util-metrics">
-            <div class="mon-util-card" data-util-metric="zombie30">
-              <div class="mon-util-top"><span>僵尸笔记率</span>${evalPeriodTag("30 天", true)}</div>
-              <div class="mon-util-val ${zCls}">${esc(zPct == null ? "—" : `${zPct.toFixed(1)}%`)}</div>
-              <div class="mon-util-foot">
-                <span class="mon-util-sub">${esc(zN > 0 ? `${zBad}/${zN} 篇` : "暂无笔记样本")}</span>
-                ${(zBad > 0 || zItems.length > 0) ? `<button type="button" class="mon-util-diag" data-eval-diagnose-util="zombie30">让主脑诊断</button>` : ""}
-              </div>
-              ${evalUtilItemsHTML(zItems)}
+          <div class="mon-util-card" data-util-metric="explore">
+            <div class="mon-util-top">
+              <span>探索步数趋势</span>
+              <span class="mon-util-inline-meta">${esc(exploreSummary)}${evalPeriodTag(win)}</span>
             </div>
-            <div class="mon-util-card" data-util-metric="evidence">
-              <div class="mon-util-top"><span>Evidence 失效率</span>${evalPeriodTag("当前", true)}</div>
-              <div class="mon-util-val ${eCls}">${esc(ePct == null ? "—" : `${ePct.toFixed(1)}%`)}</div>
-              <div class="mon-util-foot">
-                <span class="mon-util-sub">${esc(eN > 0 ? `失效 ${eBad}/${eN}${eUnk > 0 ? ` · 未覆盖 ${eUnk}` : ""}` : (eUnk > 0 ? `未覆盖 ${eUnk} 项` : "暂无证据样本"))}</span>
-                ${(eBad > 0 || eItems.length > 0) ? `<button type="button" class="mon-util-diag" data-eval-diagnose-util="evidence">让主脑诊断</button>` : ""}
-              </div>
-              ${evalUtilItemsHTML(eItems)}
-            </div>
+            ${monExploreTrendSVG(util.explore)}
           </div>
         </div>
       </div>
@@ -854,7 +747,7 @@
       ${issues.length > 3 ? `<button type="button" class="eval-issues-more" data-eval-issues-more>${evalIssuesExpanded ? "收起至前 3 项" : `展开其余 ${hiddenIssueCount} 项问题`}</button>` : ""}
     </section>` : "";
 
-    // 5 Health Panels (reordered): 记忆效用 -> 交付 -> 主脑 -> 节点 -> 存储
+    // 5 Health Panels (reordered): 记忆健康 -> 交付 -> 主脑 -> 节点 -> 存储
     const utilityPanelHTML = evalUtilityPanelHTML(r, ch, metricMap, win);
     let panelsHTML = "";
     if (ch || utilityPanelHTML) {

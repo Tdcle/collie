@@ -291,6 +291,9 @@ select.picked { display: none; }
   background-size: 16px 16px;
   overflow-x: auto;
 }
+.mem-arch-note {
+  margin: 8px 2px 0; font-size: 11.5px; line-height: 1.5; text-align: center;
+}
 svg.mem-flow-svg {
   display: block; width: 100%; min-width: 660px; height: auto;
   stroke: none; stroke-width: 0; fill: none;

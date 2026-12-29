@@ -1,14 +1,18 @@
 package collie
 
 import (
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
 )
+
+func memoryHash(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
 
 const (
 	handoffKey     = "router_handoff"

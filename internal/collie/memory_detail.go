@@ -26,7 +26,7 @@ func panelReadPath(path string) bool {
 	case "memory.md", "memory-archive.md":
 		return len(parts) == 1
 	case "memory":
-		return len(parts) > 1
+		return len(parts) > 1 && !projectMemoryRel(strings.Join(parts[1:], "/"))
 	case "dreams":
 		return len(parts) == 2
 	case ".agents":

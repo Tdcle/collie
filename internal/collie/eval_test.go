@@ -94,7 +94,7 @@ func TestEvalIdleAndHealthy(t *testing.T) {
 		"engine_truncations": true, "oldest_unconfirmed_s": true, "result_delivery_p95_s": true,
 		"oldest_result_wait_s": true, "result_queue_p95_s": true, "result_total_p95_s": true,
 		"delivery_engine_breakdown": true, "delivery_first_pass_pct": true,
-		"delivery_avg_rework_rounds": true, "delivery_escalation_count": true, "dream_archive_count": true,
+		"delivery_avg_rework_rounds": true, "delivery_escalation_count": true,
 		"overdue_requests": true, "duplicate_wakes": true,
 	}
 	r = getEval(t, s, "?window=all")
@@ -427,31 +427,55 @@ func TestLedgerAcceptCLI(t *testing.T) {
 	assertMetric(t, getEval(t, f.hub, ""), "delivery_first_pass_pct", "ok", 100)
 }
 
-func TestEvalChartsPendingAndOverdueProposals(t *testing.T) {
+func TestEvalMemorySectionAndChartsSkipProjectsDir(t *testing.T) {
 	s, sp := newTestServerEnv(t)
-	exec := ledgerOK[sql.Result](t)
-	now := time.Now()
-	exec(sp.db.Exec(`INSERT INTO project_memory_proposals
-		(proposal_id,project_id,layer,slug,base_rev,proposed_content,evidence_refs,status,author,source_task_id,source_attempt_id)
-		VALUES
-		('p-fresh','proj','decisions','fresh',0,'body','[]','pending','w','t1','a1'),
-		('p-overdue','proj','decisions','overdue',0,'body','[]','pending','w','t2','a2'),
-		('p-approved','proj','decisions','done',0,'body','[]','approved','w','t3','a3')`))
-	exec(sp.db.Exec(`UPDATE proposal_clock SET observed_at=? WHERE proposal_id='p-fresh'`, now.Add(-2*time.Hour).UnixMilli()))
-	exec(sp.db.Exec(`UPDATE proposal_clock SET observed_at=? WHERE proposal_id='p-overdue'`, now.Add(-8*24*time.Hour).UnixMilli()))
-	exec(sp.db.Exec(`UPDATE proposal_clock SET observed_at=? WHERE proposal_id='p-approved'`, now.Add(-10*24*time.Hour).UnixMilli()))
-
+	if err := os.MkdirAll(filepath.Join(sp.memDir(), "notes"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(sp.memDir(), "projects", "legacy"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sp.memDir(), "instructions.md"), []byte("# Standing\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sp.memDir(), "notes", "a.md"), []byte("# Note A\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sp.memDir(), "projects", "legacy", "conventions.md"), []byte(strings.Repeat("x", 9000)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range sp.memFiles(true) {
+		if strings.HasPrefix(f.Name, "projects/") || strings.HasPrefix(f.Path, "memory/projects/") {
+			t.Fatalf("memFiles leaked legacy project memory: %+v", f)
+		}
+	}
+	if panelReadPath("memory/projects/legacy/conventions.md") {
+		t.Fatal("panelReadPath should reject memory/projects/")
+	}
 	r := getEval(t, s, "")
 	if r.Charts == nil {
 		t.Fatalf("expected non-nil eval charts")
 	}
-	if r.Charts.Memory.PendingProposals != 2 || r.Charts.Memory.OverdueProposals != 1 {
-		t.Fatalf("pending/overdue proposals = %d/%d, want 2/1", r.Charts.Memory.PendingProposals, r.Charts.Memory.OverdueProposals)
+	if r.Charts.Memory.UpfrontBytes <= 0 || r.Charts.Memory.TotalBytes >= 4096 {
+		t.Fatalf("unexpected memory chart sizes: %+v", r.Charts.Memory)
+	}
+	sec := r.Sections[2]
+	if sec.ID != "memory" || sec.Label != "记忆健康" {
+		t.Fatalf("section[2] = %+v", sec)
+	}
+	want := []string{"memory_upfront_pct", "memory_handover_fail_pct", "memory_zombie_notes_pct"}
+	if len(sec.Metrics) != len(want) {
+		t.Fatalf("memory metrics = %+v, want %v", sec.Metrics, want)
+	}
+	for i, id := range want {
+		if sec.Metrics[i].ID != id {
+			t.Fatalf("memory metrics[%d] = %s, want %s", i, sec.Metrics[i].ID, id)
+		}
 	}
 }
 
 func Example_commandGroupHelp() {
-	for _, cmd := range []string{"project-memory", "ledger"} {
+	for _, cmd := range []string{"ledger"} {
 		for _, flag := range []string{"-h", "--help"} {
 			if err := cliCommands[cmd]([]string{flag}); err != nil {
 				panic(err)
@@ -459,8 +483,6 @@ func Example_commandGroupHelp() {
 		}
 	}
 	// Output:
-	// usage: collie project-memory write|propose|proposals|approve|reject|commit|revert|restore|show|search [flags]
-	// usage: collie project-memory write|propose|proposals|approve|reject|commit|revert|restore|show|search [flags]
 	// usage: collie ledger pending [--project-id ID] | storage [--apply PREVIEW_DIGEST] | events [--task TASK_ID] [--limit N] | accept --attempt-id ATTEMPT [--revision N] [--authorize-review] [--note TEXT] [--passed ID=evidence] TASK | rework --attempt-id ATTEMPT [--passed ID] --failed ID=evidence TASK
 	// usage: collie ledger pending [--project-id ID] | storage [--apply PREVIEW_DIGEST] | events [--task TASK_ID] [--limit N] | accept --attempt-id ATTEMPT [--revision N] [--authorize-review] [--note TEXT] [--passed ID=evidence] TASK | rework --attempt-id ATTEMPT [--passed ID] --failed ID=evidence TASK
 }

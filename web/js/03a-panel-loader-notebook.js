@@ -256,7 +256,7 @@
   const PANEL_META = {
     eval: {
       name: "运行健康",
-      sub: "记忆效用、调度闭环与底层运行水位",
+      sub: "记忆健康、调度闭环与底层运行水位",
       tabs: null,
     },
     memory: {

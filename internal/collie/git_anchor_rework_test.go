@@ -327,7 +327,9 @@ func TestReworkResetWorktreeGuardsAndExecution(t *testing.T) {
 }
 
 func TestHandoffBriefTailTruncationPreservesRootCause(t *testing.T) {
-	sp := testProjectMemory(t)
+	dir := t.TempDir()
+	l := testLedgerAt(t, filepath.Join(dir, "herd.db"))
+	sp := &Super{db: l.db, dir: dir, ledger: l}
 	task := DispatchContractV1{
 		TaskID: "t-ho", ThreadID: "chat:main", Role: "worker", ContractVersion: 1, Goal: "fix failing build",
 	}

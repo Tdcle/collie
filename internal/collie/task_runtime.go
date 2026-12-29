@@ -38,11 +38,11 @@ func (sp *Super) registerDispatch(w *Worker, id spawnIdentity, model, effort str
 	t, err := sp.ledger.GetTask(w.TaskID)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		binding, e := sp.workerMemoryBinding(w)
+		projectID, e := sp.resolveWorkerProjectID(w)
 		if e != nil {
 			return e
 		}
-		contract.ProjectID = binding.ProjectID
+		contract.ProjectID = projectID
 		if id.ReviewOfTaskID != "" {
 			source, err := sp.ledger.GetTask(id.ReviewOfTaskID)
 			if err != nil {
@@ -168,9 +168,6 @@ func (sp *Super) recordAttemptAck(w *Worker, phase, state, pane, session string)
 
 func (sp *Super) confirmBriefLocked(w *Worker, pane, session string) error {
 	if err := sp.recordAttemptAck(w, "deliver", "confirmed", pane, session); err != nil {
-		return err
-	}
-	if err := sp.acknowledgeMemory("brief/"+w.AttemptID, workerMemorySession(*w)); err != nil {
 		return err
 	}
 	w.DeliveryPending = false
