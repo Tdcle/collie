@@ -978,13 +978,28 @@
     }
 
     // Local device preferences inside Settings -> 本机界面与通知
+    const testNotification = e.target.closest("[data-test-notification]");
+    if (testNotification) {
+      testNotification.disabled = true;
+      try {
+        if (!await allowNotifications()) throw new Error("浏览器未允许通知，请检查站点设置");
+        await deliverNotification("Collie 测试通知", "点击此通知返回 Collie 对话", "#/collie", "collie-test");
+        toast("测试通知已发送");
+      } catch (err) {
+        toast(err.message || "测试通知发送失败", "attn");
+      } finally {
+        testNotification.disabled = false;
+      }
+      return;
+    }
     const prefBtn = e.target.closest(".seg[data-pref] button, button.switch[data-pref]");
     if (prefBtn) {
       if (prefBtn.classList.contains("switch")) {
         const key = prefBtn.dataset.pref, on = prefBtn.getAttribute("aria-checked") !== "true";
-        if (key === "notify" && on && "Notification" in window && Notification.permission !== "granted") {
-          const p = await Notification.requestPermission();
-          if (p !== "granted") { toast("浏览器没有允许通知", "attn"); loadPanel("settings"); return; }
+        if (key === "notify" && on && !await allowNotifications().catch(() => false)) {
+          toast("浏览器未允许通知，请检查站点设置", "attn");
+          loadPanel("settings");
+          return;
         }
         store.set(key, on);
       } else {

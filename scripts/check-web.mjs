@@ -7356,11 +7356,11 @@ async function runCompactLauncherDirPickerAndSettingsWorkbenchTests() {
   assert.match(cssAll, /\.set-actions\s*\{[^}]*position:\s*sticky;\s*bottom:\s*0/, ".set-actions must be sticky bottom bar");
 
   // 20c. Runtime test harness for launcher, native pick-dir, secondary dialog, and settings workbench
-  async function createHarness({ hostname = "127.0.0.1", canPickDir = true, machineId = "wlc", pickResult = { path: "D:\\Work\\Alpha", cancelled: false }, pickFail = false, hash = "#/collie" } = {}) {
+  async function createHarness({ hostname = "127.0.0.1", canPickDir = true, machineId = "wlc", pickResult = { path: "D:\\Work\\Alpha", cancelled: false }, pickFail = false, hash = "#/collie", desktop = false } = {}) {
     const elListeners = new Map();
     const docListeners = new Map();
     const ls = new Map();
-    const calls = { pickDir: [], dirs: [], mkdir: [], projects: [], settingsPost: [] };
+    const calls = { pickDir: [], dirs: [], mkdir: [], projects: [], settingsPost: [], notify: [] };
     const makeEl = (id = "") => {
       const classes = new Set();
       const el = {
@@ -7435,8 +7435,10 @@ async function runCompactLauncherDirPickerAndSettingsWorkbenchTests() {
       MutationObserver: class { observe() {} },
       EventSource: class {
         static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
-        constructor() { this.readyState = 1; }
-        addEventListener() {} close() { this.readyState = 2; }
+        constructor() { this.readyState = 1; this.listeners = {}; calls.stream = this; }
+        addEventListener(k, fn) { this.listeners[k] = fn; }
+        emit(k, data) { this.listeners[k]({ data: JSON.stringify(data) }); }
+        close() { this.readyState = 2; }
       },
       Event: class { constructor(t) { this.type = t; } },
       dispatchEvent() {}, addEventListener() {},
@@ -7464,8 +7466,12 @@ async function runCompactLauncherDirPickerAndSettingsWorkbenchTests() {
         if (s === "/_local/info") {
           return {
             ok: true, status: 200, type: "basic", headers: { get: () => "" },
-            json: async () => ({ machine_id: machineId, machine_name: "Win", os: "windows", can_open: true, can_pick_dir: canPickDir }),
+            json: async () => ({ machine_id: machineId, machine_name: "Win", os: "windows", can_open: true, can_pick_dir: canPickDir, notify: init.headers?.["X-Collie-Desktop"] === "desk" }),
           };
+        }
+        if (s === "/_local/notify" && method === "POST") {
+          calls.notify.push({ ...JSON.parse(init.body), headers: init.headers, credentials: init.credentials });
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
         }
         if (s === "/_local/pick-dir" && method === "POST") {
           calls.pickDir.push({ body: JSON.parse(init.body || "{}"), headers: init.headers || {} });
@@ -7551,6 +7557,7 @@ async function runCompactLauncherDirPickerAndSettingsWorkbenchTests() {
       },
     };
     const sf = getEl("#settings-form");
+    if (desktop) ctx.collieDesktopToken = "desk";
     for (const k of ["router_machine", "router_kind", "router_model", "router_effort", "router_args", "worker_machine", "worker_kind", "worker_model", "worker_effort", "worker_cwd", "rotate_pct", "dream_at", "notify_lark", "notify_level", "notify_webhook"]) {
       sf[k] = makeEl(`sf_${k}`);
       if (k.endsWith("_kind")) sf[k].value = "codex";
@@ -7567,6 +7574,75 @@ async function runCompactLauncherDirPickerAndSettingsWorkbenchTests() {
     vm.runInContext(withFixture(appJS, "openLauncher, probeLocalHost, canPickLocalDir, settingsHTML, prefsHTML, bindSettings, syncSettingsDirty, openPanel"), ctx, { filename: "web/app.js" });
     await new Promise((r) => setTimeout(r, 60));
     return { ctx, getEl, makeEl, elListeners, calls, setPickResult: (r) => { pickResult = r; }, setPickFail: (f) => { pickFail = f; } };
+  }
+
+  // Drive the real snapshot handlers, including REST bootstrap and SSE replay.
+  {
+    const { ctx, calls, elListeners } = await createHarness({ desktop: true });
+    const { stream, notify } = calls;
+    ctx.Notification = class { static permission = "denied"; };
+    assert.match(ctx.fixture.prefsHTML(), /已接入 Windows 桌面原生通知.*测试通知/);
+    const entries = [];
+    const push = (entry) => {
+      entries.push({ id: "e" + (entries.length + 1), role: "collie", ...entry });
+      stream.emit("super", { entries });
+    };
+    push({ text: "正在看" });
+    ctx.document.hasFocus = () => false;
+    push({ text: "进度", interim: true });
+    push({ role: "user", text: "提问" });
+    assert.equal(notify.length, 0);
+    push({ text: "🐕".repeat(81) });
+    stream.emit("super", { entries });
+    stream.emit("super", { entries: entries.slice(0, 1) });
+    stream.emit("super", { entries });
+    assert.equal(notify.length, 1);
+    assert.equal(notify[0].body, "🐕".repeat(80));
+    assert.equal(notify[0].hash, "#/collie");
+    assert.equal(notify[0].headers["X-Collie-Local"], "1");
+    assert.equal(notify[0].headers["X-Collie-Desktop"], "desk");
+    assert.equal(notify[0].credentials, "same-origin");
+    ctx.document.hidden = true;
+    ctx.document.hasFocus = () => true;
+    push({ text: "请选择", options: ["继续", "停止"] });
+    push({ text: "请检查", check: true });
+    assert.equal(notify.length, 3);
+    assert(notify.slice(1).every(n => n.title.includes("确认")));
+    const state = status => stream.emit("state", { agents: [{ name: "helper", pane_id: "%1", status }], shells: [] });
+    state("working"); state("blocked"); state("blocked");
+    assert.equal(notify[3].hash, "#/p/%251");
+    push({ role: "event", tone: "error", ref: "helper", text: "执行异常" });
+    state("error"); state("failed");
+    assert.equal(notify.length, 5);
+    assert.equal(notify[4].body, "执行异常");
+    const worker = status => stream.emit("super", { entries, workers: [{ name: "builder", status }] });
+    worker("working"); worker("failed"); worker("failed");
+    assert.equal(notify.length, 6);
+    ctx.localStorage.setItem("collie.notify", "false");
+    push({ text: "静音" });
+    ctx.document.hidden = false;
+    const button = { closest: s => s === "[data-test-notification]" ? button : null };
+    for (const click of elListeners.get("#panel-body:click")) await click({ target: button });
+    assert.equal(notify.length, 7);
+    assert.equal(notify[6].tag, "collie-test");
+    assert.equal(button.disabled, false);
+  }
+  {
+    const { ctx, calls } = await createHarness();
+    const shown = [];
+    ctx.Notification = class {
+      static permission = "granted";
+      constructor(title, opts) { this.opts = opts; shown.push(this); }
+      close() {}
+    };
+    ctx.document.hidden = true;
+    ctx.focus = () => {};
+    ctx.location.hash = "#/settings";
+    calls.stream.emit("super", { entries: [{ id: "e9", role: "collie", text: "浏览器" }] });
+    assert.equal(shown.length, 1);
+    assert.equal(calls.notify.length, 0);
+    shown[0].onclick();
+    assert.equal(ctx.location.hash, "#/collie");
   }
 
   // Case 1: Native picker enabled on loopback + matching machine ("wlc") + default name "新项目" rules

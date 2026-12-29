@@ -3,9 +3,28 @@
 package main
 
 import (
+	"runtime"
 	"testing"
 	"unsafe"
 )
+
+func TestTrayNotificationProbe(t *testing.T) {
+	app := desktopApp{notifyToken: "desk", tray: &trayIcon{added: true}}
+	payload := []byte(`{"Token":"desk","Notify":null}`)
+	data := struct {
+		id   uintptr
+		size uint32
+		ptr  *byte
+	}{0x434f4c4c, uint32(len(payload)), &payload[0]}
+	if !app.receiveNotification(uintptr(unsafe.Pointer(&data))) {
+		t.Fatal("tray did not acknowledge the Node probe")
+	}
+	app.notifyToken = "other"
+	if app.receiveNotification(uintptr(unsafe.Pointer(&data))) {
+		t.Fatal("stale desktop token acknowledged")
+	}
+	runtime.KeepAlive(data)
+}
 
 func TestWin32StructLayoutsAMD64(t *testing.T) {
 	if got := unsafe.Sizeof(notifyIconDataW{}); got != 976 {

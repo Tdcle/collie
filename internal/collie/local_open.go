@@ -115,6 +115,7 @@ type localOpenHandler struct {
 	authCache  *localAuthCache
 	httpClient *http.Client
 	pickDir    localDirPicker
+	notify     func(string, *localNotification) bool
 }
 
 func newLocalOpenHandler(hubBase string, listenPort int, cfg localUIConfig) *localOpenHandler {
@@ -124,6 +125,7 @@ func newLocalOpenHandler(hubBase string, listenPort int, cfg localUIConfig) *loc
 		cfg:        cfg,
 		authCache:  newLocalAuthCache(),
 		pickDir:    pickLocalDir,
+		notify:     desktopNotify,
 		httpClient: &http.Client{
 			Transport: hubDirectTransport(),
 			Timeout:   localAuthTimeout,
@@ -146,6 +148,9 @@ func newLocalUIHandler(proxy http.Handler, hubBase string, listenPort int, cfg l
 			return
 		case "/_local/pick-dir":
 			lo.handlePickDir(w, r)
+			return
+		case "/_local/notify":
+			lo.handleNotify(w, r)
 			return
 		}
 		proxy.ServeHTTP(w, r)
@@ -173,7 +178,41 @@ func (lo *localOpenHandler) handleInfo(w http.ResponseWriter, r *http.Request) {
 		"os":           runtime.GOOS,
 		"can_open":     true,
 		"can_pick_dir": lo.pickDir != nil,
+		"notify":       lo.notifyDesktop(r, nil),
 	})
+}
+
+type localNotification struct {
+	Title string `json:"title"`
+	Body  string `json:"body"`
+	Hash  string `json:"hash"`
+	Tag   string `json:"tag"`
+}
+
+// A nil notification probes the current WebView instance. Ordinary browsers
+// using this same Node proxy never opt into another window's tray.
+func (lo *localOpenHandler) notifyDesktop(r *http.Request, n *localNotification) bool {
+	token := r.Header.Get("X-Collie-Desktop")
+	return token != "" && len(token) <= 64 && lo.notify(token, n)
+}
+
+func (lo *localOpenHandler) handleNotify(w http.ResponseWriter, r *http.Request) {
+	var n localNotification
+	if !lo.authorizeLocalPost(w, r) || !readLocalBody(w, r, &n, false) {
+		return
+	}
+	n.Title, n.Body = strings.TrimSpace(n.Title), strings.TrimSpace(n.Body)
+	pane, isPane := strings.CutPrefix(n.Hash, "#/p/")
+	if n.Title == "" || n.Body == "" || strings.ContainsRune(n.Title+n.Body+n.Hash, 0) ||
+		(n.Hash != "#/collie" && (!isPane || pane == "" || strings.ContainsAny(pane, "/?#\r\n"))) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "无效的通知内容或跳转目标"})
+		return
+	}
+	if !lo.notifyDesktop(r, &n) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Windows 桌面通知不可用"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 type localOpenRequest struct {

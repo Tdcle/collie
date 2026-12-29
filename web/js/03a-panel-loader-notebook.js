@@ -387,6 +387,8 @@
         if (!canRender()) return;
       } else if (which === "settings") {
         if (settingsTab === "local") {
+          if (localHostPromise) await localHostPromise;
+          if (!canRender()) return;
           body.innerHTML = prefsHTML();
         } else {
           const r = await read("/api/super/settings");

@@ -9,6 +9,8 @@ import (
 )
 
 const (
+	ninBalloonUserClick = 0x0405
+
 	nimAdd    = 0x00000000
 	nimModify = 0x00000001
 	nimDelete = 0x00000002
@@ -16,6 +18,8 @@ const (
 	nifMessage = 0x00000001
 	nifIcon    = 0x00000002
 	nifTip     = 0x00000004
+	nifInfo    = 0x00000010
+	niifInfo   = 0x00000001
 
 	mfString    = 0x00000000
 	mfSeparator = 0x00000800
@@ -56,6 +60,7 @@ type trayIcon struct {
 	callbackMsg uint32
 	tip         string
 	added       bool
+	hash        string
 }
 
 func newTrayIcon(hwnd, hIcon uintptr, callbackMsg uint32, tip string) *trayIcon {
@@ -104,6 +109,39 @@ func (t *trayIcon) updateIcon(hIcon uintptr) {
 	nid := t.makeData()
 	nid.uFlags = nifIcon
 	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+}
+
+func (t *trayIcon) notify(n *notification) bool {
+	nid := t.makeData()
+	nid.uFlags = nifInfo
+	nid.dwInfoFlags = niifInfo
+	copyNotificationText(nid.szInfoTitle[:], n.Title)
+	copyNotificationText(nid.szInfo[:], n.Body)
+	r, _, _ := procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+	if r != 0 {
+		t.hash = n.Hash
+	}
+	return r != 0
+}
+
+func (app *desktopApp) receiveNotification(lParam uintptr) bool {
+	if lParam == 0 || app.tray == nil || !app.tray.added {
+		return false
+	}
+	var data struct {
+		id   uintptr
+		size uint32
+		ptr  uintptr
+	}
+	procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&data)), lParam, unsafe.Sizeof(data))
+	// The Node accepts 16 KiB of JSON, which may expand when re-escaped.
+	if data.id != 0x434f4c4c || data.size == 0 || data.size > 128<<10 || data.ptr == 0 {
+		return false
+	}
+	payload := make([]byte, data.size)
+	procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&payload[0])), data.ptr, uintptr(data.size))
+	n, ok := decodeNotification(payload, app.notifyToken)
+	return ok && (n == nil || app.tray.notify(n))
 }
 
 func (t *trayIcon) remove() {

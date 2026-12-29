@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"flag"
 	"fmt"
 	"os"
@@ -28,6 +29,7 @@ const (
 	wmDestroy        = 0x0002
 	wmSize           = 0x0005
 	wmClose          = 0x0010
+	wmCopyData       = 0x004a
 	wmEndSession     = 0x0016
 	wmSettingChange  = 0x001A
 	wmContextMenu    = 0x007B
@@ -193,6 +195,8 @@ type desktopApp struct {
 	chromium          *edge.Chromium
 	nwHandler         *newWindowRequestedHandler
 	tray              *trayIcon
+	notifyToken       string
+	pendingHash       string
 	icons             iconSet
 	bgBrush           uintptr
 	darkMode          bool
@@ -387,6 +391,7 @@ func main() {
 
 	app.tray = newTrayIcon(hwnd, app.icons.tray, wmTray, windowTitle)
 	app.tray.add()
+	app.notifyToken = rand.Text()
 
 	chromium := edge.NewChromium()
 	chromium.DataPath = dataPath
@@ -403,6 +408,7 @@ func main() {
 	}
 
 	applyWebViewBackground(chromium, dark)
+	chromium.Init(notificationScript(targetURL, app.notifyToken))
 	configureWebViewSettings(chromium)
 	if h, err := attachNewWindowHandler(chromium); err == nil {
 		app.nwHandler = h
@@ -515,6 +521,12 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 
+	case wmCopyData:
+		if app != nil && !app.shutting && app.receiveNotification(lParam) {
+			return 1
+		}
+		return 0
+
 	case wmActivateWindow:
 		restoreAndFocus(hwnd)
 		return 0
@@ -523,7 +535,7 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		if app != nil && !app.shutting && app.chromium != nil {
 			app.stopProbeLoop()
 			app.showingWaiting = false
-			app.chromium.Navigate(app.targetURL)
+			app.navigateTarget()
 		}
 		return 0
 
@@ -572,6 +584,14 @@ func (app *desktopApp) handleTrayMessage(lParam uintptr) {
 	switch uint32(lParam & 0xFFFF) {
 	case wmLButtonUp, wmLButtonDblClk:
 		restoreAndFocus(app.hwnd)
+	case ninBalloonUserClick:
+		restoreAndFocus(app.hwnd)
+		if app.tray != nil && app.tray.hash != "" && app.chromium != nil && !app.shutting {
+			app.pendingHash, app.tray.hash = app.tray.hash, ""
+			if !app.showingWaiting {
+				app.navigateTarget()
+			}
+		}
 	case wmRButtonUp, wmContextMenu:
 		if app.tray == nil {
 			return
@@ -585,6 +605,16 @@ func (app *desktopApp) handleTrayMessage(lParam uintptr) {
 			app.quit()
 		}
 	}
+}
+
+func (app *desktopApp) navigateTarget() {
+	target := app.targetURL
+	if app.pendingHash != "" {
+		base, _, _ := strings.Cut(target, "#")
+		target = base + app.pendingHash
+		app.pendingHash = ""
+	}
+	app.chromium.Navigate(target)
 }
 
 func (app *desktopApp) reloadOrReconnect() {

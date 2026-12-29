@@ -330,6 +330,8 @@
     "js","jse","wsf","wsh","scr","hta","lnk","reg","pif","cpl","dll","inf"
   ]);
   const isLoopbackHost = () => ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
+  const desktopHeaders = () => window.collieDesktopToken ? { "X-Collie-Desktop": window.collieDesktopToken } : {};
+  const hasLocalCapability = () => Boolean(localHost?.can_open || localHost?.can_pick_dir || localHost?.notify);
   const isBlockedLocalExec = (p) => {
     const clean = String(p || "").split(/[?#]/)[0].replace(/:\d+(?::\d+)?$/, "");
     const name = clean.split(/[\\/]/).pop() || "";
@@ -359,14 +361,14 @@
       localHostSeq++;
       localHostPromise = null;
       localHostProbed = true;
-      const had = Boolean(localHost?.can_open || localHost?.can_pick_dir);
+      const had = hasLocalCapability();
       localHost = null;
       if (had) refreshLocalButtons();
       return Promise.resolve(false);
     }
     if (!force) {
       if (localHostPromise) return localHostPromise;
-      if (localHostProbed) return Promise.resolve(Boolean(localHost?.can_open || localHost?.can_pick_dir));
+      if (localHostProbed) return Promise.resolve(hasLocalCapability());
     }
     const seq = ++localHostSeq;
     const prev = localHost;
@@ -376,18 +378,19 @@
       try {
         const res = await fetch("/_local/info", {
           method: "GET",
+          headers: desktopHeaders(),
           credentials: "same-origin",
           redirect: "manual",
           ...(ctrl ? { signal: ctrl.signal } : {}),
         });
-        if (seq !== localHostSeq) return Boolean(localHost?.can_open || localHost?.can_pick_dir);
+        if (seq !== localHostSeq) return hasLocalCapability();
         if (!res.ok || res.type === "opaqueredirect") {
           localHost = null;
           return false;
         }
         const data = await res.json().catch(() => null);
-        if (seq !== localHostSeq) return Boolean(localHost?.can_open || localHost?.can_pick_dir);
-        if (data && (data.can_open || data.can_pick_dir) && data.machine_id) {
+        if (seq !== localHostSeq) return hasLocalCapability();
+        if (data?.notify === true || ((data?.can_open || data?.can_pick_dir) && data.machine_id)) {
           localHost = data;
           return true;
         }
@@ -403,7 +406,8 @@
           localHostProbed = true;
           const changed = (prev?.machine_id || "") !== (localHost?.machine_id || "")
             || Boolean(prev?.can_open) !== Boolean(localHost?.can_open)
-            || Boolean(prev?.can_pick_dir) !== Boolean(localHost?.can_pick_dir);
+            || Boolean(prev?.can_pick_dir) !== Boolean(localHost?.can_pick_dir)
+            || Boolean(prev?.notify) !== Boolean(localHost?.notify);
           if (changed) refreshLocalButtons();
         }
       }
@@ -1572,11 +1576,96 @@
     if (isExtActive() && extCur && !extCur.startsWith("h:")) markExtSeen(ext.find((x) => x.id === extCur));
   });
 
+  async function allowNotifications() {
+    if (localHost?.notify) return true;
+    if (!window.Notification) return false;
+    return Notification.permission === "granted" ||
+      (Notification.permission === "default" && await Notification.requestPermission() === "granted");
+  }
+
+  async function deliverNotification(title, body, hash, tag) {
+    if (localHost?.notify) {
+      const res = await fetch("/_local/notify", {
+        method: "POST", credentials: "same-origin", redirect: "error",
+        headers: { "Content-Type": "application/json", "X-Collie-Local": "1", ...desktopHeaders() },
+        body: JSON.stringify({ title, body, hash, tag }),
+      });
+      if (!res.ok) throw new Error("Windows 桌面通知发送失败");
+      return;
+    }
+    if (window.Notification?.permission !== "granted") throw new Error("浏览器没有允许通知");
+    const n = new Notification(title, { body, icon: "/icon.svg", tag });
+    n.onclick = () => { window.focus(); location.hash = hash; n.close(); };
+  }
+
+  const notificationAway = () => document.hidden || !document.hasFocus();
+  const recentAlerts = new Map();
+  async function backgroundNotification(title, body, hash, tag, dedupKey) {
+    if (!notificationAway() || !prefs.notify() || liveEv?.isSharedFollower) return;
+    // The same failure can arrive through a worker, a pane and a chat event.
+    if (dedupKey) {
+      const now = Date.now();
+      for (const [key, at] of recentAlerts) if (now - at >= 5000) recentAlerts.delete(key);
+      if (recentAlerts.has(dedupKey)) return;
+      recentAlerts.set(dedupKey, now);
+    }
+    if (localHostPromise) await localHostPromise;
+    if (notificationAway() && prefs.notify()) {
+      await deliverNotification(title, body, hash, tag).catch(() => {});
+    }
+  }
+
+  const failedStatus = (s) => s === "failed" || s === "error";
+  const alertKind = (s) => failedStatus(s) ? "error" : s === "blocked" ? "blocked" : "";
+  const paneHash = (id) => "#/p/" + encodeURIComponent(id);
+  const notificationSummary = (text) => Array.from(String(text || "").trim().replace(/\s+/g, " ")).slice(0, 80).join("");
+  let lastEntrySeq = null;
+  function notifySuper(next) {
+    // State.nextID assigns e<sequence>. Advance even while focused/disabled so
+    // reconnects, older pages, edits and repeated full snapshots stay silent.
+    const baseline = lastEntrySeq;
+    lastEntrySeq ??= 0;
+    let reply;
+    const alerts = new Map();
+    for (const e of next.entries) {
+      const seq = /^e\d+$/.test(e.id) ? Number(e.id.slice(1)) : 0;
+      if (seq <= lastEntrySeq) continue;
+      lastEntrySeq = seq;
+      if (baseline === null || e.interim) continue;
+      if (e.role === "collie") reply = e;
+      else if (e.role === "event" && alertKind(e.tone)) {
+        alerts.set(e.ref || ROUTER, { kind: alertKind(e.tone), text: e.text });
+      }
+    }
+    if (baseline === null) return;
+    const statusChange = (name, before, after) => {
+      const kind = alertKind(after);
+      if (before && kind && kind !== alertKind(before) && !alerts.has(name)) alerts.set(name, { kind });
+    };
+    statusChange(ROUTER, sup.router.status, next.router.status);
+    const previous = new Map(sup.workers.map(w => [w.name, w.status]));
+    for (const w of next.workers) statusChange(w.name, previous.get(w.name), w.status);
+    if (reply) {
+      const decision = reply.options?.length || reply.check;
+      if (decision && alerts.get(ROUTER)?.kind === "blocked") alerts.delete(ROUTER);
+      backgroundNotification(decision ? "Collie 需要你确认" : "Collie 新回复",
+        notificationSummary(reply.text) || "点击查看回复", "#/collie", "collie-reply");
+    }
+    for (const [name, { kind, text }] of alerts) {
+      const pane = name !== ROUTER && next.workers.find(w => w.name === name)?.pane_id;
+      const label = name === ROUTER ? "Collie" : name;
+      backgroundNotification(kind === "blocked" ? "Collie 需要你确认" : "Collie 执行失败",
+        notificationSummary(text) || label + (kind === "blocked" ? " 需要你确认" : " 执行失败"),
+        pane ? paneHash(pane) : "#/collie", name, kind + ":" + name);
+    }
+  }
+
   function notifyTransitions(next) {
     for (const a of next.agents) {
       const before = prevStatus.get(a.pane_id);
       if (before && before !== a.status) {
         if (a.status === "blocked") ping(`${title(a)} 需要你确认`, a, "attn");
+        else if (failedStatus(a.status) && !failedStatus(before)) ping(`${title(a)} 执行失败`, a, "attn");
         else if (before === "working" && (a.status === "done" || a.status === "idle") && !isWorker(a.name) && a.name !== ROUTER) {
           ping(`${title(a)} 完成了`, a);
         }
@@ -1586,12 +1675,11 @@
   }
 
   function ping(msg, a, kind) {
-    if (a.pane_id !== current || document.hidden) {
+    if (a.pane_id !== current || notificationAway()) {
       toast(msg, kind);
-      if (document.hidden && prefs.notify() && "Notification" in window && Notification.permission === "granted") {
-        const n = new Notification("Collie", { body: msg, icon: "/icon.svg", tag: a.pane_id });
-        n.onclick = () => { focus(); location.hash = "#/p/" + encodeURIComponent(a.pane_id); };
-      }
+      const key = a.hub ? a.pane_id : a.name || a.pane_id;
+      backgroundNotification("Collie", msg, a.name === ROUTER ? "#/collie" : paneHash(a.pane_id),
+        a.pane_id, alertKind(a.status) + ":" + key);
     }
   }
 
@@ -1618,6 +1706,7 @@
   function normSup(s) {
     s.hasPending = Array.isArray(s.pending);
     s.entries ||= []; s.workers ||= []; s.pending ||= []; s.roles = Array.isArray(s.roles) ? s.roles : []; s.router ||= { status: "asleep" };
+    notifySuper(s);
     return s;
   }
   const workerActive = (w) => Boolean(w && !w.ended && !w.stopped);
