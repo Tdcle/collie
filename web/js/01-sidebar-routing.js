@@ -343,6 +343,7 @@
     $("#nav-devices").classList.toggle("active", view === "devices");
     $("#nav-settings")?.classList.toggle("active", view === "settings");
     syncNotebookBadge?.();
+    syncComposerProjectUI?.();
   }
 
   // Instant 0ms selection feedback on pointerdown before hashchange / async fetches run.

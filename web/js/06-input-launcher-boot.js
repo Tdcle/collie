@@ -1156,6 +1156,35 @@
   let treeRoot = "~";                  // active top root path ("~", "/", or "C:\\", "D:\\")
   let treeReqSeq = 0;
   let crumbsScrollRaf = 0;
+  let dirTreeMachine = "";
+  let dirPickerOnConfirm = null;
+
+  function activeDirMachine() {
+    return dirTreeMachine !== "" || dirPickerDlg?.open ? dirTreeMachine : pickMachine;
+  }
+
+  function clearDirTreeCache(machineId = null) {
+    treeExpanded.clear();
+    treeLoading.clear();
+    if (machineId === null || machineId === undefined) {
+      treeCache.clear();
+      treeInFlight.clear();
+      treeMetaByMachine.clear();
+      treeMeta = { home: "", sep: "/", drives: [] };
+      return;
+    }
+    const keyPrefix = String(machineId || "") + "::";
+    for (const k of [...treeCache.keys()]) {
+      if (k.startsWith(keyPrefix)) treeCache.delete(k);
+    }
+    for (const k of [...treeInFlight.keys()]) {
+      if (k.startsWith(keyPrefix)) treeInFlight.delete(k);
+    }
+    treeMetaByMachine.delete(String(machineId || ""));
+    if (activeDirMachine() === String(machineId || "")) {
+      treeMeta = { home: "", sep: "/", drives: [] };
+    }
+  }
 
   function treeNormKey(p) {
     let s = cleanPath(p || "").trim();
@@ -1190,7 +1219,7 @@
 
   async function fetchDirNode(p, force = false) {
     const raw = (p || "~").trim() || "~";
-    const machine = pickMachine;
+    const machine = dirTreeMachine;
     const prelimKey = machine + "::" + treeNormKey(raw);
     if (!force && treeCache.has(prelimKey)) return treeCache.get(prelimKey);
     if (!force && treeInFlight.has(prelimKey)) return treeInFlight.get(prelimKey);
@@ -1201,7 +1230,7 @@
       if (r.sep) meta.sep = r.sep;
       if (Array.isArray(r.drives)) meta.drives = r.drives;
       treeMetaByMachine.set(machine, meta);
-      if (machine === pickMachine) treeMeta = meta;
+      if (machine === dirTreeMachine) treeMeta = meta;
       const canonical = r.display && r.display.startsWith("~") ? r.display.replace(/\\/g, "/") : r.path;
       const nk = treeNormKey(canonical);
       const entry = { ...r, canonical, nk };
@@ -1306,7 +1335,7 @@
     const renderBranch = (nodePath, label, isRoot = false, depth = 0) => {
       if (depth > 18) return "";
       const nk = treeNormKey(nodePath);
-      const cached = treeCache.get(pickMachine + "::" + nk);
+      const cached = treeCache.get(dirTreeMachine + "::" + nk);
       const expanded = treeExpanded.has(nk);
       const selected = nk === selKey;
       const loading = treeLoading.has(nk);
@@ -1346,8 +1375,8 @@
     treeRoot = prelim.root;
     dirPickerPath = raw;
     for (const step of prelim.chain) treeExpanded.add(treeNormKey(step));
-    const rootKey = pickMachine + "::" + treeNormKey("~");
-    const rawKey = pickMachine + "::" + treeNormKey(raw);
+    const rootKey = dirTreeMachine + "::" + treeNormKey("~");
+    const rawKey = dirTreeMachine + "::" + treeNormKey(raw);
     const needInit = !treeCache.has(rootKey) || !treeCache.has(rawKey);
     if (needInit) {
       treeLoading.add(treeNormKey(prelim.root));
@@ -1367,7 +1396,7 @@
       for (const step of chain) {
         const snk = treeNormKey(step);
         treeExpanded.add(snk);
-        if (!treeCache.has(pickMachine + "::" + snk)) uncachedSteps.push(step);
+        if (!treeCache.has(dirTreeMachine + "::" + snk)) uncachedSteps.push(step);
       }
       if (uncachedSteps.length) {
         await Promise.all(uncachedSteps.map((step) => fetchDirNode(step).catch(() => {})));
@@ -1401,22 +1430,47 @@
       : "";
   }
 
-  function openDirPickerDialog(initialPath) {
+  function openDirPickerDialog(initialPath, opts = {}) {
     if (!dirPickerDlg) return;
-    treeMeta = treeMetaByMachine.get(pickMachine) || { home: "", sep: "/", drives: [] };
+    dirTreeMachine = opts && opts.machine !== undefined ? String(opts.machine || "") : pickMachine;
+    dirPickerOnConfirm = opts && typeof opts.onConfirm === "function" ? opts.onConfirm : null;
+    treeMeta = treeMetaByMachine.get(dirTreeMachine) || { home: "", sep: "/", drives: [] };
     treeExpanded.clear();
+    treeLoading.clear();
     $("#dir-mkdir-row").hidden = true;
     $("#dir-picker-error").textContent = "";
     const mp = $("#dp-machine-pill");
     if (mp) {
-      const multi = runnableMachines(pickMachine).length > 1;
-      mp.hidden = !multi;
-      if (multi) mp.textContent = machineName(pickMachine);
+      const showPill = Boolean(opts?.alwaysShowMachine) || runnableMachines(dirTreeMachine).length > 1;
+      mp.hidden = !showPill;
+      if (showPill) mp.textContent = machineName(dirTreeMachine);
     }
-    dirPickerPath = String(initialPath || cwdInput.value || "~").trim() || "~";
+    dirPickerPath = String(initialPath || (dirPickerOnConfirm ? "~" : cwdInput?.value) || "~").trim() || "~";
     syncDirPickerSelected();
     if (!dirPickerDlg.open) dirPickerDlg.showModal();
     navigateTreeTo(dirPickerPath);
+  }
+
+  async function pickDirectoryForMachine(machineId, initialPath = "~", { preferNative = true, onPicked } = {}) {
+    const mId = String(machineId || "");
+    const startPath = String(initialPath || "~").trim() || "~";
+    if (!preferNative || !canPickLocalDir(mId)) {
+      openDirPickerDialog(startPath, { machine: mId, alwaysShowMachine: true, onConfirm: onPicked });
+      return;
+    }
+    try {
+      const res = await pickLocalDir(startPath);
+      if (!res.cancelled && res.path) {
+        onPicked?.(res.path);
+      }
+    } catch (err) {
+      if (err?.status === 409 || err?.status === 401) {
+        toast(err.message || "打开系统目录选择框失败", "attn");
+      } else {
+        toast("系统目录框暂不可用，已切换为站内浏览");
+        openDirPickerDialog(startPath, { machine: mId, alwaysShowMachine: true, onConfirm: onPicked });
+      }
+    }
   }
 
   $("#dir-roots")?.addEventListener("click", (e) => {
@@ -1440,7 +1494,7 @@
       if (treeExpanded.has(nk)) {
         treeExpanded.delete(nk);
         renderDirTreeDOM();
-      } else if (treeCache.has(pickMachine + "::" + nk)) {
+      } else if (treeCache.has(dirTreeMachine + "::" + nk)) {
         treeExpanded.add(nk);
         renderDirTreeDOM();
       } else {
@@ -1460,7 +1514,7 @@
     dirPickerPath = p;
     if (!treeExpanded.has(nk)) {
       treeExpanded.add(nk);
-      if (!treeCache.has(pickMachine + "::" + nk)) {
+      if (!treeCache.has(dirTreeMachine + "::" + nk)) {
         treeLoading.add(nk);
         renderDirTreeDOM();
         await fetchDirNode(p).catch(() => {});
@@ -1473,7 +1527,7 @@
   $("#dir-up")?.addEventListener("click", () => {
     $("#dir-picker-error").textContent = "";
     const curNk = treeNormKey(dirPickerPath);
-    const cached = treeCache.get(pickMachine + "::" + curNk);
+    const cached = treeCache.get(dirTreeMachine + "::" + curNk);
     let up = cached?.parent || "";
     if (!up || up === "/") {
       const v = dirPickerPath.replace(/[\\/]+$/, "");
@@ -1501,7 +1555,7 @@
     $("#dir-picker-error").textContent = "";
     const parent = dirPickerPath.trim() || "~";
     try {
-      const r = await api("/api/dirs" + (pickMachine ? "?machine=" + encodeURIComponent(pickMachine) : ""), { body: { parent, name } });
+      const r = await api("/api/dirs" + (dirTreeMachine ? "?machine=" + encodeURIComponent(dirTreeMachine) : ""), { body: { parent, name } });
       $("#dir-mkdir-row").hidden = true;
       inp.value = "";
       await fetchDirNode(parent, true);
@@ -1516,13 +1570,29 @@
   });
 
   $("#dir-picker-confirm")?.addEventListener("click", () => {
-    applySelectedDir(dirPickerPath);
+    const picked = dirPickerPath;
+    const cb = dirPickerOnConfirm;
+    dirPickerOnConfirm = null;
+    dirPickerDlg?.close();
+    if (cb) cb(picked);
+    else applySelectedDir(picked);
+  });
+  $("#dir-picker-close")?.addEventListener("click", () => {
+    dirPickerOnConfirm = null;
     dirPickerDlg?.close();
   });
-  $("#dir-picker-close")?.addEventListener("click", () => dirPickerDlg?.close());
-  $("#dir-picker-cancel")?.addEventListener("click", () => dirPickerDlg?.close());
+  $("#dir-picker-cancel")?.addEventListener("click", () => {
+    dirPickerOnConfirm = null;
+    dirPickerDlg?.close();
+  });
   dirPickerDlg?.addEventListener("click", (e) => {
-    if (e.target === dirPickerDlg) dirPickerDlg.close();
+    if (e.target === dirPickerDlg) {
+      dirPickerOnConfirm = null;
+      dirPickerDlg.close();
+    }
+  });
+  dirPickerDlg?.addEventListener("close", () => {
+    dirPickerOnConfirm = null;
   });
 
   dirBrowseBtn?.addEventListener("click", () => openDirPickerDialog(cwdInput.value));

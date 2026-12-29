@@ -264,6 +264,18 @@
             <button type="button" class="icon-btn attach" title="添加图片或文件（支持粘贴与拖拽）">
               <svg viewBox="0 0 24 24"><path d="M21.44 11.05l-8.49 8.49a5.5 5.5 0 0 1-7.78-7.78l9.19-9.19a3.5 3.5 0 0 1 4.95 4.95l-9.2 9.19a1.5 1.5 0 0 1-2.12-2.12l8.49-8.48"/></svg>
             </button>
+            <div class="composer-proj-wrap" id="composer-proj-wrap" data-proj-mode="auto">
+              <button type="button" class="composer-proj-pill" id="composer-proj-btn" aria-haspopup="dialog" aria-controls="composer-proj-dlg" aria-expanded="false" title="锁定当前对话的工作项目、本地目录或 GitHub 仓库">
+                <span class="cp-ico" id="composer-proj-ico" hidden aria-hidden="true"></span>
+                <span class="cp-kind" id="composer-proj-kind" hidden></span>
+                <span class="cp-label" id="composer-proj-label">项目</span>
+                <span class="cp-badge" id="composer-proj-badge" hidden></span>
+                <svg class="cp-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5"/></svg>
+              </button>
+              <button type="button" class="composer-proj-clear" id="composer-proj-clear" hidden aria-label="清除项目锁定，恢复自动识别" title="清除锁定，恢复自动识别">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg>
+              </button>
+            </div>
             <div class="chips" id="super-dispatch-chips">
               <button type="button" class="dispatch-auto-pill" id="t-auto-pill" title="默认由 Collie 根据涉及的项目、电脑在线状态与默认偏好自动决定派给谁；点击可为本次任务单次指定电脑或模型">
                 <svg viewBox="0 0 24 24"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg>
@@ -547,6 +559,27 @@
       <button class="btn primary" id="launch-go" value="go">创建项目</button>
     </footer>
   </form>
+</dialog>
+
+<!-- Unified composer project / local dir / GitHub repo dialog -->
+<dialog class="sheet composer-proj-sheet" id="composer-proj-dlg" aria-labelledby="composer-proj-title">
+  <div class="cp-dlg-wrap">
+    <header class="sheet-head cp-dlg-head">
+      <div class="cp-dlg-head-main">
+        <h3 id="composer-proj-title">选择对话项目</h3>
+        <span class="cp-dlg-cur" id="cp-dlg-cur" hidden></span>
+      </div>
+      <button type="button" class="icon-btn" id="cp-dlg-close" title="关闭（Esc）" aria-label="关闭">
+        <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </header>
+    <div class="cp-search-bar">
+      <svg class="cp-search-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M19.5 19.5l-3.6-3.6"/></svg>
+      <input type="search" id="cp-search-input" placeholder="搜索已登记项目，或过滤已加载的 GitHub 仓库…" autocomplete="off" spellcheck="false">
+      <span class="cp-search-scope" id="cp-search-scope" hidden></span>
+    </div>
+    <div class="sheet-body cp-dlg-body" id="cp-dlg-body"></div>
+  </div>
 </dialog>
 
 <!-- Secondary directory chooser dialog -->

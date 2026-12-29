@@ -259,6 +259,7 @@
       error_code: data?.error_code || "",
       data,
     });
+    if (typeof opts.onResponse === "function") opts.onResponse(res);
     return r.hub ? tagIds(data, r.hub.key) : data;
   }
   // Remote streams use the same Authorization header as REST. Keep the

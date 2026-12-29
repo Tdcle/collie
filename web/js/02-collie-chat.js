@@ -2268,6 +2268,7 @@
   }
 
   async function renderTarget(fresh) {
+    syncComposerProjectUI?.();
     if (!targetDefault || fresh) {
       try {
         const s = (await api("/api/super/settings")).settings;
@@ -2290,25 +2291,43 @@
     if (labelEl) labelEl.hidden = false;
     if (resetBtn) resetBtn.hidden = false;
 
+    const lockInfo = typeof composerProjectLockInfo === "function"
+      ? composerProjectLockInfo()
+      : { mode: "auto", hidesMachine: false, hasPinnedMachine: false, machine: "" };
     const cur = target || { machine: "", kind: "", model: "", effort: "" };
+    if (lockInfo.hidesMachine && cur.machine) {
+      cur.machine = "";
+      if (target) target.machine = "";
+    }
     let ms = runnableMachines(cur.machine === "local" ? "" : cur.machine);
     if (!ms.length) ms = state.machines || [{ id: "", name: "本机", local: true }];
 
     const fill = (sel, html) => { if (sel._html !== html) { sel._html = html; sel.innerHTML = html; } };
-    const mVal = cur.machine || "";
-    let mHtml = `<option value="" data-short="自动电脑" data-sub="按涉及的项目或当前在线电脑自动判断" ${mVal === "" ? "selected" : ""}>自动选择电脑</option>`;
-    mHtml += ms.map((m) => {
-      const val = m.local ? "local" : m.id;
-      const sub = [m.local ? "hub" : m.os || "", m.id === targetDefault.machine ? "默认偏好" : ""].filter(Boolean).join(" · ");
-      return `<option value="${esc(val)}" data-os="${osKey(m.os)}" data-short="${esc(m.name)}" data-sub="${esc(sub)}" ${val === mVal ? "selected" : ""}>${esc(m.name)}</option>`;
-    }).join("");
-    fill(mSel, mHtml);
-    mSel.value = mVal;
-    mSel.hidden = false;
-    syncPick(mSel);
-    mSel._pick?.classList.toggle("changed", Boolean(mVal));
+    const mVal = lockInfo.hidesMachine ? "" : (cur.machine || "");
+    if (lockInfo.hidesMachine) {
+      mSel.value = "";
+      mSel.hidden = true;
+      syncPick(mSel);
+      mSel._pick?.classList.remove("changed");
+    } else {
+      let mHtml = `<option value="" data-short="自动电脑" data-sub="按涉及的项目或当前在线电脑自动判断" ${mVal === "" ? "selected" : ""}>自动选择电脑</option>`;
+      mHtml += ms.map((m) => {
+        const val = m.local ? "local" : m.id;
+        const sub = [m.local ? "hub" : m.os || "", m.id === targetDefault.machine ? "默认偏好" : ""].filter(Boolean).join(" · ");
+        return `<option value="${esc(val)}" data-os="${osKey(m.os)}" data-short="${esc(m.name)}" data-sub="${esc(sub)}" ${val === mVal ? "selected" : ""}>${esc(m.name)}</option>`;
+      }).join("");
+      fill(mSel, mHtml);
+      mSel.value = mVal;
+      mSel.hidden = false;
+      syncPick(mSel);
+      mSel._pick?.classList.toggle("changed", Boolean(mVal));
+    }
 
-    const pickedMObj = mVal ? ms.find((m) => (m.local ? "local" : m.id) === mVal) : null;
+    const pickedMObj = lockInfo.hasPinnedMachine
+      ? (state.machines || []).find((m) => !m.hub && (m.id || "") === lockInfo.machine)
+      : lockInfo.mode === "github_repo"
+        ? null
+        : (mVal ? ms.find((m) => (m.local ? "local" : m.id) === mVal) : null);
     const have = pickedMObj?.agents;
     let kVal = engineKey(cur.kind);
     if (kVal && (!ENGINE_KINDS.has(kVal) || (Array.isArray(have) && have.length && !have.includes(kVal)))) {
@@ -2342,7 +2361,14 @@
       syncPick(modSel); syncPick(effSel);
       return;
     }
-    const queryM = t.machine === "local" ? "" : (t.machine || targetDefault?.machine || preferredWorkMachine("") || "");
+    const lockInfo = typeof composerProjectLockInfo === "function"
+      ? composerProjectLockInfo()
+      : { mode: "auto", hidesMachine: false, hasPinnedMachine: false, machine: "" };
+    const queryM = lockInfo.hasPinnedMachine
+      ? lockInfo.machine
+      : lockInfo.mode === "github_repo"
+        ? (targetDefault?.machine || preferredWorkMachine("") || "")
+        : (t.machine === "local" ? "" : (t.machine || targetDefault?.machine || preferredWorkMachine("") || ""));
     const info = await modelsFor(t.kind, queryM).catch(() => ({ models: [], efforts: [] }));
     if (seq !== chipSeq || !overrideOpen || !target?.kind) return;
     const list = [...(info.models || [])];
@@ -2371,6 +2397,11 @@
     effSel._pick?.classList.toggle("changed", Boolean(eff));
   }
 
+  const effectiveChipMachine = () => {
+    const lockInfo = typeof composerProjectLockInfo === "function" ? composerProjectLockInfo() : null;
+    if (lockInfo?.hasPinnedMachine) return lockInfo.machine;
+    return (target?.machine === "local" ? "" : target?.machine) || "";
+  };
   const pick = (o) => { target = { ...(target || { machine: "", kind: "", model: "", effort: "" }), ...o }; };
   $("#t-auto-pill")?.addEventListener("click", (e) => {
     e.preventDefault();
@@ -2378,7 +2409,9 @@
     target = { machine: "", kind: "", model: "", effort: "" };
     renderTarget().then(() => {
       const mSel = $("#t-machine");
+      const kSel = $("#t-kind");
       if (mSel && !mSel.hidden) openPick(mSel);
+      else if (kSel && !kSel.hidden) openPick(kSel);
     });
   });
   $("#t-machine").addEventListener("change", (e) => {
@@ -2387,7 +2420,7 @@
   });
   $("#t-kind").addEventListener("change", (e) => {
     const k = e.target.value;
-    const m = (target?.machine === "local" ? "" : target?.machine) || "";
+    const m = effectiveChipMachine();
     const mem = k ? getSavedModel(k, m) : null;
     pick({ kind: k, model: mem?.model || "", effort: mem?.effort || "" });
     renderTarget();
@@ -2395,8 +2428,7 @@
   $("#t-model").addEventListener("change", (e) => {
     const m = e.target.value;
     if (target?.kind) {
-      const mach = target.machine === "local" ? "" : (target.machine || "");
-      saveLastModel(target.kind, mach, m, target.effort || "");
+      saveLastModel(target.kind, effectiveChipMachine(), m, target.effort || "");
     }
     pick({ model: m });
     renderModelChips(target);
@@ -2404,8 +2436,7 @@
   $("#t-effort").addEventListener("change", (e) => {
     const ef = e.target.value;
     if (target?.kind) {
-      const mach = target.machine === "local" ? "" : (target.machine || "");
-      saveLastModel(target.kind, mach, target.model || "", ef);
+      saveLastModel(target.kind, effectiveChipMachine(), target.model || "", ef);
     }
     pick({ effort: ef });
     renderModelChips(target);
@@ -2453,7 +2484,10 @@
   }
   function takeSuperDraft() {
     closeRoleMention();
-    const draft = { revision: draftRevision, re: replyTo, override: overrideOpen ? target : null };
+    const project = typeof snapshotComposerProject === "function" ? snapshotComposerProject() : null;
+    const overrideRef = overrideOpen ? target : null;
+    const override = overrideRef ? { ...overrideRef } : null;
+    const draft = { revision: draftRevision, re: replyTo, override, overrideRef, project };
     replyTo = null;
     syncSuperDraftUI();
     return draft;
@@ -2732,11 +2766,11 @@
   document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && pendingSelQuote) hideSelectionQuote(); });
 
   async function sendSuper(text, re, ov, decision = "", fileMachine = "", opts = {}) {
+    const projCtx = opts?.projectContext || null;
     const sendMachine = ov?.machine || "";
     const sendKind = ov?.kind || "";
     const sendModel = sendKind ? (ov?.model || "") : "";
     const sendEffort = sendKind ? (ov?.effort || "") : "";
-    const hasOverride = Boolean(sendMachine || sendKind || sendModel || sendEffort);
     const normFileMachine = String(fileMachine || "").trim();
     const clientID = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
     const excerptText = re?.excerpt ? cleanSelectionQuoteText(re.text || "") : "";
@@ -2749,9 +2783,41 @@
     const body = {
       client_id: clientID, text, re: normRe?.entry || "",
       ...(normRe?.excerpt && normRe.text ? { quote_text: normRe.text } : {}),
-      machine: sendMachine, kind: sendKind, model: sendModel, effort: sendEffort, override: hasOverride,
       ...(normFileMachine ? { file_machine: normFileMachine } : {}),
     };
+    if (projCtx?.type === "project" && projCtx.project_id) {
+      body.project_id = String(projCtx.project_id);
+      if (sendKind) {
+        body.kind = sendKind;
+        if (sendModel) body.model = sendModel;
+        if (sendEffort) body.effort = sendEffort;
+        body.override = true;
+      }
+    } else if (projCtx?.type === "temp_dir" && projCtx.cwd) {
+      body.machine = typeof toWireMachineId === "function" ? toWireMachineId(projCtx.machine) : (projCtx.machine || "hub");
+      body.cwd = String(projCtx.cwd);
+      if (sendKind) {
+        body.kind = sendKind;
+        if (sendModel) body.model = sendModel;
+        if (sendEffort) body.effort = sendEffort;
+        body.override = true;
+      }
+    } else if (projCtx?.type === "github_repo" && projCtx.github_repo) {
+      body.github_repo = String(projCtx.github_repo);
+      if (sendKind) {
+        body.kind = sendKind;
+        if (sendModel) body.model = sendModel;
+        if (sendEffort) body.effort = sendEffort;
+        body.override = true;
+      }
+    } else {
+      const hasOverride = Boolean(sendMachine || sendKind || sendModel || sendEffort);
+      body.machine = sendMachine;
+      body.kind = sendKind;
+      body.model = sendModel;
+      body.effort = sendEffort;
+      body.override = hasOverride;
+    }
     const mine = {
       id: "", role: "user", text, at: new Date().toISOString(), re: normRe, body, decision,
       ...(normFileMachine ? { machine: normFileMachine } : {}),
@@ -2760,7 +2826,8 @@
     pendingSays.push(mine);
     await postSay(mine);
     // Each picker change creates a new target. Only consume the submitted one.
-    if (ov && target === ov) {
+    const ovRef = opts?.overrideRef || ov;
+    if (ovRef && target === ovRef) {
       overrideOpen = false;
       target = null;
       renderTarget();
@@ -3257,7 +3324,10 @@
   });
 
   bindComposer($("#super-composer"), $("#super-input"), async (text, draft, meta = {}) => {
-    const receipt = sendSuper(text, draft.re, draft.override, "", meta?.fileMachine || "");
+    const receipt = sendSuper(text, draft.re, draft.override, "", meta?.fileMachine || "", {
+      projectContext: draft.project,
+      overrideRef: draft.overrideRef,
+    });
     // postSay has written the outbox synchronously. Reload can retry by ID.
     if (!storageWarned && draftUntouched(draft)) {
       try { sessionStorage.removeItem(SUPER_DRAFT_KEY); } catch { storageWarning(); }

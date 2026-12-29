@@ -28,6 +28,7 @@ var AppJSFiles = []string{
 	"js/00-core-api-auth.js",
 	"js/01-sidebar-routing.js",
 	"js/02-collie-chat.js",
+	"js/02a-composer-project.js",
 	"js/03a-panel-loader-notebook.js",
 	"js/03b-monitor-eval.js",
 	"js/03c-memory-panel.js",

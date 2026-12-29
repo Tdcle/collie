@@ -8469,7 +8469,591 @@ async function runDualStateStreamingAndRecoveryTests() {
   assert.equal(extDrawESCount, prevCount + 3, "Watchdog timeout must silently reconnect zombie extStream");
 }
 
+async function runComposerProjectCapsuleTests() {
+  const createHarness = async ({
+    localInit = {},
+    machines = [
+      { id: "", name: "Hub", os: "linux/amd64", home: "/home/ubuntu", local: true, online: true, agents: ["codex", "agy"] },
+      { id: "wlc", name: "Win", os: "windows/amd64", home: "C:\\Users\\alice", local: false, online: true, agents: ["codex"] },
+      { id: "mac-off", name: "Mac", os: "darwin/arm64", home: "/Users/alice", local: false, online: false, agents: ["codex", "agy"] },
+    ],
+    projects = [
+      { id: "prj_hub", name: "CollieHub", machine: "", cwd: "/home/ubuntu/collie", kind: "codex", github_repo: "Tdcle/collie", github_repo_id: 42 },
+      { id: "prj_win", name: "CollieWin", machine: "wlc", cwd: "C:\\work\\collie", kind: "codex", github_repo: "Tdcle/collie", github_repo_id: 42 },
+      { id: "prj_off", name: "OfflineProj", machine: "mac-off", cwd: "/Users/alice/app", kind: "codex" },
+      { id: "prj_rem!hub2", name: "RemoteHubProj", machine: "m1!hub2", cwd: "/remote/app", kind: "codex", hub: "hub2" },
+    ],
+    reposPages = {},
+    reposHeaders = {},
+    reposErr = null,
+    inspectHandler = null,
+    registerHandler = null,
+    bindHandler = null,
+    sayHandler = null,
+  } = {}) => {
+    const els = new Map();
+    const docListeners = new Map();
+    const elListeners = new Map();
+    const localMap = new Map(Object.entries(localInit));
+    const sessMap = new Map();
+    const calls = [];
+    let curMachines = machines.map((m) => ({ ...m }));
+    let curProjects = projects.map((p) => ({ ...p }));
+    let curReposErr = reposErr;
+    let curReposPages = reposPages;
+    let curReposHeaders = reposHeaders;
+    let curInspect = inspectHandler;
+    let curRegister = registerHandler;
+    let curBind = bindHandler;
+    let curSay = sayHandler;
+
+    const makeEl = (id = "") => {
+      const classes = new Set();
+      const attrs = new Map();
+      const el = {
+        id, hidden: false, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false, disabled: false,
+        dataset: {}, style: { setProperty() {} },
+        children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 800, clientHeight: 600, offsetWidth: 260,
+        selectedOptions: [], selectionStart: 0, selectionEnd: 0,
+        classList: {
+          add(...cs) { cs.forEach((c) => c && classes.add(c)); },
+          remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+          toggle(c, f) { const on = f === undefined ? !classes.has(c) : Boolean(f); if (on) classes.add(c); else classes.delete(c); return on; },
+          contains(c) { return classes.has(c); },
+        },
+        addEventListener(ev, fn) {
+          const k = `${id}:${ev}`;
+          (elListeners.get(k) || elListeners.set(k, []).get(k)).push(fn);
+        },
+        removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+        setAttribute(k, v) { attrs.set(k, String(v)); el["attr_" + k] = String(v); },
+        getAttribute(k) { return attrs.get(k) ?? null; },
+        removeAttribute(k) { attrs.delete(k); delete el["attr_" + k]; },
+        focus() { ctx.document.activeElement = el; },
+        select() {}, click() {}, scrollTo() {}, scrollIntoView() {},
+        setSelectionRange(s, e) { el.selectionStart = s; el.selectionEnd = e; },
+        getBoundingClientRect() { return { left: 0, top: 0, right: 200, bottom: 40, width: 80, height: 32 }; },
+        querySelector: (s) => getEl(s),
+        querySelectorAll: () => [],
+        closest: () => null,
+        showModal() { el.open = true; },
+        close() {
+          el.open = false;
+          for (const fn of (elListeners.get(`${id}:close`) || [])) fn({ target: el });
+        },
+      };
+      el.parentElement = el;
+      el.parentNode = el;
+      return el;
+    };
+    const getEl = (s) => {
+      if (!els.has(s)) els.set(s, makeEl(s));
+      return els.get(s);
+    };
+    for (const id of [
+      "#app", "#login", "#v-collie", "#v-panel", "#v-devices", "#v-ext", "#detail", "#super-composer", "#super-input", "#super-thread",
+      "#composer-proj-wrap", "#composer-proj-btn", "#composer-proj-ico", "#composer-proj-kind", "#composer-proj-label", "#composer-proj-badge", "#composer-proj-clear",
+      "#composer-proj-dlg", "#cp-dlg-cur", "#cp-dlg-close", "#cp-search-input", "#cp-search-scope", "#cp-dlg-body",
+      "#dir-picker-dlg", "#dp-machine-pill", "#dir-roots", "#dir-crumbs", "#dir-tree", "#dir-mkdir-row", "#dir-picker-error", "#dp-selected",
+      "#dir-picker-confirm", "#dir-picker-close", "#dir-picker-cancel", "#dir-up", "#dir-mkdir-btn", "#dir-mkdir-ok", "#dir-mkdir-cancel", "#dir-mkdir-input",
+      "#t-auto-pill", "#cbar-label", "#t-reset", "#t-machine", "#t-kind", "#t-model", "#t-effort", "#re-draft", "#toasts",
+      "#confirm-dlg", "#confirm-form", "#confirm-ok", "#confirm-title", "#confirm-msg", "#confirm-sub", "#panel-body",
+    ]) {
+      getEl(id);
+    }
+    getEl("#t-machine")._pick = makeEl("#t-machine-pick");
+    getEl("#t-kind")._pick = makeEl("#t-kind-pick");
+    getEl("#t-model")._pick = makeEl("#t-model-pick");
+    getEl("#t-effort")._pick = makeEl("#t-effort-pick");
+    const toastList = [];
+    getEl("#toasts").append = (el) => { toastList.push(el.textContent || ""); };
+
+    const loc = {
+      href: "https://127.0.0.1/#/collie",
+      origin: "https://127.0.0.1",
+      pathname: "/", search: "", hash: "#/collie", hostname: "127.0.0.1", protocol: "https:",
+      replace(h) { this.hash = h; }, reload() {},
+    };
+    const ctx = {
+      console,
+      setTimeout: (fn, ms) => {
+        if (ms >= 1000) {
+          const t = globalThis.setTimeout(fn, ms);
+          t.unref?.();
+          return t;
+        }
+        return ms > 0 ? globalThis.setTimeout(fn, Math.min(ms, 5)) : (Promise.resolve().then(fn), 1);
+      },
+      clearTimeout: (id) => globalThis.clearTimeout(id),
+      setInterval: () => 1,
+      clearInterval() {},
+      requestAnimationFrame: (fn) => { fn(); return 1; },
+      cancelAnimationFrame() {},
+      URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController,
+      crypto: globalThis.crypto, CSS: { escape: (s) => s },
+      innerWidth: 1440, innerHeight: 900, isSecureContext: true,
+      navigator: { platform: "Win32", clipboard: { writeText: async () => {} } },
+      localStorage: {
+        getItem: (k) => localMap.has(k) ? localMap.get(k) : null,
+        setItem: (k, v) => localMap.set(k, String(v)),
+        removeItem: (k) => localMap.delete(k),
+      },
+      sessionStorage: {
+        getItem: (k) => sessMap.has(k) ? sessMap.get(k) : null,
+        setItem: (k, v) => sessMap.set(k, String(v)),
+        removeItem: (k) => sessMap.delete(k),
+      },
+      location: loc,
+      history: { state: { collieIdx: 0 }, replaceState(_, __, h) { if (h) loc.hash = h.startsWith("#") ? h : loc.hash; } },
+      matchMedia: (q) => ({ matches: q.includes("min-width: 1200"), addEventListener() {} }),
+      MutationObserver: class { observe() {} },
+      EventSource: class {
+        static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
+        constructor() { this.readyState = 1; }
+        addEventListener() {}
+        close() { this.readyState = 2; }
+      },
+      Event: class { constructor(t) { this.type = t; } },
+      CustomEvent: class { constructor(t, o) { this.type = t; this.detail = o?.detail; } },
+      dispatchEvent() {},
+      addEventListener() {},
+      document: {
+        hidden: false, title: "Collie", body: getEl("body"), documentElement: getEl("html"), activeElement: null,
+        hasFocus: () => true,
+        getElementById: (id) => getEl("#" + id),
+        querySelector: (s) => getEl(s),
+        querySelectorAll: () => [],
+        createElement: (t) => makeEl(t),
+        addEventListener(ev, fn) { (docListeners.get(ev) || docListeners.set(ev, []).get(ev)).push(fn); },
+        removeEventListener() {},
+        dispatchEvent() {},
+      },
+      fetch: async (u, init = {}) => {
+        const s = String(u);
+        const method = String(init.method || "GET").toUpperCase();
+        const body = init.body ? JSON.parse(init.body) : null;
+        calls.push({ url: s, method, body });
+        const jsonRes = (status, data, hdrs = {}) => ({
+          ok: status >= 200 && status < 300,
+          status,
+          statusText: String(status),
+          type: "basic",
+          headers: { get: (k) => hdrs[k] ?? hdrs[String(k).toLowerCase()] ?? "" },
+          json: async () => data,
+        });
+        if (s.startsWith("/api/github/repos")) {
+          if (curReposErr) return jsonRes(curReposErr.status, { error_code: curReposErr.code });
+          const qp = new URL(s, "https://127.0.0.1").searchParams;
+          const page = qp.get("page") || "1";
+          return jsonRes(200, curReposPages[page] || { items: [], page: Number(page), per_page: 30, has_next: false }, curReposHeaders);
+        }
+        if (s === "/api/git/inspect" && method === "POST") {
+          if (curInspect) {
+            const r = await curInspect(body);
+            return jsonRes(r.status, r.data);
+          }
+          return jsonRes(200, { head: "0123456789abcdef0123456789abcdef01234567", branch: "main", branches: ["main"], dirty: false, remotes: { origin: "Tdcle/collie" } });
+        }
+        if (s === "/api/projects" && method === "POST") {
+          if (curRegister) {
+            const r = await curRegister(body);
+            if (r.status === 200 && r.data?.project) curProjects.push(r.data.project);
+            return jsonRes(r.status, r.data);
+          }
+          const proj = { id: "prj_new_" + (curProjects.length + 1), name: body.name || "New", machine: body.machine === "hub" ? "" : body.machine, cwd: body.cwd, kind: "codex" };
+          curProjects.push(proj);
+          return jsonRes(200, { ok: true, project: proj });
+        }
+        const bm = s.match(/^\/api\/projects\/([^/]+)\/github\/bind$/);
+        if (bm && method === "POST") {
+          const pid = decodeURIComponent(bm[1]);
+          if (curBind) {
+            const r = await curBind(pid, body);
+            if (r.status === 200 && r.data?.project) {
+              curProjects = curProjects.map((p) => p.id === pid ? { ...p, ...r.data.project } : p);
+            }
+            return jsonRes(r.status, r.data);
+          }
+          const target = curProjects.find((p) => p.id === pid) || { id: pid };
+          const updated = body.action === "refresh"
+            ? { ...target, github_repo: "Tdcle/collie-renamed" }
+            : { ...target, github_repo: body.repo || target.github_repo, github_repo_id: 99 };
+          curProjects = curProjects.map((p) => p.id === pid ? updated : p);
+          return jsonRes(200, { ok: true, project: updated });
+        }
+        if (s === "/api/super/say" && method === "POST") {
+          if (curSay) {
+            const r = await curSay(body);
+            return jsonRes(r.status, r.data);
+          }
+          return jsonRes(200, { entry: "e" + calls.length, trigger: "t" + calls.length });
+        }
+        if (s.startsWith("/api/dirs")) {
+          const qp = new URL(s, "https://127.0.0.1").searchParams;
+          const m = qp.get("machine") || "";
+          const p = qp.get("path") || "~";
+          return jsonRes(200, {
+            path: m === "wlc" ? "C:\\Users\\alice" : "/home/ubuntu",
+            display: p,
+            home: m === "wlc" ? "C:\\Users\\alice" : "/home/ubuntu",
+            sep: m === "wlc" ? "\\" : "/",
+            drives: m === "wlc" ? ["C:\\"] : [],
+            dirs: ["repo"],
+          });
+        }
+        if (s.includes("/api/super/settings")) {
+          return jsonRes(200, {
+            settings: { router_kind: "codex", router_machine: "", worker_kind: "codex", worker_machine: "", worker_model: "", worker_effort: "", roles: [] },
+          });
+        }
+        if (s.startsWith("/api/models?")) {
+          const qp = new URL(s, "https://127.0.0.1").searchParams;
+          const m = qp.get("machine") || "";
+          return jsonRes(200, {
+            default: m === "wlc" ? "gpt-win" : "gpt-hub",
+            default_effort: "medium",
+            models: [{ id: m === "wlc" ? "gpt-win" : "gpt-hub", label: m === "wlc" ? "GPT Win" : "GPT Hub", efforts: ["low", "medium", "high"] }],
+          });
+        }
+        if (s.includes("/api/super")) return jsonRes(200, { router: { alive: true, status: "idle", kind: "codex" }, entries: [], workers: [], pending: [] });
+        if (s.includes("/api/external")) return jsonRes(200, { sessions: [] });
+        if (s.includes("/api/history")) return jsonRes(200, { sessions: [] });
+        if (s.includes("/api/quotas")) return jsonRes(200, { machines: [] });
+        if (s.includes("/_local/info")) return jsonRes(200, { machine_id: "", can_open: false, can_pick_dir: false });
+        return jsonRes(200, { ok: true, machines: curMachines, projects: curProjects, agents: [], shells: [], hubs: [], session_meta: {} });
+      },
+    };
+    ctx.window = ctx; ctx.self = ctx;
+    vm.createContext(ctx);
+    vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+    vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+    vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+    vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+    vm.runInContext(withFixture(appJS, "route, setComposerProject, snapshotComposerProject, composerProjectLockInfo, openComposerProjectDialog, renderComposerProjectDialog, renderTarget, renderModelChips, takeSuperDraft, sendSuper, postSay, submitDecision, sendCollieDiagnose, setLocalState, renderSide, syncComposerProjectUI, cpDlgState, setOverrideOpen(v) { overrideOpen = v; }, setTarget(t) { target = t; }, getOverrideState() { return { overrideOpen, target }; }, setDirPickerPath(p) { dirPickerPath = p; }, getPendingSays() { return pendingSays; }, getTreeCacheSize() { return treeCache.size; }"), ctx, { filename: "web/app.js" });
+    await new Promise((r) => setTimeout(r, 40));
+
+    const emit = async (sel, ev, payload = {}) => {
+      if (payload.target && typeof payload.target.closest !== "function") payload.target.closest = () => null;
+      for (const fn of (elListeners.get(`${sel}:${ev}`) || [])) await fn(payload);
+    };
+    const clickBody = async (selectorMap) => {
+      const target = {
+        closest: (s) => selectorMap[s] || null,
+      };
+      await emit("#cp-dlg-body", "click", { target, preventDefault() {}, stopPropagation() {} });
+    };
+    return {
+      ctx, getEl, calls, localMap, toastList, emit, clickBody,
+      setMachines: (ms) => { curMachines = ms; },
+      setProjects: (ps) => { curProjects = ps; },
+      setReposErr: (e) => { curReposErr = e; },
+      setReposPages: (p) => { curReposPages = p; },
+      setReposHeaders: (h) => { curReposHeaders = h; },
+      setInspect: (fn) => { curInspect = fn; },
+      setRegister: (fn) => { curRegister = fn; },
+      setBind: (fn) => { curBind = fn; },
+      setSay: (fn) => { curSay = fn; },
+    };
+  };
+
+  // 1) Default capsule state & registered project persistence + restore
+  const h1 = await createHarness();
+  assert.equal(h1.getEl("#composer-proj-wrap").getAttribute("data-proj-mode"), "auto", "Default capsule must be auto mode");
+  assert.equal(h1.getEl("#composer-proj-label").textContent, "项目", "Default capsule label must be 项目");
+  assert.equal(h1.getEl("#composer-proj-clear").hidden, true, "Default capsule must hide clear button");
+
+  // Open dialog: excludes remote-hub tagged project (!hub2), does NOT fetch /api/github/repos eagerly
+  h1.ctx.fixture.openComposerProjectDialog();
+  assert.equal(h1.calls.some((c) => c.url.startsWith("/api/github/repos")), false, "Opening dialog must NOT eagerly fetch GitHub repos");
+  const dlgHtml = h1.getEl("#cp-dlg-body").innerHTML;
+  assert(dlgHtml.includes("CollieHub") && dlgHtml.includes("CollieWin"), "Dialog must list current Hub registered projects");
+  assert(!dlgHtml.includes("RemoteHubProj"), "Dialog must exclude remote-hub tagged projects");
+
+  // Clicking ↗ opens #/project/<id> WITHOUT changing lock
+  await h1.clickBody({ "[data-cp-open-repo]": { dataset: { cpOpenRepo: "prj_win" } } });
+  assert.equal(h1.ctx.location.hash, "#/project/prj_win", "↗ button must navigate to #/project/<id>");
+  assert.equal(h1.getEl("#composer-proj-wrap").getAttribute("data-proj-mode"), "auto", "↗ button must NOT change project lock");
+
+  // Locking prj_hub persists to localStorage and displays lock icon + name + clear button
+  h1.ctx.fixture.openComposerProjectDialog();
+  await h1.clickBody({ "[data-cp-lock-proj]": { dataset: { cpLockProj: "prj_hub" } } });
+  assert.equal(JSON.parse(h1.localMap.get("collie.composerProject")).project_id, "prj_hub", "Locked project must persist to localStorage");
+  assert.equal(h1.getEl("#composer-proj-wrap").getAttribute("data-proj-mode"), "project");
+  assert.equal(h1.getEl("#composer-proj-label").textContent, "CollieHub");
+  assert(h1.getEl("#composer-proj-ico").innerHTML.includes("<rect"), "Locked registered project must show lock SVG");
+  assert.equal(h1.getEl("#composer-proj-clear").hidden, false, "Locked project must show clear button");
+
+  // Fresh reload restores lock; offline project keeps lock & marks offline
+  const hOff = await createHarness({ localInit: { "collie.composerProject": JSON.stringify({ type: "project", project_id: "prj_off" }) } });
+  assert.equal(hOff.getEl("#composer-proj-wrap").getAttribute("data-proj-mode"), "project", "Reload must restore persisted project lock");
+  assert.equal(hOff.getEl("#composer-proj-wrap").classList.contains("is-offline"), true, "Offline project lock must be marked offline");
+  assert.equal(hOff.getEl("#composer-proj-badge").textContent, "离线");
+  assert.equal(JSON.parse(hOff.localMap.get("collie.composerProject")).project_id, "prj_off", "Offline project must KEEP localStorage lock");
+
+  // Deleted project after state snapshot clears lock + localStorage + warns
+  const hDel = await createHarness({ localInit: { "collie.composerProject": JSON.stringify({ type: "project", project_id: "prj_gone" }) } });
+  assert.equal(hDel.getEl("#composer-proj-wrap").getAttribute("data-proj-mode"), "auto", "Deleted project must clear lock back to auto");
+  assert.equal(JSON.parse(hDel.localMap.get("collie.composerProject")), null, "Deleted project must clear localStorage");
+  assert(hDel.toastList.some((t) => t.includes("已恢复自动识别")), "Deleted project must show toast warning");
+
+  // 2) Local flow: switch machine clears cache, #dir-picker-dlg confirm probes git ONCE,
+  //    already-registered dir auto-locks, not_git_repo & node_upgrade_required stay usable, create_only:true
+  const hLoc = await createHarness();
+  hLoc.ctx.fixture.openComposerProjectDialog();
+  // Select Hub machine, pick ~/collie -> auto-locks prj_hub without duplicate register
+  await hLoc.clickBody({ "[data-cp-local-machine]": { dataset: { cpLocalMachine: "" } } });
+  await hLoc.clickBody({ "[data-cp-pick-dir]": {} });
+  assert.equal(hLoc.getEl("#dir-picker-dlg").open, true, "Clicking 选择文件夹 must reuse #dir-picker-dlg");
+  hLoc.ctx.fixture.setDirPickerPath("/home/ubuntu/collie");
+  await hLoc.emit("#dir-picker-confirm", "click");
+  await new Promise((r) => setTimeout(r, 30));
+  const ins1 = hLoc.calls.filter((c) => c.url === "/api/git/inspect");
+  assert.equal(ins1.length, 1, "Confirming dir must probe /api/git/inspect exactly once");
+  assert.deepEqual(ins1[0].body, { machine: "hub", cwd: "/home/ubuntu/collie" }, "Hub inspect must send explicit machine:'hub'");
+  assert.equal(hLoc.getEl("#composer-proj-wrap").getAttribute("data-proj-mode"), "project", "Registered dir must auto-lock directly");
+  assert.equal(hLoc.getEl("#composer-proj-label").textContent, "CollieHub");
+
+  // Switch machine clears old local draft and cache
+  hLoc.ctx.fixture.openComposerProjectDialog();
+  await hLoc.clickBody({ "[data-cp-local-machine]": { dataset: { cpLocalMachine: "wlc" } } });
+  assert.equal(hLoc.ctx.fixture.cpDlgState.localCwd, "", "Switching machine must clear old localCwd");
+  assert.equal(hLoc.ctx.fixture.getTreeCacheSize(), 0, "Switching machine must clear dir tree cache");
+
+  // 400 not_git_repo keeps normal directory usable
+  hLoc.setInspect(async () => ({ status: 400, data: { error_code: "not_git_repo" } }));
+  await hLoc.clickBody({ "[data-cp-pick-dir]": {} });
+  hLoc.ctx.fixture.setDirPickerPath("C:\\plain-folder");
+  await hLoc.emit("#dir-picker-confirm", "click");
+  await new Promise((r) => setTimeout(r, 30));
+  const ngHtml = hLoc.getEl("#cp-dlg-body").innerHTML;
+  assert(ngHtml.includes("普通目录（非 Git 仓库）") && !ngHtml.includes("data-cp-use-temp disabled"), "not_git_repo must remain usable as normal dir");
+
+  // 409 node_upgrade_required keeps normal directory usable
+  hLoc.setInspect(async () => ({ status: 409, data: { error_code: "node_upgrade_required" } }));
+  await hLoc.clickBody({ "[data-cp-pick-dir]": {} });
+  hLoc.ctx.fixture.setDirPickerPath("C:\\old-node-dir");
+  await hLoc.emit("#dir-picker-confirm", "click");
+  await new Promise((r) => setTimeout(r, 30));
+  const upHtml = hLoc.getEl("#cp-dlg-body").innerHTML;
+  assert(upHtml.includes("节点版本暂不支持 Git 探测") && !upHtml.includes("data-cp-save-local disabled"), "node_upgrade_required must remain usable");
+
+  // Use as temp dir -> distinct icon/kind, NOT persisted in localStorage
+  await hLoc.clickBody({ "[data-cp-use-temp]": {} });
+  assert.equal(hLoc.getEl("#composer-proj-wrap").getAttribute("data-proj-mode"), "temp_dir");
+  assert.equal(hLoc.getEl("#composer-proj-kind").textContent, "临时");
+  assert.equal(JSON.parse(hLoc.localMap.get("collie.composerProject")), null, "Temp dir must NOT persist in localStorage");
+
+  // Save unregistered dir -> POST /api/projects with create_only: true
+  hLoc.ctx.fixture.openComposerProjectDialog();
+  await hLoc.clickBody({ "[data-cp-save-local]": {} });
+  await new Promise((r) => setTimeout(r, 30));
+  const regCall = hLoc.calls.find((c) => c.url === "/api/projects" && c.method === "POST");
+  assert(regCall && regCall.body.create_only === true && regCall.body.machine === "wlc", "Save must send create_only:true and explicit machine");
+
+  // 3) GitHub flow: on-demand, pagination, token_required, X-Collie-Repo-Renamed, search scope,
+  //    single match, multi match, unbound remote-only, unbound register ok + bind fail retry
+  const hGh = await createHarness({
+    reposPages: {
+      1: {
+        items: [
+          { id: 42, full_name: "Tdcle/collie", private: true, default_branch: "main", pushed_at: "2026-12-28T08:00:00Z", description: "Main repo", project_ids: ["prj_hub", "prj_win"] },
+          { id: 77, full_name: "Tdcle/single", private: false, default_branch: "main", pushed_at: "2026-12-27T08:00:00Z", description: "One match", project_ids: ["prj_win"] },
+          { id: 88, full_name: "Tdcle/unbound", private: false, default_branch: "main", pushed_at: "2026-12-26T08:00:00Z", description: "Remote only candidate", project_ids: [] },
+        ],
+        page: 1, per_page: 30, has_next: true,
+      },
+      2: {
+        items: [
+          { id: 99, full_name: "Tdcle/page2-repo", private: true, default_branch: "dev", pushed_at: "2026-12-25T08:00:00Z", description: "Second page", project_ids: [] },
+        ],
+        page: 2, per_page: 30, has_next: false,
+      },
+    },
+    reposHeaders: { "X-Collie-Repo-Renamed": "42" },
+  });
+  hGh.ctx.fixture.openComposerProjectDialog();
+  assert.equal(hGh.calls.filter((c) => c.url.startsWith("/api/github/repos")).length, 0);
+
+  // First test 400 token_required guide
+  hGh.setReposErr({ status: 400, code: "token_required" });
+  await hGh.clickBody({ "[data-cp-gh-load]": {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert(hGh.getEl("#cp-dlg-body").innerHTML.includes("#/settings/collie?focus=github"), "token_required must guide to #/settings/collie?focus=github");
+
+  // Load page 1 with renamed header
+  hGh.setReposErr(null);
+  await hGh.clickBody({ "[data-cp-gh-load]": {} });
+  await new Promise((r) => setTimeout(r, 20));
+  const ghHtml1 = hGh.getEl("#cp-dlg-body").innerHTML;
+  assert(ghHtml1.includes("Tdcle/collie") && ghHtml1.includes("data-cp-gh-more"), "Page 1 must render repos and 加载更多 when has_next=true");
+  assert(ghHtml1.includes("data-cp-gh-refresh-bind"), "X-Collie-Repo-Renamed must show refresh bind prompt");
+
+  // Load page 2 on demand
+  await hGh.clickBody({ "[data-cp-gh-more]": {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert(hGh.calls.some((c) => c.url.includes("page=2&per_page=30")), "Clicking 加载更多 must fetch page=2");
+  assert(hGh.getEl("#cp-dlg-body").innerHTML.includes("Tdcle/page2-repo"), "Page 2 repo must appear");
+
+  // Search filters ONLY loaded repos without hitting /api/github/repos
+  const ghCallsBeforeSearch = hGh.calls.filter((c) => c.url.startsWith("/api/github/repos")).length;
+  await hGh.emit("#cp-search-input", "input", { target: { value: "page2" } });
+  assert.equal(hGh.calls.filter((c) => c.url.startsWith("/api/github/repos")).length, ghCallsBeforeSearch, "Search must NOT trigger remote repo API");
+  assert(hGh.getEl("#cp-search-scope").textContent.includes("仅过滤已加载的 4 个仓库"), "Search scope must clearly indicate filtering loaded repos");
+  assert(hGh.getEl("#cp-dlg-body").innerHTML.includes("Tdcle/page2-repo") && !hGh.getEl("#cp-dlg-body").innerHTML.includes("Tdcle/single"));
+  await hGh.emit("#cp-search-input", "input", { target: { value: "" } });
+
+  // Refresh renamed binding sends action: "refresh"
+  await hGh.clickBody({ "[data-cp-gh-refresh-bind]": { dataset: { cpGhRefreshBind: "prj_hub" } } });
+  await new Promise((r) => setTimeout(r, 25));
+  assert(hGh.calls.some((c) => c.url === "/api/projects/prj_hub/github/bind" && c.body?.action === "refresh"), "Refresh bind must call action:'refresh'");
+
+  // Single match locks local project directly
+  await hGh.clickBody({ "[data-cp-gh-repo]": { dataset: { cpGhRepo: "77" } } });
+  assert.equal(hGh.getEl("#composer-proj-wrap").getAttribute("data-proj-mode"), "project");
+  assert.equal(hGh.getEl("#composer-proj-label").textContent, "CollieWin", "Single match repo must auto-lock matching project");
+
+  // Multi match expands concrete project picker
+  hGh.ctx.fixture.openComposerProjectDialog();
+  await hGh.clickBody({ "[data-cp-gh-repo]": { dataset: { cpGhRepo: "42" } } });
+  const multiHtml = hGh.getEl("#cp-dlg-body").innerHTML;
+  assert(multiHtml.includes("检测到多台电脑关联了此仓库") && multiHtml.includes("CollieHub") && multiHtml.includes("CollieWin"), "Multi-match repo must expand picker");
+
+  // Unbound -> remote-only context (not persisted)
+  await hGh.clickBody({ "[data-cp-gh-repo]": { dataset: { cpGhRepo: "88" } } });
+  await hGh.clickBody({ "[data-cp-gh-remote]": { dataset: { cpGhRemote: "Tdcle/unbound" } } });
+  assert.equal(hGh.getEl("#composer-proj-wrap").getAttribute("data-proj-mode"), "github_repo");
+  assert.equal(hGh.getEl("#composer-proj-kind").textContent, "远端");
+  assert.equal(hGh.getEl("#composer-proj-label").textContent, "Tdcle/unbound");
+  assert.equal(JSON.parse(hGh.localMap.get("collie.composerProject")), null, "Remote-only repo must NOT persist");
+
+  // Unbound -> bind local: register succeeds, bind fails once -> keeps project and retries ONLY /github/bind
+  let regCount = 0;
+  let bindAttempts = 0;
+  hGh.setRegister(async (body) => {
+    regCount++;
+    assert.equal(body.create_only, true, "GitHub local bind register must send create_only:true");
+    return { status: 200, data: { ok: true, project: { id: "prj_bound_new", name: body.name, machine: "", cwd: body.cwd, kind: "codex" } } };
+  });
+  hGh.setBind(async (pid, body) => {
+    bindAttempts++;
+    if (bindAttempts === 1) return { status: 502, data: { error_code: "github_unreachable" } };
+    return { status: 200, data: { ok: true, project: { id: pid, name: "unbound", machine: "", cwd: "/home/ubuntu/unbound", kind: "codex", github_repo: body.repo, github_repo_id: 88 } } };
+  });
+  hGh.ctx.fixture.openComposerProjectDialog();
+  await hGh.clickBody({ "[data-cp-gh-repo]": { dataset: { cpGhRepo: "88" } } });
+  await hGh.clickBody({ "[data-cp-gh-bind-start]": { dataset: { cpGhBindStart: "88" } } });
+  await hGh.clickBody({ "[data-cp-gh-bind-machine]": { dataset: { cpGhBindMachine: "" } } });
+  await hGh.clickBody({ "[data-cp-gh-bind-pick]": {} });
+  hGh.ctx.fixture.setDirPickerPath("/home/ubuntu/unbound");
+  await hGh.emit("#dir-picker-confirm", "click");
+  await new Promise((r) => setTimeout(r, 25));
+  await hGh.clickBody({ "[data-cp-gh-bind-submit]": {} });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(regCount, 1);
+  assert.equal(bindAttempts, 1);
+  assert(hGh.getEl("#cp-dlg-body").innerHTML.includes("data-cp-gh-bind-retry"), "Register ok + bind fail must show 重试绑定");
+  await hGh.clickBody({ "[data-cp-gh-bind-retry]": {} });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(regCount, 1, "Retry bind must NOT re-POST /api/projects");
+  assert.equal(bindAttempts, 2, "Retry bind must call /github/bind again");
+  assert.equal(hGh.getEl("#composer-proj-label").textContent, "unbound");
+
+  // 4) /api/super/say 4 payloads + retry client_id + renderTarget/renderModelChips + draft freeze + programmatic isolation
+  const hSay = await createHarness();
+  const sayPayloads = () => hSay.calls.filter((c) => c.url === "/api/super/say" && c.method === "POST").map((c) => c.body);
+
+  // Auto payload
+  await hSay.ctx.fixture.sendSuper("auto msg", null, null, "", "", {});
+  let p0 = sayPayloads().at(-1);
+  assert.match(p0.client_id, /^[0-9a-f]{32}$/);
+  assert.equal(p0.project_id, undefined);
+  assert.equal(p0.cwd, undefined);
+  assert.equal(p0.github_repo, undefined);
+
+  // Registered project payload (with one-off kind/model/effort + independent file_machine)
+  hSay.ctx.fixture.setComposerProject({ type: "project", project_id: "prj_win" });
+  hSay.ctx.fixture.setOverrideOpen(true);
+  hSay.ctx.fixture.setTarget({ machine: "mac-off", kind: "codex", model: "gpt-win", effort: "high" });
+  await hSay.ctx.fixture.renderTarget();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(hSay.getEl("#t-machine").hidden, true, "Locked project must hide editable #t-machine");
+  assert.equal(hSay.ctx.fixture.getOverrideState().target.machine, "", "Locked project must clear override machine");
+  assert(hSay.calls.some((c) => c.url.includes("/api/models?") && c.url.includes("machine=wlc")), "renderModelChips must query effective project machine 'wlc'");
+
+  // Draft freeze: capture draft, switch locked project before send completes -> sends original frozen prj_win!
+  const frozen = hSay.ctx.fixture.takeSuperDraft();
+  hSay.ctx.fixture.setComposerProject({ type: "github_repo", github_repo: "Tdcle/other" });
+  await hSay.ctx.fixture.sendSuper("proj msg", frozen.re, frozen.override, "", "hub", { projectContext: frozen.project, overrideRef: frozen.overrideRef });
+  const pProj = sayPayloads().at(-1);
+  assert.equal(pProj.project_id, "prj_win", "Draft freeze must send original project_id even after switching mid-upload");
+  assert.equal(pProj.machine, undefined, "Registered project payload must NOT include machine");
+  assert.equal(pProj.cwd, undefined, "Registered project payload must NOT include cwd");
+  assert.equal(pProj.github_repo, undefined, "Registered project payload must NOT include github_repo");
+  assert.equal(pProj.file_machine, "hub", "file_machine must stay independent");
+  assert.equal(pProj.kind, "codex");
+  assert.equal(pProj.model, "gpt-win");
+  assert.equal(pProj.effort, "high");
+  assert.equal(hSay.ctx.fixture.getOverrideState().overrideOpen, false, "Post-send must reset one-off override");
+  assert.equal(hSay.getEl("#composer-proj-wrap").getAttribute("data-proj-mode"), "github_repo", "Post-send must NOT reset current project lock");
+
+  // Remote-only GitHub repo payload + does NOT imply local machine
+  await hSay.ctx.fixture.renderTarget();
+  const fGh = hSay.ctx.fixture.takeSuperDraft();
+  await hSay.ctx.fixture.sendSuper("gh msg", fGh.re, fGh.override, "", "wlc", { projectContext: fGh.project });
+  const pGh = sayPayloads().at(-1);
+  assert.equal(pGh.github_repo, "Tdcle/other");
+  assert.equal(pGh.project_id, undefined);
+  assert.equal(pGh.machine, undefined, "Remote-only GitHub payload must NOT attach machine");
+  assert.equal(pGh.cwd, undefined, "Remote-only GitHub payload must NOT attach cwd");
+  assert.equal(pGh.file_machine, "wlc");
+
+  // Temp dir payload (explicit machine: "hub" + cwd) + retry reuses client_id
+  hSay.ctx.fixture.setComposerProject({ type: "temp_dir", machine: "", cwd: "/home/ubuntu/tmp" });
+  const fTmp = hSay.ctx.fixture.takeSuperDraft();
+  let sayFailOnce = true;
+  hSay.setSay(async (body) => {
+    if (sayFailOnce) { sayFailOnce = false; return { status: 503, data: { error: "busy" } }; }
+    return { status: 200, data: { entry: "e_retry_ok", trigger: "t_retry_ok" } };
+  });
+  const mineTmp = await hSay.ctx.fixture.sendSuper("tmp msg", fTmp.re, fTmp.override, "", "", { projectContext: fTmp.project });
+  assert.equal(mineTmp.phase, "uncertain");
+  const pTmp1 = sayPayloads().at(-1);
+  assert.equal(pTmp1.machine, "hub", "Temp dir on Hub must send explicit machine:'hub'");
+  assert.equal(pTmp1.cwd, "/home/ubuntu/tmp");
+  assert.equal(pTmp1.project_id, undefined);
+  await hSay.ctx.fixture.postSay(mineTmp);
+  const pTmp2 = sayPayloads().at(-1);
+  assert.equal(pTmp2.client_id, pTmp1.client_id, "Retry must reuse identical 32-hex client_id");
+  assert.equal(mineTmp.phase, "received");
+
+  // Programmatic sends (sendCollieDiagnose & submitDecision) must NOT inherit project lock
+  hSay.setSay(null);
+  hSay.ctx.fixture.setComposerProject({ type: "project", project_id: "prj_win" });
+  await hSay.ctx.fixture.sendCollieDiagnose("diag prompt");
+  const pDiag = sayPayloads().at(-1);
+  assert.equal(pDiag.project_id, undefined, "sendCollieDiagnose must NOT inherit project lock");
+  assert.equal(pDiag.cwd, undefined);
+  assert.equal(pDiag.github_repo, undefined);
+
+  await hSay.ctx.fixture.submitDecision("e_card_1", "同意", false);
+  const pDec = sayPayloads().at(-1);
+  assert.equal(pDec.project_id, undefined, "submitDecision must NOT inherit project lock");
+  assert.equal(pDec.cwd, undefined);
+  assert.equal(pDec.github_repo, undefined);
+
+  // 5) 375px / 390px narrow-screen & Alpine Slate CSS contract assertions
+  const convCSS = fs.readFileSync("web/css/01-conversation-composer.css", "utf8");
+  assert(convCSS.includes(".cbar > .send, .cbar > .attach, .cbar > .composer-quota, .cbar > .composer-proj-wrap { flex: none; }"), "Attach/project/quota/send must be flex:none");
+  assert(convCSS.includes("#super-composer .dispatch-auto-pill small { display: none; }"), "Mobile must hide dispatch-auto-pill <small>");
+  assert(convCSS.includes("#super-composer .composer-proj-wrap { max-width: 96px; }") && convCSS.includes("max-width: 90px;"), "Mobile capsule width must be capped at 88-96px");
+  assert(convCSS.includes("text-overflow: ellipsis; white-space: nowrap;"), "Capsule label must single-line ellipsis");
+  assert(convCSS.includes("min-width: 0; flex: 0 1 auto;") && convCSS.includes("overflow-x: auto;"), ".chips must remain min-width:0 and horizontally scrollable");
+  const ghCSS = fs.readFileSync("web/css/06-project-github.css", "utf8");
+  assert(!/drawer|side-sheet/i.test(ghCSS), "06-project-github.css must not contain drawer/side-sheet");
+}
+
 await runGithubPatAndProjectRepoTests();
 await runDualStateStreamingAndRecoveryTests();
+await runComposerProjectCapsuleTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery).");
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery + composer-project-capsule).");

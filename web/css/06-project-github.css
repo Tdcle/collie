@@ -277,3 +277,199 @@
   .gh-repo-acts { margin-left: 0; width: 100%; }
   .gh-item-meta { margin-left: 0; width: 100%; }
 }
+
+/* Unified composer project / local dir / GitHub repo dialog */
+dialog.sheet.composer-proj-sheet {
+  width: min(540px, 94vw);
+  max-height: min(680px, 86dvh);
+  border-radius: 16px;
+}
+.cp-dlg-wrap {
+  flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
+}
+.cp-dlg-head {
+  height: 46px; padding: 0 10px 0 16px; border-bottom: 1px solid var(--line); flex: none;
+}
+.cp-dlg-head-main {
+  display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 auto;
+}
+.cp-dlg-head h3 { font-size: 14.5px; font-weight: 650; margin: 0; white-space: nowrap; }
+.cp-dlg-cur {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  padding: 2px 8px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--bg-2);
+  color: var(--fg-2); font-size: 11px; font-weight: 500;
+}
+.cp-search-bar {
+  position: sticky; top: 0; z-index: 4;
+  display: flex; align-items: center; gap: 8px;
+  padding: 9px 14px; border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--bg-2) 52%, var(--surface));
+  flex: none; min-width: 0;
+}
+.cp-search-ico { width: 15px; height: 15px; color: var(--fg-3); flex: none; }
+.cp-search-bar input {
+  flex: 1 1 auto; min-width: 0; height: 32px; padding: 0 9px;
+  border-radius: 8px; font-size: 13px; box-shadow: none;
+}
+.cp-search-scope {
+  flex: none; font-size: 11px; color: var(--fg-3);
+  padding: 2px 7px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--surface);
+  white-space: nowrap;
+}
+.cp-dlg-body {
+  padding: 12px 14px 16px; display: flex; flex-direction: column; gap: 14px; min-width: 0;
+}
+
+.cp-auto-row, .cp-proj-lock, .cp-gh-row {
+  width: 100%; display: flex; align-items: center; gap: 10px; min-width: 0;
+  padding: 9px 11px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--surface); color: var(--fg); text-align: left;
+  transition: border-color .12s, background .12s, color .12s;
+}
+.cp-auto-row:hover, .cp-proj-lock:hover, .cp-gh-row:hover {
+  background: var(--bg-2); border-color: var(--line-2);
+}
+.cp-auto-row.is-active {
+  border-color: color-mix(in srgb, var(--signal) 40%, var(--line));
+  background: var(--signal-soft);
+}
+.cp-row-ico {
+  width: 26px; height: 26px; border-radius: 8px; flex: none;
+  display: inline-grid; place-items: center;
+  background: var(--bg-2); border: 1px solid var(--line); color: var(--fg-2);
+}
+.cp-row-ico svg { width: 14px; height: 14px; }
+.cp-auto-row.is-active .cp-row-ico, .cp-proj-row.is-active .cp-row-ico {
+  color: var(--signal);
+  border-color: color-mix(in srgb, var(--signal) 30%, var(--line));
+  background: color-mix(in srgb, var(--signal-soft) 75%, var(--surface));
+}
+.cp-row-main {
+  flex: 1 1 auto; min-width: 0; display: grid; gap: 2px;
+}
+.cp-row-name {
+  font-size: 13px; font-weight: 560; line-height: 1.35; color: var(--fg);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.cp-row-sub {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0;
+  font-size: 11.5px; line-height: 1.35; color: var(--fg-3);
+  overflow: hidden; text-overflow: ellipsis;
+}
+
+.cp-sec { display: grid; gap: 8px; min-width: 0; }
+.cp-sec-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0;
+}
+.cp-sec-title { font-size: 12px; font-weight: 650; color: var(--fg-2); }
+.cp-sec-count { font-size: 11px; color: var(--fg-3); }
+.cp-empty {
+  padding: 10px 12px; border-radius: 10px;
+  border: 1px dashed var(--line-2); background: color-mix(in srgb, var(--bg-2) 45%, var(--surface));
+  font-size: 12.5px; color: var(--fg-3);
+}
+
+.cp-proj-list, .cp-gh-list, .cp-gh-matches { display: grid; gap: 6px; min-width: 0; }
+.cp-proj-row {
+  display: flex; align-items: stretch; gap: 6px; min-width: 0;
+}
+.cp-proj-row .cp-proj-lock { flex: 1 1 auto; min-width: 0; }
+.cp-proj-row.is-active .cp-proj-lock {
+  border-color: color-mix(in srgb, var(--signal) 40%, var(--line));
+  background: var(--signal-soft);
+}
+.cp-proj-row.is-offline .cp-proj-lock, .cp-match-btn.is-offline { opacity: .82; }
+.cp-proj-open {
+  flex: none; width: 34px; height: auto; min-height: 36px; border-radius: 10px;
+  border: 1px solid var(--line); background: var(--surface); color: var(--fg-3);
+}
+.cp-proj-open:hover {
+  border-color: color-mix(in srgb, var(--signal) 38%, var(--line));
+  background: var(--signal-soft); color: var(--signal);
+}
+.cp-proj-open svg { width: 14px; height: 14px; }
+
+.cp-machine-row { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.cp-machine-btn {
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 30px; padding: 0 10px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--surface); color: var(--fg-2);
+  font-size: 12px; font-weight: 500; white-space: nowrap;
+  transition: border-color .12s, background .12s, color .12s;
+}
+.cp-machine-btn svg { width: 14px; height: 14px; }
+.cp-machine-btn small { font: 500 10px/1 var(--mono); color: var(--fg-3); }
+.cp-machine-btn:hover:not(:disabled) { border-color: var(--line-2); background: var(--bg-2); color: var(--fg); }
+.cp-machine-btn.on {
+  border-color: color-mix(in srgb, var(--signal) 42%, var(--line));
+  background: var(--signal-soft); color: var(--signal); font-weight: 600;
+}
+.cp-machine-btn.is-offline, .cp-machine-btn:disabled { opacity: .55; cursor: not-allowed; }
+.cp-pick-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.cp-pick-row .btn svg { width: 14px; height: 14px; }
+
+.cp-local-card, .cp-gh-bind-box {
+  display: grid; gap: 9px; padding: 10px 11px;
+  border: 1px solid var(--line); border-radius: 10px;
+  background: color-mix(in srgb, var(--bg-2) 45%, var(--surface)); min-width: 0;
+}
+.cp-local-path-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.cp-local-path {
+  flex: 1 1 auto; min-width: 0; font-size: 12px; color: var(--fg);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.cp-inspect-note { font-size: 12px; color: var(--fg-3); }
+.cp-inspect-git { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.cp-inspect-git .gh-pill svg { width: 12px; height: 12px; }
+.cp-local-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.cp-save-row { display: flex; align-items: center; gap: 6px; flex: 1 1 220px; min-width: 0; flex-wrap: wrap; }
+.cp-name-input {
+  flex: 1 1 140px; min-width: 0; height: 30px; padding: 0 9px;
+  border-radius: 8px; font-size: 12.5px; box-shadow: none;
+}
+
+.cp-gh-idle {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 10px 12px; border-radius: 10px;
+  border: 1px dashed var(--line-2); background: color-mix(in srgb, var(--bg-2) 42%, var(--surface));
+}
+.cp-gh-idle p { margin: 0; font-size: 12.5px; }
+.cp-gh-idle .btn svg { width: 14px; height: 14px; }
+.cp-gh-item {
+  border: 1px solid var(--line); border-radius: 10px; overflow: hidden;
+  background: var(--surface); min-width: 0;
+}
+.cp-gh-item > .cp-gh-row { border: 0; border-radius: 0; }
+.cp-gh-item.is-open {
+  border-color: color-mix(in srgb, var(--signal) 38%, var(--line));
+}
+.cp-mini-tag {
+  font-size: 10px; font-weight: 600; padding: 1px 5px; border-radius: 4px;
+  border: 1px solid var(--line); background: var(--bg-2); color: var(--fg-2);
+}
+.cp-gh-desc {
+  font-size: 11.5px; color: var(--fg-2); line-height: 1.4;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.cp-gh-expand {
+  display: grid; gap: 8px; padding: 9px 11px 11px;
+  border-top: 1px solid var(--line);
+  background: color-mix(in srgb, var(--bg-2) 32%, var(--surface)); min-width: 0;
+}
+.cp-gh-expand-hint { font-size: 12px; color: var(--fg-2); }
+.cp-gh-expand-acts, .cp-bind-retry-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.cp-gh-more { display: flex; justify-content: center; padding-top: 2px; }
+.cp-rename-banner { gap: 8px; }
+
+@media (max-width: 760px) {
+  dialog.sheet.composer-proj-sheet {
+    width: 100vw; max-width: 100vw; max-height: 86dvh; border-radius: 18px 18px 0 0;
+  }
+  .cp-search-bar { flex-wrap: wrap; padding: 8px 12px; }
+  .cp-search-bar input { font-size: 16px; height: 36px; }
+  .cp-name-input { font-size: 16px; height: 36px; }
+  .cp-dlg-body { padding: 10px 12px max(16px, env(safe-area-inset-bottom)); }
+  .cp-proj-open { width: 38px; min-height: 40px; }
+}
