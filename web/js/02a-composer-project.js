@@ -119,7 +119,17 @@
   const CP_BRANCH_CACHE_TTL_MS = 30 * 1000;
   const CP_AUTO_STATE = Object.freeze({ type: "auto" });
   const cpBranchCache = new Map();
-  let cpBranchReqSeq = 0;
+  const cpBranchReqSeqByKey = new Map();
+
+  function nextBranchReqSeq(key) {
+    const next = (cpBranchReqSeqByKey.get(key) || 0) + 1;
+    cpBranchReqSeqByKey.set(key, next);
+    return next;
+  }
+
+  function isCurrentBranchReqSeq(key, seq) {
+    return (cpBranchReqSeqByKey.get(key) || 0) === seq;
+  }
 
   function toWireMachineId(id) {
     const s = String(id || "").trim();
@@ -310,21 +320,182 @@
     });
   }
 
+  async function ensureGithubRepoBranches(fullName, { defaultBranch = "", force = false, appendPage = false, syncCurrent = false } = {}) {
+    const repoName = String(fullName || "").trim();
+    if (!repoName) return;
+    const repoKey = repoName.toLowerCase();
+    const key = "github_repo:" + repoKey;
+    const prev = cpBranchCache.get(key) || null;
+    const fallbackDefault = String(defaultBranch || prev?.current || "").trim();
+    if (fallbackDefault && !cpDlgState.ghBranchByRepo.has(repoKey)) {
+      cpDlgState.ghBranchByRepo.set(repoKey, fallbackDefault);
+    }
+    if (!force && !appendPage && prev?.status === "ready" && (Date.now() - (prev.fetchedAt || 0)) < CP_BRANCH_CACHE_TTL_MS) {
+      if (!cpDlgState.ghBranchByRepo.has(repoKey)) {
+        const initBranch = String(prev.current || prev.branches?.[0] || "").trim();
+        if (initBranch) cpDlgState.ghBranchByRepo.set(repoKey, initBranch);
+      }
+      return;
+    }
+    if (appendPage && (!prev?.hasNext || prev.loadingMore)) return;
+
+    const refreshDialogIfOpen = () => {
+      if ($("#composer-proj-dlg")?.open) renderComposerProjectDialog();
+    };
+    const parts = repoName.split("/");
+    if (parts.length !== 2 || !parts[0] || !parts[1]) {
+      cpBranchCache.set(key, {
+        status: "error",
+        branches: [],
+        protectedSet: new Set(),
+        current: "",
+        dirty: false,
+        page: 0,
+        hasNext: false,
+        loadingMore: false,
+        errCode: "invalid_repo",
+        errMsg: githubErrorText("invalid_repo"),
+        fetchedAt: Date.now(),
+      });
+      refreshDialogIfOpen();
+      return;
+    }
+
+    const seq = nextBranchReqSeq(key);
+    const page = appendPage ? ((prev?.page || 1) + 1) : 1;
+    if (appendPage && prev) {
+      cpBranchCache.set(key, { ...prev, loadingMore: true, errCode: "", errMsg: "" });
+    } else {
+      cpBranchCache.set(key, {
+        status: "loading",
+        branches: prev?.branches || [],
+        protectedSet: prev?.protectedSet || new Set(),
+        current: fallbackDefault,
+        dirty: false,
+        page: 0,
+        hasNext: false,
+        loadingMore: false,
+        errCode: "",
+        errMsg: "",
+        fetchedAt: 0,
+      });
+    }
+    refreshDialogIfOpen();
+
+    try {
+      const [owner, repo] = parts;
+      const data = await api(`/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches?page=${page}&per_page=${GH_BRANCHES_PER_PAGE}`);
+      if (!isCurrentBranchReqSeq(key, seq)) return;
+      const items = Array.isArray(data?.items) ? data.items : null;
+      if (!items) {
+        cpBranchCache.set(key, {
+          status: "error",
+          branches: prev?.branches || [],
+          protectedSet: prev?.protectedSet || new Set(),
+          current: fallbackDefault,
+          dirty: false,
+          page: prev?.page || 0,
+          hasNext: Boolean(prev?.hasNext),
+          loadingMore: false,
+          errCode: "github_response",
+          errMsg: githubErrorText("github_response"),
+          fetchedAt: Date.now(),
+        });
+        refreshDialogIfOpen();
+        return;
+      }
+      const incomingNames = [];
+      const protectedSet = appendPage && prev?.protectedSet ? new Set(prev.protectedSet) : new Set();
+      for (const it of items) {
+        const name = String(it?.name || "").trim();
+        if (!name) continue;
+        incomingNames.push(name);
+        if (it?.protected) protectedSet.add(name);
+      }
+      const branches = appendPage
+        ? mergeUniqueBranches(prev?.branches, fallbackDefault, incomingNames)
+        : mergeUniqueBranches(fallbackDefault, incomingNames);
+      const resolvedCurrent = fallbackDefault || branches[0] || "";
+      cpBranchCache.set(key, {
+        status: "ready",
+        branches,
+        protectedSet,
+        current: resolvedCurrent,
+        dirty: false,
+        page: Number(data?.page) || page,
+        hasNext: Boolean(data?.has_next),
+        loadingMore: false,
+        errCode: "",
+        errMsg: "",
+        fetchedAt: Date.now(),
+      });
+      if (!cpDlgState.ghBranchByRepo.get(repoKey) && resolvedCurrent) {
+        cpDlgState.ghBranchByRepo.set(repoKey, resolvedCurrent);
+      }
+      if (syncCurrent && composerProject.type === "github_repo" && composerBranchKey(composerProject) === key && !String(composerProject.branch || "").trim()) {
+        if (resolvedCurrent) setComposerBranch(resolvedCurrent, { refreshHeader: false });
+      }
+    } catch (err) {
+      if (!isCurrentBranchReqSeq(key, seq)) return;
+      const code = ghErrCodeOf(err);
+      if (code === "token_required") {
+        cpBranchCache.set(key, {
+          status: "token_required",
+          branches: appendPage ? (prev?.branches || []) : [],
+          protectedSet: appendPage ? (prev?.protectedSet || new Set()) : new Set(),
+          current: appendPage ? (prev?.current || fallbackDefault) : fallbackDefault,
+          dirty: false,
+          page: appendPage ? (prev?.page || 0) : 0,
+          hasNext: appendPage ? Boolean(prev?.hasNext) : false,
+          loadingMore: false,
+          errCode: code,
+          errMsg: githubErrorText(code, err?.message),
+          fetchedAt: Date.now(),
+        });
+      } else {
+        cpBranchCache.set(key, {
+          status: appendPage && prev?.branches?.length ? "ready" : "error",
+          branches: appendPage ? (prev?.branches || []) : [],
+          protectedSet: appendPage ? (prev?.protectedSet || new Set()) : new Set(),
+          current: appendPage ? (prev?.current || fallbackDefault) : fallbackDefault,
+          dirty: false,
+          page: appendPage ? (prev?.page || 0) : 0,
+          hasNext: appendPage ? Boolean(prev?.hasNext) : false,
+          loadingMore: false,
+          errCode: code,
+          errMsg: githubErrorText(code, err?.message),
+          fetchedAt: Date.now(),
+        });
+      }
+    } finally {
+      if (isCurrentBranchReqSeq(key, seq)) refreshDialogIfOpen();
+    }
+  }
+
   async function ensureComposerBranchesForCurrent({ force = false, appendPage = false } = {}) {
     const sel = composerProject;
+    if (sel.type === "github_repo") {
+      await ensureGithubRepoBranches(sel.github_repo, {
+        defaultBranch: sel.default_branch || "",
+        force,
+        appendPage,
+        syncCurrent: true,
+      });
+      return;
+    }
     const key = composerBranchKey(sel);
     if (!key) return;
     const prev = cpBranchCache.get(key) || null;
     if (!force && !appendPage && prev?.status === "ready" && (Date.now() - (prev.fetchedAt || 0)) < CP_BRANCH_CACHE_TTL_MS) {
       return;
     }
-    if (appendPage && (sel.type !== "github_repo" || !prev?.hasNext || prev.loadingMore)) return;
+    if (appendPage) return;
 
     const refreshDialogIfOpen = () => {
       if ($("#composer-proj-dlg")?.open) renderComposerProjectDialog();
     };
     const info = composerProjectLockInfo();
-    if ((sel.type === "project" || sel.type === "temp_dir") && info.offline) {
+    if (info.offline) {
       cpBranchCache.set(key, {
         status: "offline",
         branches: prev?.branches || [],
@@ -342,150 +513,72 @@
       return;
     }
 
-    const seq = ++cpBranchReqSeq;
-    const page = appendPage ? ((prev?.page || 1) + 1) : 1;
-    if (appendPage && prev) {
-      cpBranchCache.set(key, { ...prev, loadingMore: true, errCode: "", errMsg: "" });
-    } else {
+    const seq = nextBranchReqSeq(key);
+    cpBranchCache.set(key, {
+      status: "loading",
+      branches: prev?.branches || [],
+      protectedSet: prev?.protectedSet || new Set(),
+      current: prev?.current || "",
+      dirty: Boolean(prev?.dirty),
+      page: 0,
+      hasNext: false,
+      loadingMore: false,
+      errCode: "",
+      errMsg: "",
+      fetchedAt: 0,
+    });
+    refreshDialogIfOpen();
+
+    try {
+      const data = sel.type === "project"
+        ? await api(`/api/projects/${encodeURIComponent(sel.project_id)}/git`)
+        : await api("/api/git/inspect", {
+            method: "POST",
+            body: { machine: toWireMachineId(sel.machine), cwd: sel.cwd },
+          });
+      if (!isCurrentBranchReqSeq(key, seq) || composerBranchKey(composerProject) !== key) return;
+      if (!Array.isArray(data?.branches)) {
+        cpBranchCache.set(key, {
+          status: "error",
+          branches: prev?.branches || [],
+          protectedSet: new Set(),
+          current: prev?.current || "",
+          dirty: false,
+          page: 0,
+          hasNext: false,
+          loadingMore: false,
+          errCode: "git_failed",
+          errMsg: "分支响应格式异常",
+          fetchedAt: Date.now(),
+        });
+        refreshDialogIfOpen();
+        return;
+      }
+      const current = String(data.branch || "").trim();
+      const branches = mergeUniqueBranches(current, data.branches);
       cpBranchCache.set(key, {
-        status: "loading",
-        branches: prev?.branches || [],
-        protectedSet: prev?.protectedSet || new Set(),
-        current: prev?.current || "",
-        dirty: Boolean(prev?.dirty),
-        page: 0,
+        status: "ready",
+        branches,
+        protectedSet: new Set(),
+        current,
+        dirty: Boolean(data.dirty),
+        page: 1,
         hasNext: false,
         loadingMore: false,
         errCode: "",
         errMsg: "",
-        fetchedAt: 0,
+        fetchedAt: Date.now(),
       });
-    }
-    refreshDialogIfOpen();
-
-    try {
-      if (sel.type === "project" || sel.type === "temp_dir") {
-        const data = sel.type === "project"
-          ? await api(`/api/projects/${encodeURIComponent(sel.project_id)}/git`)
-          : await api("/api/git/inspect", {
-              method: "POST",
-              body: { machine: toWireMachineId(sel.machine), cwd: sel.cwd },
-            });
-        if (seq !== cpBranchReqSeq || composerBranchKey(composerProject) !== key) return;
-        if (!Array.isArray(data?.branches)) {
-          cpBranchCache.set(key, {
-            status: "error",
-            branches: prev?.branches || [],
-            protectedSet: new Set(),
-            current: prev?.current || "",
-            dirty: false,
-            page: 0,
-            hasNext: false,
-            loadingMore: false,
-            errCode: "git_failed",
-            errMsg: "分支响应格式异常",
-            fetchedAt: Date.now(),
-          });
-          refreshDialogIfOpen();
-          return;
-        }
-        const current = String(data.branch || "").trim();
-        const branches = mergeUniqueBranches(current, data.branches);
-        cpBranchCache.set(key, {
-          status: "ready",
-          branches,
-          protectedSet: new Set(),
-          current,
-          dirty: Boolean(data.dirty),
-          page: 1,
-          hasNext: false,
-          loadingMore: false,
-          errCode: "",
-          errMsg: "",
-          fetchedAt: Date.now(),
-        });
-        const curBranch = String(composerProject.branch || "").trim();
-        if (!curBranch && current) {
-          setComposerBranch(current, { refreshHeader: false });
-        } else if (curBranch && branches.length > 0 && !branches.includes(curBranch)) {
-          setComposerBranch(current, { refreshHeader: false });
-        } else if (branches.length === 0 && !current && curBranch) {
-          setComposerBranch("", { refreshHeader: false });
-        }
-      } else if (sel.type === "github_repo") {
-        const parts = String(sel.github_repo || "").split("/");
-        if (parts.length !== 2 || !parts[0] || !parts[1]) {
-          cpBranchCache.set(key, {
-            status: "error",
-            branches: [],
-            protectedSet: new Set(),
-            current: "",
-            dirty: false,
-            page: 0,
-            hasNext: false,
-            loadingMore: false,
-            errCode: "invalid_repo",
-            errMsg: githubErrorText("invalid_repo"),
-            fetchedAt: Date.now(),
-          });
-          refreshDialogIfOpen();
-          return;
-        }
-        const [owner, repo] = parts;
-        const data = await api(`/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches?page=${page}&per_page=${GH_BRANCHES_PER_PAGE}`);
-        if (seq !== cpBranchReqSeq || composerBranchKey(composerProject) !== key) return;
-        const items = Array.isArray(data?.items) ? data.items : null;
-        if (!items) {
-          cpBranchCache.set(key, {
-            status: "error",
-            branches: prev?.branches || [],
-            protectedSet: prev?.protectedSet || new Set(),
-            current: prev?.current || "",
-            dirty: false,
-            page: prev?.page || 0,
-            hasNext: Boolean(prev?.hasNext),
-            loadingMore: false,
-            errCode: "github_response",
-            errMsg: githubErrorText("github_response"),
-            fetchedAt: Date.now(),
-          });
-          refreshDialogIfOpen();
-          return;
-        }
-        const incomingNames = [];
-        const protectedSet = appendPage && prev?.protectedSet ? new Set(prev.protectedSet) : new Set();
-        for (const it of items) {
-          const name = String(it?.name || "").trim();
-          if (!name) continue;
-          incomingNames.push(name);
-          if (it?.protected) protectedSet.add(name);
-        }
-        const defaultBranch = String(sel.default_branch || (appendPage ? prev?.current : "") || "").trim();
-        const branches = appendPage
-          ? mergeUniqueBranches(prev?.branches, defaultBranch, incomingNames)
-          : mergeUniqueBranches(defaultBranch, incomingNames);
-        cpBranchCache.set(key, {
-          status: "ready",
-          branches,
-          protectedSet,
-          current: defaultBranch || branches[0] || "",
-          dirty: false,
-          page: Number(data?.page) || page,
-          hasNext: Boolean(data?.has_next),
-          loadingMore: false,
-          errCode: "",
-          errMsg: "",
-          fetchedAt: Date.now(),
-        });
-        if (!String(composerProject.branch || "").trim()) {
-          const pickBranch = defaultBranch || branches[0] || "";
-          if (pickBranch) setComposerBranch(pickBranch, { refreshHeader: false });
-        }
+      const curBranch = String(composerProject.branch || "").trim();
+      if (!curBranch && current) {
+        setComposerBranch(current, { refreshHeader: false });
+      } else if (branches.length === 0 && !current && curBranch) {
+        setComposerBranch("", { refreshHeader: false });
       }
     } catch (err) {
-      if (seq !== cpBranchReqSeq || composerBranchKey(composerProject) !== key) return;
+      if (!isCurrentBranchReqSeq(key, seq) || composerBranchKey(composerProject) !== key) return;
       const code = ghErrCodeOf(err);
-      if ((sel.type === "project" || sel.type === "temp_dir") && (code === "not_git_repo" || code === "node_upgrade_required")) {
+      if (code === "not_git_repo" || code === "node_upgrade_required") {
         cpBranchCache.set(key, {
           status: "non_git",
           branches: [],
@@ -500,7 +593,7 @@
           fetchedAt: Date.now(),
         });
         if (composerProject.branch) setComposerBranch("", { refreshHeader: false });
-      } else if ((sel.type === "project" || sel.type === "temp_dir") && code === "machine_offline") {
+      } else if (code === "machine_offline") {
         cpBranchCache.set(key, {
           status: "offline",
           branches: prev?.branches || [],
@@ -514,29 +607,15 @@
           errMsg: githubErrorText(code, err?.message),
           fetchedAt: Date.now(),
         });
-      } else if (sel.type === "github_repo" && code === "token_required") {
-        cpBranchCache.set(key, {
-          status: "token_required",
-          branches: appendPage ? (prev?.branches || []) : [],
-          protectedSet: appendPage ? (prev?.protectedSet || new Set()) : new Set(),
-          current: appendPage ? (prev?.current || "") : "",
-          dirty: false,
-          page: appendPage ? (prev?.page || 0) : 0,
-          hasNext: appendPage ? Boolean(prev?.hasNext) : false,
-          loadingMore: false,
-          errCode: code,
-          errMsg: githubErrorText(code, err?.message),
-          fetchedAt: Date.now(),
-        });
       } else {
         cpBranchCache.set(key, {
-          status: appendPage && prev?.branches?.length ? "ready" : "error",
-          branches: appendPage ? (prev?.branches || []) : [],
-          protectedSet: appendPage ? (prev?.protectedSet || new Set()) : new Set(),
-          current: appendPage ? (prev?.current || "") : "",
+          status: "error",
+          branches: [],
+          protectedSet: new Set(),
+          current: "",
           dirty: false,
-          page: appendPage ? (prev?.page || 0) : 0,
-          hasNext: appendPage ? Boolean(prev?.hasNext) : false,
+          page: 0,
+          hasNext: false,
           loadingMore: false,
           errCode: code,
           errMsg: githubErrorText(code, err?.message),
@@ -544,20 +623,21 @@
         });
       }
     } finally {
-      if (seq === cpBranchReqSeq) refreshDialogIfOpen();
+      if (isCurrentBranchReqSeq(key, seq)) refreshDialogIfOpen();
     }
   }
 
-  function lockRegisteredProject(pid) {
+  function lockRegisteredProject(pid, { branch = "" } = {}) {
     if (!pid) return;
-    if (composerProject.type === "project" && composerProject.project_id === pid) {
+    const explicitBranch = String(branch || "").trim();
+    if (!explicitBranch && composerProject.type === "project" && composerProject.project_id === pid) {
       closeComposerProjectDialog();
       ensureComposerBranchesForCurrent();
       return;
     }
     const cached = cpBranchCache.get("project:" + pid);
-    const branch = cached?.status === "ready" ? String(cached.current || "").trim() : "";
-    setComposerProject({ type: "project", project_id: pid, ...(branch ? { branch } : {}) });
+    const nextBranch = explicitBranch || (cached?.status === "ready" ? String(cached.current || "").trim() : "");
+    setComposerProject({ type: "project", project_id: pid, ...(nextBranch ? { branch: nextBranch } : {}) });
     closeComposerProjectDialog();
     ensureComposerBranchesForCurrent();
   }
@@ -712,10 +792,13 @@
   }
 
   // ───────────────────────────── Unified Project / Local Dir / GitHub Repo Dialog
+  const CP_TABS = ["registered", "local", "github"];
   const cpDlgState = {
+    activeTab: "registered",
     search: "",
     localMachine: "",
     localCwd: "",
+    localBranch: "",
     localInspectSeq: 0,
     localInspecting: false,
     localInspect: null,
@@ -731,11 +814,28 @@
     ghItems: [],
     ghErrCode: "",
     ghErrMsg: "",
+    ghErrWasMore: false,
     ghRenamedIds: new Set(),
     ghExpandedId: 0,
     ghRefreshBusyId: "",
     ghBind: null,
+    ghBranchByRepo: new Map(),
   };
+
+  function defaultTabForComposerProject(sel = composerProject) {
+    if (sel?.type === "temp_dir") return "local";
+    if (sel?.type === "github_repo") return "github";
+    return "registered";
+  }
+
+  function switchComposerProjectTab(tab) {
+    if (!CP_TABS.includes(tab)) return;
+    cpDlgState.activeTab = tab;
+    renderComposerProjectDialog();
+    if (tab === "github" && !cpDlgState.ghLoaded && !cpDlgState.ghLoading && !cpDlgState.ghErrCode) {
+      fetchGithubReposPage(1, { append: false });
+    }
+  }
 
   function defaultLocalMachine() {
     const ms = currentHubMachines();
@@ -785,6 +885,38 @@
     return out;
   }
 
+  function syncComposerTabsUI() {
+    const tab = CP_TABS.includes(cpDlgState.activeTab) ? cpDlgState.activeTab : "registered";
+    const tabEls = [
+      ["registered", $("#cp-tab-registered")],
+      ["local", $("#cp-tab-local")],
+      ["github", $("#cp-tab-github")],
+    ];
+    for (const [key, el] of tabEls) {
+      if (!el) continue;
+      const active = key === tab;
+      el.classList?.toggle("on", active);
+      el.setAttribute?.("aria-selected", String(active));
+    }
+    const cntEl = $("#cp-tab-reg-cnt");
+    if (cntEl) {
+      const n = currentHubProjects().length;
+      cntEl.hidden = n === 0;
+      cntEl.textContent = n ? String(n) : "";
+    }
+    const searchBar = $("#cp-search-bar");
+    if (searchBar) searchBar.hidden = tab === "local";
+    const searchEl = $("#cp-search-input");
+    if (searchEl) {
+      searchEl.placeholder = tab === "github" ? "搜索已加载的 GitHub 仓库…" : "搜索已登记项目…";
+    }
+    const bodyEl = $("#cp-dlg-body");
+    if (bodyEl) {
+      bodyEl.setAttribute?.("aria-labelledby", "cp-tab-" + tab);
+      bodyEl.setAttribute?.("data-cp-active-tab", tab);
+    }
+  }
+
   function syncComposerDialogHeader() {
     const curEl = $("#cp-dlg-cur");
     if (curEl) {
@@ -798,10 +930,11 @@
       curEl.hidden = !text;
       curEl.textContent = text;
     }
+    syncComposerTabsUI();
     const scopeEl = $("#cp-search-scope");
     if (scopeEl) {
       const hasQuery = Boolean(cpDlgState.search.trim());
-      if (!hasQuery) {
+      if (cpDlgState.activeTab !== "github" || !hasQuery) {
         scopeEl.hidden = true;
         scopeEl.textContent = "";
       } else if (cpDlgState.ghLoaded) {
@@ -859,6 +992,19 @@
         }).join("")
       : `<div class="cp-empty">暂无可用电脑</div>`;
 
+    const localBranches = cpDlgState.localInspect && !cpDlgState.localInspecting && !cpDlgState.localInspectErr
+      ? mergeUniqueBranches(cpDlgState.localInspect.branch, cpDlgState.localInspect.branches)
+      : [];
+    const localSelectedBranch = String(cpDlgState.localBranch || cpDlgState.localInspect?.branch || localBranches[0] || "").trim();
+    const localBranchOpts = localBranches.length ? mergeUniqueBranches(localBranches, localSelectedBranch) : [];
+    const localBranchHTML = localBranchOpts.length
+      ? `<div class="cp-local-branch">
+          <span class="cp-branch-ico" aria-hidden="true">${BRANCH_ICO}</span>
+          <span class="cp-gh-branch-lbl">分支</span>
+          <select id="cp-local-branch-select" class="cp-branch-select mono" data-cp-local-branch-select aria-label="选择本地分支">${localBranchOpts.map((b) => `<option value="${esc(b)}"${b === localSelectedBranch ? " selected" : ""}>${esc(b)}</option>`).join("")}</select>
+        </div>`
+      : "";
+
     const dirCard = hasDir
       ? `<div class="cp-local-card">
           <div class="cp-local-path-row">
@@ -873,6 +1019,7 @@
             inspectNote: cpDlgState.localInspectNote,
             inspectErr: cpDlgState.localInspectErr,
           })}
+          ${localBranchHTML}
           <div class="cp-local-acts">
             <button type="button" class="btn small" data-cp-use-temp ${blocked || cpDlgState.localSaveBusy ? "disabled" : ""}>仅本次临时使用</button>
             <div class="cp-save-row">
@@ -949,6 +1096,47 @@
     </div>`;
   }
 
+  function renderGithubRepoBranchHTML(item) {
+    const repoKey = String(item.full_name || "").toLowerCase();
+    const entry = cpBranchCache.get("github_repo:" + repoKey) || null;
+    const defaultBranch = String(item.default_branch || entry?.current || "").trim();
+    const pickedBranch = String(cpDlgState.ghBranchByRepo.get(repoKey) || defaultBranch || entry?.branches?.[0] || "").trim();
+    const opts = mergeUniqueBranches(defaultBranch, entry?.branches || [], pickedBranch);
+
+    let ctrlHTML = "";
+    if (opts.length > 0) {
+      ctrlHTML = `<select class="cp-branch-select mono" data-cp-gh-branch-select="${esc(item.id)}" aria-label="选择 ${esc(item.full_name)} 分支">${opts.map((b) => {
+        const tags = [];
+        if (b === defaultBranch) tags.push("默认");
+        if (entry?.protectedSet?.has(b)) tags.push("保护");
+        const suffix = tags.length ? ` (${tags.join(" · ")})` : "";
+        return `<option value="${esc(b)}"${b === pickedBranch ? " selected" : ""}>${esc(b)}${suffix}</option>`;
+      }).join("")}</select>`;
+    } else if (!entry || entry.status === "loading") {
+      ctrlHTML = `<span class="cp-branch-hint">加载分支…</span>`;
+    } else if (entry.status === "ready") {
+      ctrlHTML = `<span class="cp-branch-hint">暂无可选分支</span>`;
+    }
+    const loadingHint = opts.length > 0 && entry?.status === "loading"
+      ? `<span class="cp-branch-hint">加载分支…</span>`
+      : "";
+    const moreBtn = entry?.hasNext
+      ? `<button type="button" class="btn small ghost cp-branch-more" data-cp-gh-branch-more="${esc(item.id)}" ${entry.loadingMore ? "disabled" : ""}>${entry.loadingMore ? "…" : "更多"}</button>`
+      : "";
+    const noteHTML = entry?.status === "token_required"
+      ? `<div class="cp-gh-branch-note"><span class="cp-branch-hint">需配置 GitHub PAT 才能读取分支列表</span><a class="cp-branch-link" href="#/settings/collie?focus=github" data-cp-goto-settings>去设置</a></div>`
+      : (entry?.errMsg ? `<div class="cp-gh-branch-note"><span class="cp-branch-err" title="${esc(entry.errMsg)}">${esc(entry.errMsg)}</span></div>` : "");
+
+    return `<div class="cp-gh-branch-row">
+      <span class="cp-branch-ico" aria-hidden="true">${BRANCH_ICO}</span>
+      <span class="cp-gh-branch-lbl">分支</span>
+      ${ctrlHTML}
+      ${loadingHint}
+      ${moreBtn}
+      <button type="button" class="icon-btn gh-ico-btn cp-branch-refresh" data-cp-gh-branch-refresh="${esc(item.id)}" title="刷新分支列表" aria-label="刷新 ${esc(item.full_name)} 分支列表" ${entry?.status === "loading" ? "disabled" : ""}>${GH_REFRESH_ICO}</button>
+    </div>${noteHTML}`;
+  }
+
   function renderGithubSectionHTML() {
     const q = cpDlgState.search.trim().toLowerCase();
     const renamedProjects = [];
@@ -976,14 +1164,24 @@
           <button type="button" class="btn small" data-cp-gh-load>重试</button>
         </div>
       </div>`;
+    } else if (!cpDlgState.ghLoaded && (cpDlgState.ghErrCode || cpDlgState.ghErrMsg)) {
+      const needSettings = cpDlgState.ghErrCode === "invalid_token" || cpDlgState.ghErrCode === "github_forbidden";
+      bodyHTML = `<div class="gh-empty-state cp-gh-token">
+        <p>${esc(cpDlgState.ghErrMsg || githubErrorText(cpDlgState.ghErrCode))}</p>
+        <div class="gh-empty-acts">
+          ${needSettings ? `<a class="btn small primary" href="#/settings/collie?focus=github" data-cp-goto-settings>前往设置检查 PAT</a>` : ""}
+          <button type="button" class="btn small${needSettings ? "" : " primary"}" data-cp-gh-load>重试</button>
+        </div>
+      </div>`;
     } else if (!cpDlgState.ghLoaded) {
       bodyHTML = `<div class="cp-gh-idle">
         <p class="muted">按需读取可访问的 GitHub 仓库（每页 ${GH_REPOS_PER_PAGE} 条，不自动翻页）。</p>
         <button type="button" class="btn small" data-cp-gh-load>${GH_ICO}<span>加载 GitHub 仓库</span></button>
       </div>`;
     } else {
+      const retryAttr = cpDlgState.ghErrWasMore ? "data-cp-gh-more" : "data-cp-gh-load";
       const errBanner = cpDlgState.ghErrCode || cpDlgState.ghErrMsg
-        ? `<div class="gh-banner is-err"><span>${esc(cpDlgState.ghErrMsg || githubErrorText(cpDlgState.ghErrCode))}</span><button type="button" class="btn small" data-cp-gh-load>重试</button></div>`
+        ? `<div class="gh-banner is-err"><span>${esc(cpDlgState.ghErrMsg || githubErrorText(cpDlgState.ghErrCode))}</span><button type="button" class="btn small" ${retryAttr}>重试</button></div>`
         : "";
       const filtered = q
         ? cpDlgState.ghItems.filter((it) => String(it.full_name || "").toLowerCase().includes(q)
@@ -994,36 +1192,66 @@
         ? `<div class="cp-gh-list">${filtered.map((item) => {
             const matched = matchedProjectsOfRepo(item);
             const expanded = cpDlgState.ghExpandedId === item.id;
+            const isActive = composerProject.type === "github_repo"
+              && String(composerProject.github_repo || "").toLowerCase() === String(item.full_name || "").toLowerCase();
             const matchBadge = matched.length === 1
               ? `<span class="gh-pill is-ok">已关联</span>`
               : matched.length > 1
                 ? `<span class="gh-pill is-signal">${matched.length} 个本地项目</span>`
                 : `<span class="gh-pill is-muted">未绑定</span>`;
+            const branchPickerHTML = expanded ? renderGithubRepoBranchHTML(item) : "";
             const expandHTML = expanded
-              ? (matched.length > 1
+              ? (matched.length === 1
                   ? `<div class="cp-gh-expand">
-                      <div class="cp-gh-expand-hint">检测到多台电脑关联了此仓库，请选择要锁定的项目：</div>
-                      <div class="cp-gh-matches">${matched.map((p) => {
-                        const off = !isCurrentHubMachineOnline(p.machine);
-                        return `<button type="button" class="cp-proj-lock cp-match-btn${off ? " is-offline" : ""}" data-cp-lock-proj="${esc(p.id)}">
-                          <span class="cp-row-ico">${LOCK_ICO}</span>
-                          <span class="cp-row-main">
-                            <span class="cp-row-name">${esc(p.name)}</span>
-                            <span class="cp-row-sub mono">${esc(machineName(p.machine))} · ${esc(tilde(p.cwd))}</span>
-                          </span>
-                          ${off ? '<span class="gh-pill is-muted">离线</span>' : ""}
-                        </button>`;
-                      }).join("")}</div>
-                    </div>`
-                  : `<div class="cp-gh-expand">
-                      <div class="cp-gh-expand-acts">
-                        <button type="button" class="btn small primary" data-cp-gh-bind-start="${esc(item.id)}">关联本地目录并绑定</button>
-                        <button type="button" class="btn small" data-cp-gh-remote="${esc(item.full_name)}">挂为仅远端上下文</button>
+                      ${branchPickerHTML}
+                      <div class="cp-gh-matches">
+                        ${(() => {
+                          const p = matched[0];
+                          const off = !isCurrentHubMachineOnline(p.machine);
+                          return `<button type="button" class="cp-proj-lock cp-match-btn${off ? " is-offline" : ""}" data-cp-gh-confirm-proj="${esc(p.id)}" data-cp-gh-repo-id="${esc(item.id)}">
+                            <span class="cp-row-ico">${LOCK_ICO}</span>
+                            <span class="cp-row-main">
+                              <span class="cp-row-name">${esc(p.name)}</span>
+                              <span class="cp-row-sub mono">${esc(machineName(p.machine))} · ${esc(tilde(p.cwd))}</span>
+                            </span>
+                            ${off ? '<span class="gh-pill is-muted">离线</span>' : ""}
+                            <span class="gh-pill is-signal">确认锁定</span>
+                          </button>`;
+                        })()}
                       </div>
-                      ${renderGithubBindBoxHTML(item)}
-                    </div>`)
+                      <div class="cp-gh-expand-acts">
+                        <button type="button" class="btn small ghost" data-cp-gh-remote="${esc(item.full_name)}">仅远端使用</button>
+                      </div>
+                    </div>`
+                  : matched.length > 1
+                    ? `<div class="cp-gh-expand">
+                        ${branchPickerHTML}
+                        <div class="cp-gh-expand-hint">检测到多台电脑关联了此仓库，请选择要锁定的项目并应用所选分支：</div>
+                        <div class="cp-gh-matches">${matched.map((p) => {
+                          const off = !isCurrentHubMachineOnline(p.machine);
+                          return `<button type="button" class="cp-proj-lock cp-match-btn${off ? " is-offline" : ""}" data-cp-gh-confirm-proj="${esc(p.id)}" data-cp-gh-repo-id="${esc(item.id)}">
+                            <span class="cp-row-ico">${LOCK_ICO}</span>
+                            <span class="cp-row-main">
+                              <span class="cp-row-name">${esc(p.name)}</span>
+                              <span class="cp-row-sub mono">${esc(machineName(p.machine))} · ${esc(tilde(p.cwd))}</span>
+                            </span>
+                            ${off ? '<span class="gh-pill is-muted">离线</span>' : ""}
+                          </button>`;
+                        }).join("")}</div>
+                        <div class="cp-gh-expand-acts">
+                          <button type="button" class="btn small ghost" data-cp-gh-remote="${esc(item.full_name)}">仅远端使用</button>
+                        </div>
+                      </div>`
+                    : `<div class="cp-gh-expand">
+                        ${branchPickerHTML}
+                        <div class="cp-gh-expand-acts">
+                          <button type="button" class="btn small primary" data-cp-gh-remote="${esc(item.full_name)}">确认使用此仓库</button>
+                          <button type="button" class="btn small" data-cp-gh-bind-start="${esc(item.id)}">关联本地目录并绑定</button>
+                        </div>
+                        ${renderGithubBindBoxHTML(item)}
+                      </div>`)
               : "";
-            return `<div class="cp-gh-item${expanded ? " is-open" : ""}" data-cp-gh-item="${esc(item.id)}">
+            return `<div class="cp-gh-item${expanded ? " is-open" : ""}${isActive ? " is-active" : ""}" data-cp-gh-item="${esc(item.id)}">
               <button type="button" class="cp-gh-row" data-cp-gh-repo="${esc(item.id)}" aria-expanded="${expanded}">
                 <span class="cp-row-ico">${GH_ICO}</span>
                 <span class="cp-row-main">
@@ -1053,7 +1281,7 @@
     return `<section class="cp-sec" id="cp-github-sec">
       <div class="cp-sec-head">
         <span class="cp-sec-title">GitHub · 选仓库</span>
-        ${cpDlgState.ghLoaded ? `<button type="button" class="icon-btn gh-ico-btn" data-cp-gh-load title="重新拉取第 1 页" aria-label="刷新 GitHub 仓库列表" ${cpDlgState.ghLoading ? "disabled" : ""}>${GH_REFRESH_ICO}</button>` : ""}
+        ${(cpDlgState.ghLoaded || cpDlgState.ghErrCode) ? `<button type="button" class="icon-btn gh-ico-btn" data-cp-gh-load title="重新拉取第 1 页" aria-label="刷新 GitHub 仓库列表" ${cpDlgState.ghLoading ? "disabled" : ""}>${GH_REFRESH_ICO}</button>` : ""}
       </div>
       ${renamedHTML}
       ${bodyHTML}
@@ -1131,16 +1359,13 @@
           </div>
           ${sub ? `<span class="cp-ctx-sub mono">${esc(sub)}</span>` : ""}
         </div>
+        <button type="button" class="btn small ghost cp-ctx-clear" data-cp-auto title="清除锁定，恢复自动识别">恢复自动</button>
       </div>
       ${branchHTML}
     </div>`;
   }
 
-  function renderComposerProjectDialog() {
-    const body = $("#cp-dlg-body");
-    if (!body) return;
-    syncComposerDialogHeader();
-    const ctxBarHTML = renderComposerContextBarHTML();
+  function renderRegisteredSectionHTML() {
     const q = cpDlgState.search.trim().toLowerCase();
     const isAuto = composerProject.type === "auto";
     const projs = currentHubProjects();
@@ -1168,10 +1393,9 @@
             </button>
           </div>`;
         }).join("")}</div>`
-      : `<div class="cp-empty">${q ? "没有匹配的已登记项目。" : "当前 Hub 尚未登记项目，可在下方选择本地文件夹或 GitHub 仓库。"}</div>`;
+      : `<div class="cp-empty">${q ? "没有匹配的已登记项目。" : "当前 Hub 尚未登记项目，可切换至「本地项目」或「GitHub 项目」选择。"}</div>`;
 
-    body.innerHTML = `
-      ${ctxBarHTML}
+    return `
       <button type="button" class="cp-auto-row${isAuto ? " is-active" : ""}" data-cp-auto aria-pressed="${isAuto}">
         <span class="cp-row-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg></span>
         <span class="cp-row-main">
@@ -1187,9 +1411,23 @@
         </div>
         ${projRowsHTML}
       </section>
-      ${renderLocalSectionHTML()}
-      ${renderGithubSectionHTML()}
     `;
+  }
+
+  function renderComposerProjectDialog() {
+    const body = $("#cp-dlg-body");
+    if (!body) return;
+    syncComposerDialogHeader();
+    const tab = CP_TABS.includes(cpDlgState.activeTab) ? cpDlgState.activeTab : "registered";
+    const showCtxBar = composerProject.type !== "auto" && defaultTabForComposerProject(composerProject) === tab;
+    const ctxBarHTML = showCtxBar ? renderComposerContextBarHTML() : "";
+
+    let panelHTML = "";
+    if (tab === "local") panelHTML = renderLocalSectionHTML();
+    else if (tab === "github") panelHTML = renderGithubSectionHTML();
+    else panelHTML = renderRegisteredSectionHTML();
+
+    body.innerHTML = `${ctxBarHTML}${panelHTML}`;
   }
 
   function closeComposerProjectDialog() {
@@ -1201,6 +1439,7 @@
   function openComposerProjectDialog() {
     const dlg = $("#composer-proj-dlg");
     if (!dlg) return;
+    cpDlgState.activeTab = defaultTabForComposerProject(composerProject);
     cpDlgState.search = "";
     cpDlgState.localMachine = defaultLocalMachine();
     cpDlgState.localSaveErr = "";
@@ -1211,11 +1450,15 @@
     $("#composer-proj-btn")?.setAttribute?.("aria-expanded", "true");
     if (!dlg.open) dlg.showModal();
     if (composerProject.type !== "auto") ensureComposerBranchesForCurrent();
+    if (cpDlgState.activeTab === "github" && !cpDlgState.ghLoaded && !cpDlgState.ghLoading && !cpDlgState.ghErrCode) {
+      fetchGithubReposPage(1, { append: false });
+    }
   }
 
   async function inspectDirectoryIntoTarget(targetState, machineId, cwd, { autoLockIfRegistered = false } = {}) {
     const seq = ++targetState.localInspectSeq;
     targetState.localInspecting = true;
+    targetState.localBranch = "";
     targetState.localInspect = null;
     targetState.localInspectNote = "";
     targetState.localInspectErr = "";
@@ -1240,6 +1483,7 @@
         }
       }
       targetState.localInspect = data;
+      targetState.localBranch = String(data?.branch || data?.branches?.[0] || "").trim();
     } catch (err) {
       if (seq !== targetState.localInspectSeq) return;
       const code = ghErrCodeOf(err);
@@ -1313,6 +1557,7 @@
     cpDlgState.ghLoading = true;
     cpDlgState.ghErrCode = "";
     cpDlgState.ghErrMsg = "";
+    cpDlgState.ghErrWasMore = false;
     renderComposerProjectDialog();
     let renamedHeader = "";
     try {
@@ -1340,6 +1585,7 @@
       const code = ghErrCodeOf(err);
       cpDlgState.ghErrCode = code;
       cpDlgState.ghErrMsg = githubErrorText(code, err?.message);
+      cpDlgState.ghErrWasMore = Boolean(append);
     } finally {
       cpDlgState.ghLoading = false;
       renderComposerProjectDialog();
@@ -1368,7 +1614,7 @@
       const projSel = { type: "project", project_id: res.project.id };
       const isNonGit = Boolean(!cpDlgState.localInspect && cpDlgState.localInspectNote);
       seedComposerBranchCache(projSel, cpDlgState.localInspect, { nonGit: isNonGit });
-      const branch = String(cpDlgState.localInspect?.branch || "").trim();
+      const branch = String(cpDlgState.localBranch || cpDlgState.localInspect?.branch || "").trim();
       setComposerProject({ ...projSel, ...(branch ? { branch } : {}) });
       closeComposerProjectDialog();
       toast(`已锁定项目「${res.project.name || name}」`);
@@ -1422,7 +1668,13 @@
       const projSel = { type: "project", project_id: finalProj.id };
       const isNonGit = Boolean(!b.inspect && b.inspectNote);
       if (b.inspect || isNonGit) seedComposerBranchCache(projSel, b.inspect, { nonGit: isNonGit });
-      const branch = String(b.inspect?.branch || "").trim();
+      const ghItem = cpDlgState.ghItems.find((x) => x.id === b.repoId);
+      const repoKey = String(b.fullName || "").toLowerCase();
+      const pickedGhBranch = String(cpDlgState.ghBranchByRepo.get(repoKey) || "").trim();
+      const defaultGhBranch = String(ghItem?.default_branch || "").trim();
+      const branch = (pickedGhBranch && pickedGhBranch !== defaultGhBranch)
+        ? pickedGhBranch
+        : String(b.inspect?.branch || defaultGhBranch || "").trim();
       setComposerProject({ ...projSel, ...(branch ? { branch } : {}) });
       closeComposerProjectDialog();
       if (!b.inspect && !isNonGit) ensureComposerBranchesForCurrent();
@@ -1452,6 +1704,25 @@
   $("#composer-proj-dlg")?.addEventListener("close", () => {
     $("#composer-proj-btn")?.setAttribute?.("aria-expanded", "false");
   });
+  $("#cp-tabs")?.addEventListener("click", (e) => {
+    const tabBtn = e.target?.closest?.("[data-cp-tab]");
+    const tab = tabBtn?.dataset?.cpTab;
+    if (tab) switchComposerProjectTab(tab);
+  });
+  $("#cp-tabs")?.addEventListener("keydown", (e) => {
+    const key = e.key;
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(key)) return;
+    e.preventDefault();
+    const curIdx = Math.max(0, CP_TABS.indexOf(cpDlgState.activeTab));
+    let nextIdx = curIdx;
+    if (key === "ArrowRight") nextIdx = (curIdx + 1) % CP_TABS.length;
+    else if (key === "ArrowLeft") nextIdx = (curIdx - 1 + CP_TABS.length) % CP_TABS.length;
+    else if (key === "Home") nextIdx = 0;
+    else if (key === "End") nextIdx = CP_TABS.length - 1;
+    const nextTab = CP_TABS[nextIdx];
+    switchComposerProjectTab(nextTab);
+    $("#cp-tab-" + nextTab)?.focus?.();
+  });
   $("#cp-search-input")?.addEventListener("input", (e) => {
     cpDlgState.search = String(e.target?.value || "");
     renderComposerProjectDialog();
@@ -1463,6 +1734,22 @@
   });
 
   $("#cp-dlg-body")?.addEventListener("change", (e) => {
+    const localSel = e.target?.closest?.("[data-cp-local-branch-select]")
+      || (e.target?.matches?.("[data-cp-local-branch-select]") || e.target?.id === "cp-local-branch-select" ? e.target : null);
+    if (localSel) {
+      cpDlgState.localBranch = String(localSel.value || "").trim();
+      return;
+    }
+    const ghSel = e.target?.closest?.("[data-cp-gh-branch-select]")
+      || (e.target?.matches?.("[data-cp-gh-branch-select]") ? e.target : null);
+    if (ghSel) {
+      const id = Number(ghSel.dataset?.cpGhBranchSelect);
+      const item = cpDlgState.ghItems.find((x) => x.id === id);
+      if (item?.full_name) {
+        cpDlgState.ghBranchByRepo.set(String(item.full_name).toLowerCase(), String(ghSel.value || "").trim());
+      }
+      return;
+    }
     const sel = e.target?.closest?.("[data-cp-branch-select]") || (e.target?.matches?.("[data-cp-branch-select]") || e.target?.id === "cp-branch-select" ? e.target : null);
     if (sel) setComposerBranch(sel.value);
   });
@@ -1508,6 +1795,7 @@
       }
       cpDlgState.localMachine = nextM;
       cpDlgState.localCwd = "";
+      cpDlgState.localBranch = "";
       cpDlgState.localInspectSeq++;
       cpDlgState.localInspecting = false;
       cpDlgState.localInspect = null;
@@ -1538,7 +1826,7 @@
       const sel = { type: "temp_dir", machine: cpDlgState.localMachine, cwd: cpDlgState.localCwd };
       const isNonGit = Boolean(!cpDlgState.localInspect && cpDlgState.localInspectNote);
       seedComposerBranchCache(sel, cpDlgState.localInspect, { nonGit: isNonGit });
-      const branch = String(cpDlgState.localInspect?.branch || "").trim();
+      const branch = String(cpDlgState.localBranch || cpDlgState.localInspect?.branch || "").trim();
       setComposerProject({ ...sel, ...(branch ? { branch } : {}) });
       closeComposerProjectDialog();
       return;
@@ -1586,33 +1874,72 @@
       }
       return;
     }
+    const ghBrRefreshBtn = t?.closest?.("[data-cp-gh-branch-refresh]");
+    if (ghBrRefreshBtn) {
+      const id = Number(ghBrRefreshBtn.dataset?.cpGhBranchRefresh);
+      const item = cpDlgState.ghItems.find((x) => x.id === id);
+      if (item) await ensureGithubRepoBranches(item.full_name, { defaultBranch: item.default_branch || "", force: true });
+      return;
+    }
+    const ghBrMoreBtn = t?.closest?.("[data-cp-gh-branch-more]");
+    if (ghBrMoreBtn) {
+      const id = Number(ghBrMoreBtn.dataset?.cpGhBranchMore);
+      const item = cpDlgState.ghItems.find((x) => x.id === id);
+      if (item) await ensureGithubRepoBranches(item.full_name, { defaultBranch: item.default_branch || "", appendPage: true });
+      return;
+    }
+    const ghConfirmProjBtn = t?.closest?.("[data-cp-gh-confirm-proj]");
+    if (ghConfirmProjBtn) {
+      const pid = ghConfirmProjBtn.dataset?.cpGhConfirmProj;
+      const repoId = Number(ghConfirmProjBtn.dataset?.cpGhRepoId);
+      const item = cpDlgState.ghItems.find((x) => x.id === repoId);
+      const repoKey = String(item?.full_name || "").toLowerCase();
+      const pickedBranch = String(cpDlgState.ghBranchByRepo.get(repoKey) || item?.default_branch || "").trim();
+      if (pid) {
+        const proj = projectById(pid);
+        lockRegisteredProject(pid, { branch: pickedBranch });
+        toast(`已锁定已绑定项目「${proj?.name || pid}」`);
+      }
+      return;
+    }
     const ghRepoBtn = t?.closest?.("[data-cp-gh-repo]");
     if (ghRepoBtn) {
       const id = Number(ghRepoBtn.dataset?.cpGhRepo);
       const item = cpDlgState.ghItems.find((x) => x.id === id);
       if (!item) return;
-      const matched = matchedProjectsOfRepo(item);
-      if (matched.length === 1) {
-        lockRegisteredProject(matched[0].id);
-        toast(`已锁定已绑定项目「${matched[0].name}」`);
-        return;
-      }
       const nextExpand = cpDlgState.ghExpandedId === id ? 0 : id;
       cpDlgState.ghExpandedId = nextExpand;
       if (cpDlgState.ghBind && cpDlgState.ghBind.repoId !== nextExpand) cpDlgState.ghBind = null;
-      renderComposerProjectDialog();
+      if (nextExpand) {
+        const repoKey = String(item.full_name || "").toLowerCase();
+        const isCurrent = composerProject.type === "github_repo"
+          && String(composerProject.github_repo || "").toLowerCase() === repoKey;
+        if (isCurrent && composerProject.branch) {
+          cpDlgState.ghBranchByRepo.set(repoKey, String(composerProject.branch).trim());
+        } else if (!cpDlgState.ghBranchByRepo.has(repoKey)) {
+          const initBranch = String(item.default_branch || "").trim();
+          if (initBranch) cpDlgState.ghBranchByRepo.set(repoKey, initBranch);
+        }
+        renderComposerProjectDialog();
+        await ensureGithubRepoBranches(item.full_name, { defaultBranch: item.default_branch || "" });
+      } else {
+        renderComposerProjectDialog();
+      }
       return;
     }
     const ghRemoteBtn = t?.closest?.("[data-cp-gh-remote]");
     if (ghRemoteBtn) {
       const repo = ghRemoteBtn.dataset?.cpGhRemote;
       if (repo) {
-        const matchedItem = cpDlgState.ghItems.find((x) => String(x?.full_name || "").toLowerCase() === String(repo).toLowerCase());
+        const repoKey = String(repo).toLowerCase();
+        const matchedItem = cpDlgState.ghItems.find((x) => String(x?.full_name || "").toLowerCase() === repoKey);
         const defaultBranch = String(matchedItem?.default_branch || "").trim();
+        const pickedBranch = String(cpDlgState.ghBranchByRepo.get(repoKey) || defaultBranch || "").trim();
         setComposerProject({
           type: "github_repo",
           github_repo: repo,
-          ...(defaultBranch ? { branch: defaultBranch, default_branch: defaultBranch } : {}),
+          ...(pickedBranch ? { branch: pickedBranch } : {}),
+          ...(defaultBranch ? { default_branch: defaultBranch } : {}),
         });
         closeComposerProjectDialog();
         ensureComposerBranchesForCurrent();

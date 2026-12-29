@@ -277,7 +277,6 @@
                 <span class="cp-kind" id="composer-proj-kind" hidden></span>
                 <span class="cp-label" id="composer-proj-label">项目</span>
                 <span class="cp-badge" id="composer-proj-badge" hidden></span>
-                <svg class="cp-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5"/></svg>
               </button>
               <button type="button" class="composer-proj-clear" id="composer-proj-clear" hidden aria-label="清除项目锁定，恢复自动识别" title="清除锁定，恢复自动识别">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg>
@@ -576,12 +575,25 @@
         <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
       </button>
     </header>
-    <div class="cp-search-bar">
+    <div class="cp-tabs-bar">
+      <div class="cp-tabs" id="cp-tabs" role="tablist" aria-label="项目来源">
+        <button type="button" class="cp-tab on" id="cp-tab-registered" role="tab" data-cp-tab="registered" aria-selected="true" aria-controls="cp-dlg-body">
+          <span>已登记项目</span><span class="cp-tab-cnt mono" id="cp-tab-reg-cnt" hidden></span>
+        </button>
+        <button type="button" class="cp-tab" id="cp-tab-local" role="tab" data-cp-tab="local" aria-selected="false" aria-controls="cp-dlg-body">
+          <span>本地项目</span>
+        </button>
+        <button type="button" class="cp-tab" id="cp-tab-github" role="tab" data-cp-tab="github" aria-selected="false" aria-controls="cp-dlg-body">
+          <span>GitHub 项目</span>
+        </button>
+      </div>
+    </div>
+    <div class="cp-search-bar" id="cp-search-bar">
       <svg class="cp-search-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M19.5 19.5l-3.6-3.6"/></svg>
-      <input type="search" id="cp-search-input" placeholder="搜索已登记项目，或过滤已加载的 GitHub 仓库…" autocomplete="off" spellcheck="false">
+      <input type="search" id="cp-search-input" placeholder="搜索已登记项目…" autocomplete="off" spellcheck="false">
       <span class="cp-search-scope" id="cp-search-scope" hidden></span>
     </div>
-    <div class="sheet-body cp-dlg-body" id="cp-dlg-body"></div>
+    <div class="sheet-body cp-dlg-body" id="cp-dlg-body" role="tabpanel" aria-labelledby="cp-tab-registered"></div>
   </div>
 </dialog>
 

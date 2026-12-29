@@ -304,6 +304,37 @@ dialog.sheet.composer-proj-sheet {
   border: 1px solid var(--line); background: var(--bg-2);
   color: var(--fg-2); font-size: 11px; font-weight: 500;
 }
+.cp-tabs-bar {
+  padding: 8px 14px; border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--bg-2) 48%, var(--surface));
+  flex: none; min-width: 0;
+}
+.cp-tabs {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px;
+  padding: 3px; border-radius: 10px;
+  background: var(--bg-2); border: 1px solid var(--line);
+  min-width: 0;
+}
+.cp-tab {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  min-width: 0; height: 30px; padding: 0 8px;
+  border: 0; border-radius: 7px; background: transparent;
+  color: var(--fg-2); font-size: 12.5px; font-weight: 520; white-space: nowrap;
+  transition: background .12s, color .12s, box-shadow .12s;
+}
+.cp-tab:hover { color: var(--fg); }
+.cp-tab:focus-visible { outline: 2px solid var(--signal); outline-offset: -2px; }
+.cp-tab.on {
+  background: var(--surface); color: var(--fg); font-weight: 620; box-shadow: var(--shadow-xs);
+}
+.cp-tab-cnt {
+  flex: none; font-size: 10.5px; font-weight: 600; line-height: 1;
+  padding: 2px 5px; border-radius: 999px;
+  background: color-mix(in srgb, var(--bg-3) 76%, transparent); color: var(--fg-3);
+}
+.cp-tab.on .cp-tab-cnt {
+  background: var(--signal-soft); color: var(--signal);
+}
 .cp-search-bar {
   position: sticky; top: 0; z-index: 4;
   display: flex; align-items: center; gap: 8px;
@@ -323,7 +354,8 @@ dialog.sheet.composer-proj-sheet {
   white-space: nowrap;
 }
 .cp-dlg-body {
-  padding: 12px 14px 16px; display: flex; flex-direction: column; gap: 14px; min-width: 0;
+  padding: 12px 14px 16px; display: flex; flex-direction: column; gap: 14px;
+  min-width: 0; min-height: 240px;
 }
 
 .cp-auto-row, .cp-proj-lock, .cp-gh-row {
@@ -449,6 +481,26 @@ dialog.sheet.composer-proj-sheet {
 .cp-gh-item.is-open {
   border-color: color-mix(in srgb, var(--signal) 38%, var(--line));
 }
+.cp-gh-item.is-active {
+  border-color: color-mix(in srgb, var(--signal) 46%, var(--line));
+}
+.cp-gh-item.is-active > .cp-gh-row {
+  background: var(--signal-soft);
+}
+.cp-gh-item.is-active .cp-row-ico {
+  color: var(--signal);
+  border-color: color-mix(in srgb, var(--signal) 30%, var(--line));
+  background: color-mix(in srgb, var(--signal-soft) 75%, var(--surface));
+}
+.cp-local-branch, .cp-gh-branch-row {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0;
+}
+.cp-gh-branch-lbl {
+  flex: none; font-size: 11.5px; font-weight: 560; color: var(--fg-2); white-space: nowrap;
+}
+.cp-gh-branch-note {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0;
+}
 .cp-mini-tag {
   font-size: 10px; font-weight: 600; padding: 1px 5px; border-radius: 4px;
   border: 1px solid var(--line); background: var(--bg-2); color: var(--fg-2);
@@ -504,6 +556,9 @@ dialog.sheet.composer-proj-sheet {
   font-size: 11px; color: var(--fg-3);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+.cp-ctx-clear {
+  flex: none; height: 26px; padding: 0 8px; font-size: 11.5px; color: var(--fg-2);
+}
 .cp-ctx-branch {
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
   padding-top: 7px; border-top: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
@@ -537,11 +592,20 @@ dialog.sheet.composer-proj-sheet {
   dialog.sheet.composer-proj-sheet {
     width: 100vw; max-width: 100vw; max-height: 86dvh; border-radius: 18px 18px 0 0;
   }
+  .cp-tabs-bar { padding: 8px 12px; }
+  .cp-tab { height: 34px; padding: 0 4px; font-size: 12px; gap: 4px; }
   .cp-search-bar { flex-wrap: wrap; padding: 8px 12px; }
   .cp-search-bar input { font-size: 16px; height: 36px; }
   .cp-name-input { font-size: 16px; height: 36px; }
   .cp-branch-select { max-width: none; height: 34px; font-size: 14px; }
+  .cp-local-branch .cp-branch-select, .cp-gh-branch-row .cp-branch-select {
+    flex: 1 1 140px; max-width: none; height: 34px; font-size: 14px;
+  }
   .cp-branch-refresh { width: 34px; height: 34px; }
-  .cp-dlg-body { padding: 10px 12px max(16px, env(safe-area-inset-bottom)); }
+  .cp-ctx-clear { height: 30px; }
+  .cp-dlg-body { padding: 10px 12px max(16px, env(safe-area-inset-bottom)); min-height: 220px; }
   .cp-proj-open { width: 38px; min-height: 40px; }
+}
+@media (max-width: 400px) {
+  .cp-tab-cnt { display: none; }
 }
