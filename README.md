@@ -2,213 +2,333 @@
 
 <h1 align="center">Collie</h1>
 
-<p align="center"><b>跨设备的多机编码 Agent 编排与协作总控台</b><br>
-Codex · Antigravity 原生结构化驱动（兼支持 Claude Code 侧栏只读观察）— 一个云端/内网 Hub，串联你的 Mac、Windows 与 Linux，一个会自主推进与记忆的 Super-Agent</p>
-
 <p align="center">
-<a href="#安装"><b>快速安装</b></a> ·
-<a href="https://github.com/Tdcle/collie/releases">下载二进制</a> ·
-<a href="#架构与核心能力">架构与核心能力</a> ·
-<a href="#cli-参考">CLI 参考</a>
+纯 Go 单二进制的多机编码 Agent 控制面<br>
+云端 Hub 单主脑编排 · 原生控 Windows 宿主机 · Alpine Slate 零构建 Web 控制台 · Windows WebView2 桌面壳
 </p>
 
-<p align="center"><img src="docs/img/demo.gif" alt="给 Collie 发一句话：它派出 worker，worker 回报，Collie 汇总；决策卡片一点就回" width="900"></p>
+<p align="center">
+<a href="#架构概览">架构概览</a> ·
+<a href="#核心特性">核心特性</a> ·
+<a href="#快速上手与部署">快速上手与部署</a> ·
+<a href="#cli-参考">CLI 参考</a> ·
+<a href="#开发与校验">开发与校验</a>
+</p>
 
-电脑上开着的 **Codex App / CLI** 与 **Antigravity** 会话，在手机或任意浏览器里打开就能直接接着聊：实时看结构化对话、中途插话（Steer）、一键中止、回答提问卡片、在线预览或下载跨机生成的 PDF / CSV / Office 产物；**Claude Code** 会话也在侧栏提供只读观察与历史检索。
-
-活多了就直接交给 **Collie** 主脑：它理解全局项目地图与各电脑模型剩余额度，把任务拆给合适的电脑并行执行，盯进度、处理卡点，并在任务完成、待确认提问或额度预警时通过飞书交互卡片第一时间通知你。
-
-> Collie 是一只边牧（Border Collie）：把分散在多台电脑上的 Agent（Codex / Antigravity）通过原生结构化协议聚成一支井然有序的协作团队。
-
----
-
-## 核心亮点
-
-- **全平台多机互联（macOS · Windows · Linux）** — 云端服务器跑一个轻量 **Hub**（甚至无需安装任何 Agent，纯做路由中枢），家里的 Windows 台式机、随身的 MacBook、实验室 Linux 机器运行 `collie node` 主动加密外连（yamux 多路复用长连接）。无需公网 IP、无需端口转发、无需配 SSH，合盖休眠唤醒后自动重连，离线期间项目与历史会话快照依然完整保留。
-- **项目工作区（Project Mode）与双向同步** — 侧边栏原生支持「项目 → 会话」层级管理，内置交互式远程目录树浏览器，支持与宿主机桌面端（如 Codex App）双向同步常用项目目录。
-- **四级智能派活 + 配额感知调度** — 底部输入框默认**「自动派活」**（也可点击单次指定本次执行的电脑与模型，发送后自动复位）：
-  1. 显式指定（单次手动指定或你在消息中点名电脑）
-  2. 项目绑定（提及已绑定的项目时自动路由至其所在电脑与目录）
-  3. 实时在线与**配额健康度**（自动避开离线电脑、欠费网关如负余额 API、或配额耗尽的 Agent，同机自动改派给额度充裕的 Agent）
-  4. 全局默认偏好兜底；Collie 主脑固定运行在手动配置的电脑与引擎（`codex` / `agy`）上，**不自动静默漂移或降级切换**，节点离线期间消息安全排队，上线或手动切换后继续处理。
-- **原生级桌面端无锁共聊体验** — 与 macOS / Windows 上的 Codex App 等桌面端共享同一对话线程，**不复制会话、不触发文件锁冲突**：支持运行中实时**插话（`turn/steer`）**、原地**发送/中止合一按钮**、**推理与工具过程自动折叠抽屉**（执行中实时展开、完成后自动收起只留清爽结论），并在网页端读完后自动清除桌面端未读完成角标。
-- **跨机模型剩余用量总览与飞书低额预警** — 右上角「**用量**」面板按电脑和 Agent 实时展示剩余配额百分比、重置倒计时、免费重置次数及第三方网关（DeepSeek / Moonshot / SiliconFlow / OpenRouter）账户余额；当某台电脑配额低于 `15%` 或欠费时，飞书主动推送预警卡片。
-- **跨机产物卡片预览与下载 + `⌘K` 全文检索** — 消息中提到的本地图表、`.pdf`、`.csv`/`.tsv`、`.docx`/`.xlsx`/`.pptx`、`.zip`、`.md` 自动渲染为产物卡片，支持图片居中放大灯箱、PDF 内嵌阅读、CSV 数据表渲染及一键跨机下载；按 `⌘K` / `Ctrl+K` 不仅搜标题，还能跨所有在线电脑毫秒级检索历史对话正文并高亮命中片段。
-- **结构化长期记忆与夜间「做梦」整理** — 记忆分为核心指令（`ROUTER.md`）、常驻记忆（`memory.md`）、按项目经验笔记与归档日志；支持笔记本休眠唤醒后的清晨补梦、失败指数退避防刷屏，确保记忆库长期精炼不膨胀。
-- **零外部依赖单二进制** — 单个 Go 二进制 + 纯净无构建前端（无外部 CDN 依赖）+ SQLite（WAL），数据与令牌 100% 掌握在你自己手里。
+Collie 把分散在不同电脑上的编码 Agent（`Codex`、`Antigravity`）收拢到同一个控制台里。云端或常开机器运行一个轻量 **Hub** 作为协调中枢，Windows 宿主机（也支持 Linux / macOS）运行 `collie node` 主动外连。平时可以直接在浏览器、手机 PWA 或 Windows 桌面壳 `collie-desk.exe` 里和主脑 **Collie** 对话，让它拆解任务、跨机派活并汇总结果，也能随时点开具体会话查看实时输出、插话或中止。
 
 ---
 
-## 架构与核心能力
+## 架构概览
 
-<p align="center"><img src="docs/img/architecture.svg" alt="Collie 架构" width="900"></p>
-
-```
-          ┌──────── 你（Web 控制台 / 手机 PWA / 飞书卡片直达 / GitHub Webhook / 定时器）
-          ▼
-   Trigger 收件箱 ── 快路径：来源策略过滤（respond / candidate / observe / ignore）
-          │
-          ├── 已订阅该线程的 Worker ◀── 直达投递，免唤醒 Router
-          ▼
-   Collie Router（常驻协调中枢：理解意图、查阅项目地图与实时配额、拆解派活、汇总回复）
-          │  collie spawn / send / reply / timer / exec …
-          ▼
-   跨机 Worker × N（Mac / Windows / Linux 隔离工作区并行执行，collie report 汇报）
+```text
+  浏览器 / 手机 PWA / collie-desk.exe / 飞书单向卡片 / Webhook / 定时器
+                                    │
+                            HTTP + SSE（或本机 127.0.0.1:17788 代理）
+                                    ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │  Hub（单 Go 二进制 + 嵌入零构建 Web + herd.db SQLite WAL）           │
+  │                                                                     │
+  │  Trigger 收件箱 ─▶ Collie Router（单主脑，手动指定所在电脑与模型）    │
+  │                        │  collie spawn / send / exec / timer …      │
+  │                        ▼                                            │
+  │                  任务验收台账 · 配额聚合 · GitHub 只读集成            │
+  └──────────────────────────────────▲──────────────────────────────────┘
+                                     │ yamux 出站加密多路复用长连接
+                                     │（宿主机无需公网 IP / 端口映射 / SSH）
+  ┌──────────────────────────────────┴──────────────────────────────────┐
+  │  Node（Windows / Linux / macOS，`collie node`）                      │
+  │  · 原生结构化驱动：codex app-server / agy acp                        │
+  │  · 侧栏只读观察：Claude Code 历史会话与全文检索                       │
+  │  · 本地代理（默认 127.0.0.1:17788）与 /_local/* 本机旁路              │
+  └─────────────────────────────────────────────────────────────────────┘
 ```
 
+### Hub 单库事实源（SSOT）
+
+Hub 编译为单个无外部运行依赖的 Go 二进制（发布构建统一 `CGO_ENABLED=0`），内嵌前端资源与 `modernc.org/sqlite`。启动时通过 `hub.lock` 独占数据目录，所有收件箱事件、对话线程、Worker 状态、任务验收台账、项目与会话元数据、定时器、续派回执和设备凭据都落在 `herd.db`（WAL 模式，单写连接池与只读连接池分离）。云端 Hub 可以只做控制面，不安装本地编码 Agent。
+
+### 原生结构化驱动
+
+Collie 通过原生结构化协议驱动 `Codex`（`codex app-server`）和 `Antigravity`（`agy acp`），直接交换会话恢复、增量输出、运行中插话（`turn/steer`）、中止、命令审批和提问卡片，不内置网页终端，也不做 PTY 抓屏。宿主机上已有的 Claude Code 会话可在侧栏只读观察并参与跨机全文检索。
+
+### 跨机出站隧道与手动主脑控制
+
+各端电脑运行 `collie node` 主动向 Hub 建立 `yamux` 多路复用长连接，休眠唤醒或网络闪断后按退避策略自动重连；节点离线期间，侧栏仍保留项目和历史快照。主脑运行在哪台电脑、使用哪个 Agent 与模型完全由用户手动选择，不做静默漂移或自动配额降级；主脑所在节点离线时，新消息会安全排队，节点恢复在线或手动切换后再继续处理。
+
+### `/_local/` 本地旁路
+
+`collie node` 启动时默认在本机回环地址 `127.0.0.1:17788`（可用 `--ui` 更改或设为 `off` 关闭）提供指向 Hub 的同源反向代理。当用户通过本地代理或 `collie-desk.exe` 访问控制台时，四个回环端点直接在宿主机本地执行，避免绕道云端：
+
+- `GET /_local/info`：校验会话并上报本机节点信息与能力状态。
+- `POST /_local/open`：调用系统默认程序打开产物文件或在文件管理器中定位，自动拦截常见可执行脚本与安装包后缀。
+- `POST /_local/pick-dir`：唤起系统原生目录选择框，用于快速登记本地工作目录。
+- `POST /_local/notify`：将后台主脑回复与告警交由 Windows 桌面壳转为原生系统托盘通知。
+
+### 云端记忆边界
+
+Hub 侧的长期记忆（位于 `~/.collie/router/memory/`，包含 `instructions.md`、`notes/`、`tasks/` 以及夜间/唤醒补跑的 Dream 整理，变更历史保存在 Hub 本地 `router/.memory-history.git`）**仅服务主脑 Router**，受公共常驻预算（12 KiB）、新会话首轮内联预算与一次性原生交接（Handover，4 KiB）约束，防止上下文无限膨胀。具体代码仓库的工程约定、校验命令和专项技能统一留在各仓库自己的 `AGENTS.md` 与 `.agents/skills/` 中，由执行任务的 Worker 就地读取，Hub 不再维护或自动注入项目级记忆库。
+
 ---
 
-## 安装
+## 核心特性
 
-安装脚本会自动识别架构、校验 SHA-256（若节点已配对 Hub，优先走 Hub `/dl/` 镜像极速拉取，国内网络无需代理即可秒装与自更新），安装到 `~/.local/bin/collie`（Windows 为 `%USERPROFILE%\.local\bin\collie.exe`），并自动注册系统级后台守护与开机/登录自启（macOS `launchd`、Linux `systemd`、Windows 隐藏守护进程 + Scheduled Task / Startup 自启）。
+### 统一项目、本地目录、GitHub 仓库与分支选择器
 
-### 1. 部署 Hub（云服务器或常开开发机）
+主对话输入框底部提供统一的「项目」胶囊，点击可在同一个弹窗里切换三种工作上下文，发送时随请求透传给主脑（清除锁定后恢复自动识别）：
+
+- **已登记项目**：直接选中绑定好的机器、目录与关联仓库。
+- **临时本地目录**：浏览指定在线电脑的远程目录树，或通过 `/_local/pick-dir` 调起本机目录选择器，不强制登记为长期项目。
+- **仅远端 GitHub 仓库**：在 Hub 配置 PAT 后分页浏览可访问仓库，支持无本地工作区时直接讨论远端代码。
+
+选中项目、本地 Git 目录或远端 GitHub 仓库后，可在胶囊内按需选择目标分支（本地 Git 分支或 GitHub 远端分支），随 `POST /api/super/say` 一并校验并写入触发器上下文。底部输入框同时保留单次指定电脑 / Agent / 模型 / 思考强度的临时覆写、`@` 身份卡补全、选区引用以及图片/文件附件上传。
+
+### 轻量 GitHub PR / Issue 与受控切分支
+
+在 `#/settings` 中可为 Hub 单独配置只读 GitHub PAT（未配置时仍可匿名查看公开仓库），独立于 `#/hooks` 的 Webhook 凭据。进入项目页 `#/project/<id>` 后：
+
+- **受控 Git 分支栏**：展示当前 HEAD、分支名与脏工作区状态；切分支与建分支要求提供 `expected_head` 且工作区干净，写操作期间该节点暂时暂停派发新助手，避免与正在运行的任务竞争工作区。
+- **PR / Issue 轻量浏览与派活**：在项目页内原地展开 PR / Issue 详情、CI 汇总状态（聚合 Statuses / Actions / Checks）与讨论评论，支持带幂等 `client_id` 的一键派给主脑处理。
+
+接口字段、缓存与错误码见 [docs/GITHUB_API.md](docs/GITHUB_API.md)。
+
+### 3 模式工作流与 5 环节分段控制
+
+在 `#/settings` 的「工作流模式」卡片里，可以一键切换 **快速**、**严谨** 或 **自定义** 模式，也可以对以下 5 个工程环节分别指定「快速」或「严谨」：
+
+| 环节 | 快速 | 严谨 |
+|---|---|---|
+| 方案与摸底 | 直接开工 | 先只读出方案 |
+| 会话分工 | 单会话一把梭 | 按身份卡拆工 |
+| 测试力度 | 改动定向单测 | 全量与并发验证 |
+| 上线核验 | 快速编译直发 | 全项现网冒烟 |
+| 界面验收 | 直接上手看 | 无头 Chrome 双视口 |
+
+保存后，配置会以 `[Workflow: ...]` 头部自动带入主脑触发器上下文，让日常快修与严谨交付在同一套控制台里切换自如。
+
+### 高密度左上角用量面板与多机账号去重
+
+主对话舞台左上角并排提供「小本本」与「用量」两个悬浮入口。点击「用量」打开高密度紧凑弹窗，展示各台电脑上 Codex、Antigravity、Claude 以及第三方网关（如 DeepSeek、Moonshot、SiliconFlow、OpenRouter）的剩余配额百分比、重置倒计时与余额。
+
+多台电脑登录同一账号时，前端按 `kind / provider / plan` 优先依据 `account_label`（辅以 5 秒容差内的重置时间窗口）自动去重合并，只保留最新鲜的有效读数，`/api/quotas` 响应中不输出任何凭据内容。配额低于 `15%` 或网关欠费时，可通过飞书单向推送发出预警。
+
+### 双态真流式与后台切回直出
+
+后端与前端针对实时对话流做了双态优化：
+
+- **后端采集**：合并积压补帧、对活跃增量标记流式状态，正在观察中的运行引擎轮询提速至约 125ms，运行中的主脑独立按 275ms 轮询，在 `turn/steer` 期间保持长连接活跃。
+- **前端渲染**：以 70ms `requestAnimationFrame` 节流做尾部增量渲染（流式气泡不写入 Markdown 缓存、锚点稳定防跳动）；当标签页切入后台时自动暂停重绘，切回前台瞬间单帧直出最新内容，并在网络波动后静默恢复 SSE 连接。宽屏（`>=1200px`）支持在右侧复用单一会话视图分栏旁观，默认折叠直发输入，避免与主脑双头指挥。
+
+### 零 LLM「运行健康 `#/eval`」
+
+`#/eval` 完全由 SQLite 确定性统计与原生 SVG 绘制，不消耗任何模型调用，也不在前端堆叠执行时间线。页面支持 `24h`、`7d`、`全部` 三个窗口：
+
+- **顶部 5 项 KPI**：整体健康、派发成功率、投递 P95、首验通过率、待处理数。
+- **去重待处理问题**：按严重度折叠展示异常项，支持一键组装诊断上下文发给主脑分析。
+- **5 块健康面板**：依次呈现 **记忆健康**（预算占用、30 天僵尸笔记率、7 天规则改写、交接失效率、Dream 异常恢复与仓库规范首轮探索步数趋势）、**交付**（任务结局分布、时延与吞吐折线）、**主脑**、**节点** 与 **存储**。
+
+原始事件与完整任务台账保留在 `herd.db` 中，排查时通过 `collie eval`、`collie ledger`、`collie db` 查询。
+
+### Windows WebView2 桌面壳与原生托盘通知
+
+`desktop/` 目录下提供一个纯 Go（`CGO_ENABLED=0`）编写的轻量 Windows 桌面壳 `collie-desk.exe`，基于 `github.com/wailsapp/go-webview2` 复用系统自带的 Microsoft Edge WebView2 运行时，使用 `-H=windowsgui` 编译为无控制台窗口的单文件程序：
+
+- **托盘驻留与自动重连**：关闭窗口隐藏至系统托盘（支持资源管理器重启后 `TaskbarCreated` 自动重挂与单实例互斥唤醒）；本地代理或 Hub 重启期间展示 Alpine Slate 风格等待页，后台每 1.5 秒探测一次可达性，就绪后自动恢复页面。
+- **窗口与外观体验**：记忆窗口位置、尺寸与最大化状态（存储于 `%LOCALAPPDATA%\CollieDesktop\config.json`，WebView2 Cookie 隔离保存在同目录 `WebView2\`），支持 Per-Monitor V2 DPI 与深色标题栏随系统切换，外链交给系统默认浏览器打开。
+- **原生托盘通知**：与 Windows Node 同机运行并通过本地代理打开时，后台主脑回复与告警经 `/_local/notify` 路由到系统托盘通知，点击通知即可还原窗口并跳到对应会话（可在「设置 → 本机界面与通知」检查状态并发送测试通知）。
+
+### 其他日常能力
+
+- **跨机产物预览与下载**：对话中提及的图片、PDF、CSV/TSV、Markdown、视频及 Office 文档自动呈现为产物卡片，支持灯箱看图、内嵌预览、本地直开与跨机下载。
+- **`⌘K` / `Ctrl+K` 全文检索**：跨所有在线电脑检索项目、会话标题与历史对话正文并高亮命中片段。
+- **定时任务、外部触发与飞书单向通知**：`#/timers` 管理周期巡检与提醒，`#/hooks` 承接外部 Webhook；通知支持飞书单向推送（Hub 上登录 `@larksuite/cli` 发送带深链按钮的卡片，或配置自定义群机器人 Webhook）。
+
+---
+
+## 快速上手与部署
+
+环境要求：**Go 1.25+**（源码构建）；Windows 桌面壳运行需要系统自带 Microsoft Edge WebView2 运行时；前端开发校验需要 **Node.js**。
+
+### 1. 部署 Hub（Linux）
+
+从源码编译并启动：
 
 ```bash
-# macOS / Linux（若挂在反向代理后，加上 --url https://你的域名或IP）
-curl -fsSL https://raw.githubusercontent.com/Tdcle/collie/main/docs/install.sh | sh -s -- hub
+git clone https://github.com/Tdcle/collie.git ~/collie
+cd ~/collie
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+  go build -buildvcs=true -trimpath -ldflags "-s -w -X main.version=dev" -o ~/.local/bin/collie .
+
+# 启动 Hub（挂在反向代理后请指定外部访问地址）
+~/.local/bin/collie serve --addr 0.0.0.0:7788 --url https://<your-hub-host>
 ```
 
-```powershell
-# Windows (PowerShell)
-powershell -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Tdcle/collie/main/docs/install.ps1))) hub"
-```
-
-启动后终端只打印访问地址。需要配对时运行 `collie pair` 获取临时二维码。
-
-如果云服务器无法访问模型服务，可把「运行 Collie 的电脑」设为已配对的节点，例如 Windows 电脑。可用节点都离线时，发给 Collie 的消息会排队，节点重新上线后继续处理。
-
-### 2. 接入你的 Mac / Windows / Linux 电脑（Node）
-
-打开 Hub 网页控制台右上角进入 **「设备与节点 → 接入一台新电脑」**，点击生成一次性配对命令（若 Hub 已启用 HTTPS/公网访问，命令会自动使用 Hub 自身的安装脚本与镜像源）：
+也可以直接使用仓库自带的安装脚本安装并注册后台服务（Linux `systemd` / macOS `launchd`）：
 
 ```bash
-# macOS / Linux
-curl -fsSL https://<你的Hub地址>/install.sh | sh -s -- node --hub https://<你的Hub地址> --code <配对码>
+curl -fsSL https://raw.githubusercontent.com/Tdcle/collie/main/docs/install.sh | sh -s -- hub --url https://<your-hub-host>
 ```
+
+对于已使用 `systemd` 运行 `collie-hub.service` 的现网 Linux Hub，仓库提供了无重启预装脚本 `scripts/hub-preinstall.sh`，用于按指定提交 SHA 编译校验并原子替换二进制。
+
+#### Hub 参数、环境变量与数据目录
+
+| 参数 | 环境变量 | 默认值 | 说明 |
+|---|---|---|---|
+| `-addr` | `COLLIE_ADDR` | `0.0.0.0:7788` | Hub HTTP 监听地址 |
+| `-token` | `COLLIE_TOKEN` | 自动生成并写入 `~/.collie/token` | Hub 主访问令牌 |
+| `-url` | `COLLIE_URL` | 自动探测局域网地址 | 用于配对二维码、下载链接与飞书卡片深链的外部基础 URL |
+| — | `COLLIE_HOME` | `~/.collie` | 数据库、凭据与主脑工作目录根路径 |
+
+| `~/.collie` 路径 | 说明 |
+|---|---|
+| `herd.db` | SQLite（WAL）：事件、线程、Worker、验收台账、主对话、项目与会话元数据、定时器、回执与设备令牌哈希 |
+| `hub.lock` | Hub 进程独占目录锁 |
+| `node.json` | Node 专属配置：已绑定的 Hub 地址、节点 ID、名称与设备令牌 |
+| `router/` | 主脑工作目录：自动生成 `ROUTER.md`（同步写入 `AGENTS.md`）与 `memory/` 长期记忆 |
+| `releases/` | Hub 可选本地发布镜像目录（供 `/dl/<asset>` 分发二进制） |
+
+### 2. 接入 Windows 宿主机（Node）
+
+先在 Hub 终端运行 `collie pair --computer`，或打开 Web 控制台 **「设备与节点 → 接入一台新电脑」** 生成一次性配对码。
+
+在 Windows 上从源码编译（或使用 `docs/install.ps1` 安装）：
 
 ```powershell
-# Windows (PowerShell)
-powershell -ExecutionPolicy Bypass -Command "& ([scriptblock]::Create((irm https://<你的Hub地址>/install.ps1))) node --hub https://<你的Hub地址> --code <配对码>"
+git clone https://github.com/Tdcle/collie.git "$HOME\collie"
+cd "$HOME\collie"
+$env:CGO_ENABLED = "0"
+$env:GOOS = "windows"
+$env:GOARCH = "amd64"
+go build -buildvcs=true -trimpath -ldflags "-s -w -X main.version=dev" -o "$HOME\.local\bin\collie.exe" .
 ```
 
-- 同一台电脑重新配对时会自动按主机指纹去重复用原设备 ID，不会产生重复节点。
-- 移除设备时会级联清理关联项目、会话元数据与离线快照，保持侧栏干净。
+执行首次配对并启动后台守护（Windows 首次配对后默认启动后台常驻守护并配置登录自启，本地代理默认监听 `127.0.0.1:17788`，可通过 `--ui` 或 `COLLIE_UI` 调整）：
 
-### 3. 手机访问与飞书通知（可选）
+```powershell
+"$HOME\.local\bin\collie.exe" node --hub https://<your-hub-host> --code <pairing-code> --name <machine-name>
+```
 
-- **手机端**：用相机扫描「设备与节点 → 连接手机或平板」中的二维码即可免输密码登录，添加到主屏幕即可作为全屏 PWA 使用。
-- **飞书通知**：支持两种方式（在「设置 → Collie 全局配置」中开启并可点击「**发送测试通知**」一键验证）：
-  1. 在 Hub 上安装并登录 `@larksuite/cli`（`lark-cli auth login`），机器人会向你发送带深链按钮的飞书 JSON 2.0 交互卡片（完成绿卡 / 待确认橙卡 / 报错与低配额红卡，点击按钮直达对应会话或用量面板）。
-  2. 直接填写飞书自定义群机器人 Webhook 地址（或 Slack 兼容 Webhook）。
+手机或平板登录可运行 `collie pair` 或在 Web 控制台「设备与节点」扫码，添加到主屏幕即可作为全屏 PWA 使用。
 
-### 4. 一键在线升级
+### 3. 构建与运行 Windows 桌面壳（`collie-desk.exe`）
 
-当有新版本发布时，右上角设备状态旁会提示「有新版」；在「设备与节点」页面点击对应电脑的 **「更新到 vX.Y.Z」**，Hub 或各端电脑会自动拉取新版（优先走 Hub 镜像，macOS 自动完成 Apple Silicon Ad-hoc 重签名）并平滑原地重启，正在运行的会话不受影响。
+进入 `desktop/` 目录编译单文件桌面壳（无需额外携带 `WebView2Loader.dll`）：
+
+```powershell
+cd desktop
+$env:CGO_ENABLED = "0"
+$env:GOOS = "windows"
+$env:GOARCH = "amd64"
+go build -trimpath -ldflags "-s -w -H=windowsgui" -o "$HOME\.local\bin\collie-desk.exe" .
+```
+
+也可以运行 `desktop/build-win.ps1`（支持 `-DesktopShortcut` 参数生成桌面快捷方式，产物默认输出到 `%USERPROFILE%\.local\bin\collie-desk.exe`）。
+
+启动桌面壳：
+
+```powershell
+# 默认加载 http://127.0.0.1:17788（或 %LOCALAPPDATA%\CollieDesktop\config.json 中保存的地址）
+collie-desk.exe
+
+# 临时指定其他地址（仅支持 http:// 或 https://）
+collie-desk.exe -url http://127.0.0.1:17788
+```
+
+更多桌面壳细节见 [desktop/README.md](desktop/README.md)。
+
+### 4. 配置 GitHub 只读 PAT（可选）
+
+1. 在 GitHub 生成一个仅授予只读权限的 Personal Access Token（如 Fine-grained PAT 中按需授予目标仓库的 `Metadata`、`Contents`、`Issues`、`Pull requests`、`Commit statuses`、`Checks`、`Actions` 只读权限）。
+2. 打开控制台进入 `#/settings`，在 **GitHub 凭据** 卡片中粘贴 PAT 并保存。Hub 会先验证令牌可用性，再加密保存；随时可点击测试或移除。
+3. 未配置 PAT 时仍可匿名读取公开仓库的 PR 与 Issue；配置后可在主对话「项目」胶囊中浏览私有仓库与远端分支。
 
 ---
 
 ## CLI 参考
 
-Collie 的主脑、Worker 以及你本人都可以通过同一个 `collie` 命令交互：
+同一个 `collie` 二进制既用于运行 Hub / Node 守护进程，也是用户、主脑与 Worker 共同使用的命令行工具：
 
 ```bash
-collie reply [--re ID] [--opt "选项"]... [--check] - <<'EOF'  # Router 向用户发送正式回复（默认单引号 heredoc 走 stdin；含反引号/$/多行禁双引号参数）
-…
-EOF
-collie spawn [-kind codex] [-machine win] [-cwd D:\proj] [-name n] [-thread t] [-subscribe] "任务描述"
-collie send <worker> "追加指令"                     # Hub 优先匹配活跃助手名
-collie send [--id ID] <侧栏会话ID> "续派内容"      # 发送前在 stderr 打印回执号
-collie receipt ID                                 # 查询本次续派
-collie exec [-machine win] [-cwd D:\proj] "命令"    # 在指定电脑直接执行维护命令并返回输出
-collie report "完成总结或 BLOCKED: 待决策问题"       # Worker 向 Router 汇报结果
-collie answer <worker> <choice>                    # 回答 Worker 终端里的确认选项
+# 服务与配对
+collie serve [--addr 0.0.0.0:7788] [--url https://<your-hub-host>]
+collie node [--hub https://<your-hub-host> --code <pairing-code>] [--name <machine-name>] [--ui 127.0.0.1:17788]
+collie daemon <start|stop|restart|status> <hub|node>
+collie pair [--computer]
+collie version
+
+# 主脑对话、派活与跟进
+collie say "消息内容"
+collie spawn [-kind codex|agy] [-machine <name>] [-cwd <dir>] [-name <worker>] [-thread <id>] [-subscribe] "任务描述"
+collie send [--id <receipt-id>] <worker|session-id> "追加指令"
+collie receipt <receipt-id>
+collie queue list|cancel ...
+collie exec [-machine <name>] [-cwd <dir>] "命令"
+collie report "完成总结或阻塞说明"
+collie accept|rework <worker> ...
+collie answer <worker> <choice>
 collie subscribe [--off] <worker> <thread>
 collie stop <worker>
-collie show <trigger | thread | worker>            # 查看完整详情或被折叠的长输出
-collie list                                        # 查看需答、异常、运行、已结束计数和最近 3 条异常
-collie list --history --status failed --project ID # 按项目筛选历史失败记录
-collie list --details                              # 展开任务、会话、线程与定时器
-collie show NAME                                   # 单个 Worker 详情
-collie timer add [--thread T] [--to worker] "daily 09:00 | every 2h | in 30m | at 2026-11-24 09:00" "提醒或巡检内容"
-collie timer ls | rm <id>
-collie say "…"                                     # 以用户身份向 Collie 发消息
-collie pair [--computer]                           # 生成手机扫码二维码或电脑接入配对码
-collie node [--hub URL --code CODE] [--name pc]    # 将当前电脑作为节点连入 Hub
-collie daemon <start|stop|restart|status> <hub|node> # 后台守护进程生命周期管理
+
+# 状态查看、定时与只读诊断
+collie list [--details | --history --status failed --project <id>]
+collie show <trigger|thread|worker>
+collie timer add|ls|rm ...
+collie hook ...
+collie eval ...
+collie ledger ...
+collie db ...
 ```
 
-侧栏续派超时后，运行 `collie receipt ID`。需要重试时，使用 `collie send --id ID` 加上原目标和原文。即使正文相同，新号也代表新的派发。
-
-`accepted` 表示目标端已确认提交，执行结果仍看会话回复。`rejected` 表示发送前已被拒绝。`unconfirmed` 表示结果待确认。节点在提交和记录结果之间崩溃时，该状态可能一直保留，按原号重试不会再次向终端输入。回执保存在 Hub 和节点各自的 `herd.db`，去重依赖这些记录。
-
-新旧节点可以共用新版 Hub，普通 `send` 命令相同。对于旧节点，Hub 在第一次转发前持久记录回执号。旧节点应答丢失后，查询会显示 `unconfirmed`，重启 Hub 或升级节点后同号重试也只读取记录。新版节点的回执可以在重连后查询。连接旧版 Hub 时，普通 `send` 会在发前提示此次发送无法查询回执。显式指定 `--id` 需要新版 Hub。
-
 ---
 
-## 参数与数据目录
+## 开发与校验
 
-| 参数 | 环境变量 | 默认值 | 说明 |
-|---|---|---|---|
-| `-addr` | `COLLIE_ADDR` | `0.0.0.0:7788` | Hub HTTP 监听地址 |
-| `-token` | `COLLIE_TOKEN` | 自动生成并持久化 | Hub 主访问令牌 |
-| `-url` | `COLLIE_URL` | 自动探测局域网地址 | 生成配对二维码、镜像下载与飞书深链的外部基础 URL |
-| — | `COLLIE_HOME` | `~/.collie` | 状态数据库、记忆与配置根目录 |
+完整的工程约定、SQLite 并发护栏、跨平台契约、双端发布流程与自研红线记录在 [AGENTS.md](AGENTS.md) 中，提交改动前请先对照检查。
 
-### `~/.collie` 目录结构
+### 零构建 Web 前端
 
-| 路径 | 说明 |
-|---|---|
-| `herd.db` | SQLite（WAL）：收件箱事件、线程、Worker、主对话、项目与会话元数据、定时器、设备令牌哈希、配额预警去重状态 |
-| `node.json` | Node 专属：已绑定的 Hub 地址、节点设备令牌与名称 |
-| `releases/` | Hub 可选本地发布镜像目录（供 `/dl/<asset>` 与 `/dl/latest` 分发跨平台二进制） |
-| `router/` | Collie 主脑工作目录：自动生成 `ROUTER.md`（同步写入 `AGENTS.md`）与 `memory/` 长期记忆库 |
+`web/` 目录不依赖任何前端构建工具或外部 CDN。`web/bundle.go` 在运行时将 `web/js/00..06*.js` 按顺序包裹进单一严格模式闭包拼装为虚拟 `/app.js`，将 `web/css/00..06*.css` 按层叠顺序拼装为虚拟 `/app.css`。每份 `web/js/*.js` 必须独立通过 `node --check`。
 
----
-
-## 从源码构建与验证
-
-环境要求：**Go 1.25+**。
+### 校验命令
 
 ```bash
-# 编译当前平台二进制
-go build -ldflags "-s -w -X main.version=v0.2.52" -o bin/collie .
+# Go 全量单元测试
+go test ./... -count=1
 
-# 运行全部单元测试
-go test ./...
+# 并发 / 锁 / SQLite 改动在 Linux 上定向补跑 -race（低配云主机避免全量 -race）
+go test -race -run <TestName> ./internal/collie -count=1
 
-# 构建静态演示站（docs/demo/）并检查前端脚本语法
-sh scripts/demo.sh
+# Windows 交叉编译校验
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o /dev/null .
 
-# 交叉编译全平台发布包（darwin/linux/windows × amd64/arm64）到 dist/
-sh scripts/release.sh v0.2.52 --dry
+# Windows 桌面壳单元测试
+(cd desktop && go test ./... -count=1)
+
+# 前端冒烟测试与逐文件语法检查
+node scripts/check-web.mjs
+for f in web/js/*.js; do node --check "$f"; done
 ```
 
-## 代码结构
+在 Windows PowerShell 中检查前端脚本语法：
 
+```powershell
+node scripts/check-web.mjs
+Get-ChildItem web\js\*.js | ForEach-Object { node --check $_.FullName; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
 ```
-main.go                         入口与注入版本号
-internal/collie/
-  server.go / hub.go / node.go  HTTP/SSE 路由、设备配对、yamux 加密隧道与跨机转发
-  fleet.go                      多机节点注册与隧道聚合
-  super.go                      Super-Agent 核心状态机、事件循环与 `collie list` 全局视图
-  super_router.go               Collie 主脑生命周期、唤醒/重启、错误分类与退避重试
-  super_dispatch.go             四级派活路由、配额健康度校验、Worker 启动与汇报接收
-  super_notify.go / lark.go     Watchdog 巡检、独立会话监控与飞书交互卡片（含深链）推送
-  quotas.go                     多机多 Agent（Codex / Claude / Agy / API 网关）剩余用量采集与低额预警
-  search.go                     跨电脑历史对话正文毫秒级全文检索（GET /api/search）
-  files.go                      跨机文件安全读取、图片/PDF/CSV/Markdown 预览与大文件下载
-  external.go / external_send.go 外部桌面端/终端会话发现（Codex 无锁直发与打断、Claude 侧栏只读观察）与 ETag 增量轮询
-  desktop.go / projects.go      宿主机桌面端会话索引解析、项目双向同步与已读状态同步
-  chat.go / agy.go              多格式 JSONL 会话增量解析、提问卡片提取与推理过程分组
-  memory.go / dream.go          长期记忆管理、上下文交接（Handover）与夜间做梦（含休眠补梦与退避）
-  platform_unix.go / platform_windows.go / daemon.go / updates.go  跨平台进程管理、Apple Silicon 重签名与镜像自更新
-web/
-  index.html / app.css          响应式无构建控制台界面与浅色/深色设计系统
-  app.js                        主视图路由、项目管理、实时对话流与 ⌘K 命令面板
-  quota.js                      右上角多机模型剩余用量弹窗模块
-  artifacts.js                  跨机产物卡片提取、PDF/CSV/Office 预览与一键下载模块
-docs/
-  install.sh / install.ps1      macOS / Linux / Windows 一键安装与守护服务注册脚本
-  index.html / demo/            产品主页与纯浏览器离线交互演示
+
+### 仓库目录
+
+```text
+main.go / cmd/collie/     CLI 与 Hub/Node 守护进程入口
+internal/collie/          核心编排层：Hub/Node、yamux 隧道、原生结构化驱动（codex/agy）、
+                          SQLite 持久化、任务台账、配额采集、GitHub/Git 分支、记忆与 Dream、
+                          #/eval 统计、/_local/ 本地代理旁路、飞书单向通知
+web/                      零构建 Alpine Slate 控制台：index.html、bundle.go、
+                          web/js/00..06*.js、web/css/00..06*.css、quota.js、artifacts.js 等
+desktop/                  Windows WebView2 单文件桌面壳（collie-desk.exe）与托盘通知桥接
+docs/                     安装脚本（install.sh / install.ps1）、API 文档（GITHUB_API.md）、
+                          台账文档与上游同步记录（UPSTREAM_SYNC.md）
+scripts/                  前端冒烟（check-web.mjs）、Hub 预装（hub-preinstall.sh）、
+                          多平台发布（release.sh）与上游只读巡检（check-upstream.sh）
 ```
