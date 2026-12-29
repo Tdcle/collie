@@ -9001,11 +9001,24 @@ async function runComposerProjectCapsuleTests() {
     };
   };
 
-  // 0) Static HTML contract: capsule has no dropdown chevron, dialog has 3 independent tabs
+  // 0) Static HTML contract: capsule has no dropdown chevron, auto-dispatch pill is clean & precedes project capsule, dialog has 3 independent tabs
   const indexHTML = fs.readFileSync("web/index.html", "utf8");
   const projBtnMatch = indexHTML.match(/<button[^>]*id="composer-proj-btn"[^>]*>([\s\S]*?)<\/button>/);
   assert(projBtnMatch, "web/index.html must contain #composer-proj-btn");
   assert(!projBtnMatch[1].includes("cp-chev") && !projBtnMatch[1].includes("<svg"), "#composer-proj-btn must NOT contain a dropdown chevron SVG");
+  const autoPillMatch = indexHTML.match(/<button[^>]*id="t-auto-pill"[^>]*>([\s\S]*?)<\/button>/);
+  assert(autoPillMatch, "web/index.html must contain #t-auto-pill");
+  assert(autoPillMatch[1].includes("自动派活") && autoPillMatch[1].includes("<svg"), "#t-auto-pill must render icon and 自动派活");
+  assert(!autoPillMatch[1].includes("<small") && !autoPillMatch[1].includes("指定本次"), "#t-auto-pill must NOT include secondary 指定本次 copy");
+  const superComposerMatch = indexHTML.match(/<form[^>]*id="super-composer"[^>]*>([\s\S]*?)<\/form>/);
+  assert(superComposerMatch, "web/index.html must contain #super-composer");
+  const superCbar = superComposerMatch[1];
+  const idxAttach = superCbar.indexOf('class="icon-btn attach"');
+  const idxDispatch = superCbar.indexOf('id="super-dispatch-chips"');
+  const idxProj = superCbar.indexOf('id="composer-proj-wrap"');
+  const idxSend = superCbar.indexOf('id="super-send"');
+  assert(idxAttach >= 0 && idxDispatch > idxAttach && idxProj > idxDispatch && idxSend > idxProj,
+    "Composer .cbar order must be: attach -> #super-dispatch-chips -> #composer-proj-wrap -> #super-send");
   assert(indexHTML.includes('id="cp-tabs"') && indexHTML.includes('role="tablist"'), "Project picker dialog must have role=tablist #cp-tabs");
   for (const label of ["已登记项目", "本地项目", "GitHub 项目"]) {
     assert(indexHTML.includes(`<span>${label}</span>`), `Project picker dialog must have tab: ${label}`);
@@ -9339,11 +9352,15 @@ async function runComposerProjectCapsuleTests() {
   assert.equal(p0.github_repo, undefined);
 
   // Registered project payload (with one-off kind/model/effort + independent file_machine)
+  assert.equal(hSay.getEl("#t-auto-pill").hidden, false, "Default state must show #t-auto-pill");
   hSay.ctx.fixture.setComposerProject({ type: "project", project_id: "prj_win" });
   hSay.ctx.fixture.setOverrideOpen(true);
   hSay.ctx.fixture.setTarget({ machine: "mac-off", kind: "codex", model: "gpt-win", effort: "high" });
   await hSay.ctx.fixture.renderTarget();
   await new Promise((r) => setTimeout(r, 20));
+  assert.equal(hSay.getEl("#t-auto-pill").hidden, true, "Override mode must hide #t-auto-pill");
+  assert.equal(hSay.getEl("#cbar-label").hidden, false, "Override mode must show #cbar-label");
+  assert.equal(hSay.getEl("#t-reset").hidden, false, "Override mode must show #t-reset");
   assert.equal(hSay.getEl("#t-machine").hidden, true, "Locked project must hide editable #t-machine");
   assert.equal(hSay.ctx.fixture.getOverrideState().target.machine, "", "Locked project must clear override machine");
   assert(hSay.calls.some((c) => c.url.includes("/api/models?") && c.url.includes("machine=wlc")), "renderModelChips must query effective project machine 'wlc'");
@@ -9411,11 +9428,18 @@ async function runComposerProjectCapsuleTests() {
 
   // 5) 375px / 390px narrow-screen & Alpine Slate CSS contract assertions
   const convCSS = fs.readFileSync("web/css/01-conversation-composer.css", "utf8");
+  const quotaCSS = fs.readFileSync("web/css/04-brain-trajectory-quota.css", "utf8");
   assert(!convCSS.includes(".cp-chev"), "01-conversation-composer.css must remove .cp-chev dropdown chevron style");
+  assert(!convCSS.includes(".dispatch-auto-pill small") && !quotaCSS.includes(".dispatch-auto-pill small"),
+    "CSS must remove obsolete .dispatch-auto-pill small rules");
   assert(convCSS.includes(".cbar > .send, .cbar > .attach, .cbar > .composer-proj-wrap { flex: none; }"), "Attach/project/send must be flex:none");
   assert(convCSS.includes('.composer-proj-wrap[data-has-branch="1"] { max-width: 248px; }'), "Desktop capsule should allow compact branch display");
-  assert(convCSS.includes("#super-composer .dispatch-auto-pill small { display: none; }"), "Mobile must hide dispatch-auto-pill <small>");
-  assert(convCSS.includes("#super-composer .composer-proj-wrap { max-width: 96px; }") && convCSS.includes("max-width: 90px;"), "Mobile capsule width must be capped at 88-96px");
+  assert(convCSS.includes("#super-composer .cbar .chips:has(#t-auto-pill:not([hidden])) { -webkit-mask-image: none; mask-image: none; }"),
+    "Mobile default auto-dispatch pill must disable horizontal fade mask");
+  assert(convCSS.includes("#super-composer .composer-proj-wrap { max-width: 96px; }") && convCSS.includes("max-width: 90px;"), "Mobile override capsule width must be capped at 96px/90px");
+  assert(convCSS.includes("#super-composer .cbar:has(#t-auto-pill:not([hidden])) .composer-proj-wrap { max-width: 148px; }")
+    && convCSS.includes("#super-composer .cbar:has(#t-auto-pill:not([hidden])) .composer-proj-wrap { max-width: 132px; }"),
+    "Mobile default auto-dispatch state must allow wider project capsule (148px / 132px)");
   assert(convCSS.includes("text-overflow: ellipsis; white-space: nowrap;"), "Capsule label must single-line ellipsis");
   assert(convCSS.includes("min-width: 0; flex: 0 1 auto;") && convCSS.includes("overflow-x: auto;"), ".chips must remain min-width:0 and horizontally scrollable");
   const ghCSS = fs.readFileSync("web/css/06-project-github.css", "utf8");
