@@ -356,9 +356,95 @@ func validFileName(raw, p string) bool {
 	return !strings.Contains(name, ":") && len(filepath.VolumeName(p)) == 2
 }
 
+// Include the effective Collie data directory as well as the conventional
+// location, even when COLLIE_HOME points elsewhere.
+func secretRoots(home string) []string {
+	roots := []string{filepath.Join(collieDir(), "secrets")}
+	if home != "" {
+		if dir := filepath.Join(home, ".collie", "secrets"); dir != roots[0] {
+			roots = append(roots, dir)
+		}
+	}
+	return roots
+}
+
+// Resolve the longest existing prefix too, so a new path below a linked
+// secrets directory cannot bypass directory creation checks.
+func resolvedFilePath(path string) string {
+	for current := path; ; current = filepath.Dir(current) {
+		if real, err := filepath.EvalSymlinks(current); err == nil {
+			rel, err := filepath.Rel(current, path)
+			if err == nil {
+				return filepath.Join(real, rel)
+			}
+		}
+		if filepath.Dir(current) == current {
+			return path
+		}
+	}
+}
+
+func secretPath(home, p string) bool {
+	path, err := filepath.Abs(p)
+	if err != nil {
+		return true
+	}
+	var real string
+	for _, dir := range secretRoots(home) {
+		root, err := filepath.Abs(dir)
+		if err != nil {
+			return true
+		}
+		if rel, err := filepath.Rel(root, path); err == nil && filepath.IsLocal(rel) {
+			return true
+		}
+		if _, err := os.Lstat(root); os.IsNotExist(err) {
+			continue
+		}
+		if real == "" {
+			real = resolvedFilePath(path)
+		}
+		if rel, err := filepath.Rel(resolvedFilePath(root), real); err == nil && filepath.IsLocal(rel) {
+			return true
+		}
+	}
+	return false
+}
+
+// Compare the open file by identity as well, including hard links and
+// Windows short names.
+func secretFile(home string, info os.FileInfo) bool {
+	for _, dir := range secretRoots(home) {
+		if pat, err := os.Stat(filepath.Join(dir, patFile)); err == nil && os.SameFile(info, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+func openBoundFile(p string, roots []string, direct bool) (*os.File, error) {
+	home := ""
+	if len(roots) > 0 {
+		home = roots[0]
+	}
+	if secretPath(home, p) {
+		return nil, os.ErrPermission
+	}
+	f, err := openWorkspaceFile(p, roots, direct)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil || secretFile(home, info) || secretPath(home, p) {
+		f.Close()
+		return nil, os.ErrPermission
+	}
+	return f, nil
+}
+
 // os.Root keeps resolution relative to an open directory even if a
 // component is swapped between validation and open. Check the handle too.
-func openBoundFile(p string, roots []string, direct bool) (*os.File, error) {
+func openWorkspaceFile(p string, roots []string, direct bool) (*os.File, error) {
 	if direct {
 		fi, err := os.Stat(p)
 		if err != nil {

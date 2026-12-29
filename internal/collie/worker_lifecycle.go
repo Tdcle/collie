@@ -1,6 +1,7 @@
 package collie
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -205,6 +206,32 @@ func (sp *Super) discardWorkerTriggerTargetLocked(t *Trigger, target string) boo
 	}
 	sp.markTriggerDirtyLocked(t.ID)
 	return true
+}
+
+// Capture once, before discarding targets. Neither message bodies nor
+// non-follow-up wakes (briefs, timers, approvals, rework) belong in the notice.
+func (sp *Super) noteFailedFollowupsLocked(w *Worker) {
+	if !w.Ended || w.Stopped || sp.workerStoppingLocked(w) || w.LastError == "" || w.UndeliveredFollowups != "" {
+		return
+	}
+	var ids []string
+	for _, t := range sp.st.Triggers {
+		if isBatchableWorkerFollowup(t, w.Name) {
+			ids = append(ids, t.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	w.UndeliveredFollowups = fmt.Sprintf("\n未投递普通追问 %d 条（%s），未自动重发。", len(ids), strings.Join(ids, ", "))
+	sp.markWorkerDirtyLocked(w.Name)
+	// The ledger may already have projected its single wake before EOF.
+	for _, t := range sp.st.Triggers {
+		if t != nil && t.OutboxID == engineTerminalKey(w.AttemptID) && t.Status == "queued" {
+			t.Text += w.UndeliveredFollowups
+			sp.markTriggerDirtyLocked(t.ID)
+		}
+	}
 }
 
 func (sp *Super) clearUnreachableWorkerQueueLocked(name string) int {

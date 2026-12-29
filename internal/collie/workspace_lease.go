@@ -108,6 +108,36 @@ func findWorkspaceLeaseConflict(workers map[string]*Worker, machine, cwd string)
 	return nil
 }
 
+// Reserve only while a branch mutation is in flight. A node resolves its own
+// aliases and repo root, so gate new spawns on that machine until it replies.
+// Never hold spawnMu or mu across a Git process or a tunnel request.
+func (sp *Super) reserveBranchOperation(machine string) ([]string, func()) {
+	if !sp.spawnMu.TryLock() {
+		return nil, nil
+	}
+	defer sp.spawnMu.Unlock()
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.gitOperations[machine] {
+		return nil, nil
+	}
+	if sp.gitOperations == nil {
+		sp.gitOperations = make(map[string]bool)
+	}
+	sp.gitOperations[machine] = true
+	var active []string
+	for _, w := range sp.st.Workers {
+		if w != nil && w.Machine == machine && !w.Ended && !w.Stopped && !w.historicalPTY {
+			active = append(active, w.Cwd)
+		}
+	}
+	return active, func() {
+		sp.mu.Lock()
+		delete(sp.gitOperations, machine)
+		sp.mu.Unlock()
+	}
+}
+
 type worktreeCreateReq struct {
 	RepoDir      string `json:"repo_dir"`
 	WorktreePath string `json:"worktree_path,omitempty"`

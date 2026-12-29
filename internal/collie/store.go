@@ -97,6 +97,7 @@ type Worker struct {
 	Status     string     `json:"status"` // starting | working | idle | done | blocked | waiting | retrying | error | unknown | gone | failed
 	Note       string     `json:"note,omitempty"`
 	LastError  string     `json:"last_error,omitempty"`
+	UndeliveredFollowups string `json:"undelivered_followups,omitempty"`
 	RetryCount int        `json:"retry_count,omitempty"`
 	MachineOffline bool `json:"machine_offline,omitempty"`
 	FirstTurn  string     `json:"first_turn,omitempty"` // queued, delivered, or reported (until its pane settles)

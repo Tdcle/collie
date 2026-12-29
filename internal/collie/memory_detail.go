@@ -62,7 +62,7 @@ func (s *Server) serveMemoryDetail(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	if !fi.Mode().IsRegular() {
+	if !fi.Mode().IsRegular() || secretFile(s.home,fi) {
 		http.NotFound(w, r)
 		return
 	}

@@ -472,6 +472,12 @@ func (sp *Super) projectOutboxLocked() error {
 				return err
 			}
 			msg = p.routerMessage(a)
+			if w := sp.st.Workers[a.WorkerName]; w != nil && w.AttemptID == a.AttemptID {
+				// A restart can recover a terminal worker and its still-queued
+				// follow-ups before the first scheduler pass clears them.
+				sp.noteFailedFollowupsLocked(w)
+				msg += w.UndeliveredFollowups
+			}
 		case "request_opened":
 			req, err := sp.ledger.GetRequest(item.RequestID)
 			if err != nil {

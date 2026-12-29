@@ -74,7 +74,7 @@ type memFile struct {
 
 func readMemFile(path string, meta bool) *memFile {
 	fi, err := os.Stat(path)
-	if err != nil || !fi.Mode().IsRegular() {
+	if err != nil || !fi.Mode().IsRegular() || secretFile("",fi) || secretPath("",path) {
 		return nil
 	}
 	if meta {

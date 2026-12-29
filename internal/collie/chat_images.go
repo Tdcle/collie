@@ -77,7 +77,7 @@ func (s SendSpec) appendImages(blocks []map[string]any, inline bool) []map[strin
 			continue
 		}
 		info, err := root.Lstat(rel)
-		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > int64(min(left, maxPromptImageBytes)) {
+		if err != nil || !info.Mode().IsRegular() || secretFile("", info) || info.Size() <= 0 || info.Size() > int64(min(left, maxPromptImageBytes)) {
 			continue
 		}
 		cost := 6*len(path) + 64 // worst-case JSON escaping

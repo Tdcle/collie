@@ -231,6 +231,9 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 		sp.mu.Unlock()
 		return nil
 	}
+	if page.Done && !page.more && out.failSnap.found {
+		cur.Ended = true
+	}
 	sp.projectEnginePageOutcomeLocked(cur, out)
 	if page.more {
 		sp.wakeEngineLocked(w.Name)
@@ -499,12 +502,26 @@ func (sp *Super) applyRunProjectionLocked(w *Worker, actualModel, actualEffort s
 func (sp *Super) applyEngineFailureLocked(w *Worker, snap engineFailureSnap) {
 	previous := w.LastError
 	w.applyEngineFailure(snap)
+	hadNotice := w.UndeliveredFollowups != ""
+	sp.noteFailedFollowupsLocked(w)
+	if !hadNotice && w.UndeliveredFollowups != "" && previous == w.LastError {
+		// A failed turn may precede the terminal EOF by a page. Amend
+		// the existing entry without sending a second notification.
+		for i := len(sp.st.Entries) - 1; i >= 0; i-- {
+			e := sp.st.Entries[i]
+			if e.Ref == w.Name && e.Role == "event" && e.Text == w.Name+" 执行异常："+w.LastError {
+				e.Text += w.UndeliveredFollowups
+				sp.markEntryDirtyLocked(e.ID)
+				break
+			}
+		}
+	}
 	if w.LastError != "" && w.LastError != previous {
 		delete(sp.workerAskedAt, w.Name)
 		sp.st.recordWorkerStart(w, "failed", w.LastError)
 		sp.markKVDirtyLocked("worker_starts")
 		sp.markWorkerDirtyLocked(w.Name)
-		sp.addEntryLocked("event", w.Thread, w.Name+" 执行异常："+w.LastError, w.Name, "error")
+		sp.addEntryLocked("event", w.Thread, w.Name+" 执行异常："+w.LastError+w.UndeliveredFollowups, w.Name, "error")
 	}
 	if w.Ended {
 		sp.cancelWorkerRetryLocked(w.Name)
@@ -630,6 +647,7 @@ func (sp *Super) engineUnavailable(w Worker, page EngineEventPage, err error) er
 		sp.mu.Unlock()
 		return err
 	}
+	cur.Ended = true
 	sp.applyEngineFailureLocked(cur, failSnap)
 	cur.Ended, cur.Status, cur.Note = true, "gone", engineDiagnostic(err.Error())
 	sp.cancelWorkerRetryLocked(w.Name)

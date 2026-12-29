@@ -239,7 +239,7 @@ func normalizeRouterSkills(routerDir string) {
 func readSkillEntry(dir, slug, scope string, meta bool) *collieSkill {
 	mdPath := filepath.Join(dir, "SKILL.md")
 	fi, err := os.Stat(mdPath)
-	if err != nil || fi.IsDir() {
+	if err != nil || fi.IsDir() || secretFile("", fi) || secretPath("", mdPath) {
 		return nil
 	}
 	if meta {

@@ -253,6 +253,10 @@ func (lo *localOpenHandler) handleOpen(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "无法访问该路径"})
 		return
 	}
+	if secretPath(lo.cfg.Home, cleaned) || secretFile(lo.cfg.Home, info) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "无权限访问该文件或目录"})
+		return
+	}
 	if req.Action == "open" && !info.IsDir() && isBlockedLocalOpenExt(cleaned) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "可执行文件不支持直接打开，请使用「在文件夹中显示」"})
 		return

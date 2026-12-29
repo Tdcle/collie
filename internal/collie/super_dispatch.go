@@ -206,6 +206,8 @@ func (sp *Super) resolveAutoWorkerTarget(requestedKind string) (machineID, resol
 }
 
 func (sp *Super) Spawn(kind, cwd, task, thread, name, by, machine, model, effort string, extraArgs []string, subscribe bool, resume string, explicitMachine ...bool) (*Worker, <-chan error, error) {
+	sp.spawnMu.Lock()
+	defer sp.spawnMu.Unlock()
 	return sp.spawn(kind, cwd, task, thread, name, by, machine, model, effort, extraArgs, subscribe, resume, len(explicitMachine) > 0 && explicitMachine[0], spawnIdentity{RequestID: uuid4()})
 }
 
@@ -368,6 +370,10 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 	if previous != nil && !previous.Ended {
 		sp.mu.Unlock()
 		return nil, nil, fmt.Errorf("worker %s already exists", name)
+	}
+	if sp.gitOperations[m.ID] {
+		sp.mu.Unlock()
+		return nil, nil, fmt.Errorf("workspace_busy: Git branch operation in progress")
 	}
 	dir := expandIn(m.Home, cwd)
 	if m.Local && !isDir(dir) {

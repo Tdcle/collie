@@ -61,7 +61,7 @@ func scanTree(root string, allow, skip func(string) bool) ([]routerSyncItem, err
 		if e != nil {
 			return e
 		}
-		if !info.Mode().IsRegular() {
+		if !info.Mode().IsRegular() || secretFile("",info) {
 			return fmt.Errorf("unsupported sync file %s", rel)
 		}
 		if info.Size() > syncFileLimit {

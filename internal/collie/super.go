@@ -44,6 +44,7 @@ type Super struct {
 	quietProjectLoaded    bool
 	quietProjectTurns     map[string]int
 	spawnMu               sync.Mutex
+	gitOperations         map[string]bool // protected by mu, reserved under spawnMu
 	requestMu             sync.Mutex
 	instructions          instructionsGuard
 	messagesMu            sync.Mutex // serialize snapshot capture and publication

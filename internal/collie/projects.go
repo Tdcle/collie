@@ -23,17 +23,20 @@ import (
 // and a preferred default agent, grouping its sessions in the sidebar like a
 // native desktop IDE/agent app.
 type Project struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	Machine   string    `json:"machine"`            // "" = Hub, or node device ID
-	Cwd       string    `json:"cwd"`                // e.g. "~/maso/collie" or "D:\\Paper"
-	Roots     []string  `json:"roots,omitempty"`    // optional multi-root paths imported from host app
-	Kind      string    `json:"kind"`               // default agent kind: claude | codex | agy
-	Model     string    `json:"model,omitempty"`    // optional default model
-	Effort    string    `json:"effort,omitempty"`   // optional default effort
-	HostApp   string    `json:"host_app,omitempty"` // e.g. "Codex 桌面版" when synced from host
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	GitHubRepo   string    `json:"github_repo,omitempty"`
+	GitHubRepoID int64     `json:"github_repo_id,omitempty"`
+	GitHubRemote string    `json:"github_remote,omitempty"`
+	ID           string    `json:"id"`
+	Name         string    `json:"name"`
+	Machine      string    `json:"machine"`            // "" = Hub, or node device ID
+	Cwd          string    `json:"cwd"`                // e.g. "~/maso/collie" or "D:\\Paper"
+	Roots        []string  `json:"roots,omitempty"`    // optional multi-root paths imported from host app
+	Kind         string    `json:"kind"`               // default agent kind: claude | codex | agy
+	Model        string    `json:"model,omitempty"`    // optional default model
+	Effort       string    `json:"effort,omitempty"`   // optional default effort
+	HostApp      string    `json:"host_app,omitempty"` // e.g. "Codex 桌面版" when synced from host
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
 var projectStore = struct {
@@ -438,13 +441,14 @@ func (s *Server) loadProjectsLocked() {
 	}
 }
 
-func (s *Server) saveProjectsLocked() {
+func (s *Server) saveProjectsLocked() error {
 	if s.sup == nil || s.sup.db == nil {
-		return
+		return nil
 	}
 	b, _ := json.Marshal(projectStore.list)
 	if _, err := s.sup.db.Exec(`INSERT INTO kv(k,v) VALUES('projects',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, string(b)); err != nil {
 		log.Printf("save projects: %v", err)
+		return err
 	}
 	if projectStore.dismissed != nil {
 		db, _ := json.Marshal(projectStore.dismissed)
@@ -452,6 +456,7 @@ func (s *Server) saveProjectsLocked() {
 			log.Printf("save projects_dismissed: %v", err)
 		}
 	}
+	return nil
 }
 
 func (s *Server) projectsSnapshot() []*Project {
@@ -597,6 +602,7 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request) {
 		if p == nil || p.ID != id {
 			continue
 		}
+		oldMachine, oldCwd := p.Machine, p.Cwd
 		if body.Cwd != nil {
 			cwd := strings.TrimSpace(*body.Cwd)
 			if cwd == "" {
@@ -622,6 +628,9 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request) {
 				m = ""
 			}
 			p.Machine = m
+		}
+		if oldMachine != p.Machine || oldCwd != p.Cwd {
+			p.GitHubRepo, p.GitHubRepoID, p.GitHubRemote = "", 0, ""
 		}
 		if body.Kind != nil {
 			p.Kind = normSessionKind(*body.Kind)

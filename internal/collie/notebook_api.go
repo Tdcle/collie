@@ -602,6 +602,9 @@ func (sp *Super) notebookTasks() ([]notebookTask, error) {
 		if err != nil {
 			return nil, err
 		}
+		if secretFile("", info) || secretPath("", filepath.Join(dir, entry.Name())) {
+			continue
+		}
 		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
 		if os.IsNotExist(err) {
 			continue

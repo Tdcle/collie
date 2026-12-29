@@ -28,6 +28,7 @@ import (
 )
 
 type Server struct {
+	github githubState
 	// Optional quota source for isolated runtimes. Defaults to the Hub cache.
 	dispatchQuota func(string) (MachineQuota, bool)
 	// Optional model probe source for isolated runtimes. Defaults to local/remote /api/models.
@@ -130,6 +131,7 @@ func (s *Server) Routes() http.Handler {
 	s.superRoutes(mux)
 	api("GET /api/super/notebook", s.notebook)
 	s.hubRoutes(mux)
+	s.githubRoutes(mux)
 	return securityHeaders(cors(mux))
 }
 
@@ -183,6 +185,9 @@ func (s *Server) NodeRoutes() http.Handler {
 	mux.HandleFunc("POST /node/worktree/remove", s.handleNodeWorktreeRemove)
 	mux.HandleFunc("POST /node/worktree/reset", s.handleNodeWorktreeReset)
 	mux.HandleFunc("POST /node/git/anchor", s.handleNodeGitAnchor)
+	for _, op := range []string{"inspect", "switch", "create"} {
+		mux.HandleFunc("POST /node/git/"+op, s.nodeGit(op))
+	}
 	return mux
 }
 
@@ -693,6 +698,10 @@ func (s *Server) listDirs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dir := s.expand(raw)
+	if secretPath(s.home, dir) {
+		writeJSON(w, 403, map[string]string{"error": "forbidden"})
+		return
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		writeJSON(w, 400, map[string]any{"error": err.Error()})
@@ -704,7 +713,9 @@ func (s *Server) listDirs(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if e.IsDir() || (e.Type()&os.ModeSymlink != 0 && isDir(filepath.Join(dir, e.Name()))) {
-			out = append(out, e.Name())
+			if !secretPath(s.home, filepath.Join(dir, e.Name())) {
+				out = append(out, e.Name())
+			}
 		}
 		if len(out) >= 300 {
 			break
@@ -746,6 +757,10 @@ func (s *Server) makeDir(w http.ResponseWriter, r *http.Request) {
 		parentRaw = "~"
 	}
 	parent := s.expand(parentRaw)
+	if secretPath(s.home, filepath.Join(parent, name)) {
+		writeJSON(w, 403, map[string]string{"error": "forbidden"})
+		return
+	}
 	if !isDir(parent) {
 		writeJSON(w, 400, map[string]any{"error": "上级目录不存在：" + parent})
 		return
@@ -773,13 +788,20 @@ func (s *Server) serveReleaseMirror(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := filepath.Join(s.home, ".collie", "releases", asset)
-	if !isFile(p) {
+	f, err := openBoundFile(p, []string{s.home}, true)
+	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+asset+`"`)
-	http.ServeFile(w, r, p)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	http.ServeContent(w, r, asset, info.ModTime(), f)
 }
 
 func (s *Server) serveInstallPS1(w http.ResponseWriter, _ *http.Request) {
