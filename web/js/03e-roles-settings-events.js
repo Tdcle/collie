@@ -559,12 +559,16 @@
         <button type="submit" class="btn small set-save-btn" id="settings-save-btn">保存</button>
       </div>
     </form>
+      <section class="card set-sec gh-pat-sec" id="github-pat-sec">
+        ${githubPatCardInnerHTML()}
+      </section>
     </div>`;
   }
 
   $("#panel-body").addEventListener("submit", async (e) => {
-    e.preventDefault();
     const f = e.target;
+    if (f.id === "gh-pat-form" || f.id === "gh-branch-create-form" || f.id === "gh-bind-form") return;
+    e.preventDefault();
     try {
       if (f.id === "timer-form") {
         const r = buildTimerSpec(readScheduleFromContainer(f), { requireFuture: true });

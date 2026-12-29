@@ -175,32 +175,31 @@
 
   function cancelScheduledThreadDraw(el) {
     if (!el) return;
-    if (el._drawRAF && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(el._drawRAF);
-    }
-    el._drawRAF = 0;
-    el._drawQueued = false;
+    el._drawScheduler?.cancel();
     el._drawFn = null;
   }
   function scheduleThreadDraw(el, fn) {
     if (!el || typeof fn !== "function") return;
     el._drawFn = fn;
-    if (typeof requestAnimationFrame !== "function") {
-      const run = el._drawFn;
-      el._drawFn = null;
-      run();
-      return;
+    if (!el._drawScheduler) {
+      el._drawScheduler = createFrameScheduler(STREAM_FRAME_MS, () => {
+        const run = el._drawFn;
+        el._drawFn = null;
+        if (run) run();
+      });
     }
-    if (el._drawQueued) return;
-    el._drawQueued = true;
-    const id = requestAnimationFrame(() => {
-      el._drawRAF = 0;
-      el._drawQueued = false;
-      const run = el._drawFn;
-      el._drawFn = null;
-      if (run) run();
-    });
-    if (el._drawQueued) el._drawRAF = id;
+    el._drawScheduler.schedule();
+  }
+  function flushForegroundDirty() {
+    if (typeof superScheduler !== "undefined") superScheduler.flushOnVisible();
+    const xEl = $("#x-thread");
+    if (xEl?._drawScheduler) xEl._drawScheduler.flushOnVisible();
+    const th = $("#thread");
+    if (th?._drawScheduler) th._drawScheduler.flushOnVisible();
+    if (th?._liveDirty && typeof lastLive !== "undefined" && lastLive) {
+      th._liveDirty = false;
+      drawLive(lastLive);
+    }
   }
   function cancelScheduledThreadScroll(el) {
     if (!el) return;
@@ -247,7 +246,7 @@
     th._earlierGone = false;
     th._earlierFailed = false;
     th._loadingEarlier = false;
-    th._sig = ""; th._msgs = null; th._pending = null; th._streaming = null; th._blocks = null; th._older = null; showRaw = false;
+    th._sig = ""; th._msgs = null; th._pending = null; th._streaming = null; th._blocks = null; th._older = null; th._streamMeta = null; th._liveDirty = false; showRaw = false;
   }
   function markPendingChatReset(th) {
     if (!th) return;
@@ -270,8 +269,13 @@
     resetEarlier(th, (c) => paneURL(id, "earlier") + "?before=" + c, key);
     th._redraw = () => alive() && drawThread(threadMsgs(th));
     if (!keepExisting && !th._msgs) primeThread(th, key);
-    const showPane = (msgs) => { keepThread(key, msgs); drawThread(msgs); };
-    es.addEventListener("patch", (e) => alive() && showPane(applyPatch(th, JSON.parse(e.data))));
+    es.addEventListener("patch", (e) => {
+      if (!alive()) return;
+      const msgs = applyPatch(th, JSON.parse(e.data));
+      keepThread(key, msgs);
+      if (document.hidden) scheduleThreadDraw(th, () => alive() && drawThread(threadMsgs(th)));
+      else drawThread(msgs);
+    });
     es.addEventListener("messages", (e) => {
       if (!alive()) return;
       th._pendingReset = false;
@@ -757,6 +761,131 @@
     return out;
   }
 
+  function splitStreamingSegments(rawText) {
+    const src = String(rawText || "").replace(/\r\n?/g, "\n");
+    if (!src) return { frozen: [], tail: "" };
+    const lines = src.split("\n");
+    const frozen = [];
+    let buf = [];
+    let fenceChar = "";
+    let fenceLen = 0;
+    let inMath = false;
+    let inBracketMath = false;
+    let detailsDepth = 0;
+    const flushBuf = () => {
+      while (buf.length && !buf[buf.length - 1].trim()) buf.pop();
+      while (buf.length && !buf[0].trim()) buf.shift();
+      if (buf.length) {
+        frozen.push(buf.join("\n"));
+        buf = [];
+      }
+    };
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      const isLast = i === lines.length - 1;
+      if (fenceChar) {
+        buf.push(line);
+        const closeRe = new RegExp(`^ {0,3}${fenceChar}{${fenceLen},}\\s*$`);
+        if (closeRe.test(line)) {
+          fenceChar = "";
+          fenceLen = 0;
+          if (!isLast && !inMath && !inBracketMath && detailsDepth === 0) {
+            flushBuf();
+          }
+        }
+        continue;
+      }
+      const openFence = line.match(/^ {0,3}(`{3,}|~{3,})/);
+      if (openFence && !inMath && !inBracketMath) {
+        const ch = openFence[1][0];
+        const rest = line.slice(openFence[0].length);
+        if (ch !== "`" || !rest.includes("`")) {
+          if (buf.length && buf[buf.length - 1].trim() && detailsDepth === 0) {
+            flushBuf();
+          }
+          fenceChar = ch;
+          fenceLen = openFence[1].length;
+          buf.push(line);
+          continue;
+        }
+      }
+      if (!inBracketMath && /^\$\$/.test(trimmed)) {
+        if (/^\$\$.+\$\$$/.test(trimmed) && trimmed.length > 4) {
+          buf.push(line);
+        } else {
+          inMath = !inMath;
+          buf.push(line);
+          if (!inMath && !isLast && detailsDepth === 0) flushBuf();
+        }
+        continue;
+      }
+      if (!inMath && trimmed === "\\[") {
+        inBracketMath = true;
+        buf.push(line);
+        continue;
+      }
+      if (inBracketMath) {
+        buf.push(line);
+        if (trimmed === "\\]") {
+          inBracketMath = false;
+          if (!isLast && detailsDepth === 0) flushBuf();
+        }
+        continue;
+      }
+      const openDet = (line.match(/<details\b/gi) || []).length;
+      const closeDet = (line.match(/<\/details\s*>/gi) || []).length;
+      if (openDet || closeDet) {
+        detailsDepth = Math.max(0, detailsDepth + openDet - closeDet);
+        buf.push(line);
+        continue;
+      }
+      if (!inMath && !inBracketMath && detailsDepth === 0 && !trimmed) {
+        if (buf.length) flushBuf();
+        continue;
+      }
+      buf.push(line);
+    }
+    return { frozen, tail: buf.join("\n") };
+  }
+  function renderStreamingHTML(rawText) {
+    const { frozen, tail } = splitStreamingSegments(rawText);
+    const frozenHTML = frozen.map((seg, i) => `<div class="stream-seg" data-seg-idx="${i}">${mdRender(seg, false)}</div>`).join("");
+    return `<div class="stream-frozen">${frozenHTML}</div><div class="stream-tail">${tail ? mdRender(tail, true) : ""}</div>`;
+  }
+  function updateStreamingBubble(node, rawText, prevFrozenHint = null) {
+    if (!node) return null;
+    const { frozen, tail } = splitStreamingSegments(rawText);
+    let frozenEl = node.querySelector?.(".stream-frozen");
+    let tailEl = node.querySelector?.(".stream-tail");
+    if (!frozenEl || !tailEl) {
+      node.innerHTML = `<div class="stream-frozen"></div><div class="stream-tail"></div>`;
+      frozenEl = node.querySelector(".stream-frozen");
+      tailEl = node.querySelector(".stream-tail");
+      node._frozenTexts = [];
+      node._tailText = "";
+    }
+    const prevFrozen = Array.isArray(node._frozenTexts)
+      ? node._frozenTexts
+      : (Array.isArray(prevFrozenHint) && frozenEl.children.length === prevFrozenHint.length ? prevFrozenHint : []);
+    let prefix = 0;
+    while (prefix < prevFrozen.length && prefix < frozen.length && prevFrozen[prefix] === frozen[prefix]) prefix++;
+    while (frozenEl.children.length > prefix) frozenEl.lastElementChild.remove();
+    for (let i = prefix; i < frozen.length; i++) {
+      const segEl = document.createElement("div");
+      segEl.className = "stream-seg";
+      segEl.dataset.segIdx = String(i);
+      segEl.innerHTML = mdRender(frozen[i], false);
+      frozenEl.appendChild(segEl);
+    }
+    node._frozenTexts = frozen.slice();
+    if (node._tailText !== tail) {
+      node._tailText = tail;
+      tailEl.innerHTML = tail ? mdRender(tail, true) : "";
+    }
+    return frozen;
+  }
+
   function drawThread(msgs, el = $("#thread"), empty = "还没有对话。发一条消息开始吧。") {
     cancelScheduledThreadDraw(el);
     cancelScheduledThreadScroll(el);
@@ -764,13 +893,15 @@
     const was = !el._loadingEarlier && !el._restoringEarlier && (el._fresh || nearBottom(el) || !el.childElementCount);
     if (msgs.length) el._fresh = false;
     const open = new Set($$("details.tool[open], details.toolrun[open], details.turn-proc[open]", el).map((d) => d.dataset.i));
-    if (!msgs.length) { el.innerHTML = `<div class="thread-empty">${empty}</div>`; el._sig = ""; el._blocks = null; return; }
+    if (!msgs.length) { el.innerHTML = `<div class="thread-empty">${empty}</div>`; el._sig = ""; el._blocks = null; el._streamMeta = null; return; }
     const threadWorking = isThreadActivelyWorking(el);
     const convKey = el?._threadKey || el?._earlierIdentity || (el?.id === "x-thread" ? extCur : "") || "";
     const endedHistory = typeof convKey === "string" && convKey.startsWith("h:");
     const blocks = [];
     const anchorCounts = new Map();
     let html = "", i = 0;
+    let curTurnKey = "t0";
+    let lastStreamMeta = null;
     const cut = () => { if (html) { blocks.push(html); html = ""; } };
 
     const emitAsk = (m, idx) => {
@@ -832,6 +963,7 @@
       if (msgs[i].kind === "user") {
         const m = msgs[i];
         const ak = makeAnchorKey("u", m.text, anchorCounts);
+        curTurnKey = ak;
         const uKey = `t:${ak}`;
         html += `<div class="msg user${m.pending ? " pending" : ""}" data-anchor-key="${esc(ak)}">${userText(m.text, uKey)}</div>`;
         cut();
@@ -870,11 +1002,12 @@
 
       let procBuf = [];
       let procStart = segStart;
+      let procGroupOrd = 0;
+      let assistantOrd = 0;
       for (let k = segStart; k < segEnd; k++) {
         const mk = msgs[k];
         if (mk.kind === "ask") {
-          flushProcessGroup(procBuf, procStart, segWorking);
-          procBuf = [];
+          if (procBuf.length) { flushProcessGroup(procBuf, procStart, segWorking); procGroupOrd++; procBuf = []; }
           emitAsk(mk, k);
           continue;
         }
@@ -903,25 +1036,55 @@
           procBuf.push({ m: mk, idx: k });
           continue;
         }
-        flushProcessGroup(procBuf, procStart, segWorking);
-        procBuf = [];
-        const rendered = md(mk.text, mk.streaming);
-        const extraImgs = imagesIn(mk.text);
-        const extraArts = mk.streaming ? "" : artifactsIn(mk.text, rendered);
-        const ak = makeAnchorKey("a", mk.text, anchorCounts);
-        html += `<div class="msg assistant${mk.streaming ? " streaming" : ""}" data-anchor-key="${esc(ak)}">${rendered}${extraImgs}${extraArts}</div>`;
+        if (procBuf.length) { flushProcessGroup(procBuf, procStart, segWorking); procGroupOrd++; procBuf = []; }
+        const ak = `${curTurnKey}:p${procGroupOrd}:a${assistantOrd++}`;
+        if (mk.streaming) {
+          const splitRes = splitStreamingSegments(mk.text);
+          const frozenHTML = splitRes.frozen.map((seg, idx) => `<div class="stream-seg" data-seg-idx="${idx}">${mdRender(seg, false)}</div>`).join("");
+          const tailHTML = splitRes.tail ? mdRender(splitRes.tail, true) : "";
+          const streamHTML = `<div class="stream-frozen">${frozenHTML}</div><div class="stream-tail">${tailHTML}</div>`;
+          const extraImgs = imagesIn(mk.text);
+          lastStreamMeta = { index: blocks.length, ak, text: mk.text, frozen: splitRes.frozen };
+          html += `<div class="msg assistant streaming" data-anchor-key="${esc(ak)}">${streamHTML}${extraImgs}</div>`;
+        } else {
+          const rendered = md(mk.text, false);
+          const extraImgs = imagesIn(mk.text);
+          const extraArts = artifactsIn(mk.text, rendered);
+          html += `<div class="msg assistant" data-anchor-key="${esc(ak)}">${rendered}${extraImgs}${extraArts}</div>`;
+        }
         cut();
       }
-      flushProcessGroup(procBuf, procStart, segWorking);
+      if (procBuf.length) { flushProcessGroup(procBuf, procStart, segWorking); procGroupOrd++; }
       i = segEnd;
     }
-    if (el._loadingEarlier) blocks.unshift(`<div class="earlier-row">加载中…</div>`);
+    if (el._loadingEarlier) {
+      blocks.unshift(`<div class="earlier-row">加载中…</div>`);
+      if (lastStreamMeta) lastStreamMeta.index += 1;
+    }
     const old = el._blocks;
-    if (old && blocks.length === old.length && blocks.every((b, i) => b === old[i])) return;
+    if (old && blocks.length === old.length && blocks.every((b, idx) => b === old[idx])) return;
     const sc = scroller(el);
     // Batched read phase BEFORE DOM write when scrolled up reading history.
     const preAnchor = (!was && !el._loadingEarlier && !el._restoringEarlier) ? captureThreadAnchor(el, sc) : null;
-    if (old && el.children.length === old.length && el.lastElementChild === el._last && typeof Node !== "undefined" && el instanceof Node) {
+    const canTailPatch = Boolean(
+      lastStreamMeta
+      && el._streamMeta
+      && old
+      && blocks.length === old.length
+      && lastStreamMeta.index === blocks.length - 1
+      && el._streamMeta.index === lastStreamMeta.index
+      && el._streamMeta.ak === lastStreamMeta.ak
+      && el.children.length === blocks.length
+      && el.lastElementChild?.classList?.contains("streaming")
+      && el.lastElementChild?.dataset?.anchorKey === lastStreamMeta.ak
+      && old.slice(0, -1).every((b, idx) => b === blocks[idx])
+    );
+    if (canTailPatch) {
+      updateStreamingBubble(el.lastElementChild, lastStreamMeta.text, el._streamMeta.frozen);
+      el._blocks[lastStreamMeta.index] = blocks[lastStreamMeta.index];
+      el._streamMeta = lastStreamMeta;
+      el._last = el.lastElementChild;
+    } else if (old && el.children.length === old.length && el.lastElementChild === el._last && typeof Node !== "undefined" && el instanceof Node) {
       const pool = new Map();
       for (let k = 0; k < old.length; k++) {
         if (!pool.has(old[k])) pool.set(old[k], []);
@@ -936,10 +1099,13 @@
         } else if (cur) cur.insertAdjacentHTML("beforebegin", b);
         else el.insertAdjacentHTML("beforeend", b);
       });
+      el._blocks = blocks; el._last = el.lastElementChild;
+      el._streamMeta = lastStreamMeta;
     } else {
       el.innerHTML = blocks.join("");
+      el._blocks = blocks; el._last = el.lastElementChild;
+      el._streamMeta = lastStreamMeta;
     }
-    el._blocks = blocks; el._last = el.lastElementChild;
     if (was) {
       stick(el, true);
     } else {
@@ -988,17 +1154,32 @@
     el.hidden = !el.textContent;
   }
   function drawLive(l) {
-    showWorkerContext(l);
     const prevLiveSt = lastLive?.status;
     const prevStream = (lastLive?.stream_phase || "") + "|" + (lastLive?.streaming || "");
     lastLive = l;
     const th = $("#thread");
     const nextText = l.status === "working" && l.streaming ? l.streaming : "";
-    const nextPhase = l.stream_phase || "final_answer";
+    const nextPhase = l.stream_phase || "";
     const nextStream = nextText ? (nextPhase + "|" + nextText) : "";
     if (th) {
       th._streaming = nextText ? { text: nextText, phase: nextPhase } : null;
     }
+    if (document.hidden) {
+      if (th) {
+        th._liveDirty = true;
+        scheduleThreadDraw(th, () => {
+          if (th._liveDirty && lastLive) {
+            th._liveDirty = false;
+            drawLive(lastLive);
+          } else if (th._redraw) {
+            th._redraw();
+          }
+        });
+      }
+      return;
+    }
+    if (th) th._liveDirty = false;
+    showWorkerContext(l);
     const needRedraw = prevLiveSt !== l.status || prevStream !== nextStream;
     if (prevLiveSt !== l.status) { syncComposerBtn($("#composer")); syncSplitComposerUI?.(); }
     $("#thread").classList.toggle("asking", l.status === "blocked" && !!l.approval);

@@ -850,22 +850,28 @@
   let superPrimed = false;
   let seenSuperIds = new Set();
   const openSuperProcs = new Set();
-  let superRenderRAF = 0;
-  let superRenderQueued = false;
   let superRenderPendingOpts = null;
+  const superScheduler = createFrameScheduler(STREAM_FRAME_MS, () => {
+    const o = superRenderPendingOpts;
+    superRenderPendingOpts = null;
+    flushSnapshot(o);
+  });
 
   function cancelScheduledSuperRender() {
-    if (superRenderRAF && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(superRenderRAF);
-    }
-    superRenderRAF = 0;
-    superRenderQueued = false;
     superRenderPendingOpts = null;
+    superScheduler.cancel();
   }
 
   let renderedRoles = "";
   function flushSnapshot(opts) {
-    if (sideVersion !== sidebarVersion()) renderSide();
+    if (sideDirty || sideVersion !== sidebarVersion()) {
+      sideDirty = false;
+      renderSide();
+    }
+    if (headDirty) {
+      headDirty = false;
+      if (typeof isPaneActive === "function" ? isPaneActive() : view === "pane") renderHead();
+    }
     if (view === "collie") renderSuper(opts);
     const roles = JSON.stringify(sup.roles);
     if (roles !== renderedRoles) {
@@ -884,22 +890,7 @@
         preservePos: !!(superRenderPendingOpts?.preservePos || opts.preservePos),
       };
     }
-    if (typeof requestAnimationFrame !== "function") {
-      const o = superRenderPendingOpts;
-      superRenderPendingOpts = null;
-      flushSnapshot(o);
-      return;
-    }
-    if (superRenderQueued) return;
-    superRenderQueued = true;
-    const id = requestAnimationFrame(() => {
-      superRenderRAF = 0;
-      superRenderQueued = false;
-      const o = superRenderPendingOpts;
-      superRenderPendingOpts = null;
-      flushSnapshot(o);
-    });
-    if (superRenderQueued) superRenderRAF = id;
+    superScheduler.schedule();
   }
 
   function workerTip(w, st = workerStatus(w)) {
@@ -1030,7 +1021,10 @@
   }
 
   function renderSuper(force) {
-    if (superRenderQueued && sideVersion !== sidebarVersion()) renderSide();
+    if (sideDirty || (superScheduler.isDirty() && sideVersion !== sidebarVersion())) {
+      sideDirty = false;
+      renderSide();
+    }
     const queuedOpts = superRenderPendingOpts;
     cancelScheduledSuperRender();
     const rawOpts = typeof force === "object" && force
@@ -2303,7 +2297,7 @@
     setConfirmBusy(false, confirmOkBtn?.dataset?.okText || "确认");
     if (confirmDlg?.open) confirmDlg.close();
   }
-  function openConfirmDialog({ title, message, sub = "", okText = "确认", cancelText = "取消", onConfirm }) {
+  function openConfirmDialog({ title, message, sub = "", okText = "确认", cancelText = "取消", danger = false, onConfirm }) {
     if (!confirmDlg || typeof onConfirm !== "function") return false;
     if (confirmTitleEl) confirmTitleEl.textContent = title || "确认操作";
     if (confirmMsgEl) confirmMsgEl.textContent = message || "";
@@ -2314,6 +2308,7 @@
     if (confirmOkBtn) {
       confirmOkBtn.textContent = okText;
       confirmOkBtn.dataset.okText = okText;
+      confirmOkBtn.classList?.toggle("danger", Boolean(danger));
     }
     if (confirmCancelBtn) confirmCancelBtn.textContent = cancelText;
     setConfirmBusy(false, okText);

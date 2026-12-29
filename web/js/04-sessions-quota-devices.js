@@ -534,6 +534,7 @@
               </span>
               ${collapsedDot}
               <span class="proj-acts">
+                <button type="button" class="proj-act proj-repo-btn" data-proj-repo="${esc(p.id)}" title="仓库（分支与 PR/Issue）" aria-label="打开 ${esc(p.name)} 仓库">${BRANCH_ICO}</button>
                 <button type="button" class="proj-act" data-pmenu="${esc(p.id)}" title="项目管理">${MORE_ICO}</button>
               </span>
             </div>
@@ -629,7 +630,7 @@
     box.hidden = false;
     stick($("#x-thread"), was);
   }
-  function renderExtHead(gone) {
+  function renderExtHead(gone, opts = {}) {
     extWorking(gone);
     if (extCur?.startsWith("h:")) return renderHistHead(extCur.slice(2));
     const e = ext.find((x) => x.id === extCur);
@@ -692,7 +693,7 @@
     syncComposerBtn($("#x-composer"));
     renderExtChips(e.kind, e.machine, e.run, canChat && !e.hub, "x:" + e.id);
     syncSplitComposerUI?.();
-    if ($("#x-thread")?._redraw) $("#x-thread")._redraw();
+    if (!opts?.skipRedraw && $("#x-thread")?._redraw) $("#x-thread")._redraw();
   }
   bindComposer($("#x-composer"), $("#x-input"), async (text) => {
     if (!text.trim()) return;
@@ -737,13 +738,36 @@
     return e?.hub ? tagged(e.machine || "", e.hub) : e?.machine || "";
   });
   let extStreamGen = 0;
+  let extStreamLastAt = 0;
+  let extStreamRecoverAt = 0;
+  let extStreamWatchdog = 0;
+  let extStreamReconnect = null;
+  let extHeadDirty = false;
+  let extSideDirty = false;
   function closeExt() {
     extStreamGen++;
+    if (extStreamWatchdog) { clearInterval(extStreamWatchdog); extStreamWatchdog = 0; }
+    extStreamReconnect = null;
+    extStreamLastAt = 0;
+    extHeadDirty = false;
+    extSideDirty = false;
     extStream?.close();
     extStream = null;
     const el = $("#x-thread");
     cancelScheduledThreadDraw(el);
     cancelScheduledThreadScroll(el);
+  }
+  function recoverExtStream(reason, { force = false } = {}) {
+    if (!extCur || extCur.startsWith("h:") || !isExtActive() || isLoginVisible() || typeof extStreamReconnect !== "function") return false;
+    const now = Date.now();
+    const quietMs = extStreamLastAt > 0 ? (now - extStreamLastAt) : 0;
+    const notOpen = !extStream || extStream.readyState !== esOpenState();
+    if (!force && !notOpen && quietMs < SSE_FOCUS_STALE_MS) return false;
+    if (!force && now - extStreamRecoverAt < SSE_RECOVER_THROTTLE_MS) return false;
+    if (now - extStreamRecoverAt < SSE_BURST_COALESCE_MS) return false;
+    extStreamRecoverAt = now;
+    extStreamReconnect();
+    return true;
   }
   async function openExt(id) {
     closeExt();
@@ -769,14 +793,38 @@
     if (gen !== extStreamGen || !isExtActive() || extCur !== id) return;
     renderExtHead();
     // The stream drops when the hub restarts or the computer reconnects:
-    // try again in a moment, keeping what is on screen.
+    // try again in a moment, keeping what is on screen (never resetting to SKELETON).
     let tries = 0;
+    const show = (msgs) => { keepThread(key, msgs); if (gen === extStreamGen && isExtActive() && extCur === id) { drawThread(msgs, el, "这个会话还没有消息。"); extWorking(); } };
+    const flushExtFrame = () => {
+      if (gen !== extStreamGen || !isExtActive() || extCur !== id) return;
+      if (extSideDirty) { extSideDirty = false; renderExt(); }
+      if (extHeadDirty) { extHeadDirty = false; renderExtHead(false, { skipRedraw: true }); }
+      show(threadMsgs(el));
+    };
+    el._redraw = () => { if (gen === extStreamGen && isExtActive() && extCur === id) show(threadMsgs(el)); };
     const connect = () => {
       if (gen !== extStreamGen || !isExtActive() || extCur !== id) return;
+      if (extStream) {
+        const prev = extStream;
+        extStream = null;
+        try { prev.close(); } catch {}
+      }
       const es = extStream = openES(`/api/external/${encodeURIComponent(id)}/chat`);
+      extStreamLastAt = Date.now();
       const mine = () => gen === extStreamGen && es === extStream && isExtActive() && extCur === id;
+      const touchExt = () => {
+        if (!mine()) return false;
+        extStreamLastAt = Date.now();
+        return true;
+      };
+      es.onopen = () => {
+        if (!touchExt()) return;
+        tries = 0;
+      };
+      es.addEventListener("ping", () => { touchExt(); });
       es.addEventListener("reset", (ev) => {
-        if (!mine()) return;
+        if (!touchExt()) return;
         if (ev.data && JSON.parse(ev.data)?.truncated && !es._gapShown) {
           es._gapShown = true;
           toast("部分消息缺失，请重新加载会话。", "attn");
@@ -785,22 +833,27 @@
         el._streaming = null;
       });
       es.addEventListener("meta", (ev) => {
-        if (!mine()) return;
+        if (!touchExt()) return;
         tries = 0; extSoonN = 0;
         if (!ext.some((e) => e.id === id)) loadExternal();
-        if (!JSON.parse(ev.data).structured) el.innerHTML = `<div class="thread-empty">还没有找到这个会话的记录。</div>`;
+        if (!JSON.parse(ev.data).structured && !el.querySelector(".msg")) {
+          el.innerHTML = `<div class="thread-empty">还没有找到这个会话的记录。</div>`;
+        }
       });
-      const show = (msgs) => { keepThread(key, msgs); if (mine()) { drawThread(msgs, el, "这个会话还没有消息。"); extWorking(); } };
-      el._redraw = () => { if (mine()) show(threadMsgs(el)); };
-      es.addEventListener("patch", (ev) => mine() && show(applyPatch(el, JSON.parse(ev.data))));
+      es.addEventListener("patch", (ev) => {
+        if (!touchExt()) return;
+        const msgs = applyPatch(el, JSON.parse(ev.data));
+        keepThread(key, msgs);
+        scheduleThreadDraw(el, flushExtFrame);
+      });
       es.addEventListener("streaming", (ev) => {
-        if (!mine()) return;
+        if (!touchExt()) return;
         const d = JSON.parse(ev.data);
-        el._streaming = d && d.text ? { text: d.text, phase: d.phase || "final_answer" } : null;
-        scheduleThreadDraw(el, () => { if (mine() && el._redraw) el._redraw(); });
+        el._streaming = d && d.text ? { text: d.text, phase: d.phase || "" } : null;
+        scheduleThreadDraw(el, flushExtFrame);
       });
       es.addEventListener("status", (ev) => {
-        if (!mine()) return;
+        if (!touchExt()) return;
         const st = JSON.parse(ev.data);
         if (!st.live || st.status !== "working") el._streaming = null;
         const cur = ext.find((x) => x.id === id);
@@ -818,34 +871,49 @@
             cur.started_at = 0;
             cur.tail = "";
           }
-          renderExt();
-          renderExtHead();
-          scheduleThreadDraw(el, () => { if (mine() && el._redraw) el._redraw(); });
+          if (document.hidden) {
+            extSideDirty = true;
+            extHeadDirty = true;
+          } else {
+            renderExt();
+            renderExtHead(false, { skipRedraw: true });
+          }
+          scheduleThreadDraw(el, flushExtFrame);
         }
       });
       es.addEventListener("messages", (ev) => {
-        if (!mine()) return;
+        if (!touchExt()) return;
         el._pendingReset = false;
         el._msgs = null;
         el._older = null;
         show(JSON.parse(ev.data));
       }); // an older computer
-      es.addEventListener("gone", () => { if (!mine()) return; closeExt(); renderExtHead(true); });
+      es.addEventListener("gone", () => { if (!touchExt()) return; closeExt(); renderExtHead(true); });
       es.onerror = () => {
         if (es.readyState !== EventSource.CLOSED || !mine()) return;
+        if (document.hidden) return;
         const curE = ext.find((x) => x.id === id);
         if (curE && !extOnline(curE)) {
           if (!el.querySelector(".msg")) {
             el.innerHTML = `<div class="thread-empty">${esc(machineName(curE.machine))} 当前离线，电脑重新连接后即可加载对话内容并继续发消息。</div>`;
           }
-          setTimeout(() => { if (extStream === es && mine()) connect(); }, 5000);
+          setTimeout(() => { if (extStream === es && mine() && !document.hidden) connect(); }, 5000);
           return;
         }
         if (++tries > 20) { renderExtHead(true); return; }
         if (!el.querySelector(".msg")) el.innerHTML = `<div class="thread-empty">连不上那台电脑，正在重试…</div>`;
-        setTimeout(() => { if (extStream === es && mine()) connect(); }, Math.min(1000 * tries, 5000));
+        setTimeout(() => { if (extStream === es && mine() && !document.hidden) connect(); }, Math.min(1000 * tries, 5000));
       };
     };
+    extStreamReconnect = () => {
+      if (gen === extStreamGen && isExtActive() && extCur === id) connect();
+    };
+    extStreamWatchdog = setInterval(() => {
+      if (document.hidden || gen !== extStreamGen || !isExtActive() || extCur !== id || isLoginVisible()) return;
+      const dead = !extStream || extStream.readyState === esClosedState();
+      const zombie = extStreamLastAt > 0 && (Date.now() - extStreamLastAt) > SSE_ZOMBIE_MS;
+      if (dead || zombie) recoverExtStream("watchdog", { force: true });
+    }, 15000);
     connect();
   }
 

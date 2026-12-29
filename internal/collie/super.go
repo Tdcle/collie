@@ -27,6 +27,8 @@ import (
 type Super struct {
 	slots                 engineSlots
 	engineWake            chan struct{}
+	engineViewers         map[string]int // foreground chat SSE subscriptions per handle, protected by mu
+	routerPollMu          sync.Mutex
 	s                     *Server
 	db                    *sql.DB
 	roDB                  *sql.DB
@@ -73,20 +75,20 @@ type Super struct {
 	deletedTimers []string
 	subs          map[chan struct{}]bool
 
-	routerLaunching     bool
-	routerActiveMachine string             // machine ID hosting the active Router ("", "hub", or node ID)
-	routerEngine        *routerEngineState // active structured EngineDriver session for the Router
-	routerBusy          routerBusyClock    // observed turns and handovers, for result latency only
-	routerEngineSeq     uint64             // monotonic op/epoch sequence for routerEngine
-	rereadTrig          *Trigger // the pending "re-read ROUTER.md", if any
-	routerLaunchAt       time.Time
-	routerLaunchFailures int
-	routerLaunchBackoff  []time.Duration // optional test override for launch backoff (3s/10s/30s)
-	routerWake            chan struct{}    // wakes Run loop immediately when Router finishes a turn with queued triggers
-	routerLowPrioDebounce time.Duration    // optional test override for idle low-priority coalesce window (default 2s; <0 disables)
-	routerCoalesceUntil   time.Time        // active low-priority coalesce deadline while router is idle
-	routerCoalesceTimer   *time.Timer      // one-shot timer firing at routerCoalesceUntil
-	routerCoalesceGen     uint64           // monotonic token guarding scheduled coalesce timers
+	routerLaunching       bool
+	routerActiveMachine   string             // machine ID hosting the active Router ("", "hub", or node ID)
+	routerEngine          *routerEngineState // active structured EngineDriver session for the Router
+	routerBusy            routerBusyClock    // observed turns and handovers, for result latency only
+	routerEngineSeq       uint64             // monotonic op/epoch sequence for routerEngine
+	rereadTrig            *Trigger           // the pending "re-read ROUTER.md", if any
+	routerLaunchAt        time.Time
+	routerLaunchFailures  int
+	routerLaunchBackoff   []time.Duration // optional test override for launch backoff (3s/10s/30s)
+	routerWake            chan struct{}   // wakes Run loop immediately when Router finishes a turn with queued triggers
+	routerLowPrioDebounce time.Duration   // optional test override for idle low-priority coalesce window (default 2s; <0 disables)
+	routerCoalesceUntil   time.Time       // active low-priority coalesce deadline while router is idle
+	routerCoalesceTimer   *time.Timer     // one-shot timer firing at routerCoalesceUntil
+	routerCoalesceGen     uint64          // monotonic token guarding scheduled coalesce timers
 	routerFresh           bool
 	routerAskedAt         time.Time       // last delivery to the router not yet followed by a reply or check
 	routerAskedChat       bool            // true when the active router turn includes a human chat message
@@ -98,45 +100,45 @@ type Super struct {
 	routerRetryNextAt     time.Time       // scheduled fire time of the active router retry timer
 	routerRetryWaits      []time.Duration // optional test override for router API retry waits
 	routerQuickRetryWaits []time.Duration // optional test override for router quick-retry waits
-	routerUsage         ctxUsage
-	routerTurns         int  // delivered turns in the current Router session
-	routerTurnKnown     bool // true when routerTurns is exact (fresh or restored with Turns > 0)
+	routerUsage           ctxUsage
+	routerTurns           int  // delivered turns in the current Router session
+	routerTurnKnown       bool // true when routerTurns is exact (fresh or restored with Turns > 0)
 	// The model and effort the running router was launched with (unknown after a hub restart).
-	routerRun     *[2]string
-	routerStep          string               // live semantic step while Router is working ("正在查看设备列表…")
+	routerRun           *[2]string
+	routerStep          string // live semantic step while Router is working ("正在查看设备列表…")
 	routerStepAt        time.Time
-	routerPlan          []PlanStep           // live structured plan steps for the active Router turn
-	routerTurnStartedAt int64                // unix ms when the active Router turn started
-	routerDelivering []*Trigger // visible during the Router prompt RPC
-	lastRouter    []*Trigger           // triggers delivered in the latest Router batch (re-queued if Router exits before replying)
-	handover      *handover            // reserved native handover turn
-	dream         *dreamRun            // set while Collie sleeps and a dream session tidies its memory
-	dreamFailSlot time.Time            // scheduled dream slot of the latest failed nightly attempt
-	dreamFailAt   time.Time            // when the latest dream attempt failed
-	dreamFailures int                  // consecutive failures for dreamFailSlot
-	nowFn         func() time.Time     // optional test clock override
-	transcripts   map[string]*transcript
-	noAgent                 map[string]time.Time       // worker → since when its pane has had no agent in it
-	workerAskedAt           map[string]time.Time       // worker → when its latest prompt was delivered
-	workerGenSeq            uint64                     // monotonic worker generation counter
-	workerStops             map[string]*workerStopAttempt // worker → in-flight Stop awaiting close confirmation
-	nextRetainedCheck       time.Time // throttle Git and node calls for previously retained worktrees
-	workerRetryWaits        []time.Duration            // optional test override for worker API error retry backoff
-	workerRetryGen          map[string]uint64          // worker → monotonic retry generation token
-	workerRetryTimers       map[string]*time.Timer     // worker → active backoff retry timer
-	gc                      workerGCState              // managed-worker lossless hibernation GC state
-	notifyBuf     []notice
-	notifyAt      time.Time
-	seenAt        time.Time // when a page of Collie was last open in front of you
-	seenURL       string    // where that page was, for the link in a notification
-	paneWatch     map[string]string
-	panePrimed    map[string]bool
-	extWatch      map[string]extWatchSnap
-	extPrimed     map[string]bool
-	extSentAt        map[string]time.Time
-	seededSkillNodes map[string]bool
-	sessionScanAt    time.Time
-	quotaAlertAt     time.Time
+	routerPlan          []PlanStep       // live structured plan steps for the active Router turn
+	routerTurnStartedAt int64            // unix ms when the active Router turn started
+	routerDelivering    []*Trigger       // visible during the Router prompt RPC
+	lastRouter          []*Trigger       // triggers delivered in the latest Router batch (re-queued if Router exits before replying)
+	handover            *handover        // reserved native handover turn
+	dream               *dreamRun        // set while Collie sleeps and a dream session tidies its memory
+	dreamFailSlot       time.Time        // scheduled dream slot of the latest failed nightly attempt
+	dreamFailAt         time.Time        // when the latest dream attempt failed
+	dreamFailures       int              // consecutive failures for dreamFailSlot
+	nowFn               func() time.Time // optional test clock override
+	transcripts         map[string]*transcript
+	noAgent             map[string]time.Time          // worker → since when its pane has had no agent in it
+	workerAskedAt       map[string]time.Time          // worker → when its latest prompt was delivered
+	workerGenSeq        uint64                        // monotonic worker generation counter
+	workerStops         map[string]*workerStopAttempt // worker → in-flight Stop awaiting close confirmation
+	nextRetainedCheck   time.Time                     // throttle Git and node calls for previously retained worktrees
+	workerRetryWaits    []time.Duration               // optional test override for worker API error retry backoff
+	workerRetryGen      map[string]uint64             // worker → monotonic retry generation token
+	workerRetryTimers   map[string]*time.Timer        // worker → active backoff retry timer
+	gc                  workerGCState                 // managed-worker lossless hibernation GC state
+	notifyBuf           []notice
+	notifyAt            time.Time
+	seenAt              time.Time // when a page of Collie was last open in front of you
+	seenURL             string    // where that page was, for the link in a notification
+	paneWatch           map[string]string
+	panePrimed          map[string]bool
+	extWatch            map[string]extWatchSnap
+	extPrimed           map[string]bool
+	extSentAt           map[string]time.Time
+	seededSkillNodes    map[string]bool
+	sessionScanAt       time.Time
+	quotaAlertAt        time.Time
 }
 
 type extWatchSnap struct {
@@ -518,7 +520,7 @@ func (sp *Super) recordSidebarDispatch(id, text, thread string) {
 		}
 	}
 	sp.mu.Lock()
-	sp.addEntryLocked("event", firstNonEmpty(thread,mainThread), fmt.Sprintf("续派至 %s%s：%s", targetDisp, meta, clip(oneLine(text), 120)), refKey, "spawn")
+	sp.addEntryLocked("event", firstNonEmpty(thread, mainThread), fmt.Sprintf("续派至 %s%s：%s", targetDisp, meta, clip(oneLine(text), 120)), refKey, "spawn")
 	sp.mu.Unlock()
 }
 
@@ -863,6 +865,8 @@ func (sp *Super) Run(ctx context.Context) {
 	}()
 	drained := make(chan struct{})
 	go func() { defer close(drained); sp.runEnginePolls(ctx, wake) }()
+	routerDrained := make(chan struct{})
+	go func() { defer close(routerDrained); sp.runRouterPolls(ctx) }()
 	// Capture only restart tasks that were already persisted when this Hub
 	// entered its initialized run state. Tasks registered later belong to the
 	// next Hub restart.
@@ -882,6 +886,7 @@ func (sp *Super) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			<-drained
+			<-routerDrained
 			sp.flush()
 			return
 		case <-save.C:
@@ -1136,7 +1141,12 @@ func (sp *Super) tick(parent context.Context) {
 	sp.expireOfflineQueue(time.Now())
 	sp.reconcileWorkerConnections()
 	sp.pollEngines(parent)
-	sp.pollRouterEngine(parent)
+	sp.mu.Lock()
+	fastRouter := sp.engineWake != nil && sp.routerWorkingLocked()
+	sp.mu.Unlock()
+	if !fastRouter {
+		sp.pollRouterEngine(parent)
+	}
 	sp.sweepEndedWorktrees()
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
@@ -1809,9 +1819,13 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 			}
 			routerSessionToSave = &sCopy
 		}
-		sp.routerStep = ""
-		sp.routerPlan = nil
-		sp.routerTurnStartedAt = time.Now().UnixMilli()
+		// Native send initialized the turn before the receipt was flushed.
+		// A fast poll may already have published the first tool or plan.
+		if sp.routerEngine == nil {
+			sp.routerStep = ""
+			sp.routerPlan = nil
+			sp.routerTurnStartedAt = time.Now().UnixMilli()
+		}
 		sp.cancelRouterRetryLocked()
 		if sp.routerAskedAt.IsZero() {
 			sp.routerAskedAt = time.Now()

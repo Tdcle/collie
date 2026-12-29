@@ -539,10 +539,118 @@ type codexStreamBuf struct {
 	doneAt  time.Time
 }
 
+type codexStreamWatcher struct {
+	gen    uint64
+	conn   *codexRPC
+	cancel context.CancelFunc
+}
+
 var codexStreamHub = struct {
 	sync.Mutex
 	byThread map[string]*codexStreamBuf
-}{byThread: map[string]*codexStreamBuf{}}
+	watchers map[string]*codexStreamWatcher
+	subs     map[string]map[chan struct{}]struct{}
+	seq      uint64
+}{
+	byThread: map[string]*codexStreamBuf{},
+	watchers: map[string]*codexStreamWatcher{},
+	subs:     map[string]map[chan struct{}]struct{}{},
+}
+
+func subscribeCodexStream(thread string) (<-chan struct{}, func()) {
+	if thread == "" {
+		return nil, func() {}
+	}
+	ch := make(chan struct{}, 1)
+	codexStreamHub.Lock()
+	if codexStreamHub.subs[thread] == nil {
+		codexStreamHub.subs[thread] = map[chan struct{}]struct{}{}
+	}
+	codexStreamHub.subs[thread][ch] = struct{}{}
+	codexStreamHub.Unlock()
+	return ch, sync.OnceFunc(func() {
+		codexStreamHub.Lock()
+		if m := codexStreamHub.subs[thread]; m != nil {
+			delete(m, ch)
+			if len(m) == 0 {
+				delete(codexStreamHub.subs, thread)
+			}
+		}
+		codexStreamHub.Unlock()
+	})
+}
+
+func notifyCodexStream(thread string) {
+	if thread == "" {
+		return
+	}
+	codexStreamHub.Lock()
+	for ch := range codexStreamHub.subs[thread] {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	codexStreamHub.Unlock()
+}
+
+func registerCodexWatcher(thread string, conn *codexRPC, cancel context.CancelFunc) uint64 {
+	var prev *codexStreamWatcher
+	codexStreamHub.Lock()
+	codexStreamHub.seq++
+	gen := codexStreamHub.seq
+	prev = codexStreamHub.watchers[thread]
+	codexStreamHub.watchers[thread] = &codexStreamWatcher{gen: gen, conn: conn, cancel: cancel}
+	codexStreamHub.Unlock()
+	if prev != nil {
+		if prev.cancel != nil {
+			prev.cancel()
+		}
+		if prev.conn != nil && prev.conn != conn {
+			prev.conn.close()
+		}
+	}
+	return gen
+}
+
+func releaseCodexWatcher(thread string, gen uint64) bool {
+	codexStreamHub.Lock()
+	defer codexStreamHub.Unlock()
+	if w := codexStreamHub.watchers[thread]; w != nil && w.gen == gen {
+		delete(codexStreamHub.watchers, thread)
+		return true
+	}
+	return false
+}
+
+func codexWatcherCurrent(thread string, gen uint64) bool {
+	codexStreamHub.Lock()
+	defer codexStreamHub.Unlock()
+	w := codexStreamHub.watchers[thread]
+	return w != nil && w.gen == gen
+}
+
+func cancelCodexWatcher(thread string) {
+	codexStreamHub.Lock()
+	prev := codexStreamHub.watchers[thread]
+	delete(codexStreamHub.watchers, thread)
+	codexStreamHub.Unlock()
+	if prev != nil {
+		if prev.cancel != nil {
+			prev.cancel()
+		}
+		if prev.conn != nil {
+			prev.conn.close()
+		}
+	}
+}
+
+func codexConnAccepted(thread string, conn *codexRPC) bool {
+	codexStreamHub.Lock()
+	defer codexStreamHub.Unlock()
+	w := codexStreamHub.watchers[thread]
+	return w == nil || w.conn == conn
+}
 
 func getCodexStreamSnapshot(thread string) (text, phase string) {
 	codexStreamHub.Lock()
@@ -566,6 +674,7 @@ func clearCodexStream(thread string) {
 	codexStreamHub.Lock()
 	delete(codexStreamHub.byThread, thread)
 	codexStreamHub.Unlock()
+	notifyCodexStream(thread)
 }
 
 func settleCodexStream(thread string) {
@@ -578,6 +687,7 @@ func settleCodexStream(thread string) {
 	buf.mu.Lock()
 	buf.doneAt = time.Now()
 	buf.mu.Unlock()
+	notifyCodexStream(thread)
 }
 
 func appendCodexStreamDelta(thread, itemID, delta, phase string) {
@@ -604,6 +714,7 @@ func appendCodexStreamDelta(thread, itemID, delta, phase string) {
 	buf.text += delta
 	buf.updated = time.Now()
 	buf.mu.Unlock()
+	notifyCodexStream(thread)
 }
 
 func attachCodexDeltaCapture(c *codexRPC, wantThread string) {
@@ -620,6 +731,9 @@ func attachCodexDeltaCapture(c *codexRPC, wantThread string) {
 				} `json:"item"`
 			}
 			if json.Unmarshal(params, &p) == nil && (wantThread == "" || p.ThreadID == wantThread) && p.Item.Type == "agentMessage" {
+				if !codexConnAccepted(p.ThreadID, c) {
+					return
+				}
 				codexStreamHub.Lock()
 				buf := codexStreamHub.byThread[p.ThreadID]
 				if buf == nil {
@@ -634,6 +748,7 @@ func attachCodexDeltaCapture(c *codexRPC, wantThread string) {
 				buf.doneAt = time.Time{}
 				buf.updated = time.Now()
 				buf.mu.Unlock()
+				notifyCodexStream(p.ThreadID)
 			}
 		case "item/agentMessage/delta":
 			var p struct {
@@ -642,6 +757,9 @@ func attachCodexDeltaCapture(c *codexRPC, wantThread string) {
 				Delta    string `json:"delta"`
 			}
 			if json.Unmarshal(params, &p) == nil && (wantThread == "" || p.ThreadID == wantThread) {
+				if !codexConnAccepted(p.ThreadID, c) {
+					return
+				}
 				appendCodexStreamDelta(p.ThreadID, p.ItemID, p.Delta, "")
 			}
 		case "item/completed", "turn/completed":
@@ -652,6 +770,9 @@ func attachCodexDeltaCapture(c *codexRPC, wantThread string) {
 				} `json:"item"`
 			}
 			if json.Unmarshal(params, &p) == nil && (wantThread == "" || p.ThreadID == wantThread) {
+				if !codexConnAccepted(p.ThreadID, c) {
+					return
+				}
 				if method == "turn/completed" || p.Item.Type == "agentMessage" {
 					settleCodexStream(p.ThreadID)
 				}
@@ -661,17 +782,31 @@ func attachCodexDeltaCapture(c *codexRPC, wantThread string) {
 	c.mu.Unlock()
 }
 
-func (s *Server) watchCodexBgTurnCompletion(thread, path string, streamConn *codexRPC) {
+func (s *Server) watchCodexBgTurnCompletion(thread, path string, streamConn *codexRPC, cancel context.CancelFunc) {
+	gen := registerCodexWatcher(thread, streamConn, cancel)
 	go func() {
-		if streamConn != nil {
-			defer streamConn.close()
-		}
-		defer clearCodexStream(thread)
+		defer func() {
+			if cancel != nil {
+				cancel()
+			}
+			if streamConn != nil {
+				streamConn.close()
+			}
+			if releaseCodexWatcher(thread, gen) {
+				clearCodexStream(thread)
+			}
+		}()
 		// Wait briefly for the turn to appear in the rollout, then wait until it finishes.
 		deadline := time.Now().Add(45 * time.Minute)
 		sawRunning := false
 		for i := 0; time.Now().Before(deadline); i++ {
+			if !codexWatcherCurrent(thread, gen) {
+				return
+			}
 			time.Sleep(800 * time.Millisecond)
+			if !codexWatcherCurrent(thread, gen) {
+				return
+			}
 			if path == "" {
 				path, _ = s.findCodexRolloutSingle(thread)
 			}
@@ -681,18 +816,21 @@ func (s *Server) watchCodexBgTurnCompletion(thread, path string, streamConn *cod
 				continue
 			}
 			if sawRunning || i >= 4 {
+				if !codexWatcherCurrent(thread, gen) {
+					return
+				}
 				if consumeCollieCodexTurn(thread) {
 					s.codexMarkThreadRead(context.Background(), thread)
 				}
 				// Unsubscribe once idle so the shared daemon releases the thread-writer-lock
 				// and the Desktop App can also open it freely.
 				if sock := s.codexDaemonSock(); sock != "" {
-					uctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+					uctx, ucancel := context.WithTimeout(context.Background(), 4*time.Second)
 					if c, err := dialCodex(uctx, sock); err == nil {
 						_ = c.call("thread/unsubscribe", map[string]any{"threadId": thread}, nil)
 						c.close()
 					}
-					cancel()
+					ucancel()
 				}
 				s.invalidateExternalCaches()
 				return
@@ -776,6 +914,8 @@ func (s *Server) codexDaemonSend(ctx context.Context, thread, text, model, effor
 		if err := c.call("turn/steer", map[string]any{"threadId": thread, "input": input, "expectedTurnId": running}, nil); err != nil {
 			return err
 		}
+		keepOpen = true
+		s.watchCodexBgTurnCompletion(thread, read.Thread.Path, c, bgCancel)
 		s.invalidateExternalCaches()
 		return nil
 	}
@@ -788,6 +928,7 @@ func (s *Server) codexDaemonSend(ctx context.Context, thread, text, model, effor
 	}
 	var started json.RawMessage
 	if !headless {
+		cancelCodexWatcher(thread)
 		noteCollieCodexTurn(thread)
 		if err := c.call("turn/start", turnParams, &started); err != nil {
 			return err
@@ -796,10 +937,11 @@ func (s *Server) codexDaemonSend(ctx context.Context, thread, text, model, effor
 			watch.Turn = codexReplyTurn(started)
 		}
 		keepOpen = true
-		s.watchCodexBgTurnCompletion(thread, read.Thread.Path, c)
+		s.watchCodexBgTurnCompletion(thread, read.Thread.Path, c, bgCancel)
 		s.invalidateExternalCaches()
 		return nil
 	}
+	cancelCodexWatcher(thread)
 	turnParams["approvalPolicy"] = "never"
 	noteCollieCodexTurn(thread)
 	if err := c.call("turn/start", turnParams, &started); err != nil {
@@ -812,7 +954,7 @@ func (s *Server) codexDaemonSend(ctx context.Context, thread, text, model, effor
 		watch.Turn = codexReplyTurn(started)
 	}
 	keepOpen = true
-	s.watchCodexBgTurnCompletion(thread, read.Thread.Path, c)
+	s.watchCodexBgTurnCompletion(thread, read.Thread.Path, c, bgCancel)
 	s.invalidateExternalCaches()
 	return nil
 }

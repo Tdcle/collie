@@ -229,7 +229,7 @@
       throw Object.assign(new Error(gatewayMessage), { status: res.status, gatewayAuth: true, transient: true });
     }
     if (!res.ok && (data?.code === "hub_unreachable" || rawHubFailure.test(data?.error || "") ||
-        ([502, 503, 504].includes(res.status) && (!jsonOK || !data?.error || /^(bad gateway|service unavailable|gateway timeout)$/i.test(data.error))))) {
+        ([502, 503, 504].includes(res.status) && (!jsonOK || (!data?.error && !data?.error_code) || /^(bad gateway|service unavailable|gateway timeout)$/i.test(data.error || ""))))) {
       throw Object.assign(new Error(hubOfflineMessage), { code: "hub_unreachable", status: res.status, transient: true });
     }
     if (res.ok) dismissHubOfflineToast();
@@ -253,7 +253,12 @@
       if (r.hub) throw Object.assign(new Error(`${r.hub.name} 不认这个浏览器了，在「设备」里重新添加它`), { status: 401, code: data?.code || "" });
       showLogin(); throw Object.assign(new Error("请重新登录后发送"), { status: 401, code: data?.code || "" });
     }
-    if (!res.ok) throw Object.assign(new Error(data?.error || res.statusText), { status: res.status, code: data?.code || "" });
+    if (!res.ok) throw Object.assign(new Error(data?.error || data?.error_code || res.statusText), {
+      status: res.status,
+      code: data?.code || data?.error_code || "",
+      error_code: data?.error_code || "",
+      data,
+    });
     return r.hub ? tagIds(data, r.hub.key) : data;
   }
   // Remote streams use the same Authorization header as REST. Keep the
@@ -699,8 +704,9 @@
     const m = mergedState();
     notifyTransitions(m);
     state = m;
-    renderSide();
-    if (isPaneActive()) renderHead();
+    sideDirty = true;
+    headDirty = true;
+    scheduleSuperRender();
   }
   function disconnectHub(r) {
     clearTimeout(r.gone);
@@ -1277,6 +1283,69 @@
   const esClosedState = () => (typeof EventSource?.CLOSED === "number" ? EventSource.CLOSED : 2);
   const isLoginVisible = () => $("#login")?.hidden === false;
 
+  const STREAM_FRAME_MS = 70;
+  function createFrameScheduler(intervalMs = STREAM_FRAME_MS, onFlush) {
+    let timer = 0, timerPending = false, raf = 0, rafPending = false, dirty = false, lastRunAt = 0;
+    const isHidden = () => typeof document !== "undefined" && Boolean(document.hidden);
+    const hasRAF = () => typeof requestAnimationFrame === "function";
+    const clearTimers = () => {
+      if (timer) { clearTimeout(timer); timer = 0; }
+      timerPending = false;
+      if (raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
+      raf = 0;
+      rafPending = false;
+    };
+    const run = () => {
+      clearTimers();
+      if (!dirty) return;
+      dirty = false;
+      lastRunAt = Date.now();
+      onFlush?.();
+    };
+    const enqueueRAF = () => {
+      rafPending = true;
+      const id = requestAnimationFrame(() => {
+        raf = 0;
+        rafPending = false;
+        run();
+      });
+      if (rafPending) raf = id;
+    };
+    const schedule = () => {
+      dirty = true;
+      if (isHidden()) return;
+      if (!hasRAF()) { run(); return; }
+      if (rafPending || timerPending) return;
+      const wait = Math.max(0, intervalMs - (Date.now() - lastRunAt));
+      if (wait === 0) {
+        enqueueRAF();
+      } else {
+        timerPending = true;
+        const id = setTimeout(() => {
+          timer = 0;
+          timerPending = false;
+          if (isHidden()) return;
+          if (hasRAF()) enqueueRAF();
+          else run();
+        }, wait);
+        if (timerPending) timer = id;
+      }
+    };
+    const flushOnVisible = () => {
+      if (!dirty || isHidden()) return;
+      clearTimers();
+      if (!hasRAF()) { run(); return; }
+      enqueueRAF();
+    };
+    const cancel = () => {
+      clearTimers();
+      dirty = false;
+    };
+    return { schedule, flushOnVisible, cancel, isDirty: () => dirty };
+  }
+
+  let headDirty = false;
+  let sideDirty = false;
   let liveEv = null;
   let liveEvRetryTimer = 0;
   let liveBooted = false;
@@ -1308,9 +1377,11 @@
   }
   async function refreshSnapshot(domain) {
     if (!await readSnapshot(domain).catch(() => false) || isLoginVisible()) return;
-    if (domain === "state") notifyTransitions(state);
+    if (domain === "state") {
+      notifyTransitions(state);
+      headDirty = true;
+    }
     scheduleSuperRender();
-    if (typeof isPaneActive === "function" ? isPaneActive() : view === "pane") renderHead();
   }
   function reconcileLiveSnapshot() {
     refreshSnapshot("super");
@@ -1381,7 +1452,7 @@
       const next = mergedState();
       notifyTransitions(next);
       state = next;
-      if (typeof isPaneActive === "function" ? isPaneActive() : view === "pane") renderHead();
+      headDirty = true;
       scheduleSuperRender();
     });
     ev.onopen = () => {
@@ -1424,8 +1495,12 @@
     }
     const now = Date.now();
     retryBrokenThumbs();
+    if (!isLoginVisible() && typeof flushForegroundDirty === "function") flushForegroundDirty();
     const hiddenMs = lastHiddenAt > 0 ? (now - lastHiddenAt) : 0;
     lastHiddenAt = 0;
+    if (!isLoginVisible() && typeof recoverExtStream === "function") {
+      recoverExtStream("visible", { force: hiddenMs >= SSE_FOCUS_STALE_MS });
+    }
     if (!liveBooted || isLoginVisible() || liveEv?.resume?.()) return;
     const quietMs = lastSSEActivityAt > 0 ? (now - lastSSEActivityAt) : 0;
     const evNotOpen = !liveEv || liveEv.readyState !== esOpenState();
@@ -1438,7 +1513,10 @@
   });
   addEventListener("pagehide", () => liveEv?.suspend?.());
   addEventListener("pageshow", (e) => {
-    if (document.hidden || !liveBooted || isLoginVisible() || liveEv?.resume?.()) return;
+    if (document.hidden || isLoginVisible()) return;
+    if (typeof flushForegroundDirty === "function") flushForegroundDirty();
+    if (typeof recoverExtStream === "function") recoverExtStream("pageshow", { force: !!e?.persisted });
+    if (!liveBooted || liveEv?.resume?.()) return;
     if (e?.persisted) {
       // Unconditionally recycle liveEv on bfcache restore: mobile WebKit/CriOS
       // can report readyState === OPEN on a dead half-open TCP socket.
@@ -1452,13 +1530,17 @@
     }
   });
   addEventListener("online", () => {
-    if (document.hidden || !liveBooted || isLoginVisible()) return;
+    if (document.hidden || isLoginVisible()) return;
     retryBrokenThumbs();
+    if (typeof recoverExtStream === "function") recoverExtStream("online", { force: true });
+    if (!liveBooted) return;
     // Unconditionally recycle liveEv on network transitions (Wi-Fi <-> cellular).
     recoverSSE("online", { force: true });
   });
   addEventListener("focus", () => {
-    if (document.hidden || !liveBooted || isLoginVisible()) return;
+    if (document.hidden || isLoginVisible()) return;
+    if (typeof recoverExtStream === "function") recoverExtStream("focus");
+    if (!liveBooted) return;
     const now = Date.now();
     const evNotOpen = !liveEv || liveEv.readyState !== esOpenState();
     const evQuiet = lastSSEActivityAt > 0 && (now - lastSSEActivityAt) >= SSE_FOCUS_STALE_MS;

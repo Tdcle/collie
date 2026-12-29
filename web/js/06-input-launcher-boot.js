@@ -873,6 +873,13 @@
       openLauncher();
       return;
     }
+    const repoBtn = e.target.closest("[data-proj-repo]");
+    if (repoBtn) {
+      e.preventDefault(); e.stopPropagation();
+      closeSideMenus();
+      location.hash = "#/project/" + encodeURIComponent(repoBtn.dataset.projRepo);
+      return;
+    }
     const pb = e.target.closest("[data-pmenu]");
     if (pb) {
       e.preventDefault(); e.stopPropagation();
@@ -893,6 +900,7 @@
       const proj = (state.projects || []).find((p) => p.id === projPopId);
       closeProjPop();
       if (proj) {
+        if (pact === "repo") location.hash = "#/project/" + encodeURIComponent(proj.id);
         if (pact === "edit") openLauncher(proj);
         if (pact === "delete") removeProject(proj).catch((err) => toast(err.message, "attn"));
       }
@@ -1692,7 +1700,7 @@
     // Conversation rendering can start immediately. Restored pane IDs and
     // remote links need their machine and hub routing tables first.
     const hash = location.hash || (narrow() ? "" : store.get("last", "#/collie"));
-    if (/^#\/(p|x|h|file|devices)(\/|\?|$)/.test(hash)) await Promise.all([machines, peers]);
+    if (/^#\/(p|x|h|file|devices|project)(\/|\?|$)/.test(hash)) await Promise.all([machines, peers]);
     if (hash.includes("entry=")) await chat;
     if (isLoginVisible()) return;
     $("#app").hidden = false;
@@ -1788,13 +1796,22 @@
     const match = (...parts) => !needle || parts.some((p) => String(p || "").toLowerCase().includes(needle));
     const groups = [];
 
-    const projItems = (state.projects || []).map((p) => ({
-      key: "project/" + p.id, ico: GLYPHS.folder,
-      title: p.name + " · 项目设置",
-      sub: `${machineName(p.machine)} · ${tilde(p.cwd)} · 默认 ${KIND_LABEL[p.kind] || p.kind}`,
-      meta: "项目",
-      run: () => openLauncher(p),
-    })).filter((x) => match(x.title, x.sub, x.meta));
+    const projItems = (state.projects || []).flatMap((p) => [
+      {
+        key: "project-repo/" + p.id, ico: BRANCH_ICO,
+        title: p.name + " · 项目仓库",
+        sub: `${machineName(p.machine)} · ${tilde(p.cwd)}${p.github_repo ? " · " + p.github_repo : ""} · 分支与 PR/Issue`,
+        meta: "仓库",
+        run: () => { location.hash = "#/project/" + encodeURIComponent(p.id); },
+      },
+      {
+        key: "project/" + p.id, ico: GLYPHS.folder,
+        title: p.name + " · 项目设置",
+        sub: `${machineName(p.machine)} · ${tilde(p.cwd)} · 默认 ${KIND_LABEL[p.kind] || p.kind}`,
+        meta: "项目",
+        run: () => openLauncher(p),
+      },
+    ]).filter((x) => match(x.title, x.sub, x.meta));
 
     const navActs = [
       { ico: GLYPHS.collie, title: "和 Collie 对话", sub: "回到主协调对话界面", meta: "视图", run: () => { location.hash = "#/collie"; } },

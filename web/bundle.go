@@ -33,6 +33,7 @@ var AppJSFiles = []string{
 	"js/03c-memory-panel.js",
 	"js/03d-timers-hooks.js",
 	"js/03e-roles-settings-events.js",
+	"js/03f-project-github.js",
 	"js/04-sessions-quota-devices.js",
 	"js/05-agent-conversation-files.js",
 	"js/06-input-launcher-boot.js",
@@ -47,6 +48,7 @@ var AppCSSFiles = []string{
 	"css/03-devices-pickers-memory.css",
 	"css/04-brain-trajectory-quota.css",
 	"css/05-artifacts-reader-lightbox.css",
+	"css/06-project-github.css",
 }
 
 // AssembleAppJS concatenates AppJSFiles from fsys inside AppJSHeader/AppJSFooter.

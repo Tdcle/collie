@@ -131,7 +131,7 @@ func (sp *Super) pollEngine(ctx context.Context, w Worker) error {
 
 func (sp *Super) enginePage(ctx context.Context, w Worker) (page EngineEventPage, snap SessionSnapshot, err error) {
 	var cursor uint64
-	err = sp.db.QueryRow(engineCursorSQL, w.Machine, w.HandleID, w.Epoch).Scan(&cursor)
+	err = sp.readDB().QueryRow(engineCursorSQL, w.Machine, w.HandleID, w.Epoch).Scan(&cursor)
 	if err != nil {
 		return
 	}
@@ -261,6 +261,7 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 	if cur.Status != status || cur.ApprovalID != card {
 		cur.Status = status
 		cur.ApprovalID = card
+		sp.ledger.notifyEngineEvents(cur.HandleID)
 		sp.markWorkerDirtyLocked(w.Name)
 		sp.wakeSubscribersLocked()
 	}

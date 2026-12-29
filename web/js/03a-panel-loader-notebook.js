@@ -283,6 +283,11 @@
       cur: () => settingsTab,
       set: (t) => { settingsTab = t; store.set("settingsTab", t); },
     },
+    project: {
+      name: "项目仓库",
+      sub: "本地分支管理与 GitHub PR / Issue",
+      tabs: null,
+    },
   };
 
   $("#panel-tabs").addEventListener("click", (e) => {
@@ -377,6 +382,9 @@
         if (!canRender()) return;
         body.innerHTML = hooksHTML(r);
         enhanceSelects(body);
+      } else if (which === "project") {
+        await loadProjectRepoPanel(projectViewId, req);
+        if (!canRender()) return;
       } else if (which === "settings") {
         if (settingsTab === "local") {
           body.innerHTML = prefsHTML();
@@ -385,6 +393,11 @@
           if (!canRender()) return;
           body.innerHTML = settingsHTML(r);
           enhanceSelects(body);
+          loadGithubPatStatus(req);
+          if (pendingSettingsFocus === "github") {
+            pendingSettingsFocus = "";
+            setTimeout(() => { if (req.current()) focusGithubPatCard?.(); }, 30);
+          }
           read("/api/super/lark?fresh").then((l) => {
             if (!req.current()) return;
             const el = $("#lark-who");

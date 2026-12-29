@@ -357,7 +357,9 @@
   });
 
   // ───────────────────────────── routing & scroll restoration
-  const PANEL_VIEWS = new Set(["eval", "memory", "timers", "hooks", "settings"]);
+  const PANEL_VIEWS = new Set(["eval", "memory", "timers", "hooks", "settings", "project"]);
+  let projectViewId = "";
+  let pendingSettingsFocus = "";
   let navCur = typeof history.state?.collieIdx === "number" ? history.state.collieIdx : 0;
   let booted = false;
   const scrollByRoute = new Map(); // routeKey -> { top, atBottom }
@@ -724,6 +726,7 @@
 
   function routeKeyFor(v, id) {
     if (v === "collie") return "collie";
+    if (v === "project") return "panel:project:" + (id || projectViewId || "");
     if (PANEL_VIEWS.has(v)) return "panel:" + v;
     if (v === "devices") return "devices";
     if (v === "file") return "file:" + (id || "");
@@ -792,18 +795,28 @@
     else if (hPath === "#/memory" || hPath.startsWith("#/memory/")) { next = "memory"; subTab = hPath.slice(9); if (["active", "notes", "skills", "archive"].includes(subTab)) { memTab = subTab; store.set("memTab", subTab); } }
     else if (hPath === "#/timers") next = "timers";
     else if (hPath === "#/hooks") next = "hooks";
-    else if (hPath === "#/settings" || hPath.startsWith("#/settings/")) { next = "settings"; subTab = hPath.slice(11); if (subTab === "collie" || subTab === "local") { settingsTab = subTab; store.set("settingsTab", subTab); } }
+    else if (hPath.startsWith("#/project/")) { next = "project"; id = decodeURIComponent(hPath.slice(10)); }
+    else if (hPath === "#/settings" || hPath.startsWith("#/settings/")) {
+      next = "settings"; subTab = hPath.slice(11);
+      if (subTab === "collie" || subTab === "local") { settingsTab = subTab; store.set("settingsTab", subTab); }
+      if (hQuery?.get("focus") === "github") {
+        pendingSettingsFocus = "github";
+        settingsTab = "collie";
+        store.set("settingsTab", "collie");
+      }
+    }
     else if (hPath === "#/devices") next = "devices";
     else if (!narrow()) {
       let dest = "#/collie";
       if (!booted && !h) {
         const last = store.get("last", "#/collie");
-        const ok = last.startsWith("#/p/") ? !!find(decodeURIComponent(last.slice(4))) : /^#\/(collie|eval|trace|memory|timers|hooks|settings|devices)(\/[a-z]+)?$/.test(last);
+        const ok = last.startsWith("#/p/") ? !!find(decodeURIComponent(last.slice(4))) : /^#\/(collie|eval|trace|memory|timers|hooks|settings|devices|project)(\/[^?#]+)?$/.test(last);
         if (ok) dest = last;
       }
       replaceHash(dest);
       h = dest;
       if (h.startsWith("#/p/")) { next = "pane"; id = decodeURIComponent(h.slice(4)); }
+      else if (h.startsWith("#/project/")) { next = "project"; id = decodeURIComponent(h.slice(10)); }
       else next = h.slice(2).split("/")[0];
     }
     if (next && next !== "file") store.set("last", hPath);
@@ -818,8 +831,12 @@
       replaceHash(hPath);
       setTimeout(() => { toggleQuotaPop(true); loadQuotas(true); }, 80);
     }
-    if (next === view && id === (next === "ext" ? extCur : current)) {
+    if (next === view && id === (next === "ext" ? extCur : next === "project" ? projectViewId : current)) {
       if (PANEL_VIEWS.has(next) && (panelRead?.route !== location.hash || panelRead?.tab !== PANEL_META[next]?.cur?.())) openPanel(next);
+      else if (next === "settings" && pendingSettingsFocus === "github") {
+        pendingSettingsFocus = "";
+        focusGithubPatCard?.();
+      }
       if (jumpEntry) jumpToEntry(jumpEntry);
       return;
     }
@@ -837,6 +854,7 @@
     if (view === "devices" && next !== "devices") clearInterval(devTimer);
     if (next !== "collie") { pendingOpen = false; hideSelectionQuote?.(); toggleNotebookPop?.(false); toggleCrewPop?.(false, { restore: false }); }
     view = next;
+    projectViewId = next === "project" ? (id || "") : "";
     if (next === "collie" && splitTarget) {
       current = splitTarget.kind === "pane" ? splitTarget.id : null;
       extCur = splitTarget.kind === "ext" ? splitTarget.id : null;

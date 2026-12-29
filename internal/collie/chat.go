@@ -16,6 +16,7 @@ import (
 
 // Message is one entry of the conversation view that wraps an agent terminal.
 type Message struct {
+	Streaming bool `json:"streaming,omitempty"` // Only while this item is growing.
 	Kind  string `json:"kind"`            // user | assistant | tool | ask
 	Phase string `json:"phase,omitempty"` // commentary | final_answer | reasoning
 	Text  string `json:"text,omitempty"`
@@ -287,7 +288,7 @@ func (m *msgSync) patch(t *transcript) *msgPatch {
 			}
 		}
 		if from == base+len(view) && len(m.sent) == len(view) {
-			if _, ok := m.sent[base]; ok {
+			if _, ok := m.sent[base]; ok || len(view) == 0 {
 				return nil
 			}
 		}
@@ -309,7 +310,7 @@ func (t *transcript) add(m *Message) {
 }
 
 func (m *Message) finalReply() string {
-	if m.Kind == "assistant" && (m.Phase == "final_answer" || m.Phase == "") {
+	if m.Kind == "assistant" && !m.Streaming && (m.Phase == "final_answer" || m.Phase == "") {
 		return clip(m.Text, 1200)
 	}
 	return ""

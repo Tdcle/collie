@@ -1015,6 +1015,60 @@ func (s *Server) streamExternal(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	var streamNotify <-chan struct{}
+	if e.Kind == "codex" && e.Session != "" {
+		var unsubStream func()
+		streamNotify, unsubStream = subscribeCodexStream(e.Session)
+		defer unsubStream()
+	}
+	const streamThrottle = 100 * time.Millisecond
+	poll := time.NewTicker(250 * time.Millisecond)
+	defer poll.Stop()
+	var lastStreamSent time.Time
+	streamDirty := false
+	var flushTimer *time.Timer
+	var flushCh <-chan time.Time
+	stopFlush := func() {
+		if flushTimer != nil {
+			flushTimer.Stop()
+		}
+		flushCh = nil
+	}
+	defer stopFlush()
+	emitStreaming := func() bool {
+		if e.Kind != "codex" || e.Session == "" {
+			return true
+		}
+		stxt, sphase := getCodexStreamSnapshot(e.Session)
+		if stxt != "" && tr != nil {
+			wantC := compactNoSpace(stxt)
+			msgs := tr.view()
+			for k := len(msgs) - 1; k >= 0; k-- {
+				if msgs[k].Kind == "user" {
+					break
+				}
+				if msgs[k].Kind == "assistant" {
+					gotC := compactNoSpace(msgs[k].Text)
+					if gotC != "" && (gotC == wantC || strings.HasPrefix(gotC, wantC) || strings.HasSuffix(gotC, wantC)) {
+						stxt = ""
+						break
+					}
+				}
+			}
+		}
+		sig := sphase + "|" + stxt
+		if sig != lastStreamSig {
+			lastStreamSig = sig
+			lastStreamSent = time.Now()
+			if !send("streaming", map[string]any{"text": stxt, "phase": sphase}) {
+				return false
+			}
+			beat = time.Now()
+		}
+		streamDirty = false
+		stopFlush()
+		return true
+	}
 	for {
 		updated := false
 		if tr != nil && (tr.update() || first) {
@@ -1042,30 +1096,20 @@ func (s *Server) streamExternal(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if e.Kind == "codex" && e.Session != "" {
-			stxt, sphase := getCodexStreamSnapshot(e.Session)
-			if stxt != "" && tr != nil {
-				wantC := compactNoSpace(stxt)
-				msgs := tr.view()
-				for k := len(msgs) - 1; k >= 0; k-- {
-					if msgs[k].Kind == "user" {
-						break
+			if updated || streamDirty {
+				if lastStreamSent.IsZero() || time.Since(lastStreamSent) >= streamThrottle {
+					if !emitStreaming() {
+						return
 					}
-					if msgs[k].Kind == "assistant" {
-						gotC := compactNoSpace(msgs[k].Text)
-						if gotC != "" && (gotC == wantC || strings.HasPrefix(gotC, wantC) || strings.HasSuffix(gotC, wantC)) {
-							stxt = ""
-							break
-						}
+				} else if flushCh == nil {
+					wait := streamThrottle - time.Since(lastStreamSent)
+					if flushTimer == nil {
+						flushTimer = time.NewTimer(wait)
+					} else {
+						flushTimer.Reset(wait)
 					}
+					flushCh = flushTimer.C
 				}
-			}
-			sig := sphase + "|" + stxt
-			if sig != lastStreamSig {
-				lastStreamSig = sig
-				if !send("streaming", map[string]any{"text": stxt, "phase": sphase}) {
-					return
-				}
-				beat = time.Now()
 			}
 		}
 		if time.Since(checked) >= time.Second {
@@ -1088,14 +1132,22 @@ func (s *Server) streamExternal(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if time.Since(beat) > 15*time.Second {
-			sse.comment()
+		if time.Since(beat) > 12*time.Second {
+			if !send("ping", map[string]any{}) {
+				return
+			}
 			beat = time.Now()
 		}
 		select {
 		case <-r.Context().Done():
 			return
-		case <-time.After(250 * time.Millisecond):
+		case <-streamNotify:
+			streamDirty = true
+		case <-flushCh:
+			if !emitStreaming() {
+				return
+			}
+		case <-poll.C:
 		}
 	}
 }

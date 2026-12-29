@@ -1,6 +1,7 @@
 package collie
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -73,6 +74,8 @@ func (sp *Super) engineSessions(list []*External) []*External {
 
 type engineChat struct {
 	tr         transcript
+	growing    *Message
+	text       strings.Builder
 	items      map[string]*Message
 	cursor     uint64
 	turn       string
@@ -84,6 +87,48 @@ type engineChat struct {
 	activity   string
 	incomplete bool
 	gapAt      uint64
+}
+
+func (c *engineChat) finishItem(phase string) {
+	if c.growing != nil {
+		c.growing.Streaming = false
+		c.growing.Phase = phase
+		c.growing = nil
+		c.text.Reset()
+	}
+}
+
+// Start near the tail, but never cut through the first retained turn. A
+// reconnect in the middle of a long answer must include its leading deltas.
+func (c *engineChat) seekTail(ctx context.Context, db *sql.DB, handle string) error {
+	return db.QueryRowContext(ctx, `WITH edge AS (
+ SELECT cursor,json_extract(event,'$.header.turnId') AS turn FROM engine_events
+ WHERE handle_id=? ORDER BY cursor DESC LIMIT 1 OFFSET 511)
+ SELECT coalesce((SELECT cursor FROM engine_events WHERE handle_id=?
+ AND cursor<(SELECT cursor FROM edge)
+ AND json_extract(event,'$.header.turnId') IS NOT (SELECT turn FROM edge)
+ ORDER BY cursor DESC LIMIT 1),0)`, handle, handle).Scan(&c.cursor)
+}
+
+// Coalesce all pages already committed before diffing the transcript.
+// A notification racing the final read remains pending in the one-slot channel.
+func (c *engineChat) catchUp(ctx context.Context, db *sql.DB, w Worker) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		prev := c.cursor
+		if err := c.load(db, w); err != nil {
+			return err
+		}
+		var end uint64
+		if err := db.QueryRowContext(ctx, "SELECT coalesce(max(cursor),0) FROM engine_events WHERE handle_id=?", w.HandleID).Scan(&end); err != nil {
+			return err
+		}
+		if c.cursor >= end || c.cursor == prev {
+			return nil
+		}
+	}
 }
 
 func (c *engineChat) load(db *sql.DB, w Worker) error {
@@ -116,6 +161,7 @@ func (c *engineChat) load(db *sql.DB, w Worker) error {
 		c.cursor = cursor
 		h := e.Header()
 		if h.TurnID != "" && c.turn != h.TurnID {
+			c.finishItem("commentary")
 			c.turn = h.TurnID
 			c.items = map[string]*Message{}
 			c.status = "working"
@@ -142,9 +188,17 @@ func (c *engineChat) load(db *sql.DB, w Worker) error {
 			c.run = v.RunInfo
 		case *Delta:
 			m := item("assistant", v.ItemID)
-			m.Phase = "final_answer"
-			m.Text += v.Text
+			if m != c.growing {
+				c.finishItem("commentary")
+				c.growing = m
+				c.text.WriteString(m.Text)
+			}
+			c.text.WriteString(v.Text)
+			m.Text, m.Phase, m.Streaming = c.text.String(), "", true
+		case *InputRequest:
+			c.finishItem("commentary")
 		case *ToolActivity:
+			c.finishItem("commentary")
 			m := item("tool", v.ItemID)
 			m.Name = v.Type
 			var tool struct{ Command, AggregatedOutput string }
@@ -172,23 +226,16 @@ func (c *engineChat) load(db *sql.DB, w Worker) error {
 			c.plan = nil
 			c.startedAt = 0
 			c.activity = ""
-			if v.FinalText != "" && c.incomplete {
-				var last *Message
-				for i := len(c.tr.msgs) - 1; i >= 0; i-- {
-					msg := c.tr.msgs[i]
-					if msg.Kind == "assistant" {
-						last = msg
-						break
+			if v.Status == "completed" {
+				if v.FinalText != "" {
+					if c.growing == nil {
+						c.growing = item("assistant", "recovered/"+h.TurnID)
 					}
-					if msg.Kind == "user" || msg.Kind == "tool" {
-						break
-					}
+					c.growing.Text = v.FinalText
 				}
-				if last == nil || !strings.HasSuffix(v.FinalText, last.Text) {
-					last = item("assistant", "recovered/"+h.TurnID)
-				}
-				last.Text = v.FinalText
-				last.Phase = "final_answer"
+				c.finishItem("final_answer")
+			} else {
+				c.finishItem("commentary")
 			}
 			if v.Status == "failed" || v.Status == "interrupted" {
 				p := turnIncident(v)
@@ -196,6 +243,7 @@ func (c *engineChat) load(db *sql.DB, w Worker) error {
 				m.Name, m.Output, m.Error = p.Code, p.Message, true
 			}
 		case *Fault:
+			c.finishItem("commentary")
 			m := item("tool", fmt.Sprint(h.Sequence))
 			m.Name = v.Code
 			m.Output = engineDiagnostic(v.Message)
@@ -256,12 +304,14 @@ func (s *Server) streamEngineChat(out http.ResponseWriter, r *http.Request, w Wo
 	roDB := s.sup.readDB()
 	eventsCh, unsubEvents := s.sup.ledger.subscribeEngineEvents(w.HandleID)
 	defer unsubEvents()
-	// Start at the tail. An intentional seek isn't a missing event.
-	if err := roDB.QueryRow("SELECT coalesce((SELECT cursor FROM engine_events WHERE handle_id=? ORDER BY cursor DESC LIMIT 1 OFFSET 512),0)", w.HandleID).Scan(&c.cursor); err != nil {
+	if r.URL.Query().Get("foreground") != "0" {
+		defer s.sup.watchEngineChat(w)()
+	}
+	if err := c.seekTail(r.Context(), roDB, w.HandleID); err != nil {
 		return
 	}
 	var ms msgSync
-	if !send("reset", map[string]any{}) {
+	if !send("reset", map[string]any{}) || !send("meta", map[string]any{"structured": true, "kind": kinds[w.Kind]}) {
 		return
 	}
 	fallback := time.NewTicker(3 * time.Second)
@@ -270,7 +320,7 @@ func (s *Server) streamEngineChat(out http.ResponseWriter, r *http.Request, w Wo
 	last := ""
 	for {
 		beforeGap := c.gapAt
-		if err := c.load(roDB, w); err != nil {
+		if err := c.catchUp(r.Context(), roDB, w); err != nil {
 			return
 		}
 		if c.gapAt != beforeGap {
@@ -283,6 +333,19 @@ func (s *Server) streamEngineChat(out http.ResponseWriter, r *http.Request, w Wo
 		if err != nil {
 			return
 		}
+		s.sup.mu.Lock()
+		cur := s.sup.st.Workers[w.Name]
+		ended := cur == nil || cur.HandleID != w.HandleID || cur.Ended || cur.Stopped
+		status := "gone"
+		var askedAt time.Time
+		if !ended {
+			status = cur.Status
+			askedAt = s.sup.workerAskedAt[w.Name]
+		}
+		s.sup.mu.Unlock()
+		if ended {
+			c.finishItem("commentary")
+		}
 		tr := c.tr
 		if len(cards) > 0 {
 			tr.msgs = append([]*Message(nil), tr.msgs...)
@@ -294,19 +357,12 @@ func (s *Server) streamEngineChat(out http.ResponseWriter, r *http.Request, w Wo
 			}
 			tr.msgs = append(tr.msgs, m)
 		}
-		if patch := ms.patch(&tr); patch != nil && !send("patch", patch) {
-			return
+		if patch := ms.patch(&tr); patch != nil {
+			if !send("patch", patch) {
+				return
+			}
+			beat = time.Now()
 		}
-		s.sup.mu.Lock()
-		cur := s.sup.st.Workers[w.Name]
-		ended := cur == nil || cur.HandleID != w.HandleID || cur.Ended
-		status := "gone"
-		var askedAt time.Time
-		if !ended {
-			status = cur.Status
-			askedAt = s.sup.workerAskedAt[w.Name]
-		}
-		s.sup.mu.Unlock()
 		live := map[string]any{"status": status, "kind": kinds[w.Kind], "structured": true, "runInfo": c.run, "usage": c.usage, "turn_status": c.status, "truncated": c.incomplete, "can_send": !ended, "live": !ended}
 		turnActive := !ended && (status == "working" || c.status == "working") && c.status != "completed" && c.status != "failed" && c.status != "interrupted"
 		if turnActive {
@@ -334,21 +390,11 @@ func (s *Server) streamEngineChat(out http.ResponseWriter, r *http.Request, w Wo
 		}
 		raw, _ := json.Marshal(live)
 		if string(raw) != last {
-			if !send("meta", live) || !send("live", live) || !send("status", live) {
+			if stream.send("status", raw) != nil {
 				return
 			}
 			last = string(raw)
 			beat = time.Now()
-		}
-		var end uint64
-		if err := roDB.QueryRow("SELECT coalesce(max(cursor),0) FROM engine_events WHERE handle_id=?", w.HandleID).Scan(&end); err != nil {
-			return
-		}
-		if c.cursor < end {
-			if r.Context().Err() != nil {
-				return
-			}
-			continue
 		}
 		if ended {
 			return

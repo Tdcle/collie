@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log"
 	"net/url"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -416,6 +418,7 @@ func (sp *Super) sendRouterTurn(ctx context.Context, text string, list []*Trigge
 			sp.routerEngine.ActiveTurnID = turn.TurnID
 			sp.routerEngine.LastError = ""
 			sp.routerEngine.UserInterrupted = false
+			sp.routerStep = ""
 			sp.routerPlan = nil
 			sp.routerTurnStartedAt = time.Now().UnixMilli()
 			sp.routerBusy.observe(sp.routerTurnStartedAt, true)
@@ -525,12 +528,54 @@ func (sp *Super) closeRouterForHandover(ctx context.Context, clearSession bool, 
 	return true
 }
 
-// pollRouterEngine drains new structured events and refreshes snapshot state
-// for the native Router handle on each tick.
+const routerWorkingPoll = 275 * time.Millisecond
+
+func (sp *Super) routerWorkingLocked() bool {
+	re := sp.routerEngine
+	return re != nil && re.HandleID != "" && (re.Status == "working" || re.ActiveTurnID != "")
+}
+
+// Run independently of fleet scans, timers and message delivery. Idle handles
+// remain on the ordinary tick. Shutdown drains both loops before the final flush.
+func (sp *Super) runRouterPolls(ctx context.Context) {
+	ticker := time.NewTicker(routerWorkingPoll)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			sp.mu.Lock()
+			active := sp.routerWorkingLocked()
+			sp.mu.Unlock()
+			if active {
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							log.Printf("router poll: %v", r)
+						}
+					}()
+					sp.deliveryGate.RLock()
+					defer sp.deliveryGate.RUnlock()
+					if ctx.Err() == nil {
+						sp.pollRouterEngine(ctx)
+					}
+				}()
+			}
+		}
+	}
+}
+
 func (sp *Super) pollRouterEngine(parent context.Context) {
+	// A transition between idle and working can coincide with a main tick.
+	// No second reader may project approvals or terminal events twice.
+	if !sp.routerPollMu.TryLock() {
+		return
+	}
+	defer sp.routerPollMu.Unlock()
 	sp.mu.Lock()
 	re := sp.routerEngine
-	if re == nil || re.HandleID == "" {
+	if re == nil || re.HandleID == "" || re.Sending {
 		sp.mu.Unlock()
 		return
 	}
@@ -549,7 +594,7 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 
 	q := url.Values{
 		"after": {strconv.FormatUint(cursor, 10)},
-		"limit": {"64"},
+		"limit": {"0"}, // Drain the retained ring, including steps behind a delta burst.
 	}
 	var page EngineEventPage
 	if err := sp.s.engineCall(ctx, w, "events", "", nil, &page, q); err != nil {
@@ -587,7 +632,7 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 
 	sp.mu.Lock()
 	cur := sp.routerEngine
-	if cur == nil || cur.HandleID != handleID || cur.Epoch != epoch {
+	if cur != re || cur.HandleID != handleID || cur.Epoch != epoch || cur.Sending || cur.TurnSeq != turnSeq {
 		sp.mu.Unlock()
 		return
 	}
@@ -602,6 +647,7 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 		cur.Cursor = page.NextCursor
 	}
 	sawTurnCompleted := false
+	progressChanged := false
 	var reads []string
 	var watch handoverWatch
 	gap := page.Truncated
@@ -638,23 +684,30 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 				backfillModels = v.AvailableModels
 				backfillDefault = v.RunInfo.Model
 			}
+		case *Delta:
+			// Router text is private. Only explicit replies enter the chat.
+			continue
 		case *ToolActivity:
 			reads = append(reads, cur.noteReads(v)...)
-			if step := routerStepFromToolActivity(v); step != "" {
+			if step := routerStepFromToolActivity(v); step != "" && step != sp.routerStep {
 				sp.routerStep = step
 				sp.routerStepAt = time.Now()
-				sp.wakeSubscribersLocked()
+				progressChanged = true
 			}
 		case *PlanUpdate:
-			sp.routerPlan = clonePlanSteps(v.Steps)
+			plan := clonePlanSteps(v.Steps)
+			if !slices.Equal(plan, sp.routerPlan) {
+				sp.routerPlan = plan
+				progressChanged = true
+			}
 			if sp.routerTurnStartedAt == 0 {
 				sp.routerTurnStartedAt = time.Now().UnixMilli()
 			}
 			if v.Summary != "" && sp.routerStep == "" {
 				sp.routerStep = clip(v.Summary, 140)
 				sp.routerStepAt = time.Now()
+				progressChanged = true
 			}
-			sp.wakeSubscribersLocked()
 		case *InputRequest:
 			if v.Phase == "requested" && len(v.NativeID) > 0 {
 				approvals = append(approvals, AnswerSpec{
@@ -742,6 +795,9 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 		sp.routerPlan = nil
 		sp.routerTurnStartedAt = 0
 	}
+	if (progressChanged && !sawTurnCompleted) || fatalFault {
+		sp.wakeSubscribersLocked()
+	}
 	busy := !fatalFault && snapErr == nil && (sp.handover != nil || snap.ActiveTurn != nil)
 	sp.routerBusy.observe(time.Now().UnixMilli(), busy)
 	sp.mu.Unlock()
@@ -764,6 +820,8 @@ func (sp *Super) pollRouterEngine(parent context.Context) {
 	}
 }
 
+var routerReplyCommand = regexp.MustCompile(`(?i)(?:^|[\\/\s'";|&(])collie(?:\.exe)?['"]?\s+reply(?:$|[\s;|&'")])`)
+
 func routerStepFromToolActivity(v *ToolActivity) string {
 	if v == nil {
 		return ""
@@ -782,6 +840,9 @@ func routerStepFromToolActivity(v *ToolActivity) string {
 			} `json:"rawInput"`
 		}
 		if json.Unmarshal(v.Item, &meta) == nil {
+			if routerReplyCommand.MatchString(meta.Command) || routerReplyCommand.MatchString(meta.RawInput.Command) || routerReplyCommand.MatchString(meta.Title) {
+				return "正在整理回复…"
+			}
 			for _, candidate := range []string{
 				meta.Title,
 				meta.Command,

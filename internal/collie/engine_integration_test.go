@@ -101,7 +101,7 @@ func TestEngineIntegrationResumeReplayAndAnswer(t *testing.T) {
 	out := httptest.NewRecorder()
 	f.hub.Routes().ServeHTTP(out, req)
 	cancel()
-	for _, term := range []string{"event: reset", "event: meta", "event: live", "event: patch", "delta fixture", "commandExecution", "accept [q-"} {
+	for _, term := range []string{"event: reset", "event: meta", "event: status", "event: patch", "delta fixture", "commandExecution", "accept [q-"} {
 		if !strings.Contains(out.Body.String(), term) {
 			t.Fatalf("missing %q in %s", term, out.Body.String())
 		}

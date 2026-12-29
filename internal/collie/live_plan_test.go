@@ -340,7 +340,7 @@ func TestEngineChatSSEPlanAndClearOnTurnCompleted(t *testing.T) {
 		t.Fatalf("unexpected engineChat plan/startedAt: plan=%+v startedAt=%d", c.plan, c.startedAt)
 	}
 
-	// Stream SSE and verify live event carries plan + started_at
+	// Stream SSE and verify status event carries plan + started_at
 	ctx, cancel := context.WithCancel(context.Background())
 	req := httptest.NewRequest("GET", "/api/external/"+w.engineExternalID()+"/chat", nil).WithContext(ctx)
 	rec := newSyncResponseWriter()
@@ -360,7 +360,7 @@ func TestEngineChatSSEPlanAndClearOnTurnCompleted(t *testing.T) {
 			line := sc.Text()
 			if strings.HasPrefix(line, "event: ") {
 				curEv = strings.TrimPrefix(line, "event: ")
-			} else if strings.HasPrefix(line, "data: ") && curEv == "live" {
+			} else if strings.HasPrefix(line, "data: ") && curEv == "status" {
 				var payload struct {
 					Plan      []PlanStep `json:"plan"`
 					StartedAt int64      `json:"started_at"`
@@ -379,7 +379,7 @@ func TestEngineChatSSEPlanAndClearOnTurnCompleted(t *testing.T) {
 	<-done
 
 	if !sawLivePlan {
-		t.Fatalf("expected SSE live event to contain plan & started_at, body:\n%s", rec.String())
+		t.Fatalf("expected SSE status event to contain plan & started_at, body:\n%s", rec.String())
 	}
 
 	// Append TurnCompleted and verify engineChat.load clears plan

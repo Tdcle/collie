@@ -1236,7 +1236,9 @@ a.event:hover, .event.expandable:hover { background: var(--bg-2); border-color: 
 .fallback-note { font-size: 12px; color: var(--fg-3); text-align: center; }
 
 .live { padding: 0 max(22px, calc((100% - var(--col)) / 2)) 14px; }
-.msg.assistant.streaming > :last-child::after,
+.msg.assistant.streaming > .stream-tail > :last-child::after,
+.msg.assistant.streaming > .stream-tail:empty::after,
+.msg.assistant.streaming:not(:has(> .stream-tail)) > :last-child::after,
 .msg-note.streaming > :last-child::after {
   content: "▍"; display: inline-block; margin-left: 2px; color: var(--signal);
   animation: stream-caret .9s steps(1) infinite;

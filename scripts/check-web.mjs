@@ -530,7 +530,8 @@ const pill = auth.getEl("#quota-pill");
 if (pill.hidden || pill.textContent !== "79%") throw new Error("Expected Gemini quota on first render");
 for (const [model, value] of [["claude-opus", "17.4%"], ["unknown", ""], ["gemini-4-neon", "79%"]]) {
   auth.updateRouter({ alive: true, status: "idle", kind: "agy", machine: "mac", model });
-  if (pill.textContent !== value || pill.hidden !== !value) throw new Error("Wrong quota after switch to " + model);
+  await Promise.resolve();
+  if (pill.textContent !== value || pill.hidden !== !value) throw new Error(`Wrong quota after switch to ${model}: got text=${JSON.stringify(pill.textContent)} hidden=${pill.hidden}`);
 }
 // 4. Named SSE ping heartbeat + foreground/zombie recovery + de1d819 receipts + de08d54 --opt inline focus & IME preservation.
 async function runSSERecoveryTests() {
@@ -1596,6 +1597,7 @@ async function runScrollAndWrapTests() {
   assert.equal(superScroller.scrollTop, 300, "Scrolled-up reader must NOT be pulled to bottom on new event");
 
   // Case 2: Reader at bottom -> tall new Collie reply brings its top into view instead of jumping to scrollHeight.
+  await new Promise((r) => setTimeout(r, 80));
   superScroller.scrollHeight = 2400;
   superScroller.clientHeight = 600;
   superScroller.scrollTop = 1790; // atBottom (< 80px from bottom)
@@ -4420,11 +4422,13 @@ async function runRoleMentionAutocompleteTests() {
   // Composer: SSE roles cleared -> active highlight clears immediately
   fireInput("让@前端 把UI改一下");
   assert.equal(wrap.classList.contains("has-role-hl"), true);
+  await new Promise((r) => setTimeout(r, 80));
   sseSuperHandler({ data: JSON.stringify({ router: { alive: true, status: "idle", kind: "codex" }, entries: [], workers: [], pending: [], roles: [] }) });
   assert.equal(wrap.classList.contains("has-role-hl"), false, "Clearing sup.roles via SSE must deactivate composer highlight");
   assert.equal(hl.innerHTML, "", "Clearing sup.roles via SSE must clear mirror layer HTML");
 
   // Sent human message bubble: renders .rm-chip for prose mentions, ignores email & inline/fenced code blocks
+  await new Promise((r) => setTimeout(r, 80));
   sseSuperHandler({
     data: JSON.stringify({
       router: { alive: true, status: "idle", kind: "codex" },
@@ -4700,7 +4704,7 @@ async function runSidebarStructuredWorkerAlignmentTests() {
     }),
   });
   for (const fn of (docListeners.get("visibilitychange") || [])) fn();
-  await new Promise((r) => setTimeout(r, 40));
+  await new Promise((r) => setTimeout(r, 80));
   sseSuperHandler({
     data: JSON.stringify({
       router: { alive: true, status: "idle", kind: "codex", machine: "win" },
@@ -7595,4 +7599,769 @@ async function runCompactLauncherDirPickerAndSettingsWorkbenchTests() {
 
 await runCompactLauncherDirPickerAndSettingsWorkbenchTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench).");
+// ───────────────────────────── GitHub PAT Card, Project Repo Page & Dual-State True Streaming
+async function runGithubPatAndProjectRepoTests() {
+  const createRepoHarness = async ({
+    initHash = "#/settings",
+    machines = [
+      { id: "", name: "Hub", os: "linux/amd64", home: "/home/ubuntu", local: true, online: true, agents: ["codex", "agy"] },
+      { id: "wlc", name: "Win", os: "windows/amd64", home: "C:\\Users\\alice", local: false, online: true, agents: ["codex", "agy"] },
+    ],
+    projects = [
+      { id: "prj_1", name: "Collie", machine: "wlc", cwd: "C:\\repo\\collie", kind: "codex", github_repo: "Tdcle/collie", github_repo_id: 42 },
+    ],
+    patStatus = { configured: true, masked: "********", login: "tdcle", tested_at: "2026-12-29T02:00:00Z", ok: true, error_code: "" },
+    gitResp = { head: "0123456789abcdef0123456789abcdef01234567", branch: "main", branches: ["main", "feat/ui"], dirty: false, remotes: { origin: "Tdcle/collie" } },
+    gitErr = null,
+    gitWriteErr = null,
+    pullsResp = { items: [], page: 1, per_page: 20, has_next: false },
+    pullsErr = null,
+    issuesResp = { items: [], page: 1, per_page: 20, has_next: false },
+    detailMap = {},
+    dispatchFailOnce = false,
+  } = {}) => {
+    const els = new Map();
+    const docListeners = new Map();
+    const elListeners = new Map();
+    const calls = [];
+    const sessStore = new Map();
+    let curPat = { ...patStatus };
+    let curGit = gitResp ? { ...gitResp } : null;
+    let curProjects = projects.map((p) => ({ ...p }));
+    let curGitErr = gitErr;
+    let curGitWriteErr = gitWriteErr;
+    let curPullsErr = pullsErr;
+    let curDispatchFail = dispatchFailOnce;
+    let curPutErr = null;
+    let curTestResp = null;
+
+    const makeEl = (id = "") => {
+      const classes = new Set();
+      const el = {
+        id, hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false, disabled: false,
+        dataset: {}, style: { setProperty() {} },
+        children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 800, clientHeight: 600, offsetWidth: 260,
+        selectedOptions: [], selectionStart: 0, selectionEnd: 0,
+        classList: {
+          add(...cs) { cs.forEach((c) => c && classes.add(c)); },
+          remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+          toggle(c, f) { const on = f === undefined ? !classes.has(c) : Boolean(f); if (on) classes.add(c); else classes.delete(c); return on; },
+          contains(c) { return classes.has(c); },
+        },
+        addEventListener(ev, fn) {
+          const k = `${id}:${ev}`;
+          (elListeners.get(k) || elListeners.set(k, []).get(k)).push(fn);
+        },
+        removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+        setAttribute(k, v) { el["attr_" + k] = String(v); },
+        removeAttribute(k) { delete el["attr_" + k]; },
+        focus() { ctx.document.activeElement = el; },
+        select() {}, click() {}, scrollTo() {}, scrollIntoView() {},
+        setSelectionRange(s, e) { el.selectionStart = s; el.selectionEnd = e; },
+        getBoundingClientRect() { return { left: 0, top: 0, right: 900, bottom: 40, width: 80, height: 32 }; },
+        querySelector(s) {
+          if (s === "#gh-pat-input") return getEl("#gh-pat-input");
+          if (s === "#gh-branch-new-name") return getEl("#gh-branch-new-name");
+          if (s === "#gh-bind-input") return getEl("#gh-bind-input");
+          if (s === "#gh-search") return getEl("#gh-search");
+          return getEl(s);
+        },
+        querySelectorAll: () => [],
+        closest: () => null,
+        showModal() { el.open = true; },
+        close() { el.open = false; },
+      };
+      el.parentElement = el;
+      el.parentNode = el;
+      return el;
+    };
+    const getEl = (s) => {
+      if (!els.has(s)) els.set(s, makeEl(s));
+      return els.get(s);
+    };
+    for (const id of ["#app", "#login", "#v-collie", "#v-panel", "#v-devices", "#v-ext", "#detail", "#panel-body", "#confirm-dlg", "#confirm-form", "#confirm-ok", "#confirm-title", "#confirm-msg", "#confirm-sub", "#settings-form", "#settings-actions", "#settings-dirty-hint", "#super-input", "#github-pat-sec", "#gh-pat-input", "#proj-pop-menu", "#cmdk", "#cmdk-input", "#cmdk-list"]) {
+      getEl(id);
+    }
+    const sf = getEl("#settings-form");
+    for (const k of ["router_machine", "router_kind", "router_model", "router_effort", "router_args", "worker_machine", "worker_kind", "worker_model", "worker_effort", "worker_cwd", "rotate_pct", "dream_at", "notify_lark", "notify_level", "notify_webhook"]) {
+      sf[k] = makeEl(`sf_${k}`);
+      if (k.endsWith("_kind")) sf[k].value = "codex";
+    }
+    const loc = {
+      href: "https://127.0.0.1/" + initHash,
+      origin: "https://127.0.0.1",
+      pathname: "/", search: "", hash: initHash, hostname: "127.0.0.1", protocol: "https:",
+      replace(h) { this.hash = h; }, reload() {},
+    };
+    const ctx = {
+      console,
+      setTimeout: (fn, ms) => {
+        if (ms >= 1000) {
+          const t = globalThis.setTimeout(fn, ms);
+          t.unref?.();
+          return t;
+        }
+        return ms > 0 ? globalThis.setTimeout(fn, Math.min(ms, 5)) : (Promise.resolve().then(fn), 1);
+      },
+      clearTimeout: (id) => globalThis.clearTimeout(id),
+      setInterval: () => 1,
+      clearInterval() {},
+      requestAnimationFrame: (fn) => { fn(); return 1; },
+      cancelAnimationFrame() {},
+      URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController,
+      crypto: globalThis.crypto, CSS: { escape: (s) => s },
+      innerWidth: 1440, innerHeight: 900, isSecureContext: true,
+      navigator: { platform: "Win32", clipboard: { writeText: async () => {} } },
+      localStorage: { getItem: () => null, setItem() {} },
+      sessionStorage: {
+        getItem: (k) => sessStore.get(k) ?? null,
+        setItem: (k, v) => sessStore.set(k, String(v)),
+        removeItem: (k) => sessStore.delete(k),
+      },
+      location: loc,
+      history: { state: { collieIdx: 0 }, replaceState(st, _, h) { if (h) loc.hash = h.startsWith("#") ? h : loc.hash; } },
+      matchMedia: (q) => ({ matches: q.includes("min-width: 1200"), addEventListener() {} }),
+      MutationObserver: class { observe() {} },
+      EventSource: class {
+        static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
+        constructor() { this.readyState = 1; }
+        addEventListener() {}
+        close() { this.readyState = 2; }
+      },
+      Event: class { constructor(t) { this.type = t; } },
+      CustomEvent: class { constructor(t, o) { this.type = t; this.detail = o?.detail; } },
+      dispatchEvent() {},
+      addEventListener() {},
+      document: {
+        hidden: false, title: "Collie", body: getEl("body"), documentElement: getEl("html"), activeElement: null,
+        hasFocus: () => true,
+        getElementById: (id) => getEl("#" + id),
+        querySelector: (s) => getEl(s),
+        querySelectorAll: () => [],
+        createElement: (t) => makeEl(t),
+        addEventListener(ev, fn) {
+          (docListeners.get(ev) || docListeners.set(ev, []).get(ev)).push(fn);
+        },
+        removeEventListener() {},
+        dispatchEvent() {},
+      },
+      fetch: async (u, init = {}) => {
+        const s = String(u);
+        const method = String(init.method || "GET").toUpperCase();
+        const body = init.body ? JSON.parse(init.body) : null;
+        calls.push({ url: s, method, body });
+        const jsonRes = (status, data) => ({ ok: status >= 200 && status < 300, status, statusText: String(status), type: "basic", headers: { get: () => "" }, json: async () => data });
+
+        if (s === "/api/github/status" && method === "GET") return jsonRes(200, curPat);
+        if (s === "/api/github/token" && method === "PUT") {
+          if (curPutErr) return jsonRes(curPutErr.status, { ...curPat, ok: false, error_code: curPutErr.code });
+          curPat = { configured: true, masked: "********", login: "octocat", tested_at: "2026-12-29T03:00:00Z", ok: true, error_code: "" };
+          return jsonRes(200, curPat);
+        }
+        if (s === "/api/github/token" && method === "DELETE") {
+          curPat = { configured: false, masked: "", login: "", tested_at: "", ok: false, error_code: "" };
+          return jsonRes(200, curPat);
+        }
+        if (s === "/api/github/test" && method === "POST") {
+          if (curTestResp) return jsonRes(curTestResp.status, curTestResp.data);
+          return jsonRes(200, { ...curPat, tested_at: "2026-12-29T03:10:00Z" });
+        }
+        if (/\/api\/projects\/[^/]+\/git$/.test(s) && method === "GET") {
+          if (curGitErr) return jsonRes(curGitErr.status, { error_code: curGitErr.code });
+          return jsonRes(200, curGit);
+        }
+        if (/\/api\/projects\/[^/]+\/git\/(switch|create)$/.test(s) && method === "POST") {
+          if (curGitWriteErr) {
+            const errObj = curGitWriteErr;
+            if (errObj.clearAfter) curGitWriteErr = null;
+            return jsonRes(errObj.status, { error_code: errObj.code });
+          }
+          curGit = { ...curGit, branch: body.name, branches: [...new Set([...(curGit?.branches || []), body.name])] };
+          return jsonRes(200, curGit);
+        }
+        if (/\/api\/projects\/[^/]+\/github\/bind$/.test(s) && method === "POST") {
+          const pid = decodeURIComponent(s.split("/")[3]);
+          if (body.action === "unbind") {
+            curProjects = curProjects.map((p) => p.id === pid ? { ...p, github_repo: "", github_repo_id: 0 } : p);
+          } else if (body.action === "refresh") {
+            curProjects = curProjects.map((p) => p.id === pid ? { ...p, github_repo: "Tdcle/collie-renamed" } : p);
+          } else {
+            const repo = body.repo || curGit?.remotes?.[body.remote || "origin"] || "Tdcle/collie";
+            curProjects = curProjects.map((p) => p.id === pid ? { ...p, github_repo: repo, github_repo_id: 42 } : p);
+          }
+          return jsonRes(200, { ok: true, project: curProjects.find((p) => p.id === pid) });
+        }
+        if (/\/api\/projects\/[^/]+\/github\/pulls\?/.test(s)) {
+          if (curPullsErr) return jsonRes(curPullsErr.status, { error_code: curPullsErr.code });
+          return jsonRes(200, pullsResp);
+        }
+        if (/\/api\/projects\/[^/]+\/github\/issues\?/.test(s)) {
+          return jsonRes(200, issuesResp);
+        }
+        const dm = s.match(/\/api\/projects\/[^/]+\/github\/(pulls|issues)\/(\d+)$/);
+        if (dm) {
+          const key = `${dm[1]}:${dm[2]}`;
+          return jsonRes(200, detailMap[key] || { item: { number: +dm[2], title: "Item", body: "" }, comments: [], comments_has_next: false, comments_error_code: "" });
+        }
+        if (/\/api\/projects\/[^/]+\/github\/dispatch$/.test(s) && method === "POST") {
+          if (curDispatchFail) {
+            curDispatchFail = false;
+            return jsonRes(502, { error_code: "github_unreachable" });
+          }
+          return jsonRes(200, { entry: "e999", trigger: "t1000" });
+        }
+        if (s.includes("/api/super/settings")) {
+          return jsonRes(200, {
+            settings: {
+              router_kind: "codex", router_machine: "", router_model: "gpt-5.4", router_effort: "medium",
+              worker_kind: "codex", worker_machine: "wlc", worker_cwd: "~", worker_model: "gpt-5.4", worker_effort: "medium",
+              rotate_pct: 60, dream_at: "04:00", notify_lark: true, notify_level: "normal", notify_webhook: "",
+              roles: [],
+            },
+            policies: [], router_dir: "/home/ubuntu/.collie",
+          });
+        }
+        if (s.includes("/api/models?")) return jsonRes(200, { default: "gpt-5.4", default_effort: "medium", models: [{ id: "gpt-5.4", label: "GPT-5.4", efforts: ["medium"] }] });
+        if (s.includes("/api/super/lark")) return jsonRes(200, { ready: true, who: "Alice" });
+        if (s.includes("/api/super")) return jsonRes(200, { router: { alive: true, status: "idle", kind: "codex" }, entries: [], workers: [], pending: [] });
+        if (s.includes("/api/external")) return jsonRes(200, { sessions: [] });
+        if (s.includes("/api/history")) return jsonRes(200, { sessions: [] });
+        if (s.includes("/api/quotas")) return jsonRes(200, { machines: [] });
+        if (s.includes("/_local/info")) return jsonRes(200, { machine_id: "wlc", can_open: false, can_pick_dir: false });
+        return jsonRes(200, { ok: true, machines, projects: curProjects, agents: [], shells: [], hubs: [], session_meta: {} });
+      },
+    };
+    ctx.window = ctx; ctx.self = ctx;
+    vm.createContext(ctx);
+    vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+    vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+    vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+    vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+    vm.runInContext(withFixture(appJS, "route, openPanel, openSplit, isSplitOpen, buildCmdkItems, setReply, getProjRepoState, renderProjectRepoDOM, githubErrorText, safeGithubUrl, genDispatchClientId, bindSettings, settingsFormSnapshot, syncSettingsDirty"), ctx, { filename: "web/app.js" });
+    await new Promise((r) => setTimeout(r, 40));
+    const emitPanel = async (ev, payload) => {
+      if (payload?.target && typeof payload.target.closest !== "function") {
+        payload.target.closest = () => null;
+      }
+      for (const fn of (elListeners.get(`#panel-body:${ev}`) || [])) await fn(payload);
+    };
+    const emitDoc = async (ev, payload) => {
+      for (const fn of (docListeners.get(ev) || [])) await fn(payload);
+    };
+    const submitConfirm = async () => {
+      assert.equal(getEl("#confirm-dlg").open, true, "Expected #confirm-dlg to open");
+      for (const fn of (elListeners.get("#confirm-form:submit") || [])) await fn({ preventDefault() {} });
+      await new Promise((r) => setTimeout(r, 20));
+    };
+    return {
+      ctx, getEl, calls, sessStore, emitPanel, emitDoc, submitConfirm,
+      setPutErr: (e) => { curPutErr = e; },
+      setTestResp: (r) => { curTestResp = r; },
+      setGit: (g) => { curGit = g; },
+      setGitErr: (e) => { curGitErr = e; },
+      setGitWriteErr: (e) => { curGitWriteErr = e; },
+      setPullsErr: (e) => { curPullsErr = e; },
+      setDispatchFail: (b) => { curDispatchFail = b; },
+      setProjects: (ps) => { curProjects = ps; },
+    };
+  };
+
+  // 1) GitHub PAT Card tests
+  const patEnv = await createRepoHarness({ initHash: "#/settings" });
+  const settingsHTML = patEnv.getEl("#panel-body").innerHTML;
+  assert(settingsHTML.includes('id="github-pat-sec"') && settingsHTML.indexOf('id="github-pat-sec"') > settingsHTML.indexOf("</form>"),
+    "GitHub PAT card must sit outside #settings-form");
+  const patHTML = patEnv.getEl("#github-pat-sec").innerHTML;
+  assert(patHTML.includes("@tdcle") && patHTML.includes("********") && patHTML.includes("上次检验"),
+    "PAT card must show @login, masked suffix, and tested_at");
+  assert(!patHTML.includes("ghp_"), "PAT card must never echo plaintext token");
+
+  // PUT 400 preserves input value
+  patEnv.setPutErr({ status: 400, code: "invalid_token" });
+  patEnv.getEl("#gh-pat-input").value = "ghp_bad_token_value";
+  await patEnv.emitPanel("submit", { target: { id: "gh-pat-form", querySelector: (s) => patEnv.getEl(s) }, preventDefault() {} });
+  assert.equal(patEnv.getEl("#gh-pat-input").value, "ghp_bad_token_value", "Invalid PUT must preserve input value");
+
+  // PUT 200 clears input value and updates @octocat
+  patEnv.setPutErr(null);
+  await patEnv.emitPanel("submit", { target: { id: "gh-pat-form", querySelector: (s) => patEnv.getEl(s) }, preventDefault() {} });
+  assert.equal(patEnv.getEl("#gh-pat-input").value, "", "Successful PUT must clear #gh-pat-input");
+  assert(patEnv.getEl("#github-pat-sec").innerHTML.includes("@octocat"), "Successful PUT must update @login badge");
+  assert.equal(patEnv.getEl("#settings-actions").classList.contains("is-dirty"), false, "PAT save must not dirty #settings-form");
+
+  // POST /api/github/test sends bodyless POST
+  patEnv.setTestResp({ status: 200, data: { configured: true, masked: "********", login: "octocat", tested_at: "2026-12-29T03:20:00Z", ok: true, error_code: "" } });
+  await patEnv.emitPanel("click", { target: { closest: (s) => s === "[data-gh-pat]" ? { dataset: { ghPat: "test" } } : null } });
+  const testCall = patEnv.calls.find((c) => c.url === "/api/github/test");
+  assert(testCall && testCall.method === "POST" && testCall.body === null, "POST /api/github/test must be bodyless");
+
+  // DELETE requires #confirm-dlg confirmation
+  await patEnv.emitPanel("click", { target: { closest: (s) => s === "[data-gh-pat]" ? { dataset: { ghPat: "clear" } } : null } });
+  assert(!patEnv.calls.some((c) => c.method === "DELETE"), "DELETE must not fire before #confirm-dlg approval");
+  await patEnv.submitConfirm();
+  assert(patEnv.calls.some((c) => c.url === "/api/github/token" && c.method === "DELETE"), "DELETE must fire after #confirm-dlg approval");
+
+  // ?focus=github highlights #github-pat-sec
+  patEnv.ctx.location.hash = "#/settings/collie?focus=github";
+  patEnv.ctx.fixture.route();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(patEnv.getEl("#github-pat-sec").classList.contains("is-focus"), true, "?focus=github must highlight #github-pat-sec");
+
+  // #/hooks remains intact
+  patEnv.ctx.location.hash = "#/hooks";
+  patEnv.ctx.fixture.route();
+  await new Promise((r) => setTimeout(r, 25));
+  assert(patEnv.getEl("#panel-body").innerHTML.includes("policies") || patEnv.getEl("#panel-body").innerHTML.includes("save-policies"),
+    "#/hooks must remain untouched");
+
+  // 2) Project Repo Page (#/project/<id>) entry points, split-pane auto-close, branch guards, PR/Issue, dispatch
+  const pullsFixture = {
+    items: [{
+      number: 77, title: "Fix streaming flicker", state: "open", draft: false, updated_at: "2026-12-29T02:00:00Z",
+      html_url: "https://github.com/Tdcle/collie/pull/77", user: { login: "alice" }, comments: 4,
+      head: { ref: "feat/stream", sha: "aaaa" }, base: { ref: "main", sha: "bbbb" },
+    }],
+    page: 1, per_page: 20, has_next: true,
+  };
+  const prDetail = {
+    item: { ...pullsFixture.items[0], body: "Body <script>alert(1)</script> **bold**", html_url: "https://evil.example/x" },
+    comments: [
+      { user: { login: "u1" }, body: "c1", created_at: "2026-12-29T01:00:00Z" },
+      { user: { login: "u2" }, body: "c2", created_at: "2026-12-29T01:10:00Z" },
+      { user: { login: "u3" }, body: "c3", created_at: "2026-12-29T01:20:00Z" },
+      { user: { login: "u4" }, body: "c4", created_at: "2026-12-29T01:30:00Z" },
+    ],
+    comments_has_next: true,
+    comments_error_code: "",
+    ci: { state: "failure", sources: { checks: "failure" }, errors: {} },
+  };
+  const repoEnv = await createRepoHarness({
+    initHash: "#/collie",
+    pullsResp: pullsFixture,
+    issuesResp: { items: [], page: 1, per_page: 20, has_next: true },
+    detailMap: { "pulls:77": prDetail },
+  });
+  // Entry point 1: ⌘K item
+  const cmdkGroups = repoEnv.ctx.fixture.buildCmdkItems("Collie");
+  const repoCmd = cmdkGroups.flatMap((g) => g[1]).find((it) => it.key === "project-repo/prj_1");
+  assert(repoCmd, "⌘K must include 项目仓库 entry");
+
+  // Open desktop split pane on #/collie, then click .proj-repo-btn -> split pane auto-closes
+  repoEnv.ctx.fixture.openSplit({ kind: "ext", id: "cx-1", href: "#/x/cx-1" });
+  assert.equal(repoEnv.ctx.fixture.isSplitOpen(), true);
+  await repoEnv.emitDoc("click", {
+    defaultPrevented: false, button: 0, preventDefault() {}, stopPropagation() {},
+    target: { closest: (s) => s === "[data-proj-repo]" ? { dataset: { projRepo: "prj_1" } } : null },
+  });
+  repoEnv.ctx.fixture.route();
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(repoEnv.ctx.location.hash, "#/project/prj_1", ".proj-repo-btn must navigate to #/project/prj_1");
+  assert.equal(repoEnv.ctx.fixture.isSplitOpen(), false, "Navigating to #/project/<id> must auto-close desktop split pane");
+
+  // Entry point 2: #proj-pop-menu [data-pact="repo"]
+  repoEnv.ctx.location.hash = "#/collie";
+  repoEnv.ctx.fixture.route();
+  await new Promise((r) => setTimeout(r, 15));
+  await repoEnv.emitDoc("click", {
+    defaultPrevented: false, button: 0, preventDefault() {}, stopPropagation() {},
+    target: { closest: (s) => s === "[data-pmenu]" ? { dataset: { pmenu: "prj_1" }, classList: { add() {}, remove() {} }, getBoundingClientRect: () => ({ right: 100, bottom: 100, top: 80 }) } : null },
+  });
+  await repoEnv.emitDoc("click", {
+    defaultPrevented: false, button: 0, preventDefault() {}, stopPropagation() {},
+    target: { closest: (s) => s === "#proj-pop-menu [data-pact]" ? { dataset: { pact: "repo" } } : null },
+  });
+  repoEnv.ctx.fixture.route();
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(repoEnv.ctx.location.hash, "#/project/prj_1", "#proj-pop-menu [data-pact=repo] must navigate to #/project/prj_1");
+
+  // Verify branch switch sends exact {name, expected_head}
+  await repoEnv.emitPanel("change", { target: { id: "gh-branch-sel", value: "feat/ui" } });
+  await new Promise((r) => setTimeout(r, 20));
+  const swCall = repoEnv.calls.find((c) => c.url.endsWith("/git/switch"));
+  assert.deepEqual(swCall.body, { name: "feat/ui", expected_head: "0123456789abcdef0123456789abcdef01234567" });
+
+  // Verify head_changed triggers ONE read-only GET refresh and NEVER auto-retries write POST
+  const gitGetsBefore = repoEnv.calls.filter((c) => c.url.endsWith("/git") && c.method === "GET").length;
+  const gitPostsBefore = repoEnv.calls.filter((c) => c.url.endsWith("/git/switch") && c.method === "POST").length;
+  repoEnv.setGitWriteErr({ status: 409, code: "head_changed", clearAfter: true });
+  await repoEnv.emitPanel("change", { target: { id: "gh-branch-sel", value: "main" } });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(repoEnv.calls.filter((c) => c.url.endsWith("/git/switch") && c.method === "POST").length, gitPostsBefore + 1, "head_changed must NOT auto-retry write POST");
+  assert.equal(repoEnv.calls.filter((c) => c.url.endsWith("/git") && c.method === "GET").length, gitGetsBefore + 1, "head_changed must perform one read-only GET refresh");
+  assert(repoEnv.getEl("#panel-body").innerHTML.includes("本地 HEAD 已发生变化"), "head_changed banner must display clear Chinese message");
+
+  // Branch error banners: dirty_worktree, workspace_busy, node_upgrade_required
+  for (const [code, needle] of [
+    ["dirty_worktree", "未提交改动"],
+    ["workspace_busy", "正被运行中的任务占用"],
+    ["node_upgrade_required", "升级节点"],
+  ]) {
+    repoEnv.setGitErr({ status: 409, code });
+    await repoEnv.emitPanel("click", { target: { closest: (s) => s === "[data-gh-act]" ? { dataset: { ghAct: "git-refresh" } } : null } });
+    await new Promise((r) => setTimeout(r, 20));
+    assert(repoEnv.getEl("#panel-body").innerHTML.includes(needle), `Branch error ${code} must render message containing ${needle}`);
+  }
+  repoEnv.setGitErr(null);
+
+  // Dirty worktree disables switch/create
+  repoEnv.setGit({ head: "0123456789abcdef0123456789abcdef01234567", branch: "main", branches: ["main"], dirty: true, remotes: { origin: "Tdcle/collie" } });
+  await repoEnv.emitPanel("click", { target: { closest: (s) => s === "[data-gh-act]" ? { dataset: { ghAct: "git-refresh" } } : null } });
+  await new Promise((r) => setTimeout(r, 20));
+  assert(repoEnv.getEl("#panel-body").innerHTML.includes("有未提交改动"), "Dirty worktree must display dirty badge");
+  assert(repoEnv.getEl("#panel-body").innerHTML.includes('data-gh-act="create-toggle" disabled'), "Dirty worktree must disable + 新建");
+
+  // Accordion PR detail: XSS-safe md(), CI failure highlights 修 CI, max 3 comments, safeGithubUrl drops evil link
+  await repoEnv.emitPanel("click", { target: { closest: (s) => s === "[data-gh-item]" ? { dataset: { ghItem: "77" } } : null } });
+  await new Promise((r) => setTimeout(r, 30));
+  const accHTML = repoEnv.getEl("#panel-body").innerHTML;
+  assert(!accHTML.includes("<script>") && accHTML.includes("&lt;script&gt;"), "PR body must escape HTML safely via md()");
+  assert(accHTML.includes("gh-btn-ci-fail"), "CI failure must highlight 修 CI button");
+  assert(!accHTML.includes("u1") && accHTML.includes("u2") && accHTML.includes("u3") && accHTML.includes("u4"), "Must show only the last 3 comments");
+  assert(!accHTML.includes("https://evil.example"), "safeGithubUrl must reject non-github.com URLs");
+  assert.equal(repoEnv.ctx.fixture.safeGithubUrl("https://github.com/Tdcle/collie/pull/77"), "https://github.com/Tdcle/collie/pull/77");
+
+  // Dispatch: preserves #super-input / replyTo / sessionStorage draft, reuses 32-hex client_id on transient failure, clears on 200
+  repoEnv.getEl("#super-input").value = "keep my draft";
+  repoEnv.sessStore.set("collie.superDraft", JSON.stringify({ text: "keep my draft", re: { entry: "e1", who: "Collie", text: "q" } }));
+  repoEnv.ctx.fixture.setReply({ entry: "e1", who: "Collie", text: "q" }, { focus: false });
+  repoEnv.setDispatchFail(true);
+  await repoEnv.emitPanel("click", { target: { closest: (s) => s === "[data-gh-dispatch]" ? { dataset: { ghDispatch: "ci", kind: "pull", num: "77" } } : null } });
+  await repoEnv.submitConfirm();
+  const d1 = repoEnv.calls.filter((c) => c.url.endsWith("/github/dispatch"))[0];
+  assert.deepEqual(Object.keys(d1.body).sort(), ["client_id", "kind", "number"], "Dispatch body must contain ONLY kind, number, client_id");
+  assert.match(d1.body.client_id, /^[0-9a-f]{32}$/, "client_id must be 32 lowercase hex chars");
+
+  await repoEnv.emitPanel("click", { target: { closest: (s) => s === "[data-gh-dispatch]" ? { dataset: { ghDispatch: "ci", kind: "pull", num: "77" } } : null } });
+  await repoEnv.submitConfirm();
+  const d2 = repoEnv.calls.filter((c) => c.url.endsWith("/github/dispatch"))[1];
+  assert.equal(d2.body.client_id, d1.body.client_id, "Transient dispatch retry must reuse client_id");
+  assert.equal(repoEnv.ctx.location.hash, "#/collie", "Successful dispatch must navigate to #/collie");
+  assert.equal(repoEnv.getEl("#super-input").value, "keep my draft", "Dispatch must not clobber #super-input draft");
+  assert(repoEnv.sessStore.get("collie.superDraft")?.includes("keep my draft"), "Dispatch must not clobber sessionStorage draft");
+
+  // Issue tab empty-page has_next pagination
+  repoEnv.ctx.location.hash = "#/project/prj_1";
+  repoEnv.ctx.fixture.route();
+  await new Promise((r) => setTimeout(r, 25));
+  await repoEnv.emitPanel("click", { target: { closest: (s) => s === "[data-gh-tab]" ? { dataset: { ghTab: "issues" } } : null } });
+  await new Promise((r) => setTimeout(r, 25));
+  assert(repoEnv.getEl("#panel-body").innerHTML.includes("本页都是已过滤条目"), "Empty issue page with has_next=true must show next-page hint");
+
+  // Degraded states: token_required, invalid_token, not_git_repo, repo_renamed, Win offline (branch greyed out, PR/Issue still works)
+  repoEnv.setGitErr({ status: 400, code: "not_git_repo" });
+  await repoEnv.emitPanel("click", { target: { closest: (s) => s === "[data-gh-act]" ? { dataset: { ghAct: "git-refresh" } } : null } });
+  await new Promise((r) => setTimeout(r, 20));
+  assert(repoEnv.getEl("#panel-body").innerHTML.includes("非 Git 目录"), "not_git_repo must display 非 Git 目录");
+  repoEnv.setGitErr(null);
+
+  repoEnv.setPullsErr({ status: 400, code: "token_required" });
+  await repoEnv.emitPanel("click", { target: { closest: (s) => s === "[data-gh-tab]" ? { dataset: { ghTab: "pulls" } } : null } });
+  await new Promise((r) => setTimeout(r, 25));
+  assert(repoEnv.getEl("#panel-body").innerHTML.includes("#/settings/collie?focus=github"), "token_required must link to #/settings/collie?focus=github");
+
+  repoEnv.setPullsErr({ status: 400, code: "invalid_token" });
+  await repoEnv.emitPanel("click", { target: { closest: (s) => s === "[data-gh-act]" ? { dataset: { ghAct: "items-refresh" } } : null } });
+  await new Promise((r) => setTimeout(r, 25));
+  const invHTML = repoEnv.getEl("#panel-body").innerHTML;
+  assert(invHTML.includes("检查 GitHub PAT") && invHTML.includes("#/settings/collie?focus=github"), "invalid_token must show 检查 GitHub PAT linking to #/settings/collie?focus=github");
+
+  repoEnv.setPullsErr({ status: 409, code: "repo_renamed" });
+  await repoEnv.emitPanel("click", { target: { closest: (s) => s === "[data-gh-act]" ? { dataset: { ghAct: "items-refresh" } } : null } });
+  await new Promise((r) => setTimeout(r, 25));
+  assert(repoEnv.getEl("#panel-body").innerHTML.includes("data-gh-bind-refresh"), "repo_renamed must show refresh repo button");
+
+  // CI unknown with ci.errors must never falsely report CI 通过
+  const ciErrEnv = await createRepoHarness({
+    initHash: "#/project/prj_1",
+    pullsResp: pullsFixture,
+    detailMap: {
+      "pulls:77": {
+        item: pullsFixture.items[0],
+        comments: [],
+        comments_has_next: false,
+        comments_error_code: "",
+        ci: { state: "success", sources: { statuses: "success" }, errors: { checks: "rate_limited" } },
+      },
+    },
+  });
+  await ciErrEnv.emitPanel("click", { target: { closest: (s) => s === "[data-gh-item]" ? { dataset: { ghItem: "77" } } : null } });
+  await new Promise((r) => setTimeout(r, 30));
+  const ciErrHTML = ciErrEnv.getEl("#panel-body").innerHTML;
+  assert(ciErrHTML.includes("CI 状态未知") && ciErrHTML.includes("is-attn") && !ciErrHTML.includes("CI 通过"),
+    "ci.errors must render CI 状态未知 (is-attn) and never falsely render CI 通过");
+
+  const offEnv = await createRepoHarness({
+    initHash: "#/project/prj_1",
+    machines: [
+      { id: "", name: "Hub", os: "linux/amd64", home: "/home/ubuntu", local: true, online: true, agents: ["codex"] },
+      { id: "wlc", name: "Win", os: "windows/amd64", home: "C:\\Users\\alice", local: false, online: false, agents: ["codex"] },
+    ],
+    gitErr: { status: 503, code: "machine_offline" },
+    pullsResp: pullsFixture,
+  });
+  const offHTML = offEnv.getEl("#panel-body").innerHTML;
+  assert(offHTML.includes("gh-branch-card is-offline"), "Offline machine must grey out branch card");
+  assert(offHTML.includes("Fix streaming flicker"), "Offline machine must keep PR/Issue card usable");
+
+  // Non-origin remote bind
+  const remEnv = await createRepoHarness({
+    initHash: "#/project/prj_1",
+    projects: [{ id: "prj_1", name: "Collie", machine: "wlc", cwd: "C:\\repo\\collie", kind: "codex" }],
+    gitResp: { head: "0123456789abcdef0123456789abcdef01234567", branch: "main", branches: ["main"], dirty: false, remotes: { upstream: "Tdcle/collie" } },
+  });
+  assert(remEnv.getEl("#panel-body").innerHTML.includes('data-gh-bind-remote="upstream"'), "Non-origin remote must bind using detected remote name");
+
+  // CSS contract assertions (touch target >=28px, zero drawer, inline stream-tail caret)
+  const ghCSS = fs.readFileSync("web/css/06-project-github.css", "utf8");
+  assert(ghCSS.includes("@media (hover: none)") && ghCSS.includes("min-width: 28px") && ghCSS.includes("min-height: 28px"), "Touch .proj-act must be >=28px");
+  assert(!/drawer|side-sheet/i.test(ghCSS), "Zero drawer CSS allowed");
+  const convCSS = fs.readFileSync("web/css/01-conversation-composer.css", "utf8");
+  assert(convCSS.includes(".msg.assistant.streaming > .stream-tail"), "Streaming caret CSS must target .stream-tail");
+}
+
+async function runDualStateStreamingAndRecoveryTests() {
+  // Minimal DOM node supporting real child-list identity checks (===)
+  const makeNode = (tag = "div", id = "") => {
+    const classes = new Set();
+    const n = {
+      nodeType: 1, tagName: tag.toUpperCase(), id, hidden: false, value: "", textContent: "", title: "", href: "",
+      dataset: {}, style: { setProperty() {} }, scrollTop: 0, scrollHeight: 800, clientHeight: 600,
+      selectedOptions: [], selectionStart: 0, selectionEnd: 0,
+      children: [],
+      _html: "",
+      classList: {
+        add(...cs) { cs.forEach((c) => c && classes.add(c)); },
+        remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+        toggle(c, f) { const on = f === undefined ? !classes.has(c) : Boolean(f); if (on) classes.add(c); else classes.delete(c); return on; },
+        contains(c) { return classes.has(c); },
+      },
+      get className() { return [...classes].join(" "); },
+      set className(v) { classes.clear(); String(v || "").split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
+      get childElementCount() { return n.children.length; },
+      get lastElementChild() { return n.children[n.children.length - 1] || null; },
+      get innerHTML() { return n._html; },
+      set innerHTML(v) {
+        n._html = String(v || "");
+        n.children = [];
+        if (n.classList.contains("msg") && n._html.includes("stream-frozen")) {
+          const f = makeNode("div"); f.className = "stream-frozen";
+          const t = makeNode("div"); t.className = "stream-tail";
+          n.children.push(f, t);
+        }
+      },
+      appendChild(child) { n.children.push(child); child.parentNode = n; return child; },
+      append(...items) { items.forEach((it) => typeof it === "object" && it && n.appendChild(it)); },
+      remove() {
+        if (!n.parentNode) return;
+        const idx = n.parentNode.children.indexOf(n);
+        if (idx >= 0) n.parentNode.children.splice(idx, 1);
+      },
+      addEventListener() {}, removeEventListener() {}, setAttribute() {}, removeAttribute() {},
+      after() {}, before() {}, replaceWith() {}, insertAdjacentHTML() {},
+      focus() {}, blur() {}, select() {}, click() {}, scrollTo() {}, scrollIntoView() {},
+      setSelectionRange(s, e) { n.selectionStart = s; n.selectionEnd = e; },
+      showModal() { n.open = true; }, close() { n.open = false; },
+      getBoundingClientRect: () => ({ top: 0, bottom: 40, left: 0, right: 400, width: 400, height: 40 }),
+      closest: () => null,
+      querySelector(s) {
+        if (s === ".stream-frozen") return n.children.find((c) => c.classList.contains("stream-frozen")) || null;
+        if (s === ".stream-tail") return n.children.find((c) => c.classList.contains("stream-tail")) || null;
+        if (String(s || "").startsWith("[data-anchor-key")) return null;
+        return getEl(`${n.id}::${s}`);
+      },
+      querySelectorAll: () => [],
+    };
+    n.parentElement = n;
+    return n;
+  };
+
+  const els = new Map();
+  const getEl = (s) => { if (!els.has(s)) els.set(s, makeNode("div", s)); return els.get(s); };
+  getEl("#login").hidden = true;
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const esInstances = [];
+  let extDrawESCount = 0;
+
+  class FakeES {
+    static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.handlers = new Map();
+      this.onopen = null;
+      this.onerror = null;
+      esInstances.push(this);
+      if (url.includes("/api/external/") && url.includes("/chat")) extDrawESCount++;
+    }
+    addEventListener(name, fn) { (this.handlers.get(name) || this.handlers.set(name, []).get(name)).push(fn); }
+    removeEventListener() {}
+    emit(name, data) { for (const fn of (this.handlers.get(name) || [])) fn({ type: name, data: typeof data === "string" ? data : JSON.stringify(data) }); }
+    close() { this.readyState = 2; }
+  }
+
+  let rafSeq = 0;
+  const rafQueue = [];
+  const drainRAF = () => {
+    while (rafQueue.length) {
+      const item = rafQueue.shift();
+      item.fn();
+    }
+  };
+  let nowMs = 1_900_000_000_000;
+  const RealDate = Date;
+  class FakeDate extends RealDate {
+    constructor(...a) { super(...(a.length ? a : [nowMs])); }
+    static now() { return nowMs; }
+  }
+  const intervalFns = [];
+  const ctx = {
+    console, Date: FakeDate,
+    setTimeout: (fn) => { Promise.resolve().then(fn); return 1; },
+    clearTimeout() {},
+    setInterval: (fn, ms) => { intervalFns.push({ fn, ms }); return intervalFns.length; },
+    clearInterval() {},
+    requestAnimationFrame: (fn) => { const id = ++rafSeq; rafQueue.push({ id, fn }); return id; },
+    cancelAnimationFrame: (id) => { const idx = rafQueue.findIndex((x) => x.id === id); if (idx >= 0) rafQueue.splice(idx, 1); },
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController,
+    crypto: globalThis.crypto, CSS: { escape: (s) => s },
+    innerWidth: 1280, innerHeight: 800, isSecureContext: true,
+    navigator: { platform: "MacIntel", clipboard: { writeText: async () => {} } },
+    localStorage: { getItem: () => null, setItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    location: { href: "https://127.0.0.1/#/x/cx-1", origin: "https://127.0.0.1", pathname: "/", search: "", hash: "#/x/cx-1", hostname: "127.0.0.1", protocol: "https:", replace(h) { this.hash = h; }, reload() {} },
+    history: { state: { collieIdx: 0 }, replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    MutationObserver: class { observe() {} },
+    EventSource: FakeES,
+    Event: class { constructor(t) { this.type = t; } },
+    dispatchEvent() {},
+    addEventListener(ev, fn) { (winListeners.get(ev) || winListeners.set(ev, []).get(ev)).push(fn); },
+    document: {
+      hidden: false, title: "Collie", body: getEl("body"), documentElement: getEl("html"), activeElement: null,
+      hasFocus: () => true,
+      getElementById: (id) => getEl("#" + id),
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      createElement: (t) => makeNode(t),
+      addEventListener(ev, fn) { (docListeners.get(ev) || docListeners.set(ev, []).get(ev)).push(fn); },
+      removeEventListener() {},
+      dispatchEvent() {},
+    },
+    fetch: async (u) => {
+      const s = String(u);
+      const res = (data) => ({ ok: true, status: 200, type: "basic", headers: { get: () => "" }, json: async () => data });
+      if (s.includes("/api/external")) return res({ sessions: [{ id: "cx-1", kind: "codex", session: "s1", live: true, status: "working", can_send: true, cwd: "/tmp/a" }] });
+      if (s.includes("/api/super")) return res({ router: { alive: true, status: "idle", kind: "codex" }, entries: [], workers: [], pending: [] });
+      if (s.includes("/api/models")) return res({ default: "gpt-5", models: [] });
+      return res({ ok: true, machines: [{ id: "", name: "Hub", local: true, online: true }], agents: [{ pane_id: "p1", name: "w1", kind: "codex", status: "working", is_agent: true, cwd: "/tmp" }], shells: [], projects: [], hubs: [], session_meta: {} });
+    },
+  };
+  ctx.window = ctx; ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+  vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+  vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+  vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+  vm.runInContext(withFixture(appJS, "splitStreamingSegments, updateStreamingBubble, mdCache, drawThread, createFrameScheduler"), ctx, { filename: "web/app.js" });
+  await new Promise((r) => setTimeout(r, 40));
+  drainRAF();
+
+  // 1) splitStreamingSegments freezes completed paragraphs & closed fences, keeps open fence/tail mutable
+  const seg1 = ctx.fixture.splitStreamingSegments("Para 1\n\n```js\nconst a = 1;\n```\n\nStill typing");
+  assert.deepEqual([...seg1.frozen], ["Para 1", "```js\nconst a = 1;\n```"]);
+  assert.equal(seg1.tail, "Still typing");
+  const segOpen = ctx.fixture.splitStreamingSegments("Intro\n\n```js\nconst x = 1;");
+  assert.deepEqual([...segOpen.frozen], ["Intro"]);
+  assert.equal(segOpen.tail, "```js\nconst x = 1;");
+
+  // 2) Tail-Only in-place update preserves frozen .stream-seg DOM node identity & writes zero mdCache entries
+  ctx.fixture.mdCache.clear();
+  const bubble = makeNode("div");
+  bubble.className = "msg assistant streaming";
+  ctx.fixture.updateStreamingBubble(bubble, "First para\n\nSecond growing");
+  const frozenEl = bubble.querySelector(".stream-frozen");
+  const tailEl = bubble.querySelector(".stream-tail");
+  const firstSegNode = frozenEl.children[0];
+  assert(firstSegNode, "Expected first frozen segment node");
+  ctx.fixture.updateStreamingBubble(bubble, "First para\n\nSecond para done\n\nThird tail");
+  assert.equal(frozenEl.children[0], firstSegNode, "Frozen .stream-seg DOM node identity must be preserved across streaming updates");
+  assert.equal(frozenEl.children.length, 2, "Second completed paragraph should freeze incrementally");
+  assert(tailEl.innerHTML.includes("Third tail"), "Tail should update in place");
+  assert.equal(ctx.fixture.mdCache.size, 0, "Streaming bubble updates must never write to mdCache");
+
+  // 3) 70ms throttle + document.hidden pause + single-frame foreground flush (extStream + liveEv)
+  const extES = esInstances.find((e) => e.url.includes("/api/external/cx-1/chat"));
+  assert(extES, "Expected extStream EventSource for cx-1");
+  const xThread = getEl("#x-thread");
+  nowMs += 200;
+  extES.emit("patch", { base: 0, from: 0, msgs: [{ kind: "user", text: "Hi" }], earlier: 0 });
+  assert.equal(rafQueue.length, 1, "First visible extStream patch must schedule 1 rAF");
+  drainRAF();
+  const beforeHiddenHTML = xThread.innerHTML;
+  ctx.document.hidden = true;
+  extES.emit("streaming", { text: "Hidden delta 1", phase: "" });
+  extES.emit("streaming", { text: "Hidden delta 2", phase: "" });
+  extES.emit("status", { live: true, status: "working", can_send: true });
+  assert.equal(rafQueue.length, 0, "Hidden tab must not enqueue rAF redraws");
+  assert.equal(xThread.innerHTML, beforeHiddenHTML, "Hidden tab must not mutate #x-thread DOM");
+
+  // Return to foreground: flushes latest snapshot in a single frame
+  ctx.document.hidden = false;
+  for (const fn of (docListeners.get("visibilitychange") || [])) fn();
+  assert.equal(rafQueue.length, 1, "Returning to foreground must flush dirty state in a single frame");
+  drainRAF();
+  assert(xThread.innerHTML.includes("Hidden delta 2") && !xThread.innerHTML.includes("Hidden delta 1"),
+    "Foreground flush must paint only the latest snapshot");
+
+  // data-anchor-key stays stable across streaming delta updates on the same turn
+  const anchorOf = (html) => (html.match(/class="msg assistant streaming" data-anchor-key="([^"]+)"/) || [])[1] || "";
+  const anchorBefore = anchorOf(xThread.innerHTML);
+  nowMs += 200;
+  extES.emit("streaming", { text: "Hidden delta 2\n\nSecond paragraph", phase: "" });
+  assert.equal(rafQueue.length, 1, "Visible streaming delta must enqueue 1 rAF");
+  drainRAF();
+  const anchorAfter = anchorOf(xThread.innerHTML);
+  assert(anchorBefore && anchorBefore === anchorAfter, `Expected stable data-anchor-key across streaming deltas, got ${anchorBefore} vs ${anchorAfter}`);
+
+  // liveEv "state" pauses renderHead/superScheduler while hidden and flushes once on visibilitychange
+  const liveES = esInstances.find((e) => e.url.includes("/api/events"));
+  assert(liveES, "Expected liveEv EventSource for /api/events");
+  const sessionListEl = getEl("#session-list");
+  const listBefore = sessionListEl.innerHTML;
+  ctx.document.hidden = true;
+  liveES.emit("state", {
+    machines: [{ id: "", name: "Hub", local: true, online: true }],
+    agents: [{ pane_id: "p1", name: "w1-blocked", kind: "codex", status: "blocked", is_agent: true, cwd: "/tmp" }],
+    shells: [], projects: [], hubs: [], session_meta: {},
+  });
+  assert.equal(rafQueue.length, 0, "Hidden tab must not enqueue rAF for liveEv state");
+  assert.equal(sessionListEl.innerHTML, listBefore, "Hidden tab must not redraw sidebar on liveEv state");
+  ctx.document.hidden = false;
+  for (const fn of (docListeners.get("visibilitychange") || [])) fn();
+  assert.equal(rafQueue.length, 1, "Returning to foreground must flush liveEv state in a single frame");
+  drainRAF();
+  assert(sessionListEl.innerHTML.includes("w1-blocked"), "Foreground flush must apply latest liveEv state snapshot");
+
+  // 4) extStream silent recovery on pageshow (persisted), online, and watchdog without SKELETON
+  const prevCount = extDrawESCount;
+  nowMs += 25000;
+  for (const fn of (winListeners.get("pageshow") || [])) fn({ persisted: true });
+  assert.equal(extDrawESCount, prevCount + 1, "pageshow persisted must silently reconnect extStream");
+  assert(!xThread.innerHTML.includes("thread-skel"), "Silent reconnect must never reset #x-thread to SKELETON");
+
+  nowMs += 4000;
+  for (const fn of (winListeners.get("online") || [])) fn();
+  assert.equal(extDrawESCount, prevCount + 2, "online must silently reconnect extStream");
+
+  nowMs += 40000;
+  const wd = intervalFns.find((x) => x.ms === 15000);
+  assert(wd, "Expected 15s watchdog interval");
+  for (const it of intervalFns.filter((x) => x.ms === 15000)) it.fn();
+  assert.equal(extDrawESCount, prevCount + 3, "Watchdog timeout must silently reconnect zombie extStream");
+}
+
+await runGithubPatAndProjectRepoTests();
+await runDualStateStreamingAndRecoveryTests();
+
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery).");
