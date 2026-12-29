@@ -249,6 +249,39 @@ func (s *Server) projectGit(ctx context.Context, p *Project, op string, change b
 	return st, ""
 }
 
+func (s *Server) gitInspect(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	var q struct {
+		Machine string `json:"machine"`
+		Cwd     string `json:"cwd"`
+	}
+	if !githubDecode(r, &q) {
+		githubError(w, "invalid_request")
+		return
+	}
+	m, code := workspaceTarget(s.workspaceMachines(), q.Machine, q.Cwd)
+	if code != "" {
+		githubError(w, code)
+		return
+	}
+	p := &Project{Machine: m.ID, Cwd: q.Cwd}
+	st, code := s.projectGit(r.Context(), p, "inspect", branchChange{})
+	if code != "" {
+		githubError(w, code)
+		return
+	}
+	// A remote node must not be able to return credential-bearing clone URLs.
+	if st.Remotes == nil {
+		st.Remotes = map[string]string{}
+	}
+	for name, repo := range st.Remotes {
+		if !githubRemoteName.MatchString(name) || !validGithubRepo(repo) {
+			delete(st.Remotes, name)
+		}
+	}
+	writeJSON(w, 200, st)
+}
+
 func (s *Server) branchAPI(op string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p := s.githubProject(r.PathValue("id"))

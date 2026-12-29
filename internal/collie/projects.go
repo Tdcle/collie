@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"maps"
 	"math"
 	"net/http"
 	"os"
@@ -421,7 +422,7 @@ func (s *Server) loadProjectsLocked() {
 		return
 	}
 	var raw string
-	if s.sup.db.QueryRow(`SELECT v FROM kv WHERE k='projects'`).Scan(&raw) == nil && raw != "" {
+	if s.sup.readDB().QueryRow(`SELECT v FROM kv WHERE k='projects'`).Scan(&raw) == nil && raw != "" {
 		_ = json.Unmarshal([]byte(raw), &projectStore.list)
 		for _, p := range projectStore.list {
 			if p != nil && p.Kind == "gemini" {
@@ -433,7 +434,7 @@ func (s *Server) loadProjectsLocked() {
 		}
 	}
 	var rawDis string
-	if s.sup.db.QueryRow(`SELECT v FROM kv WHERE k='projects_dismissed'`).Scan(&rawDis) == nil && rawDis != "" {
+	if s.sup.readDB().QueryRow(`SELECT v FROM kv WHERE k='projects_dismissed'`).Scan(&rawDis) == nil && rawDis != "" {
 		_ = json.Unmarshal([]byte(rawDis), &projectStore.dismissed)
 		if projectStore.dismissed == nil {
 			projectStore.dismissed = map[string]bool{}
@@ -445,18 +446,26 @@ func (s *Server) saveProjectsLocked() error {
 	if s.sup == nil || s.sup.db == nil {
 		return nil
 	}
-	b, _ := json.Marshal(projectStore.list)
-	if _, err := s.sup.db.Exec(`INSERT INTO kv(k,v) VALUES('projects',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, string(b)); err != nil {
-		log.Printf("save projects: %v", err)
+	projects, err := json.Marshal(projectStore.list)
+	if err != nil {
 		return err
 	}
+	// Keep the registry and dismissal keys atomic, including on disk errors.
+	query := `INSERT INTO kv(k,v) VALUES('projects',?)`
+	args := []any{string(projects)}
 	if projectStore.dismissed != nil {
-		db, _ := json.Marshal(projectStore.dismissed)
-		if _, err := s.sup.db.Exec(`INSERT INTO kv(k,v) VALUES('projects_dismissed',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, string(db)); err != nil {
-			log.Printf("save projects_dismissed: %v", err)
+		dismissed, err := json.Marshal(projectStore.dismissed)
+		if err != nil {
+			return err
 		}
+		query += `,('projects_dismissed',?)`
+		args = append(args, string(dismissed))
 	}
-	return nil
+	_, err = s.sup.db.Exec(query+` ON CONFLICT(k) DO UPDATE SET v=excluded.v`, args...)
+	if err != nil {
+		log.Printf("save projects: %v", err)
+	}
+	return err
 }
 
 func (s *Server) projectsSnapshot() []*Project {
@@ -493,12 +502,13 @@ func (s *Server) listProjects(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Name    string `json:"name"`
-		Machine string `json:"machine"`
-		Cwd     string `json:"cwd"`
-		Kind    string `json:"kind"`
-		Model   string `json:"model"`
-		Effort  string `json:"effort"`
+		CreateOnly bool   `json:"create_only"`
+		Name       string `json:"name"`
+		Machine    string `json:"machine"`
+		Cwd        string `json:"cwd"`
+		Kind       string `json:"kind"`
+		Model      string `json:"model"`
+		Effort     string `json:"effort"`
 	}
 	if !decode(w, r, &body) {
 		return
@@ -533,49 +543,49 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 
 	projectStore.Lock()
 	s.loadProjectsLocked()
-	if projectStore.dismissed != nil && cwdKey != "" {
-		delete(projectStore.dismissed, machine+"|"+cwdKey)
-		if m.windowsProjectPath(cwd) {
-			delete(projectStore.dismissed, machine+"|"+strings.ToLower(cwdKey))
+	index := slices.IndexFunc(projectStore.list, func(p *Project) bool {
+		return p != nil && p.Machine == machine && m.registeredProjectKey(p.Cwd) == cwdKey
+	})
+	var created Project
+	if index >= 0 {
+		created = *projectStore.list[index]
+		if body.CreateOnly {
+			projectStore.Unlock()
+			writeJSON(w, 200, map[string]any{"ok": true, "project": created})
+			return
 		}
+	} else {
+		created = Project{ID: newProjectID(), Machine: machine, CreatedAt: now}
 	}
-	var created *Project
-	for _, existing := range projectStore.list {
-		if existing != nil && existing.Machine == machine && m.registeredProjectKey(existing.Cwd) == cwdKey {
-			existing.Name = name
-			existing.Cwd = cwd
-			existing.Kind = kind
-			existing.Model = strings.TrimSpace(body.Model)
-			existing.Effort = strings.TrimSpace(body.Effort)
-			existing.UpdatedAt = now
-			cp := *existing
-			created = &cp
-			break
-		}
+	created.Name, created.Cwd, created.Kind = name, cwd, kind
+	created.Model, created.Effort = strings.TrimSpace(body.Model), strings.TrimSpace(body.Effort)
+	created.UpdatedAt = now
+
+	before, dismissed := projectStore.list, projectStore.dismissed
+	projectStore.list = slices.Clone(before)
+	if index >= 0 {
+		projectStore.list[index] = &created
+	} else {
+		projectStore.list = append(projectStore.list, &created)
 	}
-	if created == nil {
-		p := &Project{
-			ID:        newProjectID(),
-			Name:      name,
-			Machine:   machine,
-			Cwd:       cwd,
-			Kind:      kind,
-			Model:     strings.TrimSpace(body.Model),
-			Effort:    strings.TrimSpace(body.Effort),
-			CreatedAt: now,
-			UpdatedAt: now,
-		}
-		projectStore.list = append(projectStore.list, p)
-		cp := *p
-		created = &cp
+	projectStore.dismissed = maps.Clone(dismissed)
+	delete(projectStore.dismissed, machine+"|"+cwdKey)
+	if m.windowsProjectPath(cwd) {
+		delete(projectStore.dismissed, machine+"|"+strings.ToLower(cwdKey))
 	}
-	s.saveProjectsLocked()
+	if err := s.saveProjectsLocked(); err != nil {
+		projectStore.list, projectStore.dismissed = before, dismissed
+		projectStore.Unlock()
+		writeJSON(w, 503, map[string]string{"error": "项目保存失败，请重试", "error_code": "storage_error"})
+		return
+	}
+	result := created
 	projectStore.Unlock()
 
 	if s.sup != nil {
 		s.sup.wakeSubscribers()
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "project": created})
+	writeJSON(w, 200, map[string]any{"ok": true, "project": result})
 }
 
 func (s *Server) updateProject(w http.ResponseWriter, r *http.Request) {

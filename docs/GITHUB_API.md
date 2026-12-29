@@ -19,6 +19,50 @@
 
 未配置时 `masked` 为空。验证信息仅在进程内保存，重启后 `configured` 仍反映文件状态，`tested_at` 为空表示尚未验证。PUT 失败时 `ok=false`，原凭据保留。未配置也可匿名访问公开仓库。
 
+## 主对话项目胶囊
+
+`POST /api/super/say` 仍接收扁平 JSON。`text` 必填，建议每条消息带一个新的 32 位十六进制 `client_id`，网络重试原样重发。四种请求示例如下。
+
+| 选择 | 请求 |
+| --- | --- |
+| 自动 | `{"text":"解释这段代码"}` |
+| 已登记项目 | `{"text":"检查测试","project_id":"prj_123","kind":"codex","model":"gpt-5.4","effort":"high","file_machine":"hub"}` |
+| 临时目录 | `{"text":"检查测试","machine":"win","cwd":"C:\\work\\book"}` |
+| 仅远端仓库 | `{"text":"分析仓库","github_repo":"owner/repo"}` |
+
+正文明确指定的目标优先，其次是胶囊选择的项目、目录或仓库，再应用兼容的单次 `kind`、`model`、`effort`，最后自动派活。无胶囊时原有单次机器选择仍可使用。`file_machine` 只标记附件所在机器。用户消息保留原文，路由提示只进入触发器。
+
+- 选择项目时只需传 `project_id`。Hub 从登记记录取机器、目录和 GitHub 绑定。如果同时传 `machine`、`cwd` 或 `github_repo`，须与记录一致。路径按目标机器规范化，仓库名忽略大小写。
+- 临时目录和下文 `/api/git/inspect` 都要求显式在线机器 ID，Hub 传 `"hub"`，不可传空串、`"auto"` 或机器显示名。目录用目标机器的绝对路径或 `~`、`~/work`，不接受控制字符。临时目录不自动登记。
+- 仅远端仓库传 `owner/repo`，不附带机器或目录。Hub 提示暂无本地工作区，不自动选择同名项目、克隆或绑定。已有绑定时可从仓库列表选择对应的 `project_id`。
+
+成功返回 `{"entry":"e123","trigger":"t124"}`。同一请求优先返回已有回执，即使项目后来被删除或目标离线。相同 `client_id` 改变请求内容返回 409。未知项目、选择冲突、目录无效或机器离线返回 400，不会切到其他机器。核对或保存失败返回 503。错误格式为 `{"error":"说明"}`。
+
+## 登记本地目录
+
+`POST /api/projects` 接受 `{"machine":"hub","cwd":"~/book","name":"Book","kind":"codex","model":"gpt-5.4","effort":"high","create_only":true}`。仅 `cwd` 必填。`create_only` 默认为 `false`，沿用同机器同规范化路径覆盖更新的行为。传 `true` 时在项目锁内检查，命中直接返回原项目，保留名称、路径、Agent、模型、思考强度、绑定和时间戳。未命中时创建项目。
+
+成功返回 `{"ok":true,"project":{"id":"prj_123","name":"Book","machine":"","cwd":"~/book","kind":"codex","model":"gpt-5.4","effort":"high","created_at":"2026-12-29T02:00:00Z","updated_at":"2026-12-29T02:00:00Z"}}`。`project` 与 `GET /api/projects` 中对象相同，Hub 的 `machine` 在项目记录中为空串。参数错误为 400 `{"error":"说明"}`，保存失败为 503 `{"error":"项目保存失败，请重试","error_code":"storage_error"}`。
+
+## 可访问仓库
+
+`GET /api/github/repos?page=1&per_page=30` 需要 Hub 已配置 PAT。`page` 从 1 开始，默认 1，`per_page` 为 1–50，默认 30。参数越界返回 400 `invalid_request`，未配置返回 400 `token_required`。
+
+```json
+{
+  "items": [{
+    "id": 42, "full_name": "owner/repo", "private": true,
+    "default_branch": "main", "pushed_at": "2026-12-28T08:30:00Z",
+    "description": "Example", "project_ids": ["prj_123", "prj_456"]
+  }],
+  "page": 1, "per_page": 30, "has_next": true
+}
+```
+
+Hub 按最近推送时间降序读取一页 `/user/repos`，只根据 `Link` 的 `rel="next"` 返回 `has_next`。不自动翻页。浏览器响应使用 `Cache-Control: no-store`。Hub 按 PAT 隔离上游原始响应缓存，60 秒后用 ETag 重新验证，沿用限流退避。不会返回 PAT 或 clone URL。缺失的描述或推送时间为空串，描述按 UTF-8 截至 512 字节后加省略标记。展示时按不可信文本处理。
+
+每次响应都按当前项目快照计算 `project_ids`。仓库 ID 和名称同时匹配的项目在前，仅存仓库名的旧项目在后，名称比较忽略大小写。同名不同 ID 不匹配。无匹配返回 `[]`，多台机器的匹配全部保留，供用户选择。若同 ID 的绑定名称已过期，该项目不会列入匹配，响应头 `X-Collie-Repo-Renamed` 列出相关的十进制仓库 ID，多个用逗号分隔。可按 `github_repo_id` 找到旧项目，提示用户用下文的 `refresh` 刷新绑定。
+
 ## 项目绑定
 
 `POST P/github/bind` 接受以下请求之一。
@@ -67,6 +111,11 @@ CI 示例
 
 ## Git 分支
 
+`POST /api/git/inspect` 接收 `{"machine":"hub","cwd":"~/book"}`，无需登记项目或配置 PAT。返回下方相同的工作区状态，响应带 `Cache-Control: no-store`。Hub 复用目标端的只读检查和秘密目录保护，不创建项目。
+
+- 400 `not_git_repo` 表示未识别为 Git 工作区，409 `node_upgrade_required` 表示节点暂不支持检查。两者都可保留普通目录选择，隐藏 Git 功能。
+- 400 `invalid_request` 表示机器 ID、路径格式或目录访问校验失败。503 `machine_offline` 表示机器离线或连接不可用。
+
 | 方法与路径 | 请求 |
 | --- | --- |
 | `GET P/git` | 无 |
@@ -89,7 +138,7 @@ CI 示例
 
 ## 错误处理
 
-除凭据接口外，业务错误为 `{"error_code":"..."}`。通用鉴权层另用 HTTP 401 或 403 与 `{"error":"..."}`。
+除凭据、主对话和项目登记接口外，业务错误为 `{"error_code":"..."}`。通用鉴权层另用 HTTP 401 或 403 与 `{"error":"..."}`。
 
 | HTTP | error_code |
 | --- | --- |

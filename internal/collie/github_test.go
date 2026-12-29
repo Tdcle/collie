@@ -278,3 +278,115 @@ func TestGithubCIStates(t *testing.T) {
 		}
 	}
 }
+
+func TestGithubReposPageAndLiveBindings(t *testing.T) {
+	f, h := githubFixture(t)
+	const api = "/api/github/repos"
+	get := func(token string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest("GET", api, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != want || want != 403 && w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal(w.Code, w.Header(), w.Body)
+		}
+		return w
+	}
+	get("win-fixture", 403)
+	if !strings.Contains(get("fixture", 400).Body.String(), "token_required") {
+		t.Fatal("missing PAT")
+	}
+	for _, q := range []string{"page=0", "page=bad", "per_page=0", "per_page=51", "per_page=-1"} {
+		if !strings.Contains(ghCall(t, h, "GET", api+"?"+q, "", 400), "invalid_request") {
+			t.Fatal(q)
+		}
+	}
+	const path = "/user/repos?sort=pushed&direction=desc&page=1&per_page=30"
+	calls := 0
+	f.hub.github.transport = &nodeHTTPTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Method != "GET" || r.URL.Host != "api.github.com" {
+			t.Fatal(r.URL)
+		}
+		switch calls {
+		case 1:
+			if r.URL.RequestURI() != path || r.Header.Get("Authorization") != "Bearer fake-pat-one" {
+				t.Fatal(r.URL)
+			}
+			w.Header().Set("Link", `<https://invalid.example/page>; rel="next"`)
+			w.Header().Set("ETag", `"a"`)
+			fmt.Fprint(w, `[{"id":42,"full_name":"Team/Book","private":true,"description":"demo","default_branch":"main","pushed_at":"2026-12-01T00:00:00Z","clone_url":"https://secret@github.com/Team/Book.git","project_ids":["injected"]},{"id":7,"full_name":"team/new","description":null}]`)
+		case 2:
+			if r.URL.RequestURI() != path || r.Header.Get("If-None-Match") != `"a"` {
+				t.Fatal(r.URL)
+			}
+			w.WriteHeader(304)
+		case 3:
+			if r.URL.RequestURI() != path || r.Header.Get("If-None-Match") != "" || r.Header.Get("Authorization") != "Bearer fake-pat-two" {
+				t.Fatal(r.URL)
+			}
+			fmt.Fprint(w, `[]`)
+		case 4:
+			if r.URL.RequestURI() != "/user/repos?sort=pushed&direction=desc&page=3&per_page=50" {
+				t.Fatal(r.URL)
+			}
+			w.WriteHeader(429)
+		default:
+			t.Fatal("unexpected follow-up", r.URL)
+		}
+	})}
+	setToken := func(token string) {
+		t.Helper()
+		if err := replacePAT(secretsDir(f.hub.home), token); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setToken("fake-pat-one")
+	projectStore.list = []*Project{
+		{ID: "legacy", GitHubRepo: "team/BOOK"},
+		{ID: "hub", GitHubRepoID: 42, GitHubRepo: "TEAM/Book"},
+		{ID: "wrong-id", GitHubRepoID: 99, GitHubRepo: "Team/Book"},
+		{ID: "win", Machine: "win", GitHubRepoID: 42, GitHubRepo: "team/book"},
+		{ID: "stale", GitHubRepoID: 7, GitHubRepo: "team/old"},
+	}
+	w := get("fixture", 200)
+	raw := w.Body.String()
+	if w.Header().Get("X-Collie-Repo-Renamed") != "7" || calls != 1 {
+		t.Fatal(w.Header(), calls)
+	}
+	for _, key := range []string{`"project_ids":["hub","win","legacy"]`, `"project_ids":[]`, `"private":true`, `"full_name":"Team/Book"`, `"default_branch":"main"`, `"description":"demo"`, `"pushed_at":"2026-12-01T00:00:00Z"`, `"page":1`, `"per_page":30`, `"has_next":true`} {
+		if !strings.Contains(raw, key) {
+			t.Fatal(key, raw)
+		}
+	}
+	for _, key := range []string{"fake-pat", "secret", "clone_url", "wrong-id", "stale", "injected"} {
+		if strings.Contains(raw, key) {
+			t.Fatal(raw)
+		}
+	}
+	projectStore.list = []*Project{{ID: "fresh", GitHubRepoID: 7, GitHubRepo: "team/new"}}
+	w = get("fixture", 200)
+	if calls != 1 || w.Header().Get("X-Collie-Repo-Renamed") != "" || !strings.Contains(w.Body.String(), `"project_ids":["fresh"]`) {
+		t.Fatal(w.Body)
+	}
+	c := f.hub.github.client
+	expired := c.cache[path]
+	expired.expires = time.Time{}
+	c.cache[path] = expired
+	projectStore.list = nil
+	raw = get("fixture", 200).Body.String()
+	if calls != 2 || !strings.Contains(raw, `"has_next":true`) || strings.Count(raw, `"project_ids":[]`) != 2 {
+		t.Fatal(raw)
+	}
+	setToken("fake-pat-two")
+	if raw = get("fixture", 200).Body.String(); calls != 3 || !strings.Contains(raw, `"items":[]`) {
+		t.Fatal(raw)
+	}
+	for range 2 {
+		ghCall(t, h, "GET", api+"?page=3&per_page=50", "", 429)
+	}
+	if calls != 4 {
+		t.Fatal(calls)
+	}
+}

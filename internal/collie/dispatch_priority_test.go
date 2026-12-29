@@ -150,3 +150,66 @@ func TestDispatchPriorityAndProjectAwareness(t *testing.T) {
 		t.Fatalf("expected explicit spawn on offline mac1 to return offline error, got %v", spawnErr)
 	}
 }
+
+func TestComposerProjectAndWorkspacePriority(t *testing.T) {
+	f, _ := githubFixture(t)
+	projectStore.list = []*Project{
+		{ID: "p", Name: "Reader", Machine: "win", Cwd: `C:\Repo\Book`, GitHubRepo: "Team/Book", Kind: "claude"},
+		{ID: "hub-project", Name: "Writer", Cwd: "~/writer"},
+	}
+	body := chatRequest{Text: "检查 Writer", ProjectID: "p", Machine: "win", Cwd: "c:/repo/book/.", Kind: "codex", Model: "gpt-5.4", Effort: "high", FileMachine: "hub"}
+	f.post(t, "say", body, 200)
+	e, tr := f.sp.st.Entries[0], f.sp.st.Triggers[0]
+	if e.Text != body.Text || e.Machine != "hub" || e.ProjectID != "p" || tr.MemoryProject != "p" {
+		t.Fatal(e, tr)
+	}
+	for _, part := range []string{"--project-id hub-project", "unless explicitly overridden by the message", `--project-id p --machine win --cwd "C:\\Repo\\Book"`, "github_repo=Team/Book", "--kind codex --model gpt-5.4 --effort high"} {
+		if !strings.Contains(tr.Text, part) {
+			t.Fatalf("missing %q in %s", part, tr.Text)
+		}
+	}
+	if strings.Count(tr.Text, "--machine") != 1 || strings.Index(tr.Text, "Tier 1") > strings.Index(tr.Text, "Tier 2") {
+		t.Fatal(tr.Text)
+	}
+
+	f.post(t, "say", chatRequest{Text: "继续", ProjectID: "hub-project"}, 200)
+	f.post(t, "say", chatRequest{Text: "临时", Machine: "hub", Cwd: "~/tmp folder", Kind: "agy", Model: "m", Effort: "low", FileMachine: "win"}, 200)
+	f.post(t, "say", chatRequest{Text: "分析", GitHubRepo: "org/remote"}, 200)
+	triggers := f.sp.st.Triggers
+	if !strings.Contains(triggers[1].Text, `--project-id hub-project --machine hub --cwd "~/writer"`) {
+		t.Fatal(triggers[1].Text)
+	}
+	temp := triggers[2].Text
+	if !strings.Contains(temp, `--machine hub --cwd "~/tmp folder"`) || !strings.Contains(temp, "--kind antigravity --model m --effort low") || strings.Count(temp, "--machine") != 1 || triggers[2].MemoryProject != "" || f.sp.st.Entries[2].Machine != "win" {
+		t.Fatal(temp)
+	}
+	remote := triggers[3].Text
+	if !strings.Contains(remote, "github_repo=org/remote") || !strings.Contains(remote, "no local workspace") || strings.Contains(remote, "--machine") || strings.Contains(remote, "--cwd") || len(f.hub.projectsSnapshot()) != 2 {
+		t.Fatal(remote)
+	}
+}
+
+func TestComposerRejectsAmbiguousOrUnavailableTargets(t *testing.T) {
+	f, _ := githubFixture(t)
+	projectStore.list[0].Machine, projectStore.list[0].Cwd = "win", "C:/repo/project"
+	for _, b := range []chatRequest{
+		{ProjectID: "unknown"}, {ProjectID: "p", Machine: "hub"}, {ProjectID: "p", Cwd: "C:/other"},
+		{ProjectID: "p", GitHubRepo: "another/repo"}, {Cwd: "~/dir"}, {Machine: "auto", Cwd: "~/dir"},
+		{Machine: "missing", Cwd: "~/dir"}, {Machine: "win", Cwd: "relative"}, {Machine: "win", Cwd: "C:/bad\n--machine hub"},
+		{GitHubRepo: "https://github.com/test/repo"}, {GitHubRepo: "org/repo", Machine: "win", Cwd: "~/dir"},
+	} {
+		b.Text = "check"
+		if res := f.post(t, "say", b, 400); res["error"] == nil {
+			t.Fatal(b, res)
+		}
+	}
+	f.machine.Online = false
+	for _, b := range []chatRequest{{Text: "check", ProjectID: "p"}, {Text: "check", Machine: "win", Cwd: "~/dir"}} {
+		if res := f.post(t, "say", b, 400); !strings.Contains(res["error"].(string), "离线") {
+			t.Fatal(res)
+		}
+	}
+	if len(f.sp.st.Entries) != 0 || len(f.sp.st.Triggers) != 0 {
+		t.Fatal("invalid selection was queued")
+	}
+}

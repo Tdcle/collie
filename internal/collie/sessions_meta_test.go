@@ -716,3 +716,41 @@ func TestCollieWorkerPersistenceAndBackfill(t *testing.T) {
 		t.Fatalf("expected 36h-old ended worker vivim-input retained in superState.Workers")
 	}
 }
+
+func TestCreateOnlyProjectAndSaveFailure(t *testing.T) {
+	f, h := githubFixture(t)
+	const api = "/api/projects"
+	projectStore.list = nil
+	projectStore.dismissed = map[string]bool{"win|C:/REPO/NEW": true}
+	original := ghCall(t, h, "POST", api, `{"machine":"win","cwd":"C:/repo/Book","name":"keep","kind":"codex","model":"custom","effort":"high","create_only":true}`, 200)
+	const duplicate = `{"machine":"win","cwd":"~\\book\\.","name":"replace","kind":"agy","create_only":true}`
+	if got := ghCall(t, h, "POST", api, duplicate, 200); got != original {
+		t.Fatalf("original %s changed to %s", original, got)
+	}
+	ghCall(t, h, "POST", api, `{"machine":"other","cwd":"C:/repo/Book","create_only":true}`, 200)
+	if len(projectStore.list) != 2 {
+		t.Fatal(projectStore.list)
+	}
+	id := projectStore.list[0].ID
+	const update = `{"machine":"win","cwd":"c:/repo/book","name":"change","kind":"agy"}`
+	ghCall(t, h, "POST", api, update, 200)
+	if p := projectStore.list[0]; p.ID != id || p.Name != "change" || p.Kind != "agy" || p.Model != "" || p.Effort != "" || len(projectStore.list) != 2 {
+		t.Fatal(p)
+	}
+
+	if _, err := f.sp.db.Exec(`CREATE TRIGGER fail_dismissed BEFORE INSERT ON kv WHEN NEW.k='projects_dismissed' BEGIN SELECT RAISE(ABORT,'full'); END`); err != nil {
+		t.Fatal(err)
+	}
+	ghCall(t, h, "POST", api, duplicate, 200) // Existing pin needs no write.
+	for _, body := range []string{`{"machine":"win","cwd":"~/new","create_only":true}`, `{"machine":"win","cwd":"~/book","name":"lost"}`} {
+		if raw := ghCall(t, h, "POST", api, body, 503); !strings.Contains(raw, "storage_error") {
+			t.Fatal(raw)
+		}
+	}
+	for range 2 {
+		if got := f.hub.projectsSnapshot(); len(got) != 2 || got[0].Name != "change" || !projectStore.dismissed["win|C:/REPO/NEW"] {
+			t.Fatal("failed write escaped rollback", got)
+		}
+		projectStore.loaded = false // Check disk too.
+	}
+}

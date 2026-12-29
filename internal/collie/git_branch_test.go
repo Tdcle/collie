@@ -1,12 +1,14 @@
 package collie
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -202,5 +204,58 @@ func TestGitBranchSubmoduleAndHookGuards(t *testing.T) {
 	}
 	if dirty, code := gitDirty(t.Context(), dir); code != "" || !dirty {
 		t.Fatal("dirty submodule", dirty, code)
+	}
+}
+
+func TestGitInspectTemporaryWorkspace(t *testing.T) {
+	f, h := githubFixture(t)
+	const api = "/api/git/inspect"
+	inspect := func(machine, cwd string, status int, want string) string {
+		t.Helper()
+		raw := ghCall(t, h, "POST", api, fmt.Sprintf(`{"machine":%q,"cwd":%q}`, machine, cwd), status)
+		if !strings.Contains(raw, want) {
+			t.Fatal(raw)
+		}
+		return raw
+	}
+	for _, m := range []string{"", "auto", "missing", "Windows"} {
+		inspect(m, "~/book", 400, "invalid_request")
+	}
+	for _, dir := range []string{"", "relative", "C:relative", "C:/bad\npath", "/wrong-os"} {
+		inspect("win", dir, 400, "invalid_request")
+	}
+	inspect("hub", secretsDir(f.hub.home), 400, "invalid_request")
+	inspect("hub", t.TempDir(), 400, "not_git_repo")
+	dir, head := initTestGitRepo(t)
+	if _, err := branchGit(t.Context(), dir, "remote", "add", "origin", "https://user:secret@github.com/team/book.git"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "dirty"), []byte("test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	raw := inspect("hub", dir, 200, head)
+	var st branchState
+	if err := json.Unmarshal([]byte(raw), &st); err != nil || !st.Dirty || st.Branch != "main" || st.Remotes["origin"] != "team/book" || strings.Contains(raw, "secret") {
+		t.Fatal(raw, err)
+	}
+	f.machine.Home = f.node.home
+	f.machine.OS = runtime.GOOS
+	if remote := inspect("win", dir, 200, head); remote != raw {
+		t.Fatal(remote)
+	}
+	inspect("win", secretsDir(f.node.home), 400, "invalid_request")
+	f.tunnel.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Path != "/node/git/inspect" {
+			t.Fatal(r.URL)
+		}
+		fmt.Fprint(w, `{"branches":[],"remotes":{"origin":"https://user:secret@github.com/o/r","bad /name":"o/r","upstream":"o/r"}}`)
+	})
+	inspect("win", dir, 200, `"remotes":{"upstream":"o/r"}`)
+	f.tunnel.handler = http.NotFoundHandler()
+	inspect("win", dir, 409, "node_upgrade_required")
+	f.machine.Online = false
+	inspect("win", dir, 503, "machine_offline")
+	if len(f.hub.projectsSnapshot()) != 2 {
+		t.Fatal("inspect registered a workspace")
 	}
 }

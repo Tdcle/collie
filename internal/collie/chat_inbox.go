@@ -18,7 +18,9 @@ type chatRequest struct {
 	ProjectID      string `json:"project_id"`
 	ClientID       string `json:"client_id"`
 	Text           string `json:"text"`
-	Machine        string `json:"machine"`                // one-off dispatch computer override; "" = auto
+	Machine        string `json:"machine"` // one-off dispatch computer override; "" = auto
+	Cwd            string `json:"cwd,omitempty"`
+	GitHubRepo     string `json:"github_repo,omitempty"`
 	FileMachine    string `json:"file_machine,omitempty"` // machine holding uploaded attachments ("hub" or remote machine ID)
 	Kind           string `json:"kind"`                   // one-off dispatch agent override; "" = auto
 	Model          string `json:"model"`                  // one-off dispatch model override; "" = auto

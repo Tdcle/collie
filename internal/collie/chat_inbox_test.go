@@ -138,3 +138,30 @@ func TestChatInboxFileMachinePersistence(t *testing.T) {
 		t.Errorf("expected explicit dispatch override --machine hub in trigger[2], got %q", st.Triggers[2].Text)
 	}
 }
+
+func TestChatInboxComposerReceipt(t *testing.T) {
+	// Fingerprint of the pre-capsule JSON, including empty legacy fields.
+	if (chatRequest{Text: "hello", ClientID: inboxID}).digest() != "e086714acf38929e0f5253fdf40e8815c8f4c18efac2cb520ecf5cfa944a4678" {
+		t.Fatal("empty capsule fields changed legacy receipt digest")
+	}
+	f, _ := githubFixture(t)
+	projectStore.list[0].Machine, projectStore.list[0].Cwd = "win", "C:/repo/project"
+	b := chatRequest{ClientID: inboxID, Text: "继续", ProjectID: "p", FileMachine: "hub"}
+	first := f.post(t, "say", b, 200)
+	f.machine.Online = false
+	if got := f.post(t, "say", b, 200); !reflect.DeepEqual(got, first) {
+		t.Fatal(got)
+	}
+	projectStore.list = nil
+	if got := f.post(t, "say", b, 200); !reflect.DeepEqual(got, first) {
+		t.Fatal(got)
+	}
+	b.Cwd = "C:/repo/other"
+	f.post(t, "say", b, 409)
+	b.Cwd, b.GitHubRepo = "", "org/repo"
+	f.post(t, "say", b, 409)
+	st, err := loadState(f.sp.db, f.hub.home)
+	if err != nil || len(st.Entries) != 1 || len(st.Triggers) != 1 || st.Entries[0].Text != b.Text || st.Entries[0].Machine != "hub" || !strings.Contains(st.Triggers[0].Text, `--machine win --cwd "C:/repo/project"`) {
+		t.Fatal("receipt or project pin lost", err)
+	}
+}

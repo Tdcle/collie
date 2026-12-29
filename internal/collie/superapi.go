@@ -415,14 +415,6 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 	} else {
 		body.FileMachine = ""
 	}
-	matchedProjs := s.matchProjectsInText(body.Text)
-	machines := s.allMachines()
-	mByID := map[string]*Machine{}
-	for i := range machines {
-		m := &machines[i]
-		mByID[m.ID] = m
-	}
-
 	sp := s.sup
 	sp.chatMu.Lock()
 	defer sp.chatMu.Unlock()
@@ -451,71 +443,13 @@ func (s *Server) superSay(w http.ResponseWriter, r *http.Request) {
 	if re != nil { // which of your messages they mean: Collie need not guess
 		text = re.promptContext() + "\n" + text
 	}
-	rawMachine := strings.TrimSpace(body.Machine)
-	if rawMachine == "auto" {
-		rawMachine = ""
+	// Check the original request's receipt before consulting mutable project or fleet state.
+	hint, matchedProjs, err := s.resolveComposerContext(body)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
 	}
-	pickedM := s.machineByName(rawMachine)
-	pickedLocal := rawMachine == "local" || rawMachine == "hub"
-	rawKind := strings.TrimSpace(body.Kind)
-	if rawKind == "auto" {
-		rawKind = ""
-	}
-	if rawKind == "agy" { // the composer's name for it
-		rawKind = "antigravity"
-	}
-	_, known := kinds[rawKind]
-
-	// Tier 1: Surface matched sidebar projects directly in the trigger so Collie
-	// immediately knows which computer and directory hold the project named in text.
-	if len(matchedProjs) > 0 {
-		var pLines []string
-		for _, p := range matchedProjs {
-			mid := p.Machine
-			mName, mState := "hub", "online"
-			if m := mByID[p.Machine]; m != nil {
-				mName = m.Name
-				if !m.Local && !m.Online {
-					mState = "offline"
-				} else if m.Local && !m.Online && len(s.fleet.localAgents(s.home, false)) == 0 {
-					mState = "relay-only"
-				}
-			} else if mid != "" {
-				mName, mState = mid, "offline"
-			}
-			if mid == "" {
-				mid = "hub"
-			}
-			line := fmt.Sprintf("- %q: machine=%s (%s, %s), cwd=%q --project-id %s", p.Name, mid, mName, mState, p.Cwd, p.ID)
-			if p.Kind != "" {
-				line += ", default_agent=" + p.Kind
-			}
-			pLines = append(pLines, line)
-		}
-		text += "\n\n[Project context matched from sidebar (Tier 1 — if the human is referring to this project, dispatch to its computer and cwd):\n" + strings.Join(pLines, "\n") + "]"
-	}
-
-	// Tier 2: Explicit one-off override chosen in the composer for this turn only.
-	var hint []string
-	if pickedM != "" || pickedLocal {
-		name := "hub"
-		if pickedM != "" {
-			name = pickedM
-		}
-		hint = append(hint, "--machine "+name)
-	}
-	if known {
-		hint = append(hint, "--kind "+rawKind)
-	}
-	if m := strings.TrimSpace(body.Model); m != "" && modelNameRe.MatchString(m) {
-		hint = append(hint, "--model "+m)
-	}
-	if ef := strings.TrimSpace(body.Effort); ef != "" && modelNameRe.MatchString(ef) {
-		hint = append(hint, "--effort "+ef)
-	}
-	if len(hint) > 0 {
-		text += "\n\n[One-off dispatch target selected in composer for this message (Tier 2): spawn with " + strings.Join(hint, " ") + " — unless the human's message text above explicitly targets a different computer or a project located on another computer (Tier 1), in which case follow that project/computer.]"
-	}
+	text += hint
 	sp.flushMu.Lock()
 	sp.mu.Lock()
 	text += roleMentionHint(body.Text, sp.st.Settings.Roles)
