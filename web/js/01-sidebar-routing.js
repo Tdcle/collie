@@ -893,6 +893,7 @@
       if (!narrow()) $("#input").focus();
     }
     booted = true;
+    recheckPendingBuild?.();
     requestAnimationFrame(() => {
       const sc = viewScroller(view);
       const curKey = routeKeyFor(view, view === "ext" ? extCur : current);

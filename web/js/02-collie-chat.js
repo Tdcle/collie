@@ -2372,18 +2372,20 @@
   };
 
   // Inline header quick-switcher for Collie's own computer / agent / model / effort.
+  let routerPopOpen = false;
   async function toggleRouterPop(forceOpen) {
     const pop = $("#router-pop"), btn = $("#router-cfg-btn");
     if (!pop) return;
-    const open = forceOpen === undefined ? pop.hidden : !!forceOpen;
-    if (open && pop.hidden) {
+    const open = forceOpen === undefined ? !routerPopOpen : !!forceOpen;
+    if (open && !routerPopOpen) {
       pop._return = document.activeElement === document.body ? btn : document.activeElement;
       toggleCrewPop(false, { restore: false });
     }
+    routerPopOpen = open;
     pop.hidden = !open;
     btn?.classList.toggle("open", open);
     btn?.setAttribute("aria-expanded", String(open));
-    if (!open) { restoreFocus(pop._return || btn); pop._return = null; return; }
+    if (!open) { restoreFocus(pop._return || btn); pop._return = null; recheckPendingBuild?.(); return; }
     const f = $("#router-quick-form");
     let s;
     try { s = (await api("/api/super/settings")).settings; }
@@ -2727,6 +2729,7 @@
     overrideOpen = false;
     target = null;
     renderTarget();
+    recheckPendingBuild?.();
   });
 
   // Quoting one of Collie's (or your) messages, including bounded text-selection excerpts,
@@ -2884,6 +2887,7 @@
     } finally {
       evalDiagSending = false;
       setConfirmBusy(false, okText);
+      recheckPendingBuild?.();
     }
   });
   async function sendCollieDiagnose(promptText) {
@@ -2940,6 +2944,7 @@
     syncSuperDraftUI();
     saveSuperDraft();
     if (replyTo && opts.focus !== false) $("#super-input")?.focus?.({ preventScroll: true });
+    if (!replyTo) recheckPendingBuild?.();
   };
   const reLine = (t) => plainLine(t);
   $("#re-draft button").addEventListener("click", () => setReply(null, { focus: false }));
@@ -3117,6 +3122,7 @@
       overrideOpen = false;
       target = null;
       renderTarget();
+      recheckPendingBuild?.();
     }
     return mine;
   }
@@ -3159,6 +3165,7 @@
       saveOutbox();
       renderSide();
       scheduleSuperRender();
+      recheckPendingBuild?.();
     }
   }
 
@@ -3212,6 +3219,7 @@
       composingInlineId = "";
       renderSuper();
       restoreFocus($(`[data-toggle-inline="${CSS.escape(id)}"]`));
+      recheckPendingBuild?.();
       return;
     }
     const ack = ev.target.closest(".reply-ack[data-ack]");
@@ -3244,6 +3252,8 @@
       }
       renderSuper();
       toast(err.message, "attn");
+    } finally {
+      recheckPendingBuild?.();
     }
   }
   $("#super-thread").addEventListener("compositionstart", (ev) => {
@@ -3280,6 +3290,7 @@
       openInlineDecisionId = "";
       renderSuper();
       restoreFocus($(`[data-toggle-inline="${CSS.escape(id)}"]`));
+      recheckPendingBuild?.();
       return;
     }
     if (ev.key === "Enter" && !ev.shiftKey && !ev.altKey) {
@@ -3607,6 +3618,22 @@
   }
   document.addEventListener("click", (e) => {
     if (roleMentionState.open && !e.target?.closest?.("#super-composer")) closeRoleMention();
+  });
+
+  registerAutoReloadBlocker(() => {
+    if (routerPopOpen) return "router-pop";
+    if (replyTo) return "super-reply-quote";
+    if (overrideOpen) return "super-override";
+    if (openInlineDecisionId || composingInlineId) return "inline-decision-open";
+    for (const v of inlineDecisionDrafts.values()) {
+      if (String(v || "").trim()) return "inline-decision-draft";
+    }
+    if (pendingSays.some((m) => m.phase === "sending" || m.phase === "uncertain")) return "super-outbox";
+    for (const p of pickedReplyOpts.values()) {
+      if (p?.sending || p?.uncertain) return "decision-sending";
+    }
+    if (evalDiagSending) return "diagnose-sending";
+    return "";
   });
 
   bindComposer($("#super-composer"), $("#super-input"), async (text, draft, meta = {}) => {

@@ -382,6 +382,8 @@
         if (!canRender()) return;
         body.innerHTML = hooksHTML(r);
         enhanceSelects(body);
+        const pol = $("#policies");
+        if (pol && typeof hooksPoliciesSnapshot === "function") pol._cleanSnap = hooksPoliciesSnapshot(pol);
       } else if (which === "project") {
         await loadProjectRepoPanel(projectViewId, req);
         if (!canRender()) return;
@@ -824,8 +826,14 @@
       clearTimeout(nbSearchTimer);
       restoreFocus(pop._return || btn);
       pop._return = null;
+      recheckPendingBuild?.();
     }
   }
+  registerAutoReloadBlocker(() => {
+    if (nbOpen) return "notebook-open";
+    if (String(nbQuery || "").trim()) return "notebook-search";
+    return "";
+  });
   async function openMemoryTaskPreview(path, title = "") {
     if (!path) return;
     toggleNotebookPop(false);

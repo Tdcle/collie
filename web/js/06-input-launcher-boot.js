@@ -30,6 +30,7 @@
   // along in the message (agents read images and files by path).
   function uploadFileToMachine(file, name, m) {
     const up = routeReq(`/api/uploads?name=${encodeURIComponent(name)}${m ? "&machine=" + encodeURIComponent(m) : ""}`);
+    beginPendingUpload();
     return fetch(up.url, {
       method: "POST", body: file, credentials: up.hub ? "omit" : "same-origin",
       headers: up.hub ? { Authorization: "Bearer " + up.hub.token } : {},
@@ -37,7 +38,7 @@
       const d = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(d.error || res.statusText);
       return d.path;
-    });
+    }).finally(() => endPendingUpload());
   }
   // ───────────────────────────── smart link paste & link cards
   const LINK_ICONS = {
@@ -185,6 +186,7 @@
         }
       }
       syncComposerBtn(form);
+      recheckPendingBuild?.();
     };
     const addLinks = (items) => {
       let added = false;
@@ -624,6 +626,7 @@
         if (preparing) preparing.hidden = true;
         form._sending = false;
         syncComposerBtn(form);
+        recheckPendingBuild?.();
       }
     };
 
@@ -671,6 +674,7 @@
     try {
       await renameSaveFn(val);
       renameDlg.close();
+      recheckPendingBuild?.();
     } catch (err) { toast(err.message, "attn"); }
   });
 
@@ -1727,6 +1731,7 @@
       saveLastModel(rawKind, pickMachine, model, effort);
       store.set(recentKey(), [cwd, ...store.get(recentKey(), []).filter((d) => d !== cwd)].slice(0, 8));
       sheet.close();
+      recheckPendingBuild?.();
       if (!editingProj) toast('已创建项目「' + (savedProj?.name || projBody.name) + '」');
       refreshSessionMeta().catch((err) => toast(err.message, "attn"));
     } catch (err) { $("#launch-error").textContent = err.message; }
@@ -2022,7 +2027,7 @@
   }
   function openCmdk() {
     if (!cmdk || !$("#app") || $("#app").hidden) return;
-    if (cmdk.open) { cmdk.close(); return; }
+    if (cmdk.open) { cmdk.close(); recheckPendingBuild?.(); return; }
     closePick();
     clearTimeout(cmdkSearchTimer);
     abortCmdkSearch();
@@ -2038,20 +2043,22 @@
     cmdkInput.focus();
   }
   $("#cmdk-btn")?.addEventListener("click", openCmdk);
-  $("#cmdk-close")?.addEventListener("click", () => cmdk?.close());
+  $("#cmdk-close")?.addEventListener("click", () => { cmdk?.close(); recheckPendingBuild?.(); });
   cmdk?.addEventListener("close", () => {
     syncOptions(cmdkInput, false);
     clearTimeout(cmdkSearchTimer);
     abortCmdkSearch();
     cmdkSearchSeq++;
     cmdkSearchBusy = false;
+    recheckPendingBuild?.();
   });
   cmdk?.addEventListener("click", (e) => {
-    if (e.target === cmdk) { cmdk.close(); return; }
+    if (e.target === cmdk) { cmdk.close(); recheckPendingBuild?.(); return; }
     const b = e.target.closest(".cmdk-item[data-ci]");
     if (!b) return;
     const it = cmdkItems[+b.dataset.ci];
     cmdk.close();
+    recheckPendingBuild?.();
     it?.run();
   });
   cmdkInput?.addEventListener("input", () => {

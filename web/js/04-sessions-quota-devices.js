@@ -1034,10 +1034,7 @@
     }
     if (on) {
       const rp = $("#router-pop");
-      if (rp && !rp.hidden) {
-        rp.hidden = true;
-        $("#router-cfg-btn")?.classList.remove("open");
-      }
+      if (rp && !rp.hidden) toggleRouterPop?.(false);
       toggleCrewPop?.(false, { restore: false });
     }
     if (typeof setVH === "function") setVH();
@@ -1352,6 +1349,15 @@
   // Adding another hub: its phone link carries a one-time pairing code; trade
   // it for a token of its own (the cookie that link would set can't be used
   // from this page) and keep the token here, for every browser of this hub.
+  registerAutoReloadBlocker(() => {
+    if (view !== "devices") return "";
+    const form = $("#add-hub");
+    if (!form) return "";
+    const linkVal = form.querySelector?.('input[name="link"]')?.value || "";
+    const nameVal = form.querySelector?.('input[name="name"]')?.value || "";
+    if (String(linkVal).trim() || String(nameVal).trim()) return "devices-add-hub-draft";
+    return "";
+  });
   $("#devices-body").addEventListener("submit", async (e) => {
     if (e.target.id !== "add-hub") return;
     e.preventDefault();

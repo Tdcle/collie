@@ -1,5 +1,13 @@
   // ───────────────────────────── memory: what Collie keeps between sessions
   let memEditing = false;
+  registerAutoReloadBlocker(() => {
+    if (view !== "memory") return "";
+    if (memEditing) return "memory-editing";
+    if (memCreatingNote) return "memory-creating-note";
+    if (memCreatingSkill) return "memory-creating-skill";
+    if (String(memArchiveFilter || "").trim()) return "memory-archive-filter";
+    return "";
+  });
   const kb = (n) => (n / 1024).toFixed(1) + " KB";
   const dayTime = (t) => {
     const d = new Date(t), today = new Date().toDateString(), tmr = new Date(Date.now() + 864e5).toDateString();

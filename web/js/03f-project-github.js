@@ -92,6 +92,22 @@
   // ───────────────────────────── Project Repository Page (#/project/<id>)
   const projRepoCache = new Map(); // projId -> state object
   const dispatchClientIds = new Map(); // `${projId}:${kind}:${number}` -> 32-hex client_id
+  registerAutoReloadBlocker(() => {
+    if (ghPatBusy) return "github-pat-busy";
+    if (view === "settings" && settingsTab === "collie" && String($("#gh-pat-input")?.value || "").trim()) {
+      return "github-pat-draft";
+    }
+    for (const st of projRepoCache.values()) {
+      if (st.gitBusy || st.bindBusy || st.dispatchBusyKey) return "project-repo-busy";
+    }
+    if (view === "project" && projectViewId) {
+      const st = projRepoCache.get(projectViewId);
+      if (st && (st.createOpen || String(st.createName || "").trim() || st.bindOpen || String(st.bindInput || "").trim() || String(st.search || "").trim())) {
+        return "project-repo-editing";
+      }
+    }
+    return "";
+  });
 
   function emptyProjRepoState(projId) {
     return {
@@ -570,6 +586,7 @@
     } finally {
       st.gitBusy = false;
       renderProjectRepoDOM(projId);
+      recheckPendingBuild?.();
     }
   }
 
@@ -623,6 +640,7 @@
         } finally {
           st.dispatchBusyKey = "";
           renderProjectRepoDOM(projId);
+          recheckPendingBuild?.();
         }
       },
     });
@@ -664,6 +682,7 @@
       } finally {
         ghPatBusy = false;
         renderGithubPatCard({ clearInput: shouldClearInput });
+        recheckPendingBuild?.();
       }
       return;
     }
@@ -713,6 +732,7 @@
       } finally {
         st.bindBusy = false;
         renderProjectRepoDOM(projectViewId);
+        recheckPendingBuild?.();
       }
     }
   });
@@ -762,6 +782,7 @@
         } finally {
           ghPatBusy = false;
           renderGithubPatCard();
+          recheckPendingBuild?.();
         }
       } else if (act === "clear" && !ghPatBusy) {
         openConfirmDialog({
@@ -866,6 +887,7 @@
       } finally {
         st.bindBusy = false;
         renderProjectRepoDOM(projId);
+        recheckPendingBuild?.();
       }
       return;
     }
@@ -925,14 +947,17 @@
       st.createOpen = false;
       st.createErr = "";
       renderProjectRepoDOM(projId);
+      recheckPendingBuild?.();
     } else if (act === "bind-toggle") {
       st.bindOpen = !st.bindOpen;
       st.bindErr = "";
       renderProjectRepoDOM(projId);
+      recheckPendingBuild?.();
     } else if (act === "bind-cancel") {
       st.bindOpen = false;
       st.bindErr = "";
       renderProjectRepoDOM(projId);
+      recheckPendingBuild?.();
     } else if (act === "page-prev" && st.page > 1) {
       st.page -= 1;
       st.expandedKey = "";

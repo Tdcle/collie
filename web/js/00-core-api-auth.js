@@ -155,18 +155,252 @@
 
   // ───────────────────────────── api
   // A page left open keeps its old code after the hub is updated: when the
-  // hub reports a different web app, offer a reload (once).
+  // hub reports a different web app, auto-reload once it is idle-safe, with a
+  // sessionStorage loop guard so a stale cache never triggers infinite reloads.
+  const AUTO_RELOAD_BUILD_KEY = "collie.autoReloadBuild";
+  const AUTO_RELOAD_DELAY_MS = 300;
+  const AUTO_RELOAD_POLL_MS = 2000;
+  const PASSIVE_POST_PATHS = new Set(["/api/super/seen", "/api/seen", "/api/git/inspect"]);
+  const GUARD_DIALOG_IDS = [
+    "launch", "composer-proj-dlg", "dir-picker-dlg", "timer-edit-dlg",
+    "rename-dlg", "sess-proj-dlg", "confirm-dlg", "cmdk", "img-lightbox",
+  ];
+  const COMPOSER_GUARDS = [
+    ["super-composer", "super-input", "super"],
+    ["x-composer", "x-input", "ext"],
+    ["composer", "input", "pane"],
+  ];
+  const scheduleMicrotask = (fn) => (typeof queueMicrotask === "function" ? queueMicrotask(fn) : Promise.resolve().then(fn));
+
   let webBuild = null;
-  function noteBuild(v) {
+  let pendingBuild = null;
+  let autoReloadTimer = 0;
+  let autoReloadPollTimer = 0;
+  let autoReloadLoopBlocked = false;
+  let updateBarEl = null;
+  let activeMutationCount = 0;
+  let activeUploadCount = 0;
+  let imeComposing = false;
+  const autoReloadBlockers = [];
+
+  function registerAutoReloadBlocker(fn) {
+    if (typeof fn === "function") autoReloadBlockers.push(fn);
+  }
+  function isUserMutationRequest(path, method) {
+    const m = String(method || "GET").toUpperCase();
+    if (m === "GET" || m === "HEAD" || m === "OPTIONS") return false;
+    const clean = String(path || "").split(/[?#]/, 1)[0];
+    return !PASSIVE_POST_PATHS.has(clean);
+  }
+  function beginPendingMutation() {
+    activeMutationCount++;
+  }
+  function endPendingMutation() {
+    activeMutationCount = Math.max(0, activeMutationCount - 1);
+    if (activeMutationCount === 0) recheckPendingBuild();
+  }
+  function beginPendingUpload() {
+    activeUploadCount++;
+  }
+  function endPendingUpload() {
+    activeUploadCount = Math.max(0, activeUploadCount - 1);
+    if (activeUploadCount === 0) recheckPendingBuild();
+  }
+  function readAutoReloadBuild() {
+    try {
+      if (typeof sessionStorage === "undefined" || typeof sessionStorage.getItem !== "function") {
+        return { ok: false, value: "" };
+      }
+      const val = sessionStorage.getItem(AUTO_RELOAD_BUILD_KEY);
+      return { ok: true, value: val == null ? "" : String(val) };
+    } catch {
+      return { ok: false, value: "" };
+    }
+  }
+  function writeAutoReloadBuild(v) {
+    try {
+      if (typeof sessionStorage === "undefined" || typeof sessionStorage.setItem !== "function") return false;
+      sessionStorage.setItem(AUTO_RELOAD_BUILD_KEY, String(v));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  function clearAutoReloadTimers() {
+    if (autoReloadTimer) { clearTimeout(autoReloadTimer); autoReloadTimer = 0; }
+    if (autoReloadPollTimer) { clearInterval(autoReloadPollTimer); autoReloadPollTimer = 0; }
+  }
+  function ensureAutoReloadPoll() {
+    if (autoReloadPollTimer || autoReloadLoopBlocked || !pendingBuild) return;
+    autoReloadPollTimer = setInterval(() => {
+      if (!pendingBuild || autoReloadLoopBlocked) { clearAutoReloadTimers(); return; }
+      evaluatePendingBuild();
+    }, AUTO_RELOAD_POLL_MS);
+  }
+  function removeUpdateBar() {
+    updateBarEl?.remove?.();
+    updateBarEl = null;
+  }
+  function showUpdateBar(mode) {
+    const isManual = mode === "manual";
+    const text = isManual ? "Collie 有新版本，请手动刷新" : "Collie 已更新，空闲后自动刷新";
+    const title = isManual
+      ? "该版本已自动刷新过一次（为防死循环已暂停自动刷新），点击可手动刷新"
+      : "检测到新版本；当前有未保存输入或编辑，空闲后将自动刷新，点击可立即刷新";
+    if (!updateBarEl) {
+      const bar = document.createElement("button");
+      bar.id = "update-bar";
+      bar.type = "button";
+      bar.onclick = () => {
+        if (pendingBuild) writeAutoReloadBuild(pendingBuild);
+        clearAutoReloadTimers();
+        location.reload();
+      };
+      updateBarEl = bar;
+      document.body.append(bar);
+    } else if (updateBarEl.isConnected === false) {
+      document.body.append(updateBarEl);
+    }
+    updateBarEl.dataset.mode = isManual ? "manual" : "deferred";
+    updateBarEl.title = title;
+    updateBarEl.setAttribute?.("aria-label", `${text}，立即刷新`);
+    updateBarEl.setAttribute?.("role", "status");
+    updateBarEl.innerHTML = `<span class="ub-dot" aria-hidden="true"></span><span class="ub-text">${esc(text)}</span><span class="ub-sep" aria-hidden="true">·</span><span class="ub-act">立即刷新</span>`;
+  }
+  function getAutoReloadBlocker() {
+    if (activeMutationCount > 0) return "mutation-in-flight";
+    if (activeUploadCount > 0) return "upload-in-flight";
+    if (imeComposing) return "ime-composing";
+    if (pickOpen) return "picker-open";
+    for (const id of GUARD_DIALOG_IDS) {
+      if (document.getElementById(id)?.open === true) return `dialog:${id}`;
+    }
+    const openDialogs = document.querySelectorAll?.("dialog[open]");
+    if (openDialogs) {
+      for (const dlg of openDialogs) {
+        if (dlg?.open === true) return `dialog:${dlg.id || "open"}`;
+      }
+    }
+    for (const [formId, inputId, label] of COMPOSER_GUARDS) {
+      const form = document.getElementById(formId);
+      const inp = document.getElementById(inputId);
+      if (form?._sending) return `${label}-sending`;
+      if (form?._interrupting) return `${label}-interrupting`;
+      if ((form?._files?.length || 0) > 0) return `${label}-files`;
+      if ((form?._links?.length || 0) > 0) return `${label}-links`;
+      if (inp?._composing) return `${label}-composing`;
+      if (String(inp?.value || "").trim().length > 0) return `${label}-draft`;
+    }
+    if (document.getElementById("login")?.hidden === false && String(document.getElementById("login-token")?.value || "").trim().length > 0) {
+      return "login-input";
+    }
+    const editables = document.querySelectorAll?.('[contenteditable="true"]');
+    if (editables) {
+      for (const el of editables) {
+        if (!el || el.hidden) continue;
+        if (typeof el.closest === "function") {
+          if (el.closest("[hidden]")) continue;
+          const dlg = el.closest("dialog");
+          if (dlg && dlg.open !== true) continue;
+        }
+        if (String(el.textContent || "").trim()) return "contenteditable-draft";
+      }
+    }
+    for (const fn of autoReloadBlockers) {
+      const reason = fn();
+      if (reason) return reason;
+    }
+    return "";
+  }
+  function performAutoReload() {
+    if (!pendingBuild || pendingBuild === webBuild) {
+      clearAutoReloadTimers();
+      removeUpdateBar();
+      return;
+    }
+    const guard = readAutoReloadBuild();
+    if (!guard.ok || guard.value === pendingBuild || autoReloadLoopBlocked) {
+      autoReloadLoopBlocked = true;
+      clearAutoReloadTimers();
+      showUpdateBar("manual");
+      return;
+    }
+    if (getAutoReloadBlocker()) {
+      showUpdateBar("deferred");
+      ensureAutoReloadPoll();
+      return;
+    }
+    if (!writeAutoReloadBuild(pendingBuild)) {
+      autoReloadLoopBlocked = true;
+      clearAutoReloadTimers();
+      showUpdateBar("manual");
+      return;
+    }
+    clearAutoReloadTimers();
+    location.reload();
+  }
+  function evaluatePendingBuild() {
+    if (!pendingBuild || pendingBuild === webBuild) {
+      clearAutoReloadTimers();
+      removeUpdateBar();
+      return;
+    }
+    const guard = readAutoReloadBuild();
+    if (!guard.ok || guard.value === pendingBuild || autoReloadLoopBlocked) {
+      autoReloadLoopBlocked = true;
+      clearAutoReloadTimers();
+      showUpdateBar("manual");
+      return;
+    }
+    if (getAutoReloadBlocker()) {
+      if (autoReloadTimer) { clearTimeout(autoReloadTimer); autoReloadTimer = 0; }
+      showUpdateBar("deferred");
+      ensureAutoReloadPoll();
+      return;
+    }
+    if (autoReloadPollTimer) { clearInterval(autoReloadPollTimer); autoReloadPollTimer = 0; }
+    if (!autoReloadTimer) {
+      autoReloadTimer = setTimeout(() => {
+        autoReloadTimer = 0;
+        performAutoReload();
+      }, AUTO_RELOAD_DELAY_MS);
+    }
+  }
+  function recheckPendingBuild() {
+    if (pendingBuild) evaluatePendingBuild();
+  }
+  function noteBuild(raw) {
+    const v = String(raw || "").trim();
     if (!v) return;
     if (webBuild === null) { webBuild = v; return; }
-    if (v === webBuild || document.getElementById("update-bar")) return;
-    const bar = document.createElement("button");
-    bar.id = "update-bar"; bar.type = "button";
-    bar.textContent = "Collie 有新版本，点这里刷新";
-    bar.onclick = () => location.reload();
-    document.body.append(bar);
+    if (v === webBuild) {
+      if (pendingBuild) {
+        pendingBuild = null;
+        autoReloadLoopBlocked = false;
+        clearAutoReloadTimers();
+        removeUpdateBar();
+      }
+      return;
+    }
+    if (v !== pendingBuild) {
+      pendingBuild = v;
+      autoReloadLoopBlocked = false;
+      if (autoReloadTimer) { clearTimeout(autoReloadTimer); autoReloadTimer = 0; }
+    }
+    evaluatePendingBuild();
   }
+  document.addEventListener("compositionstart", () => { imeComposing = true; if (pendingBuild) evaluatePendingBuild(); }, true);
+  document.addEventListener("compositionend", () => { imeComposing = false; if (pendingBuild) evaluatePendingBuild(); }, true);
+  document.addEventListener("input", () => { if (pendingBuild) evaluatePendingBuild(); }, true);
+  document.addEventListener("change", () => { if (pendingBuild) evaluatePendingBuild(); }, true);
+  document.addEventListener("focusout", () => { if (pendingBuild) evaluatePendingBuild(); }, true);
+  document.addEventListener("close", () => { if (pendingBuild) evaluatePendingBuild(); }, true);
+  document.addEventListener("click", () => { if (pendingBuild) scheduleMicrotask(evaluatePendingBuild); }, true);
+  document.addEventListener("submit", () => { if (pendingBuild) scheduleMicrotask(evaluatePendingBuild); }, true);
+  document.addEventListener("visibilitychange", () => { if (pendingBuild) evaluatePendingBuild(); });
+  addEventListener("focus", () => { if (pendingBuild) evaluatePendingBuild(); });
+  addEventListener("hashchange", () => { if (pendingBuild) scheduleMicrotask(evaluatePendingBuild); });
+  addEventListener("keydown", (e) => { if (pendingBuild && e.key === "Escape") scheduleMicrotask(evaluatePendingBuild); }, true);
   // ───────────────────────────── other hubs
   // Hubs on networks that can't reach each other (a devbox, a cloud
   // computer, a Mac mini at home) can all be reached from this browser.
@@ -237,30 +471,39 @@
 
   async function api(path, opts = {}) {
     const r = routeReq(path, opts.body, opts.hub);
+    const method = String(opts.method || (opts.body ? "POST" : "GET")).toUpperCase();
+    const isMutation = isUserMutationRequest(path, method);
     const headers = opts.body ? { "Content-Type": "application/json" } : {};
     if (r.hub) headers.Authorization = "Bearer " + r.hub.token;
-    const res = await fetch(r.url, {
-      method: opts.method || (opts.body ? "POST" : "GET"),
-      headers, body: r.body, signal: opts.signal, redirect: "manual",
-      credentials: r.hub ? "omit" : "same-origin",
-    });
-    if (!r.hub) noteBuild(res.headers.get("X-Collie-Web"));
-    let data = {}, jsonOK = false;
-    try { data = await res.json(); jsonOK = true; } catch {}
-    if (opts.signal?.aborted) throw opts.signal.reason;
-    if (!r.hub) checkHubResponse(res, data, jsonOK);
-    if (res.status === 401) {
-      if (r.hub) throw Object.assign(new Error(`${r.hub.name} 不认这个浏览器了，在「设备」里重新添加它`), { status: 401, code: data?.code || "" });
-      showLogin(); throw Object.assign(new Error("请重新登录后发送"), { status: 401, code: data?.code || "" });
+    if (isMutation) beginPendingMutation();
+    let buildHeader = "";
+    try {
+      const res = await fetch(r.url, {
+        method,
+        headers, body: r.body, signal: opts.signal, redirect: "manual",
+        credentials: r.hub ? "omit" : "same-origin",
+      });
+      if (!r.hub) buildHeader = res.headers?.get?.("X-Collie-Web") || "";
+      let data = {}, jsonOK = false;
+      try { data = await res.json(); jsonOK = true; } catch {}
+      if (opts.signal?.aborted) throw opts.signal.reason;
+      if (!r.hub) checkHubResponse(res, data, jsonOK);
+      if (res.status === 401) {
+        if (r.hub) throw Object.assign(new Error(`${r.hub.name} 不认这个浏览器了，在「设备」里重新添加它`), { status: 401, code: data?.code || "" });
+        showLogin(); throw Object.assign(new Error("请重新登录后发送"), { status: 401, code: data?.code || "" });
+      }
+      if (!res.ok) throw Object.assign(new Error(data?.error || data?.error_code || res.statusText), {
+        status: res.status,
+        code: data?.code || data?.error_code || "",
+        error_code: data?.error_code || "",
+        data,
+      });
+      if (typeof opts.onResponse === "function") opts.onResponse(res);
+      return r.hub ? tagIds(data, r.hub.key) : data;
+    } finally {
+      if (isMutation) endPendingMutation();
+      if (buildHeader) noteBuild(buildHeader);
     }
-    if (!res.ok) throw Object.assign(new Error(data?.error || data?.error_code || res.statusText), {
-      status: res.status,
-      code: data?.code || data?.error_code || "",
-      error_code: data?.error_code || "",
-      data,
-    });
-    if (typeof opts.onResponse === "function") opts.onResponse(res);
-    return r.hub ? tagIds(data, r.hub.key) : data;
   }
   // Remote streams use the same Authorization header as REST. Keep the
   // EventSource interface used by pane, external and hub subscriptions.
@@ -560,6 +803,7 @@
     pickPop.removeAttribute?.("aria-activedescendant");
     if (refocus !== false) restoreFocus(sel._pick);
     if (typeof schedulePendingModelChipRefresh === "function") schedulePendingModelChipRefresh(sel);
+    recheckPendingBuild();
   }
   pickPop.addEventListener("focusin", e => {
     if (e.target.id) pickPop.setAttribute("aria-activedescendant", e.target.id);

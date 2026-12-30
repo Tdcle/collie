@@ -10439,11 +10439,512 @@ async function runComposerModelsSWRAndLockTests() {
   assert.equal(hLock.getEl("#t-auto-pill").hidden, false, "Clicking #t-reset must restore #t-auto-pill");
 }
 
+async function runAutoReloadUpdateTests() {
+  async function createHarness({ initialStorage = {}, throwOnGet = false, throwOnSet = false, fetchOverride = null } = {}) {
+    let now = 0;
+    let nextTimerId = 1;
+    let serverBuild = "b1";
+    const timers = new Map();
+    const docListeners = new Map();
+    const winListeners = new Map();
+    const elListeners = new Map();
+    const storageMap = new Map(Object.entries(initialStorage));
+    const els = new Map();
+    let reloadCount = 0;
+
+    const makeClassList = () => {
+      const s = new Set();
+      return {
+        add: (...xs) => xs.forEach((x) => s.add(x)),
+        remove: (...xs) => xs.forEach((x) => s.delete(x)),
+        toggle: (x, force) => {
+          const on = force === undefined ? !s.has(x) : Boolean(force);
+          if (on) s.add(x); else s.delete(x);
+          return on;
+        },
+        contains: (x) => s.has(x),
+      };
+    };
+    const makeEl = (tag = "DIV", id = "") => {
+      const attrs = new Map();
+      const listenKey = id ? (id.startsWith("#") ? id : "#" + id) : tag;
+      const el = {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        id: id.startsWith("#") ? id.slice(1) : id,
+        hidden: tag === "ASIDE" || id === "#login",
+        open: false,
+        disabled: false,
+        value: "",
+        checked: false,
+        textContent: "",
+        innerHTML: "",
+        title: "",
+        href: "",
+        dataset: {},
+        classList: makeClassList(),
+        style: { setProperty() {}, removeProperty() {}, getPropertyValue: () => "" },
+        children: [],
+        childElementCount: 0,
+        scrollTop: 0, scrollHeight: 400, clientHeight: 400, offsetWidth: 260,
+        selectedOptions: [],
+        isConnected: true,
+        addEventListener(ev, fn, opts) {
+          const k = `${listenKey}:${ev}`;
+          if (!elListeners.has(k)) elListeners.set(k, []);
+          elListeners.get(k).push({ fn, capture: Boolean(opts && (opts === true || opts.capture)) });
+        },
+        removeEventListener() {},
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+        removeAttribute(k) { attrs.delete(k); },
+        append(...nodes) {
+          for (const n of nodes) {
+            if (n && typeof n === "object") {
+              n.parentNode = el;
+              n.parentElement = el;
+              n.isConnected = true;
+              el.children.push(n);
+              if (n.id) els.set("#" + n.id, n);
+            }
+          }
+        },
+        appendChild(n) { el.append(n); return n; },
+        after() {}, insertAdjacentHTML() {},
+        remove() {
+          el.isConnected = false;
+          if (el.id && els.get("#" + el.id) === el) els.delete("#" + el.id);
+          if (el.parentNode?.children) {
+            const idx = el.parentNode.children.indexOf(el);
+            if (idx >= 0) el.parentNode.children.splice(idx, 1);
+          }
+        },
+        focus() { ctx.document.activeElement = el; },
+        blur() { if (ctx.document.activeElement === el) ctx.document.activeElement = null; },
+        select() {},
+        click() { el.onclick?.({ target: el, preventDefault() {}, stopPropagation() {} }); },
+        scrollTo() {}, scrollIntoView() {},
+        setSelectionRange() {},
+        getBoundingClientRect: () => ({ left: 0, top: 0, right: 100, bottom: 30, width: 100, height: 30 }),
+        querySelector: (s) => getEl(s),
+        querySelectorAll: () => [],
+        closest: () => null,
+        showModal() { el.open = true; },
+        close() { el.open = false; emitDoc("close", { target: el }); },
+      };
+      el.parentElement = el;
+      el.parentNode = el;
+      return el;
+    };
+    const getEl = (s) => {
+      if (!els.has(s)) els.set(s, makeEl("DIV", s));
+      return els.get(s);
+    };
+    const bodyEl = makeEl("BODY", "body");
+    bodyEl.hidden = false;
+    const htmlEl = makeEl("HTML", "html");
+    htmlEl.hidden = false;
+    els.set("#login", Object.assign(makeEl("SECTION", "#login"), { hidden: true }));
+    els.set("#app", Object.assign(makeEl("DIV", "#app"), { hidden: false }));
+    els.set("#super-composer", Object.assign(makeEl("FORM", "#super-composer"), { hidden: false, _files: [], _links: [], _sending: false }));
+    els.set("#super-input", Object.assign(makeEl("TEXTAREA", "#super-input"), { hidden: false }));
+    els.set("#x-composer", Object.assign(makeEl("FORM", "#x-composer"), { hidden: false, _files: [], _links: [], _sending: false }));
+    els.set("#x-input", Object.assign(makeEl("TEXTAREA", "#x-input"), { hidden: false }));
+    els.set("#composer", Object.assign(makeEl("FORM", "#composer"), { hidden: false, _files: [], _links: [], _sending: false }));
+    els.set("#input", Object.assign(makeEl("TEXTAREA", "#input"), { hidden: false }));
+    els.set("#router-pop", Object.assign(makeEl("DIV", "#router-pop"), { hidden: true }));
+    const rqForm = makeEl("FORM", "#router-quick-form");
+    rqForm.hidden = false;
+    for (const k of ["router_machine", "router_kind", "router_model", "router_effort"]) {
+      const sel = makeEl("SELECT", `#rq-${k}`);
+      sel.value = "";
+      sel.dataset = {};
+      sel.selectedOptions = [];
+      rqForm[k] = sel;
+    }
+    els.set("#router-quick-form", rqForm);
+    els.set("#timer-edit-dlg", Object.assign(makeEl("DIALOG", "#timer-edit-dlg"), { open: false }));
+    els.set("#launch", Object.assign(makeEl("DIALOG", "#launch"), { open: false }));
+    els.set("#settings-form", Object.assign(makeEl("FORM", "#settings-form"), { hidden: false }));
+
+    const emitDoc = (ev, payload = {}) => {
+      for (const h of (docListeners.get(ev) || [])) h.fn(payload);
+    };
+    const emitWin = (ev, payload = {}) => {
+      for (const h of (winListeners.get(ev) || [])) h.fn(payload);
+    };
+    const flushMicrotasks = async (n = 12) => {
+      for (let i = 0; i < n; i++) await Promise.resolve();
+    };
+    const advance = async (ms) => {
+      const target = now + Math.max(0, ms);
+      let guard = 0;
+      while (guard++ < 200) {
+        let earliest = null;
+        for (const t of timers.values()) {
+          if (t.due <= target && (!earliest || t.due < earliest.due)) earliest = t;
+        }
+        if (!earliest) break;
+        now = earliest.due;
+        if (earliest.every > 0) earliest.due += earliest.every;
+        else timers.delete(earliest.id);
+        earliest.fn();
+        await flushMicrotasks(6);
+      }
+      now = target;
+      await flushMicrotasks(6);
+    };
+    const sessionStorageMock = {
+      getItem(k) {
+        if (throwOnGet) throw new Error("storage read denied");
+        return storageMap.has(k) ? storageMap.get(k) : null;
+      },
+      setItem(k, v) {
+        if (throwOnSet) throw new Error("storage write denied");
+        storageMap.set(k, String(v));
+      },
+      removeItem(k) { storageMap.delete(k); },
+    };
+    const jsonRes = (data, build = serverBuild) => ({
+      ok: true, status: 200, statusText: "OK",
+      headers: { get: (k) => String(k || "").toLowerCase() === "x-collie-web" ? build : "" },
+      async json() { return data; },
+    });
+    const loc = {
+      href: "https://127.0.0.1/#/collie", origin: "https://127.0.0.1",
+      pathname: "/", search: "", hash: "#/collie", hostname: "127.0.0.1", protocol: "https:",
+      replace(h) { this.hash = h; },
+      reload() { reloadCount++; },
+    };
+    const ctx = {
+      console,
+      setTimeout: (fn, ms = 0) => {
+        const id = nextTimerId++;
+        timers.set(id, { id, due: now + Math.max(0, Number(ms) || 0), every: 0, fn });
+        return id;
+      },
+      clearTimeout: (id) => { timers.delete(id); },
+      setInterval: (fn, ms = 0) => {
+        const id = nextTimerId++;
+        const step = Math.max(1, Number(ms) || 1);
+        timers.set(id, { id, due: now + step, every: step, fn });
+        return id;
+      },
+      clearInterval: (id) => { timers.delete(id); },
+      requestAnimationFrame: (fn) => { fn(); return 1; },
+      cancelAnimationFrame() {},
+      URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController,
+      crypto: globalThis.crypto, CSS: { escape: (s) => s },
+      innerWidth: 1280, innerHeight: 800, isSecureContext: true,
+      navigator: { platform: "Win32", userAgent: "Chrome", clipboard: { writeText: async () => {} } },
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      sessionStorage: sessionStorageMock,
+      location: loc,
+      history: { state: { collieIdx: 0 }, replaceState(_, __, h) { if (h) loc.hash = h; } },
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+      MutationObserver: class { observe() {} },
+      EventSource: class {
+        static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
+        constructor() { this.readyState = 1; }
+        addEventListener() {} close() { this.readyState = 2; }
+      },
+      Event: class { constructor(t) { this.type = t; } },
+      CustomEvent: class { constructor(t, o) { this.type = t; this.detail = o?.detail; } },
+      dispatchEvent() {},
+      addEventListener(ev, fn, opts) {
+        if (!winListeners.has(ev)) winListeners.set(ev, []);
+        winListeners.get(ev).push({ fn, capture: Boolean(opts && (opts === true || opts.capture)) });
+      },
+      removeEventListener() {},
+      document: {
+        hidden: false, title: "Collie", body: bodyEl, documentElement: htmlEl, activeElement: null,
+        hasFocus: () => true,
+        getElementById: (id) => els.get("#" + id) || null,
+        querySelector: (s) => els.get(s) || getEl(s),
+        querySelectorAll: () => [],
+        createElement: (t) => makeEl(t),
+        addEventListener(ev, fn, opts) {
+          if (!docListeners.has(ev)) docListeners.set(ev, []);
+          docListeners.get(ev).push({ fn, capture: Boolean(opts && (opts === true || opts.capture)) });
+        },
+        removeEventListener() {},
+        dispatchEvent() {},
+      },
+      fetch: async (url, init = {}) => {
+        if (fetchOverride) {
+          const custom = await fetchOverride(String(url), init, jsonRes);
+          if (custom) return custom;
+        }
+        const s = String(url);
+        if (s.includes("/api/super/settings")) return jsonRes({ settings: { router_kind: "codex", worker_kind: "codex", roles: [] }, policies: [] });
+        if (s.includes("/api/models?")) return jsonRes({ default: "gpt-5.4", default_effort: "medium", models: [{ id: "gpt-5.4", label: "GPT-5.4", efforts: ["medium"] }] });
+        if (s.includes("/api/super/memory")) return jsonRes({ files: [], skills: [], dreams: [], up_front: 0, budget: 13312 });
+        if (s.includes("/api/super")) return jsonRes({ router: { alive: true, status: "idle", kind: "codex" }, entries: [], workers: [], pending: [] });
+        if (s.includes("/api/external")) return jsonRes({ sessions: [] });
+        if (s.includes("/api/history")) return jsonRes({ sessions: [] });
+        if (s.includes("/api/quotas")) return jsonRes({ machines: [] });
+        return jsonRes({ ok: true, machines: [], agents: [], shells: [], projects: [], hubs: [], session_meta: {} });
+      },
+    };
+    ctx.window = ctx;
+    ctx.self = ctx;
+    vm.createContext(ctx);
+    vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+    vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+    vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+    vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+    const fields = [
+      "api", "noteBuild", "recheckPendingBuild", "beginPendingUpload", "endPendingUpload",
+      "toggleRouterPop", "route", "syncSettingsDirty", "settingsFormSnapshot",
+      "inlineDecisionDrafts",
+    ].join(", ");
+    const src = withFixture(appJS, `${fields}, setMemEditingForTest: (v) => { memEditing = v; }, setViewForTest: (v, tab) => { view = v; if (tab) settingsTab = tab; }`);
+    vm.runInContext(src, ctx, { filename: "web/app.js" });
+    await flushMicrotasks(20);
+    return {
+      ctx, f: ctx.fixture, els, storageMap, emitDoc, emitWin, advance, flushMicrotasks,
+      setServerBuild: (v) => { serverBuild = v; },
+      triggerBuild: (v) => { serverBuild = v; ctx.fixture.noteBuild(v); },
+      getReloadCount: () => reloadCount,
+      getUpdateBar: () => els.get("#update-bar") || null,
+      getStoredBuild: () => storageMap.get("collie.autoReloadBuild") ?? null,
+    };
+  }
+
+  // 1) Idle auto-reload (empty focused #super-input still counts as idle).
+  {
+    const h = await createHarness();
+    h.els.get("#super-input").focus();
+    h.f.noteBuild("b1");
+    assert.equal(h.getReloadCount(), 0);
+    assert.equal(h.getUpdateBar(), null);
+
+    h.triggerBuild("b2");
+    await h.advance(299);
+    assert.equal(h.getReloadCount(), 0, "Must debounce ~300ms before auto-reload");
+    await h.advance(1);
+    assert.equal(h.getReloadCount(), 1, "Idle page must auto-reload after 300ms");
+    assert.equal(h.getStoredBuild(), "b2");
+  }
+
+  // 2) Draft deferral, mid-countdown cancel, #x-input draft, inline draft, _sending.
+  {
+    const h = await createHarness();
+    h.f.noteBuild("b1");
+    const supInp = h.els.get("#super-input");
+    supInp.value = "草稿不该丢失";
+    h.triggerBuild("b2");
+    await h.advance(1000);
+    assert.equal(h.getReloadCount(), 0, "Draft in #super-input must defer auto-reload");
+    assert.equal(supInp.value, "草稿不该丢失", "Draft text must be preserved");
+    assert.equal(h.getStoredBuild(), null, "Must not record autoReloadBuild before reloading");
+    const bar = h.getUpdateBar();
+    assert(bar, "Expected deferred #update-bar while draft exists");
+    assert.equal(bar.dataset.mode, "deferred");
+    assert(bar.innerHTML.includes("空闲后自动刷新") && bar.innerHTML.includes("立即刷新"));
+
+    // Clear draft -> auto-reloads after debounce.
+    supInp.value = "";
+    h.emitDoc("input", { target: supInp });
+    await h.advance(299);
+    assert.equal(h.getReloadCount(), 0);
+    await h.advance(1);
+    assert.equal(h.getReloadCount(), 1, "Clearing draft must resume auto-reload");
+    assert.equal(h.getStoredBuild(), "b2");
+  }
+  {
+    // Cancel during 300ms countdown when user starts typing.
+    const h = await createHarness();
+    h.f.noteBuild("b1");
+    h.triggerBuild("b2");
+    await h.advance(150);
+    assert.equal(h.getReloadCount(), 0);
+    const supInp = h.els.get("#super-input");
+    supInp.value = "刚打的字";
+    h.emitDoc("input", { target: supInp });
+    await h.advance(1000);
+    assert.equal(h.getReloadCount(), 0, "Typing during debounce must cancel reload");
+    assert.equal(h.getUpdateBar()?.dataset.mode, "deferred");
+  }
+  {
+    // #super-composer._sending, #x-input draft, inlineDecisionDrafts.
+    const h = await createHarness();
+    h.f.noteBuild("b1");
+    h.els.get("#super-composer")._sending = true;
+    h.triggerBuild("b2");
+    await h.advance(500);
+    assert.equal(h.getReloadCount(), 0, "_sending must block reload");
+    h.els.get("#super-composer")._sending = false;
+    h.els.get("#x-input").value = "侧栏草稿";
+    h.f.recheckPendingBuild();
+    await h.advance(500);
+    assert.equal(h.getReloadCount(), 0, "#x-input draft must block reload");
+    h.els.get("#x-input").value = "";
+    h.f.inlineDecisionDrafts.set("e1", "补充一句");
+    h.f.recheckPendingBuild();
+    await h.advance(500);
+    assert.equal(h.getReloadCount(), 0, "inlineDecisionDrafts must block reload");
+    h.f.inlineDecisionDrafts.delete("e1");
+    h.f.recheckPendingBuild();
+    await h.advance(300);
+    assert.equal(h.getReloadCount(), 1, "Clearing all drafts/sending must reload");
+  }
+
+  // 3) Uploading and pending attachments / links defer reload.
+  {
+    const h = await createHarness();
+    h.f.noteBuild("b1");
+    h.f.beginPendingUpload();
+    h.triggerBuild("b2");
+    await h.advance(500);
+    assert.equal(h.getReloadCount(), 0, "In-flight upload must block reload");
+    h.els.get("#super-composer")._files = [{ name: "a.png", path: "/tmp/a.png" }];
+    h.f.endPendingUpload();
+    await h.advance(500);
+    assert.equal(h.getReloadCount(), 0, "Uploaded attachment pending send must still block reload");
+    h.els.get("#super-composer")._files = [];
+    h.els.get("#super-composer")._links = [{ url: "https://example.com" }];
+    h.f.recheckPendingBuild();
+    await h.advance(500);
+    assert.equal(h.getReloadCount(), 0, "Pending link chip must block reload");
+    h.els.get("#super-composer")._links = [];
+    h.f.recheckPendingBuild();
+    await h.advance(300);
+    assert.equal(h.getReloadCount(), 1, "Removing attachments/links must trigger reload");
+  }
+
+  // 4) Editing modes, modals, #router-pop, dirty settings, and in-flight mutation + manual click.
+  {
+    const h = await createHarness();
+    h.f.noteBuild("b1");
+    h.f.setViewForTest("memory");
+    h.f.setMemEditingForTest(true);
+    h.triggerBuild("b2");
+    await h.advance(500);
+    assert.equal(h.getReloadCount(), 0, "memEditing must block reload");
+    h.f.setMemEditingForTest(false);
+
+    h.els.get("#timer-edit-dlg").open = true;
+    h.f.recheckPendingBuild();
+    await h.advance(500);
+    assert.equal(h.getReloadCount(), 0, "#timer-edit-dlg open must block reload");
+    h.els.get("#timer-edit-dlg").close();
+
+    h.els.get("#launch").open = true;
+    h.f.recheckPendingBuild();
+    await h.advance(500);
+    assert.equal(h.getReloadCount(), 0, "#launch open must block reload");
+    h.els.get("#launch").close();
+
+    await h.f.toggleRouterPop(true);
+    await h.advance(500);
+    assert.equal(h.getReloadCount(), 0, "#router-pop open must block reload");
+    await h.f.toggleRouterPop(false);
+
+    h.f.setViewForTest("settings", "collie");
+    const sf = h.els.get("#settings-form");
+    sf.worker_cwd = { value: "~" };
+    sf._cleanSnap = h.f.settingsFormSnapshot(sf);
+    sf.worker_cwd.value = "~/changed";
+    h.f.syncSettingsDirty(sf);
+    await h.advance(500);
+    assert.equal(h.getReloadCount(), 0, "Dirty #settings-form must block reload");
+    sf.worker_cwd.value = "~";
+    h.f.syncSettingsDirty(sf);
+    await h.advance(300);
+    assert.equal(h.getReloadCount(), 1, "Reverting settings dirty state must reload");
+  }
+  {
+    // In-flight user mutation POST /api/super/say blocks until resolved.
+    let resolveSay;
+    const sayDone = new Promise((r) => { resolveSay = r; });
+    const h = await createHarness({
+      fetchOverride: async (url, _init, jsonRes) => {
+        if (url.includes("/api/super/say")) return sayDone.then(() => jsonRes({ entry: "e99" }, "b2"));
+        return null;
+      },
+    });
+    h.f.noteBuild("b1");
+    const p = h.f.api("/api/super/say", { body: { text: "hi", client_id: "c1" } });
+    h.triggerBuild("b2");
+    await h.advance(500);
+    assert.equal(h.getReloadCount(), 0, "In-flight mutation must block reload");
+    const bar = h.getUpdateBar();
+    assert.equal(bar?.dataset.mode, "deferred");
+    resolveSay();
+    await p;
+    await h.advance(300);
+    assert.equal(h.getReloadCount(), 1, "Completing mutation must allow reload");
+  }
+  {
+    // Manual click on deferred bar reloads immediately without waiting 300ms.
+    const h = await createHarness();
+    h.f.noteBuild("b1");
+    h.els.get("#super-input").value = "draft";
+    h.triggerBuild("b2");
+    const bar = h.getUpdateBar();
+    assert(bar);
+    bar.click();
+    assert.equal(h.getReloadCount(), 1, "Manual click on deferred #update-bar must reload immediately");
+    assert.equal(h.getStoredBuild(), "b2");
+  }
+
+  // 5) sessionStorage loop guard: same build falls back to manual; newer build recovers; storage error falls back.
+  {
+    const h = await createHarness({ initialStorage: { "collie.autoReloadBuild": "b2" } });
+    h.f.noteBuild("b1");
+    h.triggerBuild("b2");
+    await h.advance(10000);
+    assert.equal(h.getReloadCount(), 0, "Same build already reloaded once must NOT auto-reload again");
+    const bar = h.getUpdateBar();
+    assert(bar && bar.dataset.mode === "manual", "Loop-guarded update must show manual #update-bar");
+    assert(bar.innerHTML.includes("请手动刷新") && bar.innerHTML.includes("立即刷新"));
+
+    // Receiving a newer build b3 resumes auto-reload and updates sessionStorage.
+    h.triggerBuild("b3");
+    await h.advance(300);
+    assert.equal(h.getReloadCount(), 1, "Newer build b3 must resume auto-reload");
+    assert.equal(h.getStoredBuild(), "b3");
+  }
+  {
+    const h = await createHarness({ throwOnGet: true });
+    h.f.noteBuild("b1");
+    h.triggerBuild("b2");
+    await h.advance(5000);
+    assert.equal(h.getReloadCount(), 0, "Unreadable sessionStorage must block auto-reload");
+    assert.equal(h.getUpdateBar()?.dataset.mode, "manual");
+  }
+  {
+    const h = await createHarness({ throwOnSet: true });
+    h.f.noteBuild("b1");
+    h.triggerBuild("b2");
+    await h.advance(5000);
+    assert.equal(h.getReloadCount(), 0, "Unwritable sessionStorage must block auto-reload");
+    assert.equal(h.getUpdateBar()?.dataset.mode, "manual");
+  }
+
+  // 6) Alpine Slate CSS assertions for #update-bar.
+  const css04 = fs.readFileSync("web/css/04-brain-trajectory-quota.css", "utf8");
+  const ruleMatch = css04.match(/#update-bar\s*\{([^}]+)\}/);
+  assert(ruleMatch, "Missing #update-bar CSS rule in 04-brain-trajectory-quota.css");
+  const rule = ruleMatch[1];
+  assert(!/background:\s*var\(--signal\)/.test(rule), "#update-bar must not use high-saturation var(--signal) background");
+  assert(!/border-radius:\s*999px/.test(rule), "#update-bar must not use 999px pill radius");
+  assert(/border:\s*1px\s+solid\b/.test(rule), "#update-bar must use a 1px solid subtle border");
+  assert(/var\(--surface\)/.test(rule), "#update-bar must use Alpine Slate surface background token");
+  assert(/border-radius:\s*12px/.test(rule), "#update-bar must use restrained 12px border radius");
+  assert(css04.includes("#update-bar .ub-dot") && css04.includes('#update-bar[data-mode="manual"] .ub-dot') && css04.includes("#update-bar .ub-act"),
+    "Missing #update-bar inner dot/action styles");
+  assert(/@media\s*\(max-width:\s*760px\)\s*\{[\s\S]*?#update-bar\s*\{/.test(css04),
+    "Missing mobile @media (max-width: 760px) adaptation for #update-bar");
+}
+
 await runGithubPatAndProjectRepoTests();
 await runDualStateStreamingAndRecoveryTests();
 await runComposerProjectCapsuleTests();
 await runWorkflowAndOctocatTests();
 runMarkdownInlineCodeLinkAndUIPolishTests();
 await runComposerModelsSWRAndLockTests();
+await runAutoReloadUpdateTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery + composer-project-capsule + workflow-mode-octocat + md-inline-code-link-fix-alpine-slate-radius-polish + composer-models-swr-lock).");
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery + composer-project-capsule + workflow-mode-octocat + md-inline-code-link-fix-alpine-slate-radius-polish + composer-models-swr-lock + idle-safe-auto-reload).");

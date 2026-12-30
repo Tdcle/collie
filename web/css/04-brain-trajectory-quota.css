@@ -368,7 +368,64 @@ dialog.sheet.tm-modal > form {
 .more-row:hover svg { color: var(--fg-2); }
 .more-row.open svg { transform: rotate(180deg); }
 
-#update-bar { position: fixed; z-index: 80; left: 50%; top: max(12px, env(safe-area-inset-top)); transform: translateX(-50%); border: 0; border-radius: var(--r-md); padding: 8px 16px; background: var(--signal); color: #fff; font-size: 13px; font-weight: 550; box-shadow: var(--shadow-lg); animation: rise .2s; }
+#update-bar {
+  position: fixed; z-index: 80; left: 50%; top: max(12px, env(safe-area-inset-top));
+  transform: translateX(-50%);
+  display: inline-flex; align-items: center; gap: 8px;
+  max-width: calc(100vw - 24px); min-height: 36px; padding: 7px 13px;
+  border: 1px solid var(--line-2); border-radius: 12px;
+  background: color-mix(in srgb, var(--surface) 92%, var(--bg-2));
+  backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  color: var(--fg); font-size: 12.5px; font-weight: 500; line-height: 1.35;
+  box-shadow: var(--shadow);
+  transition: background .14s, border-color .14s, box-shadow .14s, transform .1s;
+  animation: update-bar-in .2s var(--ease-out-expo);
+}
+#update-bar:hover {
+  background: var(--surface);
+  border-color: color-mix(in srgb, var(--signal) 42%, var(--line-2));
+  box-shadow: var(--shadow-lg);
+}
+#update-bar:focus-visible {
+  outline: none;
+  border-color: var(--signal);
+  box-shadow: 0 0 0 3px var(--signal-soft), var(--shadow);
+}
+#update-bar:active { transform: translateX(-50%) scale(.985); }
+#update-bar .ub-dot {
+  width: 7px; height: 7px; border-radius: 50%; flex: none;
+  background: var(--signal);
+  box-shadow: 0 0 0 3px var(--signal-soft);
+}
+#update-bar[data-mode="manual"] .ub-dot {
+  background: var(--attn);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--attn) 20%, transparent);
+}
+#update-bar .ub-text {
+  color: var(--fg-2); min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#update-bar .ub-sep { color: var(--fg-3); flex: none; }
+#update-bar .ub-act {
+  color: var(--signal); font-weight: 600;
+  white-space: nowrap; flex: none;
+}
+#update-bar:hover .ub-act { text-decoration: underline; text-underline-offset: 2px; }
+@keyframes update-bar-in {
+  from { opacity: 0; transform: translate(-50%, -6px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+@media (max-width: 760px) {
+  #update-bar {
+    top: max(8px, env(safe-area-inset-top));
+    max-width: calc(100vw - 20px);
+    min-height: 34px; padding: 6px 11px; gap: 6px;
+    border-radius: 10px; font-size: 12px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #update-bar { animation: none; transition: none; }
+}
 
 .working-row {
   display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%;

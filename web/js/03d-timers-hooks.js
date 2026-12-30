@@ -378,6 +378,7 @@
     timerModalId = "";
     timerModalState = null;
     if (dlg?.open) dlg.close();
+    recheckPendingBuild?.();
   }
 
   function timersHTML(ts) {
@@ -588,6 +589,7 @@
     timerModalId = "";
     timerModalState = null;
     if (view === "timers") rerenderTimers();
+    recheckPendingBuild?.();
   });
   timerEditForm?.addEventListener("input", (e) => {
     if (!timerModalState) return;
@@ -716,6 +718,34 @@
         </div>
       </div>`;
   }
+
+  function hooksPoliciesSnapshot(root = $("#policies")) {
+    if (!root || typeof root.querySelectorAll !== "function") return "";
+    const rows = [...root.querySelectorAll(".policy")].map((row) => [
+      $("[data-f=source]", row)?.value?.trim() || "",
+      $("[data-f=action]", row)?.value || "",
+      $("[data-f=allow]", row)?.value?.trim() || "",
+      row.dataset?.secret || "",
+    ]);
+    return JSON.stringify(rows);
+  }
+  function isHooksDirty() {
+    if (view !== "hooks") return false;
+    const root = $("#policies");
+    if (!root || typeof root._cleanSnap !== "string") return false;
+    return hooksPoliciesSnapshot(root) !== root._cleanSnap;
+  }
+  registerAutoReloadBlocker(() => {
+    if (timerModalState) return "timer-modal";
+    if (view === "timers") {
+      const form = $("#timer-form");
+      if (form?.text?.value?.trim()) return "timer-draft";
+      if (document.activeElement?.closest?.("#timer-form")) return "timer-focus";
+      if (pickOpen && form?.contains?.(pickOpen)) return "timer-picker";
+    }
+    if (isHooksDirty()) return "hooks-dirty";
+    return "";
+  });
 
   function policyRow(p = { source: "webhook:", action: "candidate", allow: [] }) {
     return `<div class="policy" data-secret="${esc(p.secret || "")}">

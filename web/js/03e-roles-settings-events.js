@@ -495,8 +495,18 @@
     bar?.classList?.toggle("is-dirty", dirty);
     btn?.classList?.toggle("is-dirty", dirty);
     if (hint) hint.textContent = dirty ? "有未保存的更改" : "已是最新";
+    if (!dirty) recheckPendingBuild?.();
     return dirty;
   }
+  registerAutoReloadBlocker(() => {
+    if (roleEditor) return "role-editor";
+    if (roleDeletingIdx >= 0) return "role-deleting";
+    if (view === "settings" && settingsTab === "collie") {
+      const sf = $("#settings-form");
+      if (sf && typeof sf._cleanSnap === "string" && settingsFormSnapshot(sf) !== sf._cleanSnap) return "settings-dirty";
+    }
+    return "";
+  });
   function bindSettings(form) {
     if (!form || form._bound) return;
     form._bound = true;
@@ -706,6 +716,7 @@
         memSelNote = notePath;
         $("#panel-body")._memSig = "";
         toast("已创建笔记并同步目录索引");
+        recheckPendingBuild?.();
         loadPanel("memory");
       } else if (f.id === "mem-new-skill-form") {
         const slug = f.slug.value.trim();
@@ -719,6 +730,7 @@
         memSelSkill = slug;
         $("#panel-body")._memSig = "";
         toast(scope === "shared" ? "已保存到 Hub 并同步至在线电脑" : "已保存到 Hub（Collie 中枢自用）");
+        recheckPendingBuild?.();
         loadPanel("memory");
       } else if (f.classList.contains("mem-skill-edit")) {
         const box = f.closest("[data-skill-slug]");
@@ -730,6 +742,7 @@
         memEditing = false;
         $("#panel-body")._memSig = "";
         toast(scope === "shared" ? "已更新 Skill 并同步至各电脑节点" : "已更新 Skill（中枢自用）");
+        recheckPendingBuild?.();
         loadPanel("memory");
       } else if (f.classList.contains("mem-edit")) {
         const box = f.closest("[data-path]");
@@ -739,6 +752,7 @@
         memEditing = false;
         $("#panel-body")._memSig = "";
         toast("已保存");
+        recheckPendingBuild?.();
         loadPanel("memory");
       } else if (f.id === "role-profile-form") {
         if (!roleEditor || roleEditor.saving) return;
@@ -775,6 +789,7 @@
           roleEditor = null;
           renderRoleProfilesSection();
           toast("身份卡已保存");
+          recheckPendingBuild?.();
         } catch (err) {
           if (roleEditor) {
             roleEditor.saving = false;
@@ -1173,6 +1188,7 @@
       if (roleEditor?.saving) return;
       roleEditor = null;
       renderRoleProfilesSection();
+      recheckPendingBuild?.();
       return;
     }
     if (t.hasAttribute("data-role-del")) {
@@ -1196,6 +1212,7 @@
       } finally {
         roleDeletingIdx = -1;
         renderRoleProfilesSection();
+        recheckPendingBuild?.();
       }
       return;
     }
@@ -1217,7 +1234,7 @@
       if (viewEl) viewEl.hidden = memEditing;
       if (toolsEl) toolsEl.hidden = memEditing;
       if (memEditing) formEl?.querySelector("textarea")?.focus();
-      else { $("#panel-body")._memSig = ""; loadPanel("memory"); }
+      else { $("#panel-body")._memSig = ""; recheckPendingBuild?.(); loadPanel("memory"); }
       return;
     }
     if (t.dataset.act === "mem-new-note" || t.dataset.act === "mem-cancel-new-note") {
@@ -1225,6 +1242,7 @@
       $("#panel-body")._memSig = "";
       if (memLastData) { $("#panel-body").innerHTML = memoryHTML(memLastData, memTab); enhanceSelects($("#panel-body")); }
       if (memCreatingNote) $("#mem-new-note-form input[name=slug]")?.focus();
+      else recheckPendingBuild?.();
       return;
     }
     if (t.dataset.act === "mem-del") {
@@ -1257,6 +1275,7 @@
       $("#panel-body")._memSig = "";
       if (memLastData) { $("#panel-body").innerHTML = memoryHTML(memLastData, memTab); enhanceSelects($("#panel-body")); }
       if (memCreatingSkill) $("#mem-new-skill-form input[name=slug]")?.focus();
+      else recheckPendingBuild?.();
       return;
     }
     if (t.dataset.act === "skill-edit" || t.dataset.act === "skill-cancel-edit") {
@@ -1275,7 +1294,7 @@
       if (formEl) formEl.hidden = !memEditing;
       if (viewEl) viewEl.hidden = memEditing;
       if (memEditing) formEl?.querySelector("textarea")?.focus();
-      else { $("#panel-body")._memSig = ""; loadPanel("memory"); }
+      else { $("#panel-body")._memSig = ""; recheckPendingBuild?.(); loadPanel("memory"); }
       return;
     }
     if (t.dataset.act === "skill-toggle-scope") {
@@ -1388,7 +1407,13 @@
         allow: $("[data-f=allow]", row).value.split(",").map((x) => x.trim()).filter(Boolean),
         ...(row.dataset.secret ? { secret: row.dataset.secret } : {}),
       })).filter((p) => p.source);
-      try { await api("/api/super/settings", { body: { policies } }); toast("过滤规则已保存"); } catch (err) { toast(err.message, "attn"); }
+      try {
+        await api("/api/super/settings", { body: { policies } });
+        const pol = $("#policies");
+        if (pol && typeof hooksPoliciesSnapshot === "function") pol._cleanSnap = hooksPoliciesSnapshot(pol);
+        toast("过滤规则已保存");
+        recheckPendingBuild?.();
+      } catch (err) { toast(err.message, "attn"); }
     }
   });
 
