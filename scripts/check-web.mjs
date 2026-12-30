@@ -6531,13 +6531,22 @@ async function runLayoutRelocationAndQuotaDedupTests() {
   assert(sideHeadMatch && sideHeadMatch[1].includes('id="nav-devices"') && sideHeadMatch[1].includes('id="fleet-status"') && sideHeadMatch[1].includes('id="side-toggle-btn"'), "#nav-devices must live inside .side-head beside Collie brand and #side-toggle-btn");
 
   const topToolsMatch = /<div class="top-tools" id="top-tools">([\s\S]*?)<\/div>/.exec(idxHTML);
-  assert(topToolsMatch && !topToolsMatch[1].includes('id="nav-devices"') && !topToolsMatch[1].includes('id="quota-btn"'), "#top-tools must no longer contain #nav-devices or #quota-btn");
+  assert(topToolsMatch && !topToolsMatch[1].includes('id="nav-devices"'), "#top-tools must no longer contain #nav-devices");
+  assert(topToolsMatch[1].includes('id="quota-btn"') && topToolsMatch[1].includes('class="icon-btn head-quota-btn"') && topToolsMatch[1].includes('id="quota-dot"') && topToolsMatch[1].includes('id="theme-btn"'),
+    "#top-tools must contain #quota-btn (.icon-btn.head-quota-btn + #quota-dot) and #theme-btn");
+  assert.match(topToolsMatch[1], /id="quota-btn"[\s\S]*?<\/button>\s*<button[^>]*id="theme-btn"/,
+    "#quota-btn must sit immediately left of #theme-btn inside #top-tools");
 
   const superStageMatch = /<div class="super-stage">([\s\S]*?)<div class="viewer chatbg">/.exec(idxHTML);
   assert(superStageMatch && superStageMatch[1].includes('class="stage-floats"'), ".super-stage must contain .stage-floats above .viewer.chatbg");
   assert(superStageMatch[1].includes('id="notebook-btn"') && superStageMatch[1].includes('class="nb-float stage-float"') && superStageMatch[1].includes('id="notebook-dot"') && superStageMatch[1].includes('<span class="sf-label">小本本</span>'), "#notebook-btn must float inside .stage-floats with .sf-label and #notebook-dot");
-  assert(superStageMatch[1].includes('id="quota-btn"') && superStageMatch[1].includes('quota-float') && superStageMatch[1].includes('id="quota-dot"') && superStageMatch[1].includes('<span class="sf-label">用量</span>'), "#quota-btn must float inside .stage-floats with .sf-label and #quota-dot");
-  assert(superStageMatch[1].indexOf('id="notebook-btn"') < superStageMatch[1].indexOf('id="quota-btn"'), "#quota-btn must sit immediately below #notebook-btn in .stage-floats");
+  assert(!superStageMatch[1].includes('id="quota-btn"') && !superStageMatch[1].includes('id="quota-dot"') && !superStageMatch[1].includes("quota-float"),
+    ".stage-floats must only keep #notebook-btn and no longer contain #quota-btn or #quota-dot");
+  const tokensCss = fs.readFileSync("web/css/00-tokens-layout.css", "utf8");
+  assert(tokensCss.includes("#quota-btn.active") && tokensCss.includes(".head-quota-btn .hq-dot"),
+    "00-tokens-layout.css must define #quota-btn.active and .head-quota-btn .hq-dot");
+  const quotaPopCss = fs.readFileSync("web/css/04-brain-trajectory-quota.css", "utf8");
+  assert.match(quotaPopCss, /\.quota-pop\s*\{[^}]*transform-origin:\s*top right;/, ".quota-pop must set transform-origin: top right");
   const panels = fs.readFileSync("web/css/02-panels-overlays.css", "utf8");
   assert.match(panels, /\.stage-floats\s*\{[^}]*position:\s*absolute;[^}]*top:\s*12px;[^}]*left:\s*16px;[^}]*flex-direction:\s*column;[^}]*gap:\s*6px;/, ".stage-floats must stack vertically top-left with 6px gap");
   assert.doesNotMatch(panels, /\.nb-float\s*\{[^}]*\bright:/, "Mobile must not re-anchor floating buttons on the right");
@@ -6637,12 +6646,12 @@ async function runLayoutRelocationAndQuotaDedupTests() {
   const drift = { ...legacy, buckets: [{ ...legacy.buckets[0], resets_at: "2027-01-03T12:00:06.000Z" }] };
   assert.equal(group(alice, legacy, drift).length, 2, "Legacy jitter must not extend a named account's match window");
 
-  // Verify rendered popover anchors downward from top-left #quota-btn, stays compact, and preserves escaped labels
+  // Verify rendered popover anchors downward and right-aligned under top-right #quota-btn, stays compact, and preserves escaped labels
   machines[0].agents[0] = alice;
   const longLabel = "a".repeat(60) + "@example.org";
   machines[1].agents[1].account_label = longLabel;
   machines[0].agents[1].account_label = '"><img src=x>';
-  let btnRect = { left: 320, right: 384, top: 104, bottom: 134, width: 64, height: 30 };
+  let btnRect = { left: 1320, right: 1352, top: 14, bottom: 46, width: 32, height: 32 };
   let openedCount = 0;
   const mk = (id) => ({
     id, hidden: id === "#quota-pop" || id === "#quota-dot", innerHTML: "", title: "", className: "",
@@ -6667,9 +6676,10 @@ async function runLayoutRelocationAndQuotaDedupTests() {
   await ui.loadQuotas(false);
   ui.toggleQuotaPop(true);
   assert.equal(openedCount, 1, "Opening #quota-pop must invoke onOpen to close sibling popovers");
-  assert.equal(qEls["#quota-pop"].style.bottom, "auto", "Top-left quota popover must anchor downward (bottom: auto)");
-  assert.equal(qEls["#quota-pop"].style.top, "142px", "Top-left quota popover must open 8px below #quota-btn");
-  assert.equal(qEls["#quota-pop"].style.left, "320px", "Desktop quota popover must left-align to #quota-btn");
+  assert.equal(qEls["#quota-pop"].style.bottom, "auto", "Top-right quota popover must anchor downward (bottom: auto)");
+  assert.equal(qEls["#quota-pop"].style.top, "54px", "Top-right quota popover must open 8px below #quota-btn");
+  assert.equal(qEls["#quota-pop"].style.left, "auto", "Top-right quota popover must use right alignment");
+  assert.equal(qEls["#quota-pop"].style.right, "88px", "Desktop quota popover must right-align to #quota-btn");
   const html = qEls["#quota-pop"].innerHTML;
   assert(html.includes("全部(5)") && html.includes(">Hub</button>") && html.includes(">Win</button>") && html.includes('id="qp-refresh-btn"'), "Compact single-line header must show 用量 + 全部(5) + Hub + Win + icon refresh button");
   assert(!html.includes("按账号自动去重汇总（多台电脑共用同一账号合并显示）"), "Verbose header subtitle must be removed");
@@ -6691,15 +6701,26 @@ async function runLayoutRelocationAndQuotaDedupTests() {
   await pendingLoad;
   slowMode = false;
 
-  // Mobile <=760px downward clamped positioning
+  // Desktop overflow clamping near right and left edges
+  btnRect = { left: 1406, right: 1438, top: 14, bottom: 46, width: 32, height: 32 };
+  ui.toggleQuotaPop(false);
+  ui.toggleQuotaPop(true);
+  assert.equal(qEls["#quota-pop"].style.right, "12px", "Desktop quota popover must clamp right edge to 12px");
+  btnRect = { left: 10, right: 42, top: 14, bottom: 46, width: 32, height: 32 };
+  ui.toggleQuotaPop(false);
+  ui.toggleQuotaPop(true);
+  assert.equal(qEls["#quota-pop"].style.right, "1036px", "Desktop quota popover must clamp left edge to 12px");
+
+  // Mobile <=760px downward right-clamped positioning
   qCtx.innerWidth = 390;
   qCtx.innerHeight = 844;
-  btnRect = { left: 10, right: 40, top: 111, bottom: 141, width: 30, height: 30 };
+  btnRect = { left: 294, right: 320, top: 8, bottom: 34, width: 26, height: 26 };
   qCtx.window.dispatchEvent?.();
   ui.toggleQuotaPop(false);
   ui.toggleQuotaPop(true);
-  assert.equal(qEls["#quota-pop"].style.left, "10px", "Mobile quota popover must clamp left edge to 10px");
-  assert.equal(qEls["#quota-pop"].style.top, "149px", "Mobile quota popover must open below icon button");
+  assert.equal(qEls["#quota-pop"].style.left, "auto", "Mobile quota popover must align from right");
+  assert.equal(qEls["#quota-pop"].style.right, "10px", "Mobile quota popover must clamp right edge to 10px");
+  assert.equal(qEls["#quota-pop"].style.top, "42px", "Mobile quota popover must open below icon button");
   assert.equal(qEls["#quota-pop"].style.bottom, "auto", "Mobile quota popover must anchor downward");
 
   // 3-bucket Antigravity card + Codex model without note (model must not waste standalone .qp-note row)

@@ -232,7 +232,7 @@ body.reader-mode .app { grid-template-columns: minmax(0, 1fr) !important; }
   .top-tools .icon-btn { width: 26px; height: 26px; border-radius: 7px; }
   .top-tools .icon-btn svg { width: 15px; height: 15px; }
   .head-status { height: 26px; padding: 0 6px; }
-  .head-quota { height: 26px; padding: 0 6px; gap: 3px; font-size: 11px; }
+  .head-quota-btn .hq-dot { top: 3px; right: 3px; width: 6px; height: 6px; box-shadow: 0 0 0 1.5px var(--surface); }
   .mobile-scale-btn {
     width: 26px; height: 26px; padding: 0; border-radius: 7px;
     font: 600 10.5px/1 var(--mono); font-variant-numeric: tabular-nums;
@@ -320,7 +320,6 @@ body.reader-mode .app { grid-template-columns: minmax(0, 1fr) !important; }
   :root[data-mobile-scale] .top-tools .mobile-scale-btn.is-scaled { width: auto; min-width: calc(28px * var(--ms)); height: calc(26px * var(--ms)); padding: 0 calc(5px * var(--ms)); font-size: calc(10.5px * var(--ms)); }
   :root[data-mobile-scale] .top-tools .icon-btn svg { width: calc(15px * var(--ms)); height: calc(15px * var(--ms)); }
   :root[data-mobile-scale] .head-status,
-  :root[data-mobile-scale] .head-quota,
   :root[data-mobile-scale] #v-collie .head-nb { height: calc(26px * var(--ms)); padding: 0 calc(6px * var(--ms)); font-size: calc(11px * var(--ms)); }
   :root[data-mobile-scale] #v-collie .crew-badge { height: calc(26px * var(--ms)); padding: 0 calc(7px * var(--ms)) 0 calc(8px * var(--ms)); gap: calc(4px * var(--ms)); font-size: calc(11.5px * var(--ms)); }
 

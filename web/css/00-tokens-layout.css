@@ -646,10 +646,19 @@ kbd {
   border-color: var(--ctl-border-strong);
   box-shadow: var(--ctl-active-shadow);
 }
-#nav-settings.active {
+#nav-settings.active,
+#quota-btn.active {
   background: var(--surface); color: var(--fg);
   box-shadow: inset 0 0 0 1px var(--ctl-border-hover), var(--ctl-shadow);
 }
+.head-quota-btn { position: relative; }
+.head-quota-btn .hq-dot {
+  position: absolute; top: 5px; right: 5px;
+  width: 6.5px; height: 6.5px; border-radius: 50%; pointer-events: none;
+  background: var(--err); box-shadow: 0 0 0 2px var(--surface);
+}
+.head-quota-btn .hq-dot.warn { background: var(--attn); }
+.head-quota-btn .hq-dot[hidden] { display: none; }
 @media (max-width: 680px) {
   .head-status:not(.side-fleet) #fleet-status { display: none; }
   .head-status:not(.side-fleet) { padding: 0 8px; }

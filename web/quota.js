@@ -275,11 +275,11 @@
       const r = quotaBtn.getBoundingClientRect();
       const margin = innerWidth <= 760 ? 10 : 12;
       const popW = Math.min(392, innerWidth - margin * 2);
-      const left = Math.max(margin, Math.min(innerWidth - popW - margin, r.left));
+      const right = Math.max(margin, Math.min(innerWidth - popW - margin, innerWidth - r.right));
       const availAbove = Math.max(0, r.top - 16);
       const availBelow = Math.max(0, innerHeight - r.bottom - 16);
-      quotaPop.style.left = `${left}px`;
-      quotaPop.style.right = "auto";
+      quotaPop.style.left = "auto";
+      quotaPop.style.right = `${right}px`;
       if (availBelow >= 180 || availBelow >= availAbove) {
         const top = Math.max(8, Math.min(r.bottom + 8, innerHeight - 120));
         quotaPop.style.bottom = "auto";

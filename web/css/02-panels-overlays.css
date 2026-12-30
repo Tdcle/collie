@@ -650,7 +650,6 @@ dialog.sheet.dir-picker-sheet {
   .top-tools { gap: 3px; padding-left: 4px; }
   .top-tools .icon-btn { width: 28px; height: 28px; }
   .head-status { height: 28px; padding: 0 7px; }
-  .head-quota { height: 28px; padding: 0 7px; gap: 4px; }
   .seg button { padding: 5px 9px; }
   #detail .d-name > .kind, #detail .d-name > .tag { display: none; }
   .item, .nav-item { padding: 11px 10px; }
@@ -775,7 +774,7 @@ dialog.sheet.dir-picker-sheet {
 }
 .machine-pick button.on svg { color: var(--signal); }
 
-/* ─── stage-floats (对话区左上角悬浮组：小本本 + 用量) ─── */
+/* ─── stage-floats (对话区左上角悬浮区：小本本) ─── */
 .super-stage { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .super-stage .thread { padding-top: 20px; }
 .stage-floats {
@@ -811,12 +810,6 @@ dialog.sheet.dir-picker-sheet {
 .nb-dot.is-active { background: var(--fg-3); opacity: .72; }
 .nb-dot.is-attn { background: var(--attn); box-shadow: 0 0 0 2.5px var(--attn-soft); }
 .nb-dot[hidden] { display: none; }
-.nb-float .hq-dot {
-  width: 6.5px; height: 6.5px; border-radius: 50%; flex: none; pointer-events: none;
-  background: var(--err); box-shadow: 0 0 0 2px var(--err-soft);
-}
-.nb-float .hq-dot.warn { background: var(--attn); box-shadow: 0 0 0 2px var(--attn-soft); }
-.nb-float .hq-dot[hidden] { display: none; }
 
 .nb-backdrop { display: none; }
 .nb-backdrop[hidden] { display: none !important; }
@@ -1028,8 +1021,7 @@ dialog.sheet.dir-picker-sheet {
   }
   .nb-float::after { content: ""; position: absolute; inset: -4px; }
   .nb-float .sf-label { display: none; }
-  .nb-float .nb-dot,
-  .nb-float .hq-dot {
+  .nb-float .nb-dot {
     position: absolute; top: 3px; right: 3px;
     width: 6px; height: 6px;
     box-shadow: 0 0 0 1.5px var(--surface);

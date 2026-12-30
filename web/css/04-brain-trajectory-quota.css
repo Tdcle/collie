@@ -1156,6 +1156,7 @@ dialog.sheet.mini-sheet.confirm-sheet {
   background: var(--surface);
   box-shadow: var(--shadow-lg);
   overflow: hidden;
+  transform-origin: top right;
   animation: qp-in .14s cubic-bezier(.16, 1, .3, 1);
 }
 .quota-pop[hidden] { display: none; }
