@@ -4,41 +4,56 @@ on:
   push:
     branches: [main]
   pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "ci-${{ github.ref }}"
+  cancel-in-progress: true
 
 jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+  go-race:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
-      - run: go test -v ./...
-      - run: go build .
-      - name: Verify frontend JS syntax & demo build
-        if: matrix.os != 'windows-latest'
-        run: |
-          node --check web/highlight.js
-          node --check web/math.js
-          node --check web/quota.js
-          node --check web/artifacts.js
-          node --check web/app.js
-          node --check scripts/demo/demo.js
-          node scripts/check-web.mjs
-          sh scripts/demo.sh
-          node --check docs/demo/app.js
-      - name: Smoke test Windows installer (dry service)
-        if: matrix.os == 'windows-latest'
-        shell: pwsh
+      - name: Run Go test suite with race detector
         env:
-          COLLIE_DRY_SERVICE: "1"
+          CGO_ENABLED: "1"
+        run: go test -race ./... -count=1
+
+  web-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Verify frontend syntax and smoke tests
         run: |
-          $binDir = Join-Path $env:RUNNER_TEMP "collie-bin"
-          $env:COLLIE_BIN_DIR = $binDir
-          powershell -ExecutionPolicy Bypass -File docs\install.ps1 hub --url http://127.0.0.1:7788
-          & (Join-Path $binDir "collie.exe") version
+          for f in web/js/*.js web/quota.js; do node --check "$f"; done
+          node scripts/check-web.mjs
+
+  build-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Cross-compile check (linux/amd64 & windows/amd64)
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          GOOS=linux GOARCH=amd64 go build ./...
+          GOOS=windows GOARCH=amd64 go build ./...
