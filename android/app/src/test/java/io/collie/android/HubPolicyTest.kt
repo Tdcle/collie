@@ -17,6 +17,29 @@ class HubPolicyTest {
     }
 
     @Test
+    fun pairingParametersAreOnlySentOnTheInitialRequest() {
+        val raw = " HTTPS://Hub.Example.COM:443/?pair=abc%2B123&debug=1#/private?token=abc "
+        val address = HubPolicy.parseHubAddress(raw).getOrThrow()
+        assertEquals("https://hub.example.com", address.base)
+        val initial = address.initialRequest
+        assertEquals("https://hub.example.com?pair=abc%2B123", initial)
+        assertEquals("https://hub.example.com", HubPolicy.normalizeHubUrl(initial).getOrThrow())
+        assertEquals("https://hub.example.com", HubPolicy.normalizeHubUrl(raw).getOrThrow())
+        assertEquals("https://hub.example.com/#/collie", HubPolicy.buildHashUrl(initial, null))
+        assertTrue(HubPolicy.parseHubAddress("https://user:pass@hub.example.com/?pair=x").isFailure)
+    }
+
+    @Test
+    fun subpathsAndPortsSurviveScrubbingWithoutReplayingCredentials() {
+        val base = "http://[::1]:8080/collie%20hub"
+        val old = "$base/?extra=x&t=abc%26d#frag"
+        assertEquals("$base?t=abc%26d", HubPolicy.parseHubAddress(old).getOrThrow().initialRequest)
+        assertEquals(base, HubPolicy.normalizeHubUrl(old).getOrThrow())
+        assertEquals(base, HubPolicy.parseHubAddress("$base/?other=1#?pair=secret").getOrThrow().initialRequest)
+        assertEquals(base, HubPolicy.parseHubAddress(base).getOrThrow().initialRequest)
+    }
+
+    @Test
     fun normalizeHubUrlRejectsInvalidInputs() {
         assertEquals("empty", HubPolicy.normalizeHubUrl("   ").exceptionOrNull()?.message)
         assertEquals("scheme", HubPolicy.normalizeHubUrl("javascript:alert(1)").exceptionOrNull()?.message)

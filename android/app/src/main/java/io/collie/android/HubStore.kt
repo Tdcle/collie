@@ -6,11 +6,14 @@ class HubStore(context: Context) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     var hubUrl: String?
-        get() = prefs.getString(KEY_HUB_URL, null)?.takeIf { it.isNotBlank() }
+        get() {
+            val saved = prefs.getString(KEY_HUB_URL, null) ?: return null
+            val base = HubPolicy.normalizeHubUrl(saved).getOrNull()
+            if (base != saved) hubUrl = base // Scrub pairing links saved by earlier versions.
+            return base
+        }
         set(value) {
-            prefs.edit().apply {
-                if (value.isNullOrBlank()) remove(KEY_HUB_URL) else putString(KEY_HUB_URL, value)
-            }.apply()
+            prefs.edit().putString(KEY_HUB_URL, HubPolicy.normalizeHubUrl(value).getOrNull()).apply()
         }
 
     var askedNotificationPermission: Boolean

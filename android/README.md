@@ -4,7 +4,7 @@
 
 ## 功能边界
 
-- **首次启动配置与持久化**：原生输入页提示 `https://<your-hub-host>`，校验 `http/https` 后存入 `SharedPreferences`；Cookie 持久免登。
+- **首次启动配置与持久化**：首次连接与切换 Hub 共用亮暗色底部面板。首次请求支持 `?pair=` 或 `?t=` 登录，后续依靠 Cookie 保持会话。`SharedPreferences` 仅保存协议、主机、端口和路径，启动时自动清理旧地址中的查询参数和片段。
 - **沉浸全屏与键盘适配**：`enableEdgeToEdge()` 适配状态栏、刘海与手势条安全区，配合 `adjustResize` 防止软键盘遮挡底部输入框。
 - **手机端体验补齐**：
   - 侧滑/返回键优先关闭弹层或回退页面，顶层双击防误退。
@@ -12,7 +12,7 @@
   - 同源 Hub 地址留在 WebView 内，外站 `http/https` 链接交由系统浏览器打开。
   - 切回前台自动唤醒 WebView 并派发 `visibilitychange` / `focus`（长时间后台补充 `online`）以刷新流式连接。
 - **本地通知桥（无 FCM）**：向同源页面暴露 `window.CollieAndroid.notify(title, body, hash, tag)`，后台未杀时发原生通知（Android 13+ 按需申请 `POST_NOTIFICATIONS`），点击通知拉起 `singleTop` 页面并跳转目标 `hash`。
-- **轻量入口**：顶部居中小横条轻点或长按可打开壳菜单（刷新、切换 Hub 地址、系统浏览器打开、通知权限设置）；桌面图标长按也提供「切换 Hub 地址」快捷入口。
+- **轻量入口**：长按桌面图标选择「快捷菜单」或「切换 Hub 地址」。菜单支持重新加载、切换地址、在系统浏览器中打开干净基址及通知权限设置。无界面的 `ShortcutActivity` 隔离静态快捷方式的 `CLEAR_TASK` 标志，复用后台 WebView。断网时可直接重试或切换地址。
 
 ## 构建与测试
 

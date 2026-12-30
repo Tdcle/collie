@@ -2,12 +2,22 @@
 <shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
     <shortcut
         android:enabled="true"
-        android:icon="@mipmap/ic_launcher"
+        android:icon="@drawable/ic_menu"
+        android:shortcutId="shell_menu"
+        android:shortcutShortLabel="@string/shortcut_menu">
+        <intent
+            android:action="io.collie.android.action.SHOW_MENU"
+            android:targetClass="io.collie.android.ShortcutActivity"
+            android:targetPackage="io.collie.android" />
+    </shortcut>
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/ic_hub"
         android:shortcutId="change_hub"
-        android:shortcutShortLabel="@string/shortcut_change_hub">
+        android:shortcutShortLabel="@string/menu_change_hub">
         <intent
             android:action="io.collie.android.action.CHANGE_HUB"
-            android:targetClass="io.collie.android.MainActivity"
+            android:targetClass="io.collie.android.ShortcutActivity"
             android:targetPackage="io.collie.android" />
     </shortcut>
 </shortcuts>

@@ -16,7 +16,6 @@ import androidx.core.content.ContextCompat
 object CollieNotifier {
     const val CHANNEL_ID = "collie_alerts"
     const val ACTION_OPEN_HASH = "io.collie.android.action.OPEN_HASH"
-    const val ACTION_CHANGE_HUB = "io.collie.android.action.CHANGE_HUB"
     const val EXTRA_TARGET_HASH = "target_hash"
 
     fun ensureChannel(context: Context) {

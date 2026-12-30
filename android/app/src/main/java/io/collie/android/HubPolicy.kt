@@ -17,7 +17,11 @@ object HubPolicy {
     private val HASH_PATTERN = Regex("""^#/[A-Za-z0-9._~/%:?=&+\-]{0,$MAX_HASH_LENGTH}$""")
     private val EXTERNAL_SCHEMES = setOf("mailto", "tel")
 
-    fun normalizeHubUrl(raw: String?): Result<String> {
+    class HubAddress(val base: String, val initialRequest: String)
+
+    fun normalizeHubUrl(raw: String?): Result<String> = parseHubAddress(raw).map { it.base }
+
+    fun parseHubAddress(raw: String?): Result<HubAddress> {
         val trimmed = raw?.trim().orEmpty()
         if (trimmed.isEmpty()) {
             return Result.failure(IllegalArgumentException("empty"))
@@ -50,8 +54,12 @@ object HubPolicy {
             rawPath.isEmpty() || rawPath == "/" -> ""
             else -> rawPath.trimEnd('/')
         }
-        val query = uri.rawQuery?.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
-        return Result.success("$scheme://$authority$path$query")
+        // Only the first WebView request may carry the login parameters.
+        val base = "$scheme://$authority$path"
+        val query = uri.rawQuery.orEmpty().split('&')
+            .filter { it.startsWith("pair=") || it.startsWith("t=") }
+            .joinToString("&")
+        return Result.success(HubAddress(base, if (query.isEmpty()) base else "$base?$query"))
     }
 
     fun normalizedOrigin(raw: String?): String? {
@@ -115,7 +123,7 @@ object HubPolicy {
     }
 
     fun buildHashUrl(hubUrl: String, hash: String?): String {
-        val base = hubUrl.substringBefore('#').trimEnd('/')
+        val base = hubUrl.substringBefore('?').substringBefore('#').trimEnd('/')
         return "$base/${sanitizeHash(hash)}"
     }
 

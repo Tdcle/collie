@@ -1,0 +1,173 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/sheet_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+    <ScrollView
+        android:id="@+id/sheet_panel"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom"
+        android:background="@drawable/bg_sheet"
+        android:clickable="true"
+        android:overScrollMode="never">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:paddingHorizontal="12dp"
+            android:paddingTop="10dp"
+            android:paddingBottom="16dp">
+
+            <View
+                android:layout_width="32dp"
+                android:layout_height="4dp"
+                android:layout_gravity="center_horizontal"
+                android:alpha="0.45"
+                android:background="@drawable/bg_handle_pill" />
+
+            <TextView
+                android:id="@+id/sheet_title"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginHorizontal="12dp"
+                android:layout_marginTop="16dp"
+                android:textColor="@color/collie_fg"
+                android:textSize="19sp"
+                android:textStyle="bold" />
+
+            <LinearLayout
+                android:id="@+id/menu_actions"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/menu_hub"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginHorizontal="12dp"
+                    android:layout_marginTop="4dp"
+                    android:ellipsize="end"
+                    android:maxLines="1"
+                    android:textColor="@color/collie_fg_2"
+                    android:textDirection="ltr"
+                    android:textSize="13sp" />
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:layout_marginHorizontal="12dp"
+                    android:layout_marginTop="16dp"
+                    android:layout_marginBottom="4dp"
+                    android:background="@color/collie_line" />
+
+                <Button
+                    android:id="@+id/menu_reload"
+                    style="@style/SheetAction"
+                    android:drawableStart="@drawable/ic_reload"
+                    android:text="@string/menu_reload" />
+
+                <Button
+                    android:id="@+id/menu_change_hub"
+                    style="@style/SheetAction"
+                    android:drawableStart="@drawable/ic_hub"
+                    android:text="@string/menu_change_hub" />
+
+                <Button
+                    android:id="@+id/menu_open_browser"
+                    style="@style/SheetAction"
+                    android:drawableStart="@drawable/ic_browser"
+                    android:text="@string/menu_open_browser" />
+
+                <Button
+                    android:id="@+id/menu_notifications"
+                    style="@style/SheetAction"
+                    android:drawableStart="@drawable/ic_bell"
+                    android:text="@string/menu_notifications" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/hub_form"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginHorizontal="12dp"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:lineSpacingExtra="3dp"
+                    android:text="@string/setup_subtitle"
+                    android:textColor="@color/collie_fg_2"
+                    android:textSize="14sp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="18dp"
+                    android:labelFor="@id/hub_url_input"
+                    android:text="@string/setup_label"
+                    android:textColor="@color/collie_fg_2"
+                    android:textSize="13sp" />
+
+                <EditText
+                    android:id="@+id/hub_url_input"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:background="@drawable/bg_input"
+                    android:hint="@string/setup_hint"
+                    android:imeOptions="actionGo|flagNoPersonalizedLearning|flagNoExtractUi"
+                    android:importantForAutofill="no"
+                    android:inputType="textUri|textNoSuggestions"
+                    android:minHeight="50dp"
+                    android:paddingHorizontal="12dp"
+                    android:saveEnabled="false"
+                    android:singleLine="true"
+                    android:textColor="@color/collie_fg"
+                    android:textColorHint="@color/collie_fg_3"
+                    android:textDirection="ltr"
+                    android:textSize="15sp" />
+
+                <TextView
+                    android:id="@+id/hub_url_error"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:accessibilityLiveRegion="polite"
+                    android:textColor="@color/collie_err"
+                    android:textSize="13sp"
+                    android:visibility="gone" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="18dp"
+                    android:orientation="horizontal">
+
+                    <Button
+                        android:id="@+id/btn_cancel_setup"
+                        style="@style/SheetButton"
+                        android:layout_marginEnd="10dp"
+                        android:background="@drawable/bg_btn_secondary"
+                        android:text="@string/btn_cancel"
+                        android:textColor="@color/collie_fg_2" />
+
+                    <Button
+                        android:id="@+id/btn_connect"
+                        style="@style/SheetButton"
+                        android:background="@drawable/bg_btn_primary"
+                        android:text="@string/btn_connect"
+                        android:textColor="@color/collie_on_accent"
+                        android:textStyle="bold" />
+                </LinearLayout>
+            </LinearLayout>
+        </LinearLayout>
+    </ScrollView>
+</FrameLayout>

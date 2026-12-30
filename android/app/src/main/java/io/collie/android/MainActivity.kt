@@ -2,7 +2,6 @@ package io.collie.android
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.AlertDialog
 import android.app.DownloadManager
 import android.content.ActivityNotFoundException
 import android.content.Intent
@@ -18,8 +17,6 @@ import android.os.Message
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.View
-import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.webkit.MimeTypeMap
 import android.webkit.SslErrorHandler
@@ -32,7 +29,6 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
-import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -52,12 +48,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var webContainer: FrameLayout
     private lateinit var webView: WebView
     private lateinit var loadingBar: ProgressBar
-    private lateinit var shellMenuHandle: View
-    private lateinit var setupContainer: ScrollView
-    private lateinit var hubUrlInput: EditText
-    private lateinit var hubUrlError: TextView
-    private lateinit var btnConnect: Button
-    private lateinit var btnCancelSetup: Button
+    private var sheet: ShellSheet? = null
     private lateinit var errorContainer: ScrollView
     private lateinit var errorDetail: TextView
     private lateinit var btnRetry: Button
@@ -114,21 +105,15 @@ class MainActivity : ComponentActivity() {
         bindControls()
         registerBackNavigation()
 
-        currentHubUrl = store.hubUrl?.let { HubPolicy.normalizeHubUrl(it).getOrNull() }
-        handleLaunchIntent(intent, fromCreate = true)
-
-        val savedUrl = currentHubUrl
-        when {
-            intent?.action == CollieNotifier.ACTION_CHANGE_HUB -> showSetup(savedUrl, allowCancel = savedUrl != null)
-            savedUrl == null -> showSetup(null, allowCancel = false)
-            else -> loadHub(savedUrl, pendingTargetHash)
-        }
+        currentHubUrl = store.hubUrl
+        handleLaunchIntent(intent, recreated = savedInstanceState != null)
+        currentHubUrl?.let { loadHub(it, pendingTargetHash) }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleLaunchIntent(intent, fromCreate = false)
+        handleLaunchIntent(intent, recreated = false)
     }
 
     override fun onResume() {
@@ -157,6 +142,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        sheet?.dismiss()
         mainHandler.removeCallbacksAndMessages(null)
         cancelPendingFileChooser()
         webView.stopLoading()
@@ -170,12 +156,6 @@ class MainActivity : ComponentActivity() {
         webContainer = findViewById(R.id.web_container)
         webView = findViewById(R.id.web_view)
         loadingBar = findViewById(R.id.loading_bar)
-        shellMenuHandle = findViewById(R.id.shell_menu_handle)
-        setupContainer = findViewById(R.id.setup_container)
-        hubUrlInput = findViewById(R.id.hub_url_input)
-        hubUrlError = findViewById(R.id.hub_url_error)
-        btnConnect = findViewById(R.id.btn_connect)
-        btnCancelSetup = findViewById(R.id.btn_cancel_setup)
         errorContainer = findViewById(R.id.error_container)
         errorDetail = findViewById(R.id.error_detail)
         btnRetry = findViewById(R.id.btn_retry)
@@ -265,8 +245,7 @@ class MainActivity : ComponentActivity() {
                 if (desc.contains("ERR_ABORTED", ignoreCase = true)) return
                 mainFrameError = true
                 loadingBar.visibility = View.GONE
-                val failedUrl = request.url?.toString().orEmpty()
-                showError("${getString(R.string.error_network_prefix)}: $desc\n$failedUrl")
+                showError(getString(R.string.error_network_prefix) + " (" + error.errorCode + ")")
             }
 
             override fun onReceivedSslError(
@@ -277,7 +256,7 @@ class MainActivity : ComponentActivity() {
                 handler.cancel()
                 mainFrameError = true
                 loadingBar.visibility = View.GONE
-                showError("${getString(R.string.error_ssl_prefix)} (${error.primaryError})\n${error.url.orEmpty()}")
+                showError(getString(R.string.error_ssl_prefix) + " (" + error.primaryError + ")")
             }
         }
 
@@ -342,31 +321,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun bindControls() {
-        btnConnect.setOnClickListener { submitHubUrl() }
-        btnCancelSetup.setOnClickListener {
-            hideKeyboard()
-            if (mainFrameError) showError(errorDetail.text.toString()) else showWeb()
-        }
-        hubUrlInput.setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE) {
-                submitHubUrl()
-                true
-            } else {
-                false
-            }
-        }
         btnRetry.setOnClickListener {
-            val url = currentHubUrl
-            if (url != null) loadHub(url, pendingTargetHash) else showSetup(null, allowCancel = false)
+            val hub = currentHubUrl
+            if (hub == null) showSetup() else loadHub(hub, pendingTargetHash)
         }
-        btnChangeHub.setOnClickListener {
-            showSetup(currentHubUrl, allowCancel = currentHubUrl != null)
-        }
-        shellMenuHandle.setOnClickListener { showShellMenu() }
-        shellMenuHandle.setOnLongClickListener {
-            showShellMenu()
-            true
-        }
+        btnChangeHub.setOnClickListener { showSetup() }
     }
 
     private fun registerBackNavigation() {
@@ -381,15 +340,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleBackPressed() {
-        if (setupContainer.visibility == View.VISIBLE) {
-            if (btnCancelSetup.visibility == View.VISIBLE) {
-                hideKeyboard()
-                if (mainFrameError) showError(errorDetail.text.toString()) else showWeb()
-            } else {
-                confirmExit()
-            }
-            return
-        }
         if (errorContainer.visibility == View.VISIBLE) {
             confirmExit()
             return
@@ -421,27 +371,23 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun submitHubUrl() {
-        val normalized = HubPolicy.normalizeHubUrl(hubUrlInput.text?.toString())
-        normalized.fold(
-            onSuccess = { url ->
-                hubUrlError.visibility = View.GONE
-                hideKeyboard()
-                currentHubUrl = url
-                store.hubUrl = url
-                pendingTargetHash = null
-                loadHub(url, null)
-            },
-            onFailure = { err ->
-                val msgRes = when (err.message) {
-                    "empty" -> R.string.err_hub_empty
-                    "scheme" -> R.string.err_hub_scheme
-                    else -> R.string.err_hub_invalid
-                }
-                hubUrlError.setText(msgRes)
-                hubUrlError.visibility = View.VISIBLE
-            },
-        )
+    private fun showSheet(configure: ShellSheet.() -> Unit) {
+        sheet?.dismiss()
+        sheet = ShellSheet(this).apply {
+            configure()
+            setOnDismissListener { if (sheet === this) sheet = null }
+            show()
+        }
+    }
+
+    private fun showSetup() = showSheet {
+        if (currentHubUrl == null) setOnCancelListener { finish() }
+        setup(currentHubUrl) { address ->
+            currentHubUrl = address.base
+            store.hubUrl = address.base
+            pendingTargetHash = null
+            loadHub(address.initialRequest, null)
+        }
     }
 
     private fun loadHub(url: String, targetHash: String?) {
@@ -451,67 +397,66 @@ class MainActivity : ComponentActivity() {
         webView.loadUrl(destination)
     }
 
-    private fun showSetup(prefillUrl: String?, allowCancel: Boolean) {
-        setupContainer.visibility = View.VISIBLE
-        webContainer.visibility = View.GONE
-        errorContainer.visibility = View.GONE
-        hubUrlError.visibility = View.GONE
-        btnCancelSetup.visibility = if (allowCancel) View.VISIBLE else View.GONE
-        hubUrlInput.setText(prefillUrl.orEmpty())
-        hubUrlInput.setSelection(hubUrlInput.text?.length ?: 0)
-        hubUrlInput.requestFocus()
-    }
-
     private fun showError(detail: String) {
-        errorDetail.text = detail
+        errorDetail.text = listOfNotNull(detail, currentHubUrl).joinToString("\n")
         errorContainer.visibility = View.VISIBLE
         webContainer.visibility = View.GONE
-        setupContainer.visibility = View.GONE
     }
 
     private fun showWeb() {
         webContainer.visibility = View.VISIBLE
-        setupContainer.visibility = View.GONE
         errorContainer.visibility = View.GONE
     }
 
-    private fun showShellMenu() {
-        val hub = currentHubUrl ?: return
-        val items = arrayOf(
-            getString(R.string.menu_reload),
-            getString(R.string.menu_change_hub),
-            getString(R.string.menu_open_browser),
-            getString(R.string.menu_notifications),
-        )
-        AlertDialog.Builder(this)
-            .setTitle(hub)
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> {
-                        mainFrameError = false
-                        showWeb()
+    private fun showShellMenu(hub: String?) = showSheet {
+        if (hub == null) setOnCancelListener { showSetup() }
+        menu(hub) { id ->
+            when (id) {
+                R.id.menu_reload -> {
+                    if (hub == null) return@menu
+                    val page = webView.url
+                    val hasQuery = '?' in page.orEmpty().substringBefore('#')
+                    if (!mainFrameError && !hasQuery && HubPolicy.isSameOrigin(hub, page)) {
                         webView.reload()
+                    } else {
+                        loadHub(hub, pendingTargetHash)
                     }
-                    1 -> showSetup(hub, allowCancel = true)
-                    2 -> openExternal(webView.url?.takeIf { HubPolicy.isSameOrigin(hub, it) } ?: hub)
-                    3 -> openNotificationSettings()
+                }
+                R.id.menu_change_hub -> showSetup()
+                R.id.menu_open_browser -> openExternal(hub)
+                R.id.menu_notifications -> {
+                    if (hub == null) showSetup()
+                    openNotificationSettings()
                 }
             }
-            .show()
+        }
     }
 
-    private fun handleLaunchIntent(intent: Intent?, fromCreate: Boolean) {
-        if (intent == null) return
-        if (intent.action == CollieNotifier.ACTION_CHANGE_HUB && !fromCreate) {
-            showSetup(currentHubUrl, allowCancel = currentHubUrl != null)
-            return
+    private fun handleLaunchIntent(intent: Intent, recreated: Boolean) {
+        val restored = recreated || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        val action = intent.action
+        val shortcut = ShellShortcut.resolve(action, restored)
+        val hash = if (!restored && action == CollieNotifier.ACTION_OPEN_HASH) {
+            HubPolicy.sanitizeHash(intent.getStringExtra(CollieNotifier.EXTRA_TARGET_HASH))
+        } else null
+        if (action != Intent.ACTION_MAIN) {
+            intent.action = null
+            intent.removeExtra(CollieNotifier.EXTRA_TARGET_HASH)
         }
-        val rawHash = intent.getStringExtra(CollieNotifier.EXTRA_TARGET_HASH) ?: return
-        val safeHash = HubPolicy.sanitizeHash(rawHash)
-        if (!fromCreate && webContainer.visibility == View.VISIBLE && isCurrentPageSameOrigin.get()) {
-            webView.evaluateJavascript(HubPolicy.buildHashJumpScript(safeHash), null)
-        } else {
-            pendingTargetHash = safeHash
+        val hub = currentHubUrl
+        when {
+            shortcut == ShellShortcut.MENU -> showShellMenu(hub)
+            shortcut == ShellShortcut.CHANGE_HUB -> showSetup()
+            hub == null -> if (sheet == null) showSetup()
+            hash != null -> {
+                sheet?.dismiss()
+                if (webContainer.visibility == View.VISIBLE && isCurrentPageSameOrigin.get()) {
+                    webView.evaluateJavascript(HubPolicy.buildHashJumpScript(hash), null)
+                } else {
+                    pendingTargetHash = hash
+                    if (mainFrameError) loadHub(hub, hash)
+                }
+            }
         }
     }
 
@@ -566,6 +511,7 @@ class MainActivity : ComponentActivity() {
 
     private fun maybeRequestNotificationPermissionOnce() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (sheet?.isShowing == true) return
         if (store.askedNotificationPermission || CollieNotifier.hasPostNotificationPermission(this)) return
         store.askedNotificationPermission = true
         requestNotificationPermission()
@@ -652,11 +598,6 @@ class MainActivity : ComponentActivity() {
         val callback = filePathCallback
         filePathCallback = null
         callback?.onReceiveValue(null)
-    }
-
-    private fun hideKeyboard() {
-        val imm = getSystemService(InputMethodManager::class.java)
-        imm?.hideSoftInputFromWindow(hubUrlInput.windowToken, 0)
     }
 
     private companion object {
