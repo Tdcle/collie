@@ -8769,7 +8769,7 @@ async function runComposerProjectCapsuleTests() {
     };
     for (const id of [
       "#app", "#login", "#v-collie", "#v-panel", "#v-devices", "#v-ext", "#detail", "#super-composer", "#super-input", "#super-thread",
-      "#composer-proj-wrap", "#composer-proj-btn", "#composer-proj-ico", "#composer-proj-kind", "#composer-proj-label", "#composer-proj-badge", "#composer-proj-clear",
+      "#composer-proj-wrap", "#composer-proj-btn", "#composer-proj-ico", "#composer-proj-kind", "#composer-proj-label", "#composer-proj-sep", "#composer-proj-branch", "#composer-proj-badge", "#composer-proj-clear",
       "#composer-proj-dlg", "#cp-dlg-cur", "#cp-dlg-close", "#cp-tabs", "#cp-tab-registered", "#cp-tab-local", "#cp-tab-github", "#cp-tab-reg-cnt", "#cp-search-bar", "#cp-search-input", "#cp-search-scope", "#cp-dlg-body",
       "#dir-picker-dlg", "#dp-machine-pill", "#dir-roots", "#dir-crumbs", "#dir-tree", "#dir-mkdir-row", "#dir-picker-error", "#dp-selected",
       "#dir-picker-confirm", "#dir-picker-close", "#dir-picker-cancel", "#dir-up", "#dir-mkdir-btn", "#dir-mkdir-ok", "#dir-mkdir-cancel", "#dir-mkdir-input",
@@ -9002,24 +9002,42 @@ async function runComposerProjectCapsuleTests() {
     };
   };
 
-  // 0) Static HTML contract: capsule has no dropdown chevron, auto-dispatch pill is clean & precedes project capsule, dialog has 3 independent tabs
+  // 0) Static HTML contract: dual-layer #super-composer-shell (#composer-tray before .cbox), borderless #composer-proj-btn (folder SVG + 选择项目, no chevron), clean auto-dispatch pill, 3-tab dialog
   const indexHTML = fs.readFileSync("web/index.html", "utf8");
   const projBtnMatch = indexHTML.match(/<button[^>]*id="composer-proj-btn"[^>]*>([\s\S]*?)<\/button>/);
   assert(projBtnMatch, "web/index.html must contain #composer-proj-btn");
-  assert(!projBtnMatch[1].includes("cp-chev") && !projBtnMatch[1].includes("<svg"), "#composer-proj-btn must NOT contain a dropdown chevron SVG");
+  assert(!projBtnMatch[1].includes("cp-chev"), "#composer-proj-btn must NOT contain a dropdown chevron");
+  assert(projBtnMatch[1].includes('id="composer-proj-ico"') && projBtnMatch[1].includes("<svg") && projBtnMatch[1].includes("选择项目"),
+    "#composer-proj-btn must render folder SVG inside #composer-proj-ico and default 选择项目 copy");
+  assert(projBtnMatch[1].includes('id="composer-proj-sep"') && projBtnMatch[1].includes('id="composer-proj-branch"'),
+    "#composer-proj-btn must include #composer-proj-sep and #composer-proj-branch");
   const autoPillMatch = indexHTML.match(/<button[^>]*id="t-auto-pill"[^>]*>([\s\S]*?)<\/button>/);
   assert(autoPillMatch, "web/index.html must contain #t-auto-pill");
-  assert(autoPillMatch[1].includes("自动派活") && autoPillMatch[1].includes("<svg"), "#t-auto-pill must render icon and 自动派活");
+  assert(autoPillMatch[1].includes("自动派活") && autoPillMatch[1].includes("<svg") && autoPillMatch[1].includes('class="da-chev"'),
+    "#t-auto-pill must render icon, 自动派活, and subtle chevron");
   assert(!autoPillMatch[1].includes("<small") && !autoPillMatch[1].includes("指定本次"), "#t-auto-pill must NOT include secondary 指定本次 copy");
   const superComposerMatch = indexHTML.match(/<form[^>]*id="super-composer"[^>]*>([\s\S]*?)<\/form>/);
   assert(superComposerMatch, "web/index.html must contain #super-composer");
-  const superCbar = superComposerMatch[1];
+  const superHtml = superComposerMatch[1];
+  const idxShell = superHtml.indexOf('id="super-composer-shell"');
+  const idxRolePop = superHtml.indexOf('id="role-mention-pop"');
+  const idxTray = superHtml.indexOf('id="composer-tray"');
+  const idxProjWrap = superHtml.indexOf('id="composer-proj-wrap"');
+  const idxCbox = superHtml.indexOf('<div class="cbox">');
+  const idxCbar = superHtml.indexOf('<div class="cbar">');
+  assert(idxShell >= 0 && idxRolePop > idxShell && idxRolePop < idxCbox && idxTray > idxShell && idxProjWrap > idxTray && idxCbox > idxProjWrap && idxCbar > idxCbox,
+    "#super-composer must place #role-mention-pop and #composer-tray (with #composer-proj-wrap) inside #super-composer-shell before .cbox");
+  const superCbar = superHtml.slice(idxCbar);
   const idxAttach = superCbar.indexOf('class="icon-btn attach"');
   const idxDispatch = superCbar.indexOf('id="super-dispatch-chips"');
-  const idxProj = superCbar.indexOf('id="composer-proj-wrap"');
   const idxSend = superCbar.indexOf('id="super-send"');
-  assert(idxAttach >= 0 && idxDispatch > idxAttach && idxProj > idxDispatch && idxSend > idxProj,
-    "Composer .cbar order must be: attach -> #super-dispatch-chips -> #composer-proj-wrap -> #super-send");
+  assert(idxAttach >= 0 && idxDispatch > idxAttach && idxSend > idxDispatch && !superCbar.includes('id="composer-proj-wrap"'),
+    "Composer .cbar order must be: attach -> #super-dispatch-chips -> #super-send (without #composer-proj-wrap)");
+  for (const plainId of ["x-composer", "composer"]) {
+    const plainMatch = indexHTML.match(new RegExp(`<form[^>]*id="${plainId}"[^>]*>([\\s\\S]*?)<\\/form>`));
+    assert(plainMatch && !plainMatch[1].includes("composer-shell") && !plainMatch[1].includes("composer-tray"),
+      `#${plainId} must NOT include .composer-shell or .composer-tray`);
+  }
   assert(indexHTML.includes('id="cp-tabs"') && indexHTML.includes('role="tablist"'), "Project picker dialog must have role=tablist #cp-tabs");
   for (const label of ["已登记项目", "本地项目", "GitHub 项目"]) {
     assert(indexHTML.includes(`<span>${label}</span>`), `Project picker dialog must have tab: ${label}`);
@@ -9029,7 +9047,11 @@ async function runComposerProjectCapsuleTests() {
   // 1) Default capsule state & registered project persistence + restore + tab auto-positioning
   const h1 = await createHarness();
   assert.equal(h1.getEl("#composer-proj-wrap").getAttribute("data-proj-mode"), "auto", "Default capsule must be auto mode");
-  assert.equal(h1.getEl("#composer-proj-label").textContent, "项目", "Default capsule label must be 项目");
+  assert.equal(h1.getEl("#composer-proj-label").textContent, "选择项目", "Default capsule label must be 选择项目");
+  assert.equal(h1.getEl("#composer-proj-ico").hidden, false, "Default capsule must show folder icon");
+  assert(h1.getEl("#composer-proj-ico").innerHTML.includes('<path d="M3 6.5'), "Default capsule must render folder SVG");
+  assert.equal(h1.getEl("#composer-proj-sep").hidden, true, "Default capsule must hide branch separator");
+  assert.equal(h1.getEl("#composer-proj-branch").hidden, true, "Default capsule must hide branch label");
   assert.equal(h1.getEl("#composer-proj-clear").hidden, true, "Default capsule must hide clear button");
 
   // Open dialog in auto mode: lands on registered tab, excludes remote-hub (!hub2), does NOT leak local/github sections or fetch /api/github/repos eagerly
@@ -9048,13 +9070,15 @@ async function runComposerProjectCapsuleTests() {
   assert.equal(h1.ctx.location.hash, "#/project/prj_win", "↗ button must navigate to #/project/<id>");
   assert.equal(h1.getEl("#composer-proj-wrap").getAttribute("data-proj-mode"), "auto", "↗ button must NOT change project lock");
 
-  // Locking prj_hub persists to localStorage and displays lock icon + name + clear button
+  // Locking prj_hub persists to localStorage and displays folder icon + name + clear button
   h1.ctx.fixture.openComposerProjectDialog();
   await h1.clickBody({ "[data-cp-lock-proj]": { dataset: { cpLockProj: "prj_hub" } } });
   assert.equal(JSON.parse(h1.localMap.get("collie.composerProject")).project_id, "prj_hub", "Locked project must persist to localStorage");
   assert.equal(h1.getEl("#composer-proj-wrap").getAttribute("data-proj-mode"), "project");
   assert.equal(h1.getEl("#composer-proj-label").textContent, "CollieHub");
-  assert(h1.getEl("#composer-proj-ico").innerHTML.includes("<rect"), "Locked registered project must show lock SVG");
+  assert(h1.getEl("#composer-proj-ico").innerHTML.includes('<path d="M3 6.5'), "Locked registered project must show folder SVG");
+  assert.equal(h1.getEl("#composer-proj-sep").hidden, true, "Locked project without branch must hide separator");
+  assert.equal(h1.getEl("#composer-proj-branch").hidden, true, "Locked project without branch must hide branch");
   assert.equal(h1.getEl("#composer-proj-clear").hidden, false, "Locked project must show clear button");
 
   // Auto-positioning for all 4 modes
@@ -9112,7 +9136,10 @@ async function runComposerProjectCapsuleTests() {
   assert.equal(ins1.length, 1, "Confirming dir must probe /api/git/inspect exactly once");
   assert.deepEqual(ins1[0].body, { machine: "hub", cwd: "/home/ubuntu/collie" }, "Hub inspect must send explicit machine:'hub'");
   assert.equal(hLoc.getEl("#composer-proj-wrap").getAttribute("data-proj-mode"), "project", "Registered dir must auto-lock directly");
-  assert.equal(hLoc.getEl("#composer-proj-label").textContent, "CollieHub · main");
+  assert.equal(hLoc.getEl("#composer-proj-label").textContent, "CollieHub");
+  assert.equal(hLoc.getEl("#composer-proj-sep").hidden, false);
+  assert.equal(hLoc.getEl("#composer-proj-branch").hidden, false);
+  assert.equal(hLoc.getEl("#composer-proj-branch").textContent, "main");
 
   // Switch machine clears old local draft, branch, and cache
   hLoc.ctx.fixture.openComposerProjectDialog();
@@ -9134,7 +9161,10 @@ async function runComposerProjectCapsuleTests() {
   await hLoc.emit("#cp-dlg-body", "change", { target: locBrSel });
   await hLoc.clickBody({ "[data-cp-use-temp]": {} });
   assert.equal(hLoc.getEl("#composer-proj-wrap").getAttribute("data-proj-mode"), "temp_dir");
-  assert.equal(hLoc.getEl("#composer-proj-label").textContent, "git-folder · feat/local-tab");
+  assert.equal(hLoc.getEl("#composer-proj-label").textContent, "git-folder");
+  assert.equal(hLoc.getEl("#composer-proj-sep").hidden, false);
+  assert.equal(hLoc.getEl("#composer-proj-branch").hidden, false);
+  assert.equal(hLoc.getEl("#composer-proj-branch").textContent, "feat/local-tab");
   const fLocBr = hLoc.ctx.fixture.takeSuperDraft();
   await hLoc.ctx.fixture.sendSuper("loc br msg", fLocBr.re, fLocBr.override, "", "", { projectContext: fLocBr.project });
   const pLocBr = hLoc.calls.filter((c) => c.url === "/api/super/say").at(-1).body;
@@ -9148,7 +9178,10 @@ async function runComposerProjectCapsuleTests() {
   await new Promise((r) => setTimeout(r, 30));
   const regCall = hLoc.calls.find((c) => c.url === "/api/projects" && c.method === "POST");
   assert(regCall && regCall.body.create_only === true && regCall.body.machine === "wlc", "Save must send create_only:true and explicit machine");
-  assert.equal(hLoc.getEl("#composer-proj-label").textContent, "git-folder · feat/local-tab");
+  assert.equal(hLoc.getEl("#composer-proj-label").textContent, "git-folder");
+  assert.equal(hLoc.getEl("#composer-proj-sep").hidden, false);
+  assert.equal(hLoc.getEl("#composer-proj-branch").hidden, false);
+  assert.equal(hLoc.getEl("#composer-proj-branch").textContent, "feat/local-tab");
 
   // 400 not_git_repo keeps normal directory usable and hides branch selector
   hLoc.setInspect(async () => ({ status: 400, data: { error_code: "not_git_repo" } }));
@@ -9280,7 +9313,10 @@ async function runComposerProjectCapsuleTests() {
   await selectGhBranch(77, "hotfix/win");
   await hGh.clickBody({ "[data-cp-gh-confirm-proj]": { dataset: { cpGhConfirmProj: "prj_win", cpGhRepoId: "77" } } });
   assert.equal(hGh.getEl("#composer-proj-wrap").getAttribute("data-proj-mode"), "project");
-  assert.equal(hGh.getEl("#composer-proj-label").textContent, "CollieWin · hotfix/win", "Confirming single-match repo must apply chosen branch");
+  assert.equal(hGh.getEl("#composer-proj-label").textContent, "CollieWin", "Confirming single-match repo must apply project name");
+  assert.equal(hGh.getEl("#composer-proj-sep").hidden, false);
+  assert.equal(hGh.getEl("#composer-proj-branch").hidden, false);
+  assert.equal(hGh.getEl("#composer-proj-branch").textContent, "hotfix/win", "Confirming single-match repo must apply chosen branch");
 
   // Multi match expands branch picker + concrete project picker
   hGh.ctx.fixture.openComposerProjectDialog();
@@ -9302,7 +9338,10 @@ async function runComposerProjectCapsuleTests() {
   await hGh.clickBody({ "[data-cp-gh-remote]": { dataset: { cpGhRemote: "Tdcle/unbound" } } });
   assert.equal(hGh.getEl("#composer-proj-wrap").getAttribute("data-proj-mode"), "github_repo");
   assert.equal(hGh.getEl("#composer-proj-kind").textContent, "远端");
-  assert.equal(hGh.getEl("#composer-proj-label").textContent, "Tdcle/unbound · release/v3");
+  assert.equal(hGh.getEl("#composer-proj-label").textContent, "Tdcle/unbound");
+  assert.equal(hGh.getEl("#composer-proj-sep").hidden, false);
+  assert.equal(hGh.getEl("#composer-proj-branch").hidden, false);
+  assert.equal(hGh.getEl("#composer-proj-branch").textContent, "release/v3");
   assert.equal(JSON.parse(hGh.localMap.get("collie.composerProject")), null, "Remote-only repo must NOT persist");
 
   // Unbound -> bind local: register succeeds, bind fails once -> keeps project and retries ONLY /github/bind
@@ -9338,7 +9377,10 @@ async function runComposerProjectCapsuleTests() {
   await new Promise((r) => setTimeout(r, 25));
   assert.equal(regCount, 1, "Retry bind must NOT re-POST /api/projects");
   assert.equal(bindAttempts, 2, "Retry bind must call /github/bind again");
-  assert.equal(hGh.getEl("#composer-proj-label").textContent, "unbound · main");
+  assert.equal(hGh.getEl("#composer-proj-label").textContent, "unbound");
+  assert.equal(hGh.getEl("#composer-proj-sep").hidden, false);
+  assert.equal(hGh.getEl("#composer-proj-branch").hidden, false);
+  assert.equal(hGh.getEl("#composer-proj-branch").textContent, "main");
 
   // 4) /api/super/say 4 payloads + retry client_id + renderTarget/renderModelChips + draft freeze + programmatic isolation
   const hSay = await createHarness();
@@ -9433,15 +9475,15 @@ async function runComposerProjectCapsuleTests() {
   assert(!convCSS.includes(".cp-chev"), "01-conversation-composer.css must remove .cp-chev dropdown chevron style");
   assert(!convCSS.includes(".dispatch-auto-pill small") && !quotaCSS.includes(".dispatch-auto-pill small"),
     "CSS must remove obsolete .dispatch-auto-pill small rules");
-  assert(convCSS.includes(".cbar > .send, .cbar > .attach, .cbar > .composer-proj-wrap { flex: none; }"), "Attach/project/send must be flex:none");
-  assert(convCSS.includes('.composer-proj-wrap[data-has-branch="1"] { max-width: 248px; }'), "Desktop capsule should allow compact branch display");
+  assert(convCSS.includes(".cbar > .send, .cbar > .attach { flex: none; }"), "Attach and send must be flex:none");
+  assert(convCSS.includes(".composer-shell {") && convCSS.includes("border-radius: var(--r-composer-shell);"), "01-conversation-composer.css must define .composer-shell");
+  assert(convCSS.includes(".composer-tray {") && convCSS.includes("min-height: 35px;") && convCSS.includes(".composer-tray:empty"), "01-conversation-composer.css must define .composer-tray with empty auto-hide");
   assert(convCSS.includes("#super-composer .cbar .chips:has(#t-auto-pill:not([hidden])) { -webkit-mask-image: none; mask-image: none; }"),
     "Mobile default auto-dispatch pill must disable horizontal fade mask");
-  assert(convCSS.includes("#super-composer .composer-proj-wrap { max-width: 96px; }") && convCSS.includes("max-width: 90px;"), "Mobile override capsule width must be capped at 96px/90px");
-  assert(convCSS.includes("#super-composer .cbar:has(#t-auto-pill:not([hidden])) .composer-proj-wrap { max-width: 148px; }")
-    && convCSS.includes("#super-composer .cbar:has(#t-auto-pill:not([hidden])) .composer-proj-wrap { max-width: 132px; }"),
-    "Mobile default auto-dispatch state must allow wider project capsule (148px / 132px)");
-  assert(convCSS.includes("text-overflow: ellipsis; white-space: nowrap;"), "Capsule label must single-line ellipsis");
+  assert(convCSS.includes("#super-composer .composer-shell { border-radius: 16px;") && convCSS.includes("#super-composer .composer-tray { min-height: 32px;"),
+    "01-conversation-composer.css must define compact mobile rules for .composer-shell and .composer-tray");
+  assert(convCSS.includes("#super-composer .composer-proj-wrap { max-width: 100%; height: 26px; }"), "Mobile tray project trigger should use full single-line width with ellipsis");
+  assert(convCSS.includes(".cp-label") && convCSS.includes("text-overflow: ellipsis; white-space: nowrap;") && convCSS.includes(".cp-branch"), "Tray project and branch labels must single-line ellipsis");
   assert(convCSS.includes("min-width: 0; flex: 0 1 auto;") && convCSS.includes("overflow-x: auto;"), ".chips must remain min-width:0 and horizontally scrollable");
   const ghCSS = fs.readFileSync("web/css/06-project-github.css", "utf8");
   assert(ghCSS.includes(".cp-tabs") && ghCSS.includes("grid-template-columns: repeat(3, minmax(0, 1fr))"), "06-project-github.css must style 3-column .cp-tabs");
@@ -9476,21 +9518,27 @@ async function runComposerProjectCapsuleTests() {
   assert(hBr.calls.some((c) => c.url === "/api/projects/prj_hub/git"), "Dialog must fetch GET /api/projects/{id}/git for registered project");
   const brHtml1 = hBr.getEl("#cp-dlg-body").innerHTML;
   assert(brHtml1.includes('id="cp-branch-select"') && brHtml1.includes('value="feat/ui"'), "Registered Git project must render branch <select>");
-  assert.equal(hBr.getEl("#composer-proj-label").textContent, "CollieHub · main");
+  assert.equal(hBr.getEl("#composer-proj-label").textContent, "CollieHub");
+  assert.equal(hBr.getEl("#composer-proj-branch").textContent, "main");
   await changeBranch("feat/ui");
-  assert.equal(hBr.getEl("#composer-proj-label").textContent, "CollieHub · feat/ui");
+  assert.equal(hBr.getEl("#composer-proj-label").textContent, "CollieHub");
+  assert.equal(hBr.getEl("#composer-proj-sep").hidden, false);
+  assert.equal(hBr.getEl("#composer-proj-branch").hidden, false);
+  assert.equal(hBr.getEl("#composer-proj-branch").textContent, "feat/ui");
   assert.equal(hBr.getEl("#composer-proj-wrap").getAttribute("data-has-branch"), "1");
   assert.equal(JSON.parse(hBr.localMap.get("collie.composerProject")).branch, "feat/ui", "Selected branch for registered project must persist");
 
   const hBrRestore = await createHarness({ localInit: { "collie.composerProject": hBr.localMap.get("collie.composerProject") } });
-  assert.equal(hBrRestore.getEl("#composer-proj-label").textContent, "CollieHub · feat/ui", "Reload must restore persisted branch");
+  assert.equal(hBrRestore.getEl("#composer-proj-label").textContent, "CollieHub", "Reload must restore persisted project name");
+  assert.equal(hBrRestore.getEl("#composer-proj-branch").textContent, "feat/ui", "Reload must restore persisted branch");
 
   // 6b) Draft freeze & programmatic isolation & auto mode omission
   const frozenBr = hBr.ctx.fixture.takeSuperDraft();
   await changeBranch("main");
   await hBr.ctx.fixture.sendSuper("br msg", frozenBr.re, frozenBr.override, "", "", { projectContext: frozenBr.project });
   assert.equal(brSayPayloads().at(-1).branch, "feat/ui", "takeSuperDraft must freeze selected branch");
-  assert.equal(hBr.getEl("#composer-proj-label").textContent, "CollieHub · main");
+  assert.equal(hBr.getEl("#composer-proj-label").textContent, "CollieHub");
+  assert.equal(hBr.getEl("#composer-proj-branch").textContent, "main");
   await hBr.ctx.fixture.sendCollieDiagnose("diag");
   assert.equal(brSayPayloads().at(-1).branch, undefined, "sendCollieDiagnose must not inherit branch");
   await hBr.ctx.fixture.submitDecision("e_card_br", "同意", false);
@@ -9517,7 +9565,8 @@ async function runComposerProjectCapsuleTests() {
   await new Promise((r) => setTimeout(r, 25));
   const inspectCallsBeforeTemp = hBr.calls.filter((c) => c.url === "/api/git/inspect").length;
   await hBr.clickBody({ "[data-cp-use-temp]": {} });
-  assert.equal(hBr.getEl("#composer-proj-label").textContent, "tmp-git · main");
+  assert.equal(hBr.getEl("#composer-proj-label").textContent, "tmp-git");
+  assert.equal(hBr.getEl("#composer-proj-branch").textContent, "main");
   hBr.ctx.fixture.openComposerProjectDialog();
   await new Promise((r) => setTimeout(r, 25));
   assert.equal(hBr.calls.filter((c) => c.url === "/api/git/inspect").length, inspectCallsBeforeTemp, "Opening dialog must reuse fresh /api/git/inspect branch cache");
@@ -9551,7 +9600,8 @@ async function runComposerProjectCapsuleTests() {
   assert(hBr.calls.some((c) => c.url === "/api/github/repos/Tdcle/many/branches?page=2&per_page=30"), "Clicking 更多 must fetch branches page 2");
   assert(hBr.getEl("#cp-dlg-body").innerHTML.includes('value="release/v2"'));
   await changeBranch("release/v2");
-  assert.equal(hBr.getEl("#composer-proj-label").textContent, "Tdcle/many · release/v2");
+  assert.equal(hBr.getEl("#composer-proj-label").textContent, "Tdcle/many");
+  assert.equal(hBr.getEl("#composer-proj-branch").textContent, "release/v2");
   const fGhBr = hBr.ctx.fixture.takeSuperDraft();
   await hBr.ctx.fixture.sendSuper("gh br msg", fGhBr.re, fGhBr.override, "", "", { projectContext: fGhBr.project });
   assert.equal(brSayPayloads().at(-1).github_repo, "Tdcle/many");
@@ -9631,7 +9681,7 @@ async function runWorkflowAndOctocatTests() {
     "#app", "#login", "#v-collie", "#v-panel", "#v-devices", "#v-ext", "#detail", "#panel-body",
     "#settings-form", "#settings-actions", "#settings-dirty-hint", "#settings-save-btn",
     "#github-pat-sec", "#gh-pat-input", "#workflow-sec", "#composer-proj-wrap", "#composer-proj-btn",
-    "#composer-proj-ico", "#composer-proj-kind", "#composer-proj-label", "#composer-proj-badge",
+    "#composer-proj-ico", "#composer-proj-kind", "#composer-proj-label", "#composer-proj-sep", "#composer-proj-branch", "#composer-proj-badge",
     "#composer-proj-clear", "#super-input", "#toasts",
   ]) {
     getEl(id);
@@ -9982,20 +10032,24 @@ function runMarkdownInlineCodeLinkAndUIPolishTests() {
   const css00 = fs.readFileSync("web/css/00-tokens-layout.css", "utf8");
   const css01 = fs.readFileSync("web/css/01-conversation-composer.css", "utf8");
   const css02 = fs.readFileSync("web/css/02-panels-overlays.css", "utf8");
+  const css03 = fs.readFileSync("web/css/03-devices-pickers-memory.css", "utf8");
   const css04 = fs.readFileSync("web/css/04-brain-trajectory-quota.css", "utf8");
   const cssAll = fs.readdirSync("web/css").filter((f) => f.endsWith(".css")).sort()
     .map((f) => fs.readFileSync("web/css/" + f, "utf8")).join("\n");
 
-  for (const tok of ["--r-sm:", "--r-md:", "--r-lg:", "--ctl-bg:", "--ctl-border:"]) {
+  for (const tok of ["--r-sm:", "--r-md:", "--r-lg:", "--r-composer-shell:", "--r-composer-card:", "--ctl-bg:", "--ctl-border:"]) {
     assert(css00.includes(tok), `00-tokens-layout.css missing token ${tok}`);
   }
   assert.equal((css00.match(/--ctl-bg:/g) || []).length, 3, "--ctl-bg must be defined for light, prefers-dark, and data-theme=dark");
   assert.equal((css00.match(/--ctl-border:/g) || []).length, 3, "--ctl-border must be defined for light, prefers-dark, and data-theme=dark");
+  for (const tok of ["--composer-shell-bg:", "--composer-card-bg:", "--composer-ghost-hover:", "--composer-send-idle-bg:"]) {
+    assert.equal((css00.match(new RegExp(tok, "g")) || []).length, 3, `${tok} must be defined for light, prefers-dark, and data-theme=dark`);
+  }
 
   const ruleOf = (css, re) => (css.match(re)?.[0] || "");
-  assert.match(ruleOf(css01, /^\.cbox\s*\{[^}]+\}/m), /border-radius:\s*var\(--r-lg\)/, ".cbox must use --r-lg");
-  assert.match(ruleOf(css01, /^\.cbar\s+\.chips:has\(#t-auto-pill:not\(\[hidden\]\)\)\s*\{[^}]+\}/m),
-    /border-color:\s*transparent;[\s\S]*background:\s*transparent;/, "Default .chips wrapping #t-auto-pill must remove nested chrome");
+  assert.match(ruleOf(css01, /^\.cbox\s*\{[^}]+\}/m), /border-radius:\s*var\(--r-composer-card\)/, ".cbox must use --r-composer-card");
+  assert(!ruleOf(css01, /^\.cbox:focus-within\s*\{[^}]+\}/m).includes("var(--signal)"), ".cbox:focus-within must avoid hard blue --signal outline");
+  assert.match(ruleOf(css01, /^\.cbar\s+\.chips\s*\{[^}]+\}/m), /background:\s*transparent;\s*border:\s*0;/, ".cbar .chips must be borderless with transparent background");
 
   for (const [name, css, re] of [
     [".composer-proj-wrap", css01, /^\.composer-proj-wrap\s*\{[^}]+\}/m],
@@ -10004,13 +10058,23 @@ function runMarkdownInlineCodeLinkAndUIPolishTests() {
     [".head-status", css00, /^\.head-status\s*\{[^}]+\}/m],
     [".nb-float", css02, /^\.nb-float\s*\{[^}]+\}/m],
     [".sf-btn", css00, /^\.sf-btn\s*\{[^}]+\}/m],
+    [".pick.chip", css03, /^\.pick\.chip\s*\{[^}]+\}/m],
   ]) {
     const blk = ruleOf(css, re);
     assert(blk, `Missing CSS block for ${name}`);
     assert(!/border-radius:\s*999px/.test(blk), `${name} must not use 999px pill radius`);
   }
-  const lockedProjRule = ruleOf(css01, /^\.composer-proj-wrap\[data-proj-mode="project"\]\s*\{[^}]+\}/m);
-  assert(lockedProjRule && !/background:\s*var\(--signal-soft\)/.test(lockedProjRule), "Locked project control must not use blue --signal-soft fill");
+  for (const [name, css, re] of [
+    [".composer-proj-wrap", css01, /^\.composer-proj-wrap\s*\{[^}]+\}/m],
+    [".dispatch-auto-pill", css04, /^\.dispatch-auto-pill\s*\{[^}]+\}/m],
+    [".pick.chip", css03, /^\.pick\.chip\s*\{[^}]+\}/m],
+  ]) {
+    const blk = ruleOf(css, re);
+    assert(/border:\s*0;/.test(blk) && /background:\s*transparent;/.test(blk), `${name} must be borderless ghost control`);
+    assert(!/--signal-soft/.test(blk), `${name} must not use blue --signal-soft fill`);
+  }
+  assert(!/background:\s*var\(--signal-soft\)/.test(css01.match(/\.composer-proj-wrap\[[^\]]+\]\s*\{[^}]+\}/g)?.join("\n") || ""),
+    "Project trigger modes must not use blue --signal-soft fill");
   assert(cssAll.includes(".msg.assistant a:not(.re) > code"), "Expected subtle inline-code-in-link styling");
 }
 
@@ -10033,10 +10097,10 @@ async function runComposerModelsSWRAndLockTests() {
   const convCSS = fs.readFileSync("web/css/01-conversation-composer.css", "utf8");
   const lockRule = (quotaCSS.match(/^\.chip-lock\s*\{[^}]+\}/m)?.[0] || "");
   const loadRule = (quotaCSS.match(/^\.chip-loading\s*\{[^}]+\}/m)?.[0] || "");
-  assert(lockRule.includes("border-radius: var(--r-sm)") && lockRule.includes("var(--ctl-border-hover)"),
-    ".chip-lock must use --r-sm and --ctl-border-hover");
-  assert(loadRule.includes("border-radius: var(--r-sm)") && loadRule.includes("var(--ctl-border)"),
-    ".chip-loading must use --r-sm and --ctl-border");
+  assert(lockRule.includes("border-radius: var(--r-sm)") && /border:\s*0;/.test(lockRule) && /background:\s*transparent;/.test(lockRule),
+    ".chip-lock must be borderless with --r-sm and transparent background");
+  assert(loadRule.includes("border-radius: var(--r-sm)") && /border:\s*0;/.test(loadRule) && /background:\s*transparent;/.test(loadRule),
+    ".chip-loading must be borderless with --r-sm and transparent background");
   for (const [name, blk] of [[".chip-lock", lockRule], [".chip-loading", loadRule]]) {
     assert(!/999px/.test(blk), `${name} must not use 999px pill radius`);
     assert(!/--signal-soft/.test(blk), `${name} must not use blue --signal-soft fill`);
@@ -10121,7 +10185,7 @@ async function runComposerModelsSWRAndLockTests() {
       "#super-composer", "#super-input", "#super-thread",
       "#t-auto-pill", "#cbar-label", "#t-reset", "#t-machine", "#t-machine-lock",
       "#t-machine-lock-text", "#t-machine-lock-badge", "#t-kind", "#t-model-loading", "#t-model", "#t-effort",
-      "#composer-proj-wrap", "#composer-proj-btn", "#composer-proj-ico", "#composer-proj-kind", "#composer-proj-label", "#composer-proj-badge", "#composer-proj-clear",
+      "#composer-proj-wrap", "#composer-proj-btn", "#composer-proj-ico", "#composer-proj-kind", "#composer-proj-label", "#composer-proj-sep", "#composer-proj-branch", "#composer-proj-badge", "#composer-proj-clear",
       "#toasts",
     ]) {
       getEl(id);
@@ -10947,4 +11011,4 @@ runMarkdownInlineCodeLinkAndUIPolishTests();
 await runComposerModelsSWRAndLockTests();
 await runAutoReloadUpdateTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery + composer-project-capsule + workflow-mode-octocat + md-inline-code-link-fix-alpine-slate-radius-polish + composer-models-swr-lock + idle-safe-auto-reload).");
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery + composer-project-capsule + workflow-mode-octocat + md-inline-code-link-fix-alpine-slate-radius-polish + composer-models-swr-lock + idle-safe-auto-reload + composer-dual-layer-tray-borderless).");

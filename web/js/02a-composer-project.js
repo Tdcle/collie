@@ -713,24 +713,26 @@
     const ico = $("#composer-proj-ico");
     const kindEl = $("#composer-proj-kind");
     const labelEl = $("#composer-proj-label");
+    const sepEl = $("#composer-proj-sep");
+    const branchEl = $("#composer-proj-branch");
     const badgeEl = $("#composer-proj-badge");
     const clearBtn = $("#composer-proj-clear");
     if (!wrap || !btn || !labelEl) return;
 
     const info = composerProjectLockInfo();
-    const branch = String(composerProject.branch || "").trim();
-    let icoHtml = "";
+    const branch = info.mode !== "auto" ? String(composerProject.branch || "").trim() : "";
+    let icoHtml = GLYPHS.folder;
     let kindText = "";
-    let labelText = "项目";
+    let labelText = "选择项目";
     let badgeText = "";
-    let titleText = "锁定当前对话的工作项目、本地目录或 GitHub 仓库";
+    let titleText = "选择或锁定当前对话的工作项目、本地目录或 GitHub 仓库";
     let showClear = false;
     let offline = false;
 
     if (info.mode === "project") {
-      icoHtml = LOCK_ICO;
+      icoHtml = GLYPHS.folder;
       const baseLabel = info.project?.name || "项目";
-      labelText = branch ? `${baseLabel} · ${branch}` : baseLabel;
+      labelText = baseLabel;
       offline = Boolean(info.offline);
       badgeText = offline ? "离线" : "";
       showClear = true;
@@ -743,7 +745,7 @@
       kindText = "临时";
       const t = tilde(composerProject.cwd);
       const baseLabel = base(t) || composerProject.cwd;
-      labelText = branch ? `${baseLabel} · ${branch}` : baseLabel;
+      labelText = baseLabel;
       offline = Boolean(info.offline);
       badgeText = offline ? "离线" : "";
       showClear = true;
@@ -751,13 +753,13 @@
     } else if (info.mode === "github_repo") {
       icoHtml = GH_ICO;
       kindText = "远端";
-      labelText = branch ? `${composerProject.github_repo} · ${branch}` : composerProject.github_repo;
+      labelText = composerProject.github_repo;
       showClear = true;
       titleText = `仅远端仓库（无本地工作区） · ${composerProject.github_repo}${branch ? " · 分支 " + branch : ""}`;
     }
 
     const hasBranch = info.mode !== "auto" && Boolean(branch);
-    const sig = JSON.stringify([info.mode, icoHtml, kindText, labelText, badgeText, showClear, offline, hasBranch, titleText]);
+    const sig = JSON.stringify([info.mode, icoHtml, kindText, labelText, branch, badgeText, showClear, offline, hasBranch, titleText]);
     if (sig === composerProjPillSig) return;
     composerProjPillSig = sig;
 
@@ -779,6 +781,11 @@
       kindEl.textContent = kindText;
     }
     labelEl.textContent = labelText;
+    if (sepEl) sepEl.hidden = !hasBranch;
+    if (branchEl) {
+      branchEl.hidden = !hasBranch;
+      branchEl.textContent = hasBranch ? branch : "";
+    }
     if (badgeEl) {
       badgeEl.hidden = !badgeText;
       badgeEl.textContent = badgeText;

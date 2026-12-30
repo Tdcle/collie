@@ -146,24 +146,33 @@ select.picked { display: none; }
 .pick .pi svg, .pick-pop .pi svg { width: 15px; height: 15px; }
 .pick:disabled { opacity: .5; cursor: default; }
 
-/* Dispatch chips inside the composer toolbar */
+/* Dispatch chips inside the composer toolbar (borderless ghost light typography) */
 .pick.chip {
-  width: auto; max-width: 40vw; height: 24px; gap: 4px; padding: 0 6px 0 7px;
-  border-color: transparent; border-radius: 5px; background: transparent;
-  box-shadow: none; color: var(--fg-2); font-size: 12px; font-weight: 500;
+  width: auto; max-width: 40vw; height: 28px; gap: 4px; padding: 0 7px;
+  border: 0; border-radius: var(--r-sm); background: transparent;
+  box-shadow: none; color: var(--fg-2); font-size: 12.5px; font-weight: 480;
+  transition: background .13s ease, color .13s ease;
 }
 .pick.chip:hover, .pick.chip[aria-expanded="true"] {
-  background: var(--surface); color: var(--fg); border-color: var(--ctl-border); box-shadow: var(--ctl-shadow);
+  background: var(--composer-ghost-hover); color: var(--fg); border-color: transparent; box-shadow: none;
+}
+.pick.chip:focus-visible {
+  outline: none; background: var(--composer-ghost-hover);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--signal) 18%, transparent);
 }
 .pick.chip.changed {
-  color: var(--fg); background: var(--surface);
-  border-color: var(--ctl-border-hover);
-  box-shadow: var(--ctl-shadow);
+  color: var(--fg); font-weight: 580;
+  background: transparent; border-color: transparent; box-shadow: none;
 }
-.pick.chip.changed .pi { color: var(--signal); }
-.pick.chip .pc { width: 13px; height: 13px; }
-.pick.chip .pi { width: 15px; height: 15px; }
-.pick.chip .pi svg { width: 14px; height: 14px; }
+.pick.chip.changed:hover, .pick.chip.changed[aria-expanded="true"] {
+  background: var(--composer-ghost-hover);
+}
+.pick.chip.changed .pi { color: var(--fg); }
+.pick.chip .pc { width: 12.5px; height: 12.5px; opacity: .6; }
+.pick.chip:hover .pc, .pick.chip[aria-expanded="true"] .pc { opacity: 1; color: var(--fg-2); }
+.pick.chip .pi { width: 14.5px; height: 14.5px; color: var(--fg-3); }
+.pick.chip:hover .pi { color: var(--fg-2); }
+.pick.chip .pi svg { width: 13.5px; height: 13.5px; }
 
 .pick-pop {
   position: fixed; z-index: 75; max-width: min(360px, calc(100vw - 16px)); max-height: min(380px, 60vh); overflow: auto;

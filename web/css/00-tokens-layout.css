@@ -51,6 +51,8 @@
   --r-md: 8px;
   --r-lg: 13px;
   --r-xl: 14px;
+  --r-composer-shell: 18px;
+  --r-composer-card: 15px;
   --ctl-bg: rgba(16, 24, 40, .034);
   --ctl-bg-hover: rgba(16, 24, 40, .065);
   --ctl-border: rgba(16, 24, 40, .095);
@@ -58,6 +60,18 @@
   --ctl-border-strong: rgba(16, 24, 40, .22);
   --ctl-shadow: 0 1px 1.5px rgba(16, 24, 40, .035), inset 0 1px 0 rgba(255, 255, 255, .72);
   --ctl-active-shadow: 0 1px 2px rgba(16, 24, 40, .065), inset 0 1px 0 rgba(255, 255, 255, .85);
+  --composer-shell-bg: var(--bg-2);
+  --composer-shell-border: rgba(16, 24, 40, .075);
+  --composer-shell-border-focus: rgba(16, 24, 40, .13);
+  --composer-card-bg: var(--surface);
+  --composer-card-border: rgba(16, 24, 40, .09);
+  --composer-card-border-focus: rgba(16, 24, 40, .17);
+  --composer-card-shadow: 0 1px 2px rgba(16, 24, 40, .04), 0 4px 12px -4px rgba(16, 24, 40, .045);
+  --composer-card-focus-shadow: 0 2px 6px -1px rgba(16, 24, 40, .06), 0 8px 20px -6px rgba(16, 24, 40, .08);
+  --composer-ghost-hover: rgba(16, 24, 40, .055);
+  --composer-tray-hover: rgba(16, 24, 40, .05);
+  --composer-send-idle-bg: #e5e9f0;
+  --composer-send-idle-fg: #98a2b3;
   --side-w: 304px;
   --col: 800px;
   --sans: "Plus Jakarta Sans", "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Segoe UI", sans-serif;
@@ -120,6 +134,18 @@
     --ctl-border-strong: rgba(255, 255, 255, .23);
     --ctl-shadow: 0 1px 2px rgba(0, 0, 0, .26), inset 0 1px 0 rgba(255, 255, 255, .045);
     --ctl-active-shadow: 0 1px 3px rgba(0, 0, 0, .38), inset 0 1px 0 rgba(255, 255, 255, .07);
+    --composer-shell-bg: #11151e;
+    --composer-shell-border: rgba(255, 255, 255, .075);
+    --composer-shell-border-focus: rgba(255, 255, 255, .13);
+    --composer-card-bg: #171d29;
+    --composer-card-border: rgba(255, 255, 255, .095);
+    --composer-card-border-focus: rgba(255, 255, 255, .18);
+    --composer-card-shadow: 0 1px 3px rgba(0, 0, 0, .28), 0 6px 16px -4px rgba(0, 0, 0, .32), inset 0 1px 0 rgba(255, 255, 255, .035);
+    --composer-card-focus-shadow: 0 2px 8px rgba(0, 0, 0, .36), 0 10px 26px -6px rgba(0, 0, 0, .46), inset 0 1px 0 rgba(255, 255, 255, .05);
+    --composer-ghost-hover: rgba(255, 255, 255, .075);
+    --composer-tray-hover: rgba(255, 255, 255, .065);
+    --composer-send-idle-bg: #232a3a;
+    --composer-send-idle-fg: #667389;
     color-scheme: dark;
   }
   :root:not([data-theme="light"]) .brand img, :root:not([data-theme="light"]) .blank img, :root:not([data-theme="light"]) .login-mark, :root:not([data-theme="light"]) .nav-ico img, :root:not([data-theme="light"]) .avatar img, :root:not([data-theme="light"]) .hello img { filter: invert(1) brightness(.95); }
@@ -177,6 +203,18 @@
   --ctl-border-strong: rgba(255, 255, 255, .23);
   --ctl-shadow: 0 1px 2px rgba(0, 0, 0, .26), inset 0 1px 0 rgba(255, 255, 255, .045);
   --ctl-active-shadow: 0 1px 3px rgba(0, 0, 0, .38), inset 0 1px 0 rgba(255, 255, 255, .07);
+    --composer-shell-bg: #11151e;
+    --composer-shell-border: rgba(255, 255, 255, .075);
+    --composer-shell-border-focus: rgba(255, 255, 255, .13);
+    --composer-card-bg: #171d29;
+    --composer-card-border: rgba(255, 255, 255, .095);
+    --composer-card-border-focus: rgba(255, 255, 255, .18);
+    --composer-card-shadow: 0 1px 3px rgba(0, 0, 0, .28), 0 6px 16px -4px rgba(0, 0, 0, .32), inset 0 1px 0 rgba(255, 255, 255, .035);
+    --composer-card-focus-shadow: 0 2px 8px rgba(0, 0, 0, .36), 0 10px 26px -6px rgba(0, 0, 0, .46), inset 0 1px 0 rgba(255, 255, 255, .05);
+    --composer-ghost-hover: rgba(255, 255, 255, .075);
+    --composer-tray-hover: rgba(255, 255, 255, .065);
+    --composer-send-idle-bg: #232a3a;
+    --composer-send-idle-fg: #667389;
   color-scheme: dark;
 }
 :root[data-theme="dark"] .brand img, :root[data-theme="dark"] .blank img, :root[data-theme="dark"] .login-mark, :root[data-theme="dark"] .nav-ico img, :root[data-theme="dark"] .avatar img, :root[data-theme="dark"] .hello img { filter: invert(1) brightness(.95); }
