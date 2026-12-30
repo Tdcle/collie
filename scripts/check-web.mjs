@@ -12759,7 +12759,9 @@ async function runCLIUpdatesTests() {
 
   const cliCheckCalls = [];
   const cliApplyCalls = [];
+  const cliApplyAllCalls = [];
   const cliGetCalls = [];
+  let applyAllRespStatus = null;
   let cliSnap = {
     ok: true,
     checked_at: 1800000000000,
@@ -12859,6 +12861,37 @@ async function runCLIUpdatesTests() {
         cliCheckCalls.push(url);
         return ok(cliSnap);
       }
+      if (url.includes("/api/cli/updates/apply-all")) {
+        const parsed = JSON.parse(init.body || "{}");
+        cliApplyAllCalls.push(parsed);
+        const nextSnap = applyAllRespStatus || {
+          ...cliSnap,
+          outdated_count: 1,
+          outdated: [{ machine: "", machine_name: "Hub", kind: "codex", current: "0.177.3", latest: "0.180.0", source: "npm" }],
+          machines: cliSnap.machines.map((m) => ({
+            ...m,
+            items: Object.fromEntries(Object.entries(m.items || {}).map(([k, v]) => (
+              v.can_auto_upgrade && v.has_update
+                ? [k, { ...v, version: v.latest || v.version, has_update: false }]
+                : [k, v]
+            ))),
+          })),
+        };
+        cliSnap = nextSnap;
+        return ok({
+          ok: true,
+          total: 2,
+          upgraded: [{ machine: "", machine_name: "Hub", kind: "agy", status: "upgraded", from: "1.5.30", to: "1.6.4", changed: true }],
+          skipped: [{ machine: "win1", machine_name: "WinPC", kind: "claude", status: "skipped_busy", reason: "活跃任务" }],
+          failed: [],
+          results: [
+            { machine: "", machine_name: "Hub", kind: "agy", status: "upgraded", from: "1.5.30", to: "1.6.4", changed: true },
+            { machine: "win1", machine_name: "WinPC", kind: "claude", status: "skipped_busy", reason: "活跃任务" },
+          ],
+          counts: { upgraded: 1, skipped: 1, failed: 0 },
+          status: nextSnap,
+        });
+      }
       if (url.includes("/api/cli/updates/apply")) {
         const parsed = JSON.parse(init.body || "{}");
         cliApplyCalls.push(parsed);
@@ -12930,6 +12963,7 @@ async function runCLIUpdatesTests() {
   const devHTML = devBody.innerHTML;
   assert.equal(devBody._htmlWrites, 1, "Initial loadDevices must render #devices-body once");
   assert(devHTML.includes('id="cli-updates-check-btn"') && devHTML.includes("检查 CLI 更新"), "#/devices header must include CLI check button");
+  assert(devHTML.includes('id="cli-updates-apply-all-btn"') && devHTML.includes("全部升级 (2)"), "#/devices header must include 全部升级 (2) beside 检查 CLI 更新");
   assert(devHTML.includes("0.177.3 → 0.180.0") && devHTML.includes("复制命令"), "Outdated launcher codex must show old → new and copyable command");
   assert(!devHTML.includes('data-cli-upgrade="codex"'), "Custom launcher wrapper codex must NOT expose auto-upgrade button");
   assert(devHTML.includes("1.5.30 → 1.6.4") && devHTML.includes('data-cli-upgrade="agy"'), "Outdated writable agy must show old → new and upgrade button");
@@ -12974,11 +13008,52 @@ async function runCLIUpdatesTests() {
   assert(autoIdx >= 0 && cliIdx > autoIdx, "Settings must render #cli-updates-summary directly below #auto-update-sec");
   assert(panelHTML.includes("智能体 CLI 版本") && panelHTML.includes("2 项可更新") && panelHTML.includes('href="#/devices"'),
     "Settings CLI summary must display status and link to #/devices");
+  assert(panelHTML.includes('id="cli-upd-sum-apply-all"') && panelHTML.includes("全部升级 (2)"),
+    "Settings CLI summary must render #cli-upd-sum-apply-all when auto-upgradable items exist");
   for (const fn of (elListeners.get("#panel-body:click") || [])) {
     await fn({ target: { closest: (s) => s === "[data-cli-set-check]" ? { dataset: { cliSetCheck: "" } } : null } });
   }
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(cliCheckCalls.length, 2, "Clicking 立即检查 in settings CLI summary must call /api/cli/updates/check");
+
+  // 6) Click [data-cli-set-apply-all] on settings summary -> merged router confirm + POST /api/cli/updates/apply-all
+  confirmPrompts = [];
+  for (const fn of (elListeners.get("#panel-body:click") || [])) {
+    await fn({ target: { closest: (s) => s === "[data-cli-set-apply-all]" ? { dataset: { cliSetApplyAll: "" } } : null } });
+  }
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(cliApplyAllCalls.length, 1, "Clicking #cli-upd-sum-apply-all must POST /api/cli/updates/apply-all");
+  assert.equal(cliApplyAllCalls[0].confirm_router, true, "Merged apply-all confirmation must send confirm_router=true when router engine is included");
+  assert(confirmPrompts.length === 1 && confirmPrompts[0].includes("主脑"), "Apply-all must prompt once with router warning");
+  assert(!getEl("#cli-updates-summary").innerHTML.includes('id="cli-upd-sum-apply-all"'),
+    "Settings CLI summary must hide apply-all button once 0 auto-upgradable items remain");
+
+  // 7) Devices page also hides #cli-updates-apply-all-btn once 0 auto-upgradable remain, and triggers apply-all when clicked
+  ctx.fixture.setViewForTest("devices");
+  await ctx.fixture.loadDevices();
+  assert(!getEl("#devices-body").innerHTML.includes('id="cli-updates-apply-all-btn"'),
+    "Devices header must hide 全部升级 button once 0 auto-upgradable items remain");
+  cliSnap = {
+    ...cliSnap,
+    outdated_count: 1,
+    outdated: [{ machine: "win1", machine_name: "WinPC", kind: "claude", current: "2.1.350", latest: "2.1.358", source: "npm" }],
+    machines: cliSnap.machines.map((m) => m.id === "win1" ? {
+      ...m,
+      items: { ...m.items, claude: { ...m.items.claude, version: "2.1.350", latest: "2.1.358", has_update: true, can_auto_upgrade: true } },
+    } : m),
+  };
+  await ctx.fixture.loadDevices();
+  assert(getEl("#devices-body").innerHTML.includes('id="cli-updates-apply-all-btn"') && getEl("#devices-body").innerHTML.includes("全部升级 (1)"),
+    "Devices header must show 全部升级 (1) for non-router upgradable item");
+  confirmPrompts = [];
+  for (const fn of (elListeners.get("#devices-body:click") || [])) {
+    await fn({ target: { closest: (s) => s === "button" ? { dataset: { cliApplyAll: "" } } : null } });
+  }
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(cliApplyAllCalls.length, 2, "Clicking data-cli-apply-all on #/devices must POST /api/cli/updates/apply-all");
+  assert.equal(cliApplyAllCalls[1].confirm_router, false, "Non-router apply-all must send confirm_router=false");
+  assert(!getEl("#devices-body").innerHTML.includes('id="cli-updates-apply-all-btn"'),
+    "Devices header must hide 全部升级 button after refresh clears upgradable items");
 }
 
 await runGithubPatAndProjectRepoTests();

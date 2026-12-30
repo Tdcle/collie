@@ -1218,7 +1218,7 @@
     return false;
   };
   const cliUpgradingKeys = new Set();
-  registerAutoReloadBlocker(() => cliUpgradingKeys.size ? "cli-upgrade-busy" : "");
+  registerAutoReloadBlocker(() => (cliUpgradingKeys.size || cliUpdateApplyingAll) ? "cli-upgrade-busy" : "");
 
   function applyUpdateIndicators(r, cli) {
     if (r !== undefined) collieUpdateIndicatorState = r;
@@ -1294,7 +1294,7 @@
     }
   }
   async function checkCLIUpdatesNow() {
-    if (cliUpdateChecking) return;
+    if (cliUpdateChecking || cliUpdateApplyingAll) return;
     cliUpdateChecking = true;
     renderCLIUpdatesSummary?.();
     if (view === "devices") loadDevices();
@@ -1309,6 +1309,85 @@
       toast(err?.message || "检查 CLI 更新失败", "attn");
     } finally {
       cliUpdateChecking = false;
+      renderCLIUpdatesSummary?.();
+      if (view === "devices") loadDevices();
+    }
+  }
+  function summarizeCLIApplyAllResult(res) {
+    const upgraded = Array.isArray(res?.upgraded) ? res.upgraded : [];
+    const skipped = Array.isArray(res?.skipped) ? res.skipped : [];
+    const failed = Array.isArray(res?.failed) ? res.failed : [];
+    const fmt = (it) => {
+      const name = it?.machine_name || it?.machine || "Hub";
+      const label = AGENT_LABEL[it?.kind] || it?.kind || "";
+      return `${name} ${label}`.trim();
+    };
+    const parts = [];
+    if (upgraded.length) {
+      const detail = upgraded.slice(0, 3).map((x) => `${fmt(x)}${x.to ? "→" + x.to : ""}`).join("、");
+      parts.push(`已升级 ${upgraded.length} 项（${detail}${upgraded.length > 3 ? " 等" : ""}）`);
+    }
+    if (skipped.length) {
+      const detail = skipped.slice(0, 3).map((x) => `${fmt(x)}${x.status === "skipped_busy" ? "(忙碌)" : "(手动)"}`).join("、");
+      parts.push(`跳过 ${skipped.length} 项（${detail}${skipped.length > 3 ? " 等" : ""}）`);
+    }
+    if (failed.length) {
+      const detail = failed.slice(0, 2).map((x) => `${fmt(x)}${x.error ? ":" + x.error : ""}`).join("、");
+      parts.push(`失败 ${failed.length} 项（${detail}${failed.length > 2 ? " 等" : ""}）`);
+    }
+    return parts.join("；") || "当前没有可自动升级的 CLI";
+  }
+  async function applyAllCLIUpdatesNow() {
+    if (cliUpdateApplyingAll || cliUpdateChecking) return;
+    const items = getAutoUpgradableCLIItems(cliUpdateState);
+    if (!items.length) {
+      toast("当前没有可自动升级的 CLI");
+      return;
+    }
+    const routerItems = items.filter((x) => x.is_router);
+    const preview = items.slice(0, 6).map((x) => {
+      const label = AGENT_LABEL[x.kind] || x.kind;
+      const ver = x.version && x.latest ? ` (${x.version} → ${x.latest})` : "";
+      return `- ${x.machine_name} · ${label}${ver}${x.is_router ? " [主脑]" : ""}`;
+    }).join("\n");
+    const moreLine = items.length > 6 ? `\n…等共 ${items.length} 项` : "";
+    let confirmRouter = false;
+    if (routerItems.length > 0) {
+      const msg = `将按空闲门禁批量升级以下 ${items.length} 项 CLI：\n${preview}${moreLine}\n\n注意：包含当前 Collie 主脑正在使用的引擎，升级可能会短暂中断主脑会话。\n忙碌的引擎会自动跳过而不中断其余项。确定继续吗？`;
+      if (!confirm(msg)) return;
+      confirmRouter = true;
+    } else {
+      const msg = `将按空闲门禁批量升级以下 ${items.length} 项 CLI：\n${preview}${moreLine}\n\n忙碌的引擎会自动跳过而不中断其余项。确定继续吗？`;
+      if (!confirm(msg)) return;
+    }
+    cliUpdateApplyingAll = true;
+    renderCLIUpdatesSummary?.();
+    if (view === "devices") loadDevices();
+    try {
+      let res;
+      try {
+        res = await api("/api/cli/updates/apply-all", { body: { confirm_router: confirmRouter } });
+      } catch (err) {
+        if (err?.status === 409 && err?.data?.needs_confirm_router && !confirmRouter) {
+          const rList = Array.isArray(err.data.router_items) ? err.data.router_items : [];
+          const rNames = rList.map((x) => `${x.machine_name || x.machine || "Hub"} ${AGENT_LABEL[x.kind] || x.kind}`).join("、");
+          if (!confirm(`${err.message}${rNames ? `\n涉及：${rNames}` : ""}\n确定继续批量升级吗？`)) return;
+          res = await api("/api/cli/updates/apply-all", { body: { confirm_router: true } });
+        } else {
+          throw err;
+        }
+      }
+      if (res?.status && Array.isArray(res.status.machines)) {
+        cliUpdateState = res.status;
+        applyUpdateIndicators(undefined, res.status);
+        renderCLIUpdatesSummary?.();
+      }
+      const failedCount = Array.isArray(res?.failed) ? res.failed.length : 0;
+      toast(summarizeCLIApplyAllResult(res), failedCount > 0 ? "attn" : undefined);
+    } catch (err) {
+      toast(err?.message || "批量升级 CLI 失败", "attn");
+    } finally {
+      cliUpdateApplyingAll = false;
       renderCLIUpdatesSummary?.();
       if (view === "devices") loadDevices();
     }
@@ -1347,7 +1426,7 @@
         : item.version ? `<span class="cli-ver mono">${esc(item.version)}</span>` : "";
       const showUpgBtn = Boolean(item.can_auto_upgrade && (hasUpd || k === "agy"));
       const upgBtn = showUpgBtn
-        ? `<button type="button" class="cli-act-btn ${hasUpd ? "primary" : ""}" data-cli-upgrade="${esc(k)}" data-machine="${esc(machineId || "")}" data-machine-name="${esc(machineName || "")}" data-is-router="${item.is_router ? "1" : "0"}" data-from="${esc(item.version || "")}" data-to="${esc(item.latest || "")}" ${busy ? "disabled" : ""} title="${esc(hasUpd ? "仅在空闲时手动升级" : "手动触发 agy update（仅空闲时执行）")}">${busy ? "升级中…" : (hasUpd ? "升级" : "更新")}</button>`
+        ? `<button type="button" class="cli-act-btn ${hasUpd ? "primary" : ""}" data-cli-upgrade="${esc(k)}" data-machine="${esc(machineId || "")}" data-machine-name="${esc(machineName || "")}" data-is-router="${item.is_router ? "1" : "0"}" data-from="${esc(item.version || "")}" data-to="${esc(item.latest || "")}" ${busy || cliUpdateApplyingAll ? "disabled" : ""} title="${esc(hasUpd ? "仅在空闲时手动升级" : "手动触发 agy update（仅空闲时执行）")}">${busy ? "升级中…" : (hasUpd ? "升级" : "更新")}</button>`
         : "";
       const copyBtn = hasUpd && item.recommended_cmd
         ? `<button type="button" class="cli-act-btn" data-copy="${esc(item.recommended_cmd)}" title="${esc((item.upgrade_reason ? item.upgrade_reason + " · " : "") + "复制升级命令：" + item.recommended_cmd)}">复制命令</button>`
@@ -1405,8 +1484,11 @@
     const hasLocalAgents = Array.isArray(r.hub.agents) && r.hub.agents.length > 0;
     const hubRelay = !hasLocalAgents;
     const brainId = sup.router ? (sup.router.machine || "") : null;
+    const autoUpgradable = getAutoUpgradableCLIItems(cliUpdateState);
+    const showUpgradeAll = cliUpdateApplyingAll || autoUpgradable.length > 0;
     const cliSig = JSON.stringify([
       cliUpdateChecking,
+      cliUpdateApplyingAll,
       [...cliUpgradingKeys].sort(),
       (cliUpdateState?.machines || []).map((m) => [
         m.id || "", m.status || "", m.probed_at || 0,
@@ -1479,7 +1561,7 @@
         </div>
       </div>
 
-      <div class="card"><div class="card-h"><span class="card-h-main">已接入的电脑与中枢</span><span class="card-h-acts"><span class="card-h-sub">共 ${totalNodes} 台设备</span><button type="button" class="btn small ghost" id="cli-updates-check-btn" data-cli-check ${cliUpdateChecking ? "disabled" : ""}>${cliUpdateChecking ? "检查中…" : "检查 CLI 更新"}</button></span></div><ul class="rows">
+      <div class="card"><div class="card-h dev-list-h"><span class="card-h-main">已接入的电脑与中枢</span><span class="card-h-acts"><span class="card-h-sub">共 ${totalNodes} 台设备</span>${showUpgradeAll ? `<button type="button" class="btn small primary" id="cli-updates-apply-all-btn" data-cli-apply-all ${cliUpdateApplyingAll || cliUpdateChecking ? "disabled" : ""}>${cliUpdateApplyingAll ? "升级中…" : `全部升级 (${autoUpgradable.length})`}</button>` : ""}<button type="button" class="btn small ghost" id="cli-updates-check-btn" data-cli-check ${cliUpdateChecking || cliUpdateApplyingAll ? "disabled" : ""}>${cliUpdateChecking ? "检查中…" : "检查 CLI 更新"}</button></span></div><ul class="rows">
         <li class="row dev-row">
           <span class="dev-ico">${osGlyph(r.hub.os, hubRelay)}<span class="dot online"></span></span>
           <div>
@@ -1573,6 +1655,7 @@
       if (b.dataset.os) { pairOS = b.dataset.os; loadDevices(); }
       else if (b.dataset.copy) { await copy(b.dataset.copy); toast("已复制"); }
       else if (b.dataset.cliCheck !== undefined) { await checkCLIUpdatesNow(); }
+      else if (b.dataset.cliApplyAll !== undefined) { await applyAllCLIUpdatesNow(); }
       else if (b.dataset.cliUpgrade) {
         const kind = b.dataset.cliUpgrade;
         const machine = b.dataset.machine || "";

@@ -1,15 +1,26 @@
 package collie
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha1"
+	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -26,6 +37,15 @@ var cliNpmPackages = map[string]string{
 	"claude": "@anthropic-ai/claude-code",
 }
 
+var codexNpmPlatformPackages = map[string]string{
+	"x86_64-unknown-linux-musl":  "@openai/codex-linux-x64",
+	"aarch64-unknown-linux-musl": "@openai/codex-linux-arm64",
+	"x86_64-apple-darwin":        "@openai/codex-darwin-x64",
+	"aarch64-apple-darwin":       "@openai/codex-darwin-arm64",
+	"x86_64-pc-windows-msvc":     "@openai/codex-win32-x64",
+	"aarch64-pc-windows-msvc":    "@openai/codex-win32-arm64",
+}
+
 const (
 	defaultCodexRegistryURL  = "https://registry.npmjs.org/@openai/codex/latest"
 	defaultClaudeRegistryURL = "https://registry.npmjs.org/@anthropic-ai/claude-code/latest"
@@ -35,9 +55,12 @@ const (
 	cliLocalProbeTimeout   = 4 * time.Second
 	cliNodeProbeTimeout    = 6 * time.Second
 	cliUpstreamTimeout     = 8 * time.Second
-	cliUpgradeTimeout      = 3 * time.Minute
+	cliUpgradeTimeout      = 5 * time.Minute
+	cliVerifyBinTimeout    = 10 * time.Second
 	cliNpmPrefixCacheTTL   = 5 * time.Minute
 	cliMaxRegistryBytes    = 2 << 20
+	cliMaxTarballBytes     = 512 << 20
+	cliMaxBinaryBytes      = 1 << 30
 	cliMaxUpgradeOutput    = 4096
 )
 
@@ -48,7 +71,8 @@ type CLILocalVersion struct {
 	RawVersion     string `json:"raw_version,omitempty"`
 	BinPath        string `json:"bin_path,omitempty"`
 	TargetPath     string `json:"target_path,omitempty"`
-	InstallType    string `json:"install_type,omitempty"` // npm_global | agy_self | launcher_wrapper | homebrew | standalone | missing
+	TargetTriple   string `json:"target_triple,omitempty"`
+	InstallType    string `json:"install_type,omitempty"` // npm_global | agy_self | standalone_binary | launcher_wrapper | homebrew | standalone | missing
 	CanAutoUpgrade bool   `json:"can_auto_upgrade"`
 	UpgradeReason  string `json:"upgrade_reason,omitempty"`
 	RecommendedCmd string `json:"recommended_cmd,omitempty"`
@@ -163,11 +187,13 @@ type cliUpdateManager struct {
 	registryURLs  map[string]string
 	nowFn         func() time.Time
 	goos          string
+	goarch        string
 	lookupBinFn   func(name, home string) string
 	probeCmdFn    func(ctx context.Context, kind, binPath string) (string, error)
 	npmPrefixFn   func(ctx context.Context) (string, bool)
 	writableDirFn func(dir string) bool
 	runUpgradeFn  func(ctx context.Context, kind string, info CLILocalVersion) (string, error)
+	verifyBinFn   func(ctx context.Context, binPath string) (string, error)
 }
 
 func (s *Server) cliUpdateMgr() *cliUpdateManager {
@@ -187,8 +213,9 @@ func newCLIUpdateManager(s *Server) *cliUpdateManager {
 			"codex":  defaultCodexRegistryURL,
 			"claude": defaultClaudeRegistryURL,
 		},
-		nowFn: time.Now,
-		goos:  runtime.GOOS,
+		nowFn:  time.Now,
+		goos:   runtime.GOOS,
+		goarch: runtime.GOARCH,
 	}
 }
 
@@ -204,6 +231,13 @@ func (m *cliUpdateManager) hostOS() string {
 		return m.goos
 	}
 	return runtime.GOOS
+}
+
+func (m *cliUpdateManager) hostArch() string {
+	if m != nil && m.goarch != "" {
+		return m.goarch
+	}
+	return runtime.GOARCH
 }
 
 func (m *cliUpdateManager) lookupBin(name, home string) string {
@@ -617,6 +651,312 @@ func npmCmdForPrefix(pkg, detectedPrefix, activePrefix, goos string) string {
 	return fmt.Sprintf("npm i -g %s@latest", pkg)
 }
 
+func inferCodexTargetTriple(goos, goarch string) string {
+	switch goos {
+	case "linux":
+		switch goarch {
+		case "amd64":
+			return "x86_64-unknown-linux-musl"
+		case "arm64":
+			return "aarch64-unknown-linux-musl"
+		}
+	case "darwin":
+		switch goarch {
+		case "amd64":
+			return "x86_64-apple-darwin"
+		case "arm64":
+			return "aarch64-apple-darwin"
+		}
+	case "windows":
+		switch goarch {
+		case "amd64":
+			return "x86_64-pc-windows-msvc"
+		case "arm64":
+			return "aarch64-pc-windows-msvc"
+		}
+	}
+	return ""
+}
+
+func isNativeBinaryFile(p string) bool {
+	st, err := os.Stat(p)
+	if err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
+		return false
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var buf [512]byte
+	n, err := io.ReadFull(f, buf[:])
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return false
+	}
+	head := buf[:n]
+	if len(head) == 0 {
+		return false
+	}
+	if len(head) >= 2 && head[0] == '#' && head[1] == '!' {
+		return false
+	}
+	if len(head) >= 4 {
+		if head[0] == 0x7f && head[1] == 'E' && head[2] == 'L' && head[3] == 'F' {
+			return true
+		}
+		if (head[0] == 0xfe && head[1] == 0xed && head[2] == 0xfa && (head[3] == 0xce || head[3] == 0xcf)) ||
+			((head[0] == 0xce || head[0] == 0xcf) && head[1] == 0xfa && head[2] == 0xed && head[3] == 0xfe) ||
+			(head[0] == 0xca && head[1] == 0xfe && head[2] == 0xba && head[3] == 0xbe) {
+			return true
+		}
+	}
+	if len(head) >= 2 && head[0] == 'M' && head[1] == 'Z' {
+		return true
+	}
+	return bytes.IndexByte(head, 0) >= 0
+}
+
+func sameFilePathResolved(a, b string) bool {
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if ca == cb {
+		return true
+	}
+	if ra, err := filepath.EvalSymlinks(ca); err == nil {
+		ca = filepath.Clean(ra)
+	}
+	if rb, err := filepath.EvalSymlinks(cb); err == nil {
+		cb = filepath.Clean(rb)
+	}
+	return ca == cb
+}
+
+func readCodexPackageTarget(targetBin string) (string, bool) {
+	if strings.TrimSpace(targetBin) == "" {
+		return "", false
+	}
+	binDir := filepath.Dir(targetBin)
+	candidates := []string{
+		filepath.Join(binDir, "codex-package.json"),
+		filepath.Join(filepath.Dir(binDir), "codex-package.json"),
+	}
+	seen := map[string]bool{}
+	for _, metaPath := range candidates {
+		cleanMeta := filepath.Clean(metaPath)
+		if seen[cleanMeta] {
+			continue
+		}
+		seen[cleanMeta] = true
+		data, err := os.ReadFile(cleanMeta)
+		if err != nil || len(data) == 0 || len(data) > 64<<10 {
+			continue
+		}
+		var meta struct {
+			Target     string `json:"target"`
+			Entrypoint string `json:"entrypoint"`
+		}
+		if err := json.Unmarshal(data, &meta); err != nil {
+			continue
+		}
+		if ep := strings.TrimSpace(meta.Entrypoint); ep != "" {
+			epPath := ep
+			if !filepath.IsAbs(epPath) {
+				epPath = filepath.Join(filepath.Dir(cleanMeta), filepath.FromSlash(ep))
+			}
+			if !sameFilePathResolved(epPath, targetBin) {
+				continue
+			}
+		}
+		if t := strings.TrimSpace(meta.Target); t != "" {
+			return t, true
+		}
+	}
+	return "", false
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func standaloneCodexManualCmd(targetBin, triple, goos string) string {
+	if triple == "" {
+		return fmt.Sprintf("# 请从 https://github.com/openai/codex/releases 下载匹配架构的 codex 二进制并替换 %s", targetBin)
+	}
+	if goos == "windows" || strings.Contains(triple, "windows") {
+		urlStr := fmt.Sprintf("https://github.com/openai/codex/releases/latest/download/codex-%s.exe.zip", triple)
+		return fmt.Sprintf("# 请从 %s 下载解压并替换 %s", urlStr, targetBin)
+	}
+	urlStr := fmt.Sprintf("https://github.com/openai/codex/releases/latest/download/codex-%s.tar.gz", triple)
+	entry := "codex-" + triple
+	return fmt.Sprintf(`tmp=$(mktemp) && curl -fsSL %s | tar -xz -O %s > "$tmp" && chmod 0755 "$tmp" && "$tmp" --version && install -m 0755 "$tmp" %s && rm -f "$tmp"`,
+		shellSingleQuote(urlStr), shellSingleQuote(entry), shellSingleQuote(targetBin))
+}
+
+func splitShellTokens(line string) []string {
+	var tokens []string
+	var cur strings.Builder
+	var quote byte
+	inTok := false
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if quote != 0 {
+			if ch == quote {
+				quote = 0
+				continue
+			}
+			if quote == '"' && ch == '\\' && i+1 < len(line) {
+				i++
+				cur.WriteByte(line[i])
+				continue
+			}
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == '#' && !inTok {
+			break
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			inTok = true
+			continue
+		}
+		if ch == ' ' || ch == '\t' || ch == '\r' {
+			if inTok {
+				tokens = append(tokens, cur.String())
+				cur.Reset()
+				inTok = false
+			}
+			continue
+		}
+		cur.WriteByte(ch)
+		inTok = true
+	}
+	if inTok {
+		tokens = append(tokens, cur.String())
+	}
+	return tokens
+}
+
+var shellVarExpandRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
+
+func isValidProxyURL(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseShellProxyURL(scriptText string) string {
+	vars := map[string]string{}
+	exported := map[string]string{}
+	for _, rawLine := range strings.Split(scriptText, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		tokens := splitShellTokens(line)
+		if len(tokens) == 0 {
+			continue
+		}
+		isExport := false
+		if tokens[0] == "export" {
+			isExport = true
+			tokens = tokens[1:]
+		}
+		for _, tok := range tokens {
+			k, v, ok := strings.Cut(tok, "=")
+			if !ok {
+				if isExport && k != "" {
+					if val, exists := vars[k]; exists {
+						exported[k] = val
+					}
+				}
+				continue
+			}
+			if k == "" {
+				continue
+			}
+			expanded := shellVarExpandRe.ReplaceAllStringFunc(v, func(m string) string {
+				sub := shellVarExpandRe.FindStringSubmatch(m)
+				if len(sub) < 3 {
+					return ""
+				}
+				name := firstNonEmpty(sub[1], sub[2])
+				return vars[name]
+			})
+			vars[k] = expanded
+			if isExport {
+				exported[k] = expanded
+			}
+		}
+	}
+	for _, key := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
+		if val := strings.TrimSpace(exported[key]); isValidProxyURL(val) {
+			return val
+		}
+	}
+	return ""
+}
+
+func cliDownloadProxyFunc(launcherProxy string) func(*http.Request) (*url.URL, error) {
+	var parsedLauncher *url.URL
+	if isValidProxyURL(launcherProxy) {
+		if u, err := url.Parse(strings.TrimSpace(launcherProxy)); err == nil {
+			parsedLauncher = u
+		}
+	}
+	return func(req *http.Request) (*url.URL, error) {
+		if req == nil || req.URL == nil || isLoopbackHost(req.URL.Host) {
+			return nil, nil
+		}
+		if p, err := http.ProxyFromEnvironment(req); p != nil || err != nil {
+			return p, err
+		}
+		if parsedLauncher != nil {
+			return parsedLauncher, nil
+		}
+		return updateProxyFunc(req)
+	}
+}
+
+func (m *cliUpdateManager) inspectStandaloneCodexBinary(targetBin string, info *CLILocalVersion) {
+	info.TargetPath = targetBin
+	triple, found := readCodexPackageTarget(targetBin)
+	if !found || triple == "" {
+		triple = inferCodexTargetTriple(m.hostOS(), m.hostArch())
+	}
+	info.TargetTriple = triple
+	info.InstallType = "standalone_binary"
+	info.RecommendedCmd = standaloneCodexManualCmd(targetBin, triple, m.hostOS())
+	if _, supported := codexNpmPlatformPackages[triple]; !supported {
+		info.CanAutoUpgrade = false
+		if triple == "" {
+			info.UpgradeReason = fmt.Sprintf("无法识别独立 codex 二进制（%s）的目标架构，已降级为手动升级", targetBin)
+		} else {
+			info.UpgradeReason = fmt.Sprintf("暂不支持自动升级目标架构 %s（%s），请使用推荐命令手动替换", triple, targetBin)
+		}
+		return
+	}
+	targetDir := filepath.Dir(targetBin)
+	if !m.dirWritable(targetDir) {
+		info.CanAutoUpgrade = false
+		info.UpgradeReason = fmt.Sprintf("独立 codex 目标目录不可写（%s），请使用推荐命令手动替换 %s", targetDir, targetBin)
+		return
+	}
+	info.CanAutoUpgrade = true
+	info.UpgradeReason = ""
+}
+
 func (m *cliUpdateManager) inspectCLIInstall(ctx context.Context, kind, binPath string, info *CLILocalVersion) {
 	goos := m.hostOS()
 	info.BinPath = binPath
@@ -681,6 +1021,24 @@ func (m *cliUpdateManager) inspectCLIInstall(ctx context.Context, kind, binPath 
 
 	pkg := cliNpmPackages[kind]
 	if shellWrap {
+		if kind == "codex" && wrapperTarget != "" {
+			resolvedTarget := wrapperTarget
+			if r, err := filepath.EvalSymlinks(resolvedTarget); err == nil && r != "" {
+				resolvedTarget = r
+			}
+			info.TargetPath = resolvedTarget
+			if isHomebrewPath(resolvedTarget) || isHomebrewPath(binPath) {
+				info.InstallType = "homebrew"
+				info.CanAutoUpgrade = false
+				info.UpgradeReason = "由 Homebrew 托管，请手动执行推荐命令升级"
+				info.RecommendedCmd = "brew upgrade codex"
+				return
+			}
+			if _, _, inNM := extractNodeModulesRoot(resolvedTarget, pkg); !inNM && isNativeBinaryFile(resolvedTarget) {
+				m.inspectStandaloneCodexBinary(resolvedTarget, info)
+				return
+			}
+		}
 		info.InstallType = "launcher_wrapper"
 		info.CanAutoUpgrade = false
 		detectedPrefix := ""
@@ -747,6 +1105,11 @@ func (m *cliUpdateManager) inspectCLIInstall(ctx context.Context, kind, binPath 
 			return
 		}
 		info.CanAutoUpgrade = true
+		return
+	}
+
+	if kind == "codex" && isNativeBinaryFile(evalPath) {
+		m.inspectStandaloneCodexBinary(evalPath, info)
 		return
 	}
 
@@ -819,7 +1182,7 @@ func (m *cliUpdateManager) probeLocalCLIVersions(ctx context.Context, home strin
 	}
 	wg.Wait()
 	return CLILocalVersionsResp{
-		OS:       m.hostOS() + "/" + runtime.GOARCH,
+		OS:       m.hostOS() + "/" + m.hostArch(),
 		ProbedAt: m.now().UnixMilli(),
 		Items:    items,
 	}
@@ -851,12 +1214,401 @@ func agyUpgradeEnv() []string {
 	return out
 }
 
+func (m *cliUpdateManager) verifyStagedBinary(ctx context.Context, binPath string) (string, error) {
+	if m != nil && m.verifyBinFn != nil {
+		return m.verifyBinFn(ctx, binPath)
+	}
+	vctx, cancel := context.WithTimeout(ctx, cliVerifyBinTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(vctx, binPath, "--version")
+	hideCmd(cmd)
+	cmd.WaitDelay = time.Second
+	cmd.Stdin = nil
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+func parseNpmDistChecksum(integrity, shasum string) (alg string, h hash.Hash, expected []byte, err error) {
+	bestRank := 0
+	for _, tok := range strings.Fields(integrity) {
+		name, b64, ok := strings.Cut(tok, "-")
+		if !ok {
+			continue
+		}
+		name = strings.ToLower(strings.TrimSpace(name))
+		rank := 0
+		var mk func() hash.Hash
+		switch name {
+		case "sha512":
+			rank, mk = 3, sha512.New
+		case "sha384":
+			rank, mk = 2, sha512.New384
+		case "sha256":
+			rank, mk = 1, sha256.New
+		default:
+			continue
+		}
+		decoded, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
+		if decErr != nil || len(decoded) == 0 {
+			continue
+		}
+		if rank > bestRank {
+			tmp := mk()
+			if len(decoded) != tmp.Size() {
+				continue
+			}
+			bestRank = rank
+			alg = name
+			h = tmp
+			expected = decoded
+		}
+	}
+	if h != nil {
+		return alg, h, expected, nil
+	}
+	sumHex := strings.ToLower(strings.TrimSpace(shasum))
+	if len(sumHex) == sha1.Size*2 {
+		decoded, decErr := hex.DecodeString(sumHex)
+		if decErr == nil && len(decoded) == sha1.Size {
+			return "sha1", sha1.New(), decoded, nil
+		}
+	}
+	return "", nil, nil, errors.New("npm 元数据缺少有效的完整性校验摘要（integrity/shasum）")
+}
+
+func codexRegistryBaseURL(endpoint string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(endpoint))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "", fmt.Errorf("invalid codex registry URL %q", endpoint)
+	}
+	p := strings.TrimSuffix(u.Path, "/@openai/codex/latest")
+	if p == u.Path {
+		p = ""
+	}
+	return u.Scheme + "://" + u.Host + strings.TrimRight(p, "/"), nil
+}
+
+func resolveCodexPlatformMetaURL(registryBase, platformPkg, spec, expectedVer string) string {
+	spec = strings.TrimSpace(spec)
+	if strings.HasPrefix(spec, "npm:") {
+		alias := strings.TrimPrefix(spec, "npm:")
+		if idx := strings.LastIndexByte(alias, '@'); idx > 0 {
+			aliasPkg := alias[:idx]
+			aliasVer := strings.TrimSpace(alias[idx+1:])
+			if aliasPkg != "" && aliasVer != "" {
+				return registryBase + "/" + aliasPkg + "/" + aliasVer
+			}
+		}
+	}
+	if spec != "" {
+		cleanVer := strings.TrimLeft(spec, "^~=")
+		if extractCLIVersion(cleanVer) != "" {
+			return registryBase + "/" + platformPkg + "/" + cleanVer
+		}
+	}
+	return registryBase + "/" + platformPkg + "/" + expectedVer
+}
+
+func matchCodexTarEntry(name, triple string) bool {
+	cleaned := path.Clean(strings.TrimPrefix(strings.ReplaceAll(name, `\`, "/"), "./"))
+	if cleaned == "" || cleaned == "." || strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, "../") || strings.Contains(cleaned, "/../") {
+		return false
+	}
+	isWin := strings.Contains(triple, "windows")
+	binName := "codex"
+	entryTripleName := "codex-" + triple
+	if isWin {
+		binName = "codex.exe"
+		entryTripleName += ".exe"
+	}
+	if cleaned == "package/vendor/"+triple+"/bin/"+binName ||
+		strings.HasSuffix(cleaned, "/vendor/"+triple+"/bin/"+binName) ||
+		cleaned == triple+"/bin/"+binName ||
+		cleaned == entryTripleName ||
+		cleaned == "bin/"+binName ||
+		cleaned == binName {
+		return true
+	}
+	return false
+}
+
+func (m *cliUpdateManager) downloadClient(launcherProxy string) *http.Client {
+	if m != nil && m.httpClient != nil {
+		return m.httpClient
+	}
+	return &http.Client{
+		Timeout: 0,
+		Transport: &http.Transport{
+			Proxy:                  cliDownloadProxyFunc(launcherProxy),
+			ForceAttemptHTTP2:      true,
+			MaxResponseHeaderBytes: 64 << 10,
+			IdleConnTimeout:        60 * time.Second,
+			TLSHandshakeTimeout:    10 * time.Second,
+		},
+	}
+}
+
+func (m *cliUpdateManager) fetchJSON(ctx context.Context, client *http.Client, endpoint string, maxBytes int64, dst any) error {
+	rctx, cancel := context.WithTimeout(ctx, cliUpstreamTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(rctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "Collie/"+version)
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d from %s", resp.StatusCode, endpoint)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(body, dst)
+}
+
+func (m *cliUpdateManager) upgradeStandaloneCodexBinary(ctx context.Context, info CLILocalVersion) (string, error) {
+	targetBin := strings.TrimSpace(info.TargetPath)
+	if targetBin == "" {
+		return "", errors.New("缺少独立 codex 目标二进制路径")
+	}
+	st, err := os.Stat(targetBin)
+	if err != nil || !st.Mode().IsRegular() {
+		return "", fmt.Errorf("目标二进制不存在或不是普通文件：%s", targetBin)
+	}
+	targetDir := filepath.Dir(targetBin)
+	if !m.dirWritable(targetDir) {
+		return "", fmt.Errorf("目标目录不可写：%s", targetDir)
+	}
+
+	triple := strings.TrimSpace(info.TargetTriple)
+	if triple == "" {
+		if t, found := readCodexPackageTarget(targetBin); found {
+			triple = t
+		} else {
+			triple = inferCodexTargetTriple(m.hostOS(), m.hostArch())
+		}
+	}
+	platformPkg, supported := codexNpmPlatformPackages[triple]
+	if !supported {
+		return "", fmt.Errorf("暂不支持自动升级目标架构 %s", firstNonEmpty(triple, "unknown"))
+	}
+
+	launcherProxy := ""
+	if info.BinPath != "" && !sameFilePathResolved(info.BinPath, targetBin) {
+		if scriptText, ok := readScriptText(info.BinPath); ok {
+			launcherProxy = parseShellProxyURL(scriptText)
+		}
+	}
+	client := m.downloadClient(launcherProxy)
+
+	codexLatestURL := m.registryURL("codex")
+	baseURL, err := codexRegistryBaseURL(codexLatestURL)
+	if err != nil {
+		return "", err
+	}
+	var rootMeta struct {
+		Version              string            `json:"version"`
+		OptionalDependencies map[string]string `json:"optionalDependencies"`
+	}
+	if err := m.fetchJSON(ctx, client, codexLatestURL, cliMaxRegistryBytes, &rootMeta); err != nil {
+		return "", fmt.Errorf("读取 @openai/codex 元数据失败：%w", err)
+	}
+	expectedVer := extractCLIVersion(rootMeta.Version)
+	if expectedVer == "" {
+		return "", fmt.Errorf("无效的上游版本号：%q", rootMeta.Version)
+	}
+
+	platMetaURL := resolveCodexPlatformMetaURL(baseURL, platformPkg, rootMeta.OptionalDependencies[platformPkg], expectedVer)
+	var platMeta struct {
+		Version string `json:"version"`
+		Dist    struct {
+			Tarball   string `json:"tarball"`
+			Integrity string `json:"integrity"`
+			Shasum    string `json:"shasum"`
+		} `json:"dist"`
+	}
+	if err := m.fetchJSON(ctx, client, platMetaURL, cliMaxRegistryBytes, &platMeta); err != nil {
+		return "", fmt.Errorf("读取平台包 %s 元数据失败：%w", platformPkg, err)
+	}
+	tarballURL := strings.TrimSpace(platMeta.Dist.Tarball)
+	if err := validateDownloadURL(tarballURL, false); err != nil {
+		return "", fmt.Errorf("平台包下载地址无效：%w", err)
+	}
+	alg, hasher, expectedHash, err := parseNpmDistChecksum(platMeta.Dist.Integrity, platMeta.Dist.Shasum)
+	if err != nil {
+		return "", err
+	}
+
+	// Stream tarball directly to disk inside targetDir while hashing (avoid full-archive RAM buffering).
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tarballURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "Collie/"+version)
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("下载 codex 压缩包失败：%w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("下载 codex 压缩包返回 HTTP %d", resp.StatusCode)
+	}
+	if resp.ContentLength > cliMaxTarballBytes {
+		return "", fmt.Errorf("codex 压缩包体积超出上限（%d bytes）", resp.ContentLength)
+	}
+
+	tgzFile, err := os.CreateTemp(targetDir, ".codex-pkg-*.tgz")
+	if err != nil {
+		return "", fmt.Errorf("创建临时下载文件失败：%w", err)
+	}
+	tgzPath := tgzFile.Name()
+	tgzRemoved := false
+	removeTgz := func() {
+		if !tgzRemoved {
+			tgzRemoved = true
+			_ = os.Remove(tgzPath)
+		}
+	}
+	defer removeTgz()
+
+	written, err := io.Copy(io.MultiWriter(tgzFile, hasher), io.LimitReader(resp.Body, cliMaxTarballBytes+1))
+	closeErr := tgzFile.Close()
+	if err != nil {
+		return "", fmt.Errorf("写入 codex 压缩包失败：%w", err)
+	}
+	if closeErr != nil {
+		return "", fmt.Errorf("关闭临时压缩包失败：%w", closeErr)
+	}
+	if written > cliMaxTarballBytes {
+		return "", errors.New("codex 压缩包体积超出上限")
+	}
+	if resp.ContentLength > 0 && written != resp.ContentLength {
+		return "", fmt.Errorf("codex 压缩包下载不完整（%d/%d bytes）", written, resp.ContentLength)
+	}
+	if subtle.ConstantTimeCompare(hasher.Sum(nil), expectedHash) != 1 {
+		return "", fmt.Errorf("codex 压缩包 %s 校验失败，已中止替换", alg)
+	}
+
+	// Extract only the matching codex regular binary into a same-dir temp file.
+	rf, err := os.Open(tgzPath)
+	if err != nil {
+		return "", err
+	}
+	gz, err := gzip.NewReader(rf)
+	if err != nil {
+		_ = rf.Close()
+		return "", fmt.Errorf("解压 codex gzip 失败：%w", err)
+	}
+	tr := tar.NewReader(gz)
+
+	tmpPattern := ".codex-upgrade-*"
+	if strings.Contains(triple, "windows") {
+		tmpPattern = ".codex-upgrade-*.exe"
+	}
+	var (
+		tmpBinPath string
+		foundBin   bool
+		swapped    bool
+	)
+	defer func() {
+		if !swapped && tmpBinPath != "" {
+			_ = os.Remove(tmpBinPath)
+		}
+	}()
+
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			_ = gz.Close()
+			_ = rf.Close()
+			return "", fmt.Errorf("解析 codex tar 失败：%w", err)
+		}
+		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+			continue
+		}
+		if !matchCodexTarEntry(hdr.Name, triple) {
+			continue
+		}
+		tmpBin, err := os.CreateTemp(targetDir, tmpPattern)
+		if err != nil {
+			_ = gz.Close()
+			_ = rf.Close()
+			return "", fmt.Errorf("创建临时二进制失败：%w", err)
+		}
+		tmpBinPath = tmpBin.Name()
+		n, copyErr := io.Copy(tmpBin, io.LimitReader(tr, cliMaxBinaryBytes+1))
+		chmodErr := tmpBin.Chmod(0o755)
+		syncErr := tmpBin.Sync()
+		closeErr := tmpBin.Close()
+		if copyErr != nil || chmodErr != nil || syncErr != nil || closeErr != nil {
+			_ = gz.Close()
+			_ = rf.Close()
+			if copyErr != nil {
+				return "", fmt.Errorf("解压 codex 二进制失败：%w", copyErr)
+			}
+			if chmodErr != nil {
+				return "", fmt.Errorf("设置临时二进制权限失败：%w", chmodErr)
+			}
+			if syncErr != nil {
+				return "", fmt.Errorf("刷盘临时二进制失败：%w", syncErr)
+			}
+			return "", fmt.Errorf("关闭临时二进制失败：%w", closeErr)
+		}
+		if n == 0 || n > cliMaxBinaryBytes {
+			_ = gz.Close()
+			_ = rf.Close()
+			return "", fmt.Errorf("解压的 codex 二进制大小异常（%d bytes）", n)
+		}
+		foundBin = true
+		break
+	}
+	_ = gz.Close()
+	_ = rf.Close()
+	removeTgz()
+
+	if !foundBin {
+		return "", fmt.Errorf("压缩包中未找到目标 %s 的 codex 二进制", triple)
+	}
+
+	// Smoke-test the extracted binary before atomically replacing targetBin.
+	verOut, err := m.verifyStagedBinary(ctx, tmpBinPath)
+	if err != nil {
+		return "", fmt.Errorf("新二进制试跑 --version 失败，已保留原版本：%w（%s）", err, truncateCLIOutput(verOut, 180))
+	}
+	gotVer := extractCLIVersion(verOut)
+	if gotVer == "" {
+		return "", fmt.Errorf("新二进制 --version 未返回有效版本号，已保留原版本：%s", truncateCLIOutput(verOut, 180))
+	}
+	if cmp, ok := compareCLISemver(gotVer, expectedVer); !ok || cmp != 0 {
+		return "", fmt.Errorf("新二进制版本 %s 与预期 %s 不一致，已保留原版本", gotVer, expectedVer)
+	}
+
+	if err := os.Rename(tmpBinPath, targetBin); err != nil {
+		return "", fmt.Errorf("原子替换 %s 失败：%w", targetBin, err)
+	}
+	swapped = true
+	return fmt.Sprintf("verified %s (%s) via %s -> atomically replaced %s with %s", platformPkg, triple, alg, targetBin, gotVer), nil
+}
+
 func (m *cliUpdateManager) runLocalUpgradeCmd(ctx context.Context, kind string, info CLILocalVersion, home string) (string, error) {
 	if m != nil && m.runUpgradeFn != nil {
 		return m.runUpgradeFn(ctx, kind, info)
 	}
 	uctx, cancel := context.WithTimeout(ctx, cliUpgradeTimeout)
 	defer cancel()
+	if kind == "codex" && info.InstallType == "standalone_binary" {
+		out, err := m.upgradeStandaloneCodexBinary(uctx, info)
+		return truncateCLIOutput(out, cliMaxUpgradeOutput), err
+	}
 	var cmd *exec.Cmd
 	switch kind {
 	case "agy":
@@ -1377,7 +2129,7 @@ func (m *cliUpdateManager) snapshot(triggerAsync bool) CLIUpdatesSnapshot {
 			Items:  map[string]CLIItemView{},
 		}
 		if fm.Local && ms.OS == "" {
-			ms.OS = m.hostOS() + "/" + runtime.GOARCH
+			ms.OS = m.hostOS() + "/" + m.hostArch()
 		}
 		if !ms.Online {
 			ms.Status = "offline"
@@ -1618,6 +2370,238 @@ func (s *Server) handleCLIUpdateApply(w http.ResponseWriter, r *http.Request) {
 		"changed": res.Changed,
 		"output":  res.Output,
 		"status":  u.snapshot(false),
+	})
+}
+
+type cliApplyAllCandidate struct {
+	Machine     string `json:"machine"`
+	MachineName string `json:"machine_name"`
+	Kind        string `json:"kind"`
+	From        string `json:"from,omitempty"`
+	Latest      string `json:"latest,omitempty"`
+	IsRouter    bool   `json:"is_router,omitempty"`
+}
+
+type CLIApplyAllItemResult struct {
+	Machine        string `json:"machine"`
+	MachineName    string `json:"machine_name"`
+	Kind           string `json:"kind"`
+	Status         string `json:"status"` // upgraded | skipped_busy | skipped_manual | failed
+	From           string `json:"from,omitempty"`
+	To             string `json:"to,omitempty"`
+	Changed        bool   `json:"changed,omitempty"`
+	IsRouter       bool   `json:"is_router,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+	Error          string `json:"error,omitempty"`
+	RecommendedCmd string `json:"recommended_cmd,omitempty"`
+}
+
+func (s *Server) handleCLIUpdateApplyAll(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Machine       *string `json:"machine"`
+		ConfirmRouter bool    `json:"confirm_router"`
+	}
+	if r.Body != nil {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 4096))
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if err := json.Unmarshal(raw, &req); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "无效的批量升级请求"})
+				return
+			}
+		}
+	}
+
+	hasFilter := false
+	filterMachine := ""
+	if req.Machine != nil {
+		rawMachine := strings.TrimSpace(*req.Machine)
+		if rawMachine != "" && !strings.EqualFold(rawMachine, "all") {
+			hasFilter = true
+			filterMachine = normalizeRoutedMachine(rawMachine)
+			if filterMachine != "" {
+				if s.fleet == nil {
+					writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "节点列表不可用"})
+					return
+				}
+				if _, err := s.fleet.machine(filterMachine); err != nil {
+					writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "这台电脑现在不在线（" + filterMachine + "）"})
+					return
+				}
+			}
+		}
+	}
+
+	u := s.cliUpdateMgr()
+	snap := u.snapshot(false)
+	if snap.CheckedAt == 0 {
+		u.refreshAllSync(r.Context())
+		snap = u.snapshot(false)
+	}
+
+	candidates := []cliApplyAllCandidate{}
+	routerItems := []cliApplyAllCandidate{}
+	for _, m := range snap.Machines {
+		if !m.Online || m.Status != "ok" {
+			continue
+		}
+		mid := normalizeRoutedMachine(m.ID)
+		if hasFilter && mid != filterMachine {
+			continue
+		}
+		for _, k := range cliUpdateKinds {
+			iv, ok := m.Items[k]
+			if !ok || !iv.Installed || !iv.HasUpdate || !iv.CanAutoUpgrade {
+				continue
+			}
+			isRouter := iv.IsRouter || (s.sup != nil && s.sup.isActiveRouterEngine(mid, k))
+			cand := cliApplyAllCandidate{
+				Machine:     mid,
+				MachineName: m.Name,
+				Kind:        k,
+				From:        iv.Version,
+				Latest:      iv.Latest,
+				IsRouter:    isRouter,
+			}
+			candidates = append(candidates, cand)
+			if isRouter {
+				routerItems = append(routerItems, cand)
+			}
+		}
+	}
+
+	upgraded := []CLIApplyAllItemResult{}
+	skipped := []CLIApplyAllItemResult{}
+	failed := []CLIApplyAllItemResult{}
+	results := []CLIApplyAllItemResult{}
+
+	if len(candidates) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"total":    0,
+			"upgraded": upgraded,
+			"skipped":  skipped,
+			"failed":   failed,
+			"results":  results,
+			"counts":   map[string]int{"upgraded": 0, "skipped": 0, "failed": 0},
+			"status":   snap,
+		})
+		return
+	}
+
+	if len(routerItems) > 0 && !req.ConfirmRouter {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":                "待升级项包含当前 Collie 主脑引擎，升级可能会短暂中断主脑会话，请二次确认后再继续",
+			"needs_confirm_router": true,
+			"router_items":         routerItems,
+			"candidates":           candidates,
+		})
+		return
+	}
+
+	runOne := func(c cliApplyAllCandidate) CLIApplyAllItemResult {
+		item := CLIApplyAllItemResult{
+			Machine:     c.Machine,
+			MachineName: c.MachineName,
+			Kind:        c.Kind,
+			From:        c.From,
+			IsRouter:    c.IsRouter,
+		}
+		if c.Machine != "" {
+			if s.fleet == nil {
+				item.Status = "failed"
+				item.Error = "节点列表不可用"
+				return item
+			}
+			if _, err := s.fleet.machine(c.Machine); err != nil {
+				item.Status = "failed"
+				item.Error = "这台电脑现在不在线（" + c.Machine + "）"
+				return item
+			}
+		}
+		if s.sup != nil {
+			if idle, reason := s.sup.isMachineEngineIdleForCLIUpgrade(c.Machine, c.Kind); !idle {
+				item.Status = "skipped_busy"
+				item.Reason = reason
+				return item
+			}
+		} else if c.Machine == "" && s.engines != nil && s.engines.ActiveWorkCountForKind(c.Kind) > 0 {
+			item.Status = "skipped_busy"
+			item.Reason = fmt.Sprintf("本机存在活跃的 %s 引擎会话", firstNonEmpty(agentNames[c.Kind], c.Kind))
+			return item
+		}
+		if !u.tryAcquireApply(c.Machine, c.Kind) {
+			item.Status = "skipped_busy"
+			item.Reason = "该引擎升级已在进行中"
+			return item
+		}
+		defer u.releaseApply(c.Machine, c.Kind)
+
+		var (
+			code int
+			res  cliLocalUpgradeResult
+		)
+		if c.Machine == "" {
+			code, res = s.executeLocalCLIUpgrade(r.Context(), c.Kind)
+		} else {
+			code, res = s.forwardNodeCLIUpgrade(r.Context(), c.Machine, c.Kind)
+		}
+		if res.From != "" {
+			item.From = res.From
+		}
+		if res.Busy || code == http.StatusConflict {
+			item.Status = "skipped_busy"
+			item.Reason = firstNonEmpty(res.Error, "当前存在活跃任务，已跳过")
+			return item
+		}
+		if res.ManualOnly {
+			item.Status = "skipped_manual"
+			item.Reason = firstNonEmpty(res.Error, "当前安装方式需手动升级")
+			item.RecommendedCmd = res.RecommendedCmd
+			return item
+		}
+		if code != http.StatusOK || !res.OK {
+			item.Status = "failed"
+			item.Error = firstNonEmpty(res.Error, "CLI 升级失败")
+			return item
+		}
+		if res.Item.Kind != "" {
+			u.updateCachedMachineItem(c.Machine, res.Item)
+		} else {
+			u.refreshMachine(r.Context(), c.Machine)
+		}
+		s.invalidateMachineModels(c.Machine, c.Kind)
+		item.Status = "upgraded"
+		item.To = res.To
+		item.Changed = res.Changed
+		return item
+	}
+
+	for _, c := range candidates {
+		item := runOne(c)
+		results = append(results, item)
+		switch item.Status {
+		case "upgraded":
+			upgraded = append(upgraded, item)
+		case "skipped_busy", "skipped_manual":
+			skipped = append(skipped, item)
+		default:
+			failed = append(failed, item)
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"total":    len(results),
+		"upgraded": upgraded,
+		"skipped":  skipped,
+		"failed":   failed,
+		"results":  results,
+		"counts": map[string]int{
+			"upgraded": len(upgraded),
+			"skipped":  len(skipped),
+			"failed":   len(failed),
+		},
+		"status": u.snapshot(false),
 	})
 }
 

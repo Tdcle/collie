@@ -80,6 +80,15 @@
 }
 .cli-act-btn:disabled { opacity: .55; cursor: default; }
 .card-h-acts { display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.card-h.dev-list-h { flex-wrap: wrap; row-gap: 8px; }
+.card-h.dev-list-h .card-h-main { flex: 1 1 auto; white-space: nowrap; }
+.card-h.dev-list-h .card-h-acts { gap: 8px; justify-content: flex-end; }
+.card-h.dev-list-h .btn { white-space: nowrap; }
+@media (max-width: 520px) {
+  .card-h.dev-list-h .card-h-main { flex: 1 1 100%; }
+  .card-h.dev-list-h .card-h-acts { width: 100%; justify-content: flex-start; gap: 6px; }
+  .card-h.dev-list-h .card-h-sub { margin-right: auto; }
+}
 @media (max-width: 760px) {
   .pair-grid { grid-template-columns: 1fr; }
   .thread { padding: 20px 16px 18px; }

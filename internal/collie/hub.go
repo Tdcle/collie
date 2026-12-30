@@ -681,6 +681,7 @@ func (s *Server) hubRoutes(mux *http.ServeMux) {
 	api("GET /api/cli/updates", s.handleCLIUpdates)
 	api("POST /api/cli/updates/check", s.handleCLIUpdatesCheck)
 	api("POST /api/cli/updates/apply", s.handleCLIUpdateApply)
+	api("POST /api/cli/updates/apply-all", s.handleCLIUpdateApplyAll)
 	api("GET /api/client/android/latest", s.androidLatest)
 	api("GET /api/client/android/apk", s.androidDownload)
 	api("POST /api/client/android/publish", s.androidPublish)

@@ -1,13 +1,18 @@
 package collie
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha512"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -93,9 +98,11 @@ func TestCLIUpdateInstallClassification(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 
-	// 1. Custom POSIX shell launcher wrapping standalone codex ELF binary (mirrors Hub /opt/collie-agent-runtime/launch/codex).
-	codexBin := filepath.Join(tmp, "opt", "bin", "codex")
-	codexLaunch := filepath.Join(tmp, "opt", "launch", "codex")
+	// 1. Custom POSIX shell launcher wrapping standalone codex ELF binary + codex-package.json
+	// (mirrors Hub /opt/collie-agent-runtime/launch/codex).
+	codexRoot := filepath.Join(tmp, "opt")
+	codexBin := filepath.Join(codexRoot, "bin", "codex")
+	codexLaunch := filepath.Join(codexRoot, "launch", "codex")
 	if err := os.MkdirAll(filepath.Dir(codexBin), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -105,20 +112,108 @@ func TestCLIUpdateInstallClassification(t *testing.T) {
 	if err := os.WriteFile(codexBin, []byte{0x7f, 'E', 'L', 'F', 0, 0, 0, 0}, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	wrapper := "#!/bin/sh\nexport HTTPS_PROXY=http://127.0.0.1:18793\nexec " + codexBin + " \"$@\"\n"
+	pkgMeta := `{"layoutVersion":1,"version":"0.172.0","target":"x86_64-unknown-linux-musl","variant":"codex","entrypoint":"bin/codex"}`
+	if err := os.WriteFile(filepath.Join(codexRoot, "codex-package.json"), []byte(pkgMeta), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wrapper := "#!/bin/sh\nproxy=http://127.0.0.1:18793\nexport HTTPS_PROXY=\"$proxy\" HTTP_PROXY=\"$proxy\"\nexec " + codexBin + " \"$@\"\n"
 	if err := os.WriteFile(codexLaunch, []byte(wrapper), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	mgr := newCLIUpdateManager(nil)
+	mgr.goos = "linux"
+	mgr.goarch = "amd64"
 	mgr.npmPrefixFn = func(context.Context) (string, bool) { return filepath.Join(tmp, "usr-local"), true }
 	mgr.writableDirFn = func(string) bool { return true }
 	info := CLILocalVersion{Kind: "codex", Installed: true}
 	mgr.inspectCLIInstall(ctx, "codex", codexLaunch, &info)
-	if info.InstallType != "launcher_wrapper" || info.CanAutoUpgrade {
-		t.Fatalf("expected launcher_wrapper with CanAutoUpgrade=false, got %+v", info)
+	if info.InstallType != "standalone_binary" || !info.CanAutoUpgrade {
+		t.Fatalf("expected standalone_binary with CanAutoUpgrade=true, got %+v", info)
 	}
-	if info.TargetPath != codexBin || !strings.Contains(info.UpgradeReason, codexBin) || info.RecommendedCmd != "npm i -g @openai/codex@latest" {
-		t.Fatalf("unexpected wrapper metadata: %+v", info)
+	if info.TargetPath != codexBin || info.TargetTriple != "x86_64-unknown-linux-musl" || strings.Contains(info.RecommendedCmd, "npm i -g") {
+		t.Fatalf("unexpected standalone codex metadata: %+v", info)
+	}
+
+	// 1b. Launcher wrapping standalone codex ELF WITHOUT codex-package.json -> infers target from OS/Arch.
+	codexNoMetaBin := filepath.Join(tmp, "opt-nometa", "bin", "codex")
+	codexNoMetaLaunch := filepath.Join(tmp, "opt-nometa", "launch", "codex")
+	if err := os.MkdirAll(filepath.Dir(codexNoMetaBin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(codexNoMetaLaunch), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(codexNoMetaBin, []byte{0x7f, 'E', 'L', 'F', 0, 0, 0, 0}, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(codexNoMetaLaunch, []byte("#!/bin/sh\nexec "+codexNoMetaBin+" \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	noMetaInfo := CLILocalVersion{Kind: "codex", Installed: true}
+	mgr.inspectCLIInstall(ctx, "codex", codexNoMetaLaunch, &noMetaInfo)
+	if noMetaInfo.InstallType != "standalone_binary" || !noMetaInfo.CanAutoUpgrade || noMetaInfo.TargetTriple != "x86_64-unknown-linux-musl" {
+		t.Fatalf("expected inferred standalone_binary codex, got %+v", noMetaInfo)
+	}
+
+	// 1c. Unwritable standalone codex target dir -> CanAutoUpgrade=false with accurate replacement command (not npm i -g).
+	mgr.writableDirFn = func(string) bool { return false }
+	roStandalone := CLILocalVersion{Kind: "codex", Installed: true}
+	mgr.inspectCLIInstall(ctx, "codex", codexLaunch, &roStandalone)
+	if roStandalone.InstallType != "standalone_binary" || roStandalone.CanAutoUpgrade {
+		t.Fatalf("expected unwritable standalone codex to disable auto-upgrade, got %+v", roStandalone)
+	}
+	if !strings.Contains(roStandalone.UpgradeReason, "不可写") || !strings.Contains(roStandalone.RecommendedCmd, codexBin) || strings.Contains(roStandalone.RecommendedCmd, "npm i -g") {
+		t.Fatalf("unexpected unwritable standalone codex hint: %+v", roStandalone)
+	}
+	mgr.writableDirFn = func(string) bool { return true }
+
+	// 1d. Unsupported target triple in codex-package.json -> CanAutoUpgrade=false without misleading npm i -g.
+	codexOddRoot := filepath.Join(tmp, "opt-odd")
+	codexOddBin := filepath.Join(codexOddRoot, "bin", "codex")
+	if err := os.MkdirAll(filepath.Dir(codexOddBin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(codexOddBin, []byte{0x7f, 'E', 'L', 'F', 0, 0, 0, 0}, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(codexOddRoot, "codex-package.json"), []byte(`{"target":"riscv64-unknown-linux-musl","entrypoint":"bin/codex"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oddInfo := CLILocalVersion{Kind: "codex", Installed: true}
+	mgr.inspectCLIInstall(ctx, "codex", codexOddBin, &oddInfo)
+	if oddInfo.InstallType != "standalone_binary" || oddInfo.CanAutoUpgrade || strings.Contains(oddInfo.RecommendedCmd, "npm i -g") {
+		t.Fatalf("expected unsupported arch standalone codex to degrade cleanly, got %+v", oddInfo)
+	}
+
+	// 1e. Unresolved dynamic wrapper & wrapper pointing to script -> launcher_wrapper, CanAutoUpgrade=false.
+	dynLaunch := filepath.Join(tmp, "opt", "launch", "codex-dyn")
+	if err := os.WriteFile(dynLaunch, []byte("#!/bin/sh\nexec \"$CODEX_BIN\" \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dynInfo := CLILocalVersion{Kind: "codex", Installed: true}
+	mgr.inspectCLIInstall(ctx, "codex", dynLaunch, &dynInfo)
+	if dynInfo.InstallType != "launcher_wrapper" || dynInfo.CanAutoUpgrade {
+		t.Fatalf("expected unresolved dynamic codex wrapper to stay launcher_wrapper, got %+v", dynInfo)
+	}
+	scriptTarget := filepath.Join(tmp, "opt", "bin", "codex-script.js")
+	scriptLaunch := filepath.Join(tmp, "opt", "launch", "codex-script")
+	if err := os.WriteFile(scriptTarget, []byte("#!/usr/bin/env node\nconsole.log('hi')\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(scriptLaunch, []byte("#!/bin/sh\nexec "+scriptTarget+" \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	scriptInfo := CLILocalVersion{Kind: "codex", Installed: true}
+	mgr.inspectCLIInstall(ctx, "codex", scriptLaunch, &scriptInfo)
+	if scriptInfo.InstallType != "launcher_wrapper" || scriptInfo.CanAutoUpgrade {
+		t.Fatalf("expected wrapper pointing to script to stay launcher_wrapper, got %+v", scriptInfo)
+	}
+
+	// 1f. Direct standalone codex ELF (no launcher) in writable dir -> standalone_binary, CanAutoUpgrade=true.
+	directInfo := CLILocalVersion{Kind: "codex", Installed: true}
+	mgr.inspectCLIInstall(ctx, "codex", codexBin, &directInfo)
+	if directInfo.InstallType != "standalone_binary" || !directInfo.CanAutoUpgrade {
+		t.Fatalf("expected direct standalone codex binary to allow auto-upgrade, got %+v", directInfo)
 	}
 
 	// 2. agy POSIX launcher wrapping writable binary -> agy_self, CanAutoUpgrade=true.
@@ -550,6 +645,468 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func makeTestCodexTarball(t *testing.T, entryName string, content []byte) (tgz []byte, sriSHA512 string) {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	hdr := &tar.Header{
+		Name: entryName,
+		Mode: 0o755,
+		Size: int64(len(content)),
+	}
+	if err := tw.WriteHeader(hdr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(content); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	tgz = buf.Bytes()
+	sum := sha512.Sum512(tgz)
+	sriSHA512 = "sha512-" + base64.StdEncoding.EncodeToString(sum[:])
+	return tgz, sriSHA512
+}
+
+func assertNoCodexTempFiles(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".codex-") {
+			t.Fatalf("leftover temp file in %s: %s", dir, e.Name())
+		}
+	}
+}
+
+func TestCLIUpdateStandaloneCodexUpgradeSuccessAndFailures(t *testing.T) {
+	hubLauncher := "#!/bin/sh\n" +
+		"proxy=http://127.0.0.1:18793\n" +
+		"export HTTPS_PROXY=\"$proxy\" HTTP_PROXY=\"$proxy\" ALL_PROXY=\"$proxy\" https_proxy=\"$proxy\" http_proxy=\"$proxy\" all_proxy=\"$proxy\"\n" +
+		"export NO_PROXY=\"127.0.0.1,localhost,::1${NO_PROXY:+,$NO_PROXY}\" no_proxy=\"127.0.0.1,localhost,::1${no_proxy:+,$no_proxy}\"\n" +
+		"exec /opt/collie-agent-runtime/bin/codex \"$@\"\n"
+	if got := parseShellProxyURL(hubLauncher); got != "http://127.0.0.1:18793" {
+		t.Fatalf("parseShellProxyURL = %q, want http://127.0.0.1:18793", got)
+	}
+
+	setupRuntime := func(t *testing.T) (binDir, codexBin, launchPath, metaPath string, origBin, origLaunch, origMeta []byte) {
+		t.Helper()
+		root := t.TempDir()
+		binDir = filepath.Join(root, "bin")
+		launchDir := filepath.Join(root, "launch")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(launchDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		codexBin = filepath.Join(binDir, "codex")
+		launchPath = filepath.Join(launchDir, "codex")
+		metaPath = filepath.Join(root, "codex-package.json")
+		origBin = []byte{0x7f, 'E', 'L', 'F', 'o', 'l', 'd', 0}
+		origLaunch = []byte("#!/bin/sh\nproxy=http://127.0.0.1:18793\nexport HTTPS_PROXY=\"$proxy\"\nexec " + codexBin + " \"$@\"\n")
+		origMeta = []byte(`{"layoutVersion":1,"version":"0.172.0","target":"x86_64-unknown-linux-musl","entrypoint":"bin/codex"}`)
+		if err := os.WriteFile(codexBin, origBin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(launchPath, origLaunch, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(metaPath, origMeta, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+
+	serveMockRegistry := func(t *testing.T, tgz []byte, sri string) *httptest.Server {
+		t.Helper()
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/@openai/codex/latest":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"version": "0.180.0",
+					"optionalDependencies": map[string]string{
+						"@openai/codex-linux-x64": "npm:@openai/codex@0.180.0-linux-x64",
+					},
+				})
+			case "/@openai/codex/0.180.0-linux-x64":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"version": "0.180.0-linux-x64",
+					"dist": map[string]string{
+						"tarball":   srv.URL + "/@openai/codex/-/codex-0.180.0-linux-x64.tgz",
+						"integrity": sri,
+					},
+				})
+			case "/@openai/codex/-/codex-0.180.0-linux-x64.tgz":
+				w.Header().Set("Content-Type", "application/octet-stream")
+				_, _ = w.Write(tgz)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+
+	t.Run("success_atomic_replace_preserves_launcher_and_meta", func(t *testing.T) {
+		binDir, codexBin, launchPath, metaPath, _, origLaunch, origMeta := setupRuntime(t)
+		newBin := []byte("#!/bin/sh\necho \"codex-cli 0.180.0\"\n")
+		tgz, sri := makeTestCodexTarball(t, "package/vendor/x86_64-unknown-linux-musl/bin/codex", newBin)
+		srv := serveMockRegistry(t, tgz, sri)
+
+		mgr := newCLIUpdateManager(nil)
+		mgr.registryURLs = map[string]string{"codex": srv.URL + "/@openai/codex/latest"}
+		mgr.httpClient = srv.Client()
+		mgr.goos = "linux"
+		mgr.goarch = "amd64"
+		if runtime.GOOS == "windows" {
+			mgr.verifyBinFn = func(context.Context, string) (string, error) { return "codex-cli 0.180.0", nil }
+		}
+		info := CLILocalVersion{
+			Kind:           "codex",
+			Installed:      true,
+			BinPath:        launchPath,
+			TargetPath:     codexBin,
+			TargetTriple:   "x86_64-unknown-linux-musl",
+			InstallType:    "standalone_binary",
+			CanAutoUpgrade: true,
+		}
+		out, err := mgr.upgradeStandaloneCodexBinary(context.Background(), info)
+		if err != nil {
+			t.Fatalf("upgradeStandaloneCodexBinary failed: %v", err)
+		}
+		if !strings.Contains(out, "0.180.0") || !strings.Contains(out, "sha512") {
+			t.Fatalf("unexpected upgrade output: %q", out)
+		}
+		gotBin, err := os.ReadFile(codexBin)
+		if err != nil || !bytes.Equal(gotBin, newBin) {
+			t.Fatalf("codex binary was not replaced cleanly: err=%v len=%d", err, len(gotBin))
+		}
+		gotLaunch, _ := os.ReadFile(launchPath)
+		gotMeta, _ := os.ReadFile(metaPath)
+		if !bytes.Equal(gotLaunch, origLaunch) {
+			t.Fatalf("launcher script was modified")
+		}
+		if !bytes.Equal(gotMeta, origMeta) {
+			t.Fatalf("codex-package.json was modified")
+		}
+		assertNoCodexTempFiles(t, binDir)
+	})
+
+	t.Run("sha512_mismatch_preserves_old_binary", func(t *testing.T) {
+		binDir, codexBin, launchPath, _, origBin, origLaunch, _ := setupRuntime(t)
+		newBin := []byte("#!/bin/sh\necho \"codex-cli 0.180.0\"\n")
+		tgz, _ := makeTestCodexTarball(t, "package/vendor/x86_64-unknown-linux-musl/bin/codex", newBin)
+		badSum := sha512.Sum512([]byte("corrupted"))
+		badSRI := "sha512-" + base64.StdEncoding.EncodeToString(badSum[:])
+		srv := serveMockRegistry(t, tgz, badSRI)
+
+		mgr := newCLIUpdateManager(nil)
+		mgr.registryURLs = map[string]string{"codex": srv.URL + "/@openai/codex/latest"}
+		mgr.httpClient = srv.Client()
+		info := CLILocalVersion{
+			Kind: "codex", Installed: true, BinPath: launchPath, TargetPath: codexBin,
+			TargetTriple: "x86_64-unknown-linux-musl", InstallType: "standalone_binary", CanAutoUpgrade: true,
+		}
+		if _, err := mgr.upgradeStandaloneCodexBinary(context.Background(), info); err == nil || !strings.Contains(err.Error(), "校验失败") {
+			t.Fatalf("expected sha512 mismatch error, got %v", err)
+		}
+		gotBin, _ := os.ReadFile(codexBin)
+		gotLaunch, _ := os.ReadFile(launchPath)
+		if !bytes.Equal(gotBin, origBin) || !bytes.Equal(gotLaunch, origLaunch) {
+			t.Fatalf("old binary or launcher altered on checksum failure")
+		}
+		assertNoCodexTempFiles(t, binDir)
+	})
+
+	t.Run("smoke_version_crash_preserves_old_binary", func(t *testing.T) {
+		binDir, codexBin, launchPath, _, origBin, _, _ := setupRuntime(t)
+		badBin := []byte("#!/bin/sh\necho \"boom\" >&2\nexit 2\n")
+		tgz, sri := makeTestCodexTarball(t, "package/vendor/x86_64-unknown-linux-musl/bin/codex", badBin)
+		srv := serveMockRegistry(t, tgz, sri)
+
+		mgr := newCLIUpdateManager(nil)
+		mgr.registryURLs = map[string]string{"codex": srv.URL + "/@openai/codex/latest"}
+		mgr.httpClient = srv.Client()
+		if runtime.GOOS == "windows" {
+			mgr.verifyBinFn = func(context.Context, string) (string, error) { return "boom", os.ErrInvalid }
+		}
+		info := CLILocalVersion{
+			Kind: "codex", Installed: true, BinPath: launchPath, TargetPath: codexBin,
+			TargetTriple: "x86_64-unknown-linux-musl", InstallType: "standalone_binary", CanAutoUpgrade: true,
+		}
+		if _, err := mgr.upgradeStandaloneCodexBinary(context.Background(), info); err == nil || !strings.Contains(err.Error(), "试跑 --version 失败") {
+			t.Fatalf("expected smoke-run failure, got %v", err)
+		}
+		gotBin, _ := os.ReadFile(codexBin)
+		if !bytes.Equal(gotBin, origBin) {
+			t.Fatalf("old binary altered after smoke-run failure")
+		}
+		assertNoCodexTempFiles(t, binDir)
+	})
+
+	t.Run("smoke_version_mismatch_preserves_old_binary", func(t *testing.T) {
+		binDir, codexBin, launchPath, _, origBin, _, _ := setupRuntime(t)
+		wrongBin := []byte("#!/bin/sh\necho \"codex-cli 0.179.0\"\n")
+		tgz, sri := makeTestCodexTarball(t, "package/vendor/x86_64-unknown-linux-musl/bin/codex", wrongBin)
+		srv := serveMockRegistry(t, tgz, sri)
+
+		mgr := newCLIUpdateManager(nil)
+		mgr.registryURLs = map[string]string{"codex": srv.URL + "/@openai/codex/latest"}
+		mgr.httpClient = srv.Client()
+		if runtime.GOOS == "windows" {
+			mgr.verifyBinFn = func(context.Context, string) (string, error) { return "codex-cli 0.179.0", nil }
+		}
+		info := CLILocalVersion{
+			Kind: "codex", Installed: true, BinPath: launchPath, TargetPath: codexBin,
+			TargetTriple: "x86_64-unknown-linux-musl", InstallType: "standalone_binary", CanAutoUpgrade: true,
+		}
+		if _, err := mgr.upgradeStandaloneCodexBinary(context.Background(), info); err == nil || !strings.Contains(err.Error(), "不一致") {
+			t.Fatalf("expected version mismatch error, got %v", err)
+		}
+		gotBin, _ := os.ReadFile(codexBin)
+		if !bytes.Equal(gotBin, origBin) {
+			t.Fatalf("old binary altered after version mismatch")
+		}
+		assertNoCodexTempFiles(t, binDir)
+	})
+}
+
+func TestCLIUpdateApplyAll(t *testing.T) {
+	s, sp, handler := cliUpdateAuthFixture(t)
+	tmp := t.TempDir()
+
+	// Hub standalone codex binary (with codex-package.json) + writable agy (active router).
+	codexRoot := filepath.Join(tmp, "opt")
+	codexBin := filepath.Join(codexRoot, "bin", "codex")
+	codexLaunch := filepath.Join(codexRoot, "launch", "codex")
+	agyBin := filepath.Join(tmp, "bin", "agy")
+	for _, d := range []string{filepath.Dir(codexBin), filepath.Dir(codexLaunch), filepath.Dir(agyBin)} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(codexBin, []byte{0x7f, 'E', 'L', 'F', 0, 0, 0, 0}, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(codexRoot, "codex-package.json"), []byte(`{"target":"x86_64-unknown-linux-musl","entrypoint":"bin/codex"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(codexLaunch, []byte("#!/bin/sh\nexec "+codexBin+" \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(agyBin, []byte{0x7f, 'E', 'L', 'F', 0, 0, 0, 0}, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var nodeClaudeCalls atomic.Int32
+	var nodeCodexCalls atomic.Int32
+	node1Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Kind string `json:"kind"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Kind {
+		case "claude":
+			nodeClaudeCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(cliLocalUpgradeResult{
+				OK:      true,
+				Kind:    "claude",
+				From:    "2.1.350",
+				To:      "2.1.358",
+				Changed: true,
+				Item: CLILocalVersion{
+					Kind: "claude", Installed: true, Version: "2.1.358",
+					InstallType: "npm_global", CanAutoUpgrade: true,
+				},
+			})
+		case "codex":
+			nodeCodexCalls.Add(1)
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(cliLocalUpgradeResult{Kind: "codex", Busy: true, Error: "busy"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer node1Srv.Close()
+
+	s.fleet.attach(&Machine{ID: "node1", Name: "Node1", OS: "linux/amd64", Online: true})
+	s.fleet.attach(&Machine{ID: "node2", Name: "Node2", OS: "linux/amd64", Online: true})
+	s.fleet.mu.Lock()
+	s.fleet.remote["node1"].client = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			cp := req.Clone(req.Context())
+			cp.URL.Scheme = "http"
+			cp.URL.Host = strings.TrimPrefix(node1Srv.URL, "http://")
+			return http.DefaultTransport.RoundTrip(cp)
+		}),
+	}
+	s.fleet.mu.Unlock()
+
+	sp.mu.Lock()
+	sp.st.Settings.RouterMachine = "hub"
+	sp.st.Settings.RouterKind = "agy"
+	sp.st.Workers["w-busy"] = &Worker{Name: "w-busy", Machine: "node1", Kind: "codex", Status: "working"}
+	sp.mu.Unlock()
+
+	var hubCodexVer atomic.Value
+	var hubAgyVer atomic.Value
+	hubCodexVer.Store("codex-cli 0.177.3")
+	hubAgyVer.Store("1.5.30")
+	var hubCodexCalls, hubAgyCalls atomic.Int32
+
+	mgr := s.cliUpdateMgr()
+	mgr.goos = "linux"
+	mgr.goarch = "amd64"
+	mgr.writableDirFn = func(string) bool { return true }
+	mgr.lookupBinFn = func(name, _ string) string {
+		switch name {
+		case "codex":
+			return codexLaunch
+		case "agy":
+			return agyBin
+		default:
+			return ""
+		}
+	}
+	mgr.probeCmdFn = func(_ context.Context, kind, _ string) (string, error) {
+		if kind == "codex" {
+			return hubCodexVer.Load().(string), nil
+		}
+		return hubAgyVer.Load().(string), nil
+	}
+	mgr.runUpgradeFn = func(_ context.Context, kind string, _ CLILocalVersion) (string, error) {
+		if kind == "codex" {
+			hubCodexCalls.Add(1)
+			hubCodexVer.Store("codex-cli 0.180.0")
+			return "upgraded codex", nil
+		}
+		hubAgyCalls.Add(1)
+		hubAgyVer.Store("1.6.4")
+		return "upgraded agy", nil
+	}
+
+	seedCaches := func() {
+		now := time.Now()
+		mgr.mu.Lock()
+		mgr.upstream["codex"] = cliUpstreamCacheEntry{latest: "0.180.0", checkedAt: now, expiresAt: now.Add(cliUpdateCacheTTL)}
+		mgr.upstream["claude"] = cliUpstreamCacheEntry{latest: "2.1.358", checkedAt: now, expiresAt: now.Add(cliUpdateCacheTTL)}
+		mgr.machines[""] = cliMachineCacheEntry{
+			status: "ok", probedAt: now, expiresAt: now.Add(cliUpdateCacheTTL),
+			items: map[string]CLILocalVersion{
+				"codex": {Kind: "codex", Installed: true, Version: "0.177.3", InstallType: "standalone_binary", CanAutoUpgrade: true, TargetPath: codexBin, BinPath: codexLaunch, TargetTriple: "x86_64-unknown-linux-musl"},
+				"agy":   {Kind: "agy", Installed: true, Version: "1.5.30", InstallType: "agy_self", CanAutoUpgrade: true, BinPath: agyBin},
+			},
+		}
+		mgr.machines["node1"] = cliMachineCacheEntry{
+			status: "ok", probedAt: now, expiresAt: now.Add(cliUpdateCacheTTL),
+			items: map[string]CLILocalVersion{
+				"codex":  {Kind: "codex", Installed: true, Version: "0.177.3", InstallType: "npm_global", CanAutoUpgrade: true},
+				"agy":    {Kind: "agy", Installed: true, Version: "1.6.4", InstallType: "agy_self", CanAutoUpgrade: true},
+				"claude": {Kind: "claude", Installed: true, Version: "2.1.350", InstallType: "npm_global", CanAutoUpgrade: true},
+			},
+		}
+		mgr.machines["node2"] = cliMachineCacheEntry{
+			status: "ok", probedAt: now, expiresAt: now.Add(cliUpdateCacheTTL),
+			items: map[string]CLILocalVersion{
+				"codex": {Kind: "codex", Installed: true, Version: "0.177.3", InstallType: "standalone_binary", CanAutoUpgrade: false},
+			},
+		}
+		mgr.mu.Unlock()
+		hubCodexVer.Store("codex-cli 0.177.3")
+		hubAgyVer.Store("1.5.30")
+	}
+
+	seedCaches()
+	s.cacheMachineModels("hub\x00codex", &ModelInfo{Kind: "codex", Models: []ModelOpt{{ID: "old"}}})
+	s.cacheMachineModels("node1\x00claude", &ModelInfo{Kind: "claude", Models: []ModelOpt{{ID: "old"}}})
+
+	// 1. Missing confirm_router -> 409 needs_confirm_router with router_items, zero executions.
+	w1 := cliUpdateReq(handler, http.MethodPost, "/api/cli/updates/apply-all", map[string]any{}, "owner")
+	if w1.Code != http.StatusConflict || !strings.Contains(w1.Body.String(), `"needs_confirm_router":true`) {
+		t.Fatalf("expected 409 needs_confirm_router, got %d %s", w1.Code, w1.Body.String())
+	}
+	if hubCodexCalls.Load() != 0 || hubAgyCalls.Load() != 0 || nodeClaudeCalls.Load() != 0 {
+		t.Fatalf("apply-all must not run before router confirmation")
+	}
+
+	// 2. confirm_router=true -> upgrades idle Hub codex, Hub agy, node1 claude; skips busy node1 codex; excludes node2 manual codex.
+	w2 := cliUpdateReq(handler, http.MethodPost, "/api/cli/updates/apply-all", map[string]any{"confirm_router": true}, "owner")
+	if w2.Code != http.StatusOK {
+		t.Fatalf("expected 200 on apply-all, got %d %s", w2.Code, w2.Body.String())
+	}
+	var resp struct {
+		OK       bool                    `json:"ok"`
+		Total    int                     `json:"total"`
+		Upgraded []CLIApplyAllItemResult `json:"upgraded"`
+		Skipped  []CLIApplyAllItemResult `json:"skipped"`
+		Failed   []CLIApplyAllItemResult `json:"failed"`
+		Status   CLIUpdatesSnapshot      `json:"status"`
+	}
+	if err := json.Unmarshal(w2.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.OK || resp.Total != 4 || len(resp.Upgraded) != 3 || len(resp.Skipped) != 1 || len(resp.Failed) != 0 {
+		t.Fatalf("unexpected apply-all summary: total=%d up=%+v skip=%+v fail=%+v", resp.Total, resp.Upgraded, resp.Skipped, resp.Failed)
+	}
+	if resp.Skipped[0].Machine != "node1" || resp.Skipped[0].Kind != "codex" || resp.Skipped[0].Status != "skipped_busy" {
+		t.Fatalf("expected node1 codex skipped_busy, got %+v", resp.Skipped[0])
+	}
+	if nodeCodexCalls.Load() != 0 {
+		t.Fatalf("busy node1 codex must be skipped before forwarding")
+	}
+	s.modelCacheMu.Lock()
+	_, hubCodexCached := s.modelCache["hub\x00codex"]
+	_, nodeClaudeCached := s.modelCache["node1\x00claude"]
+	s.modelCacheMu.Unlock()
+	if hubCodexCached || nodeClaudeCached {
+		t.Fatalf("expected upgraded model caches invalidated, hub=%v node1=%v", hubCodexCached, nodeClaudeCached)
+	}
+
+	// 3. Machine filter upgrades only matching machine.
+	seedCaches()
+	hubCodexCalls.Store(0)
+	hubAgyCalls.Store(0)
+	nodeClaudeCalls.Store(0)
+	w3 := cliUpdateReq(handler, http.MethodPost, "/api/cli/updates/apply-all", map[string]any{"machine": "hub", "confirm_router": true}, "owner")
+	if w3.Code != http.StatusOK {
+		t.Fatalf("filtered apply-all failed: %d %s", w3.Code, w3.Body.String())
+	}
+	if hubCodexCalls.Load() != 1 || hubAgyCalls.Load() != 1 || nodeClaudeCalls.Load() != 0 {
+		t.Fatalf("expected only hub upgraded, got codex=%d agy=%d node1Claude=%d", hubCodexCalls.Load(), hubAgyCalls.Load(), nodeClaudeCalls.Load())
+	}
+
+	// 4. Held per-item apply lock marks that item skipped_busy without aborting others.
+	seedCaches()
+	hubCodexCalls.Store(0)
+	hubAgyCalls.Store(0)
+	if !mgr.tryAcquireApply("", "codex") {
+		t.Fatal("failed to acquire apply lock")
+	}
+	w4 := cliUpdateReq(handler, http.MethodPost, "/api/cli/updates/apply-all", map[string]any{"machine": "hub", "confirm_router": true}, "owner")
+	mgr.releaseApply("", "codex")
+	if w4.Code != http.StatusOK {
+		t.Fatalf("lock-skip apply-all failed: %d %s", w4.Code, w4.Body.String())
+	}
+	if hubCodexCalls.Load() != 0 || hubAgyCalls.Load() != 1 {
+		t.Fatalf("expected locked codex skipped and agy upgraded, got codex=%d agy=%d", hubCodexCalls.Load(), hubAgyCalls.Load())
+	}
+	if !strings.Contains(w4.Body.String(), `"skipped_busy"`) {
+		t.Fatalf("expected skipped_busy in response, got %s", w4.Body.String())
+	}
+}
+
 func TestCLIUpdateAuthOwnerOnly(t *testing.T) {
 	_, _, handler := cliUpdateAuthFixture(t)
 	endpoints := []struct {
@@ -558,6 +1115,7 @@ func TestCLIUpdateAuthOwnerOnly(t *testing.T) {
 		{http.MethodGet, "/api/cli/updates"},
 		{http.MethodPost, "/api/cli/updates/check"},
 		{http.MethodPost, "/api/cli/updates/apply"},
+		{http.MethodPost, "/api/cli/updates/apply-all"},
 	}
 	for _, ep := range endpoints {
 		wMach := cliUpdateReq(handler, ep.method, ep.path, map[string]any{"kind": "codex"}, "machine-tok")
