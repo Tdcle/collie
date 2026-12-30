@@ -3396,7 +3396,7 @@ async function runNotebookTests() {
   vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
   vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
   vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
-  vm.runInContext(appJS, ctx, { filename: "web/app.js" });
+  vm.runInContext(withFixture(appJS, "nbCanPreview, openDeliverable"), ctx, { filename: "web/app.js" });
   await new Promise((r) => setTimeout(r, 60));
 
   const emitHash = async (nextHash) => {
@@ -3607,6 +3607,35 @@ async function runNotebookTests() {
   assert.equal(previewHash.pathname, "/file");
   assert.equal(previewHash.searchParams.get("path"), "C:\\Users\\26422\\proj\\summary.md");
   assert.equal(previewHash.searchParams.get("machine"), "wlc");
+
+  // 10h-2. Installer deliverables are download-only (never previewed)
+  for (const ext of ["apk", "APK", "exe", "msi", "dmg", "ipa", "deb", "rpm"]) {
+    const p = `C:\\Users\\26422\\Downloads\\collie.${ext}`;
+    assert.equal(ctx.fixture.nbCanPreview(p), false, `Installer .${ext} must not be previewable`);
+    fileFetches.length = 0;
+    ctx.location.hash = "#/collie";
+    ctx.fixture.openDeliverable(p, "wlc", null, false);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(ctx.location.hash, "#/collie", `openDeliverable must not open preview for .${ext}`);
+    assert(fileFetches.some((u) => u.includes(`collie.${ext}`) && u.includes("machine=wlc") && u.includes("download=1")),
+      `openDeliverable must download .${ext} directly`);
+  }
+  const apkPath = "C:\\Users\\26422\\Downloads\\collie-android.apk";
+  nbState.today_deliverables = [
+    ...todayDeliverables,
+    { path: apkPath, name: "collie-android.apk", machine: "wlc", worker: "w_android", entry_id: "e44", source: "chat", updated_at: Date.parse("2026-12-11T06:30:00Z") },
+  ];
+  await fireClick("#notebook-btn", "#notebook-btn", getEl("#notebook-btn"));
+  const apkPopHtml = getEl("#notebook-pop").innerHTML;
+  assert(apkPopHtml.includes("collie-android.apk") && apkPopHtml.includes(`data-nb-dl="${apkPath}"`) && !apkPopHtml.includes(`data-nb-preview="${apkPath}"`),
+    "APK deliverable row must show download action and hide preview action");
+  fileFetches.length = 0;
+  await fireClick("#notebook-pop", "[data-nb-dl]", {
+    dataset: { nbDl: apkPath, nbMachine: "wlc" },
+    classList: { add() {}, remove() {} },
+  });
+  assert(fileFetches.some((u) => u.includes("collie-android.apk") && u.includes("machine=wlc") && u.includes("download=1")),
+    "Clicking APK download button should pass machine=wlc and download=1");
 
   // 10i. Legacy #/notebook route must not activate panel view
   await emitHash("#/notebook");

@@ -36,6 +36,7 @@
     "doc", "docx", "xls", "xlsx", "ppt", "pptx",
     "zip", "tar", "gz", "tgz", "7z", "rar",
     "mp4", "mov", "webm", "m4v",
+    "apk", "exe", "msi", "dmg", "ipa", "deb", "rpm",
   ]);
   function delivExtOf(p) {
     const clean = String(p || "").split(/[?#]/)[0].replace(/:\d+(?:[-:]\d+)?$/, "");
@@ -48,7 +49,7 @@
   }
   function openDeliverable(path, machine, triggerEl = null, forceDownload = false) {
     if (!path) return;
-    const ext = artifactUI?.extOf ? artifactUI.extOf(path) : delivExtOf(path);
+    const ext = delivExtOf(path);
     const isVid = Boolean(window.CollieArtifacts?.isVideoPath?.(path));
     const canPreview = !isVid && !DELIV_DL_ONLY_EXTS.has(ext);
     const rawMachine = machine === undefined || machine === null ? undefined : (String(machine) === "hub" ? "" : String(machine));

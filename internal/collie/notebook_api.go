@@ -292,8 +292,11 @@ func notebookDeliverable(p string) bool {
 	switch path.Ext(name) {
 	case ".md", ".pdf", ".docx", ".doc", ".txt", ".tex", ".rtf", ".html", ".htm",
 		".xlsx", ".xls", ".csv", ".tsv", ".pptx", ".ppt",
-		".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".zip", ".tgz":
+		".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".zip", ".tgz",
+		".apk", ".msi", ".dmg", ".ipa", ".deb", ".rpm":
 		return true
+	case ".exe":
+		return !strings.HasSuffix(name, ".pending.exe") && !strings.HasPrefix(name, ".collie-stage-")
 	case ".gz":
 		return strings.HasSuffix(name, ".tar.gz")
 	}

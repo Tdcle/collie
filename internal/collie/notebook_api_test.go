@@ -183,7 +183,7 @@ func TestNotebookTextExtraction(t *testing.T) {
 func TestNotebookDeliverableFilter(t *testing.T) {
 	t.Parallel()
 	n := notebookFiles{files: map[[2]string]notebookFile{}}
-	for _, ext := range strings.Fields("md tex pdf docx doc xlsx xls csv tsv pptx ppt png jpg jpeg webp svg gif HTML htm txt rtf zip TAR.GZ tgz") {
+	for _, ext := range strings.Fields("md tex pdf docx doc xlsx xls csv tsv pptx ppt png jpg jpeg webp svg gif HTML htm txt rtf zip TAR.GZ tgz apk APK exe msi dmg DMG ipa deb rpm") {
 		raw := "/reports/final." + ext
 		n.add(notebookFile{Machine: "wlc", Source: "artifact"}, raw)
 		if _, ok := n.files[[2]string{"wlc", raw}]; !ok {
@@ -198,6 +198,11 @@ func TestNotebookDeliverableFilter(t *testing.T) {
 		"/exports/ReadMe.MD", "/exports/Changelog.md", "/exports/CLAUDE.md", "/exports/index.md",
 		"/src/main.go", "/src/app.js", "/src/module.mjs", "/src/style.css", "/src/run.ps1", "/src/wlc.pending.exe",
 		"/src/config.json", "/src/trace.log", "/src/archive.gz", "/src/archive.tar.gz.bin", "/src/no-extension",
+		"build/outputs/apk/app-debug.apk", "/proj/app/build/outputs/apk/app-debug.apk",
+		`C:\Users\26422\android\app\build\outputs\apk\app-debug.apk`,
+		"/proj/dist/Collie.dmg", "/proj/bin/collie.exe",
+		"/root/.collie/client-updates/collie-android.apk", "/tmp/collie-android.apk",
+		"/downloads/.collie-stage-1234.exe",
 	}
 	for _, part := range strings.Fields(".collie memory notes dreams tasks skills tmp Temp .git node_modules .system_generated internal web scripts build dist") {
 		rejected = append(rejected, "~/"+part+"/draft.md", "/home/"+part+"/draft.md", `D:\DeskBox\`+strings.ToUpper(part)+`\draft.md`)
@@ -211,6 +216,59 @@ func TestNotebookDeliverableFilter(t *testing.T) {
 				t.Fatalf("included %+v", n.files)
 			}
 		})
+	}
+}
+
+func TestNotebookInstallerDeliverables(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{`C:\Users\26422\Downloads\collie-android.apk`, true},
+		{`C:\Users\26422\Downloads\Collie-Setup.exe`, true},
+		{"/Users/alice/Downloads/Collie.dmg", true},
+		{"build/outputs/apk/app-debug.apk", false},
+		{`C:\Users\26422\android\build\outputs\apk\app-debug.apk`, false},
+		{`D:\DeskBox\wlc.pending.exe`, false},
+	}
+	for _, tc := range cases {
+		if got := notebookDeliverable(tc.path); got != tc.want {
+			t.Errorf("notebookDeliverable(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+
+	body := `交付 C:\Users\26422\Downloads\collie-android.apk 与 C:\Users\26422\Downloads\Collie-Setup.exe 和 /Users/alice/Downloads/Collie.dmg；` +
+		`忽略 build/outputs/apk/app-debug.apk、C:\Users\26422\android\build\outputs\apk\app-debug.apk 与 D:\DeskBox\wlc.pending.exe`
+	n := notebookFiles{files: map[[2]string]notebookFile{}}
+	n.addEntry(&notebookEntry{Entry: Entry{Role: "collie", Machine: "wlc", Text: body}})
+	var got []string
+	for _, f := range n.files {
+		got = append(got, f.Path)
+	}
+	sort.Strings(got)
+	want := []string{
+		"/Users/alice/Downloads/Collie.dmg",
+		`C:\Users\26422\Downloads\Collie-Setup.exe`,
+		`C:\Users\26422\Downloads\collie-android.apk`,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("extracted installers %q, want %q", got, want)
+	}
+
+	f := newRuntimeFixture(t)
+	f.sp.mu.Lock()
+	e := f.sp.addEntryLocked("collie", mainThread, `已生成 C:\Users\26422\Downloads\collie-android.apk（中间产物 C:\Users\26422\android\build\outputs\apk\app-debug.apk）`, "", "")
+	e.Machine = "wlc"
+	f.sp.mu.Unlock()
+	var view notebookView
+	notebookResponse(t, f.hub.Routes(), "GET", notebookURL, "fixture", "", 200, &view)
+	var today []string
+	for _, item := range view.Today {
+		today = append(today, item.Path)
+	}
+	if !reflect.DeepEqual(today, []string{`C:\Users\26422\Downloads\collie-android.apk`}) {
+		t.Fatalf("today_deliverables = %+v, want only Downloads/collie-android.apk", view.Today)
 	}
 }
 
