@@ -16,9 +16,20 @@ try {
         throw "The switch must run in the release user session (actual=$($process.SessionId), expected=$SessionId)."
     }
     $scheduler = Get-CimInstance Win32_Service -Filter "Name='Schedule'" -ErrorAction SilentlyContinue
+    $taskHost = $parent
+    if ($parent.ProcessName -eq 'wscript') {
+        # The hidden launcher waits for this script. Verify its scheduler parent too.
+        $wrapper = Get-CimInstance Win32_Process -Filter "ProcessId=$($parent.Id)"
+        $launcher = Join-Path $PSScriptRoot 'switch-wlc-hidden.vbs'
+        if ($wrapper.ExecutablePath -ne (Join-Path $env:SystemRoot 'System32\wscript.exe') -or
+            $wrapper.CommandLine -notmatch [regex]::Escape('"' + $launcher + '"')) {
+            throw 'Unexpected switch launcher.'
+        }
+        $taskHost = Get-Process -Id $wrapper.ParentProcessId -ErrorAction Stop
+    }
     $isScheduledTask = ($SessionId -eq 1) -and (
-        $parent.ProcessName -eq 'taskeng' -or
-        ($scheduler -and $scheduler.ProcessId -gt 0 -and $parent.Id -eq $scheduler.ProcessId)
+        $taskHost.ProcessName -eq 'taskeng' -or
+        ($scheduler -and $scheduler.ProcessId -gt 0 -and $taskHost.Id -eq $scheduler.ProcessId)
     )
     $isWmi = ($parent.ProcessName -eq 'WmiPrvSE')
     if (-not ($isScheduledTask -or $isWmi)) {

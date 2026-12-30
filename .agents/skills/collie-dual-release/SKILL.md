@@ -11,12 +11,12 @@ description: 在 Tdcle/collie 的 main 分支发布单项或合批改动时使�
 
 | 改动 | 发布动作 |
 | --- | --- |
-| 仅文档或技能 | 核对差异、提交、推送，到此结束 |
+| 仅文档、技能或其切版脚本 | 核对差异、静态检查、测试、提交、推送，不预装或重启 |
 | 仅 Hub 后端或内嵌 Web | 更新 Hub，免切 Win，记录 wlc 原版本 |
 | 涉及节点或双端共享逻辑 | 先暂存 wlc 候选，Hub 验收通过后再切 wlc |
 | 涉及 `desktop/` | 在 Win 单独构建 `collie-desk.exe`，仅改壳时无需重启 Hub 或节点 |
 
-- 用 `git remote -v`、`git status --short --branch`、`git fetch origin main` 和 `git log --left-right --oneline main...origin/main` 核对起点。干净且落后时先 `git merge --ff-only origin/main`。分叉或范围不明先查清，保留无关改动、未跟踪脚本和已有 worktree。
+- 用 `git remote -v`、`git status --short --branch`、`git fetch origin main` 和 `git log --left-right --oneline main...origin/main` 核对起点。干净且落后时先 `git merge --ff-only origin/main`。分叉或范围不明先查清，保留无关改动和已有 worktree。
 - 只在 `main` 按路径暂存，查 `git diff --cached` 后提交。提交前完成第 2 节开发端验证，记录结果与最终 `git rev-parse HEAD` 的完整 SHA。私有版本固定 `private-<SHA 前 7 位>`，不要依赖 `git rev-parse --short` 的默认长度。
 - 所有网络命令设显式超时。HTTPS Git 用 `git -c http.lowSpeedLimit=1 -c http.lowSpeedTime=30 …`，SSH 设 `ConnectTimeout` 并限制总时长。核准后执行 `git push origin main`，再用 `git ls-remote origin refs/heads/main` 核对完整 SHA。拒推时不强推。**确认推送成功且远端一致后，才可清理本次用完的 `/tmp` 临时克隆**。
 - 各端在干净构建目录核对 `HEAD` 等于该 SHA、`git status --porcelain` 为空。检查失败就停，不留本地回滚备份。回滚时从 Git 历史选已验收版本重新构建、部署和复验。
@@ -101,9 +101,21 @@ if ([BitConverter]::ToUInt32($pe, $header) -ne 0x4550 -or
 
 ## 3. Hub 预装与平滑重启
 
-### 构建助手只做校验、编译和原子替换
+### 首选脚本预装
 
-**助手绝不执行 `systemctl restart collie-hub.service`，也不代为调度重启。** 确认远端 SHA 后，在 Hub 本机新建临时目录，优先浅克隆 `--depth=5`，也可用 `--filter=blob:none` 部分克隆。默认直连 GitHub，DNS 失败时设置 `HUB_GIT_ROUTE=ssh-proxy`，经固定出口 `127.0.0.1:18793` 到 `ssh.github.com:443`，必须用 `socat`，勿用 `nc`。Hub 已配置 HTTPS 凭据时也可用 `HUB_GIT_ROUTE=https-proxy`。沿用主机密钥校验，勿动 `collie-egress.service` 或 `/root/.ssh/id_ed25519`。
+纯 Hub/Web 或含 Hub 的合批发布，完成开发端单测、推送和第 2 节适用的补验后，首选 [预装脚本](../../../scripts/hub-preinstall.sh)。在 Hub 本机仓库根目录运行 `bash scripts/hub-preinstall.sh <SHA>`，传入已验证的 `origin/main` 完整 40 位提交哈希。**构建助手只预装，绝不重启或调度重启。**
+
+```bash
+bash scripts/hub-preinstall.sh "${SHA:?请先设置已推送的完整 SHA}"
+```
+
+脚本核对服务主进程及路径，浅克隆 `main`，要求工作区干净且 HEAD 等于指定 SHA。SSH 直连失败自动经 `127.0.0.1:18793` 和 `socat` 重试 `ssh.github.com:443`，可设 `HUB_GIT_ROUTE=ssh-proxy` 直接走代理。勿改 `collie-egress.service` 或 `/root/.ssh/id_ed25519`。
+
+脚本编译并校验版本、VCS 信息，原子替换 `/root/.local/bin/collie`，退出时清理临时目录。向主脑交接输出中的 `installed`、`version`、`vcs.revision`、`vcs.modified`、`sha256` 和 `old_main_pid`。旧进程仍在运行。成功后跳到主脑登记唤醒，校验失败即停。
+
+### 手动预装（脚本不可用时）
+
+在 Hub 本机按第 1 节独立克隆 `Tdcle/collie` 的 `main` 到新临时目录，从克隆根目录执行。版本注入用 `-X main.version=private-<sha7>`，入口 `main.go` 将版本传给 `collie.Main`。
 
 ```bash
 set -euo pipefail
@@ -112,24 +124,6 @@ VERSION="private-${SHA:0:7}"
 BIN=/root/.local/bin/collie
 PID=$(systemctl show collie-hub.service -p MainPID --value)
 test "$(readlink "/proc/$PID/exe")" = "$BIN"
-DIR=$(mktemp -d /tmp/collie-hub-build.XXXXXXXX)
-repo=git@github.com:Tdcle/collie.git
-export GIT_SSH_COMMAND="ssh -i /root/.ssh/id_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3"
-git_opts=(-c http.lowSpeedLimit=1 -c http.lowSpeedTime=30)
-case "${HUB_GIT_ROUTE:-direct}" in
-  direct) ;;
-  ssh-proxy)
-    repo=ssh://git@ssh.github.com:443/Tdcle/collie.git
-    GIT_SSH_COMMAND+=" -o 'ProxyCommand=socat STDIO PROXY:127.0.0.1:%h:%p,proxyport=18793'"
-    ;;
-  https-proxy)
-    repo=https://github.com/Tdcle/collie.git
-    git_opts+=(-c http.proxy=http://127.0.0.1:18793)
-    ;;
-  *) exit 1 ;;
-esac
-GIT_TERMINAL_PROMPT=0 timeout 120 git "${git_opts[@]}" clone --depth=5 --branch main "$repo" "$DIR"
-cd "$DIR"
 test "$(git rev-parse HEAD)" = "$SHA"
 test -z "$(git status --porcelain)"
 export PATH="/usr/local/go/bin:$PATH"
@@ -168,9 +162,11 @@ wlc 机器凭据请求 `GET /api/devices` 和 `GET /api/version` 均返回 403�
 
 ## 4. Win 静默切换 wlc 与重连
 
-回到 **Win 主工作区**，沿用现有配对与 HKCU Run。在 `.agents/skills/collie-dual-release/scripts/` 核对未跟踪的 `switch-wlc-hidden.vbs` 和含本地未提交改动的 [switch-wlc.ps1](scripts/switch-wlc.ps1)。两者须同目录保留，勿删、勿还原。切换前确认本地 PS1 能经 `wscript` 回查 `Schedule` 服务 PID 或 `taskeng`。干净克隆里仅检查直接父进程的版本不支持这条启动链。
+Hub 验收通过后，在第 2 节的 Win 独立克隆根目录执行，沿用现有配对与 HKCU Run。使用同一提交内的 [switch-wlc-hidden.vbs](scripts/switch-wlc-hidden.vbs) 和 [switch-wlc.ps1](scripts/switch-wlc.ps1)，保留克隆至任务结束并验收通过。
 
-用当前用户的 Session 1 一次性隐藏计划任务，延迟 30 秒。`wscript.exe` 隐藏启动 PowerShell，等待脚本退出并返回结果。脚本校验会话、启动链和候选哈希，执行 `daemon stop node`、同卷替换、复核哈希，再执行 `daemon start node --` 和 `daemon status node`。勿在发布窗格直接停 daemon、批量杀进程或用普通 `Start-Process` 代替，`taskkill /T` 会连带结束子进程。
+当前用户在 Session 1 登记延迟 30 秒的一次性隐藏任务。`wscript.exe` 运行 VBS，依次传入候选 SHA-256（64 个十六进制字符）和会话号 `1`。VBS 隐藏启动同目录的 `switch-wlc.ps1 -Sha256 <winHash> -SessionId 1` 并回传退出码。
+
+PS1 经 `wscript` 回查 `Schedule` 服务 PID 或 `taskeng`，核对会话和候选哈希后执行 `daemon stop node`、同卷替换、复核哈希、`daemon start node --` 和 `daemon status node`。勿在发布窗格直接停 daemon、批量杀进程或用普通 `Start-Process` 代替，`taskkill /T` 会连带结束子进程。
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -195,7 +191,7 @@ Get-ScheduledTask -TaskName $taskName -ErrorAction Stop
 
 - 仅在确认计划任务未登记且不会触发时，才回退本机 WMI `Win32_Process.Create`。在同一非零用户会话由 `WmiPrvSE` 启动隐藏 PowerShell，参数为 `-NoProfile -NonInteractive -WindowStyle Hidden -File "<PS1 绝对路径>" -Sha256 <winHash> -SessionId <session>`。须同时拿到 `ReturnValue=0` 和有效 `ProcessId`，返回 5 表示拒绝访问。失败即停，将调度错误与返回值写入 `"$pending.error.log"` 并报告路径，不重复投递。
 - 计划任务登记并查到，或 WMI 启动确认后，才用 `collie report` 交接「已调度，待重连核验 wlc」，记录提交范围、远端完整 SHA、目标与 Hub 实际版本、候选路径和哈希、任务名与触发时间或 WMI PID。等待自动触发，窗格中断属预期。
-- 重连后先 `git fetch origin main`，只复核交接记录、`main` 与 `origin/main` 的 SHA、安装哈希和第 3 节所有者视角的版本与在线态。异常查 `collie-<SHA256>.pending.exe.error.log` 与 `~/.collie/node.log`，只处理失败步骤。用 `Get-ScheduledTaskInfo -TaskName $taskName` 核对本次运行时间及结果。任务已结束、结果为 0 且验收通过后，执行 `Unregister-ScheduledTask -TaskName $taskName -Confirm:$false`。
+- 重连后回到 Win 主工作区，先 `git fetch origin main`，复核交接记录、`main` 与 `origin/main` 的 SHA、安装哈希和第 3 节所有者视角的版本与在线态。异常查 `collie-<SHA256>.pending.exe.error.log` 与 `~/.collie/node.log`，只处理失败步骤。若用了计划任务，用 `Get-ScheduledTaskInfo -TaskName $taskName` 核对本次运行时间及结果。任务已结束、结果为 0 且验收通过后，执行 `Unregister-ScheduledTask -TaskName $taskName -Confirm:$false`。
 
 ## 5. 真 Chrome 双视口只读验收
 
