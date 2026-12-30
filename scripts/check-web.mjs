@@ -11450,6 +11450,34 @@ async function runNotebookSWRAndContextMenuTests() {
   }
 }
 
+function runAgentIconsPlan1Tests() {
+  const codexSvg = '<svg viewBox="0 0 24 24"><path d="M15.00 10.27L15.00 16.73A4.49 4.49 0 0 1 6.45 18.67M15.00 13.73L9.41 16.96A4.49 4.49 0 0 1 3.45 10.53M12.00 15.46L6.41 12.23A4.49 4.49 0 0 1 9.00 3.86M9.00 13.73L9.00 7.27A4.49 4.49 0 0 1 17.55 5.33M9.00 10.27L14.59 7.04A4.49 4.49 0 0 1 20.55 13.47M12.00 8.54L17.59 11.77A4.49 4.49 0 0 1 15.00 20.14"/></svg>';
+  const agySvg = '<svg viewBox="0 0 24 24"><path d="M4.8 19.2C7.4 13.4 9.5 4.6 12 4.6s4.6 8.8 7.2 14.6"/><path d="M7.5 15.6c2.5-1.6 6.5-1.6 9 0"/><circle cx="12" cy="18.7" r="1.2" fill="currentColor" stroke="none"/></svg>';
+  const legacyCodex = "M12 2.9 19.88 7.45";
+  const legacyAgy = "M12 3.4C15.1 3.4";
+
+  const js00 = fs.readFileSync("web/js/00-core-api-auth.js", "utf8");
+  assert(js00.includes(`codex: '${codexSvg}'`), "00-core-api-auth.js must define plan1 codex SVG");
+  assert(js00.includes(`agy: '${agySvg}'`), "00-core-api-auth.js must define plan1 agy SVG");
+  assert(js00.includes(`antigravity: '${agySvg}'`), "00-core-api-auth.js must define plan1 antigravity SVG");
+  assert(!js00.includes(legacyCodex) && !js00.includes(legacyAgy), "00-core-api-auth.js must not contain legacy codex/agy paths");
+
+  const indexHtml = fs.readFileSync("web/index.html", "utf8");
+  assert.match(indexHtml, new RegExp(`class="kind-card"><input type="radio" name="kind" value="codex" checked>\\s*${codexSvg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`),
+    "web/index.html codex kind-card must use plan1 SVG");
+  assert.match(indexHtml, new RegExp(`class="kind-card"><input type="radio" name="kind" value="antigravity">\\s*${agySvg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`),
+    "web/index.html antigravity kind-card must use plan1 SVG");
+  assert(!indexHtml.includes(legacyCodex) && !indexHtml.includes(legacyAgy), "web/index.html must not contain legacy codex/agy paths");
+
+  const quotaJs = fs.readFileSync("web/quota.js", "utf8");
+  assert(quotaJs.includes("GLYPHS[a.kind]"), "web/quota.js must render agent icons via GLYPHS[a.kind]");
+  assert(!quotaJs.includes(legacyCodex) && !quotaJs.includes(legacyAgy), "web/quota.js must not contain legacy codex/agy paths");
+
+  const css00 = fs.readFileSync("web/css/00-tokens-layout.css", "utf8");
+  assert(css00.includes('svg circle[fill="currentColor"][stroke="none"] { fill: currentColor; stroke: none; }'),
+    "00-tokens-layout.css must include solid-dot defensive rule for circle[fill=\"currentColor\"][stroke=\"none\"]");
+}
+
 await runGithubPatAndProjectRepoTests();
 await runDualStateStreamingAndRecoveryTests();
 await runComposerProjectCapsuleTests();
@@ -11458,5 +11486,6 @@ runMarkdownInlineCodeLinkAndUIPolishTests();
 await runComposerModelsSWRAndLockTests();
 await runAutoReloadUpdateTests();
 await runNotebookSWRAndContextMenuTests();
+runAgentIconsPlan1Tests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery + composer-project-capsule + workflow-mode-octocat + md-inline-code-link-fix-alpine-slate-radius-polish + composer-models-swr-lock + idle-safe-auto-reload + composer-dual-layer-tray-borderless + notebook-swr-prewarm-context-menu).");
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery + composer-project-capsule + workflow-mode-octocat + md-inline-code-link-fix-alpine-slate-radius-polish + composer-models-swr-lock + idle-safe-auto-reload + composer-dual-layer-tray-borderless + notebook-swr-prewarm-context-menu + agent-icons-plan1).");
