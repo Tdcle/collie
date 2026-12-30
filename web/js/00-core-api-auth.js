@@ -489,7 +489,9 @@
     const b = sel._pick;
     if (!b) return;
     const o = sel.selectedOptions[0];
-    b.querySelector(".pv").innerHTML = o ? optIcon(o) + `<span class="pt">${esc(o.dataset.short || o.textContent)}</span>` : "";
+    const pv = b.querySelector(".pv");
+    const nextHtml = o ? optIcon(o) + `<span class="pt">${esc(o.dataset.short || o.textContent)}</span>` : "";
+    if (pv && pv.innerHTML !== nextHtml) pv.innerHTML = nextHtml;
     b.disabled = sel.disabled;
     b.hidden = sel.hidden || (sel.dataset.pick === "chip" && !o);
   }
@@ -557,6 +559,7 @@
     sel._pick.setAttribute("aria-expanded", "false");
     pickPop.removeAttribute?.("aria-activedescendant");
     if (refocus !== false) restoreFocus(sel._pick);
+    if (typeof schedulePendingModelChipRefresh === "function") schedulePendingModelChipRefresh(sel);
   }
   pickPop.addEventListener("focusin", e => {
     if (e.target.id) pickPop.setAttribute("aria-activedescendant", e.target.id);

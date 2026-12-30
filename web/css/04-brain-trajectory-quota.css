@@ -92,6 +92,46 @@
 }
 .chip-reset:hover { color: var(--fg); background: var(--surface); }
 .chip-reset[hidden] { display: none; }
+.chip-lock {
+  display: inline-flex; align-items: center; gap: 4px;
+  height: 24px; max-width: 168px; padding: 0 7px; border-radius: var(--r-sm);
+  border: 1px dashed var(--ctl-border-hover);
+  background: color-mix(in srgb, var(--surface) 78%, transparent);
+  color: var(--fg-2); font-size: 11.5px; font-weight: 500; line-height: 1;
+  white-space: nowrap; overflow: hidden; cursor: default;
+}
+.chip-lock[hidden] { display: none !important; }
+.chip-lock .cl-ico { display: inline-grid; place-items: center; flex: none; width: 12px; height: 12px; color: var(--fg-3); }
+.chip-lock .cl-ico svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.9; }
+.chip-lock .cl-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip-lock .cl-badge {
+  flex: none; padding: 1.5px 4px; border-radius: 4px;
+  background: color-mix(in srgb, var(--attn) 14%, transparent);
+  color: var(--attn); font-size: 10px; font-weight: 600; line-height: 1.1;
+}
+.chip-lock.is-offline {
+  border-color: color-mix(in srgb, var(--attn) 38%, var(--ctl-border));
+  background: color-mix(in srgb, var(--attn) 6%, var(--surface));
+  color: var(--fg-2);
+}
+.chip-lock.is-offline .cl-ico { color: var(--attn); }
+.chip-loading {
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 24px; padding: 0 8px; border-radius: var(--r-sm);
+  border: 1px solid var(--ctl-border); background: var(--surface);
+  color: var(--fg-3); font-size: 11.5px; font-weight: 500; line-height: 1;
+  white-space: nowrap; cursor: default;
+}
+.chip-loading[hidden] { display: none !important; }
+.chip-spin {
+  flex: none; width: 11px; height: 11px; border-radius: 50%;
+  border: 1.5px solid var(--ctl-border-strong); border-top-color: var(--fg-2);
+  animation: chip-spin .75s linear infinite;
+}
+@keyframes chip-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .chip-spin { animation-duration: 1.8s; }
+}
 
 /* new timer: choose, don't type */
 .tm-presets {

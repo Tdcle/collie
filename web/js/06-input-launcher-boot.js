@@ -1785,6 +1785,11 @@
     let tick = 0;
     extTimer = setInterval(() => { loadExternal(); if (++tick % 3 === 0) loadHistory(); }, 3000);
     quotaTimer = setInterval(() => { if (!document.hidden) loadQuotas(false); }, 90000);
+    Promise.allSettled([chat, machines]).then(() => {
+      if (!isLoginVisible() && view === "collie" && typeof scheduleComposerModelPrewarm === "function") {
+        scheduleComposerModelPrewarm(1200);
+      }
+    });
     offerLocalApp();
   }
 

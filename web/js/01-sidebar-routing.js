@@ -877,7 +877,7 @@
     renderSide();
     const saved = scrollByRoute.get(routeKeyFor(next, id));
     pendingScrollRestore = !jumpEntry && saved && !saved.atBottom ? { key: routeKeyFor(next, id), top: saved.top, until: Date.now() + 1200 } : null;
-    if (next === "collie") { renderSuper({ onRouteEnter: !jumpEntry, preservePos: !!jumpEntry }); renderTarget(true); syncSuperDraftUI?.(); syncNotebookBadge?.(); prefetchNotebook?.(); if (!narrow()) $("#super-input").focus(); }
+    if (next === "collie") { renderSuper({ onRouteEnter: !jumpEntry, preservePos: !!jumpEntry }); renderTarget(true); syncSuperDraftUI?.(); syncNotebookBadge?.(); prefetchNotebook?.(); scheduleComposerModelPrewarm?.(1200); if (!narrow()) $("#super-input").focus(); }
     if (PANEL_VIEWS.has(next)) openPanel(next);
     if (next === "devices") openDevices();
     if (next === "ext") openExt(id);

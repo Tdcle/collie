@@ -1865,6 +1865,8 @@ a.event:hover, .event.expandable:hover { background: var(--bg-2); border-color: 
   #super-composer .cbar .chips:has(#t-auto-pill:not([hidden])) { -webkit-mask-image: none; mask-image: none; }
   #super-composer .cbar { gap: 4px; padding: 4px 8px 8px 8px; }
   #super-composer .dispatch-auto-pill { height: 26px; padding: 0 8px; gap: 4px; font-size: 11.5px; }
+  #super-composer .chip-lock { max-width: 120px; padding: 0 6px; font-size: 11px; }
+  #super-composer .chip-loading { padding: 0 7px; font-size: 11.5px; }
   #super-composer .composer-proj-wrap { max-width: 96px; }
   #super-composer .composer-proj-wrap { height: 26px; }
   #super-composer .cbar:has(#t-auto-pill:not([hidden])) .composer-proj-wrap { max-width: 148px; }

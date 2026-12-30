@@ -280,7 +280,9 @@
                 <svg viewBox="0 0 24 24"><path d="M5 12h13M13 7l5 5-5 5"/></svg>本次指定
               </span>
               <select id="t-machine" data-pick="chip" data-title="本次执行电脑" title="本次执行电脑" hidden></select>
+              <span class="chip-lock" id="t-machine-lock" hidden><span class="cl-ico" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></span><span class="cl-text" id="t-machine-lock-text"></span><span class="cl-badge" id="t-machine-lock-badge" hidden></span></span>
               <select id="t-kind" data-pick="chip" data-title="本次执行 Agent" title="本次执行 Agent" hidden></select>
+              <span class="chip-loading" id="t-model-loading" role="status" aria-live="polite" hidden><span class="chip-spin" aria-hidden="true"></span><span>加载模型中…</span></span>
               <select id="t-model" data-pick="chip" data-title="本次执行模型" title="本次执行模型" hidden></select>
               <select id="t-effort" data-pick="chip" data-title="本次思考强度" title="本次思考强度" hidden></select>
               <button type="button" class="chip-reset" id="t-reset" hidden title="取消本次指定，恢复自动派活">× 自动</button>

@@ -2067,9 +2067,19 @@
     superAsks.delete(pane);
   });
 
-  // Models and thinking efforts each agent offers, per computer (asked once per page).
+  // Models and thinking efforts each agent offers, per computer (SWR + localStorage).
   const EFFORT_LABEL = { off: "关闭", none: "关闭", minimal: "最低", low: "低", medium: "中", high: "高", xhigh: "很高", max: "最高", ultra: "极致" };
+  const MODEL_CATALOG_STORE_KEY = "modelCatalog";
+  const MODEL_FRESH_TTL_MS = 10 * 60 * 1000;
+  const MODEL_EMPTY_TTL_MS = 10 * 1000;
+  const MODEL_STALE_RETRY_MS = 60 * 1000;
+  const MODEL_PERSIST_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+  const MODEL_PERSIST_MAX_KEYS = 32;
   const modelInfo = {};
+  let pendingModelChipRefresh = false;
+  let composerPrewarmTimer = 0;
+  let composerPrewarmIdleId = 0;
+  let composerPrewarmScheduled = false;
   // agy models lists each available reasoning variant as its own launch ID.
   function agyCatalog(info) {
     const groups = new Map();
@@ -2108,6 +2118,156 @@
       default_effort: info.default_effort || defAlias?.effort || "",
     };
   }
+  function sanitizeRawModelInfo(info, kind) {
+    if (!info || typeof info !== "object" || !Array.isArray(info.models)) return null;
+    const models = [];
+    for (const m of info.models) {
+      if (!m || typeof m !== "object") continue;
+      const id = typeof m.id === "string" ? m.id.trim() : "";
+      if (!id) continue;
+      const clean = { id };
+      if (typeof m.label === "string" && m.label) clean.label = m.label;
+      if (typeof m.note === "string" && m.note) clean.note = m.note;
+      if (Array.isArray(m.efforts)) clean.efforts = m.efforts.filter((e) => typeof e === "string" && e);
+      models.push(clean);
+    }
+    if (!models.length) return null;
+    const out = {
+      kind: engineKey(info.kind || kind) || kind,
+      models,
+      efforts: Array.isArray(info.efforts) ? info.efforts.filter((e) => typeof e === "string" && e) : [],
+    };
+    if (typeof info.default === "string" && info.default) out.default = info.default;
+    if (typeof info.default_effort === "string" && info.default_effort) out.default_effort = info.default_effort;
+    if (Array.isArray(info.default_efforts)) out.default_efforts = info.default_efforts.filter((e) => typeof e === "string" && e);
+    return out;
+  }
+  function modelCatalogSig(res) {
+    if (!res || typeof res !== "object") return "";
+    return JSON.stringify([
+      res.default || "",
+      res.default_effort || "",
+      Array.isArray(res.default_efforts) ? res.default_efforts : null,
+      (res.models || []).map((m) => [m.id || "", m.label || "", m.note || "", Array.isArray(m.efforts) ? m.efforts : null]),
+    ]);
+  }
+  function loadPersistedModels(kind, machine) {
+    const map = store.get(MODEL_CATALOG_STORE_KEY, null);
+    if (!map || typeof map !== "object") return null;
+    const rec = map[kind + "@" + (machine || "")];
+    if (!rec || typeof rec !== "object") return null;
+    const at = Number(rec.at);
+    if (!Number.isFinite(at) || at <= 0) return null;
+    const now = Date.now();
+    if (now - at > MODEL_PERSIST_MAX_AGE_MS) return null;
+    const raw = sanitizeRawModelInfo(rec.raw || rec.info, kind);
+    if (!raw) return null;
+    const resolved = kind === "agy" ? agyCatalog(raw) : raw;
+    if (!resolved?.models?.length) return null;
+    return { at, raw, resolved, sig: modelCatalogSig(resolved) };
+  }
+  function savePersistedModels(kind, machine, raw, at) {
+    const clean = sanitizeRawModelInfo(raw, kind);
+    if (!clean) return;
+    const now = Date.now();
+    const prevMap = store.get(MODEL_CATALOG_STORE_KEY, null);
+    const nextMap = {};
+    if (prevMap && typeof prevMap === "object") {
+      for (const [k, v] of Object.entries(prevMap)) {
+        if (!v || typeof v !== "object") continue;
+        const vAt = Number(v.at);
+        if (!Number.isFinite(vAt) || vAt <= 0 || now - vAt > MODEL_PERSIST_MAX_AGE_MS) continue;
+        nextMap[k] = v;
+      }
+    }
+    nextMap[kind + "@" + (machine || "")] = { at, raw: clean };
+    const entries = Object.entries(nextMap);
+    if (entries.length > MODEL_PERSIST_MAX_KEYS) {
+      entries.sort((a, b) => (Number(b[1]?.at) || 0) - (Number(a[1]?.at) || 0));
+      const trimmed = {};
+      for (const [k, v] of entries.slice(0, MODEL_PERSIST_MAX_KEYS)) trimmed[k] = v;
+      store.set(MODEL_CATALOG_STORE_KEY, trimmed);
+      return;
+    }
+    store.set(MODEL_CATALOG_STORE_KEY, nextMap);
+  }
+  function hydrateModelEntry(kind, machine) {
+    kind = engineKey(kind);
+    if (!ENGINE_KINDS.has(kind)) return null;
+    const key = kind + "@" + (machine || "");
+    if (modelInfo[key]) return modelInfo[key];
+    const persisted = loadPersistedModels(kind, machine);
+    if (!persisted) return null;
+    const now = Date.now();
+    const fresh = persisted.at <= now + 60000 && now - persisted.at < MODEL_FRESH_TTL_MS;
+    const entry = {
+      at: persisted.at,
+      expires: fresh ? persisted.at + MODEL_FRESH_TTL_MS : 0,
+      retryAfter: 0,
+      hasCatalog: true,
+      resolved: persisted.resolved,
+      sig: persisted.sig,
+      inflight: null,
+    };
+    modelInfo[key] = entry;
+    return entry;
+  }
+  function peekModels(kind, machine) {
+    const entry = hydrateModelEntry(kind, machine);
+    return entry?.hasCatalog ? entry.resolved : null;
+  }
+  function fetchModelsNetwork(kind, machine, entry) {
+    if (entry.inflight) return entry.inflight;
+    const agy = kind === "agy";
+    const q = new URLSearchParams({ kind });
+    if (machine) q.set("machine", machine);
+    const prevSig = entry.hasCatalog ? entry.sig : "";
+    const req = api("/api/models?" + q).then((info) => {
+      const now = Date.now();
+      const raw = sanitizeRawModelInfo(info, kind);
+      if (raw) {
+        const res = agy ? agyCatalog(raw) : raw;
+        const nextSig = modelCatalogSig(res);
+        entry.at = now;
+        entry.expires = now + MODEL_FRESH_TTL_MS;
+        entry.retryAfter = 0;
+        entry.hasCatalog = true;
+        entry.resolved = res;
+        entry.sig = nextSig;
+        savePersistedModels(kind, machine, raw, now);
+        if (prevSig && nextSig !== prevSig) {
+          onModelCatalogUpdated(kind, machine, res);
+        }
+        return res;
+      }
+      if (entry.hasCatalog && entry.resolved) {
+        entry.retryAfter = now + MODEL_STALE_RETRY_MS;
+        return entry.resolved;
+      }
+      const empty = { models: [], efforts: [] };
+      entry.resolved = empty;
+      entry.hasCatalog = false;
+      entry.sig = "";
+      entry.expires = now + MODEL_EMPTY_TTL_MS;
+      return empty;
+    }).catch(() => {
+      const now = Date.now();
+      if (entry.hasCatalog && entry.resolved) {
+        entry.retryAfter = now + MODEL_STALE_RETRY_MS;
+        return entry.resolved;
+      }
+      const empty = { models: [], efforts: [] };
+      entry.resolved = empty;
+      entry.hasCatalog = false;
+      entry.sig = "";
+      entry.expires = now + MODEL_EMPTY_TTL_MS;
+      return empty;
+    }).finally(() => {
+      if (entry.inflight === req) entry.inflight = null;
+    });
+    entry.inflight = req;
+    return req;
+  }
   function effortsFor(info, model) {
     if (!model && info.default_efforts) return info.default_efforts;
     return info.models?.find(m => m.id === (model || info.default))?.efforts || [];
@@ -2121,24 +2281,86 @@
   async function modelsFor(kind, machine) {
     kind = engineKey(kind);
     if (!ENGINE_KINDS.has(kind)) return { models: [], efforts: [] };
-    const agy = kind === "agy";
     const key = kind + "@" + (machine || "");
-    if (!modelInfo[key] || Date.now() >= modelInfo[key].expires) {
-      const q = new URLSearchParams({ kind });
-      if (machine) q.set("machine", machine);
-      const entry = { expires: Date.now() + 600000 };
-      entry.data = api("/api/models?" + q).then(info => {
-        const res = agy ? agyCatalog(info) : info;
-        entry.resolved = res;
-        if (!(res && res.models && res.models.length)) entry.expires = Date.now() + 10000;
-        return res;
-      }).catch(() => {
-        entry.expires = Date.now() + 10000;
-        return { models: [], efforts: [] };
-      });
+    let entry = hydrateModelEntry(kind, machine);
+    if (!entry) {
+      entry = { at: 0, expires: 0, retryAfter: 0, hasCatalog: false, resolved: null, sig: "", inflight: null };
       modelInfo[key] = entry;
     }
-    return modelInfo[key].data;
+    const now = Date.now();
+    if (entry.resolved && now < entry.expires) {
+      return entry.resolved;
+    }
+    if (entry.hasCatalog && entry.resolved) {
+      if (!entry.inflight && now >= entry.retryAfter) {
+        fetchModelsNetwork(kind, machine, entry);
+      }
+      return entry.resolved;
+    }
+    return fetchModelsNetwork(kind, machine, entry);
+  }
+  function resolveComposerModelMachine(t = target) {
+    const lockInfo = typeof composerProjectLockInfo === "function"
+      ? composerProjectLockInfo()
+      : { mode: "auto", hidesMachine: false, hasPinnedMachine: false, machine: "" };
+    if (lockInfo.hasPinnedMachine) return lockInfo.machine;
+    if (lockInfo.mode === "github_repo") {
+      return targetDefault?.machine || preferredWorkMachine("") || "";
+    }
+    return t?.machine === "local" ? "" : (t?.machine || targetDefault?.machine || preferredWorkMachine("") || "");
+  }
+  function onModelCatalogUpdated(kind, machine) {
+    if (!overrideOpen || !target?.kind) return;
+    if (engineKey(target.kind) !== kind) return;
+    if (resolveComposerModelMachine(target) !== (machine || "")) return;
+    const modSel = $("#t-model"), effSel = $("#t-effort");
+    if (pickOpen && (pickOpen === modSel || pickOpen === effSel)) {
+      pendingModelChipRefresh = true;
+      return;
+    }
+    renderModelChips(target);
+  }
+  function schedulePendingModelChipRefresh() {
+    if (!pendingModelChipRefresh) return;
+    Promise.resolve().then(() => {
+      if (!pendingModelChipRefresh || pickOpen) return;
+      pendingModelChipRefresh = false;
+      if (overrideOpen && target?.kind) renderModelChips(target);
+    });
+  }
+  function prewarmComposerModels(explicitMachine) {
+    if (!(state.machines && state.machines.length)) return;
+    const mId = explicitMachine !== undefined
+      ? (explicitMachine === "local" ? "" : (explicitMachine || targetDefault?.machine || preferredWorkMachine("") || ""))
+      : resolveComposerModelMachine(target);
+    const mObj = state.machines.find((m) => !m.hub && (m.id || "") === mId);
+    if (!mObj || isAgentlessHub(mObj)) return;
+    if (mObj.local ? mObj.online === false : !mObj.online) return;
+    for (const kind of ["codex", "agy"]) {
+      if (Array.isArray(mObj.agents) && !mObj.agents.includes(kind)) continue;
+      modelsFor(kind, mId).catch(() => {});
+    }
+  }
+  function scheduleComposerModelPrewarm(delayMs = 1200) {
+    if (composerPrewarmScheduled) return;
+    if (typeof isLoginVisible === "function" && isLoginVisible()) return;
+    if (view !== "collie" || document.hidden) return;
+    composerPrewarmScheduled = true;
+    const run = () => {
+      composerPrewarmScheduled = false;
+      composerPrewarmTimer = 0;
+      composerPrewarmIdleId = 0;
+      if ((typeof isLoginVisible === "function" && isLoginVisible()) || view !== "collie" || document.hidden) return;
+      prewarmComposerModels();
+    };
+    composerPrewarmTimer = setTimeout(() => {
+      composerPrewarmTimer = 0;
+      if (typeof requestIdleCallback === "function") {
+        composerPrewarmIdleId = requestIdleCallback(run, { timeout: 2500 });
+      } else {
+        run();
+      }
+    }, delayMs);
   }
   // Remember last selected model & effort per agent@machine across reloads.
   const modelMemKey = (kind, machine) => (engineKey(kind) || "codex") + "@" + (machine || "");
@@ -2277,12 +2499,17 @@
     }
     const autoPill = $("#t-auto-pill"), labelEl = $("#cbar-label"), resetBtn = $("#t-reset");
     const mSel = $("#t-machine"), kSel = $("#t-kind"), modSel = $("#t-model"), effSel = $("#t-effort");
+    const lockEl = $("#t-machine-lock"), lockText = $("#t-machine-lock-text"), lockBadge = $("#t-machine-lock-badge");
+    const loadingEl = $("#t-model-loading");
     if (!mSel || !kSel || !modSel || !effSel) return;
 
     if (!overrideOpen) {
+      pendingModelChipRefresh = false;
       if (autoPill) autoPill.hidden = false;
       if (labelEl) labelEl.hidden = true;
       if (resetBtn) resetBtn.hidden = true;
+      if (lockEl) lockEl.hidden = true;
+      if (loadingEl) loadingEl.hidden = true;
       for (const s of [mSel, kSel, modSel, effSel]) { s.hidden = true; syncPick(s); }
       return;
     }
@@ -2309,7 +2536,40 @@
       mSel.hidden = true;
       syncPick(mSel);
       mSel._pick?.classList.remove("changed");
+      if (lockEl) {
+        const isOffline = Boolean(lockInfo.offline);
+        let text = "";
+        let badge = "";
+        let tip = "";
+        if (lockInfo.mode === "project") {
+          const mLabel = machineName(lockInfo.machine);
+          const projName = lockInfo.project?.name || "";
+          text = `随项目 · ${mLabel}`;
+          badge = isOffline ? "离线" : "";
+          tip = `当前已选项目${projName ? `「${projName}」` : ""}绑定在 ${mLabel}${isOffline ? "（当前离线）" : ""}，清除项目锁定后可切换电脑`;
+        } else if (lockInfo.mode === "temp_dir") {
+          const mLabel = machineName(lockInfo.machine);
+          text = `随目录 · ${mLabel}`;
+          badge = isOffline ? "离线" : "";
+          tip = `当前临时目录绑定在 ${mLabel}${isOffline ? "（当前离线）" : ""}，清除目录锁定后可切换电脑`;
+        } else if (lockInfo.mode === "github_repo") {
+          text = "仅远端仓";
+          tip = "当前锁定 GitHub 仅远端仓库（无本地工作区），不可指定本地电脑；清除远端仓锁定或改选已绑定项目后可切换";
+        }
+        lockEl.hidden = false;
+        lockEl.title = tip;
+        lockEl.setAttribute?.("aria-label", tip);
+        if (lockEl.dataset) lockEl.dataset.lockMode = lockInfo.mode;
+        lockEl.setAttribute?.("data-lock-mode", lockInfo.mode);
+        lockEl.classList?.toggle("is-offline", isOffline);
+        if (lockText) lockText.textContent = text;
+        if (lockBadge) {
+          lockBadge.textContent = badge;
+          lockBadge.hidden = !badge;
+        }
+      }
     } else {
+      if (lockEl) lockEl.hidden = true;
       let mHtml = `<option value="" data-short="自动电脑" data-sub="按涉及的项目或当前在线电脑自动判断" ${mVal === "" ? "selected" : ""}>自动选择电脑</option>`;
       mHtml += ms.map((m) => {
         const val = m.local ? "local" : m.id;
@@ -2351,41 +2611,27 @@
     renderModelChips(cur);
   }
 
-  async function renderModelChips(resolvedT) {
-    const seq = ++chipSeq;
-    const modSel = $("#t-model"), effSel = $("#t-effort");
-    if (!modSel || !effSel) return;
-    const t = resolvedT || target || { machine: "", kind: "", model: "", effort: "" };
-    if (!overrideOpen || !t.kind) {
-      modSel.hidden = true; effSel.hidden = true;
-      syncPick(modSel); syncPick(effSel);
+  function applyModelChipsData(modSel, effSel, loadingEl, info, t) {
+    if (pickOpen && (pickOpen === modSel || pickOpen === effSel)) {
+      pendingModelChipRefresh = true;
       return;
     }
-    const lockInfo = typeof composerProjectLockInfo === "function"
-      ? composerProjectLockInfo()
-      : { mode: "auto", hidesMachine: false, hasPinnedMachine: false, machine: "" };
-    const queryM = lockInfo.hasPinnedMachine
-      ? lockInfo.machine
-      : lockInfo.mode === "github_repo"
-        ? (targetDefault?.machine || preferredWorkMachine("") || "")
-        : (t.machine === "local" ? "" : (t.machine || targetDefault?.machine || preferredWorkMachine("") || ""));
-    const info = await modelsFor(t.kind, queryM).catch(() => ({ models: [], efforts: [] }));
-    if (seq !== chipSeq || !overrideOpen || !target?.kind) return;
-    const list = [...(info.models || [])];
-    const { model, effort } = modelChoice(info, t.model, t.effort);
+    if (loadingEl) loadingEl.hidden = true;
+    const list = [...(info?.models || [])];
+    const { model, effort } = modelChoice(info || { models: [], efforts: [] }, t.model, t.effort);
     if (t === target) Object.assign(target, { model, effort });
     if (model && !list.some((m) => m.id === model)) list.unshift({ id: model });
     const short = (id) => id.split("/").pop();
-    const defShort = info.default ? short(info.default) : "默认模型";
-    let html = `<option value="" data-short="${esc(defShort)}" data-sub="${esc(info.default ? "默认（" + info.default + "）" : "使用默认模型")}" ${!model ? "selected" : ""}>默认${info.default ? "（" + esc(short(info.default)) + "）" : ""}</option>`;
+    const defShort = info?.default ? short(info.default) : "默认模型";
+    let html = `<option value="" data-short="${esc(defShort)}" data-sub="${esc(info?.default ? "默认（" + info.default + "）" : "使用默认模型")}" ${!model ? "selected" : ""}>默认${info?.default ? "（" + esc(short(info.default)) + "）" : ""}</option>`;
     html += list.map((m) => `<option value="${esc(m.id)}" data-short="${esc(m.label && m.label.length <= 24 ? m.label : short(m.id))}" data-sub="${esc(m.label && m.label !== m.id ? m.id : "")}" ${m.id === model ? "selected" : ""}>${esc(m.label || m.id)}</option>`).join("");
     if (modSel._html !== html) { modSel._html = html; modSel.innerHTML = html; }
     modSel.value = model;
     modSel.hidden = false;
 
-    const effs = effortsFor(info, model);
+    const effs = effortsFor(info || { models: [], efforts: [] }, model);
     const eff = effs.includes(effort) ? effort : "";
-    const defE = effs.includes(info.default_effort) ? info.default_effort : "";
+    const defE = effs.includes(info?.default_effort) ? info.default_effort : "";
     let ehtml = `<option value="" data-short="思考 · ${esc(EFFORT_LABEL[defE] || defE || "默认")}" data-sub="默认思考强度" ${!eff ? "selected" : ""}>默认${defE ? "（" + esc(EFFORT_LABEL[defE] || defE) + "）" : ""}</option>`;
     ehtml += effs.map((e) => `<option value="${esc(e)}" data-short="思考 · ${esc(EFFORT_LABEL[e] || e)}" data-sub="${esc(e)}" ${e === eff ? "selected" : ""}>${esc(EFFORT_LABEL[e] || e)}</option>`).join("");
     if (effSel._html !== ehtml) { effSel._html = ehtml; effSel.innerHTML = ehtml; }
@@ -2395,6 +2641,40 @@
     syncPick(modSel); syncPick(effSel);
     modSel._pick?.classList.toggle("changed", Boolean(model));
     effSel._pick?.classList.toggle("changed", Boolean(eff));
+  }
+
+  async function renderModelChips(resolvedT) {
+    const seq = ++chipSeq;
+    const modSel = $("#t-model"), effSel = $("#t-effort"), loadingEl = $("#t-model-loading");
+    if (!modSel || !effSel) return;
+    const t = resolvedT || target || { machine: "", kind: "", model: "", effort: "" };
+    if (!overrideOpen || !t.kind) {
+      pendingModelChipRefresh = false;
+      if (loadingEl) loadingEl.hidden = true;
+      modSel.hidden = true; effSel.hidden = true;
+      syncPick(modSel); syncPick(effSel);
+      return;
+    }
+    const queryM = resolveComposerModelMachine(t);
+    const cached = peekModels(t.kind, queryM);
+    const entry = hydrateModelEntry(t.kind, queryM);
+    if (cached) {
+      applyModelChipsData(modSel, effSel, loadingEl, cached, t);
+      modelsFor(t.kind, queryM).catch(() => {});
+      return;
+    }
+    if (entry?.resolved && Date.now() < entry.expires) {
+      applyModelChipsData(modSel, effSel, loadingEl, entry.resolved, t);
+      return;
+    }
+    if (pickOpen && (pickOpen === modSel || pickOpen === effSel)) closePick(false);
+    modSel.hidden = true; effSel.hidden = true;
+    syncPick(modSel); syncPick(effSel);
+    if (loadingEl) loadingEl.hidden = false;
+    const info = await modelsFor(t.kind, queryM).catch(() => ({ models: [], efforts: [] }));
+    if (seq !== chipSeq || !overrideOpen || !target?.kind) return;
+    if (loadingEl) loadingEl.hidden = true;
+    applyModelChipsData(modSel, effSel, loadingEl, info, target);
   }
 
   const effectiveChipMachine = () => {
@@ -2408,6 +2688,7 @@
     overrideOpen = true;
     target = { machine: "", kind: "", model: "", effort: "" };
     renderTarget().then(() => {
+      prewarmComposerModels();
       const mSel = $("#t-machine");
       const kSel = $("#t-kind");
       if (mSel && !mSel.hidden) openPick(mSel);
@@ -2417,6 +2698,7 @@
   $("#t-machine").addEventListener("change", (e) => {
     pick({ machine: e.target.value });
     renderTarget();
+    prewarmComposerModels(e.target.value);
   });
   $("#t-kind").addEventListener("change", (e) => {
     const k = e.target.value;

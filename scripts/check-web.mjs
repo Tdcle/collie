@@ -5079,6 +5079,7 @@ async function runRoleUnionAndImageMachineTests() {
   await new Promise((r) => setTimeout(r, 0));
 
   const fx = ctx.window.fixture;
+  const prewarmedUrls = [...probedUrls];
   probedUrls.length = 0;
 
   // A. Role models: auto machine ("") aggregates Hub + Win union, merges efforts, annotates Win-only model, adds __custom.
@@ -5092,7 +5093,7 @@ async function runRoleUnionAndImageMachineTests() {
   };
   await fx.fillRoleModels(form);
   assert(probedUrls.some((u) => !u.includes("machine=")), "Expected auto role model probe to query Hub");
-  assert(probedUrls.some((u) => u.includes("machine=wlc")), "Expected auto role model probe to query Win (wlc)");
+  assert([...prewarmedUrls, ...probedUrls].some((u) => u.includes("machine=wlc")), "Expected auto role model probe (or #/collie idle prewarm) to query Win (wlc)");
   const optCodex = form.role_model.options.find((o) => o.value === "gpt-6.3-codex");
   const optAstra = form.role_model.options.find((o) => o.value === "gpt-6.3-astra");
   const optCustom = form.role_model.options.find((o) => o.value === "__custom");
@@ -10013,10 +10014,436 @@ function runMarkdownInlineCodeLinkAndUIPolishTests() {
   assert(cssAll.includes(".msg.assistant a:not(.re) > code"), "Expected subtle inline-code-in-link styling");
 }
 
+async function runComposerModelsSWRAndLockTests() {
+  // 1) Static HTML & Alpine Slate CSS contracts
+  const indexHTML = fs.readFileSync("web/index.html", "utf8");
+  assert(indexHTML.includes('id="t-machine-lock"') && indexHTML.includes('id="t-machine-lock-text"') && indexHTML.includes('id="t-machine-lock-badge"'),
+    "web/index.html must include readonly #t-machine-lock elements");
+  assert(indexHTML.includes('id="t-model-loading"') && indexHTML.includes("加载模型中…"),
+    "web/index.html must include #t-model-loading placeholder");
+  const idxMachine = indexHTML.indexOf('id="t-machine"');
+  const idxLock = indexHTML.indexOf('id="t-machine-lock"');
+  const idxKind = indexHTML.indexOf('id="t-kind"');
+  const idxLoading = indexHTML.indexOf('id="t-model-loading"');
+  const idxModel = indexHTML.indexOf('id="t-model"');
+  assert(idxMachine > 0 && idxLock > idxMachine && idxKind > idxLock && idxLoading > idxKind && idxModel > idxLoading,
+    "Dispatch chip order must be #t-machine -> #t-machine-lock -> #t-kind -> #t-model-loading -> #t-model");
+
+  const quotaCSS = fs.readFileSync("web/css/04-brain-trajectory-quota.css", "utf8");
+  const convCSS = fs.readFileSync("web/css/01-conversation-composer.css", "utf8");
+  const lockRule = (quotaCSS.match(/^\.chip-lock\s*\{[^}]+\}/m)?.[0] || "");
+  const loadRule = (quotaCSS.match(/^\.chip-loading\s*\{[^}]+\}/m)?.[0] || "");
+  assert(lockRule.includes("border-radius: var(--r-sm)") && lockRule.includes("var(--ctl-border-hover)"),
+    ".chip-lock must use --r-sm and --ctl-border-hover");
+  assert(loadRule.includes("border-radius: var(--r-sm)") && loadRule.includes("var(--ctl-border)"),
+    ".chip-loading must use --r-sm and --ctl-border");
+  for (const [name, blk] of [[".chip-lock", lockRule], [".chip-loading", loadRule]]) {
+    assert(!/999px/.test(blk), `${name} must not use 999px pill radius`);
+    assert(!/--signal-soft/.test(blk), `${name} must not use blue --signal-soft fill`);
+  }
+  assert(convCSS.includes("#super-composer .chip-lock") && convCSS.includes("#super-composer .chip-loading"),
+    "01-conversation-composer.css must define compact mobile rules for .chip-lock and .chip-loading");
+
+  const createDeferred = () => {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  };
+
+  const makeHarness = async ({
+    localInit = {},
+    workerMachine = "wlc",
+    machines = [
+      { id: "", name: "Hub", os: "linux/amd64", home: "/home/ubuntu", local: true, online: true, agents: ["codex"] },
+      { id: "wlc", name: "Win", os: "windows/amd64", home: "C:\\Users\\alice", local: false, online: true, agents: ["codex", "agy"] },
+      { id: "mac-off", name: "Mac", os: "darwin/arm64", home: "/Users/alice", local: false, online: false, agents: ["codex", "agy"] },
+    ],
+    projects = [
+      { id: "prj_win", name: "CollieWin", machine: "wlc", cwd: "C:\\work\\collie", kind: "codex" },
+      { id: "prj_off", name: "OfflineProj", machine: "mac-off", cwd: "/Users/alice/app", kind: "codex" },
+    ],
+    modelsHandler = null,
+    initHash = "#/collie",
+  } = {}) => {
+    const RealDate = Date;
+    let nowMs = 1_800_000_000_000;
+    class FakeDate extends RealDate {
+      constructor(...args) { super(...(args.length ? args : [nowMs])); }
+      static now() { return nowMs; }
+    }
+    const els = new Map();
+    const elListeners = new Map();
+    const localMap = new Map(Object.entries(localInit));
+    const modelCalls = [];
+    let curModelsHandler = modelsHandler;
+
+    const makeEl = (id = "") => {
+      const classes = new Set();
+      const attrs = new Map();
+      const el = {
+        id, hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false, disabled: false,
+        dataset: {}, style: { setProperty() {} },
+        children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 600, clientHeight: 600, offsetWidth: 260,
+        selectedOptions: [],
+        classList: {
+          add(...cs) { cs.forEach((c) => c && classes.add(c)); },
+          remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+          toggle(c, f) { const on = f === undefined ? !classes.has(c) : Boolean(f); if (on) classes.add(c); else classes.delete(c); return on; },
+          contains(c) { return classes.has(c); },
+        },
+        addEventListener(ev, fn) {
+          const k = `${id}:${ev}`;
+          (elListeners.get(k) || elListeners.set(k, []).get(k)).push(fn);
+        },
+        removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+        removeAttribute(k) { attrs.delete(k); },
+        focus() { ctx.document.activeElement = el; },
+        select() {}, click() {}, scrollTo() {}, scrollIntoView() {},
+        getBoundingClientRect() { return { left: 0, top: 0, right: 200, bottom: 40, width: 80, height: 32 }; },
+        querySelector: (s) => getEl(s),
+        querySelectorAll: () => [],
+        closest: () => null,
+        showModal() { el.open = true; },
+        close() { el.open = false; },
+      };
+      el.parentElement = el;
+      el.parentNode = el;
+      return el;
+    };
+    const getEl = (s) => {
+      if (!els.has(s)) els.set(s, makeEl(s));
+      return els.get(s);
+    };
+    for (const id of [
+      "#app", "#login", "#v-collie", "#v-panel", "#v-devices", "#v-ext", "#detail",
+      "#super-composer", "#super-input", "#super-thread",
+      "#t-auto-pill", "#cbar-label", "#t-reset", "#t-machine", "#t-machine-lock",
+      "#t-machine-lock-text", "#t-machine-lock-badge", "#t-kind", "#t-model-loading", "#t-model", "#t-effort",
+      "#composer-proj-wrap", "#composer-proj-btn", "#composer-proj-ico", "#composer-proj-kind", "#composer-proj-label", "#composer-proj-badge", "#composer-proj-clear",
+      "#toasts",
+    ]) {
+      getEl(id);
+    }
+    for (const selId of ["#t-machine", "#t-kind", "#t-model", "#t-effort"]) {
+      const sel = getEl(selId);
+      const pv = makeEl(selId + "-pv");
+      const pickBtn = makeEl(selId + "-pick");
+      pickBtn.querySelector = (s) => s === ".pv" ? pv : makeEl(s);
+      sel._pick = pickBtn;
+    }
+
+    const ctx = {
+      console, Date: FakeDate,
+      setTimeout: (fn, ms) => {
+        if (ms >= 1000) {
+          const t = globalThis.setTimeout(fn, ms);
+          t.unref?.();
+          return t;
+        }
+        return ms > 0 ? globalThis.setTimeout(fn, Math.min(ms, 5)) : (Promise.resolve().then(fn), 1);
+      },
+      clearTimeout: (id) => globalThis.clearTimeout(id),
+      setInterval: () => 1, clearInterval() {},
+      requestAnimationFrame: (fn) => { fn(); return 1; }, cancelAnimationFrame() {},
+      URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController,
+      crypto: globalThis.crypto, CSS: { escape: (s) => s },
+      innerWidth: 1440, innerHeight: 900, isSecureContext: true,
+      navigator: { platform: "Win32", clipboard: { writeText: async () => {} } },
+      localStorage: {
+        getItem: (k) => localMap.has(k) ? localMap.get(k) : null,
+        setItem: (k, v) => localMap.set(k, String(v)),
+        removeItem: (k) => localMap.delete(k),
+      },
+      sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      location: {
+        href: "https://127.0.0.1/" + initHash, origin: "https://127.0.0.1",
+        pathname: "/", search: "", hash: initHash, hostname: "127.0.0.1", protocol: "https:",
+        replace(h) { this.hash = h; }, reload() {},
+      },
+      history: { state: { collieIdx: 0 }, replaceState() {} },
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+      MutationObserver: class { observe() {} },
+      EventSource: class { constructor() { this.readyState = 1; } addEventListener() {} close() {} },
+      Event: class { constructor(t) { this.type = t; } },
+      CustomEvent: class { constructor(t, o) { this.type = t; this.detail = o?.detail; } },
+      dispatchEvent() {}, addEventListener() {},
+      document: {
+        hidden: false, title: "Collie", body: getEl("body"), documentElement: getEl("html"), activeElement: null,
+        hasFocus: () => true,
+        getElementById: (id) => getEl("#" + id),
+        querySelector: (s) => getEl(s),
+        querySelectorAll: () => [],
+        createElement: (t) => makeEl(t),
+        addEventListener() {}, removeEventListener() {}, dispatchEvent() {},
+      },
+      fetch: async (u) => {
+        const s = String(u);
+        const jsonRes = (status, data) => ({
+          ok: status >= 200 && status < 300, status, statusText: String(status),
+          headers: { get: () => "" },
+          json: async () => data,
+        });
+        if (s.startsWith("/api/models?")) {
+          const qp = new URL(s, "https://127.0.0.1").searchParams;
+          const kind = qp.get("kind") || "";
+          const machine = qp.get("machine") || "";
+          modelCalls.push({ url: s, kind, machine });
+          if (curModelsHandler) {
+            const res = await curModelsHandler({ kind, machine, url: s });
+            if (res && res.status && res.status >= 400) return jsonRes(res.status, res.data || { error: "fail" });
+            return jsonRes(200, res);
+          }
+          return jsonRes(200, { kind, models: [], efforts: [] });
+        }
+        if (s.includes("/api/devices")) return jsonRes(500, { error: "skip" });
+        if (s.includes("/api/super/settings")) {
+          return jsonRes(200, { settings: { router_kind: "codex", router_machine: "", worker_kind: "codex", worker_machine: workerMachine, worker_model: "", worker_effort: "", roles: [] } });
+        }
+        if (s.includes("/api/super")) return jsonRes(200, { router: { alive: true, status: "idle", kind: "codex" }, entries: [], workers: [], pending: [] });
+        if (s.includes("/api/external")) return jsonRes(200, { sessions: [] });
+        if (s.includes("/api/history")) return jsonRes(200, { sessions: [] });
+        if (s.includes("/api/quotas")) return jsonRes(200, { machines: [] });
+        return jsonRes(200, { ok: true, machines, projects, agents: [], shells: [], hubs: [], session_meta: {} });
+      },
+    };
+    ctx.window = ctx; ctx.self = ctx;
+    vm.createContext(ctx);
+    vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+    vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+    vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+    vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+    vm.runInContext(withFixture(appJS, "modelsFor, peekModels, modelChoice, effortsFor, prewarmComposerModels, scheduleComposerModelPrewarm, renderTarget, renderModelChips, setComposerProject, closePick, setPickOpen(s) { pickOpen = s; }, setOverrideOpen(v) { overrideOpen = v; }, setTarget(t) { target = t; }, getOverrideState() { return { overrideOpen, target }; }, getView() { return view; }, setView(v) { view = v; }"), ctx, { filename: "web/app.js" });
+    await new Promise((r) => setTimeout(r, 30));
+
+    const emit = async (sel, ev, payload = {}) => {
+      for (const fn of (elListeners.get(`${sel}:${ev}`) || [])) await fn(payload);
+    };
+    return {
+      ctx, getEl, localMap, modelCalls, emit,
+      getNow: () => nowMs,
+      advanceMs: (ms) => { nowMs += ms; },
+      setModelsHandler: (fn) => { curModelsHandler = fn; },
+    };
+  };
+
+  const rawAgyV1 = {
+    kind: "agy",
+    default: "gemini-4-neon-medium",
+    models: [
+      { id: "gemini-4-neon-low", label: "Gemini 4 Neon (Low)" },
+      { id: "gemini-4-neon-medium", label: "Gemini 4 Neon (Medium)" },
+      { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
+    ],
+    efforts: [],
+  };
+  const rawAgyV2 = {
+    kind: "agy",
+    default: "gemini-4-neon-medium",
+    models: [
+      ...rawAgyV1.models,
+      { id: "gemini-4-pro-low", label: "Gemini 4 Pro (Low)" },
+      { id: "gemini-4-pro-high", label: "Gemini 4 Pro (High)" },
+    ],
+    efforts: [],
+  };
+
+  // 2) Cold loading placeholder + persistence
+  const coldDef = createDeferred();
+  const hCold = await makeHarness({
+    modelsHandler: ({ kind, machine }) => {
+      if (kind === "agy" && machine === "wlc") return coldDef.promise;
+      return { kind, models: [], efforts: [] };
+    },
+  });
+  hCold.ctx.fixture.setOverrideOpen(true);
+  hCold.ctx.fixture.setTarget({ machine: "wlc", kind: "agy", model: "", effort: "" });
+  const renderP = hCold.ctx.fixture.renderModelChips();
+  assert.equal(hCold.getEl("#t-model-loading").hidden, false, "Cold probe must show #t-model-loading");
+  assert.equal(hCold.getEl("#t-model").hidden, true, "Cold probe must hide #t-model while loading");
+  assert.equal(hCold.getEl("#t-effort").hidden, true, "Cold probe must hide #t-effort while loading");
+  coldDef.resolve(rawAgyV1);
+  await renderP;
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(hCold.getEl("#t-model-loading").hidden, true, "Resolved probe must hide #t-model-loading");
+  assert.equal(hCold.getEl("#t-model").hidden, false, "Resolved probe must show #t-model");
+  assert.equal(hCold.getEl("#t-effort").hidden, false, "Resolved probe must show #t-effort");
+  assert(hCold.getEl("#t-model").innerHTML.includes("Gemini 4 Neon"));
+  const savedCatalogRaw = hCold.localMap.get("collie.modelCatalog");
+  assert(savedCatalogRaw, "Successful non-empty probe must persist to localStorage collie.modelCatalog");
+  assert.equal(JSON.parse(savedCatalogRaw)["agy@wlc"].raw.models.length, 3, "Persisted entry must keep raw pre-agyCatalog models");
+
+  // 3) Fresh reload SWR hit (0ms synchronous render, 0 network requests, aliases Map reconstructed)
+  const hFresh = await makeHarness({
+    localInit: { "collie.modelCatalog": savedCatalogRaw },
+    modelsHandler: ({ kind, machine }) => {
+      if (kind === "agy" && machine === "wlc") {
+        throw new Error("Fresh persisted cache must not hit /api/models for agy@wlc");
+      }
+      return { kind, models: [], efforts: [] };
+    },
+  });
+  hFresh.ctx.fixture.setOverrideOpen(true);
+  hFresh.ctx.fixture.setTarget({ machine: "wlc", kind: "agy", model: "", effort: "" });
+  hFresh.ctx.fixture.renderModelChips();
+  assert.equal(hFresh.getEl("#t-model-loading").hidden, true, "Fresh persisted cache must never show loading placeholder");
+  assert.equal(hFresh.getEl("#t-model").hidden, false, "Fresh persisted cache must immediately show #t-model");
+  assert.equal(hFresh.getEl("#t-effort").hidden, false, "Fresh persisted cache must immediately show #t-effort");
+  assert(hFresh.getEl("#t-model").innerHTML.includes("Gemini 4 Neon"));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(hFresh.modelCalls.filter((c) => c.kind === "agy" && c.machine === "wlc").length, 0, "Fresh persisted cache must trigger 0 /api/models requests for agy@wlc");
+  const hydratedChoice = hFresh.ctx.fixture.modelChoice(hFresh.ctx.fixture.peekModels("agy", "wlc"), "gemini-4-neon-high", "");
+  assert.equal(hydratedChoice.model, "gemini-4-neon", "Hydrated agyCatalog must reconstruct aliases Map");
+  assert.equal(hydratedChoice.effort, "high", "Hydrated agyCatalog alias must recover effort");
+
+  // 4) Stale reload SWR + singleflight dedup + open dropdown protection + failure preservation
+  const staleDef = createDeferred();
+  const hStale = await makeHarness({
+    localInit: {
+      "collie.modelCatalog": JSON.stringify({
+        "agy@wlc": { at: 1_800_000_000_000 - 15 * 60 * 1000, raw: rawAgyV1 },
+      }),
+    },
+    modelsHandler: ({ kind, machine }) => {
+      if (kind === "agy" && machine === "wlc") return staleDef.promise;
+      return { kind, models: [], efforts: [] };
+    },
+  });
+  hStale.ctx.fixture.setOverrideOpen(true);
+  hStale.ctx.fixture.setTarget({ machine: "wlc", kind: "agy", model: "gemini-4-neon", effort: "high" });
+  hStale.ctx.fixture.renderModelChips();
+  assert.equal(hStale.getEl("#t-model-loading").hidden, true, "Stale cache must render immediately without loading placeholder");
+  assert.equal(hStale.getEl("#t-model").hidden, false);
+  assert(hStale.getEl("#t-model").innerHTML.includes("Gemini 4 Neon"));
+  await hStale.ctx.fixture.modelsFor("agy", "wlc");
+  const agyStaleCalls = hStale.modelCalls.filter((c) => c.kind === "agy" && c.machine === "wlc");
+  assert.equal(agyStaleCalls.length, 1, "Stale SWR background refresh must deduplicate concurrent requests");
+
+  // Open dropdown protects DOM from sudden rewrite while browsing
+  hStale.ctx.fixture.setPickOpen(hStale.getEl("#t-model"));
+  staleDef.resolve(rawAgyV2);
+  await new Promise((r) => setTimeout(r, 20));
+  assert(!hStale.getEl("#t-model").innerHTML.includes("Gemini 4 Pro"), "Open #t-model dropdown must defer SWR DOM update");
+  hStale.ctx.fixture.closePick(false);
+  await new Promise((r) => setTimeout(r, 20));
+  assert(hStale.getEl("#t-model").innerHTML.includes("Gemini 4 Pro"), "Closing dropdown must apply deferred SWR catalog update");
+  assert.equal(hStale.ctx.fixture.getOverrideState().target.model, "gemini-4-neon", "SWR update must preserve selected model");
+  assert.equal(hStale.ctx.fixture.getOverrideState().target.effort, "high", "SWR update must preserve selected effort");
+
+  // Failed background refresh keeps existing non-empty cache intact
+  hStale.advanceMs(11 * 60 * 1000);
+  hStale.setModelsHandler(() => ({ status: 503, data: { error: "offline" } }));
+  const preserved = await hStale.ctx.fixture.modelsFor("agy", "wlc");
+  assert(preserved.models.some((m) => m.id === "gemini-4-pro"), "Stale failure must preserve existing catalog");
+  await new Promise((r) => setTimeout(r, 20));
+  assert(JSON.parse(hStale.localMap.get("collie.modelCatalog"))["agy@wlc"].raw.models.length === 5,
+    "Stale failure must not wipe persisted catalog");
+
+  // 5) Cold failure & empty list graceful fallback (never stuck, never persisted)
+  for (const [label, handler] of [
+    ["error", () => ({ status: 500, data: { error: "boom" } })],
+    ["empty", () => ({ kind: "agy", models: [], efforts: [] })],
+  ]) {
+    const hFail = await makeHarness({ modelsHandler: handler });
+    hFail.ctx.fixture.setOverrideOpen(true);
+    hFail.ctx.fixture.setTarget({ machine: "wlc", kind: "agy", model: "", effort: "" });
+    await hFail.ctx.fixture.renderModelChips();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(hFail.getEl("#t-model-loading").hidden, true, `Cold ${label} must clear loading placeholder`);
+    assert.equal(hFail.getEl("#t-model").hidden, false, `Cold ${label} must fall back to default #t-model`);
+    assert(hFail.getEl("#t-model").innerHTML.includes("默认"), `Cold ${label} must keep default option`);
+    assert.equal(hFail.getEl("#t-effort").hidden, true, `Cold ${label} must hide #t-effort`);
+    assert.equal(hFail.localMap.get("collie.modelCatalog"), undefined, `Cold ${label} must not persist empty catalog`);
+  }
+
+  // 6) Silent background prewarm (idle + #t-auto-pill, deduped, skips offline machines, gated to view=collie)
+  const prewarmCodexDef = createDeferred();
+  const prewarmAgyDef = createDeferred();
+  const hPre = await makeHarness({
+    modelsHandler: ({ kind, machine }) => {
+      if (machine === "wlc" && kind === "codex") return prewarmCodexDef.promise;
+      if (machine === "wlc" && kind === "agy") return prewarmAgyDef.promise;
+      return { kind, models: [], efforts: [] };
+    },
+  });
+  hPre.ctx.fixture.prewarmComposerModels();
+  hPre.ctx.fixture.prewarmComposerModels();
+  await hPre.emit("#t-auto-pill", "click", { preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(hPre.modelCalls.filter((c) => c.machine === "wlc" && c.kind === "codex").length, 1, "Prewarm must dedupe codex@wlc");
+  assert.equal(hPre.modelCalls.filter((c) => c.machine === "wlc" && c.kind === "agy").length, 1, "Prewarm must dedupe agy@wlc");
+  assert.equal(hPre.modelCalls.filter((c) => c.machine === "mac-off").length, 0, "Prewarm must skip offline machine");
+  prewarmCodexDef.resolve({ kind: "codex", default: "gpt-5.4", models: [{ id: "gpt-5.4", label: "GPT-5.4", efforts: ["medium"] }] });
+  prewarmAgyDef.resolve(rawAgyV1);
+  await new Promise((r) => setTimeout(r, 20));
+
+  const hPreGate = await makeHarness({ initHash: "#/devices" });
+  hPreGate.modelCalls.length = 0;
+  hPreGate.ctx.fixture.setView("settings");
+  hPreGate.ctx.fixture.scheduleComposerModelPrewarm(0);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(hPreGate.modelCalls.length, 0, "scheduleComposerModelPrewarm must not run outside #/collie");
+  hPreGate.ctx.fixture.setView("collie");
+  hPreGate.ctx.fixture.scheduleComposerModelPrewarm(0);
+  await new Promise((r) => setTimeout(r, 20));
+  assert(hPreGate.modelCalls.some((c) => c.machine === "wlc" && c.kind === "codex"), "Idle prewarm on #/collie must warm codex@wlc");
+  assert(hPreGate.modelCalls.some((c) => c.machine === "wlc" && c.kind === "agy"), "Idle prewarm on #/collie must warm agy@wlc");
+
+  // 7) Readonly machine lock hint across auto / project / offline / temp_dir / github_repo / reset
+  const hLock = await makeHarness();
+  hLock.ctx.fixture.setOverrideOpen(true);
+  hLock.ctx.fixture.setTarget({ machine: "", kind: "", model: "", effort: "" });
+  await hLock.ctx.fixture.renderTarget();
+  assert.equal(hLock.getEl("#t-machine").hidden, false, "auto mode must show editable #t-machine");
+  assert.equal(hLock.getEl("#t-machine-lock").hidden, true, "auto mode must hide #t-machine-lock");
+
+  hLock.ctx.fixture.setComposerProject({ type: "project", project_id: "prj_win" });
+  await hLock.ctx.fixture.renderTarget();
+  assert.equal(hLock.getEl("#t-machine").hidden, true);
+  assert.equal(hLock.getEl("#t-machine-lock").hidden, false);
+  assert.equal(hLock.getEl("#t-machine-lock-text").textContent, "随项目 · Win");
+  assert.equal(hLock.getEl("#t-machine-lock").classList.contains("is-offline"), false);
+  assert.equal(hLock.getEl("#t-machine-lock-badge").hidden, true);
+  assert(hLock.getEl("#t-machine-lock").title.includes("绑定在 Win") && hLock.getEl("#t-machine-lock").title.includes("清除项目锁定后可切换电脑"));
+
+  hLock.ctx.fixture.setComposerProject({ type: "project", project_id: "prj_off" });
+  await hLock.ctx.fixture.renderTarget();
+  assert.equal(hLock.getEl("#t-machine-lock-text").textContent, "随项目 · Mac");
+  assert.equal(hLock.getEl("#t-machine-lock").classList.contains("is-offline"), true);
+  assert.equal(hLock.getEl("#t-machine-lock-badge").hidden, false);
+  assert.equal(hLock.getEl("#t-machine-lock-badge").textContent, "离线");
+
+  hLock.ctx.fixture.setComposerProject({ type: "temp_dir", machine: "wlc", cwd: "C:\\demo" });
+  await hLock.ctx.fixture.renderTarget();
+  assert.equal(hLock.getEl("#t-machine-lock-text").textContent, "随目录 · Win");
+  assert.equal(hLock.getEl("#t-machine-lock").dataset.lockMode, "temp_dir");
+
+  hLock.ctx.fixture.setComposerProject({ type: "github_repo", github_repo: "Tdcle/collie" });
+  await hLock.ctx.fixture.renderTarget();
+  assert.equal(hLock.getEl("#t-machine").hidden, true);
+  assert.equal(hLock.getEl("#t-machine-lock-text").textContent, "仅远端仓");
+  assert.equal(hLock.getEl("#t-machine-lock").dataset.lockMode, "github_repo");
+
+  hLock.ctx.fixture.setComposerProject({ type: "auto" });
+  await hLock.ctx.fixture.renderTarget();
+  assert.equal(hLock.getEl("#t-machine-lock").hidden, true, "Clearing project lock must hide #t-machine-lock");
+  assert.equal(hLock.getEl("#t-machine").hidden, false, "Clearing project lock must restore #t-machine");
+
+  hLock.ctx.fixture.setComposerProject({ type: "project", project_id: "prj_win" });
+  await hLock.ctx.fixture.renderTarget();
+  await hLock.emit("#t-reset", "click");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(hLock.getEl("#t-machine-lock").hidden, true, "Clicking #t-reset must hide #t-machine-lock");
+  assert.equal(hLock.getEl("#t-model-loading").hidden, true, "Clicking #t-reset must hide #t-model-loading");
+  assert.equal(hLock.getEl("#t-auto-pill").hidden, false, "Clicking #t-reset must restore #t-auto-pill");
+}
+
 await runGithubPatAndProjectRepoTests();
 await runDualStateStreamingAndRecoveryTests();
 await runComposerProjectCapsuleTests();
 await runWorkflowAndOctocatTests();
 runMarkdownInlineCodeLinkAndUIPolishTests();
+await runComposerModelsSWRAndLockTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery + composer-project-capsule + workflow-mode-octocat + md-inline-code-link-fix-alpine-slate-radius-polish).");
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery + composer-project-capsule + workflow-mode-octocat + md-inline-code-link-fix-alpine-slate-radius-polish + composer-models-swr-lock).");
