@@ -374,6 +374,10 @@ body.reader-mode .app { grid-template-columns: minmax(0, 1fr) !important; }
 
   :root[data-mobile-scale] .event { padding: calc(4.5px * var(--ms)) 4px; font-size: calc(12.5px * var(--ms)); }
   :root[data-mobile-scale] .event > .ev-row { gap: calc(5px * var(--ms)); }
+  :root[data-mobile-scale] .event > .ev-row > .ev-agent { width: calc(18px * var(--ms)); height: calc(18px * var(--ms)); border-radius: calc(5px * var(--ms)); }
+  :root[data-mobile-scale] .event > .ev-row > .ev-agent svg { width: calc(12px * var(--ms)); height: calc(12px * var(--ms)); }
+  :root[data-mobile-scale] .turn-proc > summary .tp-agent-ico { width: calc(16px * var(--ms)); height: calc(16px * var(--ms)); border-radius: calc(4.5px * var(--ms)); }
+  :root[data-mobile-scale] .turn-proc > summary .tp-agent-ico svg { width: calc(11px * var(--ms)); height: calc(11px * var(--ms)); }
   :root[data-mobile-scale] .event .ev-badge { font-size: calc(10.5px * var(--ms)); padding: calc(2.5px * var(--ms)) calc(5.5px * var(--ms)); }
   :root[data-mobile-scale] .event .ev-tail,
   :root[data-mobile-scale] .event .ev-toggle { font-size: calc(11.5px * var(--ms)); }

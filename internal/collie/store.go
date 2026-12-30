@@ -153,6 +153,7 @@ type Entry struct {
 	At     time.Time `json:"at"`
 	Ref    string    `json:"ref,omitempty"`
 	Tone   string    `json:"tone,omitempty"` // event flavour: spawn | done | blocked | info | error
+	Kind   string    `json:"kind,omitempty"` // normalized agent kind for worker/dispatch events: codex | agy | claude | gemini
 	Topic  string    `json:"topic,omitempty"`
 	// What a reply is about, when Collie said (collie reply --re): copied at
 	// the time, so it still reads right after the original is trimmed away.
@@ -172,6 +173,7 @@ type Quote struct {
 	Excerpt bool `json:"excerpt,omitempty"` // Text contains a selection from the referenced entry
 	Entry  string `json:"entry,omitempty"`  // your message it answers
 	Worker string `json:"worker,omitempty"` // or the worker it is about
+	Kind   string `json:"kind,omitempty"`   // normalized agent kind for worker quotes: codex | agy | claude | gemini
 	Who    string `json:"who"`              // 你 | the worker's name | 定时
 	Text   string `json:"text"`
 }

@@ -188,7 +188,7 @@ func (sp *Super) quoteLocked(id string) *Quote {
 		return q
 	}
 	if w := sp.st.Workers[id]; w != nil {
-		return &Quote{Worker: w.Name, Who: w.Name, Text: w.Task}
+		return &Quote{Worker: w.Name, Kind: normalizeEntryAgentKind(w.Kind), Who: w.Name, Text: w.Task}
 	}
 	t := sp.historyTriggerLocked(id)
 	if t == nil {
@@ -211,7 +211,7 @@ func (sp *Super) quoteLocked(id string) *Quote {
 		name = t.From
 	}
 	if w := sp.st.Workers[name]; w != nil {
-		return &Quote{Worker: w.Name, Who: w.Name, Text: w.Task}
+		return &Quote{Worker: w.Name, Kind: normalizeEntryAgentKind(w.Kind), Who: w.Name, Text: w.Task}
 	}
 	return nil
 }

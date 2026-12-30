@@ -431,6 +431,15 @@ func (sp *Super) describeSessionTarget(id string) (title, kind, machineName, ref
 		sp.mu.Unlock()
 		return t, k, mn, w.Name
 	}
+	var paneKind string
+	if strings.Contains(id, ":") {
+		for _, w := range sp.st.Workers {
+			if w != nil && w.PaneID == id {
+				paneKind = w.Kind
+				break
+			}
+		}
+	}
 	sp.mu.Unlock()
 	if sp.s == nil {
 		return "", "", "", ""
@@ -470,9 +479,9 @@ func (sp *Super) describeSessionTarget(id string) (title, kind, machineName, ref
 		_, mid := split(id)
 		mName := machineDisplay(mid)
 		if sm := metaSnap["p:"+id]; sm != nil && strings.TrimSpace(sm.Title) != "" {
-			return clip(strings.TrimSpace(sm.Title), 42), "", mName, "p:" + id
+			return clip(strings.TrimSpace(sm.Title), 42), paneKind, mName, "p:" + id
 		}
-		return "", "", mName, "p:" + id
+		return "", paneKind, mName, "p:" + id
 	}
 	return "", "", "", ""
 }
@@ -514,7 +523,12 @@ func (sp *Super) recordSidebarDispatch(id, text, thread string) {
 		}
 	}
 	sp.mu.Lock()
-	sp.addEntryLocked("event", firstNonEmpty(thread, mainThread), fmt.Sprintf("续派至 %s%s：%s", targetDisp, meta, clip(oneLine(text), 120)), refKey, "spawn")
+	e := sp.addEntryLocked("event", firstNonEmpty(thread, mainThread), fmt.Sprintf("续派至 %s%s：%s", targetDisp, meta, clip(oneLine(text), 120)), refKey, "spawn")
+	if e.Kind == "" {
+		if k := normalizeEntryAgentKind(kind); k != "" {
+			e.Kind = k
+		}
+	}
 	sp.mu.Unlock()
 }
 
@@ -546,6 +560,9 @@ func (sp *Super) addEntryFullLocked(role, thread, text, ref, tone string, re *Qu
 		sp.routerEngine.idleSince = time.Time{}
 	}
 	e := &Entry{ID: sp.st.nextID("e"), Role: role, Thread: thread, Text: text, At: time.Now(), Ref: ref, Tone: tone, Re: re, Options: opts, Check: check}
+	if role == "event" {
+		e.Kind = sp.eventEntryKindLocked(e)
+	}
 	if normalizeThreadID(thread) == mainThread {
 		if worker := sp.st.Workers[notebookEntryWorker(e)]; worker != nil {
 			e.Machine = firstNonEmpty(worker.Machine, "hub")

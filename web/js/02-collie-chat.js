@@ -2,6 +2,32 @@
   const expandedEvents = new Set();
   const workerDetailCache = new Map(); // workerName -> full worker object
   const workerDetailState = new Map(); // workerName -> "loading" | "error"
+  const EV_TEXT_KIND_RE = /^(?:正在启动|续上|续派至)\s+[^：\r\n]*?（(codex|agy|antigravity|claude|gemini)(?:\s*@[^）]*)?）：/i;
+  function agentGlyphKind(raw) {
+    const k = engineKey(String(raw || "").trim().toLowerCase());
+    return (k === "codex" || k === "agy" || k === "claude" || k === "gemini") ? k : "";
+  }
+  function agentGlyphLabel(kind) {
+    return AGENT_LABEL[kind] || (kind === "gemini" ? "Gemini" : KIND_LABEL[kind] || kind);
+  }
+  function agentKindFromExtId(id) {
+    const local = String(id || "").split("@")[0].trim();
+    if (local.startsWith("cx-")) return "codex";
+    if (local.startsWith("ag-")) return "agy";
+    if (local.startsWith("cl-") || local.startsWith("cd-")) return "claude";
+    if (local.startsWith("gm-")) return "gemini";
+    return "";
+  }
+  function agentKindFromEventText(text) {
+    const m = EV_TEXT_KIND_RE.exec(String(text || "").trim());
+    return m ? agentGlyphKind(m[1]) : "";
+  }
+  function renderAgentLeadHTML(kind, tone, extraCls = "") {
+    const k = agentGlyphKind(kind);
+    if (!k || !GLYPHS[k]) return `<span class="dot ${esc(tone)}"></span>`;
+    const lbl = agentGlyphLabel(k);
+    return `<span class="ev-agent is-${esc(tone)}${extraCls ? " " + extraCls : ""}" data-agent-kind="${esc(k)}" title="${esc(lbl)}" aria-label="${esc(lbl)}">${GLYPHS[k]}</span>`;
+  }
   function resolveWorker(w) {
     if (!w || !w.ended || !w.detail_pending) return w;
     const cached = workerDetailCache.get(w.name);
@@ -1415,6 +1441,8 @@
         }
         return "";
       };
+      const seenWorkerKinds = new Map();
+      const resolvedEventKinds = new WeakMap();
       const quote = (e) => {
         const q = e.re;
         if (!q) return "";
@@ -1437,7 +1465,19 @@
           }
         }
         const display = isExcerpt ? formatExcerptQuotes(cleanSelectionQuoteText(qText)) : plainLine(qText);
-        return `<a class="re${isExcerpt ? " is-excerpt" : ""}" ${attr} title="${esc(qText)}"><span class="re-who">${esc(q.who)}</span>${esc(display)}</a>`;
+        let qAgent = "";
+        if (!q.entry && q.worker && q.worker !== ROUTER) {
+          const qKind = agentGlyphKind(q.kind)
+            || seenWorkerKinds.get(q.worker)
+            || agentGlyphKind(past?.kind)
+            || agentGlyphKind((sup.workers || []).find((x) => x.name === q.worker)?.kind)
+            || agentGlyphKind((state.agents || []).find((a) => a.name === q.worker)?.kind);
+          if (qKind && GLYPHS[qKind]) {
+            const qLbl = agentGlyphLabel(qKind);
+            qAgent = `<span class="re-agent" data-agent-kind="${esc(qKind)}" title="${esc(qLbl)}" aria-hidden="true">${GLYPHS[qKind]}</span>`;
+          }
+        }
+        return `<a class="re${isExcerpt ? " is-excerpt" : ""}" ${attr} title="${esc(qText)}">${qAgent}<span class="re-who">${esc(q.who)}</span>${esc(display)}</a>`;
       };
       const EV_BADGE = { spawn: "派出", done: "回报", blocked: "待确认", error: "异常" };
       // Sync user-expanded collie-proc drawers currently in DOM before rebuilding
@@ -1457,6 +1497,45 @@
         if (e.ref === ROUTER && e.tone === "info" && e.role !== "user" && e.role !== "collie") continue;
         if (e.role === "event" && workerChatter(e)) continue;
         visible.push({ e, ei });
+      }
+      for (const { e } of visible) {
+        if (e.role !== "event") continue;
+        const ref = String(e.ref || "").trim();
+        let resolved = agentGlyphKind(e.kind);
+        let authorKind = Boolean(resolved);
+        if (!resolved && (!ref || ref === ROUTER || ref.startsWith("h:"))) continue;
+        if (!resolved) {
+          if (ref.startsWith("x:")) {
+            const xid = ref.slice(2);
+            const extMatch = typeof ext !== "undefined" && Array.isArray(ext) ? ext.find((x) => x.id === xid) : null;
+            resolved = agentGlyphKind(extMatch?.kind) || agentKindFromExtId(xid) || agentKindFromEventText(e.text);
+          } else if (ref.startsWith("p:")) {
+            const pid = ref.slice(2);
+            const agentMatch = (state.agents || []).find((a) => a.pane_id === pid);
+            const workerMatch = (sup.workers || []).find((x) => x.pane_id === pid);
+            resolved = agentGlyphKind(agentMatch?.kind) || agentGlyphKind(workerMatch?.kind) || agentKindFromEventText(e.text);
+          } else {
+            const textKind = agentKindFromEventText(e.text);
+            if (textKind) {
+              resolved = textKind;
+              authorKind = true;
+            } else {
+              const pastMatch = workerHist(ref, e.at);
+              const workerMatch = (sup.workers || []).find((x) => x.name === ref);
+              const agentMatch = (state.agents || []).find((a) => a.name === ref);
+              resolved = seenWorkerKinds.get(ref)
+                || agentGlyphKind(pastMatch?.kind)
+                || agentGlyphKind(workerMatch?.kind)
+                || agentGlyphKind(agentMatch?.kind);
+            }
+          }
+        }
+        if (resolved) {
+          resolvedEventKinds.set(e, resolved);
+          if (authorKind && ref && ref !== ROUTER && !ref.startsWith("h:") && !ref.startsWith("x:") && !ref.startsWith("p:")) {
+            seenWorkerKinds.set(ref, resolved);
+          }
+        }
       }
 
       const renderCollieSay = (e, ei, cont, inDrawer = false) => {
@@ -1543,11 +1622,15 @@
             detailHtml = `<div class="ev-detail"${isExp ? "" : " hidden"}>${metaParts.length ? `<div class="ev-meta">${metaParts.join("")}</div>` : ""}${bodyHtml}</div>`;
           }
           const workerAttrs = isSpawnCard && w ? ` data-worker-name="${esc(w.name)}"${isPendingDetail ? ' data-worker-pending="1"' : ""}` : "";
-          return `<div class="event ${toneCls}${isSpawnCard ? " is-dispatch" : ""}${canExpand ? " expandable" : ""}${isExp ? " expanded" : ""}" ${canExpand ? `data-ev-id="${esc(e.id)}"` : ""}${workerAttrs}><div class="ev-row"><span class="dot ${tone}"></span><span class="when">${hhmm(e.at)}</span><span class="ev-badge">${badge}</span><span class="ev-text">${esc(rawText)}</span>${tail}</div>${detailHtml}</div>`;
+          const agentKind = resolvedEventKinds.get(e) || "";
+          const leadHtml = agentKind ? renderAgentLeadHTML(agentKind, tone) : `<span class="dot ${tone}"></span>`;
+          return `<div class="event ${toneCls}${isSpawnCard ? " is-dispatch" : ""}${canExpand ? " expandable" : ""}${isExp ? " expanded" : ""}" ${canExpand ? `data-ev-id="${esc(e.id)}"` : ""}${workerAttrs}><div class="ev-row">${leadHtml}<span class="when">${hhmm(e.at)}</span><span class="ev-badge">${badge}</span><span class="ev-text">${esc(rawText)}</span>${tail}</div>${detailHtml}</div>`;
         }
         const openLbl = hid ? (e.text?.includes("做梦") ? "做梦前对话 →" : "交接前对话 →") : "查看 →";
         const tail = `<span class="ev-tail">${wState ? `<span class="ev-state">${wState}</span>` : ""}<span class="ev-open">${openLbl}</span></span>`;
-        return `<a href="${href}" class="event ${toneCls}"><div class="ev-row"><span class="dot ${tone}"></span><span class="when">${hhmm(e.at)}</span><span class="ev-badge">${badge}</span><span class="ev-text">${esc(rawText)}</span>${tail}</div></a>`;
+        const agentKind = resolvedEventKinds.get(e) || "";
+        const leadHtml = agentKind ? renderAgentLeadHTML(agentKind, tone) : `<span class="dot ${tone}"></span>`;
+        return `<a href="${href}" class="event ${toneCls}"><div class="ev-row">${leadHtml}<span class="when">${hhmm(e.at)}</span><span class="ev-badge">${badge}</span><span class="ev-text">${esc(rawText)}</span>${tail}</div></a>`;
       };
 
       const maybeTimeSep = (e) => {
@@ -1602,6 +1685,14 @@
         const evList = procItems.filter((x) => x.e.role === "event").map((x) => x.e);
         const errN = evList.filter((e) => e.tone === "error").length;
         const summary = [interimN && `${interimN} 条进展`, evList.length && `${evList.length} 项调度`].filter(Boolean).join(" · ");
+        const procKinds = [];
+        for (const ev of evList) {
+          const k = resolvedEventKinds.get(ev);
+          if (k && GLYPHS[k] && !procKinds.includes(k)) procKinds.push(k);
+        }
+        const procAgentsHtml = procKinds.length
+          ? `<span class="tp-agents" aria-hidden="true">${procKinds.map((k) => `<span class="tp-agent-ico" data-agent-kind="${esc(k)}" title="${esc(agentGlyphLabel(k))}">${GLYPHS[k]}</span>`).join("")}</span>`
+          : "";
         let procInner = "", procPrev = "";
         for (const { e, ei } of procItems) {
           const cont = e.role === "collie" && procPrev === "collie";
@@ -1611,7 +1702,7 @@
         pushChunk(
           `proc:${procKey}`,
           `<details class="turn-proc collie-proc" data-proc-id="${esc(procKey)}" ${openSuperProcs.has(procKey) ? "open" : ""}>`
-          + `<summary><svg class="tp-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg><span class="tp-title">过程</span>`
+          + `<summary><svg class="tp-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>${procAgentsHtml}<span class="tp-title">过程</span>`
           + `<span class="tp-sub">${esc(summary)}${errN ? ` · <b class="errs">${errN} 次异常</b>` : ""}</span>`
           + `</summary><div class="turn-proc-body collie-proc-body">${procInner}</div></details>`
         );
@@ -1762,8 +1853,10 @@
         if (!got || Date.now() - got.at > 4000) loadSuperAsk(a.pane_id);
         if (got?.a) return superAskHTML(got.a, a);
         if (got?.ok) return "";
+        const needKind = a.name !== ROUTER ? agentGlyphKind(a.kind) : "";
+        const needLead = needKind ? renderAgentLeadHTML(needKind, "blocked", "need-agent") : `<span class="dot blocked"></span>`;
         return `<a class="need" href="#/p/${encodeURIComponent(a.pane_id)}">
-        <span class="dot blocked"></span>
+        ${needLead}
         <span class="body"><div class="name">${esc(title(a))} 等你确认</div><div class="sub">${esc(a.name === ROUTER ? "它停在一个对话框上，处理后才能继续" : (KIND_LABEL[a.kind] || a.kind) + " · " + tilde(a.cwd))}</div></span>
         <span class="go">处理 →</span></a>`;
       }).filter(Boolean);
@@ -1894,8 +1987,10 @@
     const { q, blocks } = readDialog(a.question);
     const body = blocks.map((b) => b.code ? `<pre class="ctx-code">${esc(b.text)}</pre>` : `<p>${esc(b.text)}</p>`).join("");
     const choices = a.choices || [];
+    const askKind = agent.name !== ROUTER ? agentGlyphKind(agent.kind) : "";
+    const askLead = askKind ? renderAgentLeadHTML(askKind, "blocked", "ask-agent") : `<span class="dot blocked"></span>`;
     return `<div class="ask" data-pane="${esc(agent.pane_id)}">
-      <div class="ask-head"><span class="dot blocked"></span><span class="who">${esc(title(agent))}</span><span>需要你确认</span><span class="spacer"></span>
+      <div class="ask-head">${askLead}<span class="who">${esc(title(agent))}</span><span>需要你确认</span><span class="spacer"></span>
         <a href="#/p/${encodeURIComponent(agent.pane_id)}">打开 →</a></div>
       <div class="ask-q"><div class="q">${esc(q)}</div>${body ? `<div class="ctx">${body}</div>` : ""}</div>
       ${choices.length ? `<div class="choices">${choices.map((c, i) => `<button class="choice ${c.current ? "current" : ""}" data-choice="${i}">

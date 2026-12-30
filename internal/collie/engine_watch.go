@@ -407,7 +407,13 @@ func (sp *Super) attentionLocked(w Worker, turn, code, reason string) error {
 		return err
 	}
 	seq := sp.st.Seq + 1
-	e := &Entry{ID: fmt.Sprintf("e%d", seq), Role: "event", Thread: w.Thread, Text: summary, At: now, Ref: w.Name, Tone: "blocked"}
+	kind := normalizeEntryAgentKind(w.Kind)
+	if kind == "" && sp.st != nil {
+		if cur := sp.st.Workers[w.Name]; cur != nil {
+			kind = normalizeEntryAgentKind(cur.Kind)
+		}
+	}
+	e := &Entry{ID: fmt.Sprintf("e%d", seq), Role: "event", Thread: w.Thread, Text: summary, At: now, Ref: w.Name, Tone: "blocked", Kind: kind}
 	data, _ := json.Marshal(e)
 	if _, err = tx.Exec("INSERT INTO entries(id,n,at,thread,data) VALUES(?,?,?,?,?)", e.ID, seq, now.Unix(), e.Thread, string(data)); err != nil {
 		return err
@@ -426,7 +432,7 @@ func (sp *Super) attentionLocked(w Worker, turn, code, reason string) error {
 }
 
 func (sp *Super) scanMissingBindings() error {
-	rows, err := sp.db.Query(`SELECT a.worker_name,a.attempt_id,a.task_id,t.thread_id FROM task_attempts a
+	rows, err := sp.db.Query(`SELECT a.worker_name,a.attempt_id,a.task_id,t.thread_id,a.engine FROM task_attempts a
  JOIN tasks t ON t.latest_attempt_id=a.attempt_id AND a.task_id=t.task_id
  WHERE a.status='starting' AND a.ended_at=0 AND t.schedule_state NOT IN ('terminal','queued')`)
 	if err != nil {
@@ -436,7 +442,7 @@ func (sp *Super) scanMissingBindings() error {
 	var missing []Worker
 	for rows.Next() {
 		var w Worker
-		if err = rows.Scan(&w.Name, &w.AttemptID, &w.TaskID, &w.Thread); err != nil {
+		if err = rows.Scan(&w.Name, &w.AttemptID, &w.TaskID, &w.Thread, &w.Kind); err != nil {
 			return err
 		}
 		if bound := sp.st.Workers[w.Name]; bound == nil || bound.AttemptID != w.AttemptID {

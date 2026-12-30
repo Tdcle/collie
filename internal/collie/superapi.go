@@ -142,6 +142,14 @@ func (s *Server) superState(ctx context.Context) superView {
 }
 
 func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
+	v, needDB := s.buildSuperViewLocked(live)
+	if needDB {
+		s.sup.fillEntryKindsFromStore(s.sup.readDB(), v.Entries)
+	}
+	return v
+}
+
+func (s *Server) buildSuperViewLocked(live map[string]liveAgent) (superView, bool) {
 	sp := s.sup
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
@@ -232,6 +240,7 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 		cp := *e
 		v.Entries = append(v.Entries, &cp)
 	}
+	needDB := sp.fillEntryKindsInMemoryLocked(v.Entries)
 	v.Pending = sp.pendingLocked(time.Now())
 	if v.Pending == nil {
 		v.Pending = []PendingItem{}
@@ -270,7 +279,7 @@ func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
 			}
 		}
 	}
-	return v
+	return v, needDB
 }
 
 func enrichWorkerView(w *Worker) *Worker {
@@ -2092,6 +2101,12 @@ func (s *Server) superEarlier(w http.ResponseWriter, r *http.Request) {
 			next = next[:limit]
 		}
 		entries = append(entries, next...)
+	}
+	sp.mu.Lock()
+	needDB := sp.fillEntryKindsInMemoryLocked(entries)
+	sp.mu.Unlock()
+	if needDB {
+		sp.fillEntryKindsFromStore(db, entries)
 	}
 	writeJSON(w, 200, map[string]any{"entries": entries, "more": more, "more_newer": newer})
 }

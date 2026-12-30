@@ -11661,6 +11661,257 @@ async function runAutoUpdateSettingsTests() {
   assert.equal(getEl("#update-note").hidden, true, "Sidebar update note must stay hidden when policy=off");
 }
 
+async function runTimelineAgentLeadingIconTests() {
+  const codexSvg = '<svg viewBox="0 0 24 24"><path d="M15.00 10.27L15.00 16.73A4.49 4.49 0 0 1 6.45 18.67M15.00 13.73L9.41 16.96A4.49 4.49 0 0 1 3.45 10.53M12.00 15.46L6.41 12.23A4.49 4.49 0 0 1 9.00 3.86M9.00 13.73L9.00 7.27A4.49 4.49 0 0 1 17.55 5.33M9.00 10.27L14.59 7.04A4.49 4.49 0 0 1 20.55 13.47M12.00 8.54L17.59 11.77A4.49 4.49 0 0 1 15.00 20.14"/></svg>';
+  const agySvg = '<svg viewBox="0 0 24 24"><path d="M4.8 19.2C7.4 13.4 9.5 4.6 12 4.6s4.6 8.8 7.2 14.6"/><path d="M7.5 15.6c2.5-1.6 6.5-1.6 9 0"/><circle cx="12" cy="18.7" r="1.2" fill="currentColor" stroke="none"/></svg>';
+  const claudeSvg = '<svg viewBox="0 0 24 24"><path d="M12 2.9v5.9M12 15.2v5.9M3.35 9.19l5.61 1.82M15.04 12.99l5.61 1.82M6.65 19.36l3.47-4.77M13.88 9.41l3.47-4.77M17.35 19.36l-3.47-4.77M10.12 9.41 6.65 4.64M3.35 14.81l5.61-1.82M15.04 11.01l5.61-1.82"/></svg>';
+
+  const els = new Map();
+  const makeEl = (id = "") => {
+    const cls = new Set();
+    const attrs = new Map();
+    const el = {
+      id, hidden: false, open: false, innerHTML: "", textContent: "", value: "",
+      dataset: {}, style: { setProperty() {}, removeProperty() {} },
+      scrollTop: 0, scrollHeight: 400, clientHeight: 400, children: [],
+      selectedOptions: [],
+      parentElement: null,
+      parentNode: null,
+      classList: {
+        add: (...xs) => xs.forEach((x) => cls.add(x)),
+        remove: (...xs) => xs.forEach((x) => cls.delete(x)),
+        toggle: (x, f) => (f === undefined ? (cls.has(x) ? (cls.delete(x), false) : (cls.add(x), true)) : (f ? cls.add(x) : cls.delete(x), Boolean(f))),
+        contains: (x) => cls.has(x),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => attrs.get(k) ?? null,
+      removeAttribute: (k) => attrs.delete(k),
+      addEventListener() {},
+      removeEventListener() {},
+      appendChild(c) { this.children.push(c); return c; },
+      append(...cs) { this.children.push(...cs); },
+      after() {},
+      remove() {},
+      insertAdjacentHTML() {},
+      focus() {},
+      select() {},
+      click() {},
+      scrollTo() {},
+      scrollIntoView() {},
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      closest: () => null,
+      contains: () => false,
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+      getBoundingClientRect: () => ({ top: 0, left: 0, right: 200, bottom: 32, width: 200, height: 32 }),
+    };
+    el.parentElement = el;
+    el.parentNode = el;
+    return el;
+  };
+  const getEl = (sel) => {
+    if (!els.has(sel)) els.set(sel, makeEl(sel));
+    return els.get(sel);
+  };
+  const superThread = getEl("#super-thread");
+  superThread.parentElement = makeEl("#super-scroll");
+  const now = "2026-12-30T06:00:00Z";
+  const superPayload = {
+    router: { alive: true, status: "idle", kind: "codex" },
+    entries: [
+      { id: "t-user", role: "user", text: "派一下任务", at: now },
+      // Worker process drawer with mixed codex + agy + duplicate codex -> deduped tp-agents [codex, agy]
+      { id: "t-sp-codex", role: "event", tone: "spawn", ref: "wk-pruned", kind: "codex", text: "正在启动 wk-pruned：跑测试", at: now },
+      { id: "t-sp-agy-txt", role: "event", tone: "spawn", ref: "wk-legacy", text: "正在启动 wk-legacy（antigravity @ Mac）：查 UI", at: now },
+      { id: "t-rp-codex", role: "event", tone: "done", ref: "wk-pruned", kind: "codex", text: "wk-pruned 回报：测试通过", at: now },
+      { id: "t-rp-agy-seen", role: "event", tone: "done", ref: "wk-legacy", text: "wk-legacy 回报：UI 已核查", at: now },
+      { id: "t-final-1", role: "collie", text: "第一阶段完成", re: { worker: "wk-pruned", kind: "codex", who: "wk-pruned", text: "跑测试" }, at: now },
+      // Pure interim-only drawer -> MUST omit .tp-agents
+      { id: "t-int-only", role: "collie", interim: true, text: "收到，我先思考一下", at: now },
+      { id: "t-final-2", role: "collie", text: "思考完毕", re: { entry: "t-user", who: "你", text: "派一下任务" }, at: now },
+      // Timer quote -> MUST NOT render .re-agent
+      { id: "t-timer-q", role: "collie", text: "巡检提醒", re: { who: "定时", text: "每天巡检" }, at: now },
+      // Collie quote -> MUST NOT render .re-agent
+      { id: "t-collie-q", role: "collie", text: "补充说明", re: { entry: "t-final-2", who: "Collie", text: "思考完毕" }, at: now },
+      // Live tail standalone events covering all tones + sidebar resume prefixes + system events
+      { id: "t-rx-cx", role: "event", tone: "spawn", ref: "x:cx-101@mac", text: "续派至 「Codex 会话」（@ Mac）：继续修 bug", at: now },
+      { id: "t-rx-ag", role: "event", tone: "spawn", ref: "x:ag-202@mac", text: "续派至 「AGY 会话」（@ Mac）：继续调样式", at: now },
+      { id: "t-rx-cl", role: "event", tone: "spawn", ref: "x:cl-303@mac", text: "续派至 「Claude CLI」（@ Mac）：审 PR", at: now },
+      { id: "t-rx-cd", role: "event", tone: "spawn", ref: "x:cd-404@mac", text: "续派至 「Claude Desktop」（@ Mac）：补文档", at: now },
+      { id: "t-blk-rpt", role: "event", tone: "done", ref: "wk-fb", text: "wk-fb 回报：BLOCKED: 缺少密钥", at: now },
+      { id: "t-attn", role: "event", tone: "blocked", ref: "wk-agy-live", text: "wk-agy-live 待核：等待审批", at: now },
+      { id: "t-err", role: "event", tone: "error", ref: "wk-pruned", kind: "codex", text: "wk-pruned 执行异常：timeout", at: now },
+      { id: "t-info-wt", role: "event", tone: "info", ref: "wk-fb", text: "wk-fb worktree 已保留（uncommitted）", at: now },
+      { id: "t-sys-dream", role: "event", tone: "info", ref: "", text: "Collie 醒了。整理记忆：完成", at: now },
+      { id: "t-sys-handover", role: "event", tone: "info", ref: "h:h01", text: "Collie 已切换新会话", at: now },
+      { id: "t-sys-timer", role: "event", tone: "info", ref: "", text: "定时任务已触发", at: now },
+      { id: "t-router-err", role: "event", tone: "error", ref: "collie", text: "Collie 启动异常", at: now },
+    ],
+    // wk-pruned and wk-legacy are intentionally absent to verify e.kind and spawn-text history resolution.
+    workers: [
+      { name: "wk-fb", kind: "claude", machine: "mac", status: "working", ended: false },
+      { name: "wk-agy-live", kind: "agy", machine: "mac", status: "blocked", ended: false },
+    ],
+    pending: [],
+  };
+  const statePayload = {
+    ok: true,
+    machines: [{ id: "mac", name: "Mac", os: "darwin/arm64", online: true, agents: ["codex", "agy", "claude"] }],
+    agents: [
+      { pane_id: "p-codex", name: "ask-codex", kind: "codex", machine: "mac", cwd: "/tmp/c", status: "blocked" },
+      { pane_id: "p-agy", name: "ask-agy", kind: "agy", machine: "mac", cwd: "/tmp/a", status: "blocked" },
+      { pane_id: "p-claude", name: "ask-claude", kind: "claude", machine: "mac", cwd: "/tmp/l", status: "blocked" },
+      { pane_id: "p-router", name: "collie", kind: "codex", machine: "mac", cwd: "/tmp/r", status: "blocked" },
+    ],
+    shells: [], projects: [], sessions: [], hubs: [], results: [], session_meta: {},
+  };
+
+  const ctx = {
+    console, URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, CSS: { escape: (s) => s }, Date, Math, JSON, Set, Map, WeakMap, RegExp, Error, Promise, Array, Object, Number, String, Boolean,
+    setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {},
+    requestAnimationFrame: (fn) => setTimeout(fn, 0), cancelAnimationFrame() {},
+    crypto: globalThis.crypto || { getRandomValues: (a) => a.fill(1) },
+    innerWidth: 1440, innerHeight: 900, isSecureContext: true,
+    navigator: { platform: "Linux" },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    location: { href: "http://hub/#/collie", origin: "http://hub", pathname: "/", search: "", hash: "#/collie", hostname: "hub", protocol: "http:", replace() {}, reload() {} },
+    history: { state: null, replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    MutationObserver: class { observe() {} },
+    Element: class {},
+    EventSource: class { static CONNECTING = 0; static OPEN = 1; static CLOSED = 2; constructor() { this.readyState = 1; } addEventListener() {} close() {} },
+    Event: class { constructor(t) { this.type = t; } },
+    CustomEvent: class { constructor(t, i) { this.type = t; this.detail = i?.detail; } },
+    dispatchEvent() {}, addEventListener() {},
+    document: {
+      hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null,
+      hasFocus: () => true, getElementById: (id) => getEl("#" + id), querySelector: (s) => getEl(s), querySelectorAll: () => [],
+      createElement: (t) => makeEl(t), addEventListener() {}, dispatchEvent() {},
+    },
+    fetch: async (u) => {
+      const url = String(u);
+      if (url.includes("/api/session")) return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true }) };
+      if (url.includes("/api/super")) return { ok: true, status: 200, headers: { get: () => "" }, json: async () => superPayload };
+      if (url.includes("/api/state")) return { ok: true, status: 200, headers: { get: () => "" }, json: async () => statePayload };
+      if (url.includes("/ask")) return { ok: false, status: 500, headers: { get: () => "" }, json: async () => ({ error: "unavailable" }) };
+      return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true, sessions: [], hubs: [], models: [], efforts: [] }) };
+    },
+  };
+  ctx.window = ctx; ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+  vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+  vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+  vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+  vm.runInContext(withFixture(appJS, "renderSuper, superAskHTML"), ctx, { filename: "web/app.js" });
+  await new Promise((r) => setTimeout(r, 60));
+
+  const html = superThread.innerHTML;
+  const assertEvStartsWith = (snippet, wantKind, wantSvg, label) => {
+    const idx = html.indexOf(snippet);
+    assert(idx >= 0, `${label}: missing event text ${JSON.stringify(snippet)}`);
+    const rowStart = html.lastIndexOf('<div class="ev-row">', idx);
+    assert(rowStart >= 0, `${label}: missing .ev-row wrapper`);
+    const lead = html.slice(rowStart, idx);
+    assert(
+      lead.startsWith(`<div class="ev-row"><span class="ev-agent `) &&
+      lead.includes(`data-agent-kind="${wantKind}"`) &&
+      lead.includes(wantSvg) &&
+      !lead.includes('<span class="dot '),
+      `${label}: expected leading .ev-agent (${wantKind}) at start of .ev-row, got: ${lead.slice(0, 260)}`
+    );
+  };
+  const assertEvStartsWithDot = (snippet, label) => {
+    const idx = html.indexOf(snippet);
+    assert(idx >= 0, `${label}: missing event text ${JSON.stringify(snippet)}`);
+    const rowStart = html.lastIndexOf('<div class="ev-row">', idx);
+    assert(rowStart >= 0, `${label}: missing .ev-row wrapper`);
+    const lead = html.slice(rowStart, idx);
+    assert(
+      lead.startsWith('<div class="ev-row"><span class="dot ') && !lead.includes("ev-agent"),
+      `${label}: pure system event must keep leading .dot with no .ev-agent, got: ${lead.slice(0, 220)}`
+    );
+  };
+
+  // Pruned worker via e.kind + legacy spawn text (antigravity -> agy) + seenWorkerKinds carry-over
+  assertEvStartsWith("正在启动 wk-pruned：跑测试", "codex", codexSvg, "spawn(e.kind codex)");
+  assertEvStartsWith("正在启动 wk-legacy（antigravity @ Mac）：查 UI", "agy", agySvg, "spawn(legacy text antigravity)");
+  assertEvStartsWith("wk-pruned 回报：测试通过", "codex", codexSvg, "report(e.kind codex)");
+  assertEvStartsWith("wk-legacy 回报：UI 已核查", "agy", agySvg, "report(seenWorkerKinds agy)");
+
+  // Sidebar resume prefixes (cd- MUST resolve to claude, NOT codex)
+  assertEvStartsWith("续派至 「Codex 会话」（@ Mac）：继续修 bug", "codex", codexSvg, "resume(x:cx-)");
+  assertEvStartsWith("续派至 「AGY 会话」（@ Mac）：继续调样式", "agy", agySvg, "resume(x:ag-)");
+  assertEvStartsWith("续派至 「Claude CLI」（@ Mac）：审 PR", "claude", claudeSvg, "resume(x:cl-)");
+  assertEvStartsWith("续派至 「Claude Desktop」（@ Mac）：补文档", "claude", claudeSvg, "resume(x:cd-)");
+
+  // Blocked report, attention, error, worker info/trajectory
+  assertEvStartsWith("wk-fb 回报：BLOCKED: 缺少密钥", "claude", claudeSvg, "blocked-report(workers fallback claude)");
+  assertEvStartsWith("wk-agy-live 待核：等待审批", "agy", agySvg, "attention(workers fallback agy)");
+  assertEvStartsWith("wk-pruned 执行异常：timeout", "codex", codexSvg, "error(e.kind codex)");
+  assertEvStartsWith("wk-fb worktree 已保留（uncommitted）", "claude", claudeSvg, "worker-info(claude)");
+
+  // Pure system / dream / handover / timer / router error events keep plain .dot
+  assertEvStartsWithDot("Collie 醒了。整理记忆：完成", "dream-wake");
+  assertEvStartsWithDot("Collie 已切换新会话", "handover");
+  assertEvStartsWithDot("定时任务已触发", "timer-event");
+  assertEvStartsWithDot("Collie 启动异常", "router-error");
+
+  // .collie-proc > summary .tp-agents deduped for worker drawer and omitted for interim-only drawer
+  const procSummaries = [...html.matchAll(/<summary>([\s\S]*?)<\/summary>/g)].map((m) => m[1]);
+  const workerProc = procSummaries.find((s) => s.includes("4 项调度"));
+  assert(workerProc, "Expected worker .collie-proc summary with 4 项调度");
+  const tpKinds = [...workerProc.matchAll(/class="tp-agent-ico" data-agent-kind="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(tpKinds, ["codex", "agy"], "Worker proc summary must render deduplicated .tp-agents [codex, agy] in order");
+  assert(workerProc.includes(agySvg), "Worker proc summary AGY icon must use plan-1 SVG with solid bottom dot");
+  const interimProc = procSummaries.find((s) => s.includes("1 条进展") && !s.includes("项调度"));
+  assert(interimProc && !interimProc.includes("tp-agents"), "Pure interim .collie-proc summary must omit .tp-agents");
+
+  // Worker quote starts with .re-agent; user/collie/timer quotes must NOT
+  const quotes = [...html.matchAll(/<a class="re[^"]*"[^>]*>([\s\S]*?)<\/a>/g)].map((m) => m[1]);
+  const workerQ = quotes.find((q) => q.includes("wk-pruned"));
+  assert(workerQ && workerQ.startsWith('<span class="re-agent" data-agent-kind="codex"') && workerQ.includes(codexSvg),
+    `Worker quote must lead with .re-agent codex icon, got: ${workerQ}`);
+  for (const label of ["你", "Collie", "定时"]) {
+    const q = quotes.find((x) => x.includes(`<span class="re-who">${label}</span>`));
+    assert(q && !q.includes("re-agent"), `Quote for ${label} must not render .re-agent, got: ${q}`);
+  }
+
+  // Waiting-input .need cards: workers use .ev-agent.is-blocked, router keeps .dot.blocked
+  for (const [pane, kind, svg] of [["p-codex", "codex", codexSvg], ["p-agy", "agy", agySvg], ["p-claude", "claude", claudeSvg]]) {
+    const m = html.match(new RegExp(`<a class="need" href="#/p/${pane}">\\s*([\\s\\S]*?)<span class="body">`));
+    assert(m && m[1].includes(`class="ev-agent is-blocked need-agent" data-agent-kind="${kind}"`) && m[1].includes(svg),
+      `.need card for ${pane} must lead with .ev-agent.is-blocked (${kind})`);
+  }
+  const routerNeed = html.match(/<a class="need" href="#\/p\/p-router">\s*([\s\S]*?)<span class="body">/);
+  assert(routerNeed && routerNeed[1].includes('<span class="dot blocked"></span>') && !routerNeed[1].includes("ev-agent"),
+    ".need card for router (collie) must keep .dot.blocked");
+
+  // superAskHTML cards: workers use .ev-agent.is-blocked.ask-agent, router keeps .dot.blocked
+  const askCodex = ctx.fixture.superAskHTML({ question: "Continue?", choices: [] }, statePayload.agents[0]);
+  const askAgy = ctx.fixture.superAskHTML({ question: "Continue?", choices: [] }, statePayload.agents[1]);
+  const askRouter = ctx.fixture.superAskHTML({ question: "Continue?", choices: [] }, statePayload.agents[3]);
+  assert(askCodex.includes('<div class="ask-head"><span class="ev-agent is-blocked ask-agent" data-agent-kind="codex"'),
+    "superAskHTML for codex worker must lead with .ev-agent.is-blocked.ask-agent");
+  assert(askAgy.includes('<div class="ask-head"><span class="ev-agent is-blocked ask-agent" data-agent-kind="agy"') && askAgy.includes(agySvg),
+    "superAskHTML for agy worker must lead with plan-1 AGY SVG");
+  assert(askRouter.includes('<div class="ask-head"><span class="dot blocked"></span>') && !askRouter.includes("ask-agent"),
+    "superAskHTML for router (collie) must keep .dot.blocked");
+
+  // CSS invariants: no override stripping AGY solid dot, mobile 4-col grid preserved, icon rules present
+  const cssAll = fs.readdirSync("web/css").filter((f) => f.endsWith(".css")).sort()
+    .map((f) => fs.readFileSync("web/css/" + f, "utf8")).join("\n");
+  assert(!/\.(?:ev-agent|tp-agent-ico|re-agent)[^{]*circle\s*\{[^}]*(?:fill|stroke)\s*:/i.test(cssAll),
+    "Leading agent icon CSS must not override circle fill/stroke (preserves AGY solid dot)");
+  assert.match(cssAll, /\.ev-agent\s*\{/, "Missing .ev-agent CSS rule");
+  assert.match(cssAll, /\.turn-proc\s*>\s*summary\s+\.tp-agent-ico\s*\{/, "Missing .tp-agent-ico CSS rule");
+  assert.match(cssAll, /#v-collie\s+\.re-agent\s*\{/, "Missing #v-collie .re-agent CSS rule");
+  assert.match(cssAll, /\.event\s*>\s*\.ev-row\s*\{\s*grid-template-columns:\s*20px\s+auto\s+minmax\(0,\s*1fr\)\s+auto/,
+    "Mobile 4-col .event > .ev-row grid contract must remain intact");
+}
+
 await runGithubPatAndProjectRepoTests();
 await runDualStateStreamingAndRecoveryTests();
 await runComposerProjectCapsuleTests();
@@ -11671,5 +11922,6 @@ await runAutoReloadUpdateTests();
 await runNotebookSWRAndContextMenuTests();
 runAgentIconsPlan1Tests();
 await runAutoUpdateSettingsTests();
+await runTimelineAgentLeadingIconTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery + composer-project-capsule + workflow-mode-octocat + md-inline-code-link-fix-alpine-slate-radius-polish + composer-models-swr-lock + idle-safe-auto-reload + composer-dual-layer-tray-borderless + notebook-swr-prewarm-context-menu + agent-icons-plan1 + auto-update-scheme-a).");
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery + composer-project-capsule + workflow-mode-octocat + md-inline-code-link-fix-alpine-slate-radius-polish + composer-models-swr-lock + idle-safe-auto-reload + composer-dual-layer-tray-borderless + notebook-swr-prewarm-context-menu + agent-icons-plan1 + auto-update-scheme-a + timeline-agent-leading-icons).");

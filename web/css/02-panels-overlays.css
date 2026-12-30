@@ -672,6 +672,8 @@ dialog.sheet.dir-picker-sheet {
   input, textarea, select { font-size: 16px; }
   .event { margin-inline: 0; padding: 5px 4px; }
   .event > .ev-row { grid-template-columns: 20px auto minmax(0, 1fr) auto; gap: 6px; }
+  .event > .ev-row > .ev-agent { width: 18px; height: 18px; border-radius: 5px; }
+  .event > .ev-row > .ev-agent svg { width: 12px; height: 12px; }
   .event + .event::before { left: 13.25px; }
   .event .when { display: none; }
   .event .ev-detail { margin-left: 26px; }
@@ -725,6 +727,13 @@ dialog.sheet.dir-picker-sheet {
 .turn-proc > summary:hover { background: var(--bg-2); color: var(--fg-2); }
 .turn-proc > summary .tp-chev { width: 13px; height: 13px; flex: none; stroke: currentColor; stroke-width: 2; fill: none; transition: transform .16s ease; }
 .turn-proc[open] > summary .tp-chev { transform: rotate(90deg); }
+.turn-proc > summary .tp-agents { display: inline-flex; align-items: center; gap: 3px; flex: none; color: var(--fg-2); }
+.turn-proc > summary .tp-agent-ico {
+  display: inline-grid; place-items: center;
+  width: 16px; height: 16px; border-radius: 4.5px;
+  background: var(--surface); border: 1px solid var(--line);
+}
+.turn-proc > summary .tp-agent-ico svg { width: 11px; height: 11px; stroke-width: 1.75; }
 .turn-proc > summary .tp-title { font-weight: 550; color: var(--fg-2); flex: none; }
 .turn-proc > summary .tp-sub { font: 12px var(--sans); color: var(--fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .turn-proc > summary .errs { color: var(--err); font-weight: 600; }
