@@ -5,9 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
-
 	"regexp"
 	"slices"
 	"strings"
@@ -522,10 +519,6 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 			RepoDir:    dir,
 			WorkerName: name,
 			Hash8:      hash8,
-		}
-		if m.Local {
-			wtBase := filepath.Join(os.TempDir(), "collie-worktrees")
-			wtReq.WorktreePath = filepath.Join(wtBase, fmt.Sprintf("%s-%s", sanitizeWorktreeSegment(name), hash8))
 		}
 		sp.mu.Unlock()
 		wtCtx, wtCancel := context.WithTimeout(context.Background(), 30*time.Second)

@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -26,16 +25,18 @@ type nodeGitRequest struct {
 }
 
 type branchState struct {
-	Head     string            `json:"head"`
-	Branch   string            `json:"branch"`
-	Branches []string          `json:"branches"`
-	Dirty    bool              `json:"dirty"`
-	Remotes  map[string]string `json:"remotes"`
+	Root          string            `json:"root,omitempty"` // node to Hub only
+	ActiveWorkers []string          `json:"active_workers,omitempty"`
+	Head          string            `json:"head"`
+	Branch        string            `json:"branch"`
+	Branches      []string          `json:"branches"`
+	Dirty         bool              `json:"dirty"`
+	Remotes       map[string]string `json:"remotes"`
 }
 
 func branchGit(ctx context.Context, dir string, args ...string) (string, error) {
 	base := []string{"--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false", "-c", "protocol.allow=never", "-C", dir}
-	cmd := exec.CommandContext(ctx, "git", append(base, args...)...)
+	cmd := workspaceGit(ctx, append(base, args...)...)
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(strings.ToUpper(kv), "=")
 		if !strings.HasPrefix(k, "GIT_") && !strings.HasPrefix(k, "COLLIE_") && !strings.HasPrefix(k, "GH_") && !strings.HasPrefix(k, "GITHUB_") && k != "SSH_AUTH_SOCK" && k != "SSH_ASKPASS" {
@@ -154,6 +155,7 @@ func (s *Server) runBranch(ctx context.Context, op string, q nodeGitRequest) (br
 		st.Head = ""
 	}
 	if op == "inspect" {
+		st.Root = root
 		return st, ""
 	}
 	if code := st.checkChange(op, q.branchChange); code != "" {
@@ -188,7 +190,61 @@ func (s *Server) nodeGit(op string) http.HandlerFunc {
 	}
 }
 
+// Use the Git root already resolved by the node. Path keys are purely lexical:
+// an inspect must not touch the filesystem for every worker (including remote ones).
+func (s *Server) activeWorkspaceWorkers(p *Project, root string) []string {
+	if s.sup == nil {
+		return nil
+	}
+	home := s.home
+	if p.Machine != "" {
+		home = ""
+		if s.fleet != nil {
+			if m, err := s.fleet.machine(p.Machine); err == nil {
+				home = m.Home
+			}
+		}
+	}
+	win := isWindowsPath(root) || isWindowsPath(p.Cwd) || isWindowsPath(home)
+	key := projectPathKey(firstNonEmpty(root, p.Cwd), home, win)
+	if key == "" {
+		return nil
+	}
+	prefix := strings.TrimSuffix(key, "/") + "/"
+	var names []string
+	s.sup.mu.Lock()
+	if s.sup.st != nil {
+		for _, w := range s.sup.st.Workers {
+			if w == nil || w.Machine != p.Machine || w.Ended || w.Stopped || w.Hibernating || w.historicalPTY ||
+				w.MachineOffline || w.WorktreePath != "" || w.Name == "" {
+				continue
+			}
+			switch w.Status {
+			case "working", "starting", "waiting", "retrying":
+				cwd := projectPathKey(w.Cwd, home, win)
+				if cwd == key || strings.HasPrefix(cwd, prefix) {
+					names = append(names, w.Name)
+				}
+			}
+		}
+	}
+	s.sup.mu.Unlock()
+	slices.Sort(names)
+	return names
+}
+
 func (s *Server) projectGit(ctx context.Context, p *Project, op string, change branchChange) (branchState, string) {
+	st, code := s.runProjectGit(ctx, p, op, change)
+	// Only the Hub owns the worker list. Never forward names supplied by a node.
+	st.ActiveWorkers = nil
+	if op == "inspect" && code == "" {
+		st.ActiveWorkers = s.activeWorkspaceWorkers(p, st.Root)
+	}
+	st.Root = ""
+	return st, code
+}
+
+func (s *Server) runProjectGit(ctx context.Context, p *Project, op string, change branchChange) (branchState, string) {
 	var st branchState
 	q := nodeGitRequest{branchChange: change, Cwd: p.Cwd}
 	if op != "inspect" {

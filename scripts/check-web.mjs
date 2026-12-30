@@ -8345,12 +8345,26 @@ async function runGithubPatAndProjectRepoTests() {
   }
   repoEnv.setGitErr(null);
 
-  // Dirty worktree disables switch/create
-  repoEnv.setGit({ head: "0123456789abcdef0123456789abcdef01234567", branch: "main", branches: ["main"], dirty: true, remotes: { origin: "Tdcle/collie" } });
-  await repoEnv.emitPanel("click", { target: { closest: (s) => s === "[data-gh-act]" ? { dataset: { ghAct: "git-refresh" } } : null } });
-  await new Promise((r) => setTimeout(r, 20));
-  assert(repoEnv.getEl("#panel-body").innerHTML.includes("有未提交改动"), "Dirty worktree must display dirty badge");
-  assert(repoEnv.getEl("#panel-body").innerHTML.includes('data-gh-act="create-toggle" disabled'), "Dirty worktree must disable + 新建");
+  // Refresh must distinguish active workers from leftover changes without relaxing the guard.
+  const refreshGit = async (dirty, active_workers) => {
+    repoEnv.setGit({ head: "0123456789abcdef0123456789abcdef01234567", branch: "main", branches: ["main"], dirty, active_workers, remotes: { origin: "Tdcle/collie" } });
+    await repoEnv.emitPanel("click", { target: { closest: (s) => s === "[data-gh-act]" ? { dataset: { ghAct: "git-refresh" } } : null } });
+    await new Promise((r) => setTimeout(r, 20));
+    return repoEnv.getEl("#panel-body").innerHTML;
+  };
+  const cleanHTML = await refreshGit(false, ["ota"]);
+  assert(cleanHTML.includes("工作区干净") && !cleanHTML.includes("助手执行中"));
+  const busyHTML = await refreshGit(true, ["ota", "<worker>"]);
+  assert(busyHTML.includes("助手执行中") && busyHTML.includes("助手 ota、&lt;worker&gt; 正在此主工作区执行"));
+  assert(!busyHTML.includes("<worker>") && busyHTML.includes("请刷新分支状态"));
+  for (const workers of [[], undefined]) {
+    const dirtyHTML = await refreshGit(true, workers);
+    assert(dirtyHTML.includes("当前工作区有未提交改动，已禁止切换或新建分支。") && !dirtyHTML.includes("助手执行中"));
+    for (const html of [dirtyHTML, busyHTML]) {
+      assert.match(html, /id="gh-branch-sel"[^>]*disabled/);
+      assert(html.includes('data-gh-act="create-toggle" disabled'), "Dirty worktree must disable + 新建");
+    }
+  }
 
   // Accordion PR detail: XSS-safe md(), CI failure highlights 修 CI, max 3 comments, safeGithubUrl drops evil link
   await repoEnv.emitPanel("click", { target: { closest: (s) => s === "[data-gh-item]" ? { dataset: { ghItem: "77" } } : null } });

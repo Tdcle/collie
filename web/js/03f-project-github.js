@@ -155,6 +155,7 @@
     const nonGit = st.gitErrCode === "not_git_repo";
     const needUpgrade = st.gitErrCode === "node_upgrade_required";
     const dirty = Boolean(g?.dirty);
+    const workers = dirty && Array.isArray(g?.active_workers) ? g.active_workers.join("、") : "";
     const noCommits = Boolean(g && !g.head);
     const detached = Boolean(g && g.head && !g.branch);
     const writesDisabled = st.gitBusy || st.gitLoading || offline || nonGit || needUpgrade || !g || dirty || noCommits;
@@ -164,7 +165,7 @@
       ? branches.map((b) => `<option value="${esc(b)}" ${b === g?.branch ? "selected" : ""}>${esc(b)}</option>`).join("")
       : `<option value="">${esc(branchLabel)}</option>`;
     const badgeHTML = g
-      ? `<span class="gh-pill ${dirty ? "is-attn" : "is-ok"}">${dirty ? "有未提交改动" : "工作区干净"}</span>`
+      ? `<span class="gh-pill ${dirty ? "is-attn" : "is-ok"}">${workers ? "助手执行中" : dirty ? "有未提交改动" : "工作区干净"}</span>`
       : offline
         ? `<span class="gh-pill is-muted">电脑离线</span>`
         : nonGit
@@ -174,6 +175,7 @@
             : "";
     const bannerCode = st.gitErrCode;
     const bannerText = st.gitErrMsg || (bannerCode ? githubErrorText(bannerCode) : "")
+      || (workers ? `助手 ${workers} 正在此主工作区执行。当前有未提交改动，暂不能切换或新建分支。助手完成后，请刷新分支状态。` : "")
       || (dirty ? "当前工作区有未提交改动，已禁止切换或新建分支。" : "")
       || (noCommits ? "仓库尚无提交记录，暂无法切换或新建分支。" : "");
     const bannerTone = offline || nonGit ? "is-muted" : (dirty || needUpgrade || bannerCode === "head_changed" || bannerCode === "workspace_busy" ? "is-attn" : bannerCode ? "is-err" : "");

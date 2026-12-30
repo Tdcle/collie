@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -257,5 +258,89 @@ func TestGitInspectTemporaryWorkspace(t *testing.T) {
 	inspect("win", dir, 503, "machine_offline")
 	if len(f.hub.projectsSnapshot()) != 2 {
 		t.Fatal("inspect registered a workspace")
+	}
+}
+
+func TestGitInspectAndProjectGitActiveWorkers(t *testing.T) {
+	f, h := githubFixture(t)
+	dir, head := initTestGitRepo(t)
+	sub := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	projectStore.list[0].Machine = ""
+	projectStore.list[0].Cwd = dir
+
+	f.sp.mu.Lock()
+	f.sp.st.Workers = map[string]*Worker{
+		"w-wait":     {Name: "w-wait", Cwd: dir, Status: "waiting"},
+		"w-work":     {Name: "w-work", Cwd: sub, Status: "working"},
+		"w-start":    {Name: "w-start", Cwd: dir, Status: "starting"},
+		"w-retry":    {Name: "w-retry", Cwd: sub, Status: "retrying"},
+		"w-idle":     {Name: "w-idle", Cwd: dir, Status: "idle"},
+		"w-ended":    {Name: "w-ended", Cwd: dir, Status: "working", Ended: true},
+		"w-stopped":  {Name: "w-stopped", Cwd: dir, Status: "working", Stopped: true},
+		"w-hib":      {Name: "w-hib", Cwd: dir, Status: "working", Hibernating: true},
+		"w-offline":  {Name: "w-offline", Cwd: dir, Status: "working", MachineOffline: true},
+		"w-wt":       {Name: "w-wt", Cwd: dir, Status: "working", WorktreePath: filepath.Join(t.TempDir(), "wt")},
+		"w-other-m":  {Name: "w-other-m", Machine: "win", Cwd: dir, Status: "working"},
+		"w-sibling":  {Name: "w-sibling", Cwd: dir + "-other", Status: "working"},
+		"w-parent":   {Name: "w-parent", Cwd: filepath.Dir(dir), Status: "working"},
+		"w-rem-sub":  {Name: "w-rem-sub", Machine: "win", Cwd: "~/book/sub", Status: "working"},
+		"w-rem-idle": {Name: "w-rem-idle", Machine: "win", Cwd: "~/book", Status: "idle"},
+		"w-rem-sib":  {Name: "w-rem-sib", Machine: "win", Cwd: "~/book2", Status: "working"},
+	}
+	f.sp.mu.Unlock()
+
+	wantLocal := []string{"w-retry", "w-start", "w-wait", "w-work"}
+	for _, raw := range []string{
+		ghCall(t, h, "POST", "/api/git/inspect", fmt.Sprintf(`{"machine":"hub","cwd":%q}`, dir), 200),
+		ghCall(t, h, "POST", "/api/git/inspect", fmt.Sprintf(`{"machine":"hub","cwd":%q}`, sub), 200),
+		ghCall(t, h, "GET", "/api/projects/p/git", "", 200),
+	} {
+		if strings.Contains(raw, `"root"`) {
+			t.Fatalf("response leaked internal root: %s", raw)
+		}
+		var st branchState
+		if err := json.Unmarshal([]byte(raw), &st); err != nil {
+			t.Fatalf("unmarshal %s: %v", raw, err)
+		}
+		if !slices.Equal(st.ActiveWorkers, wantLocal) {
+			t.Fatalf("active_workers = %v, want %v (raw=%s)", st.ActiveWorkers, wantLocal, raw)
+		}
+	}
+
+	// Remote node: lexical ~/ matching against machine.Home, strips spoofed active_workers and root.
+	f.machine.Home = `C:\Users\Alice`
+	f.machine.OS = "windows"
+	f.machine.Online = true
+	f.tunnel.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"root":"C:\\Users\\Alice\\book","head":"`+head+`","branch":"main","branches":["main"],"dirty":true,"remotes":{},"active_workers":["evil"]}`)
+	})
+	rawRemote := ghCall(t, h, "POST", "/api/git/inspect", `{"machine":"win","cwd":"~/book"}`, 200)
+	if strings.Contains(rawRemote, `"root"`) || strings.Contains(rawRemote, "evil") {
+		t.Fatalf("remote inspect leaked root or spoofed worker: %s", rawRemote)
+	}
+	var stRemote branchState
+	if err := json.Unmarshal([]byte(rawRemote), &stRemote); err != nil {
+		t.Fatalf("unmarshal remote inspect: %v", err)
+	}
+	if !slices.Equal(stRemote.ActiveWorkers, []string{"w-rem-sub"}) {
+		t.Fatalf("remote active_workers = %v, want [w-rem-sub]", stRemote.ActiveWorkers)
+	}
+
+	// Write responses (create/switch) must not emit active_workers.
+	f.sp.mu.Lock()
+	for _, w := range f.sp.st.Workers {
+		if w.Machine == "" {
+			w.Ended = true
+		}
+	}
+	f.sp.mu.Unlock()
+	for _, op := range []struct{ op, name string }{{"create", "topic"}, {"switch", "main"}} {
+		raw := ghCall(t, h, "POST", "/api/projects/p/git/"+op.op, fmt.Sprintf(`{"name":%q,"expected_head":%q}`, op.name, head), 200)
+		if strings.Contains(raw, `"active_workers"`) || strings.Contains(raw, `"root"`) {
+			t.Fatalf("%s response unexpectedly included active_workers/root: %s", op.op, raw)
+		}
 	}
 }

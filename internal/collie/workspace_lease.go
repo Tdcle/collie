@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -167,7 +168,7 @@ func probeLocalBaseDrift(ctx context.Context, repoRoot, baseRef string) string {
 	defer cancel()
 
 	upstream := "@{u}"
-	upOut, err := exec.CommandContext(pctx, "git", "-C", repoRoot, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}").Output()
+	upOut, err := workspaceGit(pctx, "-C", repoRoot, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}").Output()
 	if err == nil && strings.TrimSpace(string(upOut)) != "" {
 		upstream = strings.TrimSpace(string(upOut))
 	} else {
@@ -177,12 +178,12 @@ func probeLocalBaseDrift(ctx context.Context, repoRoot, baseRef string) string {
 		} else {
 			candidate = "origin/main"
 		}
-		if exec.CommandContext(pctx, "git", "-C", repoRoot, "rev-parse", "--verify", "--quiet", "refs/remotes/"+candidate).Run() != nil {
+		if workspaceGit(pctx, "-C", repoRoot, "rev-parse", "--verify", "--quiet", "refs/remotes/"+candidate).Run() != nil {
 			return ""
 		}
 		upstream = candidate
 	}
-	countOut, err := exec.CommandContext(pctx, "git", "-C", repoRoot, "rev-list", "--count", "HEAD.."+upstream).Output()
+	countOut, err := workspaceGit(pctx, "-C", repoRoot, "rev-list", "--count", "HEAD.."+upstream).Output()
 	if err != nil {
 		return ""
 	}
@@ -190,7 +191,7 @@ func probeLocalBaseDrift(ctx context.Context, repoRoot, baseRef string) string {
 	if behindStr == "" || behindStr == "0" {
 		return ""
 	}
-	logOut, _ := exec.CommandContext(pctx, "git", "-C", repoRoot, "log", "--format=%h %s", "-n", "3", "HEAD.."+upstream).Output()
+	logOut, _ := workspaceGit(pctx, "-C", repoRoot, "log", "--format=%h %s", "-n", "3", "HEAD.."+upstream).Output()
 	var subjects []string
 	for _, line := range strings.Split(strings.TrimSpace(string(logOut)), "\n") {
 		line = strings.TrimSpace(line)
@@ -349,6 +350,18 @@ func worktreeRetainedHint(wtPath, branch, reason string) string {
 	return strings.Join(parts, " ") + "; " + cleanup
 }
 
+// Scope Git for Windows long-path support to Collie's own commands.
+func workspaceGit(ctx context.Context, args ...string) *exec.Cmd {
+	if runtime.GOOS == "windows" {
+		args = append([]string{"-c", "core.longpaths=true"}, args...)
+	}
+	return exec.CommandContext(ctx, "git", args...)
+}
+
+var runWorktreeRemove = func(ctx context.Context, args ...string) ([]byte, error) {
+	return workspaceGit(ctx, args...).CombinedOutput()
+}
+
 // createGitWorktree verifies repoDir is inside a Git repository and creates a
 // named-branch worktree (collie/<worker>-<hash8>) at worktreePath, recording
 // baseRef and baseSHA. On failure, any partial directory is rolled back.
@@ -356,7 +369,7 @@ func createGitWorktree(ctx context.Context, req worktreeCreateReq) (worktreeCrea
 	if strings.TrimSpace(req.RepoDir) == "" {
 		return worktreeCreateResp{}, fmt.Errorf("--worktree requires a non-empty working directory")
 	}
-	topCmd := exec.CommandContext(ctx, "git", "-C", req.RepoDir, "rev-parse", "--show-toplevel")
+	topCmd := workspaceGit(ctx, "-C", req.RepoDir, "rev-parse", "--show-toplevel")
 	var topOut, topErr bytes.Buffer
 	topCmd.Stdout = &topOut
 	topCmd.Stderr = &topErr
@@ -372,7 +385,7 @@ func createGitWorktree(ctx context.Context, req worktreeCreateReq) (worktreeCrea
 		return worktreeCreateResp{}, fmt.Errorf("--worktree could not resolve Git repository root for %s", req.RepoDir)
 	}
 
-	shaCmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "rev-parse", "HEAD")
+	shaCmd := workspaceGit(ctx, "-C", repoRoot, "rev-parse", "HEAD")
 	var shaOut, shaErr bytes.Buffer
 	shaCmd.Stdout = &shaOut
 	shaCmd.Stderr = &shaErr
@@ -386,7 +399,7 @@ func createGitWorktree(ctx context.Context, req worktreeCreateReq) (worktreeCrea
 	baseSHA := strings.TrimSpace(shaOut.String())
 
 	baseRef := "HEAD"
-	refCmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "symbolic-ref", "--short", "-q", "HEAD")
+	refCmd := workspaceGit(ctx, "-C", repoRoot, "symbolic-ref", "--short", "-q", "HEAD")
 	if refOut, err := refCmd.Output(); err == nil {
 		if r := strings.TrimSpace(string(refOut)); r != "" {
 			baseRef = r
@@ -398,23 +411,20 @@ func createGitWorktree(ctx context.Context, req worktreeCreateReq) (worktreeCrea
 		branch = worktreeBranchName(req.WorkerName, req.Hash8)
 	}
 
-	wtPath := strings.TrimSpace(req.WorktreePath)
-	if wtPath == "" {
-		wtBase := filepath.Join(os.TempDir(), "collie-worktrees")
-		leaf := strings.TrimPrefix(branch, "collie/")
-		leaf = sanitizeWorktreeSegment(leaf)
-		wtPath = filepath.Join(wtBase, leaf)
+	wtPath, err := reserveWorktreePath(req.WorktreePath, branch)
+	if err != nil {
+		return worktreeCreateResp{}, fmt.Errorf("create worktree directory: %w", err)
 	}
-
-	if err := os.MkdirAll(filepath.Dir(wtPath), 0o755); err != nil {
-		return worktreeCreateResp{}, fmt.Errorf("create worktree parent directory: %w", err)
-	}
-	addCmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "-c", "user.name=collie", "-c", "user.email=collie@local", "worktree", "add", "-b", branch, wtPath, baseSHA)
+	addCmd := workspaceGit(ctx, "-C", repoRoot, "-c", "user.name=collie", "-c", "user.email=collie@local", "worktree", "add", "-b", branch, wtPath, baseSHA)
 	var addOut, addErr bytes.Buffer
 	addCmd.Stdout = &addOut
 	addCmd.Stderr = &addErr
 	if err := addCmd.Run(); err != nil {
-		_ = removeDirAllRetry(wtPath)
+		rmPath := wtPath
+		if runtime.GOOS == "windows" {
+			rmPath = extendedWorktreePath(wtPath)
+		}
+		_ = removeDirAllRetry(rmPath)
 		msg := strings.TrimSpace(addErr.String())
 		if msg == "" {
 			msg = strings.TrimSpace(addOut.String())
@@ -437,14 +447,14 @@ func createGitWorktree(ctx context.Context, req worktreeCreateReq) (worktreeCrea
 // inspectWorktreeRetention checks whether worktreePath has uncommitted changes
 // or unmerged commits ahead of baseSHA.
 func inspectWorktreeRetention(ctx context.Context, worktreePath, baseSHA string) (retain bool, reason string) {
-	statusCmd := exec.CommandContext(ctx, "git", "-C", worktreePath, "status", "--porcelain")
+	statusCmd := workspaceGit(ctx, "-C", worktreePath, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none")
 	if out, err := statusCmd.Output(); err != nil {
 		return true, "could not verify worktree status"
 	} else if strings.TrimSpace(string(out)) != "" {
 		return true, "uncommitted changes"
 	}
 	if strings.TrimSpace(baseSHA) != "" {
-		logCmd := exec.CommandContext(ctx, "git", "-C", worktreePath, "log", "--oneline", strings.TrimSpace(baseSHA)+"..HEAD")
+		logCmd := workspaceGit(ctx, "-C", worktreePath, "log", "--oneline", strings.TrimSpace(baseSHA)+"..HEAD")
 		if out, err := logCmd.Output(); err != nil {
 			return true, "could not verify worktree commits"
 		} else {
@@ -489,35 +499,42 @@ func removeGitWorktree(ctx context.Context, req worktreeRemoveReq) (worktreeRemo
 			}, nil
 		}
 	}
-	var firstErr error
-	if strings.TrimSpace(req.RepoRoot) != "" {
-		args := []string{"-C", req.RepoRoot, "worktree", "remove"}
-		if req.Force {
-			args = append(args, "--force")
+	if strings.TrimSpace(req.RepoRoot) == "" {
+		return worktreeRemoveResp{}, fmt.Errorf("cannot remove worktree without repository root")
+	}
+	candidate := windowsCleanupCandidate(ctx, req)
+	args := []string{"-C", req.RepoRoot, "worktree", "remove"}
+	if req.Force {
+		args = append(args, "--force")
+	}
+	args = append(args, req.WorktreePath)
+	out, err := runWorktreeRemove(ctx, args...)
+	if err != nil {
+		failure := fmt.Errorf("git worktree remove: %w (%s)", err, strings.TrimSpace(string(out)))
+		if candidate == nil || ctx.Err() != nil || !windowsRemovalError(string(out)) {
+			return worktreeRemoveResp{}, failure
 		}
-		args = append(args, req.WorktreePath)
-		rmCmd := exec.CommandContext(ctx, "git", args...)
-		if out, err := rmCmd.CombinedOutput(); err != nil {
-			firstErr = fmt.Errorf("git worktree remove: %v (%s)", err, strings.TrimSpace(string(out)))
-			if !req.Force {
-				return worktreeRemoveResp{}, firstErr
+		current, statErr := os.Lstat(req.WorktreePath)
+		if statErr == nil {
+			if !current.IsDir() || !os.SameFile(candidate, current) || !plainWorktreeDir(req.WorktreePath) {
+				return worktreeRemoveResp{}, failure
 			}
-		}
-		pruneCmd := exec.CommandContext(ctx, "git", "-C", req.RepoRoot, "worktree", "prune")
-		_ = pruneCmd.Run()
-		if strings.TrimSpace(req.Branch) != "" {
-			delFlag := "-d"
-			if req.Force {
-				delFlag = "-D"
+			if err := removeDirAllRetry(extendedWorktreePath(req.WorktreePath)); err != nil {
+				return worktreeRemoveResp{}, fmt.Errorf("%v; fallback cleanup: %w", failure, err)
 			}
-			_ = exec.CommandContext(ctx, "git", "-C", req.RepoRoot, "branch", delFlag, req.Branch).Run()
+		} else if !os.IsNotExist(statErr) {
+			return worktreeRemoveResp{}, failure
 		}
 	}
-	if err := removeDirAllRetry(req.WorktreePath); err != nil {
-		if firstErr != nil {
-			return worktreeRemoveResp{}, fmt.Errorf("%v; fallback cleanup: %w", firstErr, err)
+	if out, err := workspaceGit(ctx, "-C", req.RepoRoot, "worktree", "prune").CombinedOutput(); err != nil {
+		return worktreeRemoveResp{}, fmt.Errorf("git worktree prune: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	if strings.TrimSpace(req.Branch) != "" {
+		delFlag := "-d"
+		if req.Force {
+			delFlag = "-D"
 		}
-		return worktreeRemoveResp{}, err
+		_ = workspaceGit(ctx, "-C", req.RepoRoot, "branch", delFlag, req.Branch).Run()
 	}
 	return worktreeRemoveResp{
 		Removed: true,
@@ -542,7 +559,7 @@ func removeDirAllRetry(dir string) error {
 			time.Sleep(d)
 		}
 		_ = filepath.WalkDir(dir, func(p string, entry fs.DirEntry, err error) error {
-			if err != nil {
+			if err != nil || entry.Type()&os.ModeSymlink != 0 {
 				return nil
 			}
 			if entry.IsDir() {
@@ -652,7 +669,7 @@ func (sp *Super) createWorkerWorktree(ctx context.Context, machineID string, loc
 	if local {
 		return createGitWorktree(ctx, req)
 	}
-	// Let the remote node resolve its own OS temp directory if WorktreePath is empty.
+	// The node chooses a writable root in its own path namespace.
 	req.WorktreePath = ""
 	var resp worktreeCreateResp
 	if err := sp.postNodeWorktree(ctx, machineID, "/node/worktree/create", req, &resp); err != nil {

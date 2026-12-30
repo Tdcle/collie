@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -64,7 +63,7 @@ func probeLocalGitSnapshot(ctx context.Context, dir string) gitAnchor {
 	pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
-	headOut, err := exec.CommandContext(pctx, "git", "-C", dir, "rev-parse", "HEAD").Output()
+	headOut, err := workspaceGit(pctx, "-C", dir, "rev-parse", "HEAD").Output()
 	if err != nil {
 		return gitAnchor{}
 	}
@@ -73,9 +72,9 @@ func probeLocalGitSnapshot(ctx context.Context, dir string) gitAnchor {
 		return gitAnchor{}
 	}
 
-	statOut, err := exec.CommandContext(pctx, "git", "-C", dir, "diff", "HEAD", "--stat").Output()
+	statOut, err := workspaceGit(pctx, "-C", dir, "diff", "HEAD", "--stat").Output()
 	if err != nil {
-		statOut, _ = exec.CommandContext(pctx, "git", "-C", dir, "diff", "--stat").Output()
+		statOut, _ = workspaceGit(pctx, "-C", dir, "diff", "--stat").Output()
 	}
 	sum := sha256.Sum256(bytes.TrimSpace(statOut))
 	return gitAnchor{
@@ -110,7 +109,7 @@ func resetGitWorktree(ctx context.Context, worktreePath, baseSHA string) error {
 	rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	gitDirOut, err := exec.CommandContext(rctx, "git", "-C", worktreePath, "rev-parse", "--git-dir").Output()
+	gitDirOut, err := workspaceGit(rctx, "-C", worktreePath, "rev-parse", "--git-dir").Output()
 	if err != nil {
 		return fmt.Errorf("refusing --reset-worktree: cannot resolve git dir for %s: %w", worktreePath, err)
 	}
@@ -124,12 +123,12 @@ func resetGitWorktree(ctx context.Context, worktreePath, baseSHA string) error {
 		}
 	}
 
-	verifyCmd := exec.CommandContext(rctx, "git", "-C", worktreePath, "rev-parse", "--verify", baseSHA+"^{commit}")
+	verifyCmd := workspaceGit(rctx, "-C", worktreePath, "rev-parse", "--verify", baseSHA+"^{commit}")
 	if out, err := verifyCmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("refusing --reset-worktree: base_sha %s not found: %s", baseSHA, strings.TrimSpace(string(out)))
 	}
 
-	resetCmd := exec.CommandContext(rctx, "git", "-C", worktreePath, "-c", "user.name=collie", "-c", "user.email=collie@local", "reset", "--hard", baseSHA)
+	resetCmd := workspaceGit(rctx, "-C", worktreePath, "-c", "user.name=collie", "-c", "user.email=collie@local", "reset", "--hard", baseSHA)
 	if out, err := resetCmd.CombinedOutput(); err != nil {
 		msg := strings.TrimSpace(string(out))
 		if msg == "" {
@@ -137,7 +136,7 @@ func resetGitWorktree(ctx context.Context, worktreePath, baseSHA string) error {
 		}
 		return fmt.Errorf("git reset --hard %s failed: %s", baseSHA, msg)
 	}
-	cleanCmd := exec.CommandContext(rctx, "git", "-C", worktreePath, "clean", "-fd")
+	cleanCmd := workspaceGit(rctx, "-C", worktreePath, "clean", "-fd")
 	if out, err := cleanCmd.CombinedOutput(); err != nil {
 		msg := strings.TrimSpace(string(out))
 		if msg == "" {
