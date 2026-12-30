@@ -251,6 +251,10 @@ func stripOldExe(p string) string {
 	return strings.TrimSuffix(p, ".old")
 }
 
+func daemonPermanentExit(name string, code int) bool {
+	return code == nodeExitRevoked || (name == "node" && code == nodeExitLocked)
+}
+
 func daemonSupervisor(name string, subArgs []string) {
 	_ = os.MkdirAll(collieDir(), 0o700)
 	pidFile, childFile, stopFile, logFile := daemonFiles(name)
@@ -339,9 +343,8 @@ func daemonSupervisor(name string, subArgs []string) {
 					_ = os.Remove(stopFile)
 					return
 				}
-				// Exit code 78 signals permanent token revocation (device removed on Hub);
-				// stop supervisor loop cleanly instead of hammering Hub with 401s forever.
-				if cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 78 {
+				// The child already logged the revocation or node.lock holder.
+				if cmd.ProcessState != nil && daemonPermanentExit(name, cmd.ProcessState.ExitCode()) {
 					_ = os.Remove(stopFile)
 					return
 				}

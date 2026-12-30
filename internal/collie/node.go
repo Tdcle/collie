@@ -49,7 +49,18 @@ func loadNodeConfig() (nodeConfig, bool) {
 	return c, true
 }
 
+const (
+	nodeExitRevoked = 78
+	nodeExitLocked  = 79
+)
+
 func runNode(args []string) {
+	if code := runNodeContext(context.Background(), args); code != 0 {
+		os.Exit(code)
+	}
+}
+
+func runNodeContext(parent context.Context, args []string) int {
 	home, _ := os.UserHomeDir()
 	host, _ := os.Hostname()
 	host = strings.TrimSuffix(host, ".local")
@@ -65,7 +76,11 @@ func runNode(args []string) {
 		fs.PrintDefaults()
 	}
 	fs.Parse(args)
-	os.MkdirAll(collieDir(), 0o700)
+	dir := collieDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 
 	cfg, ok := loadNodeConfig()
 	if *code != "" {
@@ -74,16 +89,16 @@ func runNode(args []string) {
 		}
 		if *hub == "" {
 			fs.Usage()
-			os.Exit(2)
+			return 2
 		}
 		var err error
 		if cfg, err = pairNode(*hub, *code, *name, host, home); err != nil {
 			fmt.Fprintln(os.Stderr, "配对失败：", err)
-			os.Exit(1)
+			return 1
 		}
 		fmt.Printf("  已加入 %s，这台电脑在 hub 上叫「%s」(%s)\n", cfg.Hub, cfg.Name, cfg.ID)
 		if *pairOnly {
-			return
+			return 0
 		}
 		if *daemonFlag || (runtime.GOOS == "windows" && os.Getenv("COLLIE_SUPERVISED") == "") {
 			var svcArgs []string
@@ -95,14 +110,14 @@ func runNode(args []string) {
 			})
 			if err := daemonStart("node", svcArgs); err != nil {
 				fmt.Fprintln(os.Stderr, "启动后台守护失败：", err)
-				os.Exit(1)
+				return 1
 			}
 			fmt.Println("  已启动后台常驻守护进程，并已配置开机/登录自启（可随时关闭当前窗口）。")
-			return
+			return 0
 		}
 	} else if !ok {
 		fmt.Fprintln(os.Stderr, "这台电脑还没加入 hub。先在 hub 的「设备 → 连接电脑」里拿到命令，形如：\n  collie node --hub http://<hub 地址>:7788 --code <配对码>")
-		os.Exit(2)
+		return 2
 	} else if *hub != "" {
 		cfg.Hub = strings.TrimRight(*hub, "/")
 	}
@@ -114,19 +129,32 @@ func runNode(args []string) {
 		*name = cfg.Name
 	}
 
+	lock, err := acquireNodeDirLock(dir, *name)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		if errors.Is(err, errNodeDirLocked) {
+			return nodeExitLocked
+		}
+		return 1
+	}
+	defer lock.Close()
+
 	bin, _ := os.Executable()
 	if r, err := filepath.EvalSymlinks(bin); err == nil {
 		bin = r
 	}
-	bin = stableBin(bin, collieDir())
+	bin = stableBin(bin, dir)
 	srv := &Server{fleet: newFleet(host, home), home: home, node: true}
-	srv.initReceipts(collieDir())
+	srv.initReceipts(dir)
+	if srv.receipts != nil {
+		defer srv.receipts.Close()
+	}
 	srv.initEngines()
 	defer srv.closeEngines()
 	caps := strings.Join(srv.engineCapabilities(), " ")
 	api := srv.NodeRoutes()
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
 	go srv.reapReplay(ctx)
 	defer stop()
 	nodeUI = startLocalUI(ctx, *ui, cfg.Hub, localUIConfig{MachineID: cfg.ID, MachineName: *name, Home: home})
@@ -136,7 +164,7 @@ func runNode(args []string) {
 		err := nodeSession(ctx, cfg, *name, host, home, bin, api, caps)
 		if errors.Is(err, errRevoked) {
 			fmt.Fprintln(os.Stderr, "hub 拒绝了这台电脑（可能已在设备列表里移除）。重新配对：collie node --hub", cfg.Hub, "--code <新配对码>")
-			os.Exit(78)
+			return nodeExitRevoked
 		}
 		if ctx.Err() != nil {
 			break
@@ -152,6 +180,7 @@ func runNode(args []string) {
 		}
 		backoff = min(30*time.Second, backoff*2)
 	}
+	return 0
 }
 
 func pairNode(hub, code, name, hostname, home string) (nodeConfig, error) {
