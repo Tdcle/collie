@@ -11944,9 +11944,10 @@ async function runFrontendPerfAndCacheTests() {
         id, hidden: true, value: "", textContent: "", title: "", href: "", open: false, disabled: false,
         dataset: {}, style: { setProperty() {} }, className: "",
         get innerHTML() { return html; },
-        set innerHTML(v) { html = String(v ?? ""); htmlWrites++; },
+        set innerHTML(v) { html = String(v ?? ""); htmlWrites++; el.prepended = []; },
         get _htmlWrites() { return htmlWrites; },
         resetHtmlWrites() { htmlWrites = 0; },
+        prepended: [],
         classList: {
           add(...xs) { xs.forEach((x) => classes.add(x)); el.className = [...classes].join(" "); },
           remove(...xs) { xs.forEach((x) => classes.delete(x)); el.className = [...classes].join(" "); },
@@ -11959,7 +11960,7 @@ async function runFrontendPerfAndCacheTests() {
           const k = `${id}:${ev}`;
           (elListeners.get(k) || elListeners.set(k, []).get(k)).push(fn);
         },
-        removeEventListener() {}, append() {}, prepend() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+        removeEventListener() {}, append() {}, prepend(...xs) { el.prepended.push(...xs); }, after() {}, remove() {}, insertAdjacentHTML() {},
         setAttribute(k, v) { attrs.set(k, String(v)); },
         getAttribute(k) { return attrs.get(k) ?? null; },
         removeAttribute(k) { attrs.delete(k); },
@@ -12104,6 +12105,7 @@ async function runFrontendPerfAndCacheTests() {
       "api", "recoverSSE", "openPanel", "loadPanel", "switchPanelTab", "panelCache", "openDevices", "loadDevices",
       "getProjRepoState", "projRepoCache", "renderProjectRepoDOM", "openComposerProjectDialog", "closeComposerProjectDialog",
       "keepThread", "primeThread", "threadCache", "previewFile", "openImageModal", "clearFilePreviewCache",
+      "parsePreviewHeaders", "getCurrentOpenFile: () => currentOpenFile",
       "setLocalState", "setExtForTest: (list) => { ext = list; }",
       "setViewForTest: (v, pid) => { view = v; if (pid !== undefined) projectViewId = pid; }",
       "setTimersForTest: (ts) => { timersData = ts; }",
@@ -12453,81 +12455,260 @@ async function runFrontendPerfAndCacheTests() {
     assert(elThread.innerHTML.includes("s8-m39") && !elThread.innerHTML.includes("thread-skel"),
       "Fresh boot must restore recent session messages from sessionStorage immediately");
 
-    // Single-RTT /api/file?preview=1 + fallback + LRU cache
+    // Finalized 12-header /api/file?preview=1 contract (40abd45e) + fallback + LRU cache
+    const makePreviewHeaders = (overrides = {}) => {
+      const hdrs = {
+        "x-file-kind": "text",
+        "x-file-size": "11",
+        "x-file-path": encodeURIComponent("/tmp/one.txt"),
+        "x-file-name": "one.txt",
+        "x-file-version": "v42",
+        "x-file-modtime": "2026-12-30T01:02:03.123456Z",
+        "x-file-mime": "text/plain; charset=utf-8",
+        "x-file-binary": "0",
+        "x-file-truncated": "0",
+        "x-file-offset": "0",
+        "x-file-length": "11",
+        "x-file-slices": "1",
+        ...overrides,
+      };
+      return { get: (k) => hdrs[String(k || "").toLowerCase()] ?? "" };
+    };
     const fileCalls = [];
-    let supportPreview = true;
+    let legacyMode = ""; // "", "empty", "3hdr"
     const imgBytes = new Uint8Array([137, 80, 78, 71]);
+    const pdfBytes = new Uint8Array([37, 80, 68, 70, 45]);
+    const mdBody = "# 标题\n012345678";
+    const mdByteLen = Buffer.byteLength(mdBody, "utf8");
     const hFile = createPerfHarness({
       fetchImpl: (u) => {
         if (!u.startsWith("/api/file?")) return null;
         fileCalls.push(u);
         const q = new URL(u, "https://127.0.0.1").searchParams;
-        if (q.get("preview") === "1" && q.get("as") === "image" && supportPreview) {
-          return {
-            ok: true, status: 200,
-            headers: {
-              get: (k) => ({
-                "x-file-preview": "1",
-                "x-file-version": "img-v1",
+        const p = q.get("path") || "";
+        if (q.get("preview") === "1" && !legacyMode) {
+          if (p === "/tmp/one.txt") {
+            return {
+              ok: true, status: 200,
+              headers: makePreviewHeaders(),
+              blob: async () => new Blob(["hello world"]),
+            };
+          }
+          if (p === "/tmp/报告.md") {
+            return {
+              ok: true, status: 200,
+              headers: makePreviewHeaders({
+                "x-file-kind": "markdown",
+                "x-file-size": "102400",
+                "x-file-path": encodeURIComponent("/tmp/报告.md"),
+                "x-file-name": encodeURIComponent("报告.md"),
+                "x-file-version": "md-v7",
+                "x-file-mime": "text/markdown; charset=utf-8",
+                "x-file-binary": "0",
+                "x-file-truncated": "1",
+                "x-file-offset": "0",
+                "x-file-length": String(mdByteLen),
+                "x-file-slices": "1",
+              }),
+              blob: async () => new Blob([mdBody]),
+            };
+          }
+          if (p === "/tmp/clip.mp4") {
+            return {
+              ok: true, status: 200,
+              headers: makePreviewHeaders({
+                "x-file-kind": "video",
+                "x-file-size": "4096",
+                "x-file-path": encodeURIComponent("/tmp/clip.mp4"),
+                "x-file-name": "clip.mp4",
+                "x-file-version": "vid-v1",
+                "x-file-mime": "video/mp4",
+                "x-file-binary": "1",
+                "x-file-truncated": "1",
+                "x-file-offset": "0",
+                "x-file-length": "0",
+                "x-file-slices": "1",
+              }),
+              blob: async () => { throw new Error("Must not read empty video preview body"); },
+            };
+          }
+          if (p === "/tmp/disguised.txt") {
+            return {
+              ok: true, status: 200,
+              headers: makePreviewHeaders({
+                "x-file-kind": "binary",
+                "x-file-size": "128",
+                "x-file-path": encodeURIComponent("/tmp/disguised.txt"),
+                "x-file-name": "disguised.txt",
+                "x-file-version": "bin-v1",
+                "x-file-mime": "application/octet-stream",
+                "x-file-binary": "1",
+                "x-file-truncated": "1",
+                "x-file-offset": "0",
+                "x-file-length": "0",
+                "x-file-slices": "1",
+              }),
+              blob: async () => { throw new Error("Must not read empty binary preview body"); },
+            };
+          }
+          if (p === "/tmp/shot.png") {
+            return {
+              ok: true, status: 200,
+              headers: makePreviewHeaders({
                 "x-file-kind": "image",
                 "x-file-size": String(imgBytes.length),
                 "x-file-path": encodeURIComponent("/tmp/shot.png"),
-              })[String(k || "").toLowerCase()] || "",
-            },
+                "x-file-name": "shot.png",
+                "x-file-version": "img-v1",
+                "x-file-mime": "image/png",
+                "x-file-binary": "1",
+                "x-file-truncated": "1",
+                "x-file-offset": "0",
+                "x-file-length": "0",
+                "x-file-slices": "1",
+              }),
+              blob: async () => { throw new Error("Must not read empty image preview body"); },
+            };
+          }
+          if (p === "/tmp/paper.pdf") {
+            return {
+              ok: true, status: 200,
+              headers: makePreviewHeaders({
+                "x-file-kind": "pdf",
+                "x-file-size": String(pdfBytes.length),
+                "x-file-path": encodeURIComponent("/tmp/paper.pdf"),
+                "x-file-name": "paper.pdf",
+                "x-file-version": "pdf-v1",
+                "x-file-mime": "application/pdf",
+                "x-file-binary": "1",
+                "x-file-truncated": "1",
+                "x-file-offset": "0",
+                "x-file-length": "0",
+                "x-file-slices": "1",
+              }),
+              blob: async () => { throw new Error("Must not read empty pdf preview body"); },
+            };
+          }
+        }
+        if (q.get("as") === "image" && p === "/tmp/shot.png") {
+          return {
+            ok: true, status: 200,
+            headers: { get: (k) => k.toLowerCase() === "x-file-kind" ? "image" : "" },
             blob: async () => new Blob([imgBytes], { type: "image/png" }),
           };
         }
-        if (q.get("preview") === "1" && supportPreview) {
+        if (q.get("as") === "pdf" && p === "/tmp/paper.pdf") {
+          return {
+            ok: true, status: 200,
+            headers: { get: (k) => k.toLowerCase() === "x-file-kind" ? "pdf" : "" },
+            blob: async () => new Blob([pdfBytes], { type: "application/pdf" }),
+          };
+        }
+        if (q.get("preview") === "1" && legacyMode === "3hdr") {
           return {
             ok: true, status: 200,
             headers: {
               get: (k) => ({
-                "x-file-preview": "1",
-                "x-file-version": "v42",
                 "x-file-kind": "text",
                 "x-file-size": "11",
-                "x-file-path": encodeURIComponent("/tmp/one.txt"),
-                "x-file-slices": "1",
+                "x-file-path": encodeURIComponent(p),
               })[String(k || "").toLowerCase()] || "",
             },
-            blob: async () => new Blob(["hello world"]),
+            blob: async () => new Blob(["legacy 3hdr"]),
           };
         }
-        if (q.get("preview") === "1" && !supportPreview) {
+        if (q.get("preview") === "1" && legacyMode === "empty") {
           return { ok: true, status: 200, headers: { get: () => "" }, blob: async () => new Blob(["legacy"]) };
         }
         if (q.get("meta") === "1") {
-          return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ kind: "text", size: 11, version: "v1", slices: true, path: "/tmp/old.txt" }) };
+          return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ kind: "text", size: 11, version: "v1", slices: true, path: p }) };
         }
         return { ok: true, status: 200, headers: { get: (k) => k.toLowerCase() === "x-file-kind" ? "text" : "" }, blob: async () => new Blob(["legacy body"]) };
       },
     });
     await hFile.flushMicro(10);
     hFile.f.setLocalState({ ok: true, machines: [{ id: "", name: "Hub", os: "linux/amd64", local: true, online: true }], projects: [], agents: [], shells: [], session_meta: {} });
+
+    // parsePreviewHeaders rejects legacy 3-header response and invalid numeric headers
+    assert.equal(hFile.f.parsePreviewHeaders({ headers: { get: (k) => ({ "x-file-kind": "text", "x-file-size": "11", "x-file-path": "%2Ftmp%2Fx" })[k.toLowerCase()] || "" } }, "/tmp/x", ""), null);
+    assert.equal(hFile.f.parsePreviewHeaders({ headers: { get: () => "image" } }, "/tmp/x", ""), null);
+
+    // Test A: Small text file (1 RTT, all 12 headers parsed, no as=, LRU hit)
     await hFile.f.previewFile("/tmp/one.txt", "", false);
-    assert.equal(fileCalls.length, 1, "Single-RTT preview=1 with preview headers must fetch only ONCE");
-    assert(fileCalls[0].includes("preview=1"));
+    assert.equal(fileCalls.length, 1, "Single-RTT preview=1 with 12 headers must fetch only ONCE");
+    assert(fileCalls[0].includes("preview=1") && fileCalls[0].includes("offset=0") && fileCalls[0].includes("limit=65536") && !fileCalls[0].includes("as="),
+      `Expected preview=1&offset=0&limit=65536 without as=, got ${fileCalls[0]}`);
     assert(hFile.getEl("#fv-body").innerHTML.includes("hello world"));
-    // Second open hits LRU cache (0 extra requests)
+    const metaA = hFile.f.getCurrentOpenFile()?.meta;
+    assert.equal(metaA.kind, "text");
+    assert.equal(metaA.size, 11);
+    assert.equal(metaA.name, "one.txt");
+    assert.equal(metaA.version, "v42");
+    assert.equal(metaA.modTime, "2026-12-30T01:02:03.123456Z");
+    assert.equal(metaA.mime, "text/plain; charset=utf-8");
+    assert.equal(metaA.binary, false);
+    assert.equal(metaA.truncated, false);
+    assert.equal(metaA.offset, 0);
+    assert.equal(metaA.length, 11);
+    assert.equal(metaA.slices, true);
     await hFile.f.previewFile("/tmp/one.txt", "", false);
     assert.equal(fileCalls.length, 1, "Repeat preview must hit frontend short LRU cache with 0 requests");
 
-    // Image lightbox single-RTT /api/file?preview=1&as=image + LRU cache hit
+    // Test B: Truncated UTF-8 markdown (decoded X-File-Name, truncated=true, prepended slice toolbar)
     fileCalls.length = 0;
-    await hFile.f.openImageModal("/tmp/shot.png", null, "");
-    assert.equal(fileCalls.length, 1, "Single-RTT image lightbox preview=1&as=image must fetch only ONCE");
-    assert(fileCalls[0].includes("preview=1") && fileCalls[0].includes("as=image"));
-    assert.equal(hFile.getEl("#ilb-img").hidden, false);
-    await hFile.f.openImageModal("/tmp/shot.png", null, "");
-    assert.equal(fileCalls.length, 1, "Repeat image lightbox open must hit frontend short LRU cache with 0 requests");
+    await hFile.f.previewFile("/tmp/报告.md", "", false);
+    assert.equal(fileCalls.length, 1, "Truncated markdown preview must fetch only ONCE");
+    assert.equal(hFile.getEl("#fv-name").textContent, "报告.md");
+    const metaB = hFile.f.getCurrentOpenFile()?.meta;
+    assert.equal(metaB.truncated, true);
+    assert.equal(metaB.offset, 0);
+    assert.equal(metaB.length, mdByteLen);
+    assert.equal(metaB.mime, "text/markdown; charset=utf-8");
+    assert(hFile.getEl("#fv-body").prepended.some((n) => String(n.innerHTML || "").includes(`1–${mdByteLen} / 102400 B`)),
+      "Truncated markdown preview must prepend slice toolbar using X-File-Offset/X-File-Length");
 
-    // Legacy fallback when server returns no preview headers
+    // Test C: Non-previewable binary/video empty-body responses (1 RTT, no meta=1, no blob read)
+    for (const binPath of ["/tmp/clip.mp4", "/tmp/disguised.txt"]) {
+      fileCalls.length = 0;
+      await hFile.f.previewFile(binPath, "", false);
+      assert.equal(fileCalls.length, 1, `${binPath} preview=1 must complete in 1 RTT without meta=1 or body follow-up`);
+      assert(!fileCalls.some((u) => u.includes("meta=1")));
+      assert(hFile.getEl("#fv-body").innerHTML.includes("fv-binary-card"), `${binPath} must render binary/video card`);
+      await hFile.f.previewFile(binPath, "", false);
+      assert.equal(fileCalls.length, 1, `${binPath} repeat preview must hit LRU cache with 0 requests`);
+    }
+
+    // Test D: Media (image & pdf) under 40abd45e (empty preview=1 body -> skip meta=1, fetch as=image/as=pdf with version, LRU hit)
     fileCalls.length = 0;
-    supportPreview = false;
-    await hFile.f.previewFile("/tmp/old.txt", "", false);
-    assert(fileCalls.some((u) => u.includes("preview=1")) && fileCalls.some((u) => u.includes("meta=1")),
-      "When server lacks preview headers, previewFile must fall back to meta=1 + body flow");
-    assert(hFile.getEl("#fv-body").innerHTML.includes("legacy body"));
+    await hFile.f.openImageModal("/tmp/shot.png", null, "");
+    assert.equal(fileCalls.length, 2, "Image lightbox under 40abd45e must make 2 requests (preview=1 + as=image) with zero meta=1");
+    assert(!fileCalls.some((u) => u.includes("meta=1")), "Image lightbox must skip meta=1 when preview=1 returns 12 headers");
+    assert(fileCalls[0].includes("preview=1") && !fileCalls[0].includes("as="));
+    assert(fileCalls[1].includes("as=image") && fileCalls[1].includes("version=img-v1"));
+    assert.equal(hFile.getEl("#ilb-img").hidden, false);
+    assert.equal(hFile.getEl("#ilb-name").textContent, "shot.png");
+    await hFile.f.openImageModal("/tmp/shot.png", null, "");
+    assert.equal(fileCalls.length, 2, "Repeat image lightbox open must hit frontend short LRU cache with 0 requests");
+
+    fileCalls.length = 0;
+    await hFile.f.previewFile("/tmp/paper.pdf", "", false);
+    assert.equal(fileCalls.length, 2, "PDF preview under 40abd45e must make 2 requests (preview=1 + as=pdf) with zero meta=1");
+    assert(!fileCalls.some((u) => u.includes("meta=1")), "PDF preview must skip meta=1 when preview=1 returns 12 headers");
+    assert(fileCalls[0].includes("preview=1") && !fileCalls[0].includes("as="));
+    assert(fileCalls[1].includes("as=pdf") && fileCalls[1].includes("version=pdf-v1"));
+    assert(hFile.getEl("#fv-body").innerHTML.includes('class="fv-pdf"'));
+    await hFile.f.previewFile("/tmp/paper.pdf", "", false);
+    assert.equal(fileCalls.length, 2, "Repeat PDF preview must hit frontend short LRU cache with 0 requests");
+
+    // Test E: Legacy fallback (empty headers and legacy 3-header response without X-File-Version/X-File-Binary)
+    for (const [mode, path] of [["empty", "/tmp/old-empty.txt"], ["3hdr", "/tmp/old-3hdr.txt"]]) {
+      fileCalls.length = 0;
+      legacyMode = mode;
+      await hFile.f.previewFile(path, "", false);
+      assert(fileCalls.some((u) => u.includes("preview=1")) && fileCalls.some((u) => u.includes("meta=1")),
+        `Legacy mode ${mode} must fall back to meta=1 + body flow`);
+      assert(hFile.getEl("#fv-body").innerHTML.includes("legacy body"));
+    }
   }
 }
 

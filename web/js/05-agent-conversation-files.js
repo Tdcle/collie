@@ -1657,7 +1657,7 @@
     filePreviewCache.set(key, entry);
     return entry;
   }
-  function putCachedFilePreview(key, meta, f) {
+  function putCachedFilePreview(key, meta, f, reqPath = "") {
     const size = f?.blob?.size || 0;
     if (size > FILE_PREVIEW_CACHE_MAX_ITEM_BYTES) return;
     const prev = filePreviewCache.get(key);
@@ -1667,7 +1667,14 @@
     }
     const { signal: _ms, ...cleanMeta } = meta || {};
     const { signal: _fs, text: _ft, ...cleanFile } = f || {};
-    const entry = { meta: cleanMeta, f: cleanFile, size, at: Date.now() };
+    const entry = {
+      meta: cleanMeta,
+      f: cleanFile,
+      machine: cleanMeta.machine ?? cleanFile.machine ?? "",
+      reqPath: reqPath || cleanMeta.path || cleanFile.path || "",
+      size,
+      at: Date.now(),
+    };
     filePreviewCache.set(key, entry);
     filePreviewCacheBytes += size;
     while (filePreviewCache.size > FILE_PREVIEW_CACHE_MAX_ITEMS || filePreviewCacheBytes > FILE_PREVIEW_CACHE_MAX_TOTAL_BYTES) {
@@ -1676,27 +1683,82 @@
       filePreviewCacheBytes = Math.max(0, filePreviewCacheBytes - (oldest?.size || 0));
     }
   }
+  function invalidateFilePreviewCache(machine, reqPath) {
+    const wantMachine = machine || "";
+    for (const [k, entry] of filePreviewCache.entries()) {
+      if ((entry.machine || "") === wantMachine && (entry.reqPath === reqPath || entry.meta?.path === reqPath)) {
+        filePreviewCache.delete(k);
+        filePreviewCacheBytes = Math.max(0, filePreviewCacheBytes - (entry.size || 0));
+      }
+    }
+  }
   function parsePreviewHeaders(res, path, machine, direct = false) {
     const hdr = (k) => res.headers?.get?.(k) || res.headers?.get?.(k.toLowerCase()) || "";
-    const previewHdr = hdr("X-File-Preview");
-    const version = hdr("X-File-Version");
-    if (!previewHdr && !version) return null;
+    const parseBoolHdr = (raw) => {
+      if (raw === "") return null;
+      if (raw === "1" || raw === "true") return true;
+      if (raw === "0" || raw === "false") return false;
+      return undefined;
+    };
+    const parseUintHdr = (raw) => {
+      if (raw === "") return null;
+      if (!/^\d+$/.test(raw)) return undefined;
+      const n = Number(raw);
+      return Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+    };
     const kind = hdr("X-File-Kind");
-    const sizeRaw = hdr("X-File-Size");
-    const size = Number(sizeRaw);
-    if (!kind || sizeRaw === "" || !Number.isSafeInteger(size) || size < 0) return null;
+    const size = parseUintHdr(hdr("X-File-Size"));
+    const version = hdr("X-File-Version");
+    if (!kind || size === null || size === undefined || !version) return null;
+    const rawBinary = hdr("X-File-Binary");
+    const rawTruncated = hdr("X-File-Truncated");
+    const rawOffset = hdr("X-File-Offset");
+    const rawLength = hdr("X-File-Length");
+    const rawSlices = hdr("X-File-Slices");
+    if (!rawBinary && !rawLength && !rawTruncated && !rawSlices) return null;
+    const parsedBinary = parseBoolHdr(rawBinary);
+    const parsedTruncated = parseBoolHdr(rawTruncated);
+    const parsedOffset = parseUintHdr(rawOffset);
+    const parsedLength = parseUintHdr(rawLength);
+    const parsedSlices = parseBoolHdr(rawSlices);
+    if (
+      parsedBinary === undefined ||
+      parsedTruncated === undefined ||
+      parsedOffset === undefined ||
+      parsedLength === undefined ||
+      parsedSlices === undefined
+    ) return null;
     const safeDecode = (v) => { try { return decodeURIComponent(v); } catch { return v; } };
     const rawPath = hdr("X-File-Path");
     const displayPath = rawPath ? safeDecode(rawPath) : path;
     const rawName = hdr("X-File-Name");
     const displayName = rawName ? safeDecode(rawName) : (displayPath.split(/[\\/]/).pop() || path);
-    const slicesHdr = hdr("X-File-Slices");
-    const slices = slicesHdr !== "0" && slicesHdr !== "false";
-    const metaOnly = hdr("X-File-Body") === "none" || previewHdr === "meta";
-    return { ok: true, kind, size, version, slices, path: displayPath || path, name: displayName, machine, direct, metaOnly };
+    const modTime = hdr("X-File-ModTime");
+    const mime = hdr("X-File-Mime");
+    const binary = parsedBinary !== null
+      ? parsedBinary
+      : ["image", "pdf", "video", "office", "archive", "binary"].includes(kind);
+    const slices = parsedSlices !== null ? parsedSlices : true;
+    return {
+      ok: true,
+      kind,
+      size,
+      path: displayPath || path,
+      name: displayName,
+      version,
+      modTime,
+      mime,
+      binary,
+      truncated: parsedTruncated,
+      offset: parsedOffset,
+      length: parsedLength,
+      slices,
+      machine,
+      direct,
+    };
   }
-  async function trySingleRttPreview(path, machine, { as = "", offset = 0, limit = previewSlice, signal, automatic = false } = {}) {
-    const params = as ? { preview: 1, as } : { preview: 1, offset, limit };
+  async function trySingleRttPreview(path, machine, { offset = 0, limit = previewSlice, signal, automatic = false } = {}) {
+    const params = { preview: 1, offset, limit };
     let direct = false;
     let res;
     try {
@@ -1713,29 +1775,61 @@
         throw err2;
       }
     }
-    if (signal?.aborted) return { fallback: false, meta: null, f: null };
-    const meta = parsePreviewHeaders(res, path, machine, direct);
-    if (!meta) return { fallback: true, direct };
-    if (meta.metaOnly || ["office", "archive", "binary", "video"].includes(meta.kind)) {
-      return {
-        fallback: false,
-        meta: { ...meta, signal },
-        f: meta.metaOnly ? null : { ...meta, signal, blob: null, offset },
-      };
+    const cancelBody = () => {
+      try { res.body?.cancel?.()?.catch?.(() => {}); } catch {}
+    };
+    if (signal?.aborted) {
+      cancelBody();
+      return { fallback: false, meta: null, f: null };
     }
-    if (["image", "pdf"].includes(meta.kind) && meta.size > FILE_DL_MAX) {
-      throw new Error("文件超过 100 MB 预览上限");
+    const meta = parsePreviewHeaders(res, path, machine, direct);
+    if (!meta) {
+      cancelBody();
+      return { fallback: true, direct };
+    }
+    const actualOffset = meta.offset ?? offset;
+    const isMedia = meta.kind === "image" || meta.kind === "pdf";
+    const isNonPreviewableBinary = ["office", "archive", "binary", "video"].includes(meta.kind);
+    if (isNonPreviewableBinary || (meta.binary && !isMedia)) {
+      cancelBody();
+      const length = meta.length ?? 0;
+      const truncated = meta.truncated !== null ? meta.truncated : (actualOffset < meta.size);
+      const nextMeta = { ...meta, offset: actualOffset, length, truncated, signal };
+      return { fallback: false, meta: nextMeta, f: { ...nextMeta, blob: null } };
+    }
+    if (isMedia) {
+      if (meta.size > FILE_DL_MAX) {
+        cancelBody();
+        throw new Error("文件超过 100 MB 预览上限");
+      }
+      if (meta.size === 0) {
+        cancelBody();
+        const nextMeta = { ...meta, offset: actualOffset, length: 0, truncated: false, signal };
+        return { fallback: false, meta: nextMeta, f: { ...nextMeta, blob: new Blob([], { type: meta.mime || "" }) } };
+      }
+      if (meta.binary || meta.length === 0 || (meta.length !== null && meta.length !== meta.size)) {
+        cancelBody();
+        return { fallback: false, meta: { ...meta, offset: actualOffset, signal }, f: null };
+      }
+      const blob = await res.blob();
+      if (signal?.aborted) return { fallback: false, meta: { ...meta, offset: actualOffset, signal }, f: null };
+      if (blob.size !== meta.size) {
+        return { fallback: false, meta: { ...meta, offset: actualOffset, signal }, f: null };
+      }
+      const length = meta.length ?? blob.size;
+      const truncated = meta.truncated !== null ? meta.truncated : false;
+      const nextMeta = { ...meta, offset: actualOffset, length, truncated, signal };
+      return { fallback: false, meta: nextMeta, f: { ...nextMeta, blob } };
     }
     const blob = await res.blob();
-    if (signal?.aborted) return { fallback: false, meta: { ...meta, signal }, f: null };
-    if (["image", "pdf"].includes(meta.kind) && blob.size !== meta.size) {
-      return { fallback: false, meta: { ...meta, signal }, f: null };
+    if (signal?.aborted) return { fallback: false, meta: { ...meta, offset: actualOffset, signal }, f: null };
+    if (meta.length !== null && blob.size !== meta.length) {
+      return { fallback: false, meta: { ...meta, offset: actualOffset, signal }, f: null };
     }
-    return {
-      fallback: false,
-      meta: { ...meta, signal },
-      f: { ...meta, signal, blob, offset },
-    };
+    const length = meta.length ?? blob.size;
+    const truncated = meta.truncated !== null ? meta.truncated : (actualOffset + length < meta.size);
+    const nextMeta = { ...meta, offset: actualOffset, length, truncated, signal };
+    return { fallback: false, meta: nextMeta, f: { ...nextMeta, blob } };
   }
 
   async function fileMeta(path, machine, signal, automatic = false, preApprovedDirect = false) {
@@ -1774,7 +1868,7 @@
     const blob = await res.blob();
     if (f.signal?.aborted) return null;
     if (media && blob.size !== f.size) throw new Error("原件已变化或传输不完整");
-    return { ...f, blob, offset, kind: res.headers.get("X-File-Kind") || f.kind };
+    return { ...f, blob, offset, length: blob.size, truncated: offset + blob.size < f.size, kind: res.headers.get("X-File-Kind") || f.kind };
   }
   const transfers = {};
   function beginFile(slot) {
@@ -1856,12 +1950,12 @@
     syncLocalHeadButtons("ilb", null);
     if (lbUrl) { URL.revokeObjectURL(lbUrl); lbUrl = ""; }
 
-    const bindReady = (srcUrl, openUrl = srcUrl) => {
+    const bindReady = (srcUrl, openUrl = srcUrl, dlName = fname) => {
       note.hidden = true;
       img.src = srcUrl;
       img.hidden = false;
       dl.href = srcUrl;
-      dl.download = fname;
+      dl.download = dlName;
       dl.hidden = false;
       if (openBtn) { openBtn.href = openUrl; openBtn.hidden = false; }
     };
@@ -1895,7 +1989,7 @@
         meta = { ...cached.meta, signal };
         f = { ...cached.f, signal };
       } else {
-        const oneShot = await trySingleRttPreview(path, itemMachine, { as: "image", signal });
+        const oneShot = await trySingleRttPreview(path, itemMachine, { offset: 0, limit: previewSlice, signal });
         if (seq !== lbSeq) return;
         if (!oneShot.fallback) {
           meta = oneShot.meta;
@@ -1910,16 +2004,19 @@
           f = await readPreview(path, meta);
         }
         if (seq !== lbSeq || !f) return;
-        putCachedFilePreview(cacheKey, meta, f);
+        putCachedFilePreview(cacheKey, meta, f, path);
       }
       if (lbMachine === undefined) lbMachine = meta.machine;
-      lbCurrent = { path, displayPath: meta.path || path, machine: meta.machine };
+      const dlName = meta.name || fname;
+      if (meta.name) $("#ilb-name").textContent = meta.name;
+      lbCurrent = { path, displayPath: meta.path || path, machine: meta.machine, modTime: meta.modTime || "", mime: meta.mime || "" };
       syncLocalHeadButtons("ilb", lbCurrent);
       const where = (state.machines || []).length > 1 ? machineName(f.machine) + " · " : "";
       $("#ilb-info").textContent = where + f.path + (f.size ? " · " + fmtSize(f.size) : "");
       const ext = fname.split(".").pop().toLowerCase();
-      lbUrl = URL.createObjectURL(new Blob([f.blob], { type: IMG_TYPE[ext] || "image/" + ext }));
-      bindReady(lbUrl, wideFileHash(path, f.machine || ""));
+      const imgMime = (f.mime && f.mime.startsWith("image/")) ? f.mime : (IMG_TYPE[ext] || "image/" + ext);
+      lbUrl = URL.createObjectURL(new Blob([f.blob], { type: imgMime }));
+      bindReady(lbUrl, wideFileHash(path, f.machine || ""), dlName);
     } catch (err) {
       if (seq !== lbSeq || signal.aborted) return;
       note.textContent = err.message || "原图读取失败";
@@ -2085,20 +2182,20 @@
         meta = { ...cached.meta, signal };
         f = { ...cached.f, signal };
       } else {
-        if (!previous && offset === 0 && !window.CollieArtifacts?.isVideoPath?.(path)) {
-          const oneShot = await trySingleRttPreview(path, machine, { as: asKind, offset: 0, limit: previewSlice, signal });
+        if (!previous) {
+          const oneShot = await trySingleRttPreview(path, machine, { offset, limit: previewSlice, signal });
           if (!current()) return;
           if (!oneShot.fallback) {
             meta = oneShot.meta;
             if (!meta) { body.innerHTML = readStateHTML("empty", "未选择电脑"); return; }
             machine = meta.machine;
-            f = oneShot.f || await readPreview(path, meta, 0);
+            f = oneShot.f || await readPreview(path, meta, offset);
           } else {
             meta = await fileMeta(path, machine, signal, false, oneShot.direct);
             if (!current()) return;
             if (!meta) { body.innerHTML = readStateHTML("empty", "未选择电脑"); return; }
             machine = meta.machine;
-            f = await readPreview(path, meta, 0);
+            f = await readPreview(path, meta, offset);
           }
         } else {
           meta = previous ? { ...previous, signal } : await fileMeta(path, machine, signal);
@@ -2108,11 +2205,16 @@
           f = await readPreview(path, meta, offset);
         }
         if (!current() || !f) return;
-        putCachedFilePreview(filePreviewCacheKey(machine, path, offset, asKind), meta, f);
+        putCachedFilePreview(filePreviewCacheKey(machine, path, offset, asKind), meta, f, path);
       }
       machine = meta.machine;
       if (f.blob && !["image","pdf"].includes(f.kind) && f.text === undefined) f.text = await f.blob.text();
       if (!current()) return;
+      const displayName = f.name || meta.name;
+      if (displayName) {
+        $("#" + prefix + "-name").textContent = displayName;
+        if (wide) document.title = displayName + " · Collie";
+      }
       const info = { path, displayPath: f.path, machine, meta };
       if (wide) wideOpenFile = info;
       else currentOpenFile = info;
@@ -2127,8 +2229,9 @@
       if (!f.size) { body.innerHTML = readStateHTML("empty", "空文件"); }
       else if (f.kind === "image") {
         const ext = path.split(".").pop().toLowerCase();
-        const src = setObjectURL(new Blob([f.blob], { type: IMG_TYPE[ext] || "image/" + ext }));
-        body.innerHTML = `<div class="fv-img rv-img"><img src="${src}" data-wide-img="${esc(path)}" alt="${esc(fname)}"></div>`;
+        const imgMime = (f.mime && f.mime.startsWith("image/")) ? f.mime : (IMG_TYPE[ext] || "image/" + ext);
+        const src = setObjectURL(new Blob([f.blob], { type: imgMime }));
+        body.innerHTML = `<div class="fv-img rv-img"><img src="${src}" data-wide-img="${esc(path)}" alt="${esc(displayName || fname)}"></div>`;
       } else {
         const done = await artifactUI.renderRichFilePane(path, f, setObjectURL, { body, pathEl, setHead, codeId, wide });
         if (!current()) return;
@@ -2138,13 +2241,18 @@
       const dl = $("#" + prefix + "-dl");
       if (dl) dl.hidden = f.kind !== "video" && f.size > FILE_DL_MAX;
       pathEl.textContent = machineName(machine) + " · " + f.path + " · " + fmtSize(f.size);
-      if (f.text !== undefined && f.size > f.blob.size) {
-        const end = offset + f.blob.size;
+      const sliceOffset = Number.isSafeInteger(f.offset) ? f.offset : offset;
+      const sliceLen = f.blob ? f.blob.size : (f.length ?? 0);
+      const isTruncated = f.truncated !== undefined && f.truncated !== null
+        ? (f.truncated || sliceOffset > 0)
+        : (f.size > sliceLen || sliceOffset > 0);
+      if (f.text !== undefined && isTruncated) {
+        const end = sliceOffset + sliceLen;
         const nav = document.createElement("div");
         nav.className = "fv-toolbar";
-        nav.innerHTML = `<span>已截断 · ${offset + 1}–${end} / ${f.size} B</span>`;
-        if (f.slices) for (const [label, pos] of [["上一片", offset - previewSlice], ["下一片", end]]) {
-          if (pos < 0 || pos >= f.size || pos === offset) continue;
+        nav.innerHTML = `<span>已截断 · ${sliceOffset + 1}–${end} / ${f.size} B</span>`;
+        if (f.slices) for (const [label, pos] of [["上一片", sliceOffset - previewSlice], ["下一片", end]]) {
+          if (pos < 0 || pos >= f.size || pos === sliceOffset) continue;
           const btn = document.createElement("button");
           btn.className = "btn small";
           btn.textContent = label;
@@ -2157,6 +2265,7 @@
       if (sc) sc.scrollTop = sc.scrollLeft = 0;
     } catch (e) {
       if (!current()) return;
+      if (e.status === 409) invalidateFilePreviewCache(machine, path);
       body.innerHTML = readStateHTML(e.status === 409 ? "stale" : "error", e.message, "file-retry");
       const retry = body.querySelector("button");
       if (retry) retry.onclick = () => { if (current()) previewFile(path, machine, wide, null, 0, { bypassCache: true }); };
