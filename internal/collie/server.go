@@ -38,6 +38,7 @@ type Server struct {
 	modelCacheMu sync.Mutex
 	modelCache   map[string]modelMark
 	agyProbes    agyProbeState
+	androidMu    sync.Mutex // Commit or open a matching metadata/APK pair.
 
 	engines *EngineManager
 	seen    seenPanes // panes you have opened here since they finished

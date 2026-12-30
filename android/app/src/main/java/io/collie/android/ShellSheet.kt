@@ -16,6 +16,12 @@ import androidx.core.view.WindowInsetsCompat
 internal class ShellSheet(context: Context) : Dialog(context, R.style.Theme_Collie_Sheet) {
     private val root = layoutInflater.inflate(R.layout.shell_sheet, null)
     private val title = root.findViewById<TextView>(R.id.sheet_title)
+    var onClose: (() -> Unit)? = null
+
+    override fun onDetachedFromWindow() {
+        onClose?.invoke()
+        super.onDetachedFromWindow()
+    }
 
     init {
         setContentView(root)
@@ -45,10 +51,14 @@ internal class ShellSheet(context: Context) : Dialog(context, R.style.Theme_Coll
         title.setText(R.string.shortcut_menu)
         root.findViewById<View>(R.id.menu_actions).visibility = View.VISIBLE
         root.findViewById<TextView>(R.id.menu_hub).text = hub ?: context.getString(R.string.no_hub)
-        val actions = listOf(R.id.menu_reload, R.id.menu_change_hub, R.id.menu_open_browser, R.id.menu_notifications)
+        root.findViewById<TextView>(R.id.current_version).text =
+            context.getString(R.string.current_version, BuildConfig.VERSION_NAME)
+        val actions = listOf(
+            R.id.menu_reload, R.id.menu_change_hub, R.id.menu_open_browser, R.id.menu_notifications, R.id.menu_update,
+        )
         for (id in actions) {
             val button = root.findViewById<View>(id)
-            if (hub == null && (id == R.id.menu_reload || id == R.id.menu_open_browser)) {
+            if (hub == null && id != R.id.menu_change_hub && id != R.id.menu_notifications) {
                 button.isEnabled = false
                 button.alpha = 0.4f
             }

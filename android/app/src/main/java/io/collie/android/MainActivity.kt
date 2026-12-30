@@ -44,6 +44,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : ComponentActivity() {
     private lateinit var store: HubStore
+    private lateinit var updater: ShellUpdater
     private lateinit var rootContainer: FrameLayout
     private lateinit var webContainer: FrameLayout
     private lateinit var webView: WebView
@@ -98,6 +99,7 @@ class MainActivity : ComponentActivity() {
         setContentView(R.layout.activity_main)
 
         store = HubStore(this)
+        updater = ShellUpdater(this, store, { sheet?.isShowing != true }, ::showSheet)
         CollieNotifier.ensureChannel(this)
         bindViews()
         applyEdgeToEdgeInsets()
@@ -121,7 +123,9 @@ class MainActivity : ComponentActivity() {
         isResumedState = true
         webView.onResume()
         webView.resumeTimers()
+        updater.resumeInstall()
         if (pausedAtElapsedMs > 0L && webContainer.visibility == View.VISIBLE && currentHubUrl != null) {
+            if (isCurrentPageSameOrigin.get() && !mainFrameError) updater.check()
             mainHandler.removeCallbacks(resumeWakeRunnable)
             mainHandler.postDelayed(resumeWakeRunnable, RESUME_WAKE_DELAY_MS)
         }
@@ -231,6 +235,7 @@ class MainActivity : ComponentActivity() {
                             view.evaluateJavascript(HubPolicy.buildHashJumpScript(hash), null)
                         }
                         maybeRequestNotificationPermissionOnce()
+                        updater.check()
                     }
                 }
             }
@@ -424,6 +429,7 @@ class MainActivity : ComponentActivity() {
                 }
                 R.id.menu_change_hub -> showSetup()
                 R.id.menu_open_browser -> openExternal(hub)
+                R.id.menu_update -> updater.check(manual = true)
                 R.id.menu_notifications -> {
                     if (hub == null) showSetup()
                     openNotificationSettings()

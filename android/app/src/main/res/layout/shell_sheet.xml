@@ -88,7 +88,29 @@
                     style="@style/SheetAction"
                     android:drawableStart="@drawable/ic_bell"
                     android:text="@string/menu_notifications" />
+
+                <FrameLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content">
+
+                    <Button
+                        android:id="@+id/menu_update"
+                        style="@style/SheetAction"
+                        android:drawableStart="@drawable/ic_update"
+                        android:text="@string/menu_update" />
+
+                    <TextView
+                        android:id="@+id/current_version"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_gravity="end|center_vertical"
+                        android:layout_marginEnd="12dp"
+                        android:textColor="@color/collie_fg_2"
+                        android:textSize="13sp" />
+                </FrameLayout>
             </LinearLayout>
+
+            <include layout="@layout/update_panel" />
 
             <LinearLayout
                 android:id="@+id/hub_form"

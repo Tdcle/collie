@@ -99,6 +99,16 @@ if ([BitConverter]::ToUInt32($pe, $header) -ne 0x4550 -or
 
 确认产物为 **PE32+ WINDOWS_GUI** 后记录 `$deskHash`。安装时从托盘退出壳（关闭窗口只会隐藏），替换 `%USERPROFILE%\.local\bin\collie-desk.exe` 后复核哈希，重新打开验收。无需调用节点切版脚本。
 
+### Android 壳 OTA
+
+壳升级后，核对 APK 包名、签名与旧包一致，按实际构建替换版本号和说明。在受信任的发布机用已登录的所有者凭据上传到启用 OTA 的 HTTPS Hub，核对返回的 `sha256` 和 `size` 与本地一致。首次从 v0.1.0 升级需手动覆盖安装。
+
+```bash
+curl --fail --silent --show-error --max-time 180 -H "Authorization: Bearer ${TOKEN:?}" \
+  -F 'apk=@collie-android.apk' -F version_code=2 -F version_name=0.2.0 \
+  --form-string 'notes=支持从 Hub 检查并安装更新' "${HUB%/}/api/client/android/publish"
+```
+
 ## 3. Hub 预装与平滑重启
 
 ### 首选脚本预装

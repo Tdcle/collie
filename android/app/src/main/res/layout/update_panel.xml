@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/update_panel"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:layout_marginHorizontal="12dp"
+    android:orientation="vertical"
+    android:visibility="gone">
+
+    <TextView
+        android:id="@+id/update_info"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:textColor="@color/collie_fg_2"
+        android:textSize="13sp" />
+
+    <TextView
+        android:id="@+id/update_notes"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="16dp"
+        android:lineSpacingExtra="4dp"
+        android:maxLines="10"
+        android:ellipsize="end"
+        android:textColor="@color/collie_fg"
+        android:textSize="15sp" />
+
+    <ProgressBar
+        android:id="@+id/update_progress"
+        style="?android:attr/progressBarStyleHorizontal"
+        android:layout_width="match_parent"
+        android:layout_height="6dp"
+        android:layout_marginTop="16dp"
+        android:progressTint="@color/collie_signal"
+        android:progressBackgroundTint="@color/collie_line"
+        android:visibility="gone" />
+
+    <TextView
+        android:id="@+id/update_status"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:accessibilityLiveRegion="polite"
+        android:textColor="@color/collie_fg_2"
+        android:textSize="13sp"
+        android:visibility="gone" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="20dp"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/update_ignore"
+            style="@style/SheetButton"
+            android:background="?android:attr/selectableItemBackground"
+            android:text="@string/update_ignore"
+            android:textColor="@color/collie_fg_2" />
+
+        <Button
+            android:id="@+id/update_later"
+            style="@style/SheetButton"
+            android:layout_marginHorizontal="8dp"
+            android:background="@drawable/bg_btn_secondary"
+            android:text="@string/update_later"
+            android:textColor="@color/collie_fg_2" />
+
+        <Button
+            android:id="@+id/update_now"
+            style="@style/SheetButton"
+            android:layout_weight="1.3"
+            android:background="@drawable/bg_btn_primary"
+            android:text="@string/update_now"
+            android:textColor="@color/collie_on_accent"
+            android:textStyle="bold" />
+    </LinearLayout>
+</LinearLayout>
