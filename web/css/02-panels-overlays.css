@@ -11,14 +11,14 @@
   backdrop-filter: blur(8px);
 }
 .tabs {
-  display: inline-flex; gap: 3px; padding: 3.5px; border-radius: 11px;
-  background: var(--bg-2); border: 1px solid var(--line);
+  display: inline-flex; gap: 3px; padding: 3px; border-radius: var(--r-md);
+  background: var(--bg-2); border: 1px solid var(--ctl-border);
   max-width: 100%; overflow-x: auto; scrollbar-width: none;
 }
 .tabs::-webkit-scrollbar { display: none; }
 .tabs button {
   flex: none; display: inline-flex; align-items: center; gap: 6px;
-  border: 0; background: transparent; padding: 6px 14px; border-radius: 8px;
+  border: 0; background: transparent; padding: 5.5px 13px; border-radius: 6px;
   color: var(--fg-2); font-size: 13px; font-weight: 500;
   transition: background .12s, color .12s, box-shadow .12s;
 }
@@ -31,7 +31,7 @@
 /* Structured Telemetry Callout Strip */
 .panel-banner {
   display: flex; align-items: center; gap: 13px;
-  padding: 13px 16px; margin-bottom: 16px; border-radius: 14px;
+  padding: 13px 16px; margin-bottom: 16px; border-radius: 12px;
   background: var(--surface); border: 1px solid var(--line);
   box-shadow: var(--shadow-xs);
 }
@@ -45,12 +45,12 @@
 .panel-banner .pb-title { font-size: 13.5px; font-weight: 650; color: var(--fg); letter-spacing: -.01em; }
 .panel-banner .pb-desc { font-size: 12.5px; line-height: 1.55; color: var(--fg-2); }
 .panel-banner .pb-pill {
-  flex: none; font: 600 11px/1 var(--mono); padding: 5px 9px; border-radius: 999px;
-  background: var(--bg-2); border: 1px solid var(--line); color: var(--fg-2);
+  flex: none; font: 600 11px/1 var(--mono); padding: 4px 8px; border-radius: 6px;
+  background: var(--bg-2); border: 1px solid var(--ctl-border); color: var(--fg-2);
 }
 
 .card {
-  border: 1px solid var(--line); border-radius: 16px; background: var(--surface);
+  border: 1px solid var(--line); border-radius: var(--r-xl); background: var(--surface);
   box-shadow: var(--shadow-sm); overflow: hidden; margin-bottom: 16px;
 }
 .card-h {
@@ -146,7 +146,7 @@
 /* ─── sheet (launcher dialog) ─── */
 dialog.sheet {
   width: min(560px, calc(100vw - 32px)); max-height: calc(var(--vh) - 48px); padding: 0;
-  border: 1px solid var(--line); border-radius: 20px; background: var(--surface); color: var(--fg); box-shadow: var(--shadow-lg);
+  border: 1px solid var(--ctl-border-hover); border-radius: var(--r-xl); background: var(--surface); color: var(--fg); box-shadow: var(--shadow-lg);
 }
 dialog.sheet::backdrop { background: rgba(9, 13, 22, .44); }
 dialog.sheet form { display: flex; flex-direction: column; max-height: inherit; }
@@ -163,7 +163,7 @@ dialog.sheet > form { flex: 1 1 auto; min-height: 0; max-height: none; }
 .cmdk {
   width: min(580px, calc(100vw - 24px)); max-height: min(520px, calc(var(--vh) - 64px));
   margin: min(11vh, 96px) auto auto; padding: 0;
-  border: 1px solid var(--line-2); border-radius: 18px;
+  border: 1px solid var(--ctl-border-hover); border-radius: var(--r-xl);
   background: var(--surface); color: var(--fg); box-shadow: var(--shadow-lg);
   overflow: hidden;
 }
@@ -400,7 +400,7 @@ a.fpath:hover {
 .kind-card:has(input:checked) svg { color: var(--signal); }
 
 /* Compact New/Edit Project Dialog (fits one screen, ~380-420px tall) */
-dialog.sheet.launch-sheet { width: min(460px, 94vw); border-radius: 16px; }
+dialog.sheet.launch-sheet { width: min(460px, 94vw); border-radius: var(--r-xl); }
 dialog.sheet.launch-sheet .sheet-head {
   height: 44px; padding: 0 10px 0 16px;
   border-bottom: 1px solid var(--line);
@@ -456,14 +456,14 @@ dialog.sheet.launch-sheet .model-row > * {
 }
 .launch-rec-chip {
   flex: 0 1 auto; min-width: 0; max-width: 150px;
-  height: 22px; padding: 0 8px; border-radius: 999px;
-  border: 1px solid var(--line); background: var(--bg-2);
+  height: 22px; padding: 0 8px; border-radius: 6px;
+  border: 1px solid var(--ctl-border); background: var(--bg-2);
   font: 11px/1 var(--mono); color: var(--fg-2);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   transition: border-color .12s, color .12s, background .12s;
 }
 .launch-rec-chip:hover {
-  border-color: var(--signal); color: var(--signal); background: var(--signal-soft);
+  border-color: var(--ctl-border-hover); color: var(--fg); background: var(--surface);
 }
 dialog.sheet.launch-sheet .form-error { padding: 0; font-size: 12px; min-height: 0; }
 dialog.sheet.launch-sheet .form-error:empty { display: none; }
@@ -478,7 +478,7 @@ dialog.sheet.launch-sheet .sheet-foot .btn {
 dialog.sheet.dir-picker-sheet {
   width: min(480px, 94vw);
   height: min(440px, calc(var(--vh) - 48px));
-  border-radius: 16px;
+  border-radius: var(--r-xl);
 }
 .dp-wrap {
   flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
@@ -489,8 +489,8 @@ dialog.sheet.dir-picker-sheet {
 .dp-head-main { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .dp-head h3 { font-size: 14.5px; font-weight: 650; }
 .dp-machine-pill {
-  font: 550 11px/1 var(--mono); padding: 3px 7px; border-radius: 999px;
-  border: 1px solid var(--line); background: var(--bg-2); color: var(--fg-2);
+  font: 550 11px/1 var(--mono); padding: 3px 7px; border-radius: 6px;
+  border: 1px solid var(--ctl-border); background: var(--bg-2); color: var(--fg-2);
   white-space: nowrap; flex: none;
 }
 .dp-roots-bar {
@@ -507,12 +507,12 @@ dialog.sheet.dir-picker-sheet {
 .dir-roots { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .dir-root-btn {
   display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 8px;
-  border-radius: 999px; border: 1px solid var(--line); background: var(--surface);
+  border-radius: 6px; border: 1px solid var(--ctl-border); background: var(--surface);
   font-size: 11.5px; font-weight: 500; color: var(--fg-2);
   transition: background .12s, border-color .12s, color .12s;
 }
-.dir-root-btn:hover { background: var(--bg-2); border-color: var(--line-2); color: var(--fg); }
-.dir-root-btn.on { background: var(--signal-soft); border-color: color-mix(in srgb, var(--signal) 45%, var(--line)); color: var(--signal); }
+.dir-root-btn:hover { background: var(--bg-2); border-color: var(--ctl-border-hover); color: var(--fg); }
+.dir-root-btn.on { background: var(--surface); border-color: var(--ctl-border-strong); color: var(--fg); font-weight: 600; box-shadow: var(--ctl-shadow); }
 
 .dtree-tool {
   display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 8px;
@@ -588,8 +588,8 @@ dialog.sheet.dir-picker-sheet {
 .dt-row.selected .dt-ico { color: var(--signal); }
 .dt-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dt-badge {
-  font: 600 10px/1 var(--sans); padding: 2.5px 6px; border-radius: 999px;
-  background: var(--surface); color: var(--signal); border: 1px solid color-mix(in srgb, var(--signal) 35%, transparent); flex: none;
+  font: 600 10px/1 var(--sans); padding: 2.5px 6px; border-radius: 6px;
+  background: var(--surface); color: var(--signal); border: 1px solid color-mix(in srgb, var(--signal) 30%, transparent); flex: none;
 }
 .dt-empty { padding: 4px 8px 4px 27px; font-size: 11.5px; color: var(--fg-3); font-family: var(--sans); }
 .form-error { margin: 0; padding: 0 20px; color: var(--err); font-size: 13px; min-height: 1em; }
@@ -597,7 +597,7 @@ dialog.sheet.dir-picker-sheet {
 
 /* ─── toasts ─── */
 .toasts { position: fixed; z-index: 90; left: 50%; bottom: 24px; transform: translateX(-50%); display: grid; gap: 8px; width: max-content; max-width: calc(100vw - 32px); pointer-events: none; }
-.toast { padding: 10px 16px; border-radius: 999px; font-size: 13px; font-weight: 500; background: var(--accent); color: var(--on-accent); box-shadow: var(--shadow-lg); animation: rise .2s ease-out; }
+.toast { padding: 9px 14px; border-radius: var(--r-md); font-size: 13px; font-weight: 500; background: var(--accent); color: var(--on-accent); box-shadow: var(--shadow-lg); animation: rise .2s ease-out; }
 .toast.attn { background: var(--err); color: #fff; }
 @keyframes rise { from { opacity: 0; transform: translateY(8px); } }
 
@@ -659,9 +659,9 @@ dialog.sheet.dir-picker-sheet {
   .hook-ep { grid-template-columns: 1fr; }
   .hook-ep-ico { display: none; }
   .row { grid-template-columns: 1fr; }
-  dialog.sheet { width: 100vw; max-width: 100vw; max-height: 92dvh; margin: auto 0 0; border-radius: 20px 20px 0 0; border-bottom: 0; }
-  dialog.sheet.launch-sheet { width: 100vw; max-width: 100vw; border-radius: 18px 18px 0 0; }
-  dialog.sheet.dir-picker-sheet { width: 100vw; max-width: 100vw; height: min(440px, 82dvh); border-radius: 18px 18px 0 0; }
+  dialog.sheet { width: 100vw; max-width: 100vw; max-height: 92dvh; margin: auto 0 0; border-radius: 16px 16px 0 0; border-bottom: 0; }
+  dialog.sheet.launch-sheet { width: 100vw; max-width: 100vw; border-radius: 16px 16px 0 0; }
+  dialog.sheet.dir-picker-sheet { width: 100vw; max-width: 100vw; height: min(440px, 82dvh); border-radius: 16px 16px 0 0; }
   dialog.sheet.launch-sheet input:not([type="radio"]):not([type="checkbox"]),
   dialog.sheet.launch-sheet .pick { height: 38px; font-size: 16px; }
   dialog.sheet.launch-sheet .dir-pick-btn { height: 38px; }
@@ -785,25 +785,25 @@ dialog.sheet.dir-picker-sheet {
 }
 .nb-float {
   position: relative; pointer-events: auto;
-  display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 11px;
-  border-radius: 999px; border: 1px solid var(--line);
-  background: color-mix(in srgb, var(--surface) 88%, var(--bg));
+  display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 9px;
+  border-radius: var(--r-sm); border: 1px solid var(--ctl-border);
+  background: color-mix(in srgb, var(--surface) 90%, var(--bg));
   backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
-  box-shadow: var(--shadow-sm);
+  box-shadow: var(--ctl-shadow);
   font: 500 12px/1 var(--sans); color: var(--fg-2); cursor: pointer;
   white-space: nowrap; flex: none;
   transition: background .12s, border-color .12s, color .12s, box-shadow .12s, transform .1s;
 }
 .nb-float svg { width: 14px; height: 14px; stroke-width: 1.9; flex: none; color: var(--fg-3); transition: color .12s; }
-.nb-float:hover { background: var(--surface); border-color: var(--line-2); color: var(--fg); box-shadow: var(--shadow); }
+.nb-float:hover { background: var(--surface); border-color: var(--ctl-border-hover); color: var(--fg); box-shadow: var(--ctl-active-shadow); }
 .nb-float:hover svg { color: var(--fg-2); }
 .nb-float.active {
-  background: var(--surface); color: var(--signal);
-  border-color: color-mix(in srgb, var(--signal) 45%, var(--line));
-  box-shadow: 0 0 0 2px var(--signal-soft), var(--shadow-sm);
+  background: var(--surface); color: var(--fg);
+  border-color: var(--ctl-border-strong);
+  box-shadow: var(--ctl-active-shadow);
 }
 .nb-float.active svg { color: var(--signal); }
-.nb-float:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--signal-soft); }
+.nb-float:focus-visible { outline: none; box-shadow: 0 0 0 2px color-mix(in srgb, var(--signal) 15%, transparent); }
 .nb-dot {
   width: 6.5px; height: 6.5px; border-radius: 50%; flex: none;
   background: var(--fg-3);
@@ -826,7 +826,7 @@ dialog.sheet.dir-picker-sheet {
   width: min(340px, calc(100vw - 20px));
   max-height: calc(100vh - 96px);
   display: flex; flex-direction: column;
-  border-radius: 14px; border: 1px solid var(--line-2);
+  border-radius: 12px; border: 1px solid var(--ctl-border-hover);
   background: var(--surface);
   box-shadow: var(--shadow-lg);
   overflow: hidden;
@@ -1006,15 +1006,15 @@ dialog.sheet.dir-picker-sheet {
   display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; max-width: 100%;
 }
 .nb-pill {
-  flex: none; height: 24px; padding: 0 8px; border-radius: 999px;
-  border: 1px solid var(--line-2); background: var(--surface); color: var(--fg-2);
+  flex: none; height: 24px; padding: 0 8px; border-radius: 6px;
+  border: 1px solid var(--ctl-border); background: var(--surface); color: var(--fg-2);
   font-size: 11.5px; font-weight: 500; cursor: pointer;
   transition: background .12s, border-color .12s, color .12s;
 }
 .nb-pill:hover { background: var(--bg-2); color: var(--fg); }
 .nb-pill.on {
-  background: var(--signal-soft); border-color: color-mix(in srgb, var(--signal) 42%, var(--line));
-  color: var(--signal); font-weight: 600;
+  background: var(--surface); border-color: var(--ctl-border-strong);
+  color: var(--fg); font-weight: 600; box-shadow: var(--ctl-shadow);
 }
 
 @media (max-width: 760px) {

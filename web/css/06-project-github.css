@@ -107,7 +107,7 @@
 /* Low-saturation Alpine Slate pills & banners */
 .gh-pill {
   display: inline-flex; align-items: center; gap: 4px;
-  height: 20px; padding: 0 7px; border-radius: 999px;
+  height: 20px; padding: 0 7px; border-radius: 6px;
   font-size: 11px; font-weight: 550; white-space: nowrap; flex: none;
   border: 1px solid var(--line); background: var(--bg-2); color: var(--fg-2);
 }
@@ -161,8 +161,8 @@
 }
 .gh-repo-pill {
   display: inline-flex; align-items: center; gap: 5px;
-  font-size: 11.5px; color: var(--fg-2); padding: 3px 8px; border-radius: 999px;
-  border: 1px solid var(--line); background: var(--bg-2); white-space: nowrap;
+  font-size: 11.5px; color: var(--fg-2); padding: 3px 8px; border-radius: 6px;
+  border: 1px solid var(--ctl-border); background: var(--bg-2); white-space: nowrap;
 }
 .gh-repo-pill svg.ico-github { width: 14px; height: 14px; }
 .set-h-ico svg.ico-github { width: 15px; height: 15px; }
@@ -215,8 +215,8 @@
 }
 .gh-labels { display: flex; gap: 5px; flex-wrap: wrap; }
 .gh-label {
-  font-size: 11px; padding: 1px 7px; border-radius: 999px;
-  border: 1px solid var(--line); background: var(--bg-2); color: var(--fg-2);
+  font-size: 11px; padding: 1px 7px; border-radius: 6px;
+  border: 1px solid var(--ctl-border); background: var(--bg-2); color: var(--fg-2);
 }
 .gh-ci-box {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
@@ -286,7 +286,7 @@
 dialog.sheet.composer-proj-sheet {
   width: min(540px, 94vw);
   max-height: min(680px, 86dvh);
-  border-radius: 16px;
+  border-radius: var(--r-xl);
 }
 .cp-dlg-wrap {
   flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
@@ -300,8 +300,8 @@ dialog.sheet.composer-proj-sheet {
 .cp-dlg-head h3 { font-size: 14.5px; font-weight: 650; margin: 0; white-space: nowrap; }
 .cp-dlg-cur {
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  padding: 2px 8px; border-radius: 999px;
-  border: 1px solid var(--line); background: var(--bg-2);
+  padding: 2px 8px; border-radius: 6px;
+  border: 1px solid var(--ctl-border); background: var(--bg-2);
   color: var(--fg-2); font-size: 11px; font-weight: 500;
 }
 .cp-tabs-bar {
@@ -311,14 +311,14 @@ dialog.sheet.composer-proj-sheet {
 }
 .cp-tabs {
   display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px;
-  padding: 3px; border-radius: 10px;
-  background: var(--bg-2); border: 1px solid var(--line);
+  padding: 3px; border-radius: var(--r-md);
+  background: var(--bg-2); border: 1px solid var(--ctl-border);
   min-width: 0;
 }
 .cp-tab {
   display: inline-flex; align-items: center; justify-content: center; gap: 5px;
   min-width: 0; height: 30px; padding: 0 8px;
-  border: 0; border-radius: 7px; background: transparent;
+  border: 0; border-radius: 6px; background: transparent;
   color: var(--fg-2); font-size: 12.5px; font-weight: 520; white-space: nowrap;
   transition: background .12s, color .12s, box-shadow .12s;
 }
@@ -349,8 +349,8 @@ dialog.sheet.composer-proj-sheet {
 }
 .cp-search-scope {
   flex: none; font-size: 11px; color: var(--fg-3);
-  padding: 2px 7px; border-radius: 999px;
-  border: 1px solid var(--line); background: var(--surface);
+  padding: 2px 7px; border-radius: 6px;
+  border: 1px solid var(--ctl-border); background: var(--surface);
   white-space: nowrap;
 }
 .cp-dlg-body {

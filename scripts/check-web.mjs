@@ -9873,9 +9873,150 @@ async function runWorkflowAndOctocatTests() {
   assert(!/drawer|side-sheet/i.test(css03), "03-devices-pickers-memory.css must not introduce drawer/side-sheet");
 }
 
+function runMarkdownInlineCodeLinkAndUIPolishTests() {
+  const { mdRender } = auth.fixture;
+  const ctrlRe = /[\u0000-\u0004]/;
+  const nestedAnchorRe = /<a\b[^>]*>[\s\S]*?<a\b/i;
+
+  // 1. Single inline-code link (exact production reproducer)
+  const single = mdRender("[`64952afe`](https://github.com/Tdcle/collie/commit/64952afe)");
+  assert(!ctrlRe.test(single), `Placeholder control char leaked in single inline-code link: ${JSON.stringify(single)}`);
+  assert.match(single, /<a href="https:\/\/github\.com\/Tdcle\/collie\/commit\/64952afe"[^>]*><code>64952afe<\/code><\/a>/, "Single inline-code link must render <a><code>64952afe</code></a>");
+
+  // 2. Multiple inline-code links on the same line
+  const multi = mdRender("已提交 [`64952afe`](https://github.com/Tdcle/collie/commit/64952afe) 与 [`ffeb3069`](https://github.com/Tdcle/collie/commit/ffeb3069)");
+  assert(!ctrlRe.test(multi), `Placeholder control char leaked in multi inline-code links: ${JSON.stringify(multi)}`);
+  assert(multi.includes('href="https://github.com/Tdcle/collie/commit/64952afe"') && multi.includes("<code>64952afe</code>"), "First inline-code commit link missing");
+  assert(multi.includes('href="https://github.com/Tdcle/collie/commit/ffeb3069"') && multi.includes("<code>ffeb3069</code>"), "Second inline-code commit link missing");
+
+  // 3. Bold wrapping inline-code link
+  const boldOuter = mdRender("**[`64952afe`](https://github.com/Tdcle/collie/commit/64952afe)**");
+  assert(!ctrlRe.test(boldOuter), "Control char leaked in bold-wrapped inline-code link");
+  assert.match(boldOuter, /<strong><a href="https:\/\/github\.com\/Tdcle\/collie\/commit\/64952afe"[^>]*><code>64952afe<\/code><\/a><\/strong>/);
+
+  // 4. Bold inside link label wrapping inline code
+  const boldInner = mdRender("[**`64952afe`**](https://github.com/Tdcle/collie/commit/64952afe)");
+  assert(!ctrlRe.test(boldInner), "Control char leaked in bold-inner inline-code link");
+  assert.match(boldInner, /<a href="https:\/\/github\.com\/Tdcle\/collie\/commit\/64952afe"[^>]*><strong><code>64952afe<\/code><\/strong><\/a>/);
+
+  // 5. Multiple inline code spans inside one link label
+  const multiInLabel = mdRender("[对比 `64952afe` 与 `ffeb3069`](https://github.com/Tdcle/collie)");
+  assert(!ctrlRe.test(multiInLabel), "Control char leaked in multi-code link label");
+  assert.match(multiInLabel, /<a href="https:\/\/github\.com\/Tdcle\/collie"[^>]*>对比 <code>64952afe<\/code> 与 <code>ffeb3069<\/code><\/a>/);
+
+  // 6. Inline-code path / URL inside an outer Markdown link (must NOT produce nested <a>)
+  const codePathLink = mdRender("[`~/reports/eval.html`](https://github.com/Tdcle/collie)");
+  const codeUrlLink = mdRender("[`https://example.com`](https://github.com/Tdcle/collie)");
+  for (const [label, html, inner] of [
+    ["code path in link", codePathLink, "<code>~/reports/eval.html</code>"],
+    ["code url in link", codeUrlLink, "<code>https://example.com</code>"],
+  ]) {
+    assert(!ctrlRe.test(html), `Control char leaked in ${label}`);
+    assert(!nestedAnchorRe.test(html), `Nested <a> produced in ${label}: ${html}`);
+    assert(html.includes(inner), `Expected ${inner} inside ${label}: ${html}`);
+  }
+
+  // 7. File-path Markdown links with inline code label
+  const fileUri = mdRender("[`bundle.go`](file:///tmp/bundle.go)");
+  const angleFile = mdRender("[`epochs.csv`](<C:/Users/26422/Documents/SFD-Net 2/epochs.csv>)");
+  assert(!ctrlRe.test(fileUri) && !nestedAnchorRe.test(fileUri), "Invalid output for file:// inline-code link");
+  assert.match(fileUri, /<a class="fpath"[^>]*data-path="\/tmp\/bundle\.go"[^>]*><code>bundle\.go<\/code><\/a>/);
+  assert(!ctrlRe.test(angleFile) && !nestedAnchorRe.test(angleFile), "Invalid output for angle-bracket file inline-code link");
+  assert.match(angleFile, /<a class="fpath"[^>]*data-path="C:\/Users\/26422\/Documents\/SFD-Net 2\/epochs\.csv"[^>]*><code>epochs\.csv<\/code><\/a>/);
+
+  // 8. Double underscores inside link URL must remain untouched
+  const urlUnderscore = mdRender("[`fn`](https://example.com/a__b__c)");
+  assert(!ctrlRe.test(urlUnderscore), "Control char leaked in underscore URL link");
+  assert(urlUnderscore.includes('href="https://example.com/a__b__c"') && !urlUnderscore.includes("<strong>"), "Double underscore in URL corrupted by bold pass");
+
+  // 9. Literal Markdown link inside inline code stays code
+  const literalCode = mdRender("`see [a](https://example.com)`");
+  assert(!ctrlRe.test(literalCode), "Control char leaked in literal code span");
+  assert(literalCode.includes("<code>see [a](https://example.com)</code>"), "Literal Markdown link inside inline code must stay literal");
+
+  // 10. Rich blocks: metrics, steps, GFM table, <details>
+  const richMd = [
+    "```metrics",
+    "提交 | [`64952afe`](https://github.com/Tdcle/collie/commit/64952afe) | +1",
+    "```",
+    "",
+    "```steps",
+    "[x] 核验 [`64952afe`](https://github.com/Tdcle/collie/commit/64952afe) | 完成",
+    "```",
+    "",
+    "| 项目 | 提交 |",
+    "| --- | --- |",
+    "| Collie | [`64952afe`](https://github.com/Tdcle/collie/commit/64952afe) |",
+    "",
+    "<details>",
+    "<summary>明细 [`64952afe`](https://github.com/Tdcle/collie/commit/64952afe)</summary>",
+    "详见 [`ffeb3069`](https://github.com/Tdcle/collie/commit/ffeb3069)",
+    "</details>",
+  ].join("\n");
+  const richHtml = mdRender(richMd);
+  assert(!ctrlRe.test(richHtml), "Control char leaked inside rich Markdown blocks");
+  assert.equal((richHtml.match(/<code>64952afe<\/code>/g) || []).length, 4, "Expected all 4 inline-code links inside rich blocks to render");
+  assert(richHtml.includes("<code>ffeb3069</code>"), "Expected inline-code link inside <details> body to render");
+
+  // 11. XSS & placeholder forgery protections
+  const xssHtml = mdRender("[`<img src=x onerror=alert(1)>`](https://example.com)");
+  assert(!ctrlRe.test(xssHtml) && !/<img\b/i.test(xssHtml) && xssHtml.includes("&lt;img src=x onerror=alert(1)&gt;"), "XSS payload inside inline-code link must stay escaped");
+
+  const jsUrl = mdRender("[`code`](javascript:alert(1))");
+  assert(!ctrlRe.test(jsUrl) && !/href\s*=\s*"javascript:/i.test(jsUrl), "javascript: URI must never become href");
+
+  const forgedInput = mdRender("\u00010\u0001 \u00020\u0002 [`abc`](https://example.com)");
+  assert(!ctrlRe.test(forgedInput) && forgedInput.includes('href="https://example.com"') && forgedInput.includes("<code>abc</code>"), "Forged control chars must be stripped safely");
+
+  const forgedPct = mdRender("[`a`](file:///tmp/x%010%01y.txt)");
+  assert(!ctrlRe.test(forgedPct) && forgedPct.includes("<code>a</code>"), "Percent-encoded control chars in file:// URI must be stripped safely");
+
+  const tickInUrl = mdRender("[x](https://example.com/`a`)");
+  assert(!ctrlRe.test(tickInUrl) && tickInUrl.includes("<code>a</code>"), "Backtick adjacent to/inside URL must not leak control chars");
+
+  const imgAltCode = mdRender("![`alt`](https://example.com/a.png)");
+  assert(!ctrlRe.test(imgAltCode) && imgAltCode.includes('alt="alt"'), "Inline code in image alt must resolve cleanly to plain text");
+
+  // 12. UI Radius & De-blued Alpine Slate Surface CSS contracts
+  const css00 = fs.readFileSync("web/css/00-tokens-layout.css", "utf8");
+  const css01 = fs.readFileSync("web/css/01-conversation-composer.css", "utf8");
+  const css02 = fs.readFileSync("web/css/02-panels-overlays.css", "utf8");
+  const css04 = fs.readFileSync("web/css/04-brain-trajectory-quota.css", "utf8");
+  const cssAll = fs.readdirSync("web/css").filter((f) => f.endsWith(".css")).sort()
+    .map((f) => fs.readFileSync("web/css/" + f, "utf8")).join("\n");
+
+  for (const tok of ["--r-sm:", "--r-md:", "--r-lg:", "--ctl-bg:", "--ctl-border:"]) {
+    assert(css00.includes(tok), `00-tokens-layout.css missing token ${tok}`);
+  }
+  assert.equal((css00.match(/--ctl-bg:/g) || []).length, 3, "--ctl-bg must be defined for light, prefers-dark, and data-theme=dark");
+  assert.equal((css00.match(/--ctl-border:/g) || []).length, 3, "--ctl-border must be defined for light, prefers-dark, and data-theme=dark");
+
+  const ruleOf = (css, re) => (css.match(re)?.[0] || "");
+  assert.match(ruleOf(css01, /^\.cbox\s*\{[^}]+\}/m), /border-radius:\s*var\(--r-lg\)/, ".cbox must use --r-lg");
+  assert.match(ruleOf(css01, /^\.cbar\s+\.chips:has\(#t-auto-pill:not\(\[hidden\]\)\)\s*\{[^}]+\}/m),
+    /border-color:\s*transparent;[\s\S]*background:\s*transparent;/, "Default .chips wrapping #t-auto-pill must remove nested chrome");
+
+  for (const [name, css, re] of [
+    [".composer-proj-wrap", css01, /^\.composer-proj-wrap\s*\{[^}]+\}/m],
+    [".dispatch-auto-pill", css04, /^\.dispatch-auto-pill\s*\{[^}]+\}/m],
+    [".router-pill", css04, /^\.router-pill\s*\{[^}]+\}/m],
+    [".head-status", css00, /^\.head-status\s*\{[^}]+\}/m],
+    [".nb-float", css02, /^\.nb-float\s*\{[^}]+\}/m],
+    [".sf-btn", css00, /^\.sf-btn\s*\{[^}]+\}/m],
+  ]) {
+    const blk = ruleOf(css, re);
+    assert(blk, `Missing CSS block for ${name}`);
+    assert(!/border-radius:\s*999px/.test(blk), `${name} must not use 999px pill radius`);
+  }
+  const lockedProjRule = ruleOf(css01, /^\.composer-proj-wrap\[data-proj-mode="project"\]\s*\{[^}]+\}/m);
+  assert(lockedProjRule && !/background:\s*var\(--signal-soft\)/.test(lockedProjRule), "Locked project control must not use blue --signal-soft fill");
+  assert(cssAll.includes(".msg.assistant a:not(.re) > code"), "Expected subtle inline-code-in-link styling");
+}
+
 await runGithubPatAndProjectRepoTests();
 await runDualStateStreamingAndRecoveryTests();
 await runComposerProjectCapsuleTests();
 await runWorkflowAndOctocatTests();
+runMarkdownInlineCodeLinkAndUIPolishTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery + composer-project-capsule + workflow-mode-octocat).");
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery + composer-project-capsule + workflow-mode-octocat + md-inline-code-link-fix-alpine-slate-radius-polish).");

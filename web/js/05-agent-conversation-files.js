@@ -2848,7 +2848,7 @@
   function mdRender(src, streaming = false) {
     const blocks = [];
     const inlineMath = [];
-    const URL_RE = /(?<![="'>\w\/])https?:\/\/[^\s<>"，。；：、！？）」』】（「『【]+/g;
+    const URL_RE = /(?<![="'>\w\/])https?:\/\/[^\s<>"\u0000-\u0004，。；：、！？）」』】（「『【]+/g;
     const trimBalancedURL = (raw) => {
       let u = raw, tail = "";
       while (u.length) {
@@ -2890,62 +2890,82 @@
       }
     };
     const fpathHref = (rawP) => esc(wideFileHash(rawP, inferMachineByPath(rawP) || ""));
+    const cleanDecodedPath = (rawP) => {
+      let p = rawP.replace(/&amp;/g, "&");
+      try { p = decodeURI(p); } catch {}
+      return p.replace(/[\u0000-\u0004]/g, "");
+    };
+    const formatBold = (str) => str
+      .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/__([^_\n]+)__/g, "<strong>$1</strong>");
     const inline = (s) => {
+      const codes = [];
       const spans = [];
       const hold = (h) => `\u0001${spans.push(h) - 1}\u0001`;
-      return s
+      const resolveLinkLabel = (label) => formatBold(label)
+        .replace(/\u0002(\d+)\u0002/g, (_, i) => codes[+i]?.plainHtml ?? "");
+      const resolveImgAlt = (alt) => alt
+        .replace(/\u0002(\d+)\u0002/g, (_, i) => codes[+i]?.c ?? "");
+      let out = s
+        // 1. Extract inline code into a dedicated \u0002N\u0002 table first so
+        //    link labels keep <code> without nested <a> or leaked placeholders.
         .replace(/`([^`\n]+)`/g, (_, c) => {
           const raw = unesc(c).trim();
+          const plainHtml = `<code>${c}</code>`;
+          let standaloneHtml = plainHtml;
           const cleanP = parseInlineCodePath(raw);
           if (cleanP) {
             const ep = esc(cleanP);
-            return hold(`<a class="fpath code-fpath" href="${fpathHref(cleanP)}" data-path="${ep}" title="打开 ${ep}"><code class="code-link">${c}</code></a>`);
-          }
-          if (isPureHttpUrl(raw)) {
+            standaloneHtml = `<a class="fpath code-fpath" href="${fpathHref(cleanP)}" data-path="${ep}" title="打开 ${ep}"><code class="code-link">${c}</code></a>`;
+          } else if (isPureHttpUrl(raw)) {
             const eu = esc(raw);
-            return hold(`<a class="url code-url" href="${eu}" target="_blank" rel="noopener noreferrer" title="${eu}"><code class="code-link">${c}</code></a>`);
+            standaloneHtml = `<a class="url code-url" href="${eu}" target="_blank" rel="noopener noreferrer" title="${eu}"><code class="code-link">${c}</code></a>`;
           }
-          return hold(`<code>${c}</code>`);
+          return `\u0002${codes.push({ c, plainHtml, standaloneHtml }) - 1}\u0002`;
         })
-        .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
-        .replace(/__([^_\n]+)__/g, "<strong>$1</strong>")
-        .replace(/\[image:((?:~[\\/]|\/|[A-Za-z]:[\\/])[^\]\r\n]+\.(?:png|jpe?g|gif|webp|svg|bmp))\]/gi, (_, p) => {
-          const raw = p.replace(/&amp;/g, "&");
+        // 2. Parse images & Markdown links before bold so `__` inside URLs stays intact.
+        .replace(/\[image:((?:~[\\/]|\/|[A-Za-z]:[\\/])[^\]\r\n\u0001\u0002]+\.(?:png|jpe?g|gif|webp|svg|bmp))\]/gi, (_, p) => {
+          const raw = cleanDecodedPath(p);
           return hold(`<span class="thumbs">${thumbBtn(raw)}</span>`);
         })
-        .replace(/!\[([^\]\n]*)\]\((https?:\/\/[^)\s"]+)\)/g, (_, alt, u) => hold(`<span class="thumbs"><button type="button" class="thumb" data-img="${u}" aria-label="点击查看原图"><img src="${u}" alt="${alt}" draggable="false"></button></span>`))
-        .replace(/!\[([^\]\n]*)\]\(&lt;(?:file:\/\/\/?)?((?:\/|~[\\/]|[A-Za-z]:[\\/])[^&#\r\n]*?(?:&amp;[^&#\r\n]*?)*\.(?:png|jpe?g|gif|webp|svg|bmp))(?:#[^&\r\n]*)?&gt;\)/gi, (_, alt, p) => {
-          let raw = p.replace(/&amp;/g, "&");
-          try { raw = decodeURI(raw); } catch {}
+        .replace(/!\[([^\]\n]*)\]\((https?:\/\/[^)\s"\u0001\u0002]+)\)/g, (_, alt, u) => hold(`<span class="thumbs"><button type="button" class="thumb" data-img="${u}" aria-label="点击查看原图"><img src="${u}" alt="${resolveImgAlt(alt)}" draggable="false"></button></span>`))
+        .replace(/!\[([^\]\n]*)\]\(&lt;(?:file:\/\/\/?)?((?:\/|~[\\/]|[A-Za-z]:[\\/])[^&#\r\n\u0001\u0002]*?(?:&amp;[^&#\r\n\u0001\u0002]*?)*\.(?:png|jpe?g|gif|webp|svg|bmp))(?:#[^&\r\n\u0001\u0002]*)?&gt;\)/gi, (_, alt, p) => {
+          const raw = cleanDecodedPath(p);
           return hold(`<span class="thumbs">${thumbBtn(raw)}</span>`);
         })
-        .replace(/!\[([^\]\n]*)\]\((?:file:\/\/\/?)?((?:\/|~[\\/]|[A-Za-z]:[\\/])[^)\s"#]+\.(?:png|jpe?g|gif|webp|svg|bmp))(?:#[^)\s"]*)?\)/gi, (_, alt, p) => {
-          let raw = p.replace(/&amp;/g, "&");
-          try { raw = decodeURI(raw); } catch {}
+        .replace(/!\[([^\]\n]*)\]\((?:file:\/\/\/?)?((?:\/|~[\\/]|[A-Za-z]:[\\/])[^)\s"#\u0001\u0002]+\.(?:png|jpe?g|gif|webp|svg|bmp))(?:#[^)\s"\u0001\u0002]*)?\)/gi, (_, alt, p) => {
+          const raw = cleanDecodedPath(p);
           return hold(`<span class="thumbs">${thumbBtn(raw)}</span>`);
         })
-        .replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s"]+)\)/g, (_, l, u) => hold(`<a href="${u}" target="_blank" rel="noopener noreferrer">${l}</a>`))
+        .replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s"\u0001\u0002]+)\)/g, (_, l, u) => hold(`<a href="${u}" target="_blank" rel="noopener noreferrer">${resolveLinkLabel(l)}</a>`))
         // [MergeStatus.tsx](file:///…/MergeStatus.tsx#L67-L84) or [图](<C:/path with spaces/a.vsdx>):
-        .replace(/\[([^\]\n]+)\]\(&lt;(?:file:\/\/\/?)?((?:\/|~[\\/]|[A-Za-z]:[\\/])[^&#\r\n]*?(?:&amp;[^&#\r\n]*?)*)(?:#[^&\r\n]*)?&gt;\)/g, (_, label, p) => {
-          p = p.replace(/&amp;/g, "&").replace(/:\d+(?:[-:]\d+)?$/, "");
-          try { p = decodeURI(p); } catch {}
-          return hold(`<a class="fpath" href="${fpathHref(p)}" data-path="${esc(p)}" title="${esc(p)}">${label}</a>`);
+        .replace(/\[([^\]\n]+)\]\(&lt;(?:file:\/\/\/?)?((?:\/|~[\\/]|[A-Za-z]:[\\/])[^&#\r\n\u0001\u0002]*?(?:&amp;[^&#\r\n\u0001\u0002]*?)*)(?:#[^&\r\n\u0001\u0002]*)?&gt;\)/g, (_, label, p) => {
+          p = cleanDecodedPath(p).replace(/:\d+(?:[-:]\d+)?$/, "");
+          return hold(`<a class="fpath" href="${fpathHref(p)}" data-path="${esc(p)}" title="${esc(p)}">${resolveLinkLabel(label)}</a>`);
         })
-        .replace(/\[([^\]\n]+)\]\((?:file:\/\/\/?)?((?:\/|~[\\/]|[A-Za-z]:[\\/])[^)\s"#]+)(?:#[^)\s"]*)?\)/g, (_, label, p) => {
-          p = p.replace(/&amp;/g, "&").replace(/:\d+(?:[-:]\d+)?$/, "");
-          try { p = decodeURI(p); } catch {}
-          return hold(`<a class="fpath" href="${fpathHref(p)}" data-path="${esc(p)}" title="${esc(p)}">${label}</a>`);
-        })
+        .replace(/\[([^\]\n]+)\]\((?:file:\/\/\/?)?((?:\/|~[\\/]|[A-Za-z]:[\\/])[^)\s"#\u0001\u0002]+)(?:#[^)\s"\u0001\u0002]*)?\)/g, (_, label, p) => {
+          p = cleanDecodedPath(p).replace(/:\d+(?:[-:]\d+)?$/, "");
+          return hold(`<a class="fpath" href="${fpathHref(p)}" data-path="${esc(p)}" title="${esc(p)}">${resolveLinkLabel(label)}</a>`);
+        });
+      // 3. Apply bold after links so **...** wraps held links/code cleanly.
+      out = formatBold(out)
+        // 4. Bare file paths & bare URLs.
         .replace(FILE_RE, (_, pre, p) => pre + hold(`<a class="fpath" href="${fpathHref(unesc(p))}" data-path="${p}" title="打开这个文件">${p}</a>`))
         .replace(URL_RE, (rawU) => {
           const [u, tail] = trimBalancedURL(rawU);
           if (!u) return rawU;
           return `<a class="url" href="${u}" target="_blank" rel="noopener noreferrer" title="${u}">${urlLabel(u)}</a>${tail}`;
-        })
-        .replace(/\u0001(\d+)\u0001/g, (_, i) => spans[+i]);
+        });
+      // 5. Bounded multi-pass restoration guarantees zero leaked placeholders.
+      for (let pass = 0; pass < 4 && /[\u0001\u0002]\d+[\u0001\u0002]/.test(out); pass++) {
+        out = out
+          .replace(/\u0001(\d+)\u0001/g, (_, i) => spans[+i] ?? "")
+          .replace(/\u0002(\d+)\u0002/g, (_, i) => codes[+i]?.standaloneHtml ?? "");
+      }
+      return out;
     };
 
-    const source = String(src || "").replace(/\r\n?/g, "\n").replace(/[\u0000\u0001\u0003\u0004]/g, "");
+    const source = String(src || "").replace(/\r\n?/g, "\n").replace(/[\u0000-\u0004]/g, "");
     let text = extractCodeBlocks(source, streaming, (lang, raw) => {
       const tag = (lang || "").trim().split(/[\s{:]/)[0];
       const fenceTag = tag.toLowerCase().replace(/^language-/, "");

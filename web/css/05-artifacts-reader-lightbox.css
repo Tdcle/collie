@@ -388,7 +388,7 @@ body.reader-mode .app { grid-template-columns: minmax(0, 1fr) !important; }
   :root[data-mobile-scale] .pending-main { font-size: calc(12.5px * var(--ms)); }
 
   :root[data-mobile-scale] .composer { padding: calc(5px * var(--ms)) calc(10px * var(--ms)) max(calc(10px * var(--ms)), env(safe-area-inset-bottom)); }
-  :root[data-mobile-scale] .cbox { border-radius: calc(16px * var(--ms)); }
+  :root[data-mobile-scale] .cbox { border-radius: calc(13px * var(--ms)); }
   :root[data-mobile-scale] .composer textarea,
   :root[data-mobile-scale] .super-input-hl { min-height: calc(42px * var(--ms)); padding: calc(10px * var(--ms)) calc(13px * var(--ms)) calc(4px * var(--ms)); line-height: 1.45; }
   :root[data-mobile-scale] .cbar { padding: calc(3px * var(--ms)) calc(8px * var(--ms)) calc(7px * var(--ms)); gap: calc(5px * var(--ms)); }

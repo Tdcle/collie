@@ -54,8 +54,8 @@
 .agent-chips { display: inline-flex; flex-wrap: wrap; gap: 5px; }
 .agent-chip {
   display: inline-flex; align-items: center; gap: 4.5px; padding: 2.5px 8px;
-  border-radius: 999px; background: var(--surface); border: 1px solid var(--line-2);
-  font-size: 11.5px; font-weight: 500; color: var(--fg-2); box-shadow: var(--shadow-xs);
+  border-radius: 6px; background: var(--surface); border: 1px solid var(--ctl-border);
+  font-size: 11.5px; font-weight: 500; color: var(--fg-2); box-shadow: var(--ctl-shadow);
 }
 .agent-chip svg { width: 12.5px; height: 12.5px; }
 @media (max-width: 760px) {
@@ -132,12 +132,12 @@
 select.picked { display: none; }
 .pick {
   display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; padding: 8.5px 10px 8.5px 12px; text-align: left;
-  border: 1px solid var(--line-2); border-radius: 10px; background: var(--surface); color: var(--fg); cursor: pointer;
-  box-shadow: var(--shadow-xs);
+  border: 1px solid var(--ctl-border-hover); border-radius: var(--r-md); background: var(--surface); color: var(--fg); cursor: pointer;
+  box-shadow: var(--ctl-shadow);
   transition: border-color .15s, box-shadow .15s, background .15s;
 }
-.pick:hover { border-color: var(--fg-3); }
-.pick:focus-visible, .pick[aria-expanded="true"] { outline: none; border-color: var(--signal); box-shadow: 0 0 0 3px var(--signal-soft); }
+.pick:hover { border-color: var(--ctl-border-strong); }
+.pick:focus-visible, .pick[aria-expanded="true"] { outline: none; border-color: color-mix(in srgb, var(--signal) 58%, var(--line-2)); box-shadow: 0 0 0 2px color-mix(in srgb, var(--signal) 15%, transparent); }
 .pick .pv { flex: 1; min-width: 0; display: flex; align-items: center; gap: 7px; }
 .pick .pt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pick .pc { width: 15px; height: 15px; flex: none; color: var(--fg-3); transition: transform .15s; }
@@ -146,33 +146,34 @@ select.picked { display: none; }
 .pick .pi svg, .pick-pop .pi svg { width: 15px; height: 15px; }
 .pick:disabled { opacity: .5; cursor: default; }
 
-/* Dispatch chips inside the composer pill bar */
+/* Dispatch chips inside the composer toolbar */
 .pick.chip {
-  width: auto; max-width: 40vw; gap: 4px; padding: 4px 6px 4px 8px;
-  border-color: transparent; border-radius: 999px; background: transparent;
-  box-shadow: none; color: var(--fg-2); font-size: 12.5px; font-weight: 500;
+  width: auto; max-width: 40vw; height: 24px; gap: 4px; padding: 0 6px 0 7px;
+  border-color: transparent; border-radius: 5px; background: transparent;
+  box-shadow: none; color: var(--fg-2); font-size: 12px; font-weight: 500;
 }
 .pick.chip:hover, .pick.chip[aria-expanded="true"] {
-  background: var(--surface); color: var(--fg); border-color: var(--line); box-shadow: var(--shadow-xs);
+  background: var(--surface); color: var(--fg); border-color: var(--ctl-border); box-shadow: var(--ctl-shadow);
 }
 .pick.chip.changed {
-  color: var(--signal); background: var(--surface);
-  border-color: color-mix(in srgb, var(--signal) 30%, var(--line));
-  box-shadow: var(--shadow-xs);
+  color: var(--fg); background: var(--surface);
+  border-color: var(--ctl-border-hover);
+  box-shadow: var(--ctl-shadow);
 }
+.pick.chip.changed .pi { color: var(--signal); }
 .pick.chip .pc { width: 13px; height: 13px; }
 .pick.chip .pi { width: 15px; height: 15px; }
 .pick.chip .pi svg { width: 14px; height: 14px; }
 
 .pick-pop {
   position: fixed; z-index: 75; max-width: min(360px, calc(100vw - 16px)); max-height: min(380px, 60vh); overflow: auto;
-  padding: 6px; background: var(--surface); border: 1px solid var(--line-2); border-radius: 14px; box-shadow: var(--shadow-lg);
+  padding: 6px; background: var(--surface); border: 1px solid var(--ctl-border-hover); border-radius: 12px; box-shadow: var(--shadow-lg);
   animation: pick-in .12s ease-out;
 }
 @keyframes pick-in { from { opacity: 0; transform: translateY(-4px) scale(.99); } }
 .pick-pop .ph { padding: 7px 10px 5px; font-size: 11.5px; font-weight: 600; color: var(--fg-3); }
 .po {
-  display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; border: 0; border-radius: 9px;
+  display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; border: 0; border-radius: 7px;
   background: transparent; color: var(--fg); text-align: left; font-size: 13.5px; cursor: pointer; outline: none;
 }
 .po:hover, .po:focus-visible { background: var(--bg-2); }
@@ -239,7 +240,7 @@ select.picked { display: none; }
 @media (max-width: 760px) { .mem-bento { grid-template-columns: 1fr; } }
 .mem-stat-card {
   display: flex; flex-direction: column; justify-content: space-between; gap: 9px;
-  padding: 15px 17px; border-radius: 15px; border: 1px solid var(--line);
+  padding: 15px 17px; border-radius: 12px; border: 1px solid var(--line);
   background: var(--surface); box-shadow: var(--shadow-xs);
 }
 .mem-stat-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -267,7 +268,7 @@ select.picked { display: none; }
 
 /* Architecture flowchart card (Horizontal Signal-Flow SVG + hover tooltip) */
 .mem-arch-card {
-  margin-bottom: 18px; border-radius: 15px; border: 1px solid var(--line);
+  margin-bottom: 18px; border-radius: 12px; border: 1px solid var(--line);
   background: var(--surface); box-shadow: var(--shadow-xs); overflow: hidden;
 }
 .mem-arch-head {
@@ -282,7 +283,7 @@ select.picked { display: none; }
 .mem-arch-title .muted { font-size: 12px; font-weight: 450; }
 .mem-arch-cue {
   flex: none; font-size: 11.5px; font-weight: 500; color: var(--fg-2);
-  padding: 2px 9px; border-radius: 999px; background: var(--bg-2); border: 1px solid var(--line);
+  padding: 2px 8px; border-radius: 6px; background: var(--bg-2); border: 1px solid var(--ctl-border);
 }
 .mem-arch-diagram {
   position: relative; padding: 10px 14px 12px; border-top: 1px solid var(--line);
@@ -373,7 +374,7 @@ svg.mem-flow-svg text {
 
 /* Loading & scope pills */
 .mem-load-pill, .mem-src-pill, .mem-scope-pill, .mem-infer-tag {
-  display: inline-flex; align-items: center; gap: 4px; padding: 2px 7.5px; border-radius: 999px;
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 6px;
   font-size: 11px; font-weight: 600; line-height: 1.4; white-space: nowrap;
 }
 .mem-load-pill.must {
@@ -430,7 +431,7 @@ svg.mem-flow-svg text {
 .mem-ins-list > li::marker { color: var(--fg-3); }
 .mem-infer-tag {
   display: inline-flex; align-items: center; vertical-align: baseline;
-  margin-left: 4px; padding: 0.5px 6px; border-radius: 999px;
+  margin-left: 4px; padding: 0.5px 6px; border-radius: 6px;
   font-size: 10.5px; font-weight: 550; line-height: 1.45;
   color: var(--fg-3); background: var(--bg-2); border: 1px solid var(--line);
 }
@@ -535,7 +536,7 @@ svg.mem-flow-svg text {
 }
 .mem-archive-stack { display: grid; gap: 10px; }
 .mem-archive-group {
-  border-radius: 14px; border: 1px solid var(--line);
+  border-radius: 12px; border: 1px solid var(--line);
   background: var(--surface); overflow: hidden;
 }
 .mem-archive-head {
@@ -552,7 +553,7 @@ svg.mem-flow-svg text {
 .mem-archive-head:hover { background: color-mix(in srgb, var(--bg-2) 52%, var(--surface)); }
 .mem-archive-title { font-size: 13.5px; font-weight: 600; color: var(--fg); }
 .mem-archive-badge {
-  display: inline-flex; align-items: center; padding: 1.5px 8px; border-radius: 999px;
+  display: inline-flex; align-items: center; padding: 1.5px 7px; border-radius: 6px;
   font-size: 11.5px; font-weight: 500; color: var(--fg-2);
   background: var(--bg-2); border: 1px solid var(--line); white-space: nowrap;
 }
@@ -703,7 +704,7 @@ svg.mem-flow-svg text {
 }
 .set-instant-badge {
   display: inline-flex; align-items: center; height: 20px; padding: 0 7px;
-  border-radius: 999px; border: 1px solid var(--line);
+  border-radius: 6px; border: 1px solid var(--ctl-border);
   background: var(--bg-2); font-size: 11px; font-weight: 500; color: var(--fg-3);
   white-space: nowrap; flex: none;
 }
@@ -822,7 +823,7 @@ svg.mem-flow-svg text {
 }
 .role-chip {
   display: inline-flex; align-items: center; height: 20px; padding: 0 7px;
-  border-radius: 999px; border: 1px solid var(--line); background: var(--surface);
+  border-radius: 6px; border: 1px solid var(--ctl-border); background: var(--surface);
   font-size: 11px; font-weight: 550; color: var(--fg-2);
   white-space: nowrap; flex: none;
 }
