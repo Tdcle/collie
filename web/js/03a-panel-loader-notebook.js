@@ -398,9 +398,13 @@
           body.innerHTML = settingsHTML(r);
           enhanceSelects(body);
           loadGithubPatStatus(req);
+          loadAutoUpdateStatus(req);
           if (pendingSettingsFocus === "github") {
             pendingSettingsFocus = "";
             setTimeout(() => { if (req.current()) focusGithubPatCard?.(); }, 30);
+          } else if (pendingSettingsFocus === "update") {
+            pendingSettingsFocus = "";
+            setTimeout(() => { if (req.current()) focusAutoUpdateCard?.(); }, 30);
           }
           read("/api/super/lark?fresh").then((l) => {
             if (!req.current()) return;

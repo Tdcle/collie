@@ -2,6 +2,8 @@ package collie
 
 import (
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -115,4 +117,207 @@ func (sp *Super) drainDeliveries() (func(), error) {
 		return nil, err
 	}
 	return release, nil
+}
+
+func isWorkerBusyForUpdate(w *Worker) bool {
+	if w == nil || w.Ended || w.Stopped || w.Hibernating {
+		return false
+	}
+	if w.LaunchPending || w.DeliveryPending {
+		return true
+	}
+	switch w.Status {
+	case "working", "starting", "retrying", "waiting", "blocked":
+		return true
+	default:
+		return false
+	}
+}
+
+func (sp *Super) routerBusyForUpdateLocked() (bool, string) {
+	switch {
+	case sp.routerLaunching:
+		return true, "主脑正在启动"
+	case sp.handover != nil:
+		return true, "主脑正在交接上下文"
+	case sp.dream != nil:
+		return true, "主脑正在夜间整理记忆"
+	case sp.routerRetrying:
+		return true, "主脑正在重试回合"
+	case !sp.routerAskedAt.IsZero():
+		return true, "主脑有活跃回合"
+	case len(sp.routerDelivering) > 0:
+		return true, "主脑正在投递消息"
+	}
+	if re := sp.routerEngine; re != nil {
+		if re.Sending || re.ActiveTurnID != "" || re.Status == "working" || re.Status == "starting" {
+			return true, "主脑引擎正在执行回合"
+		}
+	}
+	return false, ""
+}
+
+// isIdleForAutoUpdateLocked reports whether Hub has zero active tasks (no
+// active router turn, no working/starting/retrying/waiting/blocked worker, no
+// queued triggers, and no active local engine handles). Caller holds sp.mu.
+func (sp *Super) isIdleForAutoUpdateLocked() (bool, string) {
+	if busy, reason := sp.routerBusyForUpdateLocked(); busy {
+		return false, reason
+	}
+	for _, w := range sp.st.Workers {
+		if isWorkerBusyForUpdate(w) {
+			return false, fmt.Sprintf("助手 %s 处于 %s 状态", w.Name, w.Status)
+		}
+	}
+	for _, t := range sp.st.Triggers {
+		if t != nil && t.Status == "queued" {
+			return false, fmt.Sprintf("仍有待投递消息 %s", t.ID)
+		}
+	}
+	if sp.s != nil && sp.s.engines != nil && sp.s.engines.ActiveWorkCount() > 0 {
+		return false, "本机存在活跃引擎会话"
+	}
+	return true, ""
+}
+
+func (sp *Super) isIdleForAutoUpdate() (bool, string) {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	return sp.isIdleForAutoUpdateLocked()
+}
+
+// isMachineIdleForUpdate reports whether a remote node has zero active workers,
+// no active router turn hosted on it, and no queued triggers targeting workers
+// on that machine.
+func (sp *Super) isMachineIdleForUpdate(machineID string) (bool, string) {
+	machineID = strings.TrimSpace(machineID)
+	if machineID == "" {
+		return sp.isIdleForAutoUpdate()
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	nodeWorkers := map[string]bool{}
+	for _, w := range sp.st.Workers {
+		if w == nil || w.Machine != machineID {
+			continue
+		}
+		nodeWorkers[w.Name] = true
+		if isWorkerBusyForUpdate(w) {
+			return false, fmt.Sprintf("节点助手 %s 处于 %s 状态", w.Name, w.Status)
+		}
+	}
+	if busy, reason := sp.routerBusyForUpdateLocked(); busy {
+		if sp.routerActiveMachine == machineID || (sp.routerEngine != nil && sp.routerEngine.Machine == machineID) {
+			return false, "节点承载活跃主脑：" + reason
+		}
+	}
+	for _, t := range sp.st.Triggers {
+		if t == nil || t.Status != "queued" {
+			continue
+		}
+		for _, target := range t.Targets {
+			if nodeWorkers[target] {
+				return false, fmt.Sprintf("节点助手 %s 有待投递消息 %s", target, t.ID)
+			}
+		}
+	}
+	return true, ""
+}
+
+// drainDeliveriesIfIdle atomically checks Hub idleness and checkpoints state
+// under deliveryGate -> flushMu -> mu. If busy, all locks are released and a
+// nil release function is returned along with the blocking reason.
+func (sp *Super) drainDeliveriesIfIdle() (func(), string, error) {
+	sp.deliveryGate.Lock()
+	sp.flushMu.Lock()
+	sp.mu.Lock()
+	if idle, reason := sp.isIdleForAutoUpdateLocked(); !idle {
+		sp.mu.Unlock()
+		sp.flushMu.Unlock()
+		sp.deliveryGate.Unlock()
+		return nil, reason, nil
+	}
+	release := func() { sp.mu.Unlock(); sp.flushMu.Unlock(); sp.deliveryGate.Unlock() }
+	err := sp.checkpointDeliveriesLocked()
+	for err == nil && sp.dirty {
+		err = sp.checkpointDeliveriesLocked()
+	}
+	if err != nil {
+		sp.st.restart = nil
+		sp.markKVDirtyLocked("restart_deliveries")
+		release()
+		return nil, "", err
+	}
+	return release, "", nil
+}
+
+// addAutoUpdateRestartTimer persists a one-shot --on-restart wake timer unless
+// an identical enabled auto-update wake hook is already registered.
+func (sp *Super) addAutoUpdateRestartTimer(text string) (string, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return "", nil
+	}
+	sp.flushMu.Lock()
+	defer sp.flushMu.Unlock()
+	sp.mu.Lock()
+	for _, t := range sp.st.Timers {
+		if t != nil && t.Enabled && strings.TrimSpace(t.Spec) == "on-restart" && t.Owner == "auto-update" && strings.TrimSpace(t.Text) == text {
+			id := t.ID
+			sp.mu.Unlock()
+			return id, nil
+		}
+	}
+	t := &Timer{
+		ID:      sp.st.nextID("m"),
+		Spec:    "on-restart",
+		Thread:  mainThread,
+		Text:    text,
+		Enabled: true,
+		Owner:   "auto-update",
+	}
+	draft := &State{Seq: sp.st.Seq, Timers: []*Timer{t}}
+	sp.mu.Unlock()
+	err := saveStateDelta(sp.db, draft, &stateDelta{timers: map[string]bool{t.ID: true}, kv: map[string]bool{"seq": true}})
+	sp.mu.Lock()
+	if err == nil {
+		sp.st.Timers = append(sp.st.Timers, t)
+		sp.wakeSubscribersLocked()
+	} else if sp.st.Seq == draft.Seq {
+		sp.st.Seq--
+	}
+	sp.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
+	return t.ID, nil
+}
+
+// removeTimerByID removes a previously registered timer (used when rolling back
+// an abandoned auto-update restart hook).
+func (sp *Super) removeTimerByID(id string) error {
+	if id == "" {
+		return nil
+	}
+	sp.flushMu.Lock()
+	sp.timerMu.Lock()
+	sp.mu.Lock()
+	found := false
+	for i, t := range sp.st.Timers {
+		if t != nil && t.ID == id {
+			sp.st.Timers = slices.Delete(sp.st.Timers, i, i+1)
+			sp.deletedTimers = append(sp.deletedTimers, id)
+			sp.dirty = true
+			sp.wakeSubscribersLocked()
+			found = true
+			break
+		}
+	}
+	sp.mu.Unlock()
+	sp.timerMu.Unlock()
+	sp.flushMu.Unlock()
+	if !found {
+		return nil
+	}
+	return sp.flush()
 }

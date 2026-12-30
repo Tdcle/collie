@@ -35,10 +35,12 @@ type Server struct {
 	// Optional model probe source for isolated runtimes. Defaults to local/remote /api/models.
 	dispatchModels func(context.Context, string, string) (*ModelInfo, error)
 
-	modelCacheMu sync.Mutex
-	modelCache   map[string]modelMark
-	agyProbes    agyProbeState
-	androidMu    sync.Mutex // Commit or open a matching metadata/APK pair.
+	modelCacheMu  sync.Mutex
+	modelCache    map[string]modelMark
+	agyProbes     agyProbeState
+	androidMu     sync.Mutex // Commit or open a matching metadata/APK pair.
+	updateMgrOnce sync.Once
+	updater       *updateManager
 
 	engines *EngineManager
 	seen    seenPanes // panes you have opened here since they finished
@@ -153,7 +155,6 @@ func (s *Server) machineRoutes(mux *http.ServeMux, wrap func(http.HandlerFunc) h
 	mux.Handle("GET /api/quota", wrap(s.nodeQuota))
 	mux.Handle("GET /api/search/node", wrap(s.nodeSearch))
 	mux.Handle("POST /api/trust", wrap(s.trustFolder))
-	mux.Handle("POST /api/update", wrap(s.selfUpdate))
 	mux.Handle("GET /api/router-sync", wrap(s.routerSync))
 	mux.Handle("POST /api/router-sync", wrap(s.routerSync))
 	mux.Handle("POST /api/router-sync/v2", wrap(s.routerSync))
@@ -180,6 +181,7 @@ func (s *Server) machineRoutes(mux *http.ServeMux, wrap func(http.HandlerFunc) h
 func (s *Server) NodeRoutes() http.Handler {
 	mux := http.NewServeMux()
 	s.machineRoutes(mux, func(h http.HandlerFunc) http.Handler { return h })
+	mux.HandleFunc("POST /api/update", s.selfUpdate)
 	mux.HandleFunc("PUT /api/sidebar/sends/{id}", s.sidebarReceipt)
 	mux.HandleFunc("GET /api/sidebar/sends/{id}", s.sidebarReceipt)
 	s.engineRoutes(mux)
@@ -773,7 +775,7 @@ func (s *Server) makeDir(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) expand(p string) string { return expandIn(s.home, p) }
 
-var mirrorAssetRe = regexp.MustCompile(`^(collie-[a-z0-9-]+(?:\.exe)?|checksums\.txt)$`)
+var mirrorAssetRe = regexp.MustCompile(`^(collie-[a-z0-9-]+(?:\.exe|\.apk)?|SHA256SUMS\.txt|checksums\.txt)$`)
 
 // serveReleaseMirror serves locally cached release binaries from ~/.collie/releases/
 // so China/intranet nodes can pull updates directly from the Hub at LAN/domestic speed.

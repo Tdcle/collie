@@ -1216,12 +1216,53 @@
     for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] < b[i];
     return false;
   };
+  function applyUpdateIndicators(r) {
+    if (!r) return;
+    const pol = r.policy || "notify";
+    const n = $("#update-note");
+    const pill = $("#top-update-pill");
+    const pillVer = $("#top-update-ver");
+    if (pol === "off") {
+      if (n) { n.hidden = true; n.title = ""; }
+      if (pill) { pill.hidden = true; pill.title = ""; }
+      return;
+    }
+    const hasOutdated = Boolean(r.outdated?.length);
+    const hasHubUpdate = Boolean(r.has_update && r.latest);
+    const pendingIdle = Boolean(pol === "auto_idle" && r.pending_idle_restart);
+    if (n) {
+      n.hidden = !hasOutdated && !pendingIdle;
+      if (pendingIdle) {
+        n.title = `Collie ${r.staged_tag || r.latest || ""} 已校验暂存，等待空闲自动重启${r.idle_block_reason ? "（" + r.idle_block_reason + "）" : ""}`;
+      } else if (hasOutdated) {
+        n.title = `Collie ${r.latest} 已发布，可以更新：${r.outdated.join("、")}（看「设备」页或「设置 → 自动更新」）`;
+      } else {
+        n.title = "";
+      }
+    }
+    if (pill) {
+      const showPill = pendingIdle || (pol === "notify" && (hasHubUpdate || hasOutdated));
+      pill.hidden = !showPill;
+      if (pendingIdle) {
+        if (pillVer) pillVer.textContent = "待空闲升级";
+        pill.title = `Collie ${r.staged_tag || r.latest || ""} 已校验暂存，等待空闲自动重启`;
+      } else if (showPill) {
+        if (pillVer) pillVer.textContent = r.latest ? `新版 ${r.latest}` : "有新版";
+        pill.title = `发现 Collie ${r.latest || "新版本"}，点击前往设置一键更新`;
+      } else {
+        pill.title = "";
+      }
+    }
+  }
+  $("#top-update-pill")?.addEventListener("click", () => {
+    settingsTab = "collie";
+    store.set("settingsTab", "collie");
+    pendingSettingsFocus = "update";
+  });
   async function checkUpdates() {
     try {
       const r = await api("/api/version");
-      const n = $("#update-note");
-      n.hidden = !r.outdated?.length;
-      n.title = r.outdated?.length ? `Collie ${r.latest} 已发布，可以更新：${r.outdated.join("、")}（看「设备」页）` : "";
+      applyUpdateIndicators(r);
     } catch {}
   }
   checkUpdates();

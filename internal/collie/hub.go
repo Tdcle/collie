@@ -84,7 +84,7 @@ func (s *Server) routed(h http.HandlerFunc) http.HandlerFunc {
 			}
 		}
 		switch {
-		case r.URL.Path == "/api/dirs", r.URL.Path == "/api/file", r.URL.Path == "/api/uploads", r.URL.Path == "/api/transcript", r.URL.Path == "/api/models", r.URL.Path == "/api/quota", r.URL.Path == "/api/trust", r.URL.Path == "/api/update", r.URL.Path == "/api/router-sync", r.URL.Path == "/api/skills-sync", r.URL.Path == "/api/exec", r.URL.Path == "/api/codex/lock":
+		case r.URL.Path == "/api/dirs", r.URL.Path == "/api/file", r.URL.Path == "/api/uploads", r.URL.Path == "/api/transcript", r.URL.Path == "/api/models", r.URL.Path == "/api/quota", r.URL.Path == "/api/trust", r.URL.Path == "/api/router-sync", r.URL.Path == "/api/skills-sync", r.URL.Path == "/api/exec", r.URL.Path == "/api/codex/lock":
 			machine = normalizeRoutedMachine(r.URL.Query().Get("machine"))
 		case (r.URL.Path == "/api/codex/send" || r.URL.Path == "/api/codex/interrupt" || r.URL.Path == "/api/codex/read") && r.Method == "POST":
 			body, _ = io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
@@ -672,6 +672,9 @@ func (s *Server) hubRoutes(mux *http.ServeMux) {
 	api("GET /api/quotas", s.listQuotas)
 	api("GET /api/search", s.searchAll)
 	api("GET /api/version", s.getVersion)
+	api("POST /api/update", s.handleHubUpdate)
+	api("POST /api/update/check", s.handleUpdateCheck)
+	api("POST /api/update/apply", s.handleUpdateApply)
 	api("GET /api/client/android/latest", s.androidLatest)
 	api("GET /api/client/android/apk", s.androidDownload)
 	api("POST /api/client/android/publish", s.androidPublish)
@@ -861,7 +864,7 @@ func (s *Server) listDevices(w http.ResponseWriter, r *http.Request) {
 		"devices":   out,
 		"hub":       map[string]any{"name": local.Name, "os": runtime.GOOS + "/" + runtime.GOARCH, "home": local.Home, "version": version, "agents": localAgentList, "engine_caps": local.EngineCaps},
 		"addresses": s.addresses(r),
-		"latest":    latestVersion(true),
+		"latest":    s.updateMgr().CachedLatestTag(),
 	})
 }
 

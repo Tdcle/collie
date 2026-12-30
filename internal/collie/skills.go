@@ -618,6 +618,7 @@ func (sp *Super) onNodeConnected(machineID string) {
 	if e != nil {
 		log.Print(e)
 	}
+	sp.s.updateMgr().OnNodeConnected(machineID)
 }
 
 func (sp *Super) syncActiveRouterNodeAsync() {

@@ -498,12 +498,152 @@
     if (!dirty) recheckPendingBuild?.();
     return dirty;
   }
+  let autoUpdateState = null;
+  let autoUpdateBusy = false;
+  let autoUpdateMsg = "";
+  let autoUpdateMsgKind = "";
+
+  const UPD_POLICY_ITEMS = [
+    { key: "off", label: "关闭", desc: "关闭自动检测与自动升级，仍可手动点「检查更新」。" },
+    { key: "notify", label: "仅提示一键升级", desc: "每小时低频检测（含 ETag 节流与失败退避），发现新版后温和提示，由你确认一键更新。" },
+    { key: "auto_idle", label: "空闲自动升级", desc: "检测到新版后后台下载并校验 SHA-256 暂存，仅在 0 活跃任务时自动写入唤醒钩子并平滑重启。" },
+  ];
+
+  function updStatusBadge(st) {
+    if (!st) return { cls: "is-muted", text: "读取中…" };
+    if (st.policy === "off") return { cls: "is-muted", text: "已关闭自动检测" };
+    if (st.pending_idle_restart) return { cls: "is-attn", text: `待空闲升级 ${st.staged_tag || st.latest || ""}`.trim() };
+    if (st.has_update) return { cls: "is-attn", text: `发现新版 ${st.latest}` };
+    if (st.is_private) return { cls: "is-muted", text: "开发版保护" };
+    if (st.not_found) return { cls: "is-muted", text: "暂无 Release" };
+    if (st.latest) return { cls: "is-ok", text: "已是最新" };
+    return { cls: "is-muted", text: "待检测" };
+  }
+
+  function autoUpdateCardInnerHTML(st = autoUpdateState) {
+    const updIco = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.4 6.4L3 16"/><path d="M3 21v-5h5"/><path d="M3 12a9 9 0 0 1 15.4-6.4L21 8"/><path d="M21 3v5h-5"/></svg>';
+    const policy = st?.policy || "notify";
+    const badge = updStatusBadge(st);
+    const curVer = st?.version || "—";
+    const latestVer = st?.latest || (st?.not_found ? "暂无" : "未检测");
+    const checkedAt = st?.checked_at && !String(st.checked_at).startsWith("0001-") ? fullTime(st.checked_at) : "尚未检测";
+    const polMeta = UPD_POLICY_ITEMS.find((p) => p.key === policy) || UPD_POLICY_ITEMS[1];
+    const customRepo = st?.custom_repo || "";
+    const effectiveRepo = st?.repo || "Tdcle/collie";
+    const relURL = st?.release_url && /^https?:\/\//i.test(st.release_url) ? st.release_url : "";
+    const metaNotes = [];
+    if (st?.pending_idle_restart && st?.idle_block_reason) metaNotes.push(`当前暂停自动重启：${st.idle_block_reason}`);
+    if (st?.outdated?.length) metaNotes.push(`落后节点：${st.outdated.join("、")}`);
+    if (st?.android_synced_tag) metaNotes.push(`Android OTA 已同步 ${st.android_synced_tag}`);
+    if (st?.android_error) metaNotes.push(`Android OTA：${st.android_error}`);
+    const errText = autoUpdateMsg ? "" : (st?.last_error || "");
+    const msgText = autoUpdateMsg || errText;
+    const msgCls = autoUpdateMsg ? autoUpdateMsgKind : (errText ? "attn-txt" : "muted");
+    const hasTarget = Boolean(st?.latest && !st?.not_found);
+    const canApply = hasTarget && !autoUpdateBusy && (st?.has_update || st?.is_private || Boolean(st?.outdated?.length));
+    return `<header class="set-card-head upd-head">
+        <span class="set-h-ico">${updIco}</span>
+        <h4>自动更新</h4>
+        <span class="set-instant-badge">即时保存</span>
+        <span class="upd-pill ${badge.cls}" id="upd-status-pill">${esc(badge.text)}</span>
+      </header>
+      <div class="upd-summary">
+        <div class="upd-meta-item">
+          <span class="upd-meta-k">当前版本</span>
+          <b class="upd-meta-v mono" id="upd-cur-ver">${esc(curVer)}</b>
+        </div>
+        <div class="upd-meta-item">
+          <span class="upd-meta-k">远端最新</span>
+          <b class="upd-meta-v mono" id="upd-latest-ver">${relURL ? `<a href="${esc(relURL)}" target="_blank" rel="noopener">${esc(latestVer)}</a>` : esc(latestVer)}</b>
+        </div>
+        <div class="upd-meta-item">
+          <span class="upd-meta-k">最近检测</span>
+          <b class="upd-meta-v" id="upd-checked-at">${esc(checkedAt)}</b>
+        </div>
+      </div>
+      <div class="set-kv-row upd-policy-row">
+        <div class="set-kv-k">
+          <span>更新策略</span>
+          <small id="upd-policy-desc">${esc(polMeta.desc)}</small>
+        </div>
+        <div class="seg upd-policy-seg" role="group" aria-label="自动更新策略">
+          ${UPD_POLICY_ITEMS.map((item) => `<button type="button" class="${policy === item.key ? "on" : ""}" data-upd-policy="${item.key}" aria-pressed="${policy === item.key}" ${autoUpdateBusy ? "disabled" : ""}>${esc(item.label)}</button>`).join("")}
+        </div>
+      </div>
+      <form class="upd-repo-form" id="upd-repo-form" autocomplete="off">
+        <label class="upd-repo-label">
+          <span>发布仓库（可选，默认 <code class="mono">Tdcle/collie</code>）</span>
+          <input id="upd-repo-input" name="update_repo" class="mono" value="${esc(customRepo)}" placeholder="Tdcle/collie" spellcheck="false" ${autoUpdateBusy ? "disabled" : ""}>
+        </label>
+        <button type="submit" class="btn small" data-upd-act="save-repo" ${autoUpdateBusy ? "disabled" : ""}>保存仓库</button>
+      </form>
+      ${metaNotes.length ? `<div class="upd-meta-notes">${metaNotes.map((n) => `<span class="upd-note-chip">${esc(n)}</span>`).join("")}</div>` : ""}
+      <div class="upd-acts">
+        <span class="muted upd-repo-hint mono">当前源：${esc(effectiveRepo)}</span>
+        <span class="grow"></span>
+        <button type="button" class="btn small" id="upd-check-btn" data-upd-act="check" ${autoUpdateBusy ? "disabled" : ""}>${autoUpdateBusy ? "处理中…" : "检查更新"}</button>
+        <button type="button" class="btn small primary" id="upd-apply-btn" data-upd-act="apply" ${canApply ? "" : "disabled"}>立即更新（含节点联动）</button>
+      </div>
+      <small class="upd-msg ${esc(msgCls)}" id="upd-msg" ${msgText ? "" : "hidden"}>${esc(msgText)}</small>`;
+  }
+
+  function renderAutoUpdateCard({ keepInput = false } = {}) {
+    const sec = $("#auto-update-sec");
+    if (!sec) return;
+    const prevInput = $("#upd-repo-input", sec);
+    const savedVal = keepInput && prevInput ? prevInput.value : null;
+    const hadFocus = typeof document !== "undefined" && document.activeElement === prevInput;
+    sec.innerHTML = autoUpdateCardInnerHTML(autoUpdateState);
+    const nextInput = $("#upd-repo-input", sec);
+    if (nextInput && savedVal !== null) nextInput.value = savedVal;
+    if (nextInput && hadFocus && !nextInput.disabled) nextInput.focus?.();
+  }
+
+  function focusAutoUpdateCard() {
+    const sec = $("#auto-update-sec");
+    if (!sec) return;
+    sec.classList?.add("is-focus");
+    sec.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    setTimeout(() => sec.classList?.remove("is-focus"), 2400);
+  }
+
+  async function loadAutoUpdateStatus(req = null) {
+    try {
+      const r = await api("/api/version", req?.controller ? { signal: req.controller.signal } : {});
+      if (req && typeof req.current === "function" && !req.current()) return;
+      autoUpdateState = r;
+      if (typeof applyUpdateIndicators === "function") applyUpdateIndicators(r);
+      renderAutoUpdateCard();
+    } catch (err) {
+      if (req && typeof req.current === "function" && !req.current()) return;
+      autoUpdateMsg = err?.message || "读取更新状态失败";
+      autoUpdateMsgKind = "err-txt";
+      renderAutoUpdateCard();
+    }
+  }
+
+  function summarizeApplyResult(res) {
+    const parts = [];
+    if (res?.latest) parts.push("Hub 已是最新版");
+    else if (res?.version) parts.push(`Hub 已更新到 ${res.version}，正在平滑重启`);
+    if (Array.isArray(res?.nodes) && res.nodes.length) {
+      const label = { updated: "已更新", up_to_date: "最新", deferred_busy: "忙碌延后", skipped_private: "开发版跳过", error: "失败" };
+      parts.push("节点：" + res.nodes.map((n) => `${n.name || n.machine_id}(${label[n.status] || n.status})`).join("、"));
+    }
+    if (res?.android?.synced) parts.push(`Android OTA 已同步 ${res.android.tag}`);
+    else if (res?.android?.error) parts.push(`Android OTA 异常：${res.android.error}`);
+    return parts.join("；") || "操作已完成";
+  }
+
   registerAutoReloadBlocker(() => {
     if (roleEditor) return "role-editor";
     if (roleDeletingIdx >= 0) return "role-deleting";
+    if (autoUpdateBusy) return "auto-update-busy";
     if (view === "settings" && settingsTab === "collie") {
       const sf = $("#settings-form");
       if (sf && typeof sf._cleanSnap === "string" && settingsFormSnapshot(sf) !== sf._cleanSnap) return "settings-dirty";
+      const ri = $("#upd-repo-input");
+      if (ri && autoUpdateState && String(ri.value || "").trim() !== String(autoUpdateState.custom_repo || "").trim()) return "update-repo-draft";
     }
     return "";
   });
@@ -678,6 +818,9 @@
       <section class="card set-sec gh-pat-sec" id="github-pat-sec">
         ${githubPatCardInnerHTML()}
       </section>
+      <section class="card set-sec auto-update-sec" id="auto-update-sec">
+        ${autoUpdateCardInnerHTML(autoUpdateState)}
+      </section>
     </div>`;
   }
 
@@ -686,6 +829,29 @@
     if (f.id === "gh-pat-form" || f.id === "gh-branch-create-form" || f.id === "gh-bind-form") return;
     e.preventDefault();
     try {
+      if (f.id === "upd-repo-form") {
+        if (autoUpdateBusy) return;
+        const repoVal = String(f.update_repo?.value || $("#upd-repo-input")?.value || "").trim();
+        autoUpdateBusy = true;
+        autoUpdateMsg = "正在保存仓库设置…";
+        autoUpdateMsgKind = "muted";
+        renderAutoUpdateCard({ keepInput: true });
+        try {
+          await api("/api/super/settings", { body: { settings: { update_repo: repoVal } } });
+          autoUpdateMsg = repoVal ? `已切换发布仓库为 ${repoVal}` : "已恢复默认发布仓库 Tdcle/collie";
+          autoUpdateMsgKind = "ok-txt";
+          await loadAutoUpdateStatus();
+          toast(autoUpdateMsg);
+        } catch (err) {
+          autoUpdateMsg = err?.message || "保存仓库失败";
+          autoUpdateMsgKind = "err-txt";
+          toast(autoUpdateMsg, "attn");
+        } finally {
+          autoUpdateBusy = false;
+          renderAutoUpdateCard();
+        }
+        return;
+      }
       if (f.id === "timer-form") {
         const r = buildTimerSpec(readScheduleFromContainer(f), { requireFuture: true });
         if (r.err) { toast(r.err, "attn"); return; }
@@ -1153,6 +1319,103 @@
       syncWorkflowControls(f);
       f._userEdited = true;
       syncSettingsDirty(f);
+      return;
+    }
+
+    const updPolicyBtn = e.target.closest("[data-upd-policy]");
+    if (updPolicyBtn) {
+      if (autoUpdateBusy) return;
+      const nextPolicy = updPolicyBtn.dataset.updPolicy;
+      if (!["off", "notify", "auto_idle"].includes(nextPolicy)) return;
+      autoUpdateBusy = true;
+      autoUpdateMsg = "正在保存更新策略…";
+      autoUpdateMsgKind = "muted";
+      renderAutoUpdateCard({ keepInput: true });
+      try {
+        await api("/api/super/settings", { body: { settings: { update_policy: nextPolicy } } });
+        const label = UPD_POLICY_ITEMS.find((p) => p.key === nextPolicy)?.label || nextPolicy;
+        autoUpdateMsg = `已切换为「${label}」`;
+        autoUpdateMsgKind = "ok-txt";
+        await loadAutoUpdateStatus();
+        toast(autoUpdateMsg);
+      } catch (err) {
+        autoUpdateMsg = err?.message || "保存更新策略失败";
+        autoUpdateMsgKind = "err-txt";
+        toast(autoUpdateMsg, "attn");
+      } finally {
+        autoUpdateBusy = false;
+        renderAutoUpdateCard({ keepInput: true });
+      }
+      return;
+    }
+
+    const updActBtn = e.target.closest("[data-upd-act]");
+    if (updActBtn && updActBtn.dataset.updAct !== "save-repo") {
+      if (autoUpdateBusy) return;
+      const act = updActBtn.dataset.updAct;
+      if (act === "check") {
+        autoUpdateBusy = true;
+        autoUpdateMsg = "正在检查 GitHub Release…";
+        autoUpdateMsgKind = "muted";
+        renderAutoUpdateCard({ keepInput: true });
+        try {
+          const res = await api("/api/update/check", { body: {} });
+          if (res?.status) {
+            autoUpdateState = res.status;
+            if (typeof applyUpdateIndicators === "function") applyUpdateIndicators(res.status);
+          }
+          if (res?.android?.synced) {
+            autoUpdateMsg = `检测完成，Android OTA 已同步 ${res.android.tag}`;
+            autoUpdateMsgKind = "ok-txt";
+          } else if (res?.status?.has_update) {
+            autoUpdateMsg = `发现新版本 ${res.status.latest}`;
+            autoUpdateMsgKind = "attn-txt";
+          } else if (res?.status?.not_found) {
+            autoUpdateMsg = "仓库暂无已发布的 Release";
+            autoUpdateMsgKind = "muted";
+          } else {
+            autoUpdateMsg = "检查完成，已是最新版本";
+            autoUpdateMsgKind = "ok-txt";
+          }
+          toast(autoUpdateMsg);
+        } catch (err) {
+          autoUpdateMsg = err?.message || "检查更新失败";
+          autoUpdateMsgKind = "err-txt";
+          toast(autoUpdateMsg, "attn");
+        } finally {
+          autoUpdateBusy = false;
+          renderAutoUpdateCard({ keepInput: true });
+        }
+      } else if (act === "apply") {
+        const target = autoUpdateState?.latest || "";
+        if (!target) { toast("请先检查更新", "attn"); return; }
+        let allowPrivate = false;
+        if (autoUpdateState?.is_private) {
+          if (!confirm(`当前 Hub 为私有开发版（${autoUpdateState.version}）。\n确定要显式切换到正式 Release ${target}（并联动升级空闲且版本落后的节点）吗？`)) return;
+          allowPrivate = true;
+        } else if (!confirm(`将 Hub 与符合条件的空闲节点联动升级到 ${target}？\n正在执行任务的节点会自动延后，绝不中断运行中助手。`)) {
+          return;
+        }
+        autoUpdateBusy = true;
+        autoUpdateMsg = "正在下载校验 SHA-256 并同步节点…";
+        autoUpdateMsgKind = "muted";
+        renderAutoUpdateCard({ keepInput: true });
+        try {
+          const res = await api("/api/update/apply", { body: { sync_nodes: true, allow_private: allowPrivate } });
+          const summary = summarizeApplyResult(res);
+          autoUpdateMsg = summary;
+          autoUpdateMsgKind = "ok-txt";
+          toast(summary);
+          setTimeout(() => { loadAutoUpdateStatus(); checkUpdates(); }, 10000);
+        } catch (err) {
+          autoUpdateMsg = err?.message || "升级失败";
+          autoUpdateMsgKind = "err-txt";
+          toast(autoUpdateMsg, "attn");
+        } finally {
+          autoUpdateBusy = false;
+          renderAutoUpdateCard({ keepInput: true });
+        }
+      }
       return;
     }
 

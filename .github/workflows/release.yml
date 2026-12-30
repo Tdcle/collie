@@ -3,30 +3,158 @@ name: Release
 on:
   push:
     tags:
-      - "v*.*.*"
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.3.0)"
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 jobs:
-  release:
+  verify:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
-      - name: Test and build tagged release
-        run: sh scripts/release.sh "$GITHUB_REF_NAME" --dry
-      - name: Publish or upload GitHub Release assets
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Resolve and validate release version
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            VERSION="$INPUT_TAG"
+          else
+            VERSION="$REF_NAME"
+          fi
+          case "$VERSION" in
+            *[!v0-9A-Za-z.-]*) echo "ERROR: invalid tag characters: $VERSION" >&2; exit 1 ;;
+          esac
+          printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' || {
+            echo "ERROR: version must match vX.Y.Z or vX.Y.Z-prerelease, got: $VERSION" >&2
+            exit 1
+          }
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: $VERSION"
+      - name: Run Go test suite
+        run: go test ./... -count=1
+      - name: Verify frontend syntax and smoke tests
+        run: |
+          for f in web/js/*.js; do node --check "$f"; done
+          node scripts/check-web.mjs
+
+  build-core:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Cross-compile core binaries
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          rm -rf dist && mkdir -p dist
+          for target in linux/amd64 linux/arm64 darwin/arm64 darwin/amd64 windows/amd64 windows/arm64; do
+            os=${target%/*}
+            arch=${target#*/}
+            ext=""
+            [ "$os" = windows ] && ext=".exe"
+            out="dist/collie-${os}-${arch}${ext}"
+            echo "building ${out} (${VERSION})"
+            GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 \
+              go build -buildvcs=true -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o "$out" .
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-binaries
+          path: dist/collie-*
+          if-no-files-found: error
+
+  build-desktop:
+    needs: verify
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: desktop/go.mod
+          cache: true
+          cache-dependency-path: desktop/go.sum
+      - name: Build Windows desktop shell
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Push-Location desktop
+          try {
+            $env:CGO_ENABLED = '0'
+            $env:GOOS = 'windows'
+            $env:GOARCH = 'amd64'
+            go build -trimpath -ldflags "-s -w -H=windowsgui" -o ../dist/collie-desk-windows-amd64.exe .
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-binary
+          path: dist/collie-desk-windows-amd64.exe
+          if-no-files-found: ignore
+
+  publish:
+    needs: [verify, build-core, build-desktop]
+    if: always() && needs.verify.result == 'success' && needs.build-core.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: core-binaries
+          path: dist
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: desktop-binary
+          path: dist
+      - name: Generate SHA256SUMS.txt
+        run: |
+          (cd dist && sha256sum collie-* | LC_ALL=C sort -k2 > SHA256SUMS.txt)
+          cp dist/SHA256SUMS.txt dist/checksums.txt
+          cat dist/SHA256SUMS.txt
+      - name: Publish or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" dist/collie-* dist/checksums.txt --clobber
-          else
-            gh release create "${GITHUB_REF_NAME}" dist/collie-* dist/checksums.txt \
-              --title "Collie ${GITHUB_REF_NAME}" \
+          if gh release view "${VERSION}" >/dev/null 2>&1; then
+            gh release upload "${VERSION}" dist/collie-* dist/SHA256SUMS.txt dist/checksums.txt --clobber
+          elif git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null 2>&1; then
+            gh release create "${VERSION}" dist/collie-* dist/SHA256SUMS.txt dist/checksums.txt \
+              --title "Collie ${VERSION}" \
               --verify-tag --generate-notes
+          else
+            gh release create "${VERSION}" dist/collie-* dist/SHA256SUMS.txt dist/checksums.txt \
+              --target "${GITHUB_SHA}" \
+              --title "Collie ${VERSION}" \
+              --generate-notes
           fi

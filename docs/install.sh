@@ -96,8 +96,8 @@ install_binary() {
       step "从 Hub 镜像下载 $asset"
       if fetch "$mirror_base/$asset" "$tmp/$asset" 2>/dev/null; then
         downloaded=1
-        if fetch "$mirror_base/checksums.txt" "$tmp/checksums.txt" 2>/dev/null; then
-          want=$(grep " $asset\$" "$tmp/checksums.txt" | cut -d' ' -f1)
+        if fetch "$mirror_base/SHA256SUMS.txt" "$tmp/SHA256SUMS.txt" 2>/dev/null || fetch "$mirror_base/checksums.txt" "$tmp/SHA256SUMS.txt" 2>/dev/null; then
+          want=$(grep " [*\.]*/*$asset\$" "$tmp/SHA256SUMS.txt" | awk '{print $1}' | tail -n 1)
           [ -n "$want" ] && [ "$want" = "$(sha256 "$tmp/$asset")" ] || die "校验和对不上，没有安装"
         fi
       fi
@@ -105,8 +105,8 @@ install_binary() {
     if [ "$downloaded" = 0 ]; then
       step "下载 ${asset}（${VERSION}）"
       if fetch "$base/$asset" "$tmp/$asset"; then
-        if fetch "$base/checksums.txt" "$tmp/checksums.txt" 2>/dev/null; then
-          want=$(grep " $asset\$" "$tmp/checksums.txt" | cut -d' ' -f1)
+        if fetch "$base/SHA256SUMS.txt" "$tmp/SHA256SUMS.txt" 2>/dev/null || fetch "$base/checksums.txt" "$tmp/SHA256SUMS.txt" 2>/dev/null; then
+          want=$(grep " [*\.]*/*$asset\$" "$tmp/SHA256SUMS.txt" | awk '{print $1}' | tail -n 1)
           [ -n "$want" ] && [ "$want" = "$(sha256 "$tmp/$asset")" ] || die "校验和对不上，没有安装"
         fi
       elif command -v git >/dev/null 2>&1 && command -v go >/dev/null 2>&1; then

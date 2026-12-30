@@ -166,6 +166,26 @@ func (m *EngineManager) hasActiveKeepAwakeSessionLocked() bool {
 	return false
 }
 
+// ActiveWorkCount returns the number of active engine handles that are starting,
+// running a turn, or waiting for user input. Nil-safe.
+func (m *EngineManager) ActiveWorkCount() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	count := 0
+	for _, h := range m.active {
+		if h == nil {
+			continue
+		}
+		if h.sessionState == "starting" || h.sessionState == "running" || h.sessionState == "waiting_input" {
+			count++
+		}
+	}
+	return count
+}
+
 func (m *EngineManager) syncKeepAwakeLocked() {
 	if m.keepAwake == nil {
 		return

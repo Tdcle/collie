@@ -26,6 +26,10 @@ fi
 
 echo "running tests..."
 go test ./... -count=1
+if command -v node >/dev/null 2>&1; then
+  for f in web/js/*.js; do node --check "$f"; done
+  node scripts/check-web.mjs
+fi
 
 if [ "$dry" = false ]; then
   git tag -a "$version" "$revision" -m "Collie $version"
@@ -40,7 +44,8 @@ for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64 wi
   [ "$os" = windows ] && ext=.exe
   out=dist/collie-$os-$arch$ext
   echo "building $out"
-  GOOS=$os GOARCH=$arch CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$version" -o "$out" .
+  GOOS=$os GOARCH=$arch CGO_ENABLED=0 go build -buildvcs=true -trimpath -ldflags "-s -w -X main.version=$version" -o "$out" .
 done
-(cd dist && shasum -a 256 collie-* > checksums.txt)
-cat dist/checksums.txt
+(cd dist && { if command -v sha256sum >/dev/null 2>&1; then sha256sum collie-*; else shasum -a 256 collie-*; fi; } | LC_ALL=C sort -k2 > SHA256SUMS.txt)
+cp dist/SHA256SUMS.txt dist/checksums.txt
+cat dist/SHA256SUMS.txt

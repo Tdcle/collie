@@ -1,11 +1,13 @@
 package collie
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -324,4 +326,138 @@ func (s *Server) androidPublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, meta)
+}
+
+func androidVersionCodeFromTag(tag string) int {
+	p := parseVersion(tag)
+	if p == nil {
+		return 0
+	}
+	code := p[0]*1_000_000 + p[1]*1_000 + p[2]
+	if code <= 0 {
+		return 0
+	}
+	return code
+}
+
+func clipUTF8(s string, maxBytes int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return strings.TrimSpace(s[:cut])
+}
+
+// syncAndroidFromRelease downloads collie-android.apk from a GitHub Release,
+// verifies its ZIP magic and SHA-256 against SHA256SUMS.txt, and atomically
+// stages it into <hubDir>/client-updates/android/ using latest.json as commit point.
+func (s *Server) syncAndroidFromRelease(ctx context.Context, client *http.Client, tag, notes, apkURL, expectedSHA string, allowInsecure bool) (androidRelease, bool, error) {
+	expectedSHA = strings.ToLower(strings.TrimSpace(expectedSHA))
+	if !isValidSHA256Hex(expectedSHA) {
+		return androidRelease{}, false, fmt.Errorf("missing or invalid SHA-256 for %s", androidAPK)
+	}
+	if err := validateDownloadURL(apkURL, allowInsecure); err != nil {
+		return androidRelease{}, false, err
+	}
+	if client == nil {
+		return androidRelease{}, false, errors.New("missing HTTP client for Android OTA sync")
+	}
+
+	var cur androidRelease
+	s.androidMu.Lock()
+	if curDir, err := s.androidRoot(false); err == nil {
+		if m, merr := androidCurrent(curDir); merr == nil {
+			cur = m
+		}
+		curDir.Close()
+	}
+	s.androidMu.Unlock()
+
+	if cur.Available && strings.EqualFold(cur.SHA256, expectedSHA) {
+		return cur, false, nil
+	}
+	if cur.Available && cur.VersionName != "" && parseVersion(tag) != nil {
+		curTag := "v" + strings.TrimPrefix(cur.VersionName, "v")
+		if outdated(tag, curTag) {
+			return cur, false, nil
+		}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apkURL, nil)
+	if err != nil {
+		return androidRelease{}, false, err
+	}
+	req.Header.Set("User-Agent", "Collie-Hub/"+version)
+	resp, err := client.Do(req)
+	if err != nil {
+		return androidRelease{}, false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return androidRelease{}, false, fmt.Errorf("下载 %s：%s", androidAPK, resp.Status)
+	}
+
+	dir, err := s.androidRoot(true)
+	if err != nil {
+		return androidRelease{}, false, err
+	}
+	defer dir.Close()
+	tmp := "." + rand.Text() + ".tmp"
+	out, err := dir.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return androidRelease{}, false, err
+	}
+	defer dir.Remove(tmp)
+
+	var magic [4]byte
+	if _, err := io.ReadFull(resp.Body, magic[:]); err != nil {
+		out.Close()
+		return androidRelease{}, false, fmt.Errorf("读取 %s 失败：%w", androidAPK, err)
+	}
+	if string(magic[:]) != "PK\x03\x04" {
+		out.Close()
+		return androidRelease{}, false, fmt.Errorf("%s 不是有效的 APK/ZIP 文件", androidAPK)
+	}
+	h := sha256.New()
+	src := io.MultiReader(strings.NewReader(string(magic[:])), resp.Body)
+	size, err := io.Copy(io.MultiWriter(out, h), io.LimitReader(src, androidMaxSize+1))
+	closeErr := out.Close()
+	if err != nil {
+		return androidRelease{}, false, err
+	}
+	if closeErr != nil {
+		return androidRelease{}, false, closeErr
+	}
+	if size > androidMaxSize {
+		return androidRelease{}, false, fmt.Errorf("%s exceeds 64 MiB", androidAPK)
+	}
+	gotSHA := hex.EncodeToString(h.Sum(nil))
+	if gotSHA != expectedSHA {
+		return androidRelease{}, false, fmt.Errorf("%s SHA-256 校验失败（期望 %s，实际 %s）", androidAPK, expectedSHA, gotSHA)
+	}
+
+	versionCode := androidVersionCodeFromTag(tag)
+	if versionCode <= 0 {
+		versionCode = 1
+	}
+	if cur.Available && versionCode <= cur.VersionCode {
+		versionCode = cur.VersionCode + 1
+	}
+	meta := androidRelease{
+		Available:   true,
+		VersionCode: versionCode,
+		VersionName: strings.TrimPrefix(tag, "v"),
+		SHA256:      expectedSHA,
+		Size:        size,
+		Notes:       clipUTF8(notes, 4096),
+		DownloadURL: androidURL,
+	}
+	if err := s.commitAndroid(dir, tmp, &meta); err != nil {
+		return androidRelease{}, false, err
+	}
+	return meta, true, nil
 }

@@ -11478,6 +11478,189 @@ function runAgentIconsPlan1Tests() {
     "00-tokens-layout.css must include solid-dot defensive rule for circle[fill=\"currentColor\"][stroke=\"none\"]");
 }
 
+async function runAutoUpdateSettingsTests() {
+  const versionCalls = [];
+  const checkCalls = [];
+  const settingsPosts = [];
+  let versionResp = {
+    version: "v0.2.9",
+    latest: "v0.3.0",
+    outdated: ["Hub"],
+    policy: "notify",
+    repo: "Tdcle/collie",
+    custom_repo: "",
+    has_update: true,
+    is_private: false,
+    checked_at: "2026-12-30T05:00:00Z",
+    release_url: "https://github.com/Tdcle/collie/releases/tag/v0.3.0",
+  };
+  const els = new Map();
+  const elListeners = new Map();
+  const makeEl = (id = "") => {
+    const el = {
+      id, hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false, disabled: false,
+      dataset: {}, style: { setProperty() {} },
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 0, clientHeight: 600, offsetWidth: 260,
+      selectedOptions: [],
+      addEventListener(ev, fn) {
+        const k = `${id}:${ev}`;
+        if (!elListeners.has(k)) elListeners.set(k, []);
+        elListeners.get(k).push(fn);
+      },
+      removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+      setAttribute() {}, removeAttribute() {}, focus() {}, select() {}, click() {}, scrollTo() {},
+      getBoundingClientRect() { return { left: 0, top: 0, right: 900, bottom: 40, width: 80, height: 32 }; },
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      closest: () => null,
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+    };
+    el.parentElement = el;
+    el.parentNode = el;
+    return el;
+  };
+  const getEl = (s) => {
+    if (!els.has(s)) els.set(s, makeEl(s));
+    return els.get(s);
+  };
+  const settingsFormEl = getEl("#settings-form");
+  for (const name of ["router_kind", "router_model", "router_effort", "worker_kind", "worker_model", "worker_effort", "router_args", "worker_cwd", "rotate_pct", "dream_at", "notify_lark", "notify_level", "notify_webhook"]) {
+    settingsFormEl[name] = makeEl(name);
+  }
+  settingsFormEl.router_kind.value = "codex";
+  settingsFormEl.worker_kind.value = "codex";
+  const ctx = {
+    console,
+    setTimeout: (fn) => { Promise.resolve().then(fn); return 1; },
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    cancelAnimationFrame() {},
+    confirm: () => true,
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
+    innerWidth: 1280, innerHeight: 800, isSecureContext: true,
+    navigator: { platform: "Win32", clipboard: { writeText: async () => {} } },
+    localStorage: { getItem: (k) => (k === "collie.settingsTab" ? JSON.stringify("collie") : null), setItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    location: {
+      href: "https://101.200.80.58/#/settings",
+      origin: "https://101.200.80.58",
+      pathname: "/",
+      search: "",
+      hash: "#/settings",
+      hostname: "101.200.80.58",
+      protocol: "https:",
+      replace(h) { this.hash = h; },
+      reload() {},
+    },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    MutationObserver: class { observe() {} },
+    EventSource: class {
+      static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
+      constructor() { this.readyState = 1; }
+      addEventListener() {}
+      close() { this.readyState = 2; }
+    },
+    Event: class { constructor(t) { this.type = t; } },
+    dispatchEvent() {},
+    addEventListener() {},
+    document: {
+      hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null,
+      hasFocus: () => true,
+      getElementById: (id) => getEl("#" + id),
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      createElement: (t) => makeEl(t),
+      addEventListener() {},
+    },
+    fetch: async (u, init = {}) => {
+      const url = String(u);
+      const ok = (body) => ({ ok: true, status: 200, headers: { get: () => "" }, json: async () => body });
+      if (url.includes("/api/version")) {
+        versionCalls.push(url);
+        return ok(versionResp);
+      }
+      if (url.includes("/api/update/check")) {
+        checkCalls.push(url);
+        versionResp = { ...versionResp, checked_at: "2026-12-30T06:00:00Z" };
+        return ok({ ok: true, status: versionResp });
+      }
+      if (url.includes("/api/super/settings")) {
+        if ((init.method || "GET").toUpperCase() === "POST") {
+          const parsed = JSON.parse(init.body || "{}");
+          settingsPosts.push(parsed);
+          if (parsed.settings?.update_policy) versionResp = { ...versionResp, policy: parsed.settings.update_policy };
+          if (Object.prototype.hasOwnProperty.call(parsed.settings || {}, "update_repo")) {
+            versionResp = { ...versionResp, custom_repo: parsed.settings.update_repo, repo: parsed.settings.update_repo || "Tdcle/collie" };
+          }
+          return ok({ settings: { update_policy: versionResp.policy, update_repo: versionResp.custom_repo } });
+        }
+        return ok({
+          settings: {
+            router_kind: "codex", worker_kind: "codex", worker_cwd: "~", notify_level: "normal",
+            roles: [], workflow: { mode: "fast", steps: { plan_first: "fast", split_roles: "fast", full_test: "fast", release_smoke: "fast", chrome_qa: "fast" } },
+            update_policy: versionResp.policy, update_repo: versionResp.custom_repo,
+          },
+          policies: [], router_dir: "~/.collie/router",
+        });
+      }
+      if (url.includes("/api/github/status")) return ok({ configured: false, ok: false });
+      if (url.includes("/api/super/lark")) return ok({ ready: false, problem: "not logged in" });
+      if (url.includes("/api/super")) return ok({ router: { alive: true, status: "idle", kind: "codex" }, entries: [], workers: [], pending: [] });
+      return ok({ ok: true, machines: [{ id: "", name: "Hub", os: "linux/amd64", local: true, online: true, agents: ["codex"] }], agents: [], shells: [], projects: [], sessions: [], hubs: [], session_meta: {} });
+    },
+  };
+  ctx.window = ctx; ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+  vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+  vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+  vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+  vm.runInContext(withFixture(appJS, "applyUpdateIndicators"), ctx, { filename: "web/app.js" });
+  await new Promise((r) => setTimeout(r, 60));
+
+  const panelHTML = getEl("#panel-body").innerHTML;
+  assert(panelHTML.includes('id="auto-update-sec"') && panelHTML.includes("关闭") && panelHTML.includes("仅提示一键升级") && panelHTML.includes("空闲自动升级") && panelHTML.includes("检查更新") && panelHTML.includes("立即更新（含节点联动）"),
+    "Settings page must render #auto-update-sec with 3-tier policy buttons and action buttons");
+  const secHTML = getEl("#auto-update-sec").innerHTML;
+  assert(secHTML.includes("v0.2.9") && secHTML.includes("v0.3.0") && secHTML.includes("Tdcle/collie"),
+    "Auto-update card must display current version, latest release, and default repo Tdcle/collie");
+  assert.equal(getEl("#top-update-pill").hidden, false, "Top update pill must show when policy=notify and has_update=true");
+  assert(getEl("#top-update-ver").textContent.includes("v0.3.0"), "Top update pill must display latest release tag");
+
+  // Click policy button -> auto_idle
+  for (const fn of (elListeners.get("#panel-body:click") || [])) {
+    await fn({ target: { closest: (s) => s === "[data-upd-policy]" ? { dataset: { updPolicy: "auto_idle" } } : null } });
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert(settingsPosts.some((p) => p?.settings?.update_policy === "auto_idle"),
+    `Clicking 空闲自动升级 must POST update_policy=auto_idle, got ${JSON.stringify(settingsPosts)}`);
+
+  // Submit custom repo form -> Fork/collie
+  for (const fn of (elListeners.get("#panel-body:submit") || [])) {
+    await fn({ preventDefault() {}, target: { id: "upd-repo-form", update_repo: { value: "Fork/collie" } } });
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert(settingsPosts.some((p) => p?.settings?.update_repo === "Fork/collie"),
+    `Saving custom repo must POST update_repo=Fork/collie, got ${JSON.stringify(settingsPosts)}`);
+
+  // Click manual check button -> /api/update/check
+  for (const fn of (elListeners.get("#panel-body:click") || [])) {
+    await fn({ target: { closest: (s) => s === "[data-upd-act]" ? { dataset: { updAct: "check" } } : null } });
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(checkCalls.length, 1, "Clicking 检查更新 must call /api/update/check");
+
+  // policy=off hides top update pill
+  ctx.fixture.applyUpdateIndicators({ policy: "off", has_update: true, latest: "v0.3.0", outdated: ["Hub"] });
+  assert.equal(getEl("#top-update-pill").hidden, true, "Top update pill must stay hidden when policy=off");
+  assert.equal(getEl("#update-note").hidden, true, "Sidebar update note must stay hidden when policy=off");
+}
+
 await runGithubPatAndProjectRepoTests();
 await runDualStateStreamingAndRecoveryTests();
 await runComposerProjectCapsuleTests();
@@ -11487,5 +11670,6 @@ await runComposerModelsSWRAndLockTests();
 await runAutoReloadUpdateTests();
 await runNotebookSWRAndContextMenuTests();
 runAgentIconsPlan1Tests();
+await runAutoUpdateSettingsTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery + composer-project-capsule + workflow-mode-octocat + md-inline-code-link-fix-alpine-slate-radius-polish + composer-models-swr-lock + idle-safe-auto-reload + composer-dual-layer-tray-borderless + notebook-swr-prewarm-context-menu + agent-icons-plan1).");
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery + composer-project-capsule + workflow-mode-octocat + md-inline-code-link-fix-alpine-slate-radius-polish + composer-models-swr-lock + idle-safe-auto-reload + composer-dual-layer-tray-borderless + notebook-swr-prewarm-context-menu + agent-icons-plan1 + auto-update-scheme-a).");

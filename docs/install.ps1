@@ -187,18 +187,27 @@ function Install-Binary([string]$MirrorUrl = "") {
         }
       }
       if ($downloaded) {
-        $sumFile = Join-Path $tmp "checksums.txt"
-        try {
-          Invoke-WebRequest -UseBasicParsing -Uri "$usedBase/checksums.txt" -OutFile $sumFile
-        } catch {
-          Die "下载校验文件失败（$usedBase/checksums.txt），已取消安装：$_"
+        $sumFile = Join-Path $tmp "SHA256SUMS.txt"
+        $sumOk = $false
+        foreach ($sumName in @("SHA256SUMS.txt", "checksums.txt")) {
+          try {
+            Invoke-WebRequest -UseBasicParsing -Uri "$usedBase/$sumName" -OutFile $sumFile
+            $sumOk = $true
+            break
+          } catch {}
+        }
+        if (-not $sumOk) {
+          Die "下载校验文件失败（$usedBase/SHA256SUMS.txt），已取消安装"
         }
         $want = ""
         foreach ($line in Get-Content $sumFile) {
           $f = $line.Trim() -split "\s+"
-          if ($f.Count -ge 2 -and $f[1] -eq $asset) { $want = $f[0].ToLower(); break }
+          if ($f.Count -ge 2) {
+            $name = $f[1] -replace '^\*?(?:\./)?', ''
+            if ($name -eq $asset) { $want = $f[0].ToLower(); break }
+          }
         }
-        if (-not $want) { Die "checksums.txt 里没有 $asset" }
+        if (-not $want) { Die "SHA256SUMS.txt 里没有 $asset" }
         $got = (Get-FileHash -Algorithm SHA256 $tmpExe).Hash.ToLower()
         if ($got -ne $want) { Die "SHA-256 校验对不上，已取消安装" }
       }

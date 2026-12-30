@@ -1895,13 +1895,23 @@ func (s *Server) hookKey() string {
 // can likewise omit roles. Responses always include roles explicitly.
 type settingsPayload struct {
 	*Settings
-	Roles    []RoleProfile   `json:"roles"`
-	Workflow *WorkflowConfig `json:"workflow,omitempty"`
+	Roles        []RoleProfile   `json:"roles"`
+	Workflow     *WorkflowConfig `json:"workflow,omitempty"`
+	UpdatePolicy *string         `json:"update_policy,omitempty"`
+	UpdateRepo   *string         `json:"update_repo,omitempty"`
 }
 
 func (st Settings) payload() settingsPayload {
 	wf := normalizeWorkflow(st.Workflow)
-	return settingsPayload{Settings: &st, Roles: st.Roles, Workflow: &wf}
+	pol := normalizeUpdatePolicy(st.UpdatePolicy)
+	repo := st.UpdateRepo
+	return settingsPayload{
+		Settings:     &st,
+		Roles:        st.Roles,
+		Workflow:     &wf,
+		UpdatePolicy: &pol,
+		UpdateRepo:   &repo,
+	}
 }
 
 func (s *Server) superSettings(w http.ResponseWriter, r *http.Request) {
@@ -2114,6 +2124,28 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	var (
+		hasUpdatePolicy bool
+		parsedPolicy    string
+		hasUpdateRepo   bool
+		parsedRepo      string
+	)
+	if body.Settings.UpdatePolicy != nil {
+		p, ok := parseUpdatePolicy(*body.Settings.UpdatePolicy)
+		if !ok {
+			writeJSON(w, 400, map[string]string{"error": "invalid update_policy (expected off, notify, or auto_idle)"})
+			return
+		}
+		hasUpdatePolicy, parsedPolicy = true, p
+	}
+	if body.Settings.UpdateRepo != nil {
+		nr, err := normalizeUpdateRepo(*body.Settings.UpdateRepo)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		hasUpdateRepo, parsedRepo = true, nr
+	}
 	base := body.Settings.Settings
 	if base != nil {
 		for _, kind := range []string{base.RouterKind, base.WorkerKind} {
@@ -2130,10 +2162,13 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	draft := &State{Settings: old, Policies: sp.st.Policies}
 	sp.mu.Unlock()
 	routerChanged := false
+	updateCfgChanged := false
 	if base != nil {
 		ns := *base
 		ns.Roles = old.Roles
 		ns.Workflow = normalizeWorkflow(old.Workflow)
+		ns.UpdatePolicy = normalizeUpdatePolicy(old.UpdatePolicy)
+		ns.UpdateRepo = old.UpdateRepo
 		if _, ok := kinds[ns.RouterKind]; !ok {
 			ns.RouterKind = old.RouterKind
 		}
@@ -2189,6 +2224,20 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	} else {
 		draft.Settings.Workflow = normalizeWorkflow(draft.Settings.Workflow)
 	}
+	if hasUpdatePolicy {
+		if draft.Settings.UpdatePolicy != parsedPolicy {
+			updateCfgChanged = true
+		}
+		draft.Settings.UpdatePolicy = parsedPolicy
+	} else {
+		draft.Settings.UpdatePolicy = normalizeUpdatePolicy(draft.Settings.UpdatePolicy)
+	}
+	if hasUpdateRepo {
+		if draft.Settings.UpdateRepo != parsedRepo {
+			updateCfgChanged = true
+		}
+		draft.Settings.UpdateRepo = parsedRepo
+	}
 	if body.Policies != nil {
 		valid := []Policy{}
 		for _, p := range body.Policies {
@@ -2215,6 +2264,9 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	policiesOut := sp.st.Policies
 	sp.mu.Unlock()
 	sp.flushMu.Unlock()
+	if updateCfgChanged {
+		s.updateMgr().NotifyConfigChanged()
+	}
 	doRestart := body.Restart && routerChanged
 	if base != nil {
 		go func(restart bool) { // ROUTER.md quotes some settings (where workers go)

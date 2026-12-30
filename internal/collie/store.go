@@ -374,6 +374,64 @@ func workflowTriggerHeader(in WorkflowConfig) string {
 	}
 }
 
+const (
+	UpdatePolicyOff      = "off"
+	UpdatePolicyNotify   = "notify"
+	UpdatePolicyAutoIdle = "auto_idle"
+)
+
+func parseUpdatePolicy(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", UpdatePolicyNotify:
+		return UpdatePolicyNotify, true
+	case UpdatePolicyOff:
+		return UpdatePolicyOff, true
+	case UpdatePolicyAutoIdle:
+		return UpdatePolicyAutoIdle, true
+	default:
+		return "", false
+	}
+}
+
+func normalizeUpdatePolicy(raw string) string {
+	if p, ok := parseUpdatePolicy(raw); ok {
+		return p
+	}
+	return UpdatePolicyNotify
+}
+
+func isRepoSlugPart(s string) bool {
+	if s == "" || len(s) > 100 || s == "." || s == ".." {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeUpdateRepo(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	for _, prefix := range []string{"https://github.com/", "http://github.com/"} {
+		if len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix) {
+			s = s[len(prefix):]
+			break
+		}
+	}
+	s = strings.TrimSuffix(strings.TrimRight(s, "/"), ".git")
+	parts := strings.Split(s, "/")
+	if len(parts) != 2 || !isRepoSlugPart(parts[0]) || !isRepoSlugPart(parts[1]) {
+		return "", fmt.Errorf("invalid update repository %q (expected owner/repo)", raw)
+	}
+	return parts[0] + "/" + parts[1], nil
+}
+
 type Settings struct {
 	Roles         []RoleProfile  `json:"roles,omitempty"`
 	Workflow      WorkflowConfig `json:"workflow"`
@@ -402,6 +460,9 @@ type Settings struct {
 	// Idle managed worker hibernation GC thresholds (0 = defaults: 120 min, 6 live/machine; <0 = off).
 	WorkerIdleGCMinutes     int `json:"worker_idle_gc_minutes,omitempty"`
 	WorkerMaxLivePerMachine int `json:"worker_max_live_per_machine,omitempty"`
+	// Self-update policy and optional custom GitHub repo ("owner/repo").
+	UpdatePolicy string `json:"update_policy,omitempty"` // off | notify (default) | auto_idle
+	UpdateRepo   string `json:"update_repo,omitempty"`   // "" -> env COLLIE_REPO or Tdcle/collie
 }
 
 type workerStart struct {
@@ -437,10 +498,13 @@ func defaultState(home string) *State {
 			{Source: "webhook:*", Action: "candidate"},
 		},
 		Settings: Settings{
-			Roles: []RoleProfile{},
-			Workflow: defaultWorkflowConfig(),
-			RouterKind: "codex", WorkerKind: "codex", WorkerCwd: home,
-			NotifyLevel: "normal",
+			Roles:        []RoleProfile{},
+			Workflow:     defaultWorkflowConfig(),
+			RouterKind:   "codex",
+			WorkerKind:   "codex",
+			WorkerCwd:    home,
+			NotifyLevel:  "normal",
+			UpdatePolicy: UpdatePolicyNotify,
 		},
 	}
 }
