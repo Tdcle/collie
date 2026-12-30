@@ -690,48 +690,352 @@ func quotaSummaryBucket(a AgentQuota, model string) *QuotaBucket {
 	return nil
 }
 
+const quotaLowHintThreshold = 30.0
+
+// readCachedMachineQuota reads cached quota telemetry purely from memory
+// without triggering any network, subprocess, or background refresh probes.
+func (s *Server) readCachedMachineQuota(machineID string) (MachineQuota, bool) {
+	if s == nil {
+		return MachineQuota{}, false
+	}
+	key := firstNonEmpty(machineID, "hub")
+	if s.dispatchQuota != nil {
+		return s.dispatchQuota(key)
+	}
+	hubQuotaState.Lock()
+	mq, ok := hubQuotaState.lastMap[key]
+	hubQuotaState.Unlock()
+	return mq, ok
+}
+
+func formatQuotaPct(pct float64) string {
+	return strconv.FormatFloat(clampPct(pct), 'f', -1, 64) + "%"
+}
+
+func parseQuotaResetTime(resetsAt string) (time.Time, bool) {
+	s := strings.TrimSpace(resetsAt)
+	if s == "" {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil || t.Unix() <= 0 {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+func formatQuotaResetTime(resetsAt string, windowMins int, loc *time.Location) string {
+	t, ok := parseQuotaResetTime(resetsAt)
+	if !ok {
+		return ""
+	}
+	if loc == nil {
+		loc = time.Local
+	}
+	local := t.In(loc)
+	if windowMins > 1440 {
+		return local.Format("01-02 15:04")
+	}
+	return local.Format("15:04")
+}
+
+func formatQuotaOutTag(resetsAt string, windowMins int, loc *time.Location) string {
+	if ts := formatQuotaResetTime(resetsAt, windowMins, loc); ts != "" {
+		return "[OUT " + ts + "]"
+	}
+	return "[OUT]"
+}
+
+func formatQuotaBucketToken(b QuotaBucket, prefix string, loc *time.Location) string {
+	pct := clampPct(b.RemainingPct)
+	if pct <= 0 {
+		return prefix + "0%" + formatQuotaOutTag(b.ResetsAt, b.WindowMins, loc)
+	}
+	pctStr := formatQuotaPct(pct)
+	if pct < quotaLowHintThreshold {
+		if ts := formatQuotaResetTime(b.ResetsAt, b.WindowMins, loc); ts != "" {
+			return prefix + pctStr + "(reset " + ts + ")"
+		}
+	}
+	return prefix + pctStr
+}
+
+func isQuotaSnapshotExpired(mq MachineQuota, a AgentQuota, now time.Time) bool {
+	at := a.UpdatedAt
+	if at.IsZero() {
+		at = mq.UpdatedAt
+	}
+	return !at.IsZero() && (now.Sub(at) > quotaStaleMaxAge || at.Sub(now) > time.Minute)
+}
+
+func pickCodexMainBucket(a AgentQuota, model string) *QuotaBucket {
+	if model != "" {
+		if b := quotaSummaryBucket(a, model); b != nil {
+			return b
+		}
+	}
+	var cands []int
+	for i, b := range a.Buckets {
+		pool := strings.TrimSuffix(strings.TrimSuffix(b.ID, "-primary"), "-secondary")
+		if pool == "codex" || b.ID == "primary" || b.ID == "secondary" {
+			cands = append(cands, i)
+		}
+	}
+	if len(cands) == 0 {
+		for i, b := range a.Buckets {
+			if b.Model == "" {
+				cands = append(cands, i)
+			}
+		}
+	}
+	if len(cands) == 0 {
+		cands = make([]int, len(a.Buckets))
+		for i := range a.Buckets {
+			cands[i] = i
+		}
+	}
+	bestIdx := cands[0]
+	for _, idx := range cands[1:] {
+		cand, best := a.Buckets[idx], a.Buckets[bestIdx]
+		cp, bp := clampPct(cand.RemainingPct), clampPct(best.RemainingPct)
+		if cp < bp {
+			bestIdx = idx
+			continue
+		}
+		if cp != bp {
+			continue
+		}
+		if cp <= 0 {
+			ct, cok := parseQuotaResetTime(cand.ResetsAt)
+			bt, bok := parseQuotaResetTime(best.ResetsAt)
+			if cok && (!bok || ct.After(bt)) {
+				bestIdx = idx
+			}
+			continue
+		}
+		switch {
+		case cand.WindowMins > 0 && best.WindowMins > 0 && cand.WindowMins < best.WindowMins:
+			bestIdx = idx
+		case cand.WindowMins > 0 && best.WindowMins == 0:
+			bestIdx = idx
+		case cand.WindowMins == best.WindowMins && strings.TrimSpace(cand.ResetsAt) != "" && strings.TrimSpace(best.ResetsAt) == "":
+			bestIdx = idx
+		}
+	}
+	return &a.Buckets[bestIdx]
+}
+
+func formatAgyQuotaCompact(a AgentQuota, model string, loc *time.Location) string {
+	if model != "" {
+		if b := quotaSummaryBucket(a, model); b != nil {
+			return formatQuotaBucketToken(*b, "", loc)
+		}
+	}
+	var gemShort, gemWeekly, gemLegacy *QuotaBucket
+	var tpShort, tpWeekly, tpLegacy *QuotaBucket
+	var other *QuotaBucket
+
+	pick := func(slot **QuotaBucket, idx int) {
+		cand := &a.Buckets[idx]
+		if *slot == nil {
+			*slot = cand
+			return
+		}
+		cp, bp := clampPct(cand.RemainingPct), clampPct((*slot).RemainingPct)
+		if cp < bp || (cp == bp && strings.TrimSpace(cand.ResetsAt) != "" && strings.TrimSpace((*slot).ResetsAt) == "") {
+			*slot = cand
+		}
+	}
+
+	for i := range a.Buckets {
+		b := a.Buckets[i]
+		id := strings.ToLower(b.ID)
+		label := strings.ToLower(b.Label)
+		isWeekly := b.WindowMins >= 10080 || strings.Contains(id, "weekly") || strings.Contains(label, "每周") || strings.Contains(label, "weekly")
+		isShort := (b.WindowMins > 0 && b.WindowMins < 10080) || strings.Contains(id, "5h") || strings.Contains(label, "5 小时") || strings.Contains(label, "5h")
+
+		switch {
+		case strings.HasPrefix(id, "gemini") || strings.Contains(label, "gemini"):
+			if isWeekly {
+				pick(&gemWeekly, i)
+			} else if isShort {
+				pick(&gemShort, i)
+			} else {
+				pick(&gemLegacy, i)
+			}
+		case strings.HasPrefix(id, "3p") || strings.Contains(label, "claude") || strings.Contains(label, "gpt"):
+			if isWeekly {
+				pick(&tpWeekly, i)
+			} else if isShort {
+				pick(&tpShort, i)
+			} else {
+				pick(&tpLegacy, i)
+			}
+		default:
+			pick(&other, i)
+		}
+	}
+
+	formatGroup := func(short, weekly, legacy *QuotaBucket) string {
+		if short != nil || weekly != nil {
+			var parts []string
+			if short != nil {
+				parts = append(parts, formatQuotaBucketToken(*short, "", loc))
+			}
+			if weekly != nil {
+				parts = append(parts, formatQuotaBucketToken(*weekly, "w", loc))
+			}
+			return strings.Join(parts, "/")
+		}
+		if legacy != nil {
+			return formatQuotaBucketToken(*legacy, "", loc)
+		}
+		return ""
+	}
+
+	main := formatGroup(gemShort, gemWeekly, gemLegacy)
+	tp := formatGroup(tpShort, tpWeekly, tpLegacy)
+	tpConstrained := (tpShort != nil && clampPct(tpShort.RemainingPct) < quotaLowHintThreshold) ||
+		(tpWeekly != nil && clampPct(tpWeekly.RemainingPct) < quotaLowHintThreshold) ||
+		(tpLegacy != nil && clampPct(tpLegacy.RemainingPct) < quotaLowHintThreshold)
+
+	if main == "" {
+		if tp != "" {
+			main = "3p:" + tp
+		} else if other != nil {
+			main = formatQuotaBucketToken(*other, "", loc)
+		}
+	} else if tp != "" && tpConstrained {
+		main += "(3p:" + tp + ")"
+	}
+	if a.Status == "exhausted" {
+		if main == "" {
+			return "[OUT]"
+		}
+		if !strings.Contains(main, "[OUT") {
+			return main + "[OUT]"
+		}
+	}
+	return main
+}
+
+func formatAgentQuotaValue(mq MachineQuota, a AgentQuota, model string, now time.Time, loc *time.Location) string {
+	if a.Kind == "" {
+		return ""
+	}
+	switch a.Status {
+	case "unsupported", "offline_machine", "error", "offline_app", "":
+		return ""
+	}
+	if isQuotaSnapshotExpired(mq, a, now) {
+		return ""
+	}
+	if a.BalanceOK != nil && !*a.BalanceOK {
+		if a.Balance != "" {
+			return fmt.Sprintf("UNAVAILABLE(%s)", a.Balance)
+		}
+		return "[OUT]"
+	}
+	if a.Status == "api_key" {
+		return "api_key"
+	}
+	if a.Status == "unauthed" {
+		return "unauthed"
+	}
+	if a.Kind == "agy" && len(a.Buckets) > 0 {
+		if v := formatAgyQuotaCompact(a, model, loc); v != "" {
+			return v
+		}
+	}
+	if len(a.Buckets) > 0 {
+		if b := pickCodexMainBucket(a, model); b != nil {
+			v := formatQuotaBucketToken(*b, "", loc)
+			if a.Status == "exhausted" && !strings.Contains(v, "[OUT") {
+				v += formatQuotaOutTag(b.ResetsAt, b.WindowMins, loc)
+			}
+			return v
+		}
+	}
+	if a.Status == "exhausted" {
+		if a.Balance != "" {
+			return fmt.Sprintf("UNAVAILABLE(%s)", a.Balance)
+		}
+		return "[OUT]"
+	}
+	if a.Balance != "" {
+		return strings.ReplaceAll(a.Balance, " ", "")
+	}
+	return ""
+}
+
+func formatMachineQuotaBrief(mq MachineQuota, models map[string]string, now time.Time, loc *time.Location) string {
+	var parts []string
+	for _, a := range mq.Agents {
+		if v := formatAgentQuotaValue(mq, a, models[a.Kind], now, loc); v != "" {
+			parts = append(parts, a.Kind+"="+v)
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
 // machineQuotaBrief formats a compact one-line quota summary for `collie list`
 // so Collie's Router sees live remaining quotas and arrears before dispatching.
 func (s *Server) machineQuotaBrief(machineID string, models map[string]string) string {
 	if s == nil {
 		return ""
 	}
-	key := machineID
-	if key == "" {
-		key = "hub"
+	if s.dispatchQuota == nil {
+		s.ensureQuotaWarmAsync()
 	}
-	s.ensureQuotaWarmAsync()
-	hubQuotaState.Lock()
-	mq, ok := hubQuotaState.lastMap[key]
-	hubQuotaState.Unlock()
+	mq, ok := s.readCachedMachineQuota(machineID)
 	if !ok || len(mq.Agents) == 0 {
 		return ""
 	}
-	var parts []string
-	for _, a := range mq.Agents {
-		if quotaUnknown(mq, a) {
-			parts = append(parts, a.Kind+"=UNKNOWN")
+	return formatMachineQuotaBrief(mq, models, time.Now(), time.Local)
+}
+
+func (s *Server) formatOnlineQuotasSummary(now time.Time, loc *time.Location) string {
+	if s == nil || s.fleet == nil {
+		return ""
+	}
+	machines := s.fleet.Machines()
+	online := make([]Machine, 0, len(machines))
+	labelCount := make(map[string]int, len(machines))
+	for _, m := range machines {
+		if !m.Online {
 			continue
 		}
-		bucket := quotaSummaryBucket(a, models[a.Kind])
-		switch {
-		case (a.Status == "exhausted" && bucket == nil) || (a.BalanceOK != nil && !*a.BalanceOK):
-			if a.Balance != "" {
-				parts = append(parts, fmt.Sprintf("%s=UNAVAILABLE(%s)", a.Kind, a.Balance))
-			} else {
-				parts = append(parts, fmt.Sprintf("%s=EXHAUSTED", a.Kind))
-			}
-		case bucket != nil:
-			parts = append(parts, fmt.Sprintf("%s=%s%%", a.Kind, strconv.FormatFloat(bucket.RemainingPct, 'f', -1, 64)))
-		case a.Balance != "":
-			parts = append(parts, fmt.Sprintf("%s=%s", a.Kind, strings.ReplaceAll(a.Balance, " ", "")))
-		case a.Status == "api_key":
-			parts = append(parts, fmt.Sprintf("%s=api_key", a.Kind))
-		case a.Status == "unauthed":
-			parts = append(parts, fmt.Sprintf("%s=unauthed", a.Kind))
+		online = append(online, m)
+		label := "hub"
+		if !m.Local {
+			label = firstNonEmpty(strings.TrimSpace(m.Name), m.ID)
 		}
+		labelCount[label]++
 	}
-	return strings.Join(parts, ",")
+	var parts []string
+	for _, m := range online {
+		mq, ok := s.readCachedMachineQuota(m.ID)
+		if !ok || len(mq.Agents) == 0 {
+			continue
+		}
+		brief := formatMachineQuotaBrief(mq, nil, now, loc)
+		if brief == "" {
+			continue
+		}
+		label := "hub"
+		if !m.Local {
+			label = firstNonEmpty(strings.TrimSpace(m.Name), m.ID)
+			if labelCount[label] > 1 && m.ID != "" && label != m.ID {
+				label = label + "(" + m.ID + ")"
+			}
+		}
+		parts = append(parts, label+": "+brief)
+	}
+	return strings.Join(parts, " | ")
+}
+
+func (s *Server) cachedOnlineQuotasSummary() string {
+	return s.formatOnlineQuotasSummary(time.Now(), time.Local)
 }
 
 // checkQuotaAlerts periodically checks connected computers' quotas and pushes a

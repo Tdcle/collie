@@ -1647,6 +1647,9 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 			b.WriteString(sp.sessionStart(messages))
 			b.WriteString("\n")
 		}
+		if sp.s != nil {
+			meter.Quotas = sp.s.cachedOnlineQuotasSummary()
+		}
 		b.WriteString(formatRouterEventHeader(len(list), meter))
 		b.WriteString("\n")
 		for _, t := range list {
@@ -1870,7 +1873,8 @@ type routerMeter struct {
 	Usage     ctxUsage
 	RotateCap int // effective automatic-handover token cap; 0 = disabled/fallback to Usage.Window
 	Workers   routerWorkerCounts
-	Turn      int // 1-based turn in the current router session; 0 = unknown/omitted
+	Turn      int    // 1-based turn in the current router session; 0 = unknown/omitted
+	Quotas    string // cached online-node quota summary (omitted when empty)
 }
 
 func (sp *Super) snapshotRouterMeterLocked(fresh bool) routerMeter {
@@ -1976,7 +1980,10 @@ func formatRouterEventHeader(count int, meter routerMeter) string {
 		head = fmt.Sprintf("[collie] %d new events (batched)", count)
 	}
 	if line := formatRouterMeter(meter); line != "" {
-		return head + " · " + line
+		head += " · " + line
+	}
+	if meter.Quotas != "" {
+		head += "\n[quotas] " + meter.Quotas
 	}
 	return head
 }
@@ -2170,7 +2177,7 @@ func (sp *Super) list(opts listOptions) string {
 	defer sp.mu.Unlock()
 	var b strings.Builder
 	b.WriteString(work)
-	b.WriteString("machines (pass the id or name to `collie spawn -machine`; avoid agents marked UNAVAILABLE/EXHAUSTED):\n")
+	b.WriteString("machines (pass the id or name to `collie spawn -machine`; avoid agents marked [OUT]/UNAVAILABLE/EXHAUSTED):\n")
 	mByID := map[string]*Machine{}
 	for i := range machines {
 		m := &machines[i]
@@ -2199,8 +2206,16 @@ func (sp *Super) list(opts listOptions) string {
 		if len(have) > 0 {
 			ag = strings.Join(have, ",")
 		}
+		q := ""
+		if state == "online" {
+			q = sp.s.machineQuotaBrief(m.ID, nil)
+		}
 		if !opts.details {
-			fmt.Fprintf(&b, "  %s %s %s %s %s\n", id, state, m.Name, ag, sp.s.machineQuotaBrief(m.ID, nil))
+			if q != "" {
+				fmt.Fprintf(&b, "  %s %s %s %s %s\n", id, state, m.Name, ag, q)
+			} else {
+				fmt.Fprintf(&b, "  %s %s %s %s\n", id, state, m.Name, ag)
+			}
 			continue
 		}
 		fmt.Fprintf(&b, "  %-14s %-11s %s  installed=%s  last_worker_start=", id, state, m.Name, ag)
@@ -2220,7 +2235,7 @@ func (sp *Super) list(opts listOptions) string {
 			results = append(results, desc+")")
 		}
 		b.WriteString(firstNonEmpty(strings.Join(results, "; "), "unknown"))
-		if q := sp.s.machineQuotaBrief(m.ID, nil); q != "" {
+		if q != "" {
 			fmt.Fprintf(&b, "  quotas=%s", q)
 		}
 		fmt.Fprintf(&b, "  home=%s\n", m.Home)
