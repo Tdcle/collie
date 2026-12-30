@@ -1,0 +1,66 @@
+# Collie Hub — Caddy HTTPS reverse proxy template (sanitised; replace every <placeholder>).
+#
+# Install:
+#   sudo cp Caddyfile.example /etc/caddy/Caddyfile      # or any path your service unit reads
+#   sudo $EDITOR /etc/caddy/Caddyfile
+#   caddy validate --config /etc/caddy/Caddyfile
+#   sudo systemctl reload caddy
+#
+# Placeholders
+#   <hub-host>   DNS name that points at this machine (recommended), e.g. hub.<your-domain>
+#   <hub-port>   loopback port the Hub listens on (the `--addr 127.0.0.1:<hub-port>` of collie serve)
+#
+# Why these settings
+#   * flush_interval -1  → responses are flushed immediately. The Web console streams
+#                          Server-Sent Events (/api/events, per-session chat streams);
+#                          buffering would make the UI look frozen.
+#   * no `encode`        → compression buffers event streams too; leave it off for the Hub.
+#   * WebSocket upgrades (node tunnel at /api/node/connect) are proxied transparently.
+#   * Certificates are issued and renewed automatically (ACME). Keep ports 80 and 443
+#     reachable from the internet and keep the Caddy data directory (certs + account key)
+#     on persistent storage. Check with: `sudo journalctl -u caddy --since today | grep -i -E "certificate|acme"`.
+
+{
+	# Admin API off: nothing else on the host needs to reconfigure Caddy at runtime.
+	admin off
+	# Optional: expiry notices from the ACME CA.
+	#email <acme-contact-email>
+}
+
+<hub-host> {
+	reverse_proxy 127.0.0.1:<hub-port> {
+		flush_interval -1
+	}
+
+	# Optional hardening headers — safe for the Hub UI.
+	#header {
+	#	Strict-Transport-Security "max-age=31536000"
+	#	X-Content-Type-Options "nosniff"
+	#	Referrer-Policy "same-origin"
+	#}
+}
+
+# ─── Variant: IP-address-only deployment (no DNS name) ────────────────────────
+# Some public CAs issue short-lived certificates for bare IP addresses. This needs a Caddy
+# release with ACME profile support and port 80 open for the HTTP-01 challenge; consult your
+# Caddy version's documentation for the exact `issuer acme { profile ... }` options.
+# Replace the site block above with:
+#
+# {
+#	admin off
+#	default_sni <hub-public-ip>
+# }
+# https://<hub-public-ip> {
+#	tls {
+#		issuer acme {
+#			profile shortlived
+#			disable_tlsalpn_challenge
+#		}
+#	}
+#	reverse_proxy 127.0.0.1:<hub-port> {
+#		flush_interval -1
+#	}
+# }
+#
+# Short-lived certificates renew within days — never stop Caddy for long periods, and alert
+# if `journalctl -u caddy` shows repeated renewal failures.

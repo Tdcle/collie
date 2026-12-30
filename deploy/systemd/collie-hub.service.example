@@ -1,0 +1,69 @@
+# Collie Hub — systemd unit template (sanitised; every <placeholder> must be replaced).
+#
+# Install:
+#   sudo install -m 0644 collie-hub.service.example /etc/systemd/system/collie-hub.service
+#   sudo $EDITOR /etc/systemd/system/collie-hub.service     # fill in every <placeholder>
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now collie-hub.service
+#   systemctl status collie-hub.service --no-pager
+#
+# Placeholders
+#   <service-user>   Linux account that owns the Hub data directory ($COLLIE_HOME, default ~/.collie)
+#   <service-home>   that account's home directory
+#   <install-dir>    directory holding the compiled `collie` binary (for example ~/.local/bin)
+#   <hub-port>       local loopback port the Hub listens on (the reverse proxy forwards to it)
+#   <hub-host>       public DNS name (or IP) users and nodes reach over HTTPS — used for pairing
+#                    QR codes, download links and Feishu deep links
+#   <github-owner>/<github-repo>   release repository queried for "latest version" hints
+#
+# The Hub binds to loopback only: TLS termination lives in the reverse proxy
+# (see ../caddy/Caddyfile.example). Never expose the plain-HTTP port directly.
+
+[Unit]
+Description=Collie Hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=<service-user>
+WorkingDirectory=<service-home>
+Environment=HOME=<service-home>
+# Optional: relocate the data directory (herd.db, hub.lock, router/, token). Defaults to $HOME/.collie.
+#Environment=COLLIE_HOME=<data-dir>
+Environment=COLLIE_REPO=<github-owner>/<github-repo>
+Environment=PATH=/usr/local/go/bin:<install-dir>:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+
+# Optional egress proxy — only when the Hub host cannot reach GitHub / model gateways directly.
+# Loopback traffic (reverse proxy, local CLI) must stay direct, hence NO_PROXY.
+#Environment=HTTP_PROXY=http://<proxy-host>:<proxy-port>
+#Environment=HTTPS_PROXY=http://<proxy-host>:<proxy-port>
+#Environment=NO_PROXY=localhost,127.0.0.1,::1
+
+ExecStart=<install-dir>/collie serve --addr 127.0.0.1:<hub-port> --url https://<hub-host>
+Restart=always
+RestartSec=3
+# The Hub drains in-flight work on SIGTERM; give it time before systemd escalates.
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Graceful upgrade (never restart in the middle of a conversation turn)
+#
+#   1. Build the new binary next to the live one, verify it, then rename it over the
+#      old path atomically — the running process keeps its old inode, so nothing breaks:
+#        CGO_ENABLED=0 go build -buildvcs=true -trimpath \
+#          -ldflags "-s -w -X main.version=private-<sha7>" -o <install-dir>/.collie.new .
+#        <install-dir>/.collie.new --version && mv -f <install-dir>/.collie.new <install-dir>/collie
+#   2. Register a one-shot wake-up with the Hub brain so it re-checks itself afterwards:
+#        collie timer add --on-restart "<post-restart self-check list>"
+#   3. Only then schedule the restart, detached from your shell:
+#        sudo systemd-run --on-active=2s systemctl restart collie-hub.service
+#   4. Verify: `systemctl status collie-hub.service --no-pager`, `collie --version`,
+#      and that `readlink /proc/$(systemctl show collie-hub.service -p MainPID --value)/exe`
+#      points at <install-dir>/collie.
+#
+# Nodes reconnect on their own with back-off; messages queued meanwhile are delivered
+# idempotently after the tunnel returns.

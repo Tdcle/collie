@@ -1,0 +1,140 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 744" width="1280" height="744" role="img" aria-labelledby="t d">
+<title id="t">Collie 架构总览</title>
+<desc id="d">云端 Hub 单主脑控制面，通过反向 yamux 加密隧道与离线幂等队列连接 Windows 与 Linux 节点，并向 Web、Windows 桌面壳、Android OTA 壳与飞书单向推送提供多端触达。</desc>
+<defs>
+  <filter id="sh" x="-5%" y="-5%" width="110%" height="115%"><feDropShadow dx="0" dy="1.5" stdDeviation="2.2" flood-color="#1F2B37" flood-opacity="0.07"/></filter>
+  <marker id="ar" viewBox="0 0 10 10" refX="8.6" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M1 1.4L8.6 5L1 8.6z" fill="#5E7890"/></marker>
+  <marker id="arA" viewBox="0 0 10 10" refX="8.6" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M1 1.4L8.6 5L1 8.6z" fill="#A9803F"/></marker>
+  <marker id="arT" viewBox="0 0 10 10" refX="8.6" refY="5" markerWidth="9" markerHeight="9" orient="auto-start-reverse"><path d="M1 1.4L8.6 5L1 8.6z" fill="#4B6F8C"/></marker>
+  <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse"><circle cx="1.5" cy="1.5" r="1" fill="#D5DDE5"/></pattern>
+  <linearGradient id="hubhd" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#E1E9F0"/><stop offset="1" stop-color="#EDF2F6"/></linearGradient>
+</defs>
+<rect x="1" y="1" width="1278" height="742" rx="22" fill="#F0F3F6" stroke="#CFD8E0" stroke-width="1.6" />
+<rect x="1" y="1" width="1278" height="742" rx="22" fill="url(#dots)" opacity="0.8"/>
+<g transform="translate(48,40)"><rect width="30" height="30" rx="8" fill="#3F5B75"/><path d="M8 21l3-9 4 5 3-7 4 11" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="90" y="62" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="22" font-weight="700" fill="#1F2B37" text-anchor="start" >Collie 架构总览</text>
+<text x="90" y="84" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="400" fill="#55667A" text-anchor="start" >云端单主脑控制面  ·  反向加密隧道  ·  原生驱动节点  ·  多端薄壳</text>
+<rect x="1056" y="48" width="176" height="20" rx="10" fill="#E6EDF3" stroke="#3F5B75" stroke-width="1" />
+<text x="1144.0" y="62" font-family="'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#3F5B75" text-anchor="middle" >pure Go · CGO_ENABLED=0</text>
+<text x="48" y="120" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" font-weight="700" fill="#7B8B9B" text-anchor="start" letter-spacing="1.2">多端薄壳  ·  CLIENTS</text>
+<rect x="48" y="128" width="240" height="112" rx="12" fill="#FFFFFF" stroke="#C9D3DC" stroke-width="1.2" filter="url(#sh)"/>
+<rect x="48" y="142" width="4" height="84" rx="2" fill="#6A6F8F"/>
+<text x="68" y="158" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="15" font-weight="700" fill="#1F2B37" text-anchor="start" >Web 控制台</text>
+<rect x="200.4" y="142" width="73.6" height="20" rx="10" fill="none" stroke="#6A6F8F" stroke-width="1" />
+<text x="237.2" y="156" font-family="'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="600" fill="#6A6F8F" text-anchor="middle" >HTTPS+SSE</text>
+<text x="68" y="182" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#55667A" text-anchor="start" >零构建 Alpine Slate · 手机 PWA</text>
+<text x="68" y="201" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#55667A" text-anchor="start" >宽屏分栏 · 右上角用量入口</text>
+<rect x="48" y="262" width="240" height="112" rx="12" fill="#FFFFFF" stroke="#C9D3DC" stroke-width="1.2" filter="url(#sh)"/>
+<rect x="48" y="276" width="4" height="84" rx="2" fill="#6A6F8F"/>
+<text x="68" y="292" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="15" font-weight="700" fill="#1F2B37" text-anchor="start" >Windows 桌面壳</text>
+<rect x="206.8" y="276" width="67.2" height="20" rx="10" fill="none" stroke="#6A6F8F" stroke-width="1" />
+<text x="240.4" y="290" font-family="'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="600" fill="#6A6F8F" text-anchor="middle" >WebView2</text>
+<text x="68" y="316" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#55667A" text-anchor="start" >WebView2 单文件 collie-desk.exe</text>
+<text x="68" y="335" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#55667A" text-anchor="start" >托盘常驻 · 原生系统通知</text>
+<rect x="48" y="396" width="240" height="112" rx="12" fill="#FFFFFF" stroke="#C9D3DC" stroke-width="1.2" filter="url(#sh)"/>
+<rect x="48" y="410" width="4" height="84" rx="2" fill="#A9803F"/>
+<text x="68" y="426" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="15" font-weight="700" fill="#1F2B37" text-anchor="start" >Android 直连 OTA 壳</text>
+<rect x="238.8" y="410" width="35.2" height="20" rx="10" fill="none" stroke="#A9803F" stroke-width="1" />
+<text x="256.4" y="424" font-family="'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="600" fill="#A9803F" text-anchor="middle" >OTA</text>
+<text x="68" y="450" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#55667A" text-anchor="start" >直连 Hub · v0.2.0 应用内更新</text>
+<text x="68" y="469" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#55667A" text-anchor="start" >POST /api/client/android/publish</text>
+<rect x="48" y="530" width="240" height="112" rx="12" fill="#FFFFFF" stroke="#C9D3DC" stroke-width="1.2" filter="url(#sh)"/>
+<rect x="48" y="544" width="4" height="84" rx="2" fill="#A9803F"/>
+<text x="68" y="560" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="15" font-weight="700" fill="#1F2B37" text-anchor="start" >飞书 · 单向推送</text>
+<rect x="213.2" y="544" width="60.800000000000004" height="20" rx="10" fill="none" stroke="#A9803F" stroke-width="1" />
+<text x="243.60000000000002" y="558" font-family="'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="600" fill="#A9803F" text-anchor="middle" >ONE-WAY</text>
+<text x="68" y="584" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#55667A" text-anchor="start" >深链卡片 / 群机器人 Webhook</text>
+<text x="68" y="603" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.5" font-weight="400" fill="#55667A" text-anchor="start" >只推送 · 无双向会话通道</text>
+<rect x="380" y="122" width="480" height="526" rx="16" fill="#FFFFFF" stroke="#3F5B75" stroke-width="1.8" filter="url(#sh)"/>
+<path d="M380 174V138a16 16 0 0 1 16-16H844a16 16 0 0 1 16 16V174z" fill="url(#hubhd)"/>
+<line x1="380" y1="174" x2="860" y2="174" stroke="#C5D2DD"/>
+<text x="402" y="153" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="16" font-weight="700" fill="#3F5B75" text-anchor="start" >云端 Hub  ·  单主脑控制面</text>
+<text x="838" y="153" font-family="'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600" fill="#7B8B9B" text-anchor="end" >collie serve</text>
+<rect x="400" y="194" width="214" height="142" rx="11" fill="#F8FAFC" stroke="#D2DCE5" stroke-width="1" />
+<text x="416" y="221" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="14" font-weight="700" fill="#1F2B37" text-anchor="start" >单主脑 Collie Router</text>
+<line x1="416" y1="232" x2="440" y2="232" stroke="#3F5B75" stroke-width="2.4" stroke-linecap="round"/>
+<text x="416" y="256" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.3" font-weight="400" fill="#55667A" text-anchor="start" >用户手动指定主脑所在电脑与模型</text>
+<text x="416" y="278" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.3" font-weight="400" fill="#55667A" text-anchor="start" >每轮事件头自动注入 [quotas]</text>
+<text x="416" y="300" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.3" font-weight="400" fill="#55667A" text-anchor="start" >无静默漂移 · 无自动配额降级</text>
+<rect x="630" y="194" width="214" height="142" rx="11" fill="#F8FAFC" stroke="#D2DCE5" stroke-width="1" />
+<text x="646" y="221" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="14" font-weight="700" fill="#1F2B37" text-anchor="start" >记忆四件套 · SSOT</text>
+<line x1="646" y1="232" x2="670" y2="232" stroke="#3F5B75" stroke-width="2.4" stroke-linecap="round"/>
+<text x="646" y="256" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.3" font-weight="400" fill="#55667A" text-anchor="start" >instructions.md · notes/</text>
+<text x="646" y="278" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.3" font-weight="400" fill="#55667A" text-anchor="start" >tasks/ · messages.md</text>
+<text x="646" y="300" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.3" font-weight="400" fill="#55667A" text-anchor="start" >仅服务主脑 · 12 KiB 常驻预算</text>
+<rect x="400" y="352" width="214" height="142" rx="11" fill="#F8FAFC" stroke="#D2DCE5" stroke-width="1" />
+<text x="416" y="379" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="14" font-weight="700" fill="#1F2B37" text-anchor="start" >任务台账 · 独立验收</text>
+<line x1="416" y1="390" x2="440" y2="390" stroke="#3F5B75" stroke-width="2.4" stroke-linecap="round"/>
+<text x="416" y="414" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.3" font-weight="400" fill="#55667A" text-anchor="start" >accept / rework 可审计闭环</text>
+<text x="416" y="436" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.3" font-weight="400" fill="#55667A" text-anchor="start" >派发回执 · 离线续派幂等</text>
+<text x="416" y="458" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.3" font-weight="400" fill="#55667A" text-anchor="start" >#/eval 零 LLM 五面板健康</text>
+<rect x="630" y="352" width="214" height="142" rx="11" fill="#F8FAFC" stroke="#D2DCE5" stroke-width="1" />
+<text x="646" y="379" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="14" font-weight="700" fill="#1F2B37" text-anchor="start" >零构建 Web</text>
+<line x1="646" y1="390" x2="670" y2="390" stroke="#3F5B75" stroke-width="2.4" stroke-linecap="round"/>
+<text x="646" y="414" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.3" font-weight="400" fill="#55667A" text-anchor="start" >内嵌 /app.js · /app.css 内存拼装</text>
+<text x="646" y="436" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.3" font-weight="400" fill="#55667A" text-anchor="start" >Alpine Slate · 无 CDN 无构建链</text>
+<text x="646" y="458" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.3" font-weight="400" fill="#55667A" text-anchor="start" >项目 · 小本本 · 用量弹窗</text>
+<rect x="400" y="510" width="440" height="64" rx="11" fill="#E6EDF3" stroke="#BFCEDA" stroke-width="1" />
+<g transform="translate(418,524)" fill="none" stroke="#3F5B75" stroke-width="1.7"><ellipse cx="14" cy="6" rx="12" ry="5"/><path d="M2 6v22c0 2.8 5.4 5 12 5s12-2.2 12-5V6"/><path d="M2 17c0 2.8 5.4 5 12 5s12-2.2 12-5"/></g>
+<text x="460" y="538" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13.5" font-weight="700" fill="#1F2B37" text-anchor="start" >herd.db · SQLite WAL 单库事实源</text>
+<text x="460" y="558" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="400" fill="#55667A" text-anchor="start" >hub.lock 独占数据目录 · 单写池 / 只读池分离 · GitHub 只读集成</text>
+<rect x="400" y="586" width="440" height="50" rx="11" fill="#F8FAFC" stroke="#D2DCE5" stroke-width="1" />
+<text x="418" y="607" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.6" font-weight="600" fill="#1F2B37" text-anchor="start" >Trigger 收件箱  ▸  Router  ▸  collie spawn / send / exec / timer</text>
+<text x="418" y="625" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.6" font-weight="400" fill="#55667A" text-anchor="start" >用户消息 · Webhook · 定时器 · GitHub PR/Issue 统一入队</text>
+<rect x="874" y="200" width="112" height="418" rx="18" fill="#E3EBF2" stroke="#8FA9BD" stroke-width="1.4" stroke-dasharray="5 5"/>
+<text x="930.0" y="238" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="14" font-weight="700" fill="#355A78" text-anchor="middle" >反向 yamux</text>
+<text x="930.0" y="258" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="14" font-weight="700" fill="#355A78" text-anchor="middle" >加密隧道</text>
+<text x="930.0" y="282" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" font-weight="400" fill="#55667A" text-anchor="middle" >节点主动外连</text>
+<text x="930.0" y="299" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" font-weight="400" fill="#55667A" text-anchor="middle" >无需公网 IP</text>
+<text x="930.0" y="316" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" font-weight="400" fill="#55667A" text-anchor="middle" >无需端口映射</text>
+<g transform="translate(910.0,370)" fill="#F8FAFC" stroke="#4B6F8C" stroke-width="1.7"><ellipse cx="20" cy="8" rx="19" ry="7"/><path d="M1 8v26c0 3.9 8.5 7 19 7s19-3.100 19-7V8" /><path d="M1 21c0 3.900 8.500 7 19 7s19-3.100 19-7" fill="none"/></g>
+<text x="930.0" y="436" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="13" font-weight="700" fill="#355A78" text-anchor="middle" >离线幂等队列</text>
+<text x="930.0" y="455" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.2" font-weight="400" fill="#55667A" text-anchor="middle" >断线排队 · 重连续派</text>
+<text x="930.0" y="472" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.2" font-weight="400" fill="#55667A" text-anchor="middle" >回执去重 · 不丢不重</text>
+<text x="1000" y="120" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="11.5" font-weight="700" fill="#7B8B9B" text-anchor="start" letter-spacing="1.2">节点  ·  NODES</text>
+<rect x="1000" y="122.0" width="232" height="252.0" rx="14" fill="#FFFFFF" stroke="#4B7A74" stroke-width="1.6" filter="url(#sh)"/>
+<path d="M1000 168.0V136.0a14 14 0 0 1 14-14H1218a14 14 0 0 1 14 14V168.0z" fill="#E5EFED"/>
+<line x1="1000" y1="168.0" x2="1232" y2="168.0" stroke="#BFD6D2"/>
+<text x="1018" y="151.0" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="15" font-weight="700" fill="#4B7A74" text-anchor="start" >Windows 节点</text>
+<text x="1216" y="151.0" font-family="'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="600" fill="#7B8B9B" text-anchor="end" >collie node</text>
+<circle cx="1022" cy="194.0" r="3" fill="#4B7A74"/>
+<text x="1034" y="198.0" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.6" font-weight="400" fill="#1F2B37" text-anchor="start" >原生 codex app-server</text>
+<circle cx="1022" cy="220.0" r="3" fill="#4B7A74"/>
+<text x="1034" y="224.0" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.6" font-weight="400" fill="#1F2B37" text-anchor="start" >原生 agy ACP</text>
+<circle cx="1022" cy="246.0" r="3" fill="#4B7A74"/>
+<text x="1034" y="250.0" font-family="'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12.6" font-weight="400" fill="#1F2B37" text-anchor="start" >短路径 worktree  \cw\w-*</text>
+<circle cx="1022" cy="272.0" r="3" fill="#4B7A74"/>
+<text x="1034" y="276.0" font-family="'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12.6" font-weight="400" fill="#1F2B37" text-anchor="start" >节点独占锁  node.lock</text>
+<circle cx="1022" cy="298.0" r="3" fill="#4B7A74"/>
+<text x="1034" y="302.0" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.6" font-weight="400" fill="#1F2B37" text-anchor="start" >Win 桌面壳 · 托盘通知</text>
+<rect x="1000" y="396.0" width="232" height="252.0" rx="14" fill="#FFFFFF" stroke="#4B7A74" stroke-width="1.6" filter="url(#sh)"/>
+<path d="M1000 442.0V410.0a14 14 0 0 1 14-14H1218a14 14 0 0 1 14 14V442.0z" fill="#E5EFED"/>
+<line x1="1000" y1="442.0" x2="1232" y2="442.0" stroke="#BFD6D2"/>
+<text x="1018" y="425.0" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="15" font-weight="700" fill="#4B7A74" text-anchor="start" >Linux 节点</text>
+<text x="1216" y="425.0" font-family="'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="600" fill="#7B8B9B" text-anchor="end" >collie node</text>
+<circle cx="1022" cy="468.0" r="3" fill="#4B7A74"/>
+<text x="1034" y="472.0" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.6" font-weight="400" fill="#1F2B37" text-anchor="start" >原生 codex app-server</text>
+<circle cx="1022" cy="494.0" r="3" fill="#4B7A74"/>
+<text x="1034" y="498.0" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.6" font-weight="400" fill="#1F2B37" text-anchor="start" >原生 agy ACP</text>
+<circle cx="1022" cy="520.0" r="3" fill="#4B7A74"/>
+<text x="1034" y="524.0" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.6" font-weight="400" fill="#1F2B37" text-anchor="start" >隔离 worktree 派活</text>
+<circle cx="1022" cy="546.0" r="3" fill="#4B7A74"/>
+<text x="1034" y="550.0" font-family="'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12.6" font-weight="400" fill="#1F2B37" text-anchor="start" >节点独占锁  node.lock</text>
+<circle cx="1022" cy="572.0" r="3" fill="#4B7A74"/>
+<text x="1034" y="576.0" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12.6" font-weight="400" fill="#1F2B37" text-anchor="start" >引擎 CLI 启动前探测</text>
+<line x1="290" y1="184.0" x2="378" y2="184.0" stroke="#5E7890" stroke-width="1.8" stroke-linecap="round" marker-end="url(#ar)" marker-start="url(#ar)"/>
+<line x1="290" y1="318.0" x2="378" y2="318.0" stroke="#5E7890" stroke-width="1.8" stroke-linecap="round" marker-end="url(#ar)" marker-start="url(#ar)"/>
+<line x1="290" y1="452.0" x2="378" y2="452.0" stroke="#5E7890" stroke-width="1.8" stroke-linecap="round" marker-end="url(#ar)" marker-start="url(#ar)"/>
+<line x1="378" y1="586.0" x2="290" y2="586.0" stroke="#A9803F" stroke-width="1.8" stroke-linecap="round" stroke-dasharray="6 5" marker-end="url(#arA)"/>
+<text x="334.0" y="176.0" font-family="'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.8" font-weight="500" fill="#7B8B9B" text-anchor="middle" >HTTPS+SSE</text>
+<text x="334.0" y="310.0" font-family="'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.8" font-weight="500" fill="#7B8B9B" text-anchor="middle" >本机代理</text>
+<text x="334.0" y="444.0" font-family="'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.8" font-weight="500" fill="#7B8B9B" text-anchor="middle" >OTA 直连</text>
+<text x="334.0" y="578.0" font-family="'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.8" font-weight="500" fill="#7B8B9B" text-anchor="middle" >单向推送</text>
+<line x1="862" y1="222" x2="998" y2="222" stroke="#4B6F8C" stroke-width="2.2" stroke-linecap="round" marker-end="url(#arT)" marker-start="url(#arT)"/>
+<line x1="862" y1="552" x2="998" y2="552" stroke="#4B6F8C" stroke-width="2.2" stroke-linecap="round" marker-end="url(#arT)" marker-start="url(#arT)"/>
+<line x1="48" y1="706" x2="92" y2="706" stroke="#5E7890" stroke-width="1.8" marker-end="url(#ar)" marker-start="url(#ar)"/>
+<text x="102" y="710" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="400" fill="#55667A" text-anchor="start" >双向通道</text>
+<line x1="196" y1="706" x2="240" y2="706" stroke="#A9803F" stroke-width="1.8" stroke-dasharray="6 5" marker-end="url(#arA)"/>
+<text x="250" y="710" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="400" fill="#55667A" text-anchor="start" >单向推送</text>
+<text x="1232" y="710" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', system-ui, sans-serif" font-size="12" font-weight="400" fill="#7B8B9B" text-anchor="end" >宿主机无需公网 IP / 端口映射 / SSH  ·  凭据与令牌永不入库</text>
+</svg>

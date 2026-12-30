@@ -5,6 +5,8 @@ description: 在 Tdcle/collie 的 main 分支发布单项或合批改动时使�
 
 # Collie 双端发布
 
+> 全新环境首次起盘（Hub、节点、Android OTA 首发）先走 [docs/AGENT_BOOTSTRAP.md](../../../docs/AGENT_BOOTSTRAP.md)。本流程中的安装目录、服务名、端口与代理地址取自当前 Hub 实例，换环境时先按该手册参数化再使用。
+
 ## 1. 确定发布范围和提交
 
 遵循根目录 `AGENTS.md`。Win 与 Hub 各自从 GitHub 取源码、本机编译，禁用 Win→Hub SSH/SCP。合批取各项所需步骤的并集，按同一完整 SHA 验收。

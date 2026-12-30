@@ -1,0 +1,109 @@
+<#
+.SYNOPSIS
+  Collie Windows node — register a background, logon-triggered Scheduled Task (template).
+
+.DESCRIPTION
+  Copy this file to `register-node-task.ps1` and run it once in the Windows account that
+  should own the node. It is fully parameterised: no user name, drive or install path is
+  hard-coded.
+
+  Pair first (the pairing code comes from the Hub: `collie pair --computer` or
+  Web console → Devices → connect a computer):
+
+      & $CollieExe node --hub https://<hub-host> --code <pairing-code> --name <machine-name>
+
+  A successful pairing on Windows already starts the supervised background daemon and
+  registers an HKCU Run entry, so most machines do NOT need this script. Use it when you
+  prefer a Scheduled Task (visible in Task Scheduler, delayed start, restart-on-failure)
+  or when the Run entry is blocked by policy.
+
+  The task runs `collie daemon start node` hidden. The daemon holds the exclusive
+  `node.lock`, so a second start on the same data directory exits instead of racing.
+
+.PARAMETER CollieExe
+  Full path of the compiled collie.exe. Default: <user profile>\.local\bin\collie.exe
+
+.PARAMETER TaskName
+  Scheduled Task name. Default: Collie-Node
+
+.PARAMETER DelaySeconds
+  Delay after logon before the node starts (lets the network come up). Default: 20
+
+.PARAMETER RunNow
+  Start the task immediately after registering.
+
+.PARAMETER Unregister
+  Remove the task instead of creating it.
+
+.EXAMPLE
+  .\register-node-task.ps1 -RunNow
+
+.EXAMPLE
+  .\register-node-task.ps1 -CollieExe '<drive>:\<tools-dir>\collie.exe' -DelaySeconds 45
+
+.EXAMPLE
+  .\register-node-task.ps1 -Unregister
+#>
+[CmdletBinding()]
+param(
+    [string]$CollieExe = (Join-Path $env:USERPROFILE '.local\bin\collie.exe'),
+    [string]$TaskName = 'Collie-Node',
+    [ValidateRange(0, 600)][int]$DelaySeconds = 20,
+    [switch]$RunNow,
+    [switch]$Unregister
+)
+
+$ErrorActionPreference = 'Stop'
+
+if ($Unregister) {
+    if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+        Write-Output "Removed scheduled task '$TaskName'."
+    } else {
+        Write-Output "Scheduled task '$TaskName' does not exist."
+    }
+    return
+}
+
+if (-not (Test-Path -LiteralPath $CollieExe)) {
+    throw "collie.exe not found at '$CollieExe'. Build or install it first (see docs/AGENT_BOOTSTRAP.md), or pass -CollieExe."
+}
+$CollieExe = (Resolve-Path -LiteralPath $CollieExe).Path
+
+# The node must already be paired; otherwise the daemon would exit immediately.
+$nodeConfig = Join-Path (Join-Path $env:USERPROFILE '.collie') 'node.json'
+if ($env:COLLIE_HOME) { $nodeConfig = Join-Path $env:COLLIE_HOME 'node.json' }
+if (-not (Test-Path -LiteralPath $nodeConfig)) {
+    Write-Warning "No node.json at '$nodeConfig'. Pair this machine first: collie node --hub https://<hub-host> --code <pairing-code> --name <machine-name>"
+}
+
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+
+# Hidden PowerShell wrapper: no console window flashes at logon.
+$command = "& '$CollieExe' daemon start node"
+$action = New-ScheduledTaskAction -Execute 'powershell.exe' `
+    -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -Command "{0}"' -f $command)
+
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity
+$trigger.Delay = 'PT{0}S' -f $DelaySeconds
+
+# Interactive + Limited: the node needs this user's desktop session (agent CLIs, notifications)
+# and must not run elevated.
+$principal = New-ScheduledTaskPrincipal -UserId $identity -LogonType Interactive -RunLevel Limited
+
+$settings = New-ScheduledTaskSettingsSet -Hidden -StartWhenAvailable `
+    -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
+    -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+
+Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
+    -Principal $principal -Settings $settings `
+    -Description 'Starts the Collie node daemon (reverse tunnel to the Hub) at logon.' -Force | Out-Null
+
+Write-Output "Registered scheduled task '$TaskName' for $identity (delay ${DelaySeconds}s after logon)."
+
+if ($RunNow) {
+    Start-ScheduledTask -TaskName $TaskName
+    Start-Sleep -Seconds 3
+    & $CollieExe daemon status node
+}
