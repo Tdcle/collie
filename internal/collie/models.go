@@ -691,3 +691,29 @@ func findBin(name, home string) string {
 	}
 	return found
 }
+
+// invalidateLocalModelCache drops cached model entries and binary lookup cache
+// for the given agent kind on this host so an upgrade takes effect immediately.
+func (s *Server) invalidateLocalModelCache(kind string) {
+	canon := firstNonEmpty(kinds[kind], strings.ToLower(strings.TrimSpace(kind)))
+	if canon == "" {
+		return
+	}
+	binCache.Delete(canon)
+	home := ""
+	if s != nil {
+		home = s.home
+	}
+	targetKey := ""
+	if s != nil {
+		targetKey = s.scopeFor(canon).key(home)
+	}
+	prefix := canon + "\x00"
+	modelCache.Lock()
+	for k := range modelCache.m {
+		if k == targetKey || (strings.HasPrefix(k, prefix) && (home == "" || strings.Contains(k, "\x00"+home+"\x00") || strings.HasSuffix(k, "\x00"+home))) {
+			delete(modelCache.m, k)
+		}
+	}
+	modelCache.Unlock()
+}

@@ -351,6 +351,38 @@ func (s *Server) cacheMachineModels(key string, info *ModelInfo) {
 	s.modelCacheMu.Unlock()
 }
 
+// invalidateMachineModels evicts the Hub's cached /api/models entry for
+// (machineID, kind) and, when targeting the Hub host itself, also clears the
+// local model and binary lookup caches.
+func (s *Server) invalidateMachineModels(machineID, kind string) {
+	if s == nil {
+		return
+	}
+	norm := normalizeRoutedMachine(machineID)
+	canon := firstNonEmpty(kinds[kind], strings.ToLower(strings.TrimSpace(kind)))
+	if canon == "" {
+		return
+	}
+	key := firstNonEmpty(norm, "hub") + "\x00" + canon
+	s.modelCacheMu.Lock()
+	delete(s.modelCache, key)
+	if norm == "" {
+		delete(s.modelCache, "local\x00"+canon)
+		delete(s.modelCache, "\x00"+canon)
+	}
+	s.modelCacheMu.Unlock()
+
+	isLocal := norm == ""
+	if !isLocal && s.fleet != nil {
+		if m, err := s.fleet.machine(norm); err == nil && m.Local {
+			isLocal = true
+		}
+	}
+	if isLocal {
+		s.invalidateLocalModelCache(canon)
+	}
+}
+
 // backfillACPModels populates both the machine model cache and the local probe
 // cache when a live ACP session (e.g. RouterEngine or worker Ready event)
 // reports its AvailableModels.

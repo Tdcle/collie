@@ -224,6 +224,90 @@ func (sp *Super) isMachineIdleForUpdate(machineID string) (bool, string) {
 	return true, ""
 }
 
+// isActiveRouterEngine reports whether (machineID, kind) matches the configured
+// or currently running Collie router engine. Nil-safe.
+func (sp *Super) isActiveRouterEngine(machineID, kind string) bool {
+	canon := kinds[kind]
+	if sp == nil || canon == "" {
+		return false
+	}
+	norm := normalizeRoutedMachine(machineID)
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.st != nil {
+		cfgM := normalizeRoutedMachine(sp.st.Settings.RouterMachine)
+		cfgK := kinds[sp.st.Settings.RouterKind]
+		if cfgM == norm && cfgK == canon {
+			return true
+		}
+		if sp.routerActiveMachine != "" && normalizeRoutedMachine(sp.routerActiveMachine) == norm && cfgK == canon {
+			return true
+		}
+	}
+	if re := sp.routerEngine; re != nil {
+		if normalizeRoutedMachine(re.Machine) == norm && kinds[re.Kind] == canon {
+			return true
+		}
+	}
+	return false
+}
+
+// isMachineEngineIdleForCLIUpgrade reports whether (machineID, kind) has zero
+// active workers, no active router turn using that engine, no queued triggers
+// targeting workers on that (machine, kind), and (for Hub) no active local
+// engine handle for that kind. Nil-safe.
+func (sp *Super) isMachineEngineIdleForCLIUpgrade(machineID, kind string) (bool, string) {
+	canon := kinds[kind]
+	if canon == "" {
+		return false, "未知智能体类型"
+	}
+	norm := normalizeRoutedMachine(machineID)
+	if sp == nil {
+		return true, ""
+	}
+	label := firstNonEmpty(agentNames[canon], canon)
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.st != nil {
+		targetWorkers := map[string]bool{}
+		for _, w := range sp.st.Workers {
+			if w == nil || normalizeRoutedMachine(w.Machine) != norm || kinds[w.Kind] != canon {
+				continue
+			}
+			targetWorkers[w.Name] = true
+			if isWorkerBusyForUpdate(w) {
+				return false, fmt.Sprintf("助手 %s（%s）当前处于 %s 状态", w.Name, label, w.Status)
+			}
+		}
+		if busy, reason := sp.routerBusyForUpdateLocked(); busy {
+			matchesRouter := false
+			if re := sp.routerEngine; re != nil {
+				matchesRouter = normalizeRoutedMachine(re.Machine) == norm && kinds[re.Kind] == canon
+			} else {
+				routerM := normalizeRoutedMachine(firstNonEmpty(sp.routerActiveMachine, sp.st.Settings.RouterMachine))
+				matchesRouter = routerM == norm && kinds[sp.st.Settings.RouterKind] == canon
+			}
+			if matchesRouter {
+				return false, "主脑当前正在执行：" + reason
+			}
+		}
+		for _, t := range sp.st.Triggers {
+			if t == nil || t.Status != "queued" {
+				continue
+			}
+			for _, target := range t.Targets {
+				if targetWorkers[target] {
+					return false, fmt.Sprintf("助手 %s（%s）有待投递消息 %s", target, label, t.ID)
+				}
+			}
+		}
+	}
+	if norm == "" && sp.s != nil && sp.s.engines != nil && sp.s.engines.ActiveWorkCountForKind(canon) > 0 {
+		return false, fmt.Sprintf("本机存在活跃的 %s 引擎会话", label)
+	}
+	return true, ""
+}
+
 // drainDeliveriesIfIdle atomically checks Hub idleness and checkpoints state
 // under deliveryGate -> flushMu -> mu. If busy, all locks are released and a
 // nil release function is returned along with the blocking reason.

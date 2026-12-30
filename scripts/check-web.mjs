@@ -12712,6 +12712,275 @@ async function runFrontendPerfAndCacheTests() {
   }
 }
 
+async function runCLIUpdatesTests() {
+  const els = new Map();
+  const elListeners = new Map();
+  const makeEl = (id = "") => {
+    let html = "";
+    let htmlWrites = 0;
+    const el = {
+      id, hidden: true, value: "", textContent: "", title: "", href: "", open: false, disabled: false,
+      dataset: {}, style: { setProperty() {} },
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 0, clientHeight: 600, offsetWidth: 260,
+      selectedOptions: [],
+      get innerHTML() { return html; },
+      set innerHTML(v) { html = String(v); htmlWrites++; },
+      get _htmlWrites() { return htmlWrites; },
+      resetHtmlWrites() { htmlWrites = 0; },
+      addEventListener(ev, fn) {
+        const k = `${id}:${ev}`;
+        if (!elListeners.has(k)) elListeners.set(k, []);
+        elListeners.get(k).push(fn);
+      },
+      removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+      setAttribute() {}, removeAttribute() {}, focus() {}, select() {}, click() {}, scrollTo() {},
+      getBoundingClientRect() { return { left: 0, top: 0, right: 900, bottom: 40, width: 80, height: 32 }; },
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      closest: () => null,
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+    };
+    el.parentElement = el;
+    el.parentNode = el;
+    return el;
+  };
+  const getEl = (s) => {
+    if (!els.has(s)) els.set(s, makeEl(s));
+    return els.get(s);
+  };
+  const settingsFormEl = getEl("#settings-form");
+  for (const name of ["router_kind", "router_model", "router_effort", "worker_kind", "worker_model", "worker_effort", "router_args", "worker_cwd", "rotate_pct", "dream_at", "notify_lark", "notify_level", "notify_webhook"]) {
+    settingsFormEl[name] = makeEl(name);
+  }
+  settingsFormEl.router_kind.value = "codex";
+  settingsFormEl.worker_kind.value = "codex";
+
+  const cliCheckCalls = [];
+  const cliApplyCalls = [];
+  const cliGetCalls = [];
+  let cliSnap = {
+    ok: true,
+    checked_at: 1800000000000,
+    ttl_seconds: 21600,
+    refreshing: false,
+    outdated_count: 2,
+    outdated: [
+      { machine: "", machine_name: "Hub", kind: "codex", current: "0.177.3", latest: "0.180.0", source: "npm" },
+      { machine: "", machine_name: "Hub", kind: "agy", current: "1.5.30", latest: "1.6.4", source: "peer", peer_name: "WinPC" },
+    ],
+    upstream: {
+      codex: { kind: "codex", latest: "0.180.0", source: "npm" },
+      agy: { kind: "agy", latest: "1.6.4", source: "peer", peer_machine: "win1", peer_name: "WinPC" },
+      claude: { kind: "claude", latest: "2.1.358", source: "npm" },
+    },
+    machines: [
+      {
+        id: "", name: "Hub", local: true, online: true, os: "linux/amd64", status: "ok", probed_at: 1800000000000,
+        items: {
+          codex: {
+            kind: "codex", installed: true, version: "0.177.3", latest: "0.180.0", latest_source: "npm",
+            has_update: true, install_type: "launcher_wrapper", can_auto_upgrade: false,
+            upgrade_reason: "检测到自定义启动脚本封装", recommended_cmd: "npm i -g @openai/codex@latest",
+          },
+          agy: {
+            kind: "agy", installed: true, version: "1.5.30", latest: "1.6.4", latest_source: "peer", latest_peer: "WinPC",
+            has_update: true, install_type: "agy_self", can_auto_upgrade: true, is_router: true, recommended_cmd: "agy update",
+          },
+        },
+      },
+      {
+        id: "win1", name: "WinPC", local: false, online: true, os: "windows/amd64", status: "ok", probed_at: 1800000000000,
+        items: {
+          agy: {
+            kind: "agy", installed: true, version: "1.6.4", has_update: false, install_type: "agy_self", can_auto_upgrade: true, recommended_cmd: "agy update",
+          },
+          claude: {
+            kind: "claude", installed: true, version: "2.1.350", latest: "2.1.358", latest_source: "npm",
+            has_update: true, install_type: "npm_global", can_auto_upgrade: true, recommended_cmd: "npm i -g @anthropic-ai/claude-code@latest",
+          },
+        },
+      },
+      {
+        id: "legacy1", name: "OldNode", local: false, online: true, os: "linux/amd64", status: "unsupported", items: {},
+      },
+    ],
+  };
+
+  let confirmPrompts = [];
+  let nowMs = 1800000000000;
+  const ctx = {
+    console,
+    Date: class extends Date { static now() { return nowMs; } },
+    setTimeout: (fn) => { Promise.resolve().then(fn); return 1; },
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    cancelAnimationFrame() {},
+    confirm: (msg) => { confirmPrompts.push(String(msg)); return true; },
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
+    innerWidth: 1280, innerHeight: 800, isSecureContext: true,
+    navigator: { platform: "Win32", clipboard: { writeText: async () => {} } },
+    localStorage: { getItem: (k) => (k === "collie.settingsTab" ? JSON.stringify("collie") : null), setItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    location: {
+      href: "https://101.200.80.58/#/collie",
+      origin: "https://101.200.80.58",
+      pathname: "/", search: "", hash: "#/collie", hostname: "101.200.80.58", protocol: "https:",
+      replace(h) { this.hash = h; }, reload() {},
+    },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    MutationObserver: class { observe() {} },
+    EventSource: class {
+      static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
+      constructor() { this.readyState = 1; }
+      addEventListener() {}
+      close() { this.readyState = 2; }
+    },
+    Event: class { constructor(t) { this.type = t; } },
+    dispatchEvent() {},
+    addEventListener() {},
+    document: {
+      hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null,
+      hasFocus: () => true,
+      getElementById: (id) => getEl("#" + id),
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      createElement: (t) => makeEl(t),
+      addEventListener() {},
+    },
+    fetch: async (u, init = {}) => {
+      const url = String(u);
+      const ok = (body) => ({ ok: true, status: 200, headers: { get: () => "" }, json: async () => body });
+      if (url.includes("/api/cli/updates/check")) {
+        cliCheckCalls.push(url);
+        return ok(cliSnap);
+      }
+      if (url.includes("/api/cli/updates/apply")) {
+        const parsed = JSON.parse(init.body || "{}");
+        cliApplyCalls.push(parsed);
+        return ok({ ok: true, machine: parsed.machine, kind: parsed.kind, from: "1.5.30", to: "1.6.4", changed: true, status: cliSnap });
+      }
+      if (url.includes("/api/cli/updates")) {
+        cliGetCalls.push(url);
+        return ok(cliSnap);
+      }
+      if (url.includes("/api/version")) {
+        return ok({ policy: "notify", version: "v0.3.0", latest: "v0.3.1", has_update: true, outdated: ["Hub"] });
+      }
+      if (url.includes("/api/devices")) {
+        return ok({
+          hub: { name: "Hub", os: "linux/amd64", home: "/root", version: "v0.3.0", agents: ["codex", "agy"] },
+          devices: [
+            { id: "win1", name: "WinPC", kind: "machine", online: true, os: "windows/amd64", home: "C:\\Users\\wlc", version: "v0.3.1", agents: ["agy", "claude"] },
+            { id: "legacy1", name: "OldNode", kind: "machine", online: true, os: "linux/amd64", home: "/home/u", version: "v0.2.9", agents: ["codex"] },
+          ],
+          addresses: ["https://101.200.80.58"],
+          latest: "v0.3.1",
+        });
+      }
+      if (url.includes("/api/pair/new")) {
+        return ok({ code: "ABCD1234", expires: new Date(nowMs + 180000).toISOString() });
+      }
+      if (url.includes("/api/super/settings")) {
+        return ok({
+          settings: {
+            router_kind: "agy", router_machine: "hub", worker_kind: "codex", worker_cwd: "~", notify_level: "normal",
+            roles: [], workflow: { mode: "fast", steps: { plan_first: "fast", split_roles: "fast", full_test: "fast", release_smoke: "fast", chrome_qa: "fast" } },
+            update_policy: "notify", update_repo: "",
+          },
+          policies: [], router_dir: "~/.collie/router",
+        });
+      }
+      if (url.includes("/api/github/status")) return ok({ configured: false, ok: false });
+      if (url.includes("/api/super/lark")) return ok({ ready: false, problem: "not logged in" });
+      if (url.includes("/api/super")) return ok({ router: { alive: true, status: "idle", kind: "agy", machine: "" }, entries: [], workers: [], pending: [] });
+      return ok({ ok: true, machines: [{ id: "", name: "Hub", os: "linux/amd64", local: true, online: true, agents: ["codex", "agy"] }], agents: [], shells: [], projects: [], sessions: [], hubs: [], session_meta: {} });
+    },
+  };
+  ctx.window = ctx; ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+  vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+  vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+  vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+  vm.runInContext(withFixture(appJS, "applyUpdateIndicators, loadDevices, openPanel, checkCLIUpdatesNow, setViewForTest: (v) => { view = v; }"), ctx, { filename: "web/app.js" });
+  await new Promise((r) => setTimeout(r, 60));
+
+  // 1) Merged sidebar indicator on #update-note and #nav-devices (Collie + CLI updates)
+  const note = getEl("#update-note");
+  const navDev = getEl("#nav-devices");
+  assert.equal(note.hidden, false, "Sidebar #update-note must show when Collie or CLI updates exist");
+  assert(note.title.includes("Collie v0.3.1") && note.title.includes("智能体 CLI 有 2 项可更新") && note.title.includes("peer"),
+    `Merged #update-note title must include both Collie and CLI peer updates, got: ${note.title}`);
+  assert.equal(navDev.title, note.title, "#nav-devices tooltip must match merged update summary");
+
+  // policy=off with 0 CLI updates stays hidden
+  ctx.fixture.applyUpdateIndicators({ policy: "off", has_update: true, latest: "v0.3.1", outdated: ["Hub"] }, { ok: true, outdated: [], machines: [] });
+  assert.equal(note.hidden, true, "Sidebar #update-note must stay hidden when policy=off and no CLI updates");
+
+  // 2) #/devices rendering, launcher copy-only degradation, peer badge, legacy graceful fallback, devSig anti-flicker
+  ctx.fixture.setViewForTest("devices");
+  const devBody = getEl("#devices-body");
+  devBody.resetHtmlWrites();
+  await ctx.fixture.loadDevices();
+  const devHTML = devBody.innerHTML;
+  assert.equal(devBody._htmlWrites, 1, "Initial loadDevices must render #devices-body once");
+  assert(devHTML.includes('id="cli-updates-check-btn"') && devHTML.includes("检查 CLI 更新"), "#/devices header must include CLI check button");
+  assert(devHTML.includes("0.177.3 → 0.180.0") && devHTML.includes("复制命令"), "Outdated launcher codex must show old → new and copyable command");
+  assert(!devHTML.includes('data-cli-upgrade="codex"'), "Custom launcher wrapper codex must NOT expose auto-upgrade button");
+  assert(devHTML.includes("1.5.30 → 1.6.4") && devHTML.includes('data-cli-upgrade="agy"'), "Outdated writable agy must show old → new and upgrade button");
+  assert(devHTML.includes("来源：peer WinPC"), "Peer-sourced agy update must indicate peer source");
+  assert(devHTML.includes("OldNode") && devHTML.includes("Codex"), "Legacy unsupported node must still render cleanly without crashing");
+
+  // Unchanged 5s poll must NOT rewrite #devices-body.innerHTML (QR anti-flicker)
+  nowMs += 5000;
+  await ctx.fixture.loadDevices();
+  assert.equal(devBody._htmlWrites, 1, "Unchanged 5s poll with CLI update state must NOT rewrite #devices-body.innerHTML");
+
+  // 3) Click check CLI updates button -> POST /api/cli/updates/check
+  for (const fn of (elListeners.get("#devices-body:click") || [])) {
+    await fn({ target: { closest: (s) => s === "button" ? { dataset: { cliCheck: "" } } : null } });
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(cliCheckCalls.length, 1, "Clicking 检查 CLI 更新 must POST /api/cli/updates/check");
+
+  // 4) Click upgrade on router engine agy -> prompts secondary warning and sends confirm_router=true
+  confirmPrompts = [];
+  for (const fn of (elListeners.get("#devices-body:click") || [])) {
+    await fn({
+      target: {
+        closest: (s) => s === "button" ? {
+          dataset: { cliUpgrade: "agy", machine: "", machineName: "Hub", isRouter: "1", from: "1.5.30", to: "1.6.4" },
+        } : null,
+      },
+    });
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(cliApplyCalls.length, 1, "Clicking agy upgrade must POST /api/cli/updates/apply");
+  assert.equal(cliApplyCalls[0].confirm_router, true, "Router engine upgrade must send confirm_router=true after confirmation");
+  assert(confirmPrompts.some((m) => m.includes("主脑")), "Router engine confirmation must warn about brief router interruption");
+
+  // 5) #/settings summary strip reuses CLI update cache below #auto-update-sec
+  ctx.fixture.setViewForTest("settings");
+  ctx.fixture.openPanel("settings");
+  await new Promise((r) => setTimeout(r, 50));
+  const panelHTML = getEl("#panel-body").innerHTML;
+  const autoIdx = panelHTML.indexOf('id="auto-update-sec"');
+  const cliIdx = panelHTML.indexOf('id="cli-updates-summary"');
+  assert(autoIdx >= 0 && cliIdx > autoIdx, "Settings must render #cli-updates-summary directly below #auto-update-sec");
+  assert(panelHTML.includes("智能体 CLI 版本") && panelHTML.includes("2 项可更新") && panelHTML.includes('href="#/devices"'),
+    "Settings CLI summary must display status and link to #/devices");
+  for (const fn of (elListeners.get("#panel-body:click") || [])) {
+    await fn({ target: { closest: (s) => s === "[data-cli-set-check]" ? { dataset: { cliSetCheck: "" } } : null } });
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(cliCheckCalls.length, 2, "Clicking 立即检查 in settings CLI summary must call /api/cli/updates/check");
+}
+
 await runGithubPatAndProjectRepoTests();
 await runDualStateStreamingAndRecoveryTests();
 await runComposerProjectCapsuleTests();
@@ -12724,5 +12993,6 @@ runAgentIconsPlan1Tests();
 await runAutoUpdateSettingsTests();
 await runTimelineAgentLeadingIconTests();
 await runFrontendPerfAndCacheTests();
+await runCLIUpdatesTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery + composer-project-capsule + workflow-mode-octocat + md-inline-code-link-fix-alpine-slate-radius-polish + composer-models-swr-lock + idle-safe-auto-reload + composer-dual-layer-tray-borderless + notebook-swr-prewarm-context-menu + agent-icons-plan1 + auto-update-scheme-a + timeline-agent-leading-icons + perf-swr-cache-prefetch).");
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery + composer-project-capsule + workflow-mode-octocat + md-inline-code-link-fix-alpine-slate-radius-polish + composer-models-swr-lock + idle-safe-auto-reload + composer-dual-layer-tray-borderless + notebook-swr-prewarm-context-menu + agent-icons-plan1 + auto-update-scheme-a + timeline-agent-leading-icons + perf-swr-cache-prefetch + cli-updates-check-and-apply).");

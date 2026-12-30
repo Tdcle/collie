@@ -678,6 +678,9 @@ func (s *Server) hubRoutes(mux *http.ServeMux) {
 	api("POST /api/update", s.handleHubUpdate)
 	api("POST /api/update/check", s.handleUpdateCheck)
 	api("POST /api/update/apply", s.handleUpdateApply)
+	api("GET /api/cli/updates", s.handleCLIUpdates)
+	api("POST /api/cli/updates/check", s.handleCLIUpdatesCheck)
+	api("POST /api/cli/updates/apply", s.handleCLIUpdateApply)
 	api("GET /api/client/android/latest", s.androidLatest)
 	api("GET /api/client/android/apk", s.androidDownload)
 	api("POST /api/client/android/publish", s.androidPublish)
@@ -1002,6 +1005,7 @@ func (s *Server) nodeConnect(w http.ResponseWriter, r *http.Request) {
 		s.sup.scheduleOfflineQueueWake(m.ID)
 	}
 	go s.warmMachineModelsAsync(m.ID, m.Agents)
+	go s.warmCLIUpdatesAsync(m.ID)
 	log.Printf("node %s (%s) connected from %s", m.ID, m.Name, r.RemoteAddr)
 	<-sess.CloseChan()
 	if s.fleet.detach(m.ID, m) && s.sup != nil {

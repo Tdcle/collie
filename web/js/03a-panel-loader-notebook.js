@@ -388,6 +388,7 @@
     enhanceSelects(body);
     if (typeof ghPatState !== "undefined" && ghPatState) renderGithubPatCard?.();
     if (typeof autoUpdateState !== "undefined" && autoUpdateState) renderAutoUpdateCard?.();
+    if (typeof cliUpdateState !== "undefined" && cliUpdateState) renderCLIUpdatesSummary?.();
     if (larkLastData) renderLarkStatus(larkLastData);
     if (pendingSettingsFocus === "github") {
       pendingSettingsFocus = "";
@@ -441,6 +442,7 @@
         body._loadedPanel = scope;
         if (typeof ghPatState === "undefined" || !ghPatState) loadGithubPatStatus?.(req);
         if (typeof autoUpdateState === "undefined" || !autoUpdateState) loadAutoUpdateStatus?.(req);
+        if (typeof cliUpdateState === "undefined" || !cliUpdateState) loadCLIUpdatesStatus?.(req);
         if (!larkLastData) {
           api("/api/super/lark", { signal: req.controller.signal }).then((l) => {
             if (!req.current()) return;
@@ -602,6 +604,7 @@
           const settingsP = read("/api/super/settings");
           loadGithubPatStatus(req);
           loadAutoUpdateStatus(req);
+          loadCLIUpdatesStatus?.(req);
           read("/api/super/lark").then((l) => {
             if (!req.current()) return;
             larkLastData = l;

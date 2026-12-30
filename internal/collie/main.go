@@ -133,6 +133,7 @@ func serve() {
 	go func() { defer close(runDone); sup.Run(ctx) }()
 	go srv.refreshHostProjects(ctx)
 	go srv.warmMachineModelsAsync("", srv.fleet.localAgents(home, false))
+	go srv.warmCLIUpdatesAsync("")
 
 	hs := &http.Server{Handler: srv.Routes(), ReadHeaderTimeout: 10 * time.Second}
 	shutdownDone := make(chan struct{})

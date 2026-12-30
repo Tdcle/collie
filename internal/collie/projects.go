@@ -837,6 +837,7 @@ func (s *Server) purgeMachineData(machine string) {
 	if s.fleet != nil {
 		s.fleet.purgeMachine(machine)
 	}
+	s.cliUpdateMgr().deleteMachineCache(machine)
 
 	// 1. Remove projects and dismissed project tombstones for this machine.
 	removedProjIDs := map[string]bool{}

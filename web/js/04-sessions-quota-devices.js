@@ -1217,41 +1217,61 @@
     for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] < b[i];
     return false;
   };
-  function applyUpdateIndicators(r) {
-    if (!r) return;
-    const pol = r.policy || "notify";
+  const cliUpgradingKeys = new Set();
+  registerAutoReloadBlocker(() => cliUpgradingKeys.size ? "cli-upgrade-busy" : "");
+
+  function applyUpdateIndicators(r, cli) {
+    if (r !== undefined) collieUpdateIndicatorState = r;
+    if (cli !== undefined) cliUpdateState = cli;
+    const cur = collieUpdateIndicatorState;
+    const cliCur = cliUpdateState;
+    const pol = cur?.policy || "notify";
     const n = $("#update-note");
+    const navDev = $("#nav-devices");
     const pill = $("#top-update-pill");
     const pillVer = $("#top-update-ver");
-    if (pol === "off") {
-      if (n) { n.hidden = true; n.title = ""; }
-      if (pill) { pill.hidden = true; pill.title = ""; }
-      return;
-    }
-    const hasOutdated = Boolean(r.outdated?.length);
-    const hasHubUpdate = Boolean(r.has_update && r.latest);
-    const pendingIdle = Boolean(pol === "auto_idle" && r.pending_idle_restart);
+    const hasOutdated = Boolean(cur?.outdated?.length);
+    const hasHubUpdate = Boolean(cur?.has_update && cur?.latest);
+    const pendingIdle = Boolean(pol === "auto_idle" && cur?.pending_idle_restart);
+    const collieActive = pol !== "off" && (hasOutdated || pendingIdle);
+    const cliOutdated = Array.isArray(cliCur?.outdated) ? cliCur.outdated : [];
+
     if (n) {
-      n.hidden = !hasOutdated && !pendingIdle;
-      if (pendingIdle) {
-        n.title = `Collie ${r.staged_tag || r.latest || ""} 已校验暂存，等待空闲自动重启${r.idle_block_reason ? "（" + r.idle_block_reason + "）" : ""}`;
-      } else if (hasOutdated) {
-        n.title = `Collie ${r.latest} 已发布，可以更新：${r.outdated.join("、")}（看「设备」页或「设置 → 自动更新」）`;
-      } else {
-        n.title = "";
+      const showNote = collieActive || cliOutdated.length > 0;
+      n.hidden = !showNote;
+      const parts = [];
+      if (collieActive) {
+        if (pendingIdle) {
+          parts.push(`Collie ${cur.staged_tag || cur.latest || ""} 已校验暂存，等待空闲自动重启${cur.idle_block_reason ? "（" + cur.idle_block_reason + "）" : ""}`);
+        } else {
+          parts.push(`Collie ${cur.latest} 已发布，可以更新：${cur.outdated.join("、")}（看「设备」页或「设置 → 自动更新」）`);
+        }
       }
+      if (cliOutdated.length > 0) {
+        const preview = cliOutdated.slice(0, 4).map((x) => `${x.machine_name || (x.machine ? x.machine : "Hub")} ${x.kind} ${x.current}→${x.latest}${x.source === "peer" ? "(peer)" : ""}`).join("、");
+        parts.push(`智能体 CLI 有 ${cliOutdated.length} 项可更新：${preview}${cliOutdated.length > 4 ? " 等" : ""}`);
+      }
+      n.textContent = collieActive ? "有新版" : "CLI 更新";
+      const mergedTitle = parts.join("；");
+      n.title = mergedTitle;
+      if (navDev) navDev.title = mergedTitle || "管理已连接的电脑与节点";
     }
     if (pill) {
-      const showPill = pendingIdle || (pol === "notify" && (hasHubUpdate || hasOutdated));
-      pill.hidden = !showPill;
-      if (pendingIdle) {
-        if (pillVer) pillVer.textContent = "待空闲升级";
-        pill.title = `Collie ${r.staged_tag || r.latest || ""} 已校验暂存，等待空闲自动重启`;
-      } else if (showPill) {
-        if (pillVer) pillVer.textContent = r.latest ? `新版 ${r.latest}` : "有新版";
-        pill.title = `发现 Collie ${r.latest || "新版本"}，点击前往设置一键更新`;
-      } else {
+      if (pol === "off" || !cur) {
+        pill.hidden = true;
         pill.title = "";
+      } else {
+        const showPill = pendingIdle || (pol === "notify" && (hasHubUpdate || hasOutdated));
+        pill.hidden = !showPill;
+        if (pendingIdle) {
+          if (pillVer) pillVer.textContent = "待空闲升级";
+          pill.title = `Collie ${cur.staged_tag || cur.latest || ""} 已校验暂存，等待空闲自动重启`;
+        } else if (showPill) {
+          if (pillVer) pillVer.textContent = cur.latest ? `新版 ${cur.latest}` : "有新版";
+          pill.title = `发现 Collie ${cur.latest || "新版本"}，点击前往设置一键更新`;
+        } else {
+          pill.title = "";
+        }
       }
     }
   }
@@ -1261,18 +1281,81 @@
     pendingSettingsFocus = "update";
   });
   async function checkUpdates() {
+    const [verRes, cliRes] = await Promise.allSettled([
+      api("/api/version"),
+      api("/api/cli/updates"),
+    ]);
+    const nextVer = verRes.status === "fulfilled" ? verRes.value : undefined;
+    const rawCli = cliRes.status === "fulfilled" ? cliRes.value : undefined;
+    const nextCli = rawCli && Array.isArray(rawCli.machines) && Array.isArray(rawCli.outdated) ? rawCli : undefined;
+    if (nextVer !== undefined || nextCli !== undefined) {
+      applyUpdateIndicators(nextVer, nextCli);
+      if (nextCli !== undefined) renderCLIUpdatesSummary?.();
+    }
+  }
+  async function checkCLIUpdatesNow() {
+    if (cliUpdateChecking) return;
+    cliUpdateChecking = true;
+    renderCLIUpdatesSummary?.();
+    if (view === "devices") loadDevices();
     try {
-      const r = await api("/api/version");
-      applyUpdateIndicators(r);
-    } catch {}
+      const res = await api("/api/cli/updates/check", { body: {} });
+      if (res && Array.isArray(res.machines) && Array.isArray(res.outdated)) {
+        cliUpdateState = res;
+        applyUpdateIndicators(undefined, res);
+        toast(res.outdated_count > 0 ? `CLI 检测完成，发现 ${res.outdated_count} 项可更新` : "CLI 检测完成，当前均为最新");
+      }
+    } catch (err) {
+      toast(err?.message || "检查 CLI 更新失败", "attn");
+    } finally {
+      cliUpdateChecking = false;
+      renderCLIUpdatesSummary?.();
+      if (view === "devices") loadDevices();
+    }
   }
   checkUpdates();
   setInterval(checkUpdates, 30 * 60 * 1000);
   let pairOS = /Windows/i.test(navigator.userAgent) ? "win" : "unix";
   // Which agents a computer has: nothing when not known (an older node).
-  const agentsTag = (list) => !Array.isArray(list) ? ""
-    : list.length ? `<span class="agent-chips" title="这台电脑已安装的 Agent">${list.map((k) => `<span class="agent-chip">${GLYPHS[k] || ""}<span>${esc(AGENT_LABEL[k] || k)}</span></span>`).join("")}</span>`
-    : `<span class="tag attn" title="未找到 codex 或 agy 命令，请安装后重连">未装 Agent</span>`;
+  const agentsTag = (list, machineId = "", machineName = "", cliMach = null) => {
+    const cliOk = cliMach && cliMach.status === "ok" && cliMach.items && typeof cliMach.items === "object";
+    let kindsToShow = Array.isArray(list) ? [...list] : [];
+    if (cliOk) {
+      for (const k of ["codex", "agy", "claude"]) {
+        if (cliMach.items[k]?.installed && !kindsToShow.includes(k)) kindsToShow.push(k);
+      }
+    }
+    if (!Array.isArray(list) && kindsToShow.length === 0) return "";
+    if (!kindsToShow.length) return `<span class="tag attn" title="未找到 codex 或 agy 命令，请安装后重连">未装 Agent</span>`;
+    const chips = kindsToShow.map((k) => {
+      const label = AGENT_LABEL[k] || k;
+      const item = cliOk ? cliMach.items[k] : null;
+      if (!item || !item.installed) {
+        return `<span class="agent-chip">${GLYPHS[k] || ""}<span>${esc(label)}</span></span>`;
+      }
+      const hasUpd = Boolean(item.has_update && item.latest && item.version);
+      const upgKey = `${machineId || ""}\x00${k}`;
+      const busy = cliUpgradingKeys.has(upgKey);
+      const srcNote = item.latest_source === "peer"
+        ? `（来源：peer ${item.latest_peer || "同网节点"}）`
+        : item.latest_source === "npm" ? "（来源：npm）" : "";
+      const tipParts = [`${label}${item.version ? " " + item.version : ""}`];
+      if (hasUpd) tipParts.push(`发现新版本 ${item.latest}${srcNote}`);
+      if (!item.can_auto_upgrade && item.upgrade_reason) tipParts.push(item.upgrade_reason);
+      const verHTML = hasUpd
+        ? `<span class="cli-ver mono">${esc(item.version)} → ${esc(item.latest)}</span>`
+        : item.version ? `<span class="cli-ver mono">${esc(item.version)}</span>` : "";
+      const showUpgBtn = Boolean(item.can_auto_upgrade && (hasUpd || k === "agy"));
+      const upgBtn = showUpgBtn
+        ? `<button type="button" class="cli-act-btn ${hasUpd ? "primary" : ""}" data-cli-upgrade="${esc(k)}" data-machine="${esc(machineId || "")}" data-machine-name="${esc(machineName || "")}" data-is-router="${item.is_router ? "1" : "0"}" data-from="${esc(item.version || "")}" data-to="${esc(item.latest || "")}" ${busy ? "disabled" : ""} title="${esc(hasUpd ? "仅在空闲时手动升级" : "手动触发 agy update（仅空闲时执行）")}">${busy ? "升级中…" : (hasUpd ? "升级" : "更新")}</button>`
+        : "";
+      const copyBtn = hasUpd && item.recommended_cmd
+        ? `<button type="button" class="cli-act-btn" data-copy="${esc(item.recommended_cmd)}" title="${esc((item.upgrade_reason ? item.upgrade_reason + " · " : "") + "复制升级命令：" + item.recommended_cmd)}">复制命令</button>`
+        : "";
+      return `<span class="agent-chip ${hasUpd ? "cli-outdated" : ""}" title="${esc(tipParts.join(" · "))}">${GLYPHS[k] || ""}<span>${esc(label)}</span>${verHTML}${upgBtn}${copyBtn}</span>`;
+    }).join("");
+    return `<span class="agent-chips" title="这台电脑已安装的 Agent">${chips}</span>`;
+  };
   const verTag = (have, latest, cmd) => !have ? "" : isOld(have, latest)
     ? `<span class="tag attn" title="${esc("更新：" + cmd)}">${esc(have)} → ${esc(latest)}</span>` : `<span class="mono">${esc(have)}</span>`;
   const updateRow = (have, latest, cmd, note, id, name) => isOld(have, latest)
@@ -1282,10 +1365,11 @@
     const seq = ++devReqSeq;
     const body = $("#devices-body");
     const fresh = (k) => pairing[k] && pairing[k].expires - Date.now() > 15000;
-    let r;
+    let r, cliResp;
     try {
-      [r] = await Promise.all([
+      [r, cliResp] = await Promise.all([
         api("/api/devices"),
+        api("/api/cli/updates").catch(() => null),
         !fresh("browser") ? newCode("browser").catch(() => {}) : Promise.resolve(),
       ]);
     } catch (err) {
@@ -1295,6 +1379,15 @@
       return;
     }
     if (seq !== devReqSeq || view !== "devices" || !body) return;
+    if (cliResp && Array.isArray(cliResp.machines) && Array.isArray(cliResp.outdated)) {
+      cliUpdateState = cliResp;
+      applyUpdateIndicators(undefined, cliResp);
+      renderCLIUpdatesSummary?.();
+    }
+    const cliByMachine = new Map();
+    for (const cm of (cliUpdateState?.machines || [])) {
+      cliByMachine.set(cm.id || "", cm);
+    }
     const addrs = r.addresses || [];
     if (!addrs.includes(devAddr)) devAddr = addrs[0] || location.origin;
     const pb = pairing.browser;
@@ -1312,6 +1405,18 @@
     const hasLocalAgents = Array.isArray(r.hub.agents) && r.hub.agents.length > 0;
     const hubRelay = !hasLocalAgents;
     const brainId = sup.router ? (sup.router.machine || "") : null;
+    const cliSig = JSON.stringify([
+      cliUpdateChecking,
+      [...cliUpgradingKeys].sort(),
+      (cliUpdateState?.machines || []).map((m) => [
+        m.id || "", m.status || "", m.probed_at || 0,
+        Object.entries(m.items || {}).sort((a, b) => a[0].localeCompare(b[0])).map(([k, v]) => [
+          k, Boolean(v?.installed), v?.version || "", v?.latest || "", v?.latest_source || "",
+          Boolean(v?.has_update), Boolean(v?.can_auto_upgrade), v?.recommended_cmd || "",
+          v?.upgrade_reason || "", Boolean(v?.is_router),
+        ]),
+      ]),
+    ]);
     const devSig = JSON.stringify([
       r,
       devAddr,
@@ -1319,6 +1424,7 @@
       brainId,
       pb?.code || "",
       pm?.code || "",
+      cliSig,
       hubs.map((h) => [h.key, h.name, h.url, Boolean(remote.get(h.key)?.online)]),
     ]);
     if (body._devSig === devSig) {
@@ -1373,12 +1479,12 @@
         </div>
       </div>
 
-      <div class="card"><div class="card-h"><span class="card-h-main">已接入的电脑与中枢</span><span class="card-h-sub">共 ${totalNodes} 台设备</span></div><ul class="rows">
+      <div class="card"><div class="card-h"><span class="card-h-main">已接入的电脑与中枢</span><span class="card-h-acts"><span class="card-h-sub">共 ${totalNodes} 台设备</span><button type="button" class="btn small ghost" id="cli-updates-check-btn" data-cli-check ${cliUpdateChecking ? "disabled" : ""}>${cliUpdateChecking ? "检查中…" : "检查 CLI 更新"}</button></span></div><ul class="rows">
         <li class="row dev-row">
           <span class="dev-ico">${osGlyph(r.hub.os, hubRelay)}<span class="dot online"></span></span>
           <div>
             <div class="meta"><b>${esc(r.hub.name)}</b><span class="tag">${hubRelay ? "Hub 中枢" : "Hub 服务"}</span>${hubRelay ? `<span class="tag relay">云端中继</span>` : ""}${brainId === "" ? `<span class="tag brain">Collie 大脑</span>` : ""}<span class="tag online-pill">在线</span>${r.hub.os ? `<span>${esc(r.hub.os)}</span>` : ""}${verTag(r.hub.version, r.latest, hubCmd)}</div>
-            <div class="dev-sub"><span class="dev-path">${esc(tilde(r.hub.home))}</span>${hubRelay ? `<span class="muted" style="font-size:12px">负责消息路由与跨端同步</span>` : agentsTag(r.hub.agents)}</div>
+            <div class="dev-sub"><span class="dev-path">${esc(tilde(r.hub.home))}</span>${hubRelay ? `<span class="muted" style="font-size:12px">负责消息路由与跨端同步</span>` : agentsTag(r.hub.agents, "", r.hub.name, cliByMachine.get(""))}</div>
             ${updateRow(r.hub.version, r.latest, hubCmd, "装 hub 时加过 --url 等参数的话照样带上", "", r.hub.name)}
           </div>
           <div class="dev-acts"><button class="btn ghost small" data-rename-dev="hub" data-name="${esc(r.hub.name)}">改名</button><span class="right">运行中</span></div></li>
@@ -1389,7 +1495,7 @@
           <span class="dev-ico">${osGlyph(d.os)}<span class="dot ${d.online ? "online" : "offline"}"></span></span>
           <div>
             <div class="meta"><b>${esc(d.name)}</b>${brainId === d.id ? `<span class="tag brain">Collie 大脑</span>` : ""}${d.online ? `<span class="tag online-pill">在线</span>` : `<span class="tag">离线 · 上次 ${when(d.last_seen)}</span>`}<span>${esc(d.os || "")}</span>${verTag(d.version, r.latest, dCmd)}</div>
-            <div class="dev-sub">${d.home ? `<span class="dev-path">${esc(tilde(d.home))}</span>` : ""}${d.online ? agentsTag(d.agents) : ""}</div>
+            <div class="dev-sub">${d.home ? `<span class="dev-path">${esc(tilde(d.home))}</span>` : ""}${d.online ? agentsTag(d.agents, d.id, d.name, cliByMachine.get(d.id)) : ""}</div>
             ${updateRow(d.version, r.latest, dCmd, "", d.id, d.name)}
             ${!d.online ? (pm ? `<div class="update-cmd"><p class="pair-hint muted">在「${esc(d.name)}」终端执行以下命令即可恢复上线并配置守护进程与开机自启（自动复用原设备，不重复创建）：</p><div class="code"><span>${esc(reconnectCmd)}</span><button class="icon-btn" data-copy="${esc(reconnectCmd)}" title="复制"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg></button></div></div>` : `<div class="update-cmd"><p class="pair-hint muted">这台电脑当前离线；若需恢复上线或修复后台守护进程：<button class="btn small" data-reconnect-dev="${esc(d.id)}" data-os-hint="${esc(d.os || "")}">生成重连命令</button></p></div>`) : ""}
           </div>
@@ -1466,6 +1572,52 @@
     try {
       if (b.dataset.os) { pairOS = b.dataset.os; loadDevices(); }
       else if (b.dataset.copy) { await copy(b.dataset.copy); toast("已复制"); }
+      else if (b.dataset.cliCheck !== undefined) { await checkCLIUpdatesNow(); }
+      else if (b.dataset.cliUpgrade) {
+        const kind = b.dataset.cliUpgrade;
+        const machine = b.dataset.machine || "";
+        const machineName = b.dataset.machineName || (machine || "Hub");
+        const label = AGENT_LABEL[kind] || kind;
+        const fromVer = b.dataset.from || "";
+        const toVer = b.dataset.to || "";
+        const isRouter = b.dataset.isRouter === "1";
+        const key = `${machine}\x00${kind}`;
+        if (cliUpgradingKeys.has(key)) return;
+        let confirmRouter = false;
+        const verPart = fromVer && toVer && fromVer !== toVer ? `（${fromVer} → ${toVer}）` : "";
+        if (isRouter) {
+          if (!confirm(`「${label}」正承载 ${machineName} 上的 Collie 主脑。\n升级${verPart}可能会短暂中断当前主脑会话，确定在空闲状态下继续吗？`)) return;
+          confirmRouter = true;
+        } else if (!confirm(`在空闲状态下升级「${machineName}」上的 ${label}${verPart}？\n若该引擎当前有活跃任务，后端会自动拒绝。`)) {
+          return;
+        }
+        cliUpgradingKeys.add(key);
+        loadDevices();
+        try {
+          let res;
+          try {
+            res = await api("/api/cli/updates/apply", { body: { machine, kind, confirm_router: confirmRouter } });
+          } catch (err) {
+            if (err?.status === 409 && err?.data?.needs_confirm_router && !confirmRouter) {
+              if (!confirm(err.message + `\n确定继续升级「${machineName}」上的 ${label}${verPart} 吗？`)) return;
+              res = await api("/api/cli/updates/apply", { body: { machine, kind, confirm_router: true } });
+            } else {
+              throw err;
+            }
+          }
+          if (res?.status && Array.isArray(res.status.machines)) {
+            cliUpdateState = res.status;
+            applyUpdateIndicators(undefined, res.status);
+            renderCLIUpdatesSummary?.();
+          }
+          toast(res?.changed ? `已升级 ${label}：${res.from || "—"} → ${res.to || "—"}` : `${label} 升级完成（当前 ${res?.to || fromVer || "—"}）`);
+        } catch (err) {
+          toast(err?.message || "CLI 升级失败", "attn");
+        } finally {
+          cliUpgradingKeys.delete(key);
+          loadDevices();
+        }
+      }
       else if (b.id === "new-node-code") { await newCode("machine"); loadDevices(); }
       else if (b.dataset.reconnectDev) {
         if (/^windows/i.test(b.dataset.osHint || "")) pairOS = "win";

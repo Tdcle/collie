@@ -62,6 +62,7 @@ type EngineHandle struct {
 	identity       SessionRef // immutable reservation identity
 	manager        *EngineManager
 	driver         EngineDriver
+	driverName     string
 	sessionState   string // guarded by manager.mu: starting, running, idle, waiting_input
 	mu             sync.Mutex
 	ring           []EngineRecord
@@ -104,11 +105,13 @@ func (m *EngineManager) open(ctx context.Context, s OpenSpec, reserve func(Sessi
 		return nil, SessionRef{}, errors.New("unknown structured engine driver: " + s.Driver)
 	}
 	m.epoch++
+	driverName := firstNonEmpty(s.Driver, appDriver)
 	s.HandleID, s.Epoch = uuid4(), m.epoch
 	h := &EngineHandle{
 		identity:     SessionRef{WorkerID: s.WorkerID, HandleID: s.HandleID, Epoch: s.Epoch},
 		manager:      m,
 		driver:       factory(),
+		driverName:   driverName,
 		sessionState: "starting",
 		ring:         make([]EngineRecord, m.history),
 		done:         make(chan struct{}),
@@ -177,6 +180,42 @@ func (m *EngineManager) ActiveWorkCount() int {
 	count := 0
 	for _, h := range m.active {
 		if h == nil {
+			continue
+		}
+		if h.sessionState == "starting" || h.sessionState == "running" || h.sessionState == "waiting_input" {
+			count++
+		}
+	}
+	return count
+}
+
+func engineDriverToKind(driver string) string {
+	switch driver {
+	case appDriver:
+		return "codex"
+	case acpDriver:
+		return "agy"
+	default:
+		return kinds[driver]
+	}
+}
+
+// ActiveWorkCountForKind returns the number of active engine handles matching
+// the given canonical agent kind that are starting, running a turn, or waiting
+// for user input. Nil-safe.
+func (m *EngineManager) ActiveWorkCountForKind(kind string) int {
+	canon := kinds[kind]
+	if m == nil || canon == "" {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	count := 0
+	for _, h := range m.active {
+		if h == nil {
+			continue
+		}
+		if engineDriverToKind(h.driverName) != canon {
 			continue
 		}
 		if h.sessionState == "starting" || h.sessionState == "running" || h.sessionState == "waiting_input" {

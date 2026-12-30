@@ -3,7 +3,18 @@
 /* Settings grid order: keep GitHub PAT & Auto-Update as independent instant-save cards before sticky .set-actions */
 #github-pat-sec { order: 5; }
 #auto-update-sec { order: 6; }
-.set-actions { order: 7; }
+#cli-updates-summary { order: 7; }
+.set-actions { order: 8; }
+
+.cli-upd-strip {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px 14px;
+  flex-wrap: wrap; padding: 11px 16px;
+}
+.cli-upd-main { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.cli-upd-title { font-size: 13px; font-weight: 600; color: var(--fg); white-space: nowrap; }
+.cli-upd-desc { font-size: 12px; line-height: 1.4; }
+.cli-upd-acts { display: flex; align-items: center; gap: 6px; flex: none; }
+.cli-upd-acts a.btn { text-decoration: none; display: inline-flex; align-items: center; }
 
 .auto-update-sec { gap: 10px; transition: border-color .18s, box-shadow .18s; }
 .auto-update-sec.is-focus {

@@ -502,6 +502,9 @@
   let autoUpdateBusy = false;
   let autoUpdateMsg = "";
   let autoUpdateMsgKind = "";
+  let collieUpdateIndicatorState = null;
+  let cliUpdateState = null;
+  let cliUpdateChecking = false;
 
   const UPD_POLICY_ITEMS = [
     { key: "off", label: "关闭", desc: "关闭自动检测与自动升级，仍可手动点「检查更新」。" },
@@ -605,6 +608,54 @@
     sec.classList?.add("is-focus");
     sec.scrollIntoView?.({ block: "center", behavior: "smooth" });
     setTimeout(() => sec.classList?.remove("is-focus"), 2400);
+  }
+
+  function cliUpdatesSummaryInnerHTML(st = cliUpdateState) {
+    const outdated = Array.isArray(st?.outdated) ? st.outdated : [];
+    let pillCls = "is-muted";
+    let pillText = "等待检测";
+    let desc = "按 6 小时缓存检测各在线机器上的 codex / agy / claude 版本";
+    if (cliUpdateChecking) {
+      pillCls = "is-muted";
+      pillText = "检查中…";
+    } else if (outdated.length > 0) {
+      pillCls = "is-attn";
+      pillText = `${outdated.length} 项可更新`;
+      const preview = outdated.slice(0, 2).map((x) => `${x.machine_name || (x.machine ? x.machine : "Hub")} ${x.kind} ${x.current} → ${x.latest}`).join(" · ");
+      desc = outdated.length > 2 ? `${preview} 等 ${outdated.length} 项` : preview;
+    } else if (st && Array.isArray(st.machines) && st.checked_at) {
+      pillCls = "is-ok";
+      pillText = "均为最新";
+      desc = `最近检测：${fullTime(st.checked_at)}（仅空闲时手动升级）`;
+    }
+    return `<div class="cli-upd-main">
+        <span class="cli-upd-title">智能体 CLI 版本</span>
+        <span class="upd-pill ${pillCls}" id="cli-upd-sum-pill">${esc(pillText)}</span>
+        <span class="cli-upd-desc muted" id="cli-upd-sum-desc">${esc(desc)}</span>
+      </div>
+      <div class="cli-upd-acts">
+        <button type="button" class="btn small" id="cli-upd-sum-check" data-cli-set-check ${cliUpdateChecking ? "disabled" : ""}>${cliUpdateChecking ? "检查中…" : "立即检查"}</button>
+        <a class="btn small ghost" href="#/devices">前往设备页</a>
+      </div>`;
+  }
+
+  function renderCLIUpdatesSummary() {
+    const el = $("#cli-updates-summary");
+    if (!el) return;
+    el.innerHTML = cliUpdatesSummaryInnerHTML(cliUpdateState);
+  }
+
+  async function loadCLIUpdatesStatus(req = null) {
+    if (cliUpdateState) renderCLIUpdatesSummary();
+    try {
+      const r = await api("/api/cli/updates", req?.controller ? { signal: req.controller.signal } : {});
+      if (req && typeof req.current === "function" && !req.current()) return;
+      if (r && Array.isArray(r.machines) && Array.isArray(r.outdated)) {
+        cliUpdateState = r;
+        if (typeof applyUpdateIndicators === "function") applyUpdateIndicators(undefined, r);
+        renderCLIUpdatesSummary();
+      }
+    } catch {}
   }
 
   async function loadAutoUpdateStatus(req = null) {
@@ -821,6 +872,9 @@
       </section>
       <section class="card set-sec auto-update-sec" id="auto-update-sec">
         ${autoUpdateCardInnerHTML(autoUpdateState)}
+      </section>
+      <section class="card set-sec cli-upd-strip" id="cli-updates-summary">
+        ${cliUpdatesSummaryInnerHTML(cliUpdateState)}
       </section>
     </div>`;
   }
@@ -1355,6 +1409,12 @@
         autoUpdateBusy = false;
         renderAutoUpdateCard({ keepInput: true });
       }
+      return;
+    }
+
+    const cliSetCheckBtn = e.target.closest("[data-cli-set-check]");
+    if (cliSetCheckBtn) {
+      checkCLIUpdatesNow?.();
       return;
     }
 

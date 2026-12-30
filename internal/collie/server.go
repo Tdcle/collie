@@ -45,6 +45,8 @@ type Server struct {
 	androidMu     sync.Mutex // Commit or open a matching metadata/APK pair.
 	updateMgrOnce sync.Once
 	updater       *updateManager
+	cliUpdOnce    sync.Once
+	cliUpdater    *cliUpdateManager
 
 	engines *EngineManager
 	seen    seenPanes // panes you have opened here since they finished
@@ -192,6 +194,8 @@ func (s *Server) NodeRoutes() http.Handler {
 	mux := http.NewServeMux()
 	s.machineRoutes(mux, func(h http.HandlerFunc) http.Handler { return h })
 	mux.HandleFunc("POST /api/update", s.selfUpdate)
+	mux.HandleFunc("GET /api/cli/local-versions", s.handleNodeCLILocalVersions)
+	mux.HandleFunc("POST /api/cli/upgrade", s.handleNodeCLIUpgrade)
 	mux.HandleFunc("PUT /api/sidebar/sends/{id}", s.sidebarReceipt)
 	mux.HandleFunc("GET /api/sidebar/sends/{id}", s.sidebarReceipt)
 	s.engineRoutes(mux)
