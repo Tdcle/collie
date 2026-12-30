@@ -1,7 +1,9 @@
 package collie
 
 import (
+	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -10,7 +12,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -74,6 +78,12 @@ type Server struct {
 	evalCacheMu sync.Mutex
 	evalStorage evalStorageCache
 	evalInfra   evalInfraCache
+	evalReports map[string]evalReportCacheEntry
+	evalFlights map[string]*evalFlight
+	evalReportTTL time.Duration
+
+	extSnapMu   sync.Mutex
+	extSnapHash map[string][32]byte
 }
 
 func (s *Server) markStarted(pane string) {
@@ -137,7 +147,7 @@ func (s *Server) Routes() http.Handler {
 	api("GET /api/super/notebook", s.notebook)
 	s.hubRoutes(mux)
 	s.githubRoutes(mux)
-	return securityHeaders(cors(mux))
+	return securityHeaders(cors(apiGzip(mux)))
 }
 
 // machineRoutes are the endpoints about one machine's panes. The hub serves
@@ -193,7 +203,7 @@ func (s *Server) NodeRoutes() http.Handler {
 	for _, op := range []string{"inspect", "switch", "create"} {
 		mux.HandleFunc("POST /node/git/"+op, s.nodeGit(op))
 	}
-	return mux
+	return apiGzip(mux)
 }
 
 // ---------------------------------------------------------------- auth
@@ -594,7 +604,7 @@ func (b *stateBroadcaster) sample(ctx context.Context) {
 			}
 		}
 		if index {
-			view.indexEndedWorkers()
+			view.indexWorkers(b.s.pendingReviewTasks(sampleCtx))
 			if raw, err := json.Marshal(view); err == nil {
 				if sampleCtx.Err() == nil {
 					b.cacheSnapshot(true, raw, rev, at)
@@ -647,10 +657,11 @@ func (b *stateBroadcaster) broadcast(ctx context.Context, event string, data []b
 // SSE connection. Browsers allow ~6 HTTP/1.1 connections per origin, so every
 // stream a tab opens counts.
 func (s *Server) streamState(w http.ResponseWriter, r *http.Request) {
-	sse, ok := newSSE(w)
+	sse, ok := newSSERequest(w, r)
 	if !ok {
 		return
 	}
+	defer sse.Close()
 	s.activeSSE.Add(1)
 	defer s.activeSSE.Add(-1)
 	client, unsub := s.stateHub().subscribeWorkers(r.URL.Query().Get("workers") == "index")
@@ -952,32 +963,295 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
-type sseWriter struct {
-	w http.ResponseWriter
-	f http.Flusher
+const apiGzipMinBytes = 1024
+
+var apiGzipPool = sync.Pool{
+	New: func() any {
+		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return w
+	},
 }
 
-func newSSE(w http.ResponseWriter) (*sseWriter, bool) {
-	f, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "streaming unsupported", 500)
-		return nil, false
+func isCompressibleContentType(ct string) bool {
+	media, _, _ := strings.Cut(ct, ";")
+	media = strings.ToLower(strings.TrimSpace(media))
+	if media == "text/event-stream" {
+		return false
 	}
-	h := w.Header()
-	h.Set("Content-Type", "text/event-stream")
-	h.Set("Cache-Control", "no-cache")
-	h.Set("X-Accel-Buffering", "no")
-	w.WriteHeader(200)
-	f.Flush()
-	return &sseWriter{w, f}, true
+	if strings.HasPrefix(media, "text/") {
+		return true
+	}
+	switch media {
+	case "application/json", "application/javascript", "application/xml", "image/svg+xml":
+		return true
+	}
+	return strings.HasSuffix(media, "+json") || strings.HasSuffix(media, "+xml")
 }
 
-func (s *sseWriter) send(event string, data []byte) error {
-	if _, err := fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", event, data); err != nil {
+func isWeakETag(etag string) bool {
+	return strings.HasPrefix(etag, "W/") || strings.HasPrefix(etag, "w/")
+}
+
+func weakenETag(etag string) string {
+	if etag == "" || isWeakETag(etag) {
+		return etag
+	}
+	return "W/" + etag
+}
+
+func stripWeakETag(etag string) string {
+	etag = strings.TrimSpace(etag)
+	if strings.HasPrefix(etag, "W/") || strings.HasPrefix(etag, "w/") {
+		return strings.TrimSpace(etag[2:])
+	}
+	return etag
+}
+
+func ifNoneMatchMatches(header, etag string) bool {
+	if header == "" || etag == "" {
+		return false
+	}
+	want := stripWeakETag(etag)
+	if want == "" {
+		return false
+	}
+	for _, raw := range strings.Split(header, ",") {
+		cand := strings.TrimSpace(raw)
+		if cand == "*" {
+			return true
+		}
+		if stripWeakETag(cand) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func ifNoneMatchHasWeak(header, strongETag string) bool {
+	if header == "" || strongETag == "" {
+		return false
+	}
+	weak := "W/" + strongETag
+	for _, raw := range strings.Split(header, ",") {
+		cand := strings.TrimSpace(raw)
+		if cand == weak || cand == "w/"+strongETag {
+			return true
+		}
+	}
+	return false
+}
+
+type gzipMode uint8
+
+const (
+	gzipUndecided gzipMode = iota
+	gzipCompressing
+	gzipPassthrough
+	gzipDiscarded
+)
+
+type gzipResponseWriter struct {
+	w           http.ResponseWriter
+	r           *http.Request
+	mode        gzipMode
+	status      int
+	wroteHeader bool
+	buf         []byte
+	gz          *gzip.Writer
+}
+
+func (g *gzipResponseWriter) Header() http.Header { return g.w.Header() }
+
+func (g *gzipResponseWriter) Unwrap() http.ResponseWriter { return g.w }
+
+func (g *gzipResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hj, ok := g.w.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("hijack unsupported")
+	}
+	return hj.Hijack()
+}
+
+func (g *gzipResponseWriter) mustPassthrough(code int) bool {
+	if code < 200 || code == http.StatusNoContent || code == http.StatusNotModified {
+		return true
+	}
+	h := g.w.Header()
+	if h.Get("Content-Encoding") != "" {
+		return true
+	}
+	if strings.Contains(strings.ToLower(h.Get("Content-Disposition")), "attachment") {
+		return true
+	}
+	if ct := h.Get("Content-Type"); ct != "" && !isCompressibleContentType(ct) {
+		return true
+	}
+	return false
+}
+
+func (g *gzipResponseWriter) WriteHeader(code int) {
+	if g.wroteHeader {
+		return
+	}
+	g.status = code
+	g.wroteHeader = true
+	if g.mustPassthrough(code) {
+		if code == http.StatusNotModified {
+			h := g.w.Header()
+			if etag := h.Get("ETag"); etag != "" && !isWeakETag(etag) && ifNoneMatchHasWeak(g.r.Header.Get("If-None-Match"), etag) {
+				h.Set("ETag", weakenETag(etag))
+			}
+		}
+		g.mode = gzipPassthrough
+		g.w.WriteHeader(code)
+	}
+}
+
+func (g *gzipResponseWriter) startPassthrough() error {
+	g.mode = gzipPassthrough
+	if !g.wroteHeader {
+		g.status = http.StatusOK
+		g.wroteHeader = true
+	}
+	g.w.WriteHeader(g.status)
+	if len(g.buf) > 0 {
+		_, err := g.w.Write(g.buf)
+		g.buf = nil
 		return err
 	}
-	s.f.Flush()
 	return nil
 }
 
-func (s *sseWriter) comment() { fmt.Fprint(s.w, "event: ping\ndata: {}\n\n"); s.f.Flush() }
+func (g *gzipResponseWriter) Write(p []byte) (int, error) {
+	switch g.mode {
+	case gzipDiscarded:
+		return len(p), nil
+	case gzipPassthrough:
+		return g.w.Write(p)
+	case gzipCompressing:
+		return g.gz.Write(p)
+	}
+	if !g.wroteHeader {
+		g.status = http.StatusOK
+		g.wroteHeader = true
+		if g.mustPassthrough(g.status) {
+			g.mode = gzipPassthrough
+			g.w.WriteHeader(g.status)
+			return g.w.Write(p)
+		}
+	}
+	g.buf = append(g.buf, p...)
+	if len(g.buf) < apiGzipMinBytes {
+		return len(p), nil
+	}
+	h := g.w.Header()
+	ct := h.Get("Content-Type")
+	if ct == "" {
+		ct = http.DetectContentType(g.buf)
+		h.Set("Content-Type", ct)
+	}
+	if !isCompressibleContentType(ct) {
+		if err := g.startPassthrough(); err != nil {
+			return 0, err
+		}
+		return len(p), nil
+	}
+	if etag := h.Get("ETag"); etag != "" {
+		h.Set("ETag", weakenETag(etag))
+		if g.r.Method == http.MethodGet && g.status == http.StatusOK && ifNoneMatchMatches(g.r.Header.Get("If-None-Match"), etag) {
+			h.Del("Content-Encoding")
+			h.Del("Content-Length")
+			h.Del("Content-Type")
+			h.Del("Accept-Ranges")
+			g.mode = gzipDiscarded
+			g.buf = nil
+			g.w.WriteHeader(http.StatusNotModified)
+			return len(p), nil
+		}
+	}
+	h.Set("Content-Encoding", "gzip")
+	h.Del("Content-Length")
+	h.Del("Accept-Ranges")
+	g.w.WriteHeader(g.status)
+	gz, _ := apiGzipPool.Get().(*gzip.Writer)
+	if gz != nil {
+		gz.Reset(g.w)
+	} else {
+		gz, _ = gzip.NewWriterLevel(g.w, gzip.BestSpeed)
+	}
+	g.gz = gz
+	g.mode = gzipCompressing
+	_, err := g.gz.Write(g.buf)
+	g.buf = nil
+	if err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (g *gzipResponseWriter) Flush() {
+	if g.mode == gzipUndecided {
+		_ = g.startPassthrough()
+	} else if g.mode == gzipCompressing && g.gz != nil {
+		_ = g.gz.Flush()
+	}
+	if f, ok := g.w.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (g *gzipResponseWriter) finish() {
+	switch g.mode {
+	case gzipCompressing:
+		if g.gz != nil {
+			_ = g.gz.Close()
+			apiGzipPool.Put(g.gz)
+			g.gz = nil
+		}
+	case gzipUndecided:
+		if !g.wroteHeader && len(g.buf) == 0 {
+			return
+		}
+		if !g.wroteHeader {
+			g.status = http.StatusOK
+			g.wroteHeader = true
+		}
+		h := g.w.Header()
+		if g.r.Method == http.MethodGet && g.status == http.StatusOK {
+			if etag := h.Get("ETag"); etag != "" && ifNoneMatchMatches(g.r.Header.Get("If-None-Match"), etag) {
+				if !isWeakETag(etag) && ifNoneMatchHasWeak(g.r.Header.Get("If-None-Match"), etag) {
+					h.Set("ETag", weakenETag(etag))
+				}
+				h.Del("Content-Length")
+				h.Del("Content-Type")
+				g.w.WriteHeader(http.StatusNotModified)
+				return
+			}
+		}
+		g.w.WriteHeader(g.status)
+		if len(g.buf) > 0 {
+			_, _ = g.w.Write(g.buf)
+			g.buf = nil
+		}
+	}
+}
+
+func apiGzip(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/api/") ||
+			r.Method == http.MethodOptions ||
+			r.Header.Get("Upgrade") != "" ||
+			r.URL.Path == "/api/node/connect" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		addVaryHeader(w.Header(), "Accept-Encoding")
+		if r.Method == http.MethodHead || r.Header.Get("Range") != "" || !acceptsGzip(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		gw := &gzipResponseWriter{w: w, r: r}
+		defer gw.finish()
+		next.ServeHTTP(gw, r)
+	})
+}

@@ -84,7 +84,7 @@ func (s *Server) routed(h http.HandlerFunc) http.HandlerFunc {
 			}
 		}
 		switch {
-		case r.URL.Path == "/api/dirs", r.URL.Path == "/api/file", r.URL.Path == "/api/uploads", r.URL.Path == "/api/transcript", r.URL.Path == "/api/models", r.URL.Path == "/api/quota", r.URL.Path == "/api/trust", r.URL.Path == "/api/router-sync", r.URL.Path == "/api/skills-sync", r.URL.Path == "/api/exec", r.URL.Path == "/api/codex/lock":
+		case r.URL.Path == "/api/dirs", r.URL.Path == "/api/file", r.URL.Path == "/api/uploads", r.URL.Path == "/api/transcript", r.URL.Path == "/api/quota", r.URL.Path == "/api/trust", r.URL.Path == "/api/router-sync", r.URL.Path == "/api/skills-sync", r.URL.Path == "/api/exec", r.URL.Path == "/api/codex/lock":
 			machine = normalizeRoutedMachine(r.URL.Query().Get("machine"))
 		case (r.URL.Path == "/api/codex/send" || r.URL.Path == "/api/codex/interrupt" || r.URL.Path == "/api/codex/read") && r.Method == "POST":
 			body, _ = io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
@@ -1001,6 +1001,7 @@ func (s *Server) nodeConnect(w http.ResponseWriter, r *http.Request) {
 		go s.sup.onNodeConnected(m.ID)
 		s.sup.scheduleOfflineQueueWake(m.ID)
 	}
+	go s.warmMachineModelsAsync(m.ID, m.Agents)
 	log.Printf("node %s (%s) connected from %s", m.ID, m.Name, r.RemoteAddr)
 	<-sess.CloseChan()
 	if s.fleet.detach(m.ID, m) && s.sup != nil {

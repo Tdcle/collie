@@ -10,9 +10,10 @@ import (
 
 // TaskLedger shares the herd.db handle. It has no transport or scheduler hooks.
 type TaskLedger struct {
-	db    *sql.DB
-	roDB  *sql.DB
-	pages struct {
+	db              *sql.DB
+	roDB            *sql.DB
+	onArtifactWrite func()
+	pages           struct {
 		sync.Mutex
 		committed, truncated int
 	}
@@ -27,6 +28,12 @@ func NewTaskLedger(db *sql.DB) *TaskLedger { return &TaskLedger{db: db} }
 func (l *TaskLedger) SetReadDB(ro *sql.DB) {
 	if l != nil {
 		l.roDB = ro
+	}
+}
+
+func (l *TaskLedger) notifyArtifactWrite() {
+	if l != nil && l.onArtifactWrite != nil {
+		l.onArtifactWrite()
 	}
 }
 

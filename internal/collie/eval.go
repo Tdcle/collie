@@ -3,6 +3,8 @@ package collie
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -134,16 +136,40 @@ func (r *evalReport) add(section int, m Metric, task string) {
 	}
 }
 
-func (s *Server) superEval(w http.ResponseWriter, req *http.Request) {
-	window := req.URL.Query().Get("window")
-	if !req.URL.Query().Has("window") {
-		window = "24h"
+const defaultEvalReportTTL = 8 * time.Second
+
+type evalReportCacheEntry struct {
+	at   time.Time
+	data []byte
+}
+
+type evalFlight struct {
+	done chan struct{}
+	data []byte
+	err  error
+}
+
+func (s *Server) evalTTL() time.Duration {
+	if s != nil && s.evalReportTTL > 0 {
+		return s.evalReportTTL
 	}
+	return defaultEvalReportTTL
+}
+
+func (s *Server) resetEvalCache() {
+	if s == nil {
+		return
+	}
+	s.evalCacheMu.Lock()
+	s.evalReports = nil
+	s.evalCacheMu.Unlock()
+}
+
+func (s *Server) computeEvalJSON(ctx context.Context, window string) ([]byte, error) {
 	now := time.Now().UTC()
 	since, err := evalSince(window, now)
 	if err != nil {
-		writeJSON(w, 400, map[string]string{"error": err.Error()})
-		return
+		return nil, err
 	}
 	r := evalReport{StartedAt: hubStartedAt, Window: window, GeneratedAt: now, OverallStatus: "idle", Anomalies: []evalAnomaly{}, Sections: []evalSection{
 		{"dispatch", "调度闭环健康", true, []Metric{}}, {"runtime", "底层运行水位", true, []Metric{}},
@@ -153,13 +179,106 @@ func (s *Server) superEval(w http.ResponseWriter, req *http.Request) {
 	if s.sup != nil && s.sup.dir != "" {
 		upfrontBytes = s.sup.publicMemory().size()
 	}
-	if err := r.readLedger(req.Context(), s.sup.readDB(), since, s.sup.busySnapshot(), upfrontBytes); err != nil {
+	if err := r.readLedger(ctx, s.sup.readDB(), since, s.sup.busySnapshot(), upfrontBytes); err != nil {
+		return nil, err
+	}
+	s.addRuntime(&r, since)
+	r.Charts = s.buildEvalCharts(ctx, &r, since)
+	return json.Marshal(r)
+}
+
+func writeRawJSON(w http.ResponseWriter, code int, data []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) superEval(w http.ResponseWriter, req *http.Request) {
+	window := req.URL.Query().Get("window")
+	if !req.URL.Query().Has("window") {
+		window = "24h"
+	}
+	if _, err := evalSince(window, time.Now().UTC()); err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	fresh := req.URL.Query().Get("fresh") == "1"
+	if fresh {
+		data, err := s.computeEvalJSON(req.Context(), window)
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
+		s.evalCacheMu.Lock()
+		if s.evalReports == nil {
+			s.evalReports = map[string]evalReportCacheEntry{}
+		}
+		s.evalReports[window] = evalReportCacheEntry{at: time.Now(), data: data}
+		s.evalCacheMu.Unlock()
+		writeRawJSON(w, 200, data)
+		return
+	}
+
+	ttl := s.evalTTL()
+	s.evalCacheMu.Lock()
+	if ent, ok := s.evalReports[window]; ok && len(ent.data) > 0 && time.Since(ent.at) < ttl {
+		s.evalCacheMu.Unlock()
+		writeRawJSON(w, 200, ent.data)
+		return
+	}
+	if fl := s.evalFlights[window]; fl != nil {
+		s.evalCacheMu.Unlock()
+		select {
+		case <-fl.done:
+			if fl.err != nil {
+				writeJSON(w, 500, map[string]string{"error": fl.err.Error()})
+				return
+			}
+			writeRawJSON(w, 200, fl.data)
+		case <-req.Context().Done():
+		}
+		return
+	}
+	fl := &evalFlight{done: make(chan struct{})}
+	if s.evalFlights == nil {
+		s.evalFlights = map[string]*evalFlight{}
+	}
+	s.evalFlights[window] = fl
+	s.evalCacheMu.Unlock()
+
+	var (
+		data     []byte
+		err      error
+		finished bool
+	)
+	defer func() {
+		if !finished && err == nil {
+			err = errors.New("eval failed")
+		}
+		fl.data, fl.err = data, err
+		s.evalCacheMu.Lock()
+		if s.evalFlights[window] == fl {
+			delete(s.evalFlights, window)
+		}
+		if err == nil && len(data) > 0 {
+			if s.evalReports == nil {
+				s.evalReports = map[string]evalReportCacheEntry{}
+			}
+			s.evalReports[window] = evalReportCacheEntry{at: time.Now(), data: data}
+		}
+		s.evalCacheMu.Unlock()
+		close(fl.done)
+	}()
+
+	computeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	data, err = s.computeEvalJSON(computeCtx, window)
+	finished = true
+	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
-	s.addRuntime(&r, since)
-	r.Charts = s.buildEvalCharts(req.Context(), &r, since)
-	writeJSON(w, 200, r)
+	writeRawJSON(w, 200, data)
 }
 
 func (r *evalReport) readLedger(ctx context.Context, db *sql.DB, since int64, busy routerBusyClock, upfrontBytes int64) error {

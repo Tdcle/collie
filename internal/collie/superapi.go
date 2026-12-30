@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 func (s *Server) superRoutes(mux *http.ServeMux) {
@@ -231,13 +232,18 @@ func (s *Server) buildSuperViewLocked(live map[string]liveAgent) (superView, boo
 		v.Router.Status = "dreaming"
 	}
 	es := sp.st.Entries
-	if len(es) > 200 {
-		es = es[len(es)-200:]
+	if len(es) > superSnapshotEntriesLimit {
+		es = es[len(es)-superSnapshotEntriesLimit:]
 		v.Earlier = true
 	}
 	v.Entries = make([]*Entry, 0, len(es))
 	for _, e := range es {
 		cp := *e
+		if e.Re != nil {
+			re := *e.Re
+			re.Text = clipRunes(re.Text, superSnapshotQuoteMaxRunes)
+			cp.Re = &re
+		}
 		v.Entries = append(v.Entries, &cp)
 	}
 	needDB := sp.fillEntryKindsInMemoryLocked(v.Entries)
@@ -296,15 +302,90 @@ func enrichWorkerView(w *Worker) *Worker {
 	return &cp
 }
 
-func (v *superView) indexEndedWorkers() {
-	for i, worker := range v.Workers {
-		if worker.Ended {
-			index := *worker
-			index.Task, index.LastReport, index.LastError, index.Note = "", "", "", ""
-			index.DetailPending = true
-			v.Workers[i] = &index
-		}
+const (
+	superSnapshotEntriesLimit  = 80
+	superSnapshotQuoteMaxRunes = 240
+	indexEndedWorkersLimit     = 20
+)
+
+func clipRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
 	}
+	if maxRunes == 1 {
+		return "…"
+	}
+	var b strings.Builder
+	n := 0
+	for _, r := range s {
+		if n >= maxRunes-1 {
+			break
+		}
+		b.WriteRune(r)
+		n++
+	}
+	b.WriteRune('…')
+	return b.String()
+}
+
+func (s *Server) pendingReviewTasks(ctx context.Context) map[string]bool {
+	if s == nil || s.sup == nil {
+		return nil
+	}
+	db := s.sup.readDB()
+	if db == nil {
+		return nil
+	}
+	rows, err := db.QueryContext(ctx, `SELECT task_id FROM tasks WHERE review_state='submitted'`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out map[string]bool
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil || id == "" {
+			continue
+		}
+		if out == nil {
+			out = map[string]bool{}
+		}
+		out[id] = true
+	}
+	return out
+}
+
+func (v *superView) indexEndedWorkers() {
+	v.indexWorkers(nil)
+}
+
+func (v *superView) indexWorkers(pendingReview map[string]bool) {
+	filtered := make([]*Worker, 0, len(v.Workers))
+	endedKept := 0
+	for _, worker := range v.Workers {
+		keepAlways := !worker.Ended || worker.Status == "blocked" || worker.Status == "waiting" || worker.ApprovalID != "" || (worker.TaskID != "" && pendingReview[worker.TaskID])
+		if !keepAlways {
+			if endedKept >= indexEndedWorkersLimit {
+				continue
+			}
+			endedKept++
+		}
+		index := *worker
+		index.WorktreeBaseDrift = ""
+		index.EngineOpen = nil
+		index.RoleNote = ""
+		if index.Identity != nil {
+			id := *index.Identity
+			id.Sources = nil
+			index.Identity = &id
+		}
+		if index.Ended {
+			index.Task, index.LastReport, index.LastError, index.Note, index.UndeliveredFollowups, index.WorktreeNote = "", "", "", "", "", ""
+			index.DetailPending = true
+		}
+		filtered = append(filtered, &index)
+	}
+	v.Workers = filtered
 }
 
 func (s *Server) superWorkerDetail(w http.ResponseWriter, r *http.Request) {
@@ -338,7 +419,7 @@ func (s *Server) superWorkerDetail(w http.ResponseWriter, r *http.Request) {
 func (s *Server) snapshotForRequest(r *http.Request) superView {
 	v := s.superState(r.Context())
 	if r.URL.Query().Get("workers") == "index" {
-		v.indexEndedWorkers()
+		v.indexWorkers(s.pendingReviewTasks(r.Context()))
 	}
 	return v
 }
@@ -365,10 +446,11 @@ func (s *Server) superSnapshot(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) superEvents(w http.ResponseWriter, r *http.Request) {
-	sse, ok := newSSE(w)
+	sse, ok := newSSERequest(w, r)
 	if !ok {
 		return
 	}
+	defer sse.Close()
 	s.activeSSE.Add(1)
 	defer s.activeSSE.Add(-1)
 	ch, done := s.sup.subscribe()

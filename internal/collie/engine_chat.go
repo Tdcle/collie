@@ -290,10 +290,11 @@ func (c engineCard) optionLabel(text string) string {
 	return fmt.Sprintf("%s [q-%d]", text, c.ButtonID)
 }
 func (s *Server) streamEngineChat(out http.ResponseWriter, r *http.Request, w Worker) {
-	stream, ok := newSSE(out)
+	stream, ok := newSSERequest(out, r)
 	if !ok {
 		return
 	}
+	defer stream.Close()
 	s.activeSSE.Add(1)
 	defer s.activeSSE.Add(-1)
 	send := func(name string, v any) bool {

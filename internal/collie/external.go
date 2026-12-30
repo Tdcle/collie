@@ -846,6 +846,15 @@ func (s *Server) refreshRemoteExternal(m Machine) []*External {
 	return list
 }
 
+func (s *Server) clearExternalSnapshotHash(machine string) {
+	if s == nil || machine == "" {
+		return
+	}
+	s.extSnapMu.Lock()
+	delete(s.extSnapHash, machine)
+	s.extSnapMu.Unlock()
+}
+
 func (s *Server) saveExternalSnapshot(machine string, list []*External) {
 	if machine == "" || s.sup == nil || s.sup.db == nil {
 		return
@@ -854,7 +863,22 @@ func (s *Server) saveExternalSnapshot(machine string, list []*External) {
 	if err != nil {
 		return
 	}
-	_, _ = s.sup.db.Exec(`INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, "ext_snapshot:"+machine, string(b))
+	sum := sha256.Sum256(b)
+	s.extSnapMu.Lock()
+	if prev, ok := s.extSnapHash[machine]; ok && prev == sum {
+		s.extSnapMu.Unlock()
+		return
+	}
+	s.extSnapMu.Unlock()
+	if _, err := s.sup.db.Exec(`INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, "ext_snapshot:"+machine, string(b)); err != nil {
+		return
+	}
+	s.extSnapMu.Lock()
+	if s.extSnapHash == nil {
+		s.extSnapHash = map[string][32]byte{}
+	}
+	s.extSnapHash[machine] = sum
+	s.extSnapMu.Unlock()
 }
 
 func (s *Server) offlineExternalSnapshot(machine string) []*External {
@@ -929,10 +953,11 @@ func (s *Server) streamExternal(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 404, map[string]any{"error": "这个会话已经结束了"})
 		return
 	}
-	sse, ok := newSSE(w)
+	sse, ok := newSSERequest(w, r)
 	if !ok {
 		return
 	}
+	defer sse.Close()
 	s.activeSSE.Add(1)
 	defer s.activeSSE.Add(-1)
 	send := func(ev string, v any) bool { b, _ := json.Marshal(v); return sse.send(ev, b) == nil }

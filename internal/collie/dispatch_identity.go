@@ -20,7 +20,7 @@ type dispatchIdentity struct {
 	Cwd            string            `json:"cwd"`
 	Profile        string            `json:"profile,omitempty"`
 	ProfileVersion string            `json:"profile_version,omitempty"`
-	Sources        map[string]string `json:"sources"`
+	Sources        map[string]string `json:"sources,omitempty"`
 }
 
 func profileVersion(r RoleProfile) string {

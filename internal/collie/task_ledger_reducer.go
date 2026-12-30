@@ -129,7 +129,14 @@ func (l *TaskLedger) RecordNodeReceipt(key string, n NodeReceipt) (TaskReceipt, 
 // Seq orders reports within an attempt. Until acceptance or replacement,
 // a worker can amend its submission, including one inferred from a native turn.
 func (l *TaskLedger) Report(p ReportPayloadV1) (TaskReceipt, error) {
-	return l.transaction(func(tx *sql.Tx) (TaskReceipt, error) { return reportInTx(tx, p) })
+	wroteArtifacts := false
+	receipt, err := l.transaction(func(tx *sql.Tx) (TaskReceipt, error) {
+		return reportInTxTrack(tx, p, &wroteArtifacts)
+	})
+	if err == nil && wroteArtifacts {
+		l.notifyArtifactWrite()
+	}
+	return receipt, err
 }
 
 // Runtime callers share one sequence allocator inside the writer transaction.
@@ -148,6 +155,10 @@ func appendReportInTx(tx *sql.Tx, p ReportPayloadV1) (TaskReceipt, bool, error) 
 }
 
 func reportInTx(tx *sql.Tx, p ReportPayloadV1) (TaskReceipt, error) {
+	return reportInTxTrack(tx, p, nil)
+}
+
+func reportInTxTrack(tx *sql.Tx, p ReportPayloadV1, wroteArtifacts *bool) (TaskReceipt, error) {
 	pair, err := json.Marshal([2]string{p.AttemptID, p.EventID})
 	if err != nil {
 		return TaskReceipt{}, err
@@ -204,7 +215,13 @@ func reportInTx(tx *sql.Tx, p ReportPayloadV1) (TaskReceipt, error) {
 			if _, err = m.tx.Exec(`UPDATE task_attempts SET status='running',ended_at=0 WHERE attempt_id=?`, p.AttemptID); err != nil {
 				return err
 			}
-			return m.refreshSchedule()
+			if err = m.refreshSchedule(); err != nil {
+				return err
+			}
+			if wroteArtifacts != nil && len(p.Artifacts) > 0 {
+				*wroteArtifacts = true
+			}
+			return nil
 		}
 		if _, err = m.tx.Exec("UPDATE task_outbox SET status='cancelled' WHERE attempt_id=? AND event_kind='rework_send' AND status='pending'", p.AttemptID); err != nil {
 			return err
@@ -213,8 +230,13 @@ func reportInTx(tx *sql.Tx, p ReportPayloadV1) (TaskReceipt, error) {
 			return err
 		}
 		m.task.ScheduleState, m.task.ReviewState = ScheduleTerminal, ReviewSubmitted
-		_, err = m.tx.Exec(`UPDATE task_attempts SET status='completed',ended_at=? WHERE attempt_id=?`, m.now, p.AttemptID)
-		return err
+		if _, err = m.tx.Exec(`UPDATE task_attempts SET status='completed',ended_at=? WHERE attempt_id=?`, m.now, p.AttemptID); err != nil {
+			return err
+		}
+		if wroteArtifacts != nil && len(p.Artifacts) > 0 {
+			*wroteArtifacts = true
+		}
+		return nil
 	})
 }
 

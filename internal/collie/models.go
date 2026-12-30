@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"os/exec"
@@ -96,9 +97,10 @@ var modelCache = struct {
 }{m: map[string]modelMark{}}
 
 type modelMark struct {
-	at      time.Time
-	expires time.Time
-	info    *ModelInfo
+	at         time.Time
+	expires    time.Time
+	refreshing bool
+	info       *ModelInfo
 }
 
 func (m modelMark) expired(now time.Time) bool {
@@ -118,12 +120,80 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "unknown agent kind"})
 		return
 	}
-	info := *s.probeModels(r.Context(), kind, r.URL.Query().Get("refresh") != "")
-	if r.URL.Query().Get("identity") != "1" {
-		info.Scope = nil
-		info.ProbedAt = 0
+	refresh := r.URL.Query().Get("refresh") != ""
+	var info *ModelInfo
+	if s.node {
+		info = s.probeModels(r.Context(), kind, refresh)
+	} else {
+		machine := normalizeRoutedMachine(r.URL.Query().Get("machine"))
+		var err error
+		info, err = s.machineModels(r.Context(), machine, kind, refresh)
+		if err != nil && info == nil {
+			var me *MachineError
+			if errors.As(err, &me) && me.Code == "machine_offline" {
+				writeJSON(w, 503, map[string]any{"error": "这台电脑现在不在线（" + machine + "）"})
+				return
+			}
+			fail(w, err)
+			return
+		}
+		if info == nil {
+			info = &ModelInfo{Kind: kind, Models: []ModelOpt{}, Efforts: []string{}}
+		}
 	}
-	writeJSON(w, 200, info)
+	out := *info
+	if r.URL.Query().Get("identity") != "1" {
+		out.Scope = nil
+		out.ProbedAt = 0
+	}
+	writeJSON(w, 200, out)
+}
+
+func (s *Server) warmMachineModelsAsync(machineID string, agents []string) {
+	if s == nil {
+		return
+	}
+	defaultKinds := []string{"codex", "agy", "claude"}
+	var target []string
+	if agents == nil {
+		target = defaultKinds
+	} else {
+		allowed := make(map[string]bool, len(agents))
+		for _, a := range agents {
+			if canon := kinds[strings.ToLower(strings.TrimSpace(a))]; canon != "" {
+				allowed[canon] = true
+			}
+		}
+		for _, k := range defaultKinds {
+			if allowed[k] {
+				target = append(target, k)
+			}
+		}
+	}
+	if len(target) == 0 {
+		return
+	}
+	go func() {
+		var wg sync.WaitGroup
+		for _, k := range target {
+			key := firstNonEmpty(machineID, "hub") + "\x00" + k
+			s.modelCacheMu.Lock()
+			mk := s.modelCache[key]
+			fresh := mk.info != nil && !mk.expired(time.Now())
+			s.modelCacheMu.Unlock()
+			if fresh {
+				continue
+			}
+			wg.Add(1)
+			go func(kind string) {
+				defer wg.Done()
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				_, _ = s.machineModels(ctx, machineID, kind, false)
+			}(k)
+		}
+		wg.Wait()
+	}()
 }
 
 // liveAgyModels returns model info from an active local agy ACP session when
@@ -166,11 +236,41 @@ func (s *Server) probeModels(parent context.Context, kind string, refresh bool) 
 	now := time.Now()
 	modelCache.Lock()
 	prev := modelCache.m[key]
-	modelCache.Unlock()
 	if scope.Account != "" && prev.info != nil && !prev.expired(now) && !refresh {
+		modelCache.Unlock()
 		return prev.info
 	}
+	if scope.Account != "" && prev.info != nil && len(prev.info.Models) > 0 && now.Sub(prev.at) <= modelCacheMaxStale && !refresh {
+		startRefresh := !prev.refreshing
+		if startRefresh {
+			prev.refreshing = true
+			modelCache.m[key] = prev
+		}
+		modelCache.Unlock()
+		if startRefresh {
+			go func() {
+				s.probeModelsLive(context.Background(), kind, scope, key, prev, false)
+			}()
+		}
+		return prev.info
+	}
+	modelCache.Unlock()
+	return s.probeModelsLive(parent, kind, scope, key, prev, refresh)
+}
 
+func (s *Server) probeModelsLive(parent context.Context, kind string, scope driverScope, key string, prev modelMark, refresh bool) *ModelInfo {
+	updated := false
+	defer func() {
+		if updated {
+			return
+		}
+		modelCache.Lock()
+		if cur, ok := modelCache.m[key]; ok && cur.refreshing {
+			cur.refreshing = false
+			modelCache.m[key] = cur
+		}
+		modelCache.Unlock()
+	}()
 	info := &ModelInfo{Kind: kind, Efforts: []string{}}
 	reusedLive := false
 	if kind == "agy" && !refresh {
@@ -207,7 +307,7 @@ func (s *Server) probeModels(parent context.Context, kind string, refresh bool) 
 	if info.Models == nil {
 		info.Models = []ModelOpt{}
 	}
-	now = time.Now()
+	now := time.Now()
 	info.Scope = &scope
 	info.ProbedAt = now.UnixMilli()
 
@@ -216,13 +316,19 @@ func (s *Server) probeModels(parent context.Context, kind string, refresh bool) 
 	if len(info.Models) == 0 && prev.info != nil && len(prev.info.Models) > 0 {
 		if scope.Account != "" {
 			modelCache.Lock()
-			modelCache.m[key] = modelMark{at: now, expires: now.Add(modelCacheRetryCooldown), info: prev.info}
+			if cur := modelCache.m[key]; cur.info == nil || cur.at.Equal(prev.at) {
+				modelCache.m[key] = modelMark{at: prev.at, expires: now.Add(modelCacheRetryCooldown), refreshing: false, info: prev.info}
+			} else if cur.refreshing {
+				cur.refreshing = false
+				modelCache.m[key] = cur
+			}
 			modelCache.Unlock()
+			updated = true
 		}
 		return prev.info
 	}
 
-	mk := modelMark{at: now, expires: now.Add(modelCacheTTL), info: info}
+	mk := modelMark{at: now, expires: now.Add(modelCacheTTL), refreshing: false, info: info}
 	modelCache.Lock()
 	for k, v := range modelCache.m {
 		if k != key && v.expired(now) && now.Sub(v.at) > modelCacheMaxStale {
@@ -231,8 +337,12 @@ func (s *Server) probeModels(parent context.Context, kind string, refresh bool) 
 	}
 	if scope.Account != "" && len(info.Models) > 0 {
 		modelCache.m[key] = mk
+	} else if cur, ok := modelCache.m[key]; ok && cur.refreshing {
+		cur.refreshing = false
+		modelCache.m[key] = cur
 	}
 	modelCache.Unlock()
+	updated = true
 	return mk.info
 }
 

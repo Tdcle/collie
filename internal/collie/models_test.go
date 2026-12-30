@@ -3,9 +3,12 @@ package collie
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -77,14 +80,25 @@ func TestProbeModelsFallbackToStaleCacheOnEmptyProbe(t *testing.T) {
 	modelCache.m[key] = modelMark{at: expiredAt, expires: expiredAt.Add(modelCacheTTL), info: cached}
 	modelCache.Unlock()
 
-	// 1. Expired cache + failed live probe must preserve and return the previous non-empty cache.
+	// 1. Expired cache + failed live probe must return stale cache immediately via SWR and refresh asynchronously.
 	got := srv.probeModels(context.Background(), "agy", false)
 	if got == nil || len(got.Models) != 3 || got.Default != "gemini-4-neon" {
 		t.Fatalf("expected stale cache fallback on empty probe, got=%+v", got)
 	}
-	b, err := os.ReadFile(countFile)
-	if err != nil || len(b) == 0 {
-		t.Fatalf("expected live probe to have been attempted once, err=%v content=%q", err, string(b))
+	deadline := time.Now().Add(3 * time.Second)
+	var b []byte
+	for time.Now().Before(deadline) {
+		b, _ = os.ReadFile(countFile)
+		modelCache.Lock()
+		mk := modelCache.m[key]
+		modelCache.Unlock()
+		if len(b) > 0 && !mk.refreshing && time.Until(mk.expires) > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(b) == 0 {
+		t.Fatalf("expected async live probe to have been attempted once, content=%q", string(b))
 	}
 
 	// Verify cooldown expiration (~60s) is set in modelCache.
@@ -181,4 +195,92 @@ func TestCacheLiveACPModelsNormalizesConfigOptions(t *testing.T) {
 	if got2 == nil || got2.Default != "gemini-4-neon-high" || got2.DefaultEffort != "" {
 		t.Fatalf("expected fallback to CurrentModelID when ConfigOptions absent, got=%+v", got2)
 	}
+}
+
+func TestMachineModelsAggregatedSWRAndPrewarm(t *testing.T) {
+	f := newRuntimeFixture(t)
+	f.hub.dispatchModels = nil
+	var remoteCalls atomic.Int32
+	var agyVersion atomic.Int32
+	agyVersion.Store(1)
+	f.hub.fleet.attach(&Machine{
+		ID:     "win-swr",
+		Name:   "WinSWR",
+		OS:     "windows/amd64",
+		Online: true,
+		Agents: []string{"codex", "agy"},
+		client: &http.Client{Transport: &nodeHTTPTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/models" {
+				w.WriteHeader(404)
+				return
+			}
+			kind := r.URL.Query().Get("kind")
+			if kind == "agy" {
+				remoteCalls.Add(1)
+				if agyVersion.Load() > 1 {
+					time.Sleep(60 * time.Millisecond)
+				}
+				modelID := "gemini-v1"
+				if agyVersion.Load() > 1 {
+					modelID = "gemini-v2"
+				}
+				writeJSON(w, 200, ModelInfo{Kind: "agy", Models: []ModelOpt{{ID: modelID}}})
+				return
+			}
+			writeJSON(w, 200, ModelInfo{Kind: kind, Models: []ModelOpt{{ID: kind + "-m1"}}})
+		})}},
+	})
+
+	// 1. Prewarm populates codex and agy concurrently.
+	f.hub.warmMachineModelsAsync("win-swr", []string{"codex", "agy"})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		f.hub.modelCacheMu.Lock()
+		hasAgy := f.hub.modelCache["win-swr\x00agy"].info != nil
+		hasCodex := f.hub.modelCache["win-swr\x00codex"].info != nil
+		f.hub.modelCacheMu.Unlock()
+		if hasAgy && hasCodex {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if remoteCalls.Load() != 1 {
+		t.Fatalf("expected prewarm to probe agy once, got %d", remoteCalls.Load())
+	}
+
+	// 2. Hub route GET /api/models serves cached entry without forwarding to node.
+	routes := f.hub.Routes()
+	req := httptest.NewRequest("GET", "/api/models?kind=agy&machine=win-swr", nil)
+	req.Header.Set("Authorization", "Bearer fixture")
+	rec := httptest.NewRecorder()
+	routes.ServeHTTP(rec, req)
+	if rec.Code != 200 || remoteCalls.Load() != 1 {
+		t.Fatalf("expected Hub cache hit: code=%d calls=%d body=%s", rec.Code, remoteCalls.Load(), rec.Body.String())
+	}
+
+	// 3. Expired cache serves stale v1 immediately and refreshes v2 in background.
+	agyVersion.Store(2)
+	f.hub.modelCacheMu.Lock()
+	mk := f.hub.modelCache["win-swr\x00agy"]
+	mk.expires = time.Now().Add(-time.Second)
+	f.hub.modelCache["win-swr\x00agy"] = mk
+	f.hub.modelCacheMu.Unlock()
+
+	start := time.Now()
+	info, err := f.hub.machineModels(t.Context(), "win-swr", "agy", false)
+	if err != nil || info == nil || info.Models[0].ID != "gemini-v1" {
+		t.Fatalf("expected immediate stale v1 from SWR: info=%+v err=%v", info, err)
+	}
+	if time.Since(start) >= 40*time.Millisecond {
+		t.Fatalf("Hub machineModels SWR blocked: %v", time.Since(start))
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		got, _ := f.hub.machineModels(t.Context(), "win-swr", "agy", false)
+		if got != nil && got.Models[0].ID == "gemini-v2" {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("Hub machineModels SWR did not refresh cache to gemini-v2")
 }

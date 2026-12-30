@@ -185,7 +185,7 @@ func (s *Server) ResolveProjectBinding(q ProjectBindingQuery) (ProjectBinding, e
 		}
 	}
 	if q.Kind != "" && q.Session != "" {
-		m := s.sessionMetaSnapshot()[canonicalSessionKey(q.Kind, q.Machine, q.Session)]
+		m := s.sessionMetaEntry(canonicalSessionKey(q.Kind, q.Machine, q.Session))
 		if m != nil {
 			if m.Deleted || m.ProjectID == "-" {
 				return bindingCandidates(bound, true), nil
@@ -922,6 +922,7 @@ func (s *Server) purgeMachineData(machine string) {
 	if s.sup != nil && s.sup.db != nil {
 		_, _ = s.sup.db.Exec(`DELETE FROM kv WHERE k=?`, "ext_snapshot:"+machine)
 	}
+	s.clearExternalSnapshotHash(machine)
 
 	// 5. Clear WorkerMachine references if they pointed to this machine.
 	if s.sup != nil {

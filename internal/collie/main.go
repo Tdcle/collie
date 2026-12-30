@@ -124,6 +124,7 @@ func serve() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	go srv.reapReplay(ctx)
 	go sup.sampleStorage(ctx)
+	go srv.warmEvalStorageAsync(ctx)
 	go sup.autoStorageGC(ctx)
 	go sup.offlineQueueSweepLoop(ctx)
 	go srv.runUpdateLoop(ctx)
@@ -131,6 +132,7 @@ func serve() {
 	runDone := make(chan struct{})
 	go func() { defer close(runDone); sup.Run(ctx) }()
 	go srv.refreshHostProjects(ctx)
+	go srv.warmMachineModelsAsync("", srv.fleet.localAgents(home, false))
 
 	hs := &http.Server{Handler: srv.Routes(), ReadHeaderTimeout: 10 * time.Second}
 	shutdownDone := make(chan struct{})

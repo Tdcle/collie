@@ -637,3 +637,58 @@ func TestNotebookHubReplyWindowsPathAttribution(t *testing.T) {
 		t.Fatalf("offline Win node attribution = %+v, want wlc-off", viewOff.Today)
 	}
 }
+
+func TestNotebookRevBumpsOnlyOnRelevantWrites(t *testing.T) {
+	t.Parallel()
+	f := newRuntimeFixture(t)
+	sp := f.sp
+	start := sp.notebookRev.Load()
+
+	// Unrelated kv flush must NOT bump notebookRev.
+	sp.mu.Lock()
+	sp.markKVDirtyLocked("settings")
+	sp.mu.Unlock()
+	if err := sp.flush(); err != nil {
+		t.Fatal(err)
+	}
+	if got := sp.notebookRev.Load(); got != start {
+		t.Fatalf("unrelated kv flush bumped notebookRev: %d -> %d", start, got)
+	}
+
+	// Entry flush MUST bump notebookRev.
+	sp.mu.Lock()
+	sp.addEntryLocked("collie", mainThread, "deliverable /reports/a.pdf", "", "")
+	sp.mu.Unlock()
+	if err := sp.flush(); err != nil {
+		t.Fatal(err)
+	}
+	afterEntry := sp.notebookRev.Load()
+	if afterEntry <= start {
+		t.Fatalf("entry flush did not bump notebookRev: %d -> %d", start, afterEntry)
+	}
+
+	// Worker flush MUST bump notebookRev.
+	sp.mu.Lock()
+	sp.st.Workers["nb-w"] = &Worker{Name: "nb-w", CreatedAt: time.Now()}
+	sp.markWorkerDirtyLocked("nb-w")
+	sp.mu.Unlock()
+	if err := sp.flush(); err != nil {
+		t.Fatal(err)
+	}
+	afterWorker := sp.notebookRev.Load()
+	if afterWorker <= afterEntry {
+		t.Fatalf("worker flush did not bump notebookRev: %d -> %d", afterEntry, afterWorker)
+	}
+
+	// Artifact-free report must NOT bump notebookRev; artifact report MUST bump it.
+	aid := f.spawn(t, "nb-art", "nb-art-req")["attempt_id"].(string)
+	beforeReport := sp.notebookRev.Load()
+	f.post(t, "report", map[string]any{"attempt_id": aid, "text": "progress without artifacts"}, 200)
+	if got := sp.notebookRev.Load(); got != beforeReport {
+		t.Fatalf("artifact-free report bumped notebookRev: %d -> %d", beforeReport, got)
+	}
+	f.post(t, "report", map[string]any{"attempt_id": aid, "text": "with artifact", "artifacts": []ReportArtifact{{Name: "out", URI: "file:///D:/DeskBox/out.pdf"}}}, 200)
+	if got := sp.notebookRev.Load(); got <= beforeReport {
+		t.Fatalf("artifact report did not bump notebookRev: %d -> %d", beforeReport, got)
+	}
+}

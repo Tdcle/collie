@@ -2,10 +2,12 @@ package collie
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestSuperSnapshotBroadcastETagAndInvalidation(t *testing.T) {
@@ -122,5 +124,99 @@ func TestSuperSnapshotWorkerSummaryFields(t *testing.T) {
 	}
 	if rec2 := get(etag); rec2.Code != 304 {
 		t.Fatalf("expected 304 Not Modified on unchanged worker summary, got %d", rec2.Code)
+	}
+}
+
+func TestSuperSnapshotSlimmingIndexAndQuotes(t *testing.T) {
+	t.Parallel()
+	s, sp := newTestServerEnv(t)
+	now := time.Now()
+	longQuote := strings.Repeat("引", 400)
+
+	sp.mu.Lock()
+	for i := 1; i <= 100; i++ {
+		e := sp.addEntryLocked("collie", mainThread, fmt.Sprintf("msg-%d", i), "", "")
+		if i == 100 {
+			e.Re = &Quote{Entry: "e1", Who: "你", Text: longQuote}
+		}
+	}
+	mkIdentity := func() *dispatchIdentity {
+		return &dispatchIdentity{Machine: "wlc", Cwd: "/repo", Sources: map[string]string{"kind": "explicit", "cwd": "project"}}
+	}
+	// 1 active + 4 special ended + 30 ordinary ended workers.
+	sp.st.Workers["live"] = &Worker{Name: "live", Kind: "codex", Status: "working", CreatedAt: now, Identity: mkIdentity(), WorktreeBaseDrift: "behind 2"}
+	sp.st.Workers["blocked-end"] = &Worker{Name: "blocked-end", Kind: "codex", Status: "blocked", Ended: true, CreatedAt: now.Add(-40 * time.Hour), Identity: mkIdentity(), WorktreeBaseDrift: "behind 3"}
+	sp.st.Workers["waiting-end"] = &Worker{Name: "waiting-end", Kind: "codex", Status: "waiting", Ended: true, CreatedAt: now.Add(-41 * time.Hour), Identity: mkIdentity()}
+	sp.st.Workers["approval-end"] = &Worker{Name: "approval-end", Kind: "codex", Status: "done", ApprovalID: "apr-1", Ended: true, CreatedAt: now.Add(-42 * time.Hour), Identity: mkIdentity()}
+	sp.st.Workers["review-end"] = &Worker{Name: "review-end", Kind: "codex", Status: "done", TaskID: "t-pending-review", Ended: true, CreatedAt: now.Add(-43 * time.Hour), Identity: mkIdentity()}
+	for i := 0; i < 30; i++ {
+		name := fmt.Sprintf("ended-%02d", i)
+		sp.st.Workers[name] = &Worker{
+			Name: name, Kind: "codex", Status: "done", Ended: true,
+			CreatedAt:         now.Add(-time.Duration(i+1) * time.Minute),
+			Task:              "secret task",
+			Identity:          mkIdentity(),
+			WorktreeBaseDrift: "behind 5",
+		}
+	}
+	sp.mu.Unlock()
+
+	if _, err := sp.ledger.Dispatch("d-rev", DispatchContractV1{TaskID: "t-pending-review", ThreadID: mainThread, Role: "worker", ContractVersion: 1, Goal: "review"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sp.ledger.StartAttempt("s-rev", AttemptSpec{TaskID: "t-pending-review", AttemptID: "a-rev", WorkerName: "review-end"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sp.ledger.Report(ReportPayloadV1{TaskID: "t-pending-review", AttemptID: "a-rev", EventID: "ev-rev", Seq: 1, Kind: "result", Summary: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	s.superSnapshot(rec, httptest.NewRequest("GET", "/api/super?workers=index", nil))
+	if rec.Code != 200 {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	raw := rec.Body.String()
+	if strings.Contains(raw, `"sources"`) || strings.Contains(raw, `"worktree_base_drift"`) {
+		t.Fatalf("index snapshot leaked redundant fields: %s", raw)
+	}
+	var v superView
+	if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Entries) != superSnapshotEntriesLimit || !v.Earlier {
+		t.Fatalf("entries len=%d earlier=%v, want %d/true", len(v.Entries), v.Earlier, superSnapshotEntriesLimit)
+	}
+	last := v.Entries[len(v.Entries)-1]
+	if last.Re == nil || !utf8.ValidString(last.Re.Text) || utf8.RuneCountInString(last.Re.Text) != superSnapshotQuoteMaxRunes {
+		t.Fatalf("unexpected clipped quote runes=%d text=%q", utf8.RuneCountInString(last.Re.Text), last.Re.Text)
+	}
+	// Original entry in memory must stay untouched.
+	if orig := sp.st.Entries[len(sp.st.Entries)-1].Re.Text; orig != longQuote {
+		t.Fatalf("original entry.re.text mutated: len=%d", len(orig))
+	}
+	if len(v.Workers) != 25 {
+		t.Fatalf("expected 5 retained special/live workers + 20 ended workers = 25, got %d", len(v.Workers))
+	}
+	present := map[string]bool{}
+	for _, w := range v.Workers {
+		present[w.Name] = true
+		if w.WorktreeBaseDrift != "" || (w.Identity != nil && len(w.Identity.Sources) > 0) {
+			t.Fatalf("worker %s retained stripped fields: %+v", w.Name, w)
+		}
+	}
+	for _, must := range []string{"live", "blocked-end", "waiting-end", "approval-end", "review-end", "ended-00", "ended-19"} {
+		if !present[must] {
+			t.Fatalf("missing expected worker %s in index view", must)
+		}
+	}
+	if present["ended-20"] || present["ended-29"] {
+		t.Fatalf("older ended workers beyond cap leaked into index view")
+	}
+	// Full snapshot must keep originals unstripped.
+	fullRec := httptest.NewRecorder()
+	s.superSnapshot(fullRec, httptest.NewRequest("GET", "/api/super", nil))
+	if !strings.Contains(fullRec.Body.String(), `"worktree_base_drift":"behind 2"`) || !strings.Contains(fullRec.Body.String(), `"sources"`) {
+		t.Fatal("full snapshot lost identity.sources or worktree_base_drift")
 	}
 }

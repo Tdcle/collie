@@ -754,3 +754,65 @@ func TestCreateOnlyProjectAndSaveFailure(t *testing.T) {
 		projectStore.loaded = false // Check disk too.
 	}
 }
+
+func TestSessionMetaSnapshotFiltersStaleZombies(t *testing.T) {
+	srv, sp := newTestServerEnv(t)
+	history.Lock()
+	oldHist, oldLoaded := history.list, history.loaded
+	history.list = []*Ended{{ID: "hist1", Kind: "codex", Machine: "wlc", Session: "sess-hist", Ended: time.Now()}}
+	history.loaded = true
+	history.Unlock()
+	externalCache.Lock()
+	oldExt, oldExtAt := externalCache.list, externalCache.at
+	externalCache.list = []*External{{ID: "cx-ext", Kind: "codex", Machine: "wlc", Session: "sess-ext"}}
+	externalCache.at = time.Now()
+	externalCache.Unlock()
+	t.Cleanup(func() {
+		history.Lock()
+		history.list, history.loaded = oldHist, oldLoaded
+		history.Unlock()
+		externalCache.Lock()
+		externalCache.list, externalCache.at = oldExt, oldExtAt
+		externalCache.Unlock()
+	})
+
+	sp.mu.Lock()
+	sp.st.Workers["active-w"] = &Worker{Name: "active-w", Kind: "codex", Machine: "wlc", Session: "sess-active", CreatedAt: time.Now()}
+	sp.mu.Unlock()
+
+	store := srv.sessionStore()
+	now := time.Now()
+	store.Lock()
+	store.loaded = true
+	store.byKey = map[string]*SessionMeta{
+		"s:codex:wlc:zombie-1":    {CollieWorker: true, UpdatedAt: now},
+		"s:codex:wlc:sess-active": {CollieWorker: true, UpdatedAt: now},
+		"s:codex:wlc:sess-hist":   {CollieWorker: true, UpdatedAt: now},
+		"s:codex:wlc:sess-ext":    {CollieWorker: true, UpdatedAt: now},
+		"s:codex:wlc:titled":      {CollieWorker: true, Title: "Keep Me", UpdatedAt: now},
+		"s:codex:wlc:pinned":      {CollieWorker: true, Pinned: true, UpdatedAt: now},
+		"s:codex:wlc:archived":    {CollieWorker: true, Archived: true, UpdatedAt: now},
+		"s:codex:wlc:deleted":     {CollieWorker: true, Deleted: true, UpdatedAt: now},
+		"s:codex:wlc:bound":       {CollieWorker: true, ProjectID: "p1", UpdatedAt: now},
+	}
+	store.Unlock()
+
+	snap := srv.sessionMetaSnapshot()
+	if _, leaked := snap["s:codex:wlc:zombie-1"]; leaked {
+		t.Fatalf("expected stale zombie collie_worker-only record excluded from snapshot: %+v", snap)
+	}
+	for _, want := range []string{
+		"s:codex:wlc:sess-active", "s:codex:wlc:sess-hist", "s:codex:wlc:sess-ext",
+		"s:codex:wlc:titled", "s:codex:wlc:pinned", "s:codex:wlc:archived", "s:codex:wlc:deleted", "s:codex:wlc:bound",
+	} {
+		if snap[want] == nil {
+			t.Fatalf("expected %s retained in snapshot", want)
+		}
+	}
+	store.Lock()
+	stillStored := store.byKey["s:codex:wlc:zombie-1"] != nil
+	store.Unlock()
+	if !stillStored {
+		t.Fatal("snapshot filtering must not delete persisted session_meta records")
+	}
+}

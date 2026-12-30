@@ -48,6 +48,7 @@ type Super struct {
 	messagesMu            sync.Mutex // serialize snapshot capture and publication
 	chatMu                sync.Mutex // serialize receipt lookup through durable publication
 	snapshotRev           atomic.Uint64
+	notebookRev           atomic.Uint64
 	offlineWakeMu         sync.Mutex
 	offlineWakeTimers     map[string]*time.Timer
 	offlineDrainLocks     sync.Map // machineID -> *sync.Mutex
@@ -187,6 +188,7 @@ func newSuper(s *Server, dir string) (*Super, error) {
 		return nil, err
 	}
 	sp.ledger = NewTaskLedger(db)
+	sp.ledger.onArtifactWrite = sp.bumpNotebookRev
 	sp.ledger.SetReadDB(roDB)
 	if sp.st, err = loadState(db, s.home); err != nil {
 		_ = sp.closeDB()
@@ -229,6 +231,9 @@ func (sp *Super) closeDB() error {
 	if sp == nil {
 		return nil
 	}
+	if sp.s != nil {
+		sp.s.closeEvalStorage()
+	}
 	var err1, err2 error
 	if sp.roDB != nil && sp.roDB != sp.db {
 		err1 = sp.roDB.Close()
@@ -243,6 +248,12 @@ func (sp *Super) closeDB() error {
 }
 
 // ---------------------------------------------------------------- state plumbing
+
+func (sp *Super) bumpNotebookRev() {
+	if sp != nil {
+		sp.notebookRev.Add(1)
+	}
+}
 
 func (sp *Super) wakeSubscribers() {
 	sp.mu.Lock()

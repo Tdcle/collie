@@ -446,43 +446,22 @@ type notebookIndex struct {
 }
 
 type notebookCache struct {
-	mu         sync.Mutex
-	version    [2]int64
-	connection uint64
-	index      *notebookIndex
+	mu    sync.Mutex
+	rev   uint64
+	index *notebookIndex
 }
 
-func (c *notebookCache) read(ctx context.Context, db *sql.DB) (*notebookIndex, error) {
+func (c *notebookCache) read(ctx context.Context, db *sql.DB, rev uint64) (*notebookIndex, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// SQLite data_version is comparable only on the same physical reader.
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var reader uint64
-	var version [2]int64
-	err = conn.Raw(func(raw any) error {
-		if observed, ok := raw.(*observedConn); ok {
-			reader = observed.id
-		}
-		return nil
-	})
-	if err == nil {
-		err = conn.QueryRowContext(ctx, "SELECT total_changes(), data_version FROM pragma_data_version").Scan(&version[0], &version[1])
-	}
-	conn.Close()
-	if err != nil {
-		return nil, err
-	}
-	if reader != 0 && c.connection == reader && c.index != nil && c.version == version {
+	if c.index != nil && c.rev == rev {
 		return c.index, nil
 	}
 	idx := &notebookIndex{recorded: map[[2]string]bool{}}
 	if err := idx.collect(ctx, db); err != nil {
 		return nil, err
 	}
-	c.connection, c.version, c.index = reader, version, idx
+	c.rev, c.index = rev, idx
 	return idx, nil
 }
 
@@ -565,8 +544,9 @@ func (sp *Super) notebookFiles(ctx context.Context, machines map[string]Machine)
 		}
 		workers[name] = Worker{Name: w.Name, Machine: w.Machine, AttemptID: w.AttemptID, CreatedAt: w.CreatedAt, ReportAt: w.ReportAt, Artifacts: append([]ReportArtifact(nil), w.Artifacts...)}
 	}
+	rev := sp.notebookRev.Load()
 	sp.mu.Unlock()
-	idx, err := sp.notebookCache.read(ctx, sp.readDB())
+	idx, err := sp.notebookCache.read(ctx, sp.readDB(), rev)
 	if err != nil {
 		return nil, err
 	}

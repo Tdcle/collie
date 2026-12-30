@@ -199,6 +199,9 @@ func (sp *Super) commitChatLocked(b chatRequest, re *Quote, text string, project
 	if !sp.dirty {
 		st.trim()
 	}
+	if delta.full || len(delta.entries) > 0 || len(delta.workers) > 0 {
+		sp.bumpNotebookRev()
+	}
 	sp.wakeSubscribersLocked()
 	return c, nil
 }

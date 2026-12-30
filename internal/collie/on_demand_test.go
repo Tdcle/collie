@@ -87,3 +87,75 @@ func TestOnDemandWorkerIndexAndHistory(t *testing.T) {
 		t.Fatal(rec)
 	}
 }
+
+func TestMemoryMetaInlineActive(t *testing.T) {
+	s, sp := newTestServerEnv(t)
+	files := map[string]string{
+		"instructions.md": "INST-BODY",
+		"notes/index.md":  "INDEX-BODY",
+		"messages.md":     "MSG-BODY",
+		"notes/topic.md":  "TOPIC-BODY",
+		"tasks/open.md":   "TASK-BODY",
+	}
+	for rel, body := range files {
+		p := filepath.Join(sp.memDir(), filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	get := func(q string) (map[string]any, map[string]memFile) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		s.superMemory(rec, httptest.NewRequest("GET", "/api/super/memory"+q, nil))
+		if rec.Code != 200 {
+			t.Fatalf("%s: %d %s", q, rec.Code, rec.Body.String())
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+			t.Fatal(err)
+		}
+		var typed struct {
+			Files []memFile `json:"files"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &typed); err != nil {
+			t.Fatal(err)
+		}
+		byName := map[string]memFile{}
+		for _, f := range typed.Files {
+			byName[f.Name] = f
+		}
+		return raw, byName
+	}
+
+	// Backward-compatible ?meta=1 keeps all bodies empty and omits inline.
+	metaRaw, metaFiles := get("?meta=1")
+	if metaRaw["meta_mode"] != true || metaRaw["inline"] != nil {
+		t.Fatalf("unexpected ?meta=1 flags: %+v", metaRaw)
+	}
+	for name, f := range metaFiles {
+		if f.Text != "" || f.Inlined {
+			t.Fatalf("?meta=1 unexpectedly inlined %s: %+v", name, f)
+		}
+	}
+
+	// ?meta=1&inline=active inlines only the 3 active core files.
+	inRaw, inFiles := get("?meta=1&inline=active")
+	if inRaw["meta_mode"] != true || inRaw["inline"] != "active" {
+		t.Fatalf("unexpected ?meta=1&inline=active flags: %+v", inRaw)
+	}
+	for _, core := range []string{"instructions.md", "notes/index.md", "messages.md"} {
+		f := inFiles[core]
+		if !f.Inlined || f.Text != files[core] || f.Path != "memory/"+core {
+			t.Fatalf("core file %s not properly inlined: %+v", core, f)
+		}
+	}
+	for _, lazy := range []string{"notes/topic.md", "tasks/open.md"} {
+		f := inFiles[lazy]
+		if f.Inlined || f.Text != "" {
+			t.Fatalf("non-core file %s unexpectedly inlined: %+v", lazy, f)
+		}
+	}
+}

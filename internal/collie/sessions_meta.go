@@ -84,11 +84,94 @@ func (s *Server) saveSessionMetaLocked() {
 	}
 }
 
+func hasUserSessionMeta(m *SessionMeta) bool {
+	return m != nil && (m.Title != "" || m.ProjectID != "" || m.Pinned || m.Archived || m.Deleted)
+}
+
+func (s *Server) activeSessionMetaKeys() map[string]bool {
+	active := map[string]bool{}
+	add := func(k string) {
+		if k != "" {
+			active[k] = true
+		}
+	}
+	if s.sup != nil {
+		s.sup.mu.Lock()
+		if s.sup.st != nil {
+			for _, w := range s.sup.st.Workers {
+				if w == nil {
+					continue
+				}
+				add(canonicalSessionKey(w.Kind, w.Machine, w.Session))
+				add(prefixKey("p:", w.PaneID))
+				add(prefixKey("x:", w.HandleID))
+				if w.Session != "" && structuredDriver(w.Driver) {
+					add(prefixKey("x:", w.engineExternalID()))
+				}
+			}
+		}
+		s.sup.mu.Unlock()
+	}
+	history.Lock()
+	if s.sup != nil && s.sup.db != nil {
+		s.loadHistory()
+	}
+	for _, h := range history.list {
+		if h == nil {
+			continue
+		}
+		add(canonicalSessionKey(h.Kind, h.Machine, h.Session))
+		add(prefixKey("h:", h.ID))
+	}
+	history.Unlock()
+	externalCache.Lock()
+	for _, e := range externalCache.list {
+		if e == nil {
+			continue
+		}
+		add(canonicalSessionKey(e.Kind, e.Machine, e.Session))
+		add(prefixKey("x:", e.ID))
+	}
+	externalCache.Unlock()
+	remoteExternal.Lock()
+	for _, c := range remoteExternal.m {
+		if c == nil {
+			continue
+		}
+		for _, e := range c.list {
+			if e == nil {
+				continue
+			}
+			add(canonicalSessionKey(e.Kind, e.Machine, e.Session))
+			add(prefixKey("x:", e.ID))
+		}
+	}
+	remoteExternal.Unlock()
+	return active
+}
+
+func (s *Server) sessionMetaEntry(key string) *SessionMeta {
+	if s == nil || s.node || key == "" {
+		return nil
+	}
+	sessionMetaStore := s.sessionStore()
+	sessionMetaStore.Lock()
+	defer sessionMetaStore.Unlock()
+	s.loadSessionMetaLocked()
+	v := sessionMetaStore.byKey[key]
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
+}
+
 func (s *Server) sessionMetaSnapshot() map[string]*SessionMeta {
 	sessionMetaStore := s.sessionStore()
 	if s.node {
 		return nil
 	}
+	active := s.activeSessionMetaKeys()
 	sessionMetaStore.Lock()
 	defer sessionMetaStore.Unlock()
 	s.loadSessionMetaLocked()
@@ -97,7 +180,10 @@ func (s *Server) sessionMetaSnapshot() map[string]*SessionMeta {
 	}
 	out := make(map[string]*SessionMeta, len(sessionMetaStore.byKey))
 	for k, v := range sessionMetaStore.byKey {
-		if v == nil || (v.Title == "" && v.ProjectID == "" && !v.Pinned && !v.CollieWorker && !v.Archived && !v.Deleted) {
+		if v == nil || (!hasUserSessionMeta(v) && !v.CollieWorker) {
+			continue
+		}
+		if !hasUserSessionMeta(v) && !active[k] {
 			continue
 		}
 		cp := *v

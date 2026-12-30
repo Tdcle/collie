@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -507,4 +508,102 @@ func TestGithubRepoBranches(t *testing.T) {
 	if calls != 5 {
 		t.Fatalf("expected backoff to keep calls=5, got %d", calls)
 	}
+}
+
+func TestGithubPRDetailFetchesConcurrently(t *testing.T) {
+	f, h := githubFixture(t)
+	arrived := make(chan string, 4)
+	release := make(chan struct{})
+	var count atomic.Int32
+	f.hub.github.transport = &nodeHTTPTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/r":
+			fmt.Fprint(w, `{"id":11,"full_name":"o/r"}`)
+		case "/repos/o/r/pulls/1":
+			fmt.Fprint(w, `{"number":1,"head":{"sha":"abcdefabcdef"},"comments":1,"state":"open"}`)
+		case "/repos/o/r/issues/1/comments",
+			"/repos/o/r/commits/abcdefabcdef/status",
+			"/repos/o/r/actions/runs",
+			"/repos/o/r/commits/abcdefabcdef/check-runs":
+			arrived <- r.URL.Path
+			if count.Add(1) == 4 {
+				close(release)
+			}
+			select {
+			case <-release:
+			case <-time.After(2 * time.Second):
+				http.Error(w, "not concurrent", 500)
+				return
+			}
+			switch r.URL.Path {
+			case "/repos/o/r/issues/1/comments":
+				fmt.Fprint(w, `[{"body":"ok"}]`)
+			case "/repos/o/r/commits/abcdefabcdef/status":
+				fmt.Fprint(w, `{"state":"success","total_count":1}`)
+			case "/repos/o/r/actions/runs":
+				fmt.Fprint(w, `{"total_count":1,"workflow_runs":[{"status":"completed","conclusion":"success"}]}`)
+			case "/repos/o/r/commits/abcdefabcdef/check-runs":
+				fmt.Fprint(w, `{"total_count":1,"check_runs":[{"status":"completed","conclusion":"success"}]}`)
+			}
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	})}
+	ghCall(t, h, "POST", "/api/projects/p/github/bind", `{"repo":"o/r"}`, 200)
+	raw := ghCall(t, h, "GET", "/api/projects/p/github/pulls/1", "", 200)
+	if !strings.Contains(raw, `"state":"success"`) || count.Load() != 4 {
+		t.Fatalf("expected concurrent PR fetch to succeed (count=%d): %s", count.Load(), raw)
+	}
+}
+
+func TestGithubCacheSWRServesStaleAndRefreshesAsync(t *testing.T) {
+	refreshed := make(chan struct{})
+	var calls atomic.Int32
+	c := &githubClient{transport: &nodeHTTPTransport{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		if n == 1 {
+			fmt.Fprint(w, `["v1"]`)
+			return
+		}
+		time.Sleep(80 * time.Millisecond)
+		fmt.Fprint(w, `["v2"]`)
+		close(refreshed)
+	})}}
+	g := githubSession{c, "secret"}
+	res1, code := g.get(t.Context(), "/swr", githubListTTL)
+	if code != "" || string(res1.data) != `["v1"]` {
+		t.Fatalf("cold get: code=%q data=%q", code, string(res1.data))
+	}
+	// Mark entry expired (>60s) but still within 10m staleUntil window.
+	c.mu.Lock()
+	ent := c.cache["/swr"]
+	ent.expires = time.Now().Add(-time.Second)
+	ent.staleUntil = time.Now().Add(5 * time.Minute)
+	c.cache["/swr"] = ent
+	c.mu.Unlock()
+
+	start := time.Now()
+	res2, code := g.get(t.Context(), "/swr", githubListTTL)
+	if code != "" || string(res2.data) != `["v1"]` {
+		t.Fatalf("stale SWR get: code=%q data=%q", code, string(res2.data))
+	}
+	if time.Since(start) >= 50*time.Millisecond {
+		t.Fatalf("SWR get blocked on refresh: %v", time.Since(start))
+	}
+	select {
+	case <-refreshed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background SWR refresh did not run")
+	}
+	// Wait briefly for cache update after close(refreshed) — handler writes body before close, caller reads body after returning.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		res3, _ := g.get(t.Context(), "/swr", githubListTTL)
+		if string(res3.data) == `["v2"]` {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("background SWR refresh did not update cache to v2")
 }

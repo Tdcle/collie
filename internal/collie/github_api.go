@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 func (s *Server) githubRoutes(mux *http.ServeMux) {
@@ -174,12 +175,29 @@ func (s *Server) githubRead(kind string) http.HandlerFunc {
 				githubError(w, code)
 				return
 			}
-			comments, next, commentErr := g.comments(ctx, base, item)
-			result := map[string]any{"item": item, "comments": comments, "comments_has_next": next, "comments_error_code": commentErr}
 			if kind == "pulls" {
-				result["ci"] = g.ci(ctx, base, item.Head.SHA)
+				var (
+					comments   []githubComment
+					next       bool
+					commentErr string
+					ci         githubCI
+					wg         sync.WaitGroup
+				)
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					comments, next, commentErr = g.comments(ctx, base, item)
+				}()
+				go func() {
+					defer wg.Done()
+					ci = g.ci(ctx, base, item.Head.SHA)
+				}()
+				wg.Wait()
+				writeJSON(w, 200, map[string]any{"item": item, "comments": comments, "comments_has_next": next, "comments_error_code": commentErr, "ci": ci})
+				return
 			}
-			writeJSON(w, 200, result)
+			comments, next, commentErr := g.comments(ctx, base, item)
+			writeJSON(w, 200, map[string]any{"item": item, "comments": comments, "comments_has_next": next, "comments_error_code": commentErr})
 			return
 		}
 		q := r.URL.Query()
@@ -262,40 +280,60 @@ func (g githubSession) ci(ctx context.Context, base, sha string) githubCI {
 		return ci
 	}
 	commit := base + "/commits/" + sha
-	for _, src := range []struct{ name, path string }{
+	sources := []struct{ name, path string }{
 		{"statuses", commit + "/status"},
 		{"actions", base + "/actions/runs?head_sha=" + sha + "&per_page=100"},
 		{"checks", commit + "/check-runs?per_page=100"},
-	} {
-		resp, code := g.get(ctx, src.path, githubCITTL)
-		var payload struct {
-			Total     *int        `json:"total_count"`
-			State     string      `json:"state"`
-			Workflows []githubRun `json:"workflow_runs"`
-			Checks    []githubRun `json:"check_runs"`
-		}
-		state := "unknown"
-		if code == "" && json.Unmarshal(resp.data, &payload) == nil && payload.Total != nil {
-			if src.name == "statuses" {
-				switch {
-				case *payload.Total == 0:
-					state = "none"
-				case payload.State == "failure" || payload.State == "pending" || payload.State == "success":
-					state = payload.State
-				}
-			} else {
-				runs := payload.Workflows
-				if src.name == "checks" {
-					runs = payload.Checks
-				}
-				if runs != nil && len(runs) == *payload.Total && !resp.next {
-					state = githubRunsState(runs)
+	}
+	type ciSrcResult struct {
+		name  string
+		state string
+		err   string
+	}
+	results := make([]ciSrcResult, len(sources))
+	var wg sync.WaitGroup
+	for i, src := range sources {
+		wg.Add(1)
+		go func(i int, name, path string) {
+			defer wg.Done()
+			resp, code := g.get(ctx, path, githubCITTL)
+			var payload struct {
+				Total     *int        `json:"total_count"`
+				State     string      `json:"state"`
+				Workflows []githubRun `json:"workflow_runs"`
+				Checks    []githubRun `json:"check_runs"`
+			}
+			state := "unknown"
+			if code == "" && json.Unmarshal(resp.data, &payload) == nil && payload.Total != nil {
+				if name == "statuses" {
+					switch {
+					case *payload.Total == 0:
+						state = "none"
+					case payload.State == "failure" || payload.State == "pending" || payload.State == "success":
+						state = payload.State
+					}
+				} else {
+					runs := payload.Workflows
+					if name == "checks" {
+						runs = payload.Checks
+					}
+					if runs != nil && len(runs) == *payload.Total && !resp.next {
+						state = githubRunsState(runs)
+					}
 				}
 			}
-		}
-		ci.Sources[src.name] = state
-		if state == "unknown" {
-			ci.Errors[src.name] = firstNonEmpty(code, "github_response")
+			errCode := ""
+			if state == "unknown" {
+				errCode = firstNonEmpty(code, "github_response")
+			}
+			results[i] = ciSrcResult{name: name, state: state, err: errCode}
+		}(i, src.name, src.path)
+	}
+	wg.Wait()
+	for _, res := range results {
+		ci.Sources[res.name] = res.state
+		if res.err != "" {
+			ci.Errors[res.name] = res.err
 		}
 	}
 	for _, priority := range []string{"failure", "unknown", "pending", "success"} {

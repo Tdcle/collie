@@ -11,12 +11,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
 func getEval(t *testing.T, s *Server, query string) evalReport {
 	t.Helper()
+	s.resetEvalCache()
 	rec := httptest.NewRecorder()
 	s.superEval(rec, httptest.NewRequest("GET", "/api/super/eval"+query, nil))
 	if rec.Code != 200 {
@@ -479,6 +481,106 @@ func TestEvalMemorySectionAndChartsSkipProjectsDir(t *testing.T) {
 			t.Fatalf("memory metrics[%d] = %s, want %s", i, sec.Metrics[i].ID, id)
 		}
 	}
+}
+
+func TestSuperEvalCacheTTLAndSingleflight(t *testing.T) {
+	t.Parallel()
+	s, sp := newTestServerEnv(t)
+	s.evalReportTTL = 200 * time.Millisecond
+
+	call := func(q string) evalReport {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		s.superEval(rec, httptest.NewRequest("GET", "/api/super/eval"+q, nil))
+		if rec.Code != 200 {
+			t.Fatalf("eval %s: %d %s", q, rec.Code, rec.Body.String())
+		}
+		var r evalReport
+		if err := json.Unmarshal(rec.Body.Bytes(), &r); err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+
+	// 1. Per-window isolation and TTL cache hit.
+	r1 := call("?window=24h")
+	r2 := call("?window=24h")
+	if !r1.GeneratedAt.Equal(r2.GeneratedAt) {
+		t.Fatalf("expected TTL cache hit for 24h: %v vs %v", r1.GeneratedAt, r2.GeneratedAt)
+	}
+	r7 := call("?window=7d")
+	if r7.Window != "7d" {
+		t.Fatalf("expected 7d window, got %q", r7.Window)
+	}
+	// ?fresh=1 bypasses TTL cache.
+	time.Sleep(5 * time.Millisecond)
+	rFresh := call("?window=24h&fresh=1")
+	if !rFresh.GeneratedAt.After(r1.GeneratedAt) {
+		t.Fatalf("expected ?fresh=1 to recompute: %v vs %v", rFresh.GeneratedAt, r1.GeneratedAt)
+	}
+
+	// 2. Concurrent cold requests coalesce via singleflight.
+	s.resetEvalCache()
+	const workers = 6
+	results := make([]evalReport, workers)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range workers {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			results[i] = call("?window=all")
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i := 1; i < workers; i++ {
+		if !results[i].GeneratedAt.Equal(results[0].GeneratedAt) {
+			t.Fatalf("singleflight returned distinct reports: %v vs %v", results[0].GeneratedAt, results[i].GeneratedAt)
+		}
+	}
+	_ = sp
+}
+
+func TestCachedStorageSizesNonBlockingColdMiss(t *testing.T) {
+	t.Parallel()
+	s, sp := newTestServerEnv(t)
+	if _, err := sp.db.Exec(`INSERT INTO storage_samples(day, sizes) VALUES('2026-12-29', '{"engine_events":123456,"entries":789}')`); err != nil {
+		t.Fatal(err)
+	}
+	// Prevent background dbstat from running so we prove cold miss reads storage_samples directly.
+	s.evalCacheMu.Lock()
+	s.evalStorage.refreshing = true
+	s.evalCacheMu.Unlock()
+
+	start := time.Now()
+	sizes, _, ok := s.cachedStorageSizes(t.Context())
+	if !ok || sizes["engine_events"] != 123456 || sizes["entries"] != 789 {
+		t.Fatalf("cold miss sizes = %+v ok=%v, want storage_samples snapshot", sizes, ok)
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("cold miss took %v, expected immediate storage_samples read", elapsed)
+	}
+
+	// /api/super/ledger/storage reuses the same non-blocking path.
+	rec := httptest.NewRecorder()
+	s.ledgerStorage(rec, httptest.NewRequest("GET", "/api/super/ledger/storage", nil))
+	if rec.Code != 200 {
+		t.Fatalf("GET /api/super/ledger/storage = %d: %s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		ObjectBytes map[string]int64 `json:"object_bytes"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.ObjectBytes["engine_events"] != 123456 {
+		t.Fatalf("ledgerStorage object_bytes = %+v, want sampled engine_events=123456", payload.ObjectBytes)
+	}
+	s.evalCacheMu.Lock()
+	s.evalStorage.refreshing = false
+	s.evalCacheMu.Unlock()
 }
 
 func Example_commandGroupHelp() {

@@ -69,7 +69,8 @@ type memFile struct {
 	Size int64     `json:"size"`
 	Mod  time.Time `json:"mod"`
 	// The old single-file memory, waiting to be moved into memory/.
-	Legacy bool `json:"legacy,omitempty"`
+	Legacy  bool `json:"legacy,omitempty"`
+	Inlined bool `json:"inlined,omitempty"`
 }
 
 func readMemFile(path string, meta bool) *memFile {
@@ -93,6 +94,7 @@ func (s *Server) superMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	meta := r.URL.Query().Get("meta") == "1"
+	inlineActive := meta && strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("inline")), "active")
 	sp := s.sup
 	dir := sp.routerDir()
 	m := sp.publicMemory()
@@ -104,7 +106,7 @@ func (s *Server) superMemory(w http.ResponseWriter, r *http.Request) {
 	}
 	out := map[string]any{
 		"dir":           s.tilde(dir),
-		"files":         sp.memFiles(meta),
+		"files":         sp.memFilesWithInline(meta, inlineActive),
 		"skills":        sp.panelSkills(meta),
 		"loaded":        m.size() + msgBytes,
 		"up_front":      m.size(),
@@ -146,6 +148,9 @@ func (s *Server) superMemory(w http.ResponseWriter, r *http.Request) {
 	}
 	if meta {
 		out["meta_mode"] = true
+	}
+	if inlineActive {
+		out["inline"] = "active"
 	}
 	out["dreams"] = dreams
 	writeJSON(w, 200, out)

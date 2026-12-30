@@ -136,6 +136,9 @@ func (sp *Super) recordReportWithOptions(ref workerRef, a TaskAttempt, text, eve
 		return r, err
 	}
 	if !result.AuditOnly {
+		if len(artifacts) > 0 {
+			sp.bumpNotebookRev()
+		}
 		sp.mu.Lock()
 		defer sp.mu.Unlock()
 		if w := sp.workerMatchesRefLocked(ref); w != nil && w.AttemptID == a.AttemptID && !w.Ended && !w.Stopped {

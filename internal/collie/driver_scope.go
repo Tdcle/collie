@@ -215,80 +215,139 @@ func (s *Server) machineModels(ctx context.Context, machineID, kind string, refr
 		return nil, fmt.Errorf("unknown agent kind %q", kind)
 	}
 	key := firstNonEmpty(machineID, "hub") + "\x00" + canon
-	if !refresh {
-		s.modelCacheMu.Lock()
-		mk := s.modelCache[key]
+	now := time.Now()
+	s.modelCacheMu.Lock()
+	mk := s.modelCache[key]
+	if !refresh && mk.info != nil && !mk.expired(now) {
 		s.modelCacheMu.Unlock()
-		if mk.info != nil && time.Since(mk.at) <= machineModelCacheTTL {
-			return mk.info, nil
-		}
+		return mk.info, nil
 	}
-	var info *ModelInfo
-	var err error
-	if s.dispatchModels != nil {
-		info, err = s.dispatchModels(ctx, machineID, canon)
-	} else {
-		local := machineID == ""
-		if !local && s.fleet != nil {
-			if m, e := s.fleet.machine(machineID); e == nil && m.Local {
-				local = true
+	if !refresh && mk.info != nil && len(mk.info.Models) > 0 && now.Sub(mk.at) <= modelCacheMaxStale {
+		startRefresh := !mk.refreshing
+		if startRefresh {
+			if s.modelCache == nil {
+				s.modelCache = map[string]modelMark{}
 			}
+			mk.refreshing = true
+			s.modelCache[key] = mk
 		}
-		if local {
-			info = s.probeModels(ctx, canon, refresh)
-		} else if s.fleet != nil {
-			client, e := s.fleet.Client(machineID)
-			if e != nil {
-				return nil, e
-			}
-			pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			defer cancel()
-			q := url.Values{"kind": {canon}}
-			if refresh {
-				q.Set("refresh", "1")
-			}
-			req, e := http.NewRequestWithContext(pctx, "GET", "http://node/api/models?"+q.Encode(), nil)
-			if e != nil {
-				return nil, e
-			}
-			resp, e := client.Do(req)
-			if e != nil {
-				return nil, e
-			}
-			defer resp.Body.Close()
-			if resp.StatusCode != 200 {
-				return nil, fmt.Errorf("probe models on %s failed: HTTP %d", machineID, resp.StatusCode)
-			}
-			var decoded ModelInfo
-			if e := json.NewDecoder(resp.Body).Decode(&decoded); e != nil {
-				return nil, e
-			}
-			info = &decoded
+		s.modelCacheMu.Unlock()
+		if startRefresh {
+			go func() {
+				bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				info, _ := s.fetchMachineModels(bgCtx, machineID, canon, false)
+				if info != nil && len(info.Models) > 0 {
+					s.cacheMachineModels(key, info)
+					return
+				}
+				s.modelCacheMu.Lock()
+				if cur := s.modelCache[key]; cur.info != nil && cur.at.Equal(mk.at) {
+					cur.expires = time.Now().Add(modelCacheRetryCooldown)
+					cur.refreshing = false
+					s.modelCache[key] = cur
+				} else if cur.refreshing {
+					cur.refreshing = false
+					s.modelCache[key] = cur
+				}
+				s.modelCacheMu.Unlock()
+			}()
 		}
+		return mk.info, nil
 	}
-	if info == nil {
-		return nil, err
+	s.modelCacheMu.Unlock()
+
+	info, err := s.fetchMachineModels(ctx, machineID, canon, refresh)
+	if info != nil && len(info.Models) > 0 {
+		// A probe may return useful model data together with a transport or
+		// decoding error. Keep that data so a follow-up dispatch can fail closed.
+		s.cacheMachineModels(key, info)
+		return info, err
 	}
-	// A probe may return useful model data together with a transport or
-	// decoding error. Keep that data so a follow-up dispatch can fail closed.
-	s.cacheMachineModels(key, info)
+	if !refresh && mk.info != nil && len(mk.info.Models) > 0 {
+		s.modelCacheMu.Lock()
+		if cur := s.modelCache[key]; cur.info == nil || cur.at.Equal(mk.at) {
+			if s.modelCache == nil {
+				s.modelCache = map[string]modelMark{}
+			}
+			s.modelCache[key] = modelMark{at: mk.at, expires: time.Now().Add(modelCacheRetryCooldown), refreshing: false, info: mk.info}
+		} else if cur.refreshing {
+			cur.refreshing = false
+			s.modelCache[key] = cur
+		}
+		s.modelCacheMu.Unlock()
+		return mk.info, nil
+	}
+	if info != nil {
+		s.cacheMachineModels(key, info)
+	}
 	return info, err
+}
+
+func (s *Server) fetchMachineModels(ctx context.Context, machineID, canon string, refresh bool) (*ModelInfo, error) {
+	if s.dispatchModels != nil {
+		return s.dispatchModels(ctx, machineID, canon)
+	}
+	local := machineID == ""
+	if !local && s.fleet != nil {
+		if m, e := s.fleet.machine(machineID); e == nil && m.Local {
+			local = true
+		}
+	}
+	if local {
+		return s.probeModels(ctx, canon, refresh), nil
+	}
+	if s.fleet == nil {
+		return nil, nil
+	}
+	client, e := s.fleet.Client(machineID)
+	if e != nil {
+		return nil, e
+	}
+	timeout := 12 * time.Second
+	if canon == "agy" {
+		timeout = 25 * time.Second
+	}
+	pctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	q := url.Values{"kind": {canon}}
+	if refresh {
+		q.Set("refresh", "1")
+	}
+	req, e := http.NewRequestWithContext(pctx, "GET", "http://node/api/models?"+q.Encode(), nil)
+	if e != nil {
+		return nil, e
+	}
+	resp, e := client.Do(req)
+	if e != nil {
+		return nil, e
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("probe models on %s failed: HTTP %d", machineID, resp.StatusCode)
+	}
+	var decoded ModelInfo
+	if e := json.NewDecoder(resp.Body).Decode(&decoded); e != nil {
+		return nil, e
+	}
+	return &decoded, nil
 }
 
 func (s *Server) cacheMachineModels(key string, info *ModelInfo) {
 	if info == nil || len(info.Models) == 0 {
 		return
 	}
+	now := time.Now()
 	s.modelCacheMu.Lock()
 	if s.modelCache == nil {
 		s.modelCache = map[string]modelMark{}
 	}
 	for k, v := range s.modelCache {
-		if time.Since(v.at) > machineModelCacheTTL {
+		if k != key && v.expired(now) && now.Sub(v.at) > modelCacheMaxStale {
 			delete(s.modelCache, k)
 		}
 	}
-	s.modelCache[key] = modelMark{at: time.Now(), info: info}
+	s.modelCache[key] = modelMark{at: now, expires: now.Add(machineModelCacheTTL), refreshing: false, info: info}
 	s.modelCacheMu.Unlock()
 }
 

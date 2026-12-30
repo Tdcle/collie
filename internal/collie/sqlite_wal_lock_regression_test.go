@@ -256,7 +256,7 @@ func TestNotebookCacheReaderReplacement(t *testing.T) {
 	t.Parallel()
 	_, sp := newTestServerEnv(t)
 	db := sp.readDB()
-	idx, err := sp.notebookCache.read(t.Context(), db)
+	idx, err := sp.notebookCache.read(t.Context(), db, sp.notebookRev.Load())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,8 +265,13 @@ func TestNotebookCacheReaderReplacement(t *testing.T) {
 	if _, err = sp.db.Exec("INSERT INTO kv VALUES('new-version','1')"); err != nil {
 		t.Fatal(err)
 	}
-	next, err := sp.notebookCache.read(t.Context(), db)
-	if err != nil || idx == next {
-		t.Fatal("reused data_version across physical connections", err)
+	next, err := sp.notebookCache.read(t.Context(), db, sp.notebookRev.Load())
+	if err != nil || idx != next {
+		t.Fatal("notebookCache should reuse index across connection replacements and unrelated kv writes", err)
+	}
+	sp.bumpNotebookRev()
+	reloaded, err := sp.notebookCache.read(t.Context(), db, sp.notebookRev.Load())
+	if err != nil || reloaded == idx {
+		t.Fatal("notebookCache failed to invalidate when notebookRev incremented", err)
 	}
 }

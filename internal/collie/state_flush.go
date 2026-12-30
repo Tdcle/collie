@@ -64,6 +64,9 @@ func (sp *Super) flushSerialLocked() error {
 	if !sp.dirty {
 		sp.st.trim()
 	}
+	if d.full || len(d.entries) > 0 || len(d.workers) > 0 {
+		sp.bumpNotebookRev()
+	}
 	sp.snapshotRev.Add(1)
 	return nil
 }

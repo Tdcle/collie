@@ -426,6 +426,7 @@ func (sp *Super) attentionLocked(w Worker, turn, code, reason string) error {
 	}
 	sp.st.Seq = seq
 	sp.st.Entries = append(sp.st.Entries, e)
+	sp.bumpNotebookRev()
 	sp.queueNotifyEntryLocked(e.ID, e.Role, e.Text, e.Tone, nil, false)
 	sp.wakeSubscribersLocked()
 	return nil

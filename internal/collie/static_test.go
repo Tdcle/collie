@@ -74,6 +74,8 @@ func TestStaticGzipDoesNotWrapEvents(t *testing.T) {
 	defer ts.Close()
 	client := ts.Client()
 	client.Timeout = 10 * time.Second
+
+	// With Accept-Encoding: gzip, SSE uses streaming gzip (never buffered by apiGzip).
 	req, _ := http.NewRequest("GET", ts.URL+"/api/events?workers=index", nil)
 	req.Header.Set("Authorization", "Bearer fixture")
 	req.Header.Set("Accept-Encoding", "gzip")
@@ -82,7 +84,25 @@ func TestStaticGzipDoesNotWrapEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer res.Body.Close()
-	if res.StatusCode != 200 || !strings.HasPrefix(res.Header.Get("Content-Type"), "text/event-stream") || res.Header.Get("Content-Encoding") != "" {
+	if res.StatusCode != 200 || !strings.HasPrefix(res.Header.Get("Content-Type"), "text/event-stream") ||
+		res.Header.Get("Content-Encoding") != "gzip" || res.Header.Get("Vary") != "Accept-Encoding" {
 		t.Fatal(res.Status, res.Header)
+	}
+	gr, err := gzip.NewReader(res.Body)
+	if err != nil {
+		t.Fatalf("streaming SSE gzip header failed: %v", err)
+	}
+	_ = gr.Close()
+
+	// Without Accept-Encoding: gzip, SSE remains uncompressed.
+	reqPlain, _ := http.NewRequest("GET", ts.URL+"/api/events?workers=index", nil)
+	reqPlain.Header.Set("Authorization", "Bearer fixture")
+	resPlain, err := client.Do(reqPlain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resPlain.Body.Close()
+	if resPlain.StatusCode != 200 || !strings.HasPrefix(resPlain.Header.Get("Content-Type"), "text/event-stream") || resPlain.Header.Get("Content-Encoding") != "" {
+		t.Fatal(resPlain.Status, resPlain.Header)
 	}
 }

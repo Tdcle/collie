@@ -16,26 +16,29 @@ import (
 
 const (
 	githubListTTL   = 60 * time.Second
-	githubDetailTTL = 30 * time.Second
-	githubCITTL     = 20 * time.Second
+	githubDetailTTL = 60 * time.Second
+	githubCITTL     = 60 * time.Second
+	githubStaleTTL  = 10 * time.Minute
 	githubMaxBody   = 4 << 20
 )
 
 type githubResponse struct {
-	data    []byte
-	next    bool
-	etag    string
-	expires time.Time
+	data       []byte
+	next       bool
+	etag       string
+	expires    time.Time
+	staleUntil time.Time
 }
 
 type githubClient struct {
-	mu        sync.Mutex
-	transport http.RoundTripper
-	pool      *http.Transport
-	proxy     *url.URL
-	cache     map[string]githubResponse
-	size      int
-	retryAt   time.Time
+	mu         sync.Mutex
+	transport  http.RoundTripper
+	pool       *http.Transport
+	proxy      *url.URL
+	cache      map[string]githubResponse
+	refreshing map[string]bool
+	size       int
+	retryAt    time.Time
 }
 
 type githubSession struct {
@@ -127,14 +130,45 @@ func (s githubSession) get(ctx context.Context, path string, ttl time.Duration) 
 	var empty githubResponse
 	c := s.githubClient
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	old := c.cache[path]
-	if time.Now().Before(old.expires) && ttl > 0 {
+	old, hasOld := c.cache[path]
+	now := time.Now()
+	if ttl > 0 && hasOld && now.Before(old.expires) {
+		c.mu.Unlock()
 		return old, ""
 	}
-	if time.Now().Before(c.retryAt) {
+	if ttl > 0 && hasOld && old.data != nil && !old.expires.IsZero() && now.Before(old.staleUntil) {
+		startRefresh := !now.Before(c.retryAt) && !c.refreshing[path]
+		if startRefresh {
+			if c.refreshing == nil {
+				c.refreshing = make(map[string]bool)
+			}
+			c.refreshing[path] = true
+		}
+		c.mu.Unlock()
+		if startRefresh {
+			go func() {
+				defer func() {
+					c.mu.Lock()
+					delete(c.refreshing, path)
+					c.mu.Unlock()
+				}()
+				bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				s.fetch(bgCtx, path, ttl, old)
+			}()
+		}
+		return old, ""
+	}
+	if now.Before(c.retryAt) {
+		c.mu.Unlock()
 		return empty, "rate_limited"
 	}
+	c.mu.Unlock()
+	return s.fetch(ctx, path, ttl, old)
+}
+
+func (s githubSession) fetch(ctx context.Context, path string, ttl time.Duration, old githubResponse) (githubResponse, string) {
+	var empty githubResponse
 	if !strings.HasPrefix(path, "/") {
 		return empty, "invalid_request"
 	}
@@ -150,32 +184,42 @@ func (s githubSession) get(ctx context.Context, path string, ttl time.Duration) 
 	if ttl > 0 && old.etag != "" {
 		req.Header.Set("If-None-Match", old.etag)
 	}
-	client := http.Client{Timeout: 12 * time.Second, Transport: c.transport, CheckRedirect: func(r *http.Request, via []*http.Request) error {
-		if len(via) > 3 || r.URL.Scheme != "https" || r.URL.Host != "api.github.com" || r.URL.User != nil {
-			return http.ErrUseLastResponse
-		}
-		return nil
-	}}
+	c := s.githubClient
+	c.mu.Lock()
+	transport := c.transport
+	c.mu.Unlock()
 	proxied := false
-	if client.Transport == nil {
+	if transport == nil {
 		proxy, code := githubProxy(ctx)
 		if code != "" {
 			return empty, code
 		}
 		proxied = proxy != nil
-		if c.pool == nil || !sameGithubProxy(proxy, c.proxy) {
-			if c.pool != nil {
-				c.pool.CloseIdleConnections()
+		c.mu.Lock()
+		if c.transport != nil {
+			transport = c.transport
+		} else {
+			if c.pool == nil || !sameGithubProxy(proxy, c.proxy) {
+				if c.pool != nil {
+					c.pool.CloseIdleConnections()
+				}
+				c.proxy = proxy
+				c.pool = &http.Transport{
+					Proxy: http.ProxyURL(proxy), ForceAttemptHTTP2: true,
+					MaxResponseHeaderBytes: 64 << 10, IdleConnTimeout: 60 * time.Second,
+					TLSHandshakeTimeout: 10 * time.Second,
+				}
 			}
-			c.proxy = proxy
-			c.pool = &http.Transport{
-				Proxy: http.ProxyURL(proxy), ForceAttemptHTTP2: true,
-				MaxResponseHeaderBytes: 64 << 10, IdleConnTimeout: 60 * time.Second,
-				TLSHandshakeTimeout: 10 * time.Second,
-			}
+			transport = c.pool
 		}
-		client.Transport = c.pool
+		c.mu.Unlock()
 	}
+	client := http.Client{Timeout: 12 * time.Second, Transport: transport, CheckRedirect: func(r *http.Request, via []*http.Request) error {
+		if len(via) > 3 || r.URL.Scheme != "https" || r.URL.Host != "api.github.com" || r.URL.User != nil {
+			return http.ErrUseLastResponse
+		}
+		return nil
+	}}
 	resp, err := client.Do(req)
 	if err != nil {
 		if proxied {
@@ -191,7 +235,10 @@ func (s githubSession) get(ctx context.Context, path string, ttl time.Duration) 
 			return empty, "github_response"
 		}
 		old.expires = now.Add(ttl)
-		c.cache[path] = old
+		old.staleUntil = now.Add(githubStaleTTL)
+		c.mu.Lock()
+		c.remember(path, old)
+		c.mu.Unlock()
 		return old, ""
 	case 401:
 		return empty, "invalid_token"
@@ -199,7 +246,10 @@ func (s githubSession) get(ctx context.Context, path string, ttl time.Duration) 
 		if resp.StatusCode == 403 && resp.Header.Get("Retry-After") == "" && resp.Header.Get("X-RateLimit-Remaining") != "0" {
 			return empty, "github_forbidden"
 		}
-		c.retryAt = githubRetry(resp.Header, now)
+		retryAt := githubRetry(resp.Header, now)
+		c.mu.Lock()
+		c.retryAt = retryAt
+		c.mu.Unlock()
 		return empty, "rate_limited"
 	case 404:
 		return empty, "github_not_found"
@@ -213,9 +263,17 @@ func (s githubSession) get(ctx context.Context, path string, ttl time.Duration) 
 	if err != nil || len(data) > githubMaxBody || (len(s.token) >= 8 && bytes.Contains(data, []byte(s.token))) {
 		return empty, "github_response"
 	}
-	result := githubResponse{data: data, next: githubNext(resp.Header.Values("Link")), etag: resp.Header.Get("ETag"), expires: now.Add(ttl)}
+	result := githubResponse{
+		data:       data,
+		next:       githubNext(resp.Header.Values("Link")),
+		etag:       resp.Header.Get("ETag"),
+		expires:    now.Add(ttl),
+		staleUntil: now.Add(githubStaleTTL),
+	}
 	if ttl > 0 {
+		c.mu.Lock()
 		c.remember(path, result)
+		c.mu.Unlock()
 	}
 	return result, ""
 }

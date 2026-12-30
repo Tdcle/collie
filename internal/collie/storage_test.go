@@ -600,3 +600,64 @@ func TestRetentionNarrowedExclusions(t *testing.T) {
 		t.Fatalf("old ended shared handle task y should allow retention, got %+v", p)
 	}
 }
+
+func TestStorageGCPrunes14dEngineEventsAndCompletedChildren(t *testing.T) {
+	t.Parallel()
+	_, sp := newTestServerEnv(t)
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.Local)
+	old16d := now.Add(-16 * 24 * time.Hour).UnixMilli()
+	old10d := now.Add(-10 * 24 * time.Hour).UnixMilli()
+	exec := func(q string, args ...any) { t.Helper(); ledgerOK[sql.Result](t)(sp.db.Exec(q, args...)) }
+
+	seedTask := func(prefix string, ageMS int64, reviewOf string) *Worker {
+		w := seedEngineTestWorker(t, sp, "w-"+prefix, "h-"+prefix, "t-"+prefix, "a-"+prefix)
+		if reviewOf != "" {
+			exec("UPDATE tasks SET review_of_task_id=? WHERE task_id=?", reviewOf, w.TaskID)
+		}
+		for i, ev := range []EngineEvent{
+			&Ready{EventHeader: EventHeader{TurnRef: TurnRef{SessionRef: w.engineRef(), TurnID: "turn"}, Sequence: 1}, RunInfo: RunInfo{Model: "m"}},
+			&Delta{EventHeader: EventHeader{TurnRef: TurnRef{SessionRef: w.engineRef(), TurnID: "turn"}, Sequence: 2}, ItemID: "d", Text: strings.Repeat("d", 100)},
+			&TurnCompleted{EventHeader: EventHeader{TurnRef: TurnRef{SessionRef: w.engineRef(), TurnID: "turn"}, Sequence: 3}, Status: "completed", FinalText: "ok"},
+		} {
+			raw := ledgerOK[[]byte](t)(MarshalEngineEvent(ev))
+			exec("INSERT INTO engine_events VALUES(?,?,?,?,?,?,?)", w.Machine, w.AttemptID, w.HandleID, w.Epoch, i+1, i+1, raw)
+		}
+		ledgerOK[TaskReceipt](t)(sp.ledger.Report(ReportPayloadV1{EventID: "res-" + prefix, TaskID: w.TaskID, AttemptID: w.AttemptID, Seq: 1, Kind: "result", Summary: "done"}))
+		exec("UPDATE tasks SET updated_at=? WHERE task_id=?", ageMS, w.TaskID)
+		exec("UPDATE task_attempts SET ended_at=? WHERE attempt_id=?", ageMS, w.AttemptID)
+		exec("UPDATE task_outbox SET status='delivered' WHERE task_id=?", w.TaskID)
+		sp.mu.Lock()
+		w.Ended = true
+		sp.markWorkerDirtyLocked(w.Name)
+		_ = sp.saveLocked()
+		sp.mu.Unlock()
+		return w
+	}
+
+	parent := seedTask("old", old16d, "")
+	child := seedTask("rev", old16d, parent.TaskID)
+	recent := seedTask("10d", old10d, "")
+
+	plan := ledgerOK[retentionPlan](t)(sp.runStorageGC(t.Context(), now, 500, 10))
+	if plan.PrunedEvents != 4 || plan.DeletedDeltas != 3 {
+		t.Fatalf("expected 3 deleted deltas (10d+16d) and 4 pruned non-delta 16d events, got %+v", plan)
+	}
+	count := func(handle string) int {
+		var n int
+		if err := sp.db.QueryRow("SELECT count(*) FROM engine_events WHERE handle_id=?", handle).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if count(parent.HandleID) != 0 || count(child.HandleID) != 0 {
+		t.Fatalf("expected 16d terminal parent/child engine_events pruned: parent=%d child=%d", count(parent.HandleID), count(child.HandleID))
+	}
+	if count(recent.HandleID) != 2 {
+		t.Fatalf("expected 10d task to keep ready+turnCompleted (2 rows), got %d", count(recent.HandleID))
+	}
+	// engine_watermarks must remain intact for pruned handles.
+	var wmCursor int
+	if err := sp.db.QueryRow("SELECT cursor FROM engine_watermarks WHERE handle_id=?", parent.HandleID).Scan(&wmCursor); err != nil || wmCursor != 3 {
+		t.Fatalf("watermark missing or altered after pruning: cursor=%d err=%v", wmCursor, err)
+	}
+}

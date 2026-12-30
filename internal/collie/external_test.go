@@ -282,3 +282,45 @@ func TestExternalCodexRolloutDatePruningAndExplicitID(t *testing.T) {
 		t.Fatalf("findTranscriptByExplicitID = (%q, %q), want (%q, codex)", gotPath, gotFmt, prunedOldYear)
 	}
 }
+
+func TestSaveExternalSnapshotDeduplicatesIdenticalWrites(t *testing.T) {
+	t.Parallel()
+	srv, sp := newTestServerEnv(t)
+	if _, err := sp.db.Exec(`
+		CREATE TABLE kv_writes (n INTEGER NOT NULL DEFAULT 0);
+		INSERT INTO kv_writes VALUES (0);
+		CREATE TRIGGER kv_ext_ins AFTER INSERT ON kv WHEN NEW.k='ext_snapshot:win' BEGIN UPDATE kv_writes SET n=n+1; END;
+		CREATE TRIGGER kv_ext_upd AFTER UPDATE ON kv WHEN NEW.k='ext_snapshot:win' BEGIN UPDATE kv_writes SET n=n+1; END;
+	`); err != nil {
+		t.Fatal(err)
+	}
+	writes := func() int {
+		t.Helper()
+		var n int
+		if err := sp.db.QueryRow(`SELECT n FROM kv_writes`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	list1 := []*External{{ID: "cx-1@win", Kind: "codex", Machine: "win", Session: "s1", Title: "first"}}
+	srv.saveExternalSnapshot("win", list1)
+	if got := writes(); got != 1 {
+		t.Fatalf("initial save writes = %d, want 1", got)
+	}
+	srv.saveExternalSnapshot("win", list1)
+	srv.saveExternalSnapshot("win", []*External{{ID: "cx-1@win", Kind: "codex", Machine: "win", Session: "s1", Title: "first"}})
+	if got := writes(); got != 1 {
+		t.Fatalf("identical save writes = %d, want 1", got)
+	}
+	list2 := []*External{{ID: "cx-1@win", Kind: "codex", Machine: "win", Session: "s1", Title: "updated"}}
+	srv.saveExternalSnapshot("win", list2)
+	if got := writes(); got != 2 {
+		t.Fatalf("changed save writes = %d, want 2", got)
+	}
+	srv.clearExternalSnapshotHash("win")
+	srv.saveExternalSnapshot("win", list2)
+	if got := writes(); got != 3 {
+		t.Fatalf("post-clear save writes = %d, want 3", got)
+	}
+}

@@ -3,6 +3,8 @@ package collie
 import (
 	"context"
 	"crypto/tls"
+	"database/sql"
+	"encoding/json"
 	"net"
 	"os"
 	"path/filepath"
@@ -122,6 +124,9 @@ type evalInfraCache struct {
 type evalStorageCache struct {
 	at         time.Time
 	refreshing bool
+	closed     bool
+	cancel     context.CancelFunc
+	done       chan struct{}
 	sizes      map[string]int64
 	wal        int64
 }
@@ -515,6 +520,91 @@ func evalQuotaPct(ag AgentQuota) *float64 {
 	return lowest
 }
 
+func latestStorageSample(ctx context.Context, db *sql.DB) (map[string]int64, int64, bool) {
+	if db == nil {
+		return nil, 0, false
+	}
+	var path string
+	var wal int64
+	if err := db.QueryRowContext(ctx, "SELECT file FROM pragma_database_list WHERE name='main'").Scan(&path); err == nil && path != "" {
+		if fi, e := os.Stat(path + "-wal"); e == nil {
+			wal = fi.Size()
+		}
+	}
+	var raw []byte
+	if err := db.QueryRowContext(ctx, "SELECT sizes FROM storage_samples ORDER BY day DESC LIMIT 1").Scan(&raw); err != nil || len(raw) == 0 {
+		return nil, wal, false
+	}
+	var sizes map[string]int64
+	if err := json.Unmarshal(raw, &sizes); err != nil || sizes == nil {
+		return nil, wal, false
+	}
+	return sizes, wal, true
+}
+
+func (s *Server) triggerEvalStorageRefresh(parent context.Context) {
+	if s == nil || s.sup == nil || s.sup.db == nil {
+		return
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	s.evalCacheMu.Lock()
+	if s.evalStorage.refreshing || s.evalStorage.closed {
+		s.evalCacheMu.Unlock()
+		return
+	}
+	bgCtx, cancel := context.WithTimeout(parent, 15*time.Second)
+	done := make(chan struct{})
+	s.evalStorage.refreshing = true
+	s.evalStorage.cancel = cancel
+	s.evalStorage.done = done
+	roDB := s.sup.readDB()
+	s.evalCacheMu.Unlock()
+
+	go func() {
+		defer func() {
+			cancel()
+			s.evalCacheMu.Lock()
+			s.evalStorage.refreshing = false
+			s.evalStorage.cancel = nil
+			s.evalStorage.done = nil
+			s.evalCacheMu.Unlock()
+			close(done)
+		}()
+		if sz, w, err := storageSizes(bgCtx, roDB); err == nil {
+			s.evalCacheMu.Lock()
+			if !s.evalStorage.closed {
+				s.evalStorage.sizes = sz
+				s.evalStorage.wal = w
+				s.evalStorage.at = time.Now()
+			}
+			s.evalCacheMu.Unlock()
+		}
+	}()
+}
+
+func (s *Server) warmEvalStorageAsync(ctx context.Context) {
+	s.triggerEvalStorageRefresh(ctx)
+}
+
+func (s *Server) closeEvalStorage() {
+	if s == nil {
+		return
+	}
+	s.evalCacheMu.Lock()
+	s.evalStorage.closed = true
+	cancel := s.evalStorage.cancel
+	done := s.evalStorage.done
+	s.evalCacheMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
 func (s *Server) cachedStorageSizes(ctx context.Context) (map[string]int64, int64, bool) {
 	if s == nil || s.sup == nil || s.sup.db == nil {
 		return nil, 0, false
@@ -528,43 +618,21 @@ func (s *Server) cachedStorageSizes(ctx context.Context) (map[string]int64, int6
 			sizes[k] = v
 		}
 		wal := s.evalStorage.wal
-		trigger := !fresh && !s.evalStorage.refreshing
-		if trigger {
-			s.evalStorage.refreshing = true
-		}
 		s.evalCacheMu.Unlock()
-		if trigger {
-			go func() {
-				defer func() {
-					s.evalCacheMu.Lock()
-					s.evalStorage.refreshing = false
-					s.evalCacheMu.Unlock()
-				}()
-				bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				if sz, w, err := storageSizes(bgCtx, s.sup.readDB()); err == nil {
-					s.evalCacheMu.Lock()
-					s.evalStorage.sizes = sz
-					s.evalStorage.wal = w
-					s.evalStorage.at = time.Now()
-					s.evalCacheMu.Unlock()
-				}
-			}()
+		if !fresh {
+			s.triggerEvalStorageRefresh(context.Background())
 		}
 		return sizes, wal, true
 	}
+	roDB := s.sup.readDB()
 	s.evalCacheMu.Unlock()
 
-	sizes, wal, err := storageSizes(ctx, s.sup.readDB())
-	if err != nil {
-		return nil, 0, false
+	s.triggerEvalStorageRefresh(context.Background())
+	sizes, wal, ok := latestStorageSample(ctx, roDB)
+	if ok {
+		return sizes, wal, true
 	}
-	s.evalCacheMu.Lock()
-	s.evalStorage.sizes = sizes
-	s.evalStorage.wal = wal
-	s.evalStorage.at = time.Now()
-	s.evalCacheMu.Unlock()
-	return sizes, wal, true
+	return map[string]int64{}, wal, true
 }
 
 func probeEvalInfra() evalInfraChart {

@@ -157,8 +157,22 @@ func (sp *Super) sessionStart(messages string) string {
 	return b.String()
 }
 
+const activeMemoryInlineMaxBytes = 64 << 10
+
+func isActiveCoreMemFile(rel string) bool {
+	switch rel {
+	case "instructions.md", "notes/index.md", "messages.md":
+		return true
+	}
+	return false
+}
+
 // memFiles lists the memory directory for the web UI (relative paths).
 func (sp *Super) memFiles(meta bool) []*memFile {
+	return sp.memFilesWithInline(meta, false)
+}
+
+func (sp *Super) memFilesWithInline(meta, inlineActive bool) []*memFile {
 	var out []*memFile
 	root := sp.memDir()
 	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
@@ -174,9 +188,22 @@ func (sp *Super) memFiles(meta bool) []*memFile {
 		if !strings.HasSuffix(p, ".md") {
 			return nil
 		}
-		if f := readMemFile(p, meta); f != nil {
-			rel, _ := filepath.Rel(root, p)
-			f.Name = filepath.ToSlash(rel)
+		rel, _ := filepath.Rel(root, p)
+		slashRel := filepath.ToSlash(rel)
+		var f *memFile
+		if meta && inlineActive && isActiveCoreMemFile(slashRel) {
+			if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Size() <= activeMemoryInlineMaxBytes && !secretFile("", fi) && !secretPath("", p) {
+				if full := readMemFile(p, false); full != nil {
+					full.Inlined = true
+					f = full
+				}
+			}
+		}
+		if f == nil {
+			f = readMemFile(p, meta)
+		}
+		if f != nil {
+			f.Name = slashRel
 			if meta {
 				f.Path = "memory/" + f.Name
 			}

@@ -14,9 +14,10 @@ import (
 )
 
 const (
-	storageGCBatchLimit         = 200
-	storageGCMaxBatchesPerCycle = 10
+	storageGCBatchLimit         = 500
+	storageGCMaxBatchesPerCycle = 20
 	storageDeltaRetention       = 7 * 24 * time.Hour
+	storageEventPruneRetention  = 14 * 24 * time.Hour
 	storageToolCompactRetention = 48 * time.Hour
 	storageIncrementalVacPages  = 64
 )
@@ -103,7 +104,7 @@ WITH eligible AS MATERIALIZED (
  AND NOT EXISTS(SELECT 1 FROM task_attempts x WHERE x.task_id=t.task_id AND (x.ended_at<=0 OR x.ended_at>=?1 OR x.status NOT IN ('completed','cancelled','failed','interrupted','superseded')))
  AND NOT EXISTS(SELECT 1 FROM task_requests r WHERE r.task_id=t.task_id AND r.status='open')
  AND NOT EXISTS(SELECT 1 FROM task_outbox o WHERE o.task_id=t.task_id AND o.status='pending')
- AND NOT EXISTS(SELECT 1 FROM tasks x WHERE x.parent_task_id=t.task_id OR x.review_of_task_id=t.task_id)
+ AND NOT EXISTS(SELECT 1 FROM tasks x WHERE (x.parent_task_id=t.task_id OR x.review_of_task_id=t.task_id) AND (x.schedule_state<>'terminal' OR x.updated_at>=?1))
  AND NOT EXISTS(SELECT 1 FROM task_attempts x WHERE x.task_id=t.task_id AND (
  EXISTS(SELECT 1 FROM triggers g WHERE g.status='queued' AND (json_extract(g.data,'$.memory_task')=t.task_id OR x.attempt_id IN (json_extract(g.data,'$.attempt_id'),json_extract(g.data,'$.source_attempt_id'))))
  OR EXISTS(SELECT 1 FROM workers w WHERE coalesce(json_extract(w.data,'$.ended'),0)=0 AND (json_extract(w.data,'$.attempt_id')=x.attempt_id OR json_extract(w.data,'$.handle_id')=x.handle_id))
@@ -142,6 +143,12 @@ SELECT e.rowid, e.event FROM eligible t JOIN task_attempts a USING(task_id)
  AND json_extract(e.event,'$.kind')='toolActivity' AND json_extract(e.event,'$.archived') IS NULL
  ORDER BY e.rowid LIMIT ?2`
 
+const pruneOldEngineEventsSQL = eligibleTerminalTasksCTE + `
+SELECT e.rowid, length(e.event) FROM eligible t JOIN task_attempts a USING(task_id)
+ JOIN engine_events e ON e.attempt_id=a.attempt_id AND e.handle_id=a.handle_id
+ WHERE e.machine=a.machine
+ ORDER BY e.rowid LIMIT ?2`
+
 type retentionPlan struct {
 	Rows              int    `json:"rows"`
 	Bytes             int    `json:"estimated_payload_bytes"`
@@ -149,6 +156,7 @@ type retentionPlan struct {
 	Applied           bool   `json:"applied"`
 	DeletedDeltas     int    `json:"deleted_deltas,omitempty"`
 	CompactedRows     int    `json:"compacted_rows,omitempty"`
+	PrunedEvents      int    `json:"pruned_events,omitempty"`
 	AutoVacuum        int    `json:"auto_vacuum"`
 	AutoVacuumMode    string `json:"auto_vacuum_mode"`
 	AutoVacuumWarning string `json:"auto_vacuum_warning,omitempty"`
@@ -276,7 +284,11 @@ func retention(ctx context.Context, db *sql.DB, now time.Time, digest string) (r
 	}
 	plan.Applied = true
 	plan.CompactedRows = plan.Rows
-	_, _ = db.ExecContext(ctx, fmt.Sprintf("PRAGMA incremental_vacuum(%d)", storageIncrementalVacPages))
+	if vRows, vErr := db.QueryContext(ctx, fmt.Sprintf("PRAGMA incremental_vacuum(%d)", storageIncrementalVacPages)); vErr == nil {
+		for vRows.Next() {
+		}
+		_ = vRows.Close()
+	}
 	return plan, nil
 }
 
@@ -413,16 +425,75 @@ func (sp *Super) runStorageGCBatch(ctx context.Context, now time.Time, batchLimi
 		plan.Rows += plan.CompactedRows
 	}
 
+	// Phase 3: Prune engine_events rows belonging to terminal tasks older than 14 days.
+	// engine_watermarks stays intact so cursors remain monotonic.
+	pruneCutoff := now.Add(-storageEventPruneRetention).UnixMilli()
+	var pruneIDs []int64
+	var pruneBytes int
+	pRows, err := sp.readDB().QueryContext(ctx, pruneOldEngineEventsSQL, pruneCutoff, batchLimit)
+	if err != nil {
+		return plan, err
+	}
+	for pRows.Next() {
+		var id int64
+		var n int
+		if err := pRows.Scan(&id, &n); err != nil {
+			pRows.Close()
+			return plan, err
+		}
+		pruneIDs = append(pruneIDs, id)
+		pruneBytes += n
+	}
+	if err := pRows.Err(); err != nil {
+		pRows.Close()
+		return plan, err
+	}
+	pRows.Close()
+
+	if len(pruneIDs) > 0 {
+		tx, err := sp.db.BeginTx(ctx, nil)
+		if err != nil {
+			return plan, err
+		}
+		stmt, err := tx.PrepareContext(ctx, "DELETE FROM engine_events WHERE rowid=?")
+		if err != nil {
+			tx.Rollback()
+			return plan, err
+		}
+		for _, id := range pruneIDs {
+			res, err := stmt.ExecContext(ctx, id)
+			if err != nil {
+				stmt.Close()
+				tx.Rollback()
+				return plan, err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				plan.PrunedEvents += int(n)
+			}
+		}
+		stmt.Close()
+		if err := tx.Commit(); err != nil {
+			return plan, err
+		}
+		plan.Rows += plan.PrunedEvents
+		plan.Bytes += pruneBytes
+	}
+
 	plan.Applied = plan.Rows > 0
 	return plan, nil
 }
 
 // Reclaim one batch of free pages, including pages left by earlier cycles.
-func vacuumStorageGC(ctx context.Context, db *sql.DB) error {
-	const pages = 256
+func vacuumStorageGC(ctx context.Context, db *sql.DB, pages int) error {
+	if pages <= 0 {
+		pages = 256
+	}
 	var free int
-	if err := db.QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&free); err != nil || free <= pages {
+	if err := db.QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&free); err != nil {
 		return err
+	}
+	if (pages <= 256 && free <= pages) || free <= 0 {
+		return nil
 	}
 	// SQLite yields once per page. ExecContext would stop after the first step.
 	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA incremental_vacuum(%d)", pages))
@@ -456,6 +527,7 @@ func (sp *Super) runStorageGC(ctx context.Context, now time.Time, batchLimit, ma
 		total.Bytes += batch.Bytes
 		total.DeletedDeltas += batch.DeletedDeltas
 		total.CompactedRows += batch.CompactedRows
+		total.PrunedEvents += batch.PrunedEvents
 		if batch.Applied {
 			total.Applied = true
 		}
@@ -464,7 +536,11 @@ func (sp *Super) runStorageGC(ctx context.Context, now time.Time, batchLimit, ma
 		}
 	}
 	if ctx.Err() == nil {
-		if err := vacuumStorageGC(ctx, sp.db); err != nil && !errors.Is(err, context.Canceled) {
+		vacPages := 256
+		if total.Rows > 0 {
+			vacPages = 1024
+		}
+		if err := vacuumStorageGC(ctx, sp.db, vacPages); err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("storage gc incremental vacuum: %v", err)
 		}
 		if triggered, busy, logFrames, checkpointed, err := maybeCheckpointWAL(ctx, sp.db); err != nil && !errors.Is(err, context.Canceled) {
@@ -523,7 +599,7 @@ func (sp *Super) autoStorageGC(ctx context.Context) {
 		if err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("storage auto-gc: %v", err)
 		} else if plan.Rows > 0 {
-			log.Printf("storage auto-gc: deleted_deltas=%d compacted_tools=%d reclaimed_bytes=%d", plan.DeletedDeltas, plan.CompactedRows, plan.Bytes)
+			log.Printf("storage auto-gc: deleted_deltas=%d compacted_tools=%d pruned_events=%d reclaimed_bytes=%d", plan.DeletedDeltas, plan.CompactedRows, plan.PrunedEvents, plan.Bytes)
 		}
 	}
 	runOnce()
@@ -589,10 +665,9 @@ func (s *Server) ledgerStorage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, plan)
 		return
 	}
-	sizes, wal, err := storageSizes(ctx, s.sup.readDB())
-	if err != nil {
-		runtimeHTTPError(w, err)
-		return
+	sizes, wal, _ := s.cachedStorageSizes(ctx)
+	if sizes == nil {
+		sizes = map[string]int64{}
 	}
 	var growth map[string]int64
 	var raw []byte
