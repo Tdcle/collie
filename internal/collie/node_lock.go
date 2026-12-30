@@ -13,7 +13,7 @@ var errNodeDirLocked = errors.New("another collie node is already running")
 
 // Keep the same file across restarts. LockFileEx makes byte zero unreadable
 // to contenders, so reserve it and put the diagnostic header at offset one.
-func acquireNodeDirLock(dir, name string) (*os.File, error) {
+func acquireNodeDirLock(dir, name string) (*dirLock, error) {
 	f, err := os.OpenFile(filepath.Join(dir, "node.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
@@ -34,8 +34,9 @@ func acquireNodeDirLock(dir, name string) (*os.File, error) {
 	copy(header[1:], fmt.Sprintf("pid=%d started=%s name=%q", os.Getpid(), time.Now().UTC().Format(time.RFC3339), name))
 	header[len(header)-1] = '\n'
 	if _, err := f.WriteAt(header[:], 0); err != nil {
+		_ = unlockHubFile(f)
 		f.Close()
 		return nil, err
 	}
-	return f, nil
+	return &dirLock{f: f}, nil
 }

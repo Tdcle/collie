@@ -36,7 +36,10 @@ const (
 	defaultRestartDelay  = 800 * time.Millisecond
 )
 
-var repo = defaultReleaseRepo
+var (
+	repo                  = defaultReleaseRepo
+	errWebReleaseNotFound = errors.New("no published releases on web endpoint")
+)
 
 func releaseRepo() string { return envOr("COLLIE_REPO", repo) }
 
@@ -504,6 +507,226 @@ func (u *updateManager) downloadEndpoint(repoSlug, tag, asset string) string {
 	return base + "/" + repoSlug + "/releases/download/" + url.PathEscape(tag) + "/" + url.PathEscape(asset)
 }
 
+func (u *updateManager) webLatestReleaseEndpoint(repoSlug string) string {
+	base := strings.TrimRight(u.downloadBase, "/")
+	if base == "" {
+		base = defaultGitHubDLBase
+	}
+	return base + "/" + repoSlug + "/releases/latest"
+}
+
+func isGitHubAPIURL(raw *url.URL) bool {
+	if raw == nil || raw.User != nil {
+		return false
+	}
+	return strings.EqualFold(raw.Scheme, "https") && strings.EqualFold(raw.Host, "api.github.com")
+}
+
+func (u *updateManager) githubPAT() string {
+	if u == nil || u.s == nil {
+		return ""
+	}
+	if strings.TrimSpace(u.s.home) == "" && strings.TrimSpace(os.Getenv("COLLIE_HOME")) == "" {
+		return ""
+	}
+	token, err := readPAT(secretsDir(u.s.home))
+	if err != nil {
+		return ""
+	}
+	return token
+}
+
+// applyGitHubAPIAuth attaches Hub's GitHub PAT strictly to https://api.github.com
+// requests and never to non-GitHub or insecure endpoints.
+func (u *updateManager) applyGitHubAPIAuth(req *http.Request) bool {
+	if req == nil || !isGitHubAPIURL(req.URL) {
+		return false
+	}
+	token := u.githubPAT()
+	if token == "" {
+		return false
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	return true
+}
+
+func (u *updateManager) apiClient(timeout time.Duration) *http.Client {
+	c := *u.client(timeout)
+	c.CheckRedirect = func(r *http.Request, via []*http.Request) error {
+		if len(via) > 3 {
+			return http.ErrUseLastResponse
+		}
+		if r.Header.Get("Authorization") != "" && !isGitHubAPIURL(r.URL) {
+			r.Header.Del("Authorization")
+			return http.ErrUseLastResponse
+		}
+		if len(via) > 0 && isGitHubAPIURL(via[0].URL) && !isGitHubAPIURL(r.URL) {
+			return http.ErrUseLastResponse
+		}
+		return nil
+	}
+	return &c
+}
+
+func (u *updateManager) noRedirectClient(timeout time.Duration) *http.Client {
+	c := *u.client(timeout)
+	c.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &c
+}
+
+func parseLatestReleaseRedirect(reqURL *url.URL, statusCode int, location, repoSlug string) (tag, htmlURL string, err error) {
+	switch statusCode {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+	default:
+		return "", "", fmt.Errorf("unexpected status HTTP %d from web releases endpoint", statusCode)
+	}
+	location = strings.TrimSpace(location)
+	if location == "" {
+		return "", "", errors.New("empty Location header from web releases endpoint")
+	}
+	if strings.ContainsAny(location, "\r\n\\") {
+		return "", "", fmt.Errorf("invalid release redirect location %q", location)
+	}
+	locURL, perr := url.Parse(location)
+	if perr != nil || locURL.User != nil {
+		return "", "", fmt.Errorf("invalid release redirect location %q", location)
+	}
+	lowerRawPath := strings.ToLower(locURL.RawPath)
+	if strings.Contains(locURL.Path, "..") || strings.Contains(locURL.RawPath, "..") ||
+		strings.Contains(lowerRawPath, "%2f") || strings.Contains(lowerRawPath, "%5c") {
+		return "", "", fmt.Errorf("invalid release redirect location %q", location)
+	}
+	if locURL.Scheme != "" || locURL.Host != "" {
+		if locURL.Host == "" ||
+			(locURL.Scheme != "" && !strings.EqualFold(locURL.Scheme, reqURL.Scheme)) ||
+			!strings.EqualFold(locURL.Host, reqURL.Host) {
+			return "", "", fmt.Errorf("invalid release redirect location %q", location)
+		}
+	}
+	resolved := reqURL.ResolveReference(locURL)
+	if !strings.EqualFold(resolved.Scheme, reqURL.Scheme) ||
+		!strings.EqualFold(resolved.Host, reqURL.Host) ||
+		resolved.User != nil ||
+		resolved.RawQuery != "" ||
+		resolved.Fragment != "" ||
+		!strings.HasPrefix(resolved.Path, "/") {
+		return "", "", fmt.Errorf("invalid release redirect location %q", location)
+	}
+	parts := strings.Split(repoSlug, "/")
+	if len(parts) != 2 {
+		return "", "", fmt.Errorf("invalid repository slug %q", repoSlug)
+	}
+	owner, repoName := parts[0], parts[1]
+	segs := strings.Split(strings.TrimPrefix(resolved.Path, "/"), "/")
+	if len(segs) == 3 && strings.EqualFold(segs[0], owner) && strings.EqualFold(segs[1], repoName) && segs[2] == "releases" {
+		return "", "", errWebReleaseNotFound
+	}
+	if len(segs) == 5 && strings.EqualFold(segs[0], owner) && strings.EqualFold(segs[1], repoName) && segs[2] == "releases" && segs[3] == "tag" {
+		tag = segs[4]
+		if parseVersion(tag) == nil {
+			return "", "", fmt.Errorf("invalid release redirect location %q: invalid tag %q", location, tag)
+		}
+		htmlURL = reqURL.Scheme + "://" + reqURL.Host + "/" + repoSlug + "/releases/tag/" + url.PathEscape(tag)
+		return tag, htmlURL, nil
+	}
+	return "", "", fmt.Errorf("invalid release redirect location %q", location)
+}
+
+func (u *updateManager) buildStandardReleaseMetadata(repoSlug, tag, htmlURL string) *releaseMetadata {
+	if htmlURL == "" {
+		base := strings.TrimRight(u.downloadBase, "/")
+		if base == "" {
+			base = defaultGitHubDLBase
+		}
+		htmlURL = base + "/" + repoSlug + "/releases/tag/" + url.PathEscape(tag)
+	}
+	names := []string{
+		"SHA256SUMS.txt",
+		"checksums.txt",
+		"collie-linux-amd64",
+		"collie-linux-arm64",
+		"collie-darwin-arm64",
+		"collie-darwin-amd64",
+		"collie-windows-amd64.exe",
+		"collie-windows-arm64.exe",
+	}
+	curAsset := releaseAssetFor(runtime.GOOS, runtime.GOARCH)
+	foundCur := false
+	for _, n := range names {
+		if n == curAsset {
+			foundCur = true
+			break
+		}
+	}
+	if !foundCur && curAsset != "" {
+		names = append(names, curAsset)
+	}
+	assets := make([]releaseAsset, 0, len(names))
+	for _, n := range names {
+		assets = append(assets, releaseAsset{
+			Name:        n,
+			DownloadURL: u.downloadEndpoint(repoSlug, tag, n),
+		})
+	}
+	return &releaseMetadata{
+		TagName: tag,
+		Name:    "Collie " + tag,
+		HTMLURL: htmlURL,
+		Assets:  assets,
+	}
+}
+
+func (u *updateManager) fetchLatestReleaseViaWebRedirect(ctx context.Context, repoSlug string) (*releaseMetadata, error) {
+	endpoint := u.webLatestReleaseEndpoint(repoSlug)
+	if err := validateDownloadURL(endpoint, u.allowInsecureURL); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Collie/"+u.currentVersion())
+	req.Header.Set("Accept", "text/html")
+	resp, err := u.noRedirectClient(15 * time.Second).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	tag, htmlURL, err := parseLatestReleaseRedirect(req.URL, resp.StatusCode, resp.Header.Get("Location"), repoSlug)
+	if err != nil {
+		return nil, err
+	}
+	return u.buildStandardReleaseMetadata(repoSlug, tag, htmlURL), nil
+}
+
+func (u *updateManager) fetchReleaseTagViaWeb(ctx context.Context, repoSlug, tag string) (*releaseMetadata, error) {
+	base := strings.TrimRight(u.downloadBase, "/")
+	if base == "" {
+		base = defaultGitHubDLBase
+	}
+	tagURL := base + "/" + repoSlug + "/releases/tag/" + url.PathEscape(tag)
+	if err := validateDownloadURL(tagURL, u.allowInsecureURL); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tagURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Collie/"+u.currentVersion())
+	req.Header.Set("Accept", "text/html")
+	resp, err := u.noRedirectClient(15 * time.Second).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("web release tag %s returned HTTP %d", tag, resp.StatusCode)
+	}
+	return u.buildStandardReleaseMetadata(repoSlug, tag, tagURL), nil
+}
+
 func (u *updateManager) resetCacheIfRepoChangedLocked(repoSlug string) {
 	if u.repo != repoSlug {
 		u.repo = repoSlug
@@ -545,11 +768,12 @@ func (u *updateManager) fetchLatestRelease(ctx context.Context, manual bool) (*r
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "Collie/"+u.currentVersion())
+	usedPAT := u.applyGitHubAPIAuth(req)
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
 	}
 
-	resp, err := u.client(15 * time.Second).Do(req)
+	resp, err := u.apiClient(15 * time.Second).Do(req)
 	if err != nil {
 		u.recordCheckFailure(now, "连接 GitHub 失败："+err.Error(), 0)
 		return cached, err
@@ -616,7 +840,51 @@ func (u *updateManager) fetchLatestRelease(ctx context.Context, manual bool) (*r
 		u.mu.Unlock()
 		return nil, nil
 
-	case http.StatusForbidden, http.StatusTooManyRequests:
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests:
+		if resp.StatusCode == http.StatusUnauthorized && !usedPAT {
+			msg := fmt.Sprintf("GitHub API 返回异常（HTTP %d）", resp.StatusCode)
+			u.recordCheckFailure(now, msg, 0)
+			return cached, errors.New(msg)
+		}
+		fbRel, fbErr := u.fetchLatestReleaseViaWebRedirect(ctx, repoSlug)
+		if fbErr == nil {
+			u.mu.Lock()
+			u.checkedAt = now
+			if u.release == nil || u.release.TagName != fbRel.TagName {
+				u.etag = ""
+				u.release = fbRel
+			}
+			if u.sumsTag != fbRel.TagName {
+				u.sums = nil
+				u.sumsTag = ""
+			}
+			u.notFound = false
+			u.lastError = ""
+			u.failures = 0
+			u.backoffUntil = time.Time{}
+			out := u.release
+			u.mu.Unlock()
+			return out, nil
+		}
+		if errors.Is(fbErr, errWebReleaseNotFound) {
+			u.mu.Lock()
+			u.checkedAt = now
+			u.notFound = true
+			u.release = nil
+			u.etag = ""
+			u.sums = nil
+			u.sumsTag = ""
+			u.lastError = "仓库暂无已发布的 Release"
+			u.failures = 0
+			u.backoffUntil = now.Add(30 * time.Minute)
+			u.mu.Unlock()
+			return nil, nil
+		}
+		if resp.StatusCode == http.StatusUnauthorized {
+			msg := fmt.Sprintf("GitHub API 鉴权失败（HTTP %d），网页回退失败：%v", resp.StatusCode, fbErr)
+			u.recordCheckFailure(now, msg, 0)
+			return cached, errors.New(msg)
+		}
 		wait := githubRetry(resp.Header, now).Sub(now)
 		if wait < 10*time.Minute {
 			wait = 10 * time.Minute
@@ -624,7 +892,7 @@ func (u *updateManager) fetchLatestRelease(ctx context.Context, manual bool) (*r
 		if wait > 6*time.Hour {
 			wait = 6 * time.Hour
 		}
-		msg := fmt.Sprintf("GitHub API 限流（HTTP %d），已退避", resp.StatusCode)
+		msg := fmt.Sprintf("GitHub API 限流（HTTP %d），网页回退失败：%v", resp.StatusCode, fbErr)
 		u.recordCheckFailure(now, msg, wait)
 		return cached, errors.New(msg)
 
@@ -669,11 +937,17 @@ func (u *updateManager) fetchReleaseByTag(ctx context.Context, tag string) (*rel
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "Collie/"+u.currentVersion())
-	resp, err := u.client(15 * time.Second).Do(req)
+	usedPAT := u.applyGitHubAPIAuth(req)
+	resp, err := u.apiClient(15 * time.Second).Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests || (usedPAT && resp.StatusCode == http.StatusUnauthorized) {
+		if fbRel, fbErr := u.fetchReleaseTagViaWeb(ctx, repoSlug, tag); fbErr == nil {
+			return fbRel, nil
+		}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("查询 Release %s 失败：HTTP %d", tag, resp.StatusCode)
 	}
@@ -956,7 +1230,14 @@ func (u *updateManager) syncAndroidIfPresent(ctx context.Context, rel *releaseMe
 	}
 	apkAsset, ok := rel.findAsset(androidAPK)
 	if !ok || apkAsset.DownloadURL == "" {
-		return androidSyncResult{}
+		if isValidSHA256Hex(strings.ToLower(strings.TrimSpace(sums[androidAPK]))) {
+			apkAsset = releaseAsset{
+				Name:        androidAPK,
+				DownloadURL: u.downloadEndpoint(u.effectiveRepo(), rel.TagName, androidAPK),
+			}
+		} else {
+			return androidSyncResult{}
+		}
 	}
 	expectedSHA := strings.ToLower(strings.TrimSpace(sums[androidAPK]))
 	if !isValidSHA256Hex(expectedSHA) {

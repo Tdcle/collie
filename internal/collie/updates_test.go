@@ -7,8 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -637,5 +639,337 @@ func TestAndroidReleaseOTAAutoSync(t *testing.T) {
 	}
 	if st := u.statusSnapshot(); st.AndroidError == "" {
 		t.Fatal("expected AndroidError to be recorded on tampered APK")
+	}
+}
+
+type updateRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f updateRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func makeTextResponse(req *http.Request, status int, body string, headers map[string]string) *http.Response {
+	h := make(http.Header)
+	for k, v := range headers {
+		h.Set(k, v)
+	}
+	return &http.Response{
+		StatusCode: status,
+		Status:     fmt.Sprintf("%d %s", status, http.StatusText(status)),
+		Header:     h,
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    req,
+	}
+}
+
+func TestUpdateGitHubPATAttachmentAndDomainGuard(t *testing.T) {
+	t.Setenv("COLLIE_HOME", "")
+	t.Setenv("COLLIE_REPO", "")
+
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{"https://api.github.com/repos/Tdcle/collie/releases/latest", true},
+		{"https://API.GITHUB.COM/repos/Tdcle/collie/releases/latest", true},
+		{"http://api.github.com/repos/Tdcle/collie/releases/latest", false},
+		{"https://github.com/Tdcle/collie/releases/latest", false},
+		{"https://api.github.com.evil.com/repos/Tdcle/collie/releases/latest", false},
+		{"https://evil.example.com/repos/Tdcle/collie/releases/latest", false},
+		{"https://user@api.github.com/repos/Tdcle/collie/releases/latest", false},
+		{"https://api.github.com:8443/repos/Tdcle/collie/releases/latest", false},
+	} {
+		parsed, err := url.Parse(tc.raw)
+		if err != nil {
+			t.Fatalf("parse %q: %v", tc.raw, err)
+		}
+		if got := isGitHubAPIURL(parsed); got != tc.want {
+			t.Errorf("isGitHubAPIURL(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+
+	const testPAT = "ghp_unitTestDummyToken000000000000000000"
+	f := newRuntimeFixture(t)
+	if err := replacePAT(secretsDir(f.hub.home), testPAT); err != nil {
+		t.Fatal(err)
+	}
+	u := f.hub.updateMgr()
+
+	var (
+		latestAuth  string
+		tagAuth     string
+		sumsAuth    string
+		mirrorAuth  string
+		sawEvilHost atomic.Bool
+	)
+	asset := releaseAssetFor(runtime.GOOS, runtime.GOARCH)
+	goodSums := sha256Hex([]byte("bin")) + "  " + asset + "\n"
+
+	u.httpClient = &http.Client{Transport: updateRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Host {
+		case "api.github.com":
+			switch r.URL.Path {
+			case "/repos/Tdcle/collie/releases/latest":
+				latestAuth = r.Header.Get("Authorization")
+				body, _ := json.Marshal(releaseMetadata{
+					TagName: "v0.3.0",
+					Assets: []releaseAsset{
+						{Name: "SHA256SUMS.txt", DownloadURL: "https://github.com/Tdcle/collie/releases/download/v0.3.0/SHA256SUMS.txt"},
+					},
+				})
+				return makeTextResponse(r, http.StatusOK, string(body), map[string]string{"Content-Type": "application/json"}), nil
+			case "/repos/Tdcle/collie/releases/tags/v0.3.1":
+				tagAuth = r.Header.Get("Authorization")
+				body, _ := json.Marshal(releaseMetadata{TagName: "v0.3.1"})
+				return makeTextResponse(r, http.StatusOK, string(body), map[string]string{"Content-Type": "application/json"}), nil
+			case "/repos/Tdcle/collie/releases/tags/v0.3.2":
+				return makeTextResponse(r, http.StatusFound, "", map[string]string{"Location": "https://evil.example.com/steal"}), nil
+			}
+		case "github.com":
+			if r.URL.Path == "/Tdcle/collie/releases/download/v0.3.0/SHA256SUMS.txt" {
+				sumsAuth = r.Header.Get("Authorization")
+				return makeTextResponse(r, http.StatusOK, goodSums, nil), nil
+			}
+		case "mirror.example.com":
+			mirrorAuth = r.Header.Get("Authorization")
+			body, _ := json.Marshal(releaseMetadata{TagName: "v0.3.0"})
+			return makeTextResponse(r, http.StatusOK, string(body), map[string]string{"Content-Type": "application/json"}), nil
+		case "evil.example.com":
+			sawEvilHost.Store(true)
+			return makeTextResponse(r, http.StatusOK, "evil", nil), nil
+		}
+		return makeTextResponse(r, http.StatusNotFound, "", nil), nil
+	})}
+
+	rel, err := u.fetchLatestRelease(context.Background(), true)
+	if err != nil || rel == nil || rel.TagName != "v0.3.0" {
+		t.Fatalf("fetchLatestRelease = (%+v, %v)", rel, err)
+	}
+	if latestAuth != "Bearer "+testPAT {
+		t.Fatalf("latest Authorization = %q, want Bearer test PAT", latestAuth)
+	}
+	if _, err := u.fetchReleaseByTag(context.Background(), "v0.3.1"); err != nil {
+		t.Fatalf("fetchReleaseByTag v0.3.1 failed: %v", err)
+	}
+	if tagAuth != "Bearer "+testPAT {
+		t.Fatalf("tag Authorization = %q, want Bearer test PAT", tagAuth)
+	}
+	if _, err := u.fetchChecksums(context.Background(), rel); err != nil {
+		t.Fatalf("fetchChecksums failed: %v", err)
+	}
+	if sumsAuth != "" {
+		t.Fatalf("checksum download leaked Authorization header: %q", sumsAuth)
+	}
+	if _, err := u.fetchReleaseByTag(context.Background(), "v0.3.2"); err == nil {
+		t.Fatal("expected error when api.github.com redirects to evil.example.com")
+	}
+	if sawEvilHost.Load() {
+		t.Fatal("redirect from api.github.com must not contact evil.example.com")
+	}
+
+	u.apiBase = "https://mirror.example.com"
+	u.NotifyConfigChanged()
+	if _, err := u.fetchLatestRelease(context.Background(), true); err != nil {
+		t.Fatalf("mirror fetchLatestRelease failed: %v", err)
+	}
+	if mirrorAuth != "" {
+		t.Fatalf("non-GitHub apiBase leaked Authorization header: %q", mirrorAuth)
+	}
+}
+
+func TestUpdateRateLimit403WebRedirectFallbackAndChecksum(t *testing.T) {
+	t.Setenv("COLLIE_HOME", "")
+	t.Setenv("COLLIE_REPO", "")
+
+	asset := releaseAssetFor(runtime.GOOS, runtime.GOARCH)
+	goodBin := []byte("#!/bin/sh\necho collie v0.3.0\n")
+	goodSums := buildSums(map[string][]byte{asset: goodBin})
+
+	var (
+		webAuth     atomic.Value
+		redirectLoc atomic.Value
+		serveBadBin atomic.Bool
+	)
+	redirectLoc.Store("/Tdcle/collie/releases/tag/v0.3.0")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/Tdcle/collie/releases/latest":
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.WriteHeader(http.StatusForbidden)
+		case "/Tdcle/collie/releases/latest":
+			webAuth.Store(r.Header.Get("Authorization"))
+			loc, _ := redirectLoc.Load().(string)
+			w.Header().Set("Location", loc)
+			w.WriteHeader(http.StatusFound)
+		case "/Tdcle/collie/releases/download/v0.3.0/SHA256SUMS.txt":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(goodSums)
+		case "/Tdcle/collie/releases/download/v0.3.0/" + asset:
+			w.WriteHeader(http.StatusOK)
+			if serveBadBin.Load() {
+				_, _ = w.Write([]byte("tampered-payload"))
+				return
+			}
+			_, _ = w.Write(goodBin)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	f := newRuntimeFixture(t)
+	u := f.hub.updateMgr()
+	u.apiBase, u.downloadBase, u.allowInsecureURL = srv.URL, srv.URL, true
+	u.exePathFn = func() (string, error) { return filepath.Join(t.TempDir(), "collie"), nil }
+	u.verifyBinFn = func(context.Context, string, string) error { return nil }
+
+	// 1. 403 -> 302 fallback succeeds, clears backoff, parses SHA256SUMS.txt, and stages valid binary.
+	rel, err := u.fetchLatestRelease(context.Background(), false)
+	if err != nil || rel == nil || rel.TagName != "v0.3.0" {
+		t.Fatalf("fallback fetchLatestRelease = (%+v, %v)", rel, err)
+	}
+	if auth, _ := webAuth.Load().(string); auth != "" {
+		t.Fatalf("web fallback leaked Authorization header: %q", auth)
+	}
+	if st := u.statusSnapshot(); st.LastError != "" || !st.BackoffUntil.IsZero() {
+		t.Fatalf("expected clean status after web fallback, got %+v", st)
+	}
+	sums, err := u.fetchChecksums(context.Background(), rel)
+	if err != nil {
+		t.Fatalf("fallback fetchChecksums failed: %v", err)
+	}
+	exe, _ := u.exePathFn()
+	staged, err := u.stageBinary(context.Background(), rel.TagName, u.downloadURLForAsset(rel, asset), "", sums[asset], exe)
+	if err != nil {
+		t.Fatalf("fallback stageBinary failed: %v", err)
+	}
+	if got, err := os.ReadFile(staged); err != nil || !bytes.Equal(got, goodBin) {
+		t.Fatalf("staged bytes mismatch: %v", err)
+	}
+
+	// 2. Tampered binary via fallback URL is strictly rejected by SHA-256 check.
+	serveBadBin.Store(true)
+	exe2 := filepath.Join(t.TempDir(), "collie")
+	if _, err := u.stageBinary(context.Background(), rel.TagName, u.downloadURLForAsset(rel, asset), "", sums[asset], exe2); err == nil || !strings.Contains(err.Error(), "SHA-256") {
+		t.Fatalf("expected SHA-256 rejection for tampered fallback binary, got %v", err)
+	}
+
+	// 3. 403 -> 302 to /Tdcle/collie/releases marks NotFound=true and returns (nil, nil).
+	redirectLoc.Store("/Tdcle/collie/releases")
+	rel, err = u.fetchLatestRelease(context.Background(), true)
+	if err != nil || rel != nil {
+		t.Fatalf("expected (nil, nil) for no-release redirect, got (%+v, %v)", rel, err)
+	}
+	if st := u.statusSnapshot(); !st.NotFound {
+		t.Fatalf("expected NotFound=true after no-release redirect, got %+v", st)
+	}
+
+	// 4. 401 with PAT on https://api.github.com falls back to https://github.com 302 without leaking Authorization.
+	f2 := newRuntimeFixture(t)
+	if err := replacePAT(secretsDir(f2.hub.home), "ghp_unitTestDummyToken000000000000000001"); err != nil {
+		t.Fatal(err)
+	}
+	u2 := f2.hub.updateMgr()
+	var (
+		api401Auth   string
+		web401Auth   string
+		hitWeb401Req atomic.Bool
+	)
+	u2.httpClient = &http.Client{Transport: updateRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Host {
+		case "api.github.com":
+			api401Auth = r.Header.Get("Authorization")
+			return makeTextResponse(r, http.StatusUnauthorized, "", nil), nil
+		case "github.com":
+			if r.URL.Path == "/Tdcle/collie/releases/latest" {
+				hitWeb401Req.Store(true)
+				web401Auth = r.Header.Get("Authorization")
+				return makeTextResponse(r, http.StatusFound, "", map[string]string{
+					"Location": "https://github.com/Tdcle/collie/releases/tag/v0.3.0",
+				}), nil
+			}
+		}
+		return makeTextResponse(r, http.StatusNotFound, "", nil), nil
+	})}
+	rel2, err := u2.fetchLatestRelease(context.Background(), true)
+	if err != nil || rel2 == nil || rel2.TagName != "v0.3.0" {
+		t.Fatalf("401 PAT fallback = (%+v, %v)", rel2, err)
+	}
+	if !hitWeb401Req.Load() || api401Auth == "" || web401Auth != "" {
+		t.Fatalf("unexpected 401 fallback auth behavior: hitWeb=%v apiAuthSet=%v webAuth=%q", hitWeb401Req.Load(), api401Auth != "", web401Auth)
+	}
+}
+
+func TestUpdateWebRedirectRejectsMaliciousOrInvalidLocations(t *testing.T) {
+	t.Parallel()
+	canonicalReqURL, err := url.Parse("https://github.com/Tdcle/collie/releases/latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name     string
+		status   int
+		location string
+	}{
+		{"cross_host", http.StatusFound, "https://evil.example.com/Tdcle/collie/releases/tag/v0.3.0"},
+		{"scheme_relative_cross_host", http.StatusFound, "//evil.example.com/Tdcle/collie/releases/tag/v0.3.0"},
+		{"suffix_spoof_host", http.StatusFound, "https://github.com.evil.com/Tdcle/collie/releases/tag/v0.3.0"},
+		{"userinfo_spoof_evil_host", http.StatusFound, "https://github.com@evil.example.com/Tdcle/collie/releases/tag/v0.3.0"},
+		{"userinfo_spoof_github_host", http.StatusFound, "https://evil@github.com/Tdcle/collie/releases/tag/v0.3.0"},
+		{"scheme_downgrade", http.StatusFound, "http://github.com/Tdcle/collie/releases/tag/v0.3.0"},
+		{"backslash_trick", http.StatusFound, `/\evil.example.com/Tdcle/collie/releases/tag/v0.3.0`},
+		{"wrong_repo", http.StatusFound, "https://github.com/EvilOrg/collie/releases/tag/v0.3.0"},
+		{"non_semver_suffix", http.StatusFound, "https://github.com/Tdcle/collie/releases/tag/v0.3.0-evil"},
+		{"non_semver_latest", http.StatusFound, "https://github.com/Tdcle/collie/releases/tag/latest"},
+		{"path_traversal", http.StatusFound, "/Tdcle/collie/releases/tag/v0.3.0/../../evil"},
+		{"extra_segment", http.StatusFound, "/Tdcle/collie/releases/tag/v0.3.0/extra"},
+		{"query_smuggling", http.StatusFound, "/Tdcle/collie/releases/tag/v0.3.0?next=evil"},
+		{"fragment_smuggling", http.StatusFound, "/Tdcle/collie/releases/tag/v0.3.0#evil"},
+		{"empty_location", http.StatusFound, ""},
+		{"non_redirect_200", http.StatusOK, "https://github.com/Tdcle/collie/releases/tag/v0.3.0"},
+	}
+
+	for _, tc := range cases {
+		t.Run("parse/"+tc.name, func(t *testing.T) {
+			if tag, htmlURL, err := parseLatestReleaseRedirect(canonicalReqURL, tc.status, tc.location, "Tdcle/collie"); err == nil {
+				t.Fatalf("expected error for status=%d location=%q, got tag=%q url=%q", tc.status, tc.location, tag, htmlURL)
+			}
+		})
+	}
+
+	for _, tc := range cases {
+		t.Run("e2e/"+tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/repos/Tdcle/collie/releases/latest":
+					w.Header().Set("X-RateLimit-Remaining", "0")
+					w.WriteHeader(http.StatusForbidden)
+				case "/Tdcle/collie/releases/latest":
+					if tc.location != "" {
+						w.Header().Set("Location", tc.location)
+					}
+					w.WriteHeader(tc.status)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			f := newRuntimeFixture(t)
+			u := f.hub.updateMgr()
+			u.apiBase, u.downloadBase, u.allowInsecureURL = srv.URL, srv.URL, true
+			now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+			u.nowFn = func() time.Time { return now }
+
+			rel, err := u.fetchLatestRelease(context.Background(), false)
+			if err == nil || rel != nil {
+				t.Fatalf("expected error and nil release for status=%d location=%q, got (%+v, %v)", tc.status, tc.location, rel, err)
+			}
+			st := u.statusSnapshot()
+			if st.Latest != "" || st.BackoffUntil.IsZero() {
+				t.Fatalf("expected empty release and recorded backoff, got %+v", st)
+			}
+		})
 	}
 }
