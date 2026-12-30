@@ -324,7 +324,31 @@ func (c routerErrorClass) logLabel() string {
 	}
 }
 
+// Match diagnostics at the start of a native error or inside an explicit
+// error envelope. A mention of a model, 413 or encrypted data isn't enough.
+const (
+	routerErrorLead = `(?i)^(?:⚠\s*)?(?:(?:provider|model service|upstream|codex|agy)(?: error)?[:：]\s*|` +
+		`(?:(?:agent\s+)?executor error|(?:upstream )?stream error|failed to construct executor|` +
+		`(?:api |acp disguised )?error|rpc(?: error)? -?\d+|request failed|unexpected status 400|http 400)\b[^\n]*?)?`
+	routerEncryptedItem = `encrypted[ _-]+(?:reasoning(?:[ _-]+content)?|content)\b`
+)
+
 var (
+	routerModelErrRe = regexp.MustCompile(routerErrorLead + `(?:\b(?:` +
+		`(?:invalid|unsupported|unknown) model|no models? (?:available|configured|specified|selected)|` +
+		`(?:plan )?model (?:is )?(?:not (?:specified|configured|set|found|supported)|required|missing)|` +
+		`(?:missing|unspecified) model(?: configuration)?|you must specify a valid model|cannot resolve model|` +
+		`model ["'][^"']+["'] (?:is )?(?:unsupported|invalid|unknown|not (?:found|supported|configured))|` +
+		`no provider is configured|has no llm config)\b|未(?:配置|指定)模型|模型未(?:配置|指定)|模型不可用|不支持的模型)`)
+	routerPayloadRe = regexp.MustCompile(routerErrorLead + `(?:` +
+		`\b(?:api error:\s*|(?:unexpected status|http(?: error)?|status(?: code)?)[ :=]+)413\b|` +
+		`\(\s*413\s*\)|\b(?:413\s+)?(?:payload|request(?:[ _-]+(?:entity|body))?)[ _-]+(?:is )?too[ _-]+large\b|请求体过大)`)
+	routerEncryptedRe = regexp.MustCompile(routerErrorLead + `\b(?:` +
+		`(?:the )?` + routerEncryptedItem + `[^\n]{0,80}\b(?:` +
+		`(?:could not|cannot|failed to|unable to) (?:be )?(?:decrypt(?:ed)?|verif(?:y|ied))|` +
+		`(?:decryption|verification) (?:failed|failure|error)|mismatched|corrupted)\b|` +
+		`(?:(?:failed to|unable to|cannot|could not) (?:verify|decrypt)(?: the)?|invalid|corrupted)[ _-]+` + routerEncryptedItem + `)`)
+
 	routerPermanentErrRe = regexp.MustCompile(`(?i)(` +
 		`api error:\s*(?:400|401|403|404|422)\b|` +
 		`unexpected status\s*(?:400|401|403|404|422)\b|` +
@@ -335,9 +359,8 @@ var (
 		`please run /login|not logged in|not signed in|not authenticated|authentication (?:required|failed)|` +
 		`\bunauthori[sz]ed\b|\bunauthenticated\b|\bpermission[_\s]+denied\b|` +
 		`token(?:\s+has)?\s+expired|auth_unavailable|\breauth\b|` +
-		`invalid model|unsupported model|unknown model|model not found|no models?\s+(?:available|configured)|` +
 		`invalid_request_error|failed_precondition|` +
-		`context\s+length\s+exceeded|maximum\s+context\s+length|prompt\s+is\s+too\s+long|input\s+is\s+too\s+long|too\s+many\s+tokens|request\s+too\s+large|` +
+		`context\s+length\s+exceeded|maximum\s+context\s+length|prompt\s+is\s+too\s+long|input\s+is\s+too\s+long|too\s+many\s+tokens|` +
 		`region\s+is\s+not\s+supported|unsupported\s+region|not\s+available\s+in\s+your\s+(?:country|region)|country,\s*region,\s*or\s*territory\s+not\s+supported|` +
 		`executable\s+file\s+not\s+found|command\s+not\s+found|failed\s+to\s+initialize\s+session\s+services|` +
 		`quota\s+(?:reached|exceeded|exhausted)\b|exceeded\s+your(?:\s+\w+){0,2}\s+quota|\binsufficient[_\s-]+quota\b|` +
@@ -370,10 +393,24 @@ var (
 		`操作被取消|请求已取消|执行被中断|已取消` +
 		`)`)
 
-	routerModelErrRe   = regexp.MustCompile(`(?i)(invalid model|unsupported model|unknown model|model not found|no models?\s+(?:available|configured)|模型不可用|不支持的模型)`)
-	routerContextErrRe = regexp.MustCompile(`(?i)(context\s+length\s+exceeded|maximum\s+context\s+length|prompt\s+is\s+too\s+long|input\s+is\s+too\s+long|too\s+many\s+tokens|request\s+too\s+large|上下文超限)`)
+	routerContextErrRe = regexp.MustCompile(`(?i)(context\s+length\s+exceeded|maximum\s+context\s+length|prompt\s+is\s+too\s+long|input\s+is\s+too\s+long|too\s+many\s+tokens|上下文超限)`)
 	routerRegionErrRe  = regexp.MustCompile(`(?i)(region\s+is\s+not\s+supported|unsupported\s+region|not\s+available\s+in\s+your\s+(?:country|region)|country,\s*region,\s*or\s*territory\s+not\s+supported)`)
 )
+
+// Only called for native diagnostics, never for successful assistant output.
+func routerFastFailNotice(msg string) string {
+	switch {
+	case strings.EqualFold(msg, "ACP stopReason: refusal"):
+		return "当前模型拒绝了本次请求，已停止自动重试。请调整请求，或手动更换模型后再试"
+	case routerModelErrRe.MatchString(msg):
+		return "主脑模型不可用或未配置，请在顶部大脑配置里选择可用模型后重启会话"
+	case routerPayloadRe.MatchString(msg):
+		return "主脑请求体过大，请缩短消息、拆分附件，或交接上下文后再试"
+	case routerEncryptedRe.MatchString(msg):
+		return "当前会话的加密内容无法校验或解密，已停止自动重试。请手动重启会话后再试"
+	}
+	return ""
+}
 
 func classifyRouterTurnError(msg string) routerErrorClass {
 	s := strings.TrimSpace(msg)
@@ -383,7 +420,7 @@ func classifyRouterTurnError(msg string) routerErrorClass {
 	if isTransientNotFoundError(s) {
 		return routerErrQuickTransient
 	}
-	if routerPermanentErrRe.MatchString(s) {
+	if routerFastFailNotice(s) != "" || routerPermanentErrRe.MatchString(s) {
 		return routerErrPermanent
 	}
 	if routerServerBackoffErrRe.MatchString(s) {
@@ -437,13 +474,14 @@ func classifyRouterErrorCode(detail string) string {
 func formatRouterErrorNotice(rawMsg string, class routerErrorClass, retries int) string {
 	code := classifyRouterErrorCode(rawMsg)
 	if class == routerErrPermanent {
+		if notice := routerFastFailNotice(strings.TrimSpace(rawMsg)); notice != "" {
+			return notice
+		}
 		switch {
 		case code == "not_installed":
 			return "Collie 当前配置的引擎未安装或不可用，请在顶部大脑配置里更换电脑或引擎"
 		case code == "quota":
 			return "Collie 当前引擎额度或余额已耗尽，请在顶部大脑配置里更换电脑或引擎"
-		case routerModelErrRe.MatchString(rawMsg):
-			return "Collie 当前配置的模型不可用，请在顶部大脑配置里更换模型或引擎"
 		case routerContextErrRe.MatchString(rawMsg):
 			return "Collie 当前会话上下文超出模型限制，可以发起交接或重启会话后再试"
 		case routerRegionErrRe.MatchString(rawMsg):
@@ -506,16 +544,18 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 			break
 		}
 	}
+	// Consume this turn's diagnostic before remote sync can yield to a new turn.
+	msg := sp.takeRouterEngineErrorLocked()
 	sp.mu.Unlock()
 	if _, m := split(pane); m != "" {
 		_, _ = sp.pullRouterFromNode(ctx, m, "", "", "", 0)
 	}
-	if replied {
+	// A partial reply cannot turn an explicit terminal rejection into success.
+	if replied && routerFastFailNotice(msg) == "" {
 		sp.verifyInstructionsGuard(guardGen, true)
 		return
 	}
 
-	msg := sp.takeRouterEngineError()
 	class := classifyRouterTurnError(msg)
 	if msg != "" {
 		sp.mu.Lock()

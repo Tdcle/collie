@@ -887,11 +887,8 @@ func routerUsageFromEngine(u *Usage) ctxUsage {
 	return ctxUsage{Used: int(used), Window: window, AutoCompactWindow: u.AutoCompactWindow}
 }
 
-// takeRouterEngineError returns and clears the structured error recorded on the
-// latest native Router turn, used by routerSettled instead of screen scraping.
-func (sp *Super) takeRouterEngineError() string {
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
+// takeRouterEngineErrorLocked consumes the latest native turn diagnostic.
+func (sp *Super) takeRouterEngineErrorLocked() string {
 	if sp.routerEngine == nil {
 		return ""
 	}

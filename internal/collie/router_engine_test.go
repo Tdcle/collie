@@ -268,7 +268,10 @@ func TestRouterEngineLifecycleAndAutoResume(t *testing.T) {
 	var gotErr string
 	for time.Now().Before(deadline) {
 		sp.pollRouterEngine(ctx)
-		if gotErr = sp.takeRouterEngineError(); gotErr != "" {
+		sp.mu.Lock()
+		gotErr = sp.takeRouterEngineErrorLocked()
+		sp.mu.Unlock()
+		if gotErr != "" {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
