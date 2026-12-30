@@ -4,7 +4,6 @@ package collie
 
 import (
 	"os/exec"
-	"path/filepath"
 	"runtime"
 )
 
@@ -26,12 +25,11 @@ func openLocalPath(path string) error {
 }
 
 func revealLocalPath(path string) error {
-	var cmd *exec.Cmd
-	if runtime.GOOS == "darwin" {
-		cmd = exec.Command("open", "-R", path)
-	} else {
-		cmd = exec.Command("xdg-open", filepath.Dir(path))
+	spec, err := buildLocalRevealSpec(runtime.GOOS, path)
+	if err != nil {
+		return err
 	}
+	cmd := exec.Command(spec.Name, spec.Args...)
 	if err := cmd.Start(); err != nil {
 		return err
 	}

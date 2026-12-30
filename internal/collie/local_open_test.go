@@ -130,7 +130,7 @@ func TestLocalOpenInfoAndProxy(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &info); err != nil {
 		t.Fatalf("unmarshal info: %v", err)
 	}
-	if info["machine_id"] != "m-test" || info["machine_name"] != "dev-box" || info["os"] != runtime.GOOS || info["can_open"] != true {
+	if info["machine_id"] != "m-test" || info["machine_name"] != "dev-box" || info["os"] != runtime.GOOS || info["can_open"] != true || info["can_reveal"] != true {
 		t.Fatalf("unexpected info payload: %#v", info)
 	}
 	if info["can_pick_dir"] != (runtime.GOOS == "windows") {
@@ -454,5 +454,122 @@ func TestLocalOpenStartLocalUIRoutes(t *testing.T) {
 	defer resp2.Body.Close()
 	if resp2.StatusCode != http.StatusOK || fooHits.Load() != 1 {
 		t.Fatalf("proxy /api/foo status=%d hits=%d", resp2.StatusCode, fooHits.Load())
+	}
+}
+
+func TestLocalOpenRevealFlagAndCommandSpec(t *testing.T) {
+	var sessionHits atomic.Int32
+	hub := newTestAuthHub(t, "tok-reveal", &sessionHits, nil)
+	defer hub.Close()
+
+	home := t.TempDir()
+	normalFile := filepath.Join(home, "my report.pdf")
+	if err := os.WriteFile(normalFile, []byte("pdf"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	blockedExe := filepath.Join(home, "setup.exe")
+	if err := os.WriteFile(blockedExe, []byte("mz"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	secretDir := filepath.Join(home, ".collie", "secrets")
+	if err := os.MkdirAll(secretDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(secretDir, "token.txt")
+	if err := os.WriteFile(secret, []byte("SECRET=1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var opened []string
+	withMockLocalOpener(t, func(path, action string) error {
+		opened = append(opened, action+":"+path)
+		return nil
+	})
+	h := newTestLocalUIHandler(t, hub.URL, 17788, localUIConfig{MachineID: "m1", Home: home})
+
+	doPost := func(payload map[string]any) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(payload)
+		r := httptest.NewRequest(http.MethodPost, "/_local/open", bytes.NewReader(b))
+		r.RemoteAddr = "127.0.0.1:44444"
+		r.Header.Set("X-Collie-Local", "1")
+		r.Header.Set("Authorization", "Bearer tok-reveal")
+		r.Header.Set("Origin", "http://127.0.0.1:17788")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+
+	// reveal: true without action
+	opened = nil
+	if w := doPost(map[string]any{"path": normalFile, "reveal": true}); w.Code != http.StatusOK || len(opened) != 1 || opened[0] != "reveal:"+normalFile {
+		t.Fatalf("reveal:true status=%d opened=%v body=%s", w.Code, opened, w.Body.String())
+	}
+	// reveal: true with action: "reveal"
+	opened = nil
+	if w := doPost(map[string]any{"path": normalFile, "action": "reveal", "reveal": true}); w.Code != http.StatusOK || len(opened) != 1 || opened[0] != "reveal:"+normalFile {
+		t.Fatalf("reveal:true + action=reveal status=%d opened=%v body=%s", w.Code, opened, w.Body.String())
+	}
+	// reveal: true allows blocked executable
+	opened = nil
+	if w := doPost(map[string]any{"path": blockedExe, "reveal": true}); w.Code != http.StatusOK || len(opened) != 1 || opened[0] != "reveal:"+blockedExe {
+		t.Fatalf("reveal:true exe status=%d opened=%v body=%s", w.Code, opened, w.Body.String())
+	}
+	// Conflicting or missing action rejected with 400
+	for _, payload := range []map[string]any{
+		{"path": normalFile, "action": "open", "reveal": true},
+		{"path": normalFile, "action": "delete", "reveal": true},
+		{"path": normalFile},
+	} {
+		opened = nil
+		if w := doPost(payload); w.Code != http.StatusBadRequest || len(opened) != 0 {
+			t.Fatalf("payload %v status=%d opened=%v want 400/[]", payload, w.Code, opened)
+		}
+	}
+	// Security checks still apply when reveal: true
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{"relative/file.txt", http.StatusBadRequest},
+		{`\\server\share\file.txt`, http.StatusBadRequest},
+		{filepath.Join(home, "missing.pdf"), http.StatusNotFound},
+		{secret, http.StatusForbidden},
+	} {
+		opened = nil
+		if w := doPost(map[string]any{"path": tc.path, "reveal": true}); w.Code != tc.want || len(opened) != 0 {
+			t.Fatalf("reveal security %q status=%d opened=%v want %d/[]", tc.path, w.Code, opened, tc.want)
+		}
+	}
+
+	// Cross-platform reveal command spec builder
+	specWin, err := buildLocalRevealSpec("windows", `C:\Users\26422\Downloads\my app.apk`)
+	if err != nil || specWin.Name != "explorer.exe" || specWin.CmdLine != `explorer.exe /select,"C:\Users\26422\Downloads\my app.apk"` {
+		t.Fatalf("windows spec = %+v, err=%v", specWin, err)
+	}
+	specWinSlash, err := buildLocalRevealSpec("windows", `c:/Users/26422/Downloads/collie-android.apk`)
+	if err != nil || specWinSlash.CmdLine != `explorer.exe /select,"C:\Users\26422\Downloads\collie-android.apk"` {
+		t.Fatalf("windows normalized spec = %+v, err=%v", specWinSlash, err)
+	}
+	specMac, err := buildLocalRevealSpec("darwin", "/Users/alice/Downloads/Collie.dmg")
+	if err != nil || specMac.Name != "open" || len(specMac.Args) != 2 || specMac.Args[0] != "-R" || specMac.Args[1] != "/Users/alice/Downloads/Collie.dmg" {
+		t.Fatalf("darwin spec = %+v, err=%v", specMac, err)
+	}
+	specLinux, err := buildLocalRevealSpec("linux", "/home/ubuntu/Downloads/report.pdf")
+	if err != nil || specLinux.Name != "xdg-open" || len(specLinux.Args) != 1 || specLinux.Args[0] != "/home/ubuntu/Downloads" {
+		t.Fatalf("linux spec = %+v, err=%v", specLinux, err)
+	}
+	for _, bad := range []struct {
+		goos, path string
+	}{
+		{"windows", `relative\a.apk`},
+		{"windows", `C:\Users\26422\a"b.apk`},
+		{"windows", "C:\\Users\\26422\\a\nb.apk"},
+		{"darwin", "relative/a.dmg"},
+		{"linux", "relative/a.pdf"},
+		{"linux", "/tmp/a\x00b.pdf"},
+	} {
+		if _, err := buildLocalRevealSpec(bad.goos, bad.path); err == nil {
+			t.Errorf("buildLocalRevealSpec(%q, %q) expected error", bad.goos, bad.path)
+		}
 	}
 }

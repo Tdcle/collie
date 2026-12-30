@@ -683,15 +683,31 @@
       triggerBtn.classList?.add("busy");
     }
     try {
+      const payload = normAction === "reveal"
+        ? { path: clean, action: "reveal", reveal: true }
+        : { path: clean, action: "open" };
       const res = await fetch("/_local/open", {
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json", "X-Collie-Local": "1" },
-        body: JSON.stringify({ path: clean, action: normAction }),
+        body: JSON.stringify(payload),
       });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
-        toast(data?.error || "本机打开失败", "attn");
+        const errMsg = typeof data?.error === "string" ? data.error.trim() : "";
+        if (normAction === "reveal" && (
+          res.status === 501
+          || (res.status === 404 && !errMsg)
+          || ((res.status === 400 || res.status === 405) && (!errMsg || /不支持|unsupported|invalid action/i.test(errMsg)))
+        )) {
+          toast("当前本机节点版本较旧，暂不支持「打开所在文件夹」，请升级本机节点", "attn");
+          return false;
+        }
+        if (res.status === 404 && !errMsg) {
+          toast("当前本机节点版本较旧，暂不支持本机打开，请升级本机节点", "attn");
+          return false;
+        }
+        toast(errMsg || (normAction === "reveal" ? "打开所在文件夹失败" : "本机打开失败"), "attn");
         return false;
       }
       return true;
@@ -1962,6 +1978,7 @@
     s.hasPending = Array.isArray(s.pending);
     s.entries ||= []; s.workers ||= []; s.pending ||= []; s.roles = Array.isArray(s.roles) ? s.roles : []; s.router ||= { status: "asleep" };
     notifySuper(s);
+    onSuperNotebookSync?.(s);
     return s;
   }
   const workerActive = (w) => Boolean(w && !w.ended && !w.stopped);

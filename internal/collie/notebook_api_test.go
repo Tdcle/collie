@@ -524,3 +524,116 @@ func TestNotebookDirtyReplacementsDoNotFlush(t *testing.T) {
 		t.Fatal(v)
 	}
 }
+
+func TestNotebookHubReplyWindowsPathAttribution(t *testing.T) {
+	// 1. Sole Windows node via /api/super/notebook (Linux Hub + main reply without --re)
+	f := newRuntimeFixture(t)
+	f.hub.fleet.local.Home = "/home/ubuntu"
+	f.hub.fleet.local.OS = "linux/amd64"
+	f.hub.home = "/home/ubuntu"
+	f.hub.fleet.purgeMachine("win")
+	f.hub.fleet.attach(&Machine{
+		ID:     "wlc",
+		Name:   "WinPC",
+		OS:     "windows/amd64",
+		Home:   `C:\Users\26422`,
+		Online: true,
+	})
+	f.sp.mu.Lock()
+	e1 := f.sp.addEntryLocked("collie", mainThread, `已构建 C:\Users\26422\Downloads\collie-android.apk`, "", "")
+	e1.Machine = ""
+	e1.Re = nil
+	e2 := f.sp.addEntryLocked("collie", mainThread, `汇总见 D:\DeskBox\final-report.pdf`, "", "")
+	e2.Machine = "hub"
+	e2.Re = nil
+	f.sp.mu.Unlock()
+
+	var view notebookView
+	notebookResponse(t, f.hub.Routes(), "GET", notebookURL, "fixture", "", 200, &view)
+	gotSole := map[string]string{}
+	for _, d := range view.Today {
+		gotSole[d.Path] = d.Machine
+	}
+	wantSole := map[string]string{
+		`C:\Users\26422\Downloads\collie-android.apk`: "wlc",
+		`D:\DeskBox\final-report.pdf`:                 "wlc",
+	}
+	if !reflect.DeepEqual(gotSole, wantSole) {
+		t.Fatalf("sole Win node today_deliverables = %+v, want %+v", gotSole, wantSole)
+	}
+
+	// 2. Multiple Windows nodes: Home prefix disambiguation & ambiguity safety
+	multi := notebookFiles{
+		machines: map[string]Machine{
+			"":      {Local: true, OS: "linux/amd64", Home: "/root"},
+			"win-a": {ID: "win-a", OS: "windows/amd64", Home: `C:\Users\26422`},
+			"win-b": {ID: "win-b", OS: "windows/amd64", Home: `C:\Users\alice`},
+			"mac":   {ID: "mac", OS: "darwin/arm64", Home: "/Users/alice"},
+		},
+		files: map[[2]string]notebookFile{},
+	}
+	multi.addEntry(&notebookEntry{Entry: Entry{
+		ID:   "m1",
+		Role: "collie",
+		Text: `见 C:\Users\26422\Downloads\collie-android.apk 与 c:/users/26422/downloads/notes.pdf 与 C:\Users\alice\Downloads\deck.pptx 与 C:\Users\alice2\Downloads\tricky.pdf 与 D:\Shared\ambiguous.pdf`,
+	}})
+	gotMulti := map[string]string{}
+	for _, d := range multi.files {
+		gotMulti[d.Path] = d.Machine
+	}
+	wantMulti := map[string]string{
+		`C:\Users\26422\Downloads\collie-android.apk`: "win-a",
+		`C:\users\26422\downloads\notes.pdf`:          "win-a",
+		`C:\Users\alice\Downloads\deck.pptx`:          "win-b",
+	}
+	if !reflect.DeepEqual(gotMulti, wantMulti) {
+		t.Fatalf("multi Win node files = %+v, want %+v", gotMulti, wantMulti)
+	}
+
+	// 3. Multiple Windows nodes with identical Home -> ambiguous, drop
+	tied := notebookFiles{
+		machines: map[string]Machine{
+			"":      {Local: true, OS: "linux/amd64", Home: "/root"},
+			"win-1": {ID: "win-1", OS: "windows/amd64", Home: `C:\Users\Admin`},
+			"win-2": {ID: "win-2", OS: "windows/amd64", Home: `C:\Users\Admin`},
+		},
+		files: map[[2]string]notebookFile{},
+	}
+	tied.add(notebookFile{Source: "chat", EntryID: "t1"}, `C:\Users\Admin\Downloads\a.apk`)
+	if len(tied.files) != 0 {
+		t.Fatalf("tied Home should drop ambiguous file, got %+v", tied.files)
+	}
+
+	// 4. Zero Windows nodes -> drop
+	noWin := notebookFiles{
+		machines: map[string]Machine{
+			"":    {Local: true, OS: "linux/amd64", Home: "/root"},
+			"mac": {ID: "mac", OS: "darwin/arm64", Home: "/Users/alice"},
+		},
+		files: map[[2]string]notebookFile{},
+	}
+	noWin.add(notebookFile{Source: "chat", EntryID: "z1"}, `C:\Users\26422\Downloads\collie-android.apk`)
+	if len(noWin.files) != 0 {
+		t.Fatalf("zero Win nodes should drop Windows path, got %+v", noWin.files)
+	}
+
+	// 5. Offline registered Windows node via s.notebookMachines()
+	f2 := newRuntimeFixture(t)
+	f2.hub.fleet.local.Home = "/home/ubuntu"
+	f2.hub.fleet.local.OS = "linux/amd64"
+	f2.hub.home = "/home/ubuntu"
+	f2.hub.fleet.purgeMachine("win")
+	f2.hub.auths.devices[hashToken("off-win")] = &Device{
+		ID: "wlc-off", Name: "OfflineWin", Kind: "machine", OS: "windows/amd64", Home: `C:\Users\26422`,
+	}
+	f2.sp.mu.Lock()
+	eOff := f2.sp.addEntryLocked("collie", mainThread, `离线产物 C:\Users\26422\Downloads\collie-android.apk`, "", "")
+	eOff.Machine = ""
+	eOff.Re = nil
+	f2.sp.mu.Unlock()
+	var viewOff notebookView
+	notebookResponse(t, f2.hub.Routes(), "GET", notebookURL, "fixture", "", 200, &viewOff)
+	if len(viewOff.Today) != 1 || viewOff.Today[0].Machine != "wlc-off" || viewOff.Today[0].Path != `C:\Users\26422\Downloads\collie-android.apk` {
+		t.Fatalf("offline Win node attribution = %+v, want wlc-off", viewOff.Today)
+	}
+}

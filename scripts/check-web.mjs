@@ -11067,6 +11067,389 @@ async function runAutoReloadUpdateTests() {
     "Missing mobile @media (max-width: 760px) adaptation for #update-bar");
 }
 
+async function runNotebookSWRAndContextMenuTests() {
+  const indexHtml = fs.readFileSync("web/index.html", "utf8");
+  assert(indexHtml.includes('id="nb-ctx-menu"'), "web/index.html must include #nb-ctx-menu");
+  const css02 = fs.readFileSync("web/css/02-panels-overlays.css", "utf8");
+  assert(css02.includes(".nb-ctx-menu") && css02.includes(".nb-ctx-item") && css02.includes(".nb-deliv-row.is-ctx-open"),
+    "web/css/02-panels-overlays.css must define Alpine Slate notebook context menu styles");
+
+  const createHarness = async ({ initHash = "#/collie", initialCache = null, holdFirstNotebook = false, localOpenHandler = null, host = "http://127.0.0.1:17788" } = {}) => {
+    const ls = new Map();
+    if (initialCache) ls.set("collie.notebook.cache.v1", JSON.stringify(initialCache));
+    const elListeners = new Map();
+    const docListeners = new Map();
+    const winListeners = new Map();
+    const els = new Map();
+    const notebookFetches = [];
+    const localOpenCalls = [];
+    const copied = [];
+    const toasts = [];
+    const dlLinks = [];
+    let onSuper = null;
+    let releaseFirstNotebook = null;
+    let nbPayload = {
+      date: "2026-12-30",
+      active: { tasks: [{ path: "memory/tasks/t1.md", title: "进行中任务", done: 1, total: 2, steps: [] }], workers: [], pending: [] },
+      today_deliverables: [
+        { path: "C:\\Users\\26422\\docs\\spec.md", name: "spec.md", machine: "wlc", source: "chat", updated_at: Date.parse("2026-12-30T05:00:00Z") },
+        { path: "C:\\Users\\26422\\Downloads\\collie-android.apk", name: "collie-android.apk", machine: "wlc", source: "chat", updated_at: Date.parse("2026-12-30T05:10:00Z") },
+        { path: "/home/ubuntu/out/plan.md", name: "plan.md", machine: "", source: "artifact", updated_at: Date.parse("2026-12-30T05:20:00Z") },
+      ],
+      older_deliverables: [],
+      older_total: 0,
+    };
+
+    const makeEl = (id = "") => {
+      const classes = new Set();
+      const attrs = new Map();
+      const el = {
+        id, hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false, disabled: false,
+        dataset: {}, style: { setProperty() {} }, className: "",
+        classList: {
+          add(...xs) { xs.forEach((x) => classes.add(x)); el.className = [...classes].join(" "); },
+          remove(...xs) { xs.forEach((x) => classes.delete(x)); el.className = [...classes].join(" "); },
+          toggle(x, f) { const on = f === undefined ? !classes.has(x) : Boolean(f); if (on) classes.add(x); else classes.delete(x); el.className = [...classes].join(" "); return on; },
+          contains(x) { return classes.has(x); },
+        },
+        children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 800, clientHeight: 600,
+        offsetWidth: id === "#nb-ctx-menu" ? 184 : 340,
+        offsetHeight: id === "#nb-ctx-menu" ? 148 : 300,
+        selectedOptions: [],
+        addEventListener(ev, fn) {
+          const k = `${id}:${ev}`;
+          if (!elListeners.has(k)) elListeners.set(k, []);
+          elListeners.get(k).push(fn);
+        },
+        removeEventListener() {},
+        append(...nodes) {
+          for (const n of nodes) {
+            if (id === "#toasts" && n?.textContent) toasts.push(n.textContent);
+            this.children.push(n);
+          }
+        },
+        after() {}, remove() {}, insertAdjacentHTML() {},
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        getAttribute(k) { return attrs.get(k) ?? null; },
+        removeAttribute(k) { attrs.delete(k); },
+        focus() {}, select() {},
+        click() { if (this.href) dlLinks.push(this.href); },
+        scrollTo() {}, scrollIntoView() {},
+        getBoundingClientRect: () => ({ left: 20, top: 80, right: 104, bottom: 112, width: 84, height: 32 }),
+        querySelector: (s) => getEl(s),
+        querySelectorAll: () => [],
+        closest: () => null,
+        contains: () => false,
+        showModal() { this.open = true; },
+        close() { this.open = false; },
+      };
+      el.parentElement = el;
+      el.parentNode = el;
+      return el;
+    };
+    const getEl = (s) => {
+      if (!els.has(s)) els.set(s, makeEl(s));
+      return els.get(s);
+    };
+
+    const parsedHost = new URL(host);
+    const ctx = {
+      console,
+      setTimeout: (fn) => { Promise.resolve().then(fn); return 1; },
+      clearTimeout() {},
+      setInterval: () => 1,
+      clearInterval() {},
+      requestAnimationFrame: (fn) => { fn(); return 1; },
+      cancelAnimationFrame() {},
+      URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, crypto: globalThis.crypto, CSS: { escape: (s) => s },
+      innerWidth: 1440, innerHeight: 900, isSecureContext: true,
+      navigator: { platform: "Win32", clipboard: { writeText: async (t) => { copied.push(String(t)); } } },
+      localStorage: {
+        getItem: (k) => (ls.has(k) ? ls.get(k) : null),
+        setItem: (k, v) => { ls.set(k, String(v)); },
+        removeItem: (k) => { ls.delete(k); },
+      },
+      sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      location: {
+        href: `${host}/${initHash}`, origin: parsedHost.origin, pathname: "/", search: "", hash: initHash,
+        hostname: parsedHost.hostname, protocol: parsedHost.protocol,
+        replace(h) { this.hash = h; }, reload() {},
+      },
+      history: { state: null, replaceState(s, _t, h) { this.state = s; if (h) ctx.location.hash = h; } },
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+      MutationObserver: class { observe() {} },
+      Element: class {},
+      EventSource: class {
+        static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
+        constructor() { this.readyState = 1; }
+        addEventListener(name, fn) { if (name === "super") onSuper = fn; }
+        close() { this.readyState = 2; }
+      },
+      Event: class { constructor(t) { this.type = t; } },
+      CustomEvent: class { constructor(t, init) { this.type = t; this.detail = init?.detail; } },
+      dispatchEvent() {},
+      addEventListener(ev, fn) {
+        if (!winListeners.has(ev)) winListeners.set(ev, []);
+        winListeners.get(ev).push(fn);
+      },
+      document: {
+        hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null,
+        hasFocus: () => true,
+        getElementById: (id) => getEl("#" + id),
+        querySelector: (s) => getEl(s),
+        querySelectorAll: () => [],
+        createElement: (t) => makeEl(t),
+        addEventListener(ev, fn) {
+          if (!docListeners.has(ev)) docListeners.set(ev, []);
+          docListeners.get(ev).push(fn);
+        },
+        dispatchEvent(ev) {
+          for (const fn of (docListeners.get(ev.type) || [])) fn(ev);
+        },
+      },
+      fetch: async (u, init = {}) => {
+        const url = String(u);
+        if (url === "/_local/info") {
+          return { ok: true, status: 200, type: "basic", headers: { get: () => "" }, json: async () => ({ machine_id: "wlc", machine_name: "WinPC", os: "windows/amd64", can_open: true, can_reveal: true }) };
+        }
+        if (url === "/_local/open") {
+          const headers = init?.headers || {};
+          const body = init?.body ? JSON.parse(init.body) : null;
+          localOpenCalls.push({ headers, body });
+          if (localOpenHandler) return localOpenHandler(body, headers);
+          return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true }) };
+        }
+        if (url.includes("/api/session")) {
+          return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true }) };
+        }
+        if (url.includes("/api/super/notebook")) {
+          notebookFetches.push(url);
+          if (holdFirstNotebook && notebookFetches.length === 1) {
+            return new Promise((resolve) => {
+              releaseFirstNotebook = () => resolve({ ok: true, status: 200, headers: { get: () => "" }, json: async () => nbPayload });
+            });
+          }
+          return { ok: true, status: 200, headers: { get: () => "" }, json: async () => nbPayload };
+        }
+        if (url.includes("/api/super/eval")) {
+          return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ window: "24h", sections: [], anomalies: [] }) };
+        }
+        if (url.includes("/api/super")) {
+          return {
+            ok: true, status: 200, headers: { get: () => "" },
+            json: async () => ({
+              router: { alive: true, status: "idle", kind: "codex" },
+              entries: [{ id: "e1", role: "collie", text: "初始回复", at: "2026-12-30T04:00:00Z" }],
+              workers: [{ name: "w1", status: "working", ended: false, stopped: false }],
+              pending: [],
+            }),
+          };
+        }
+        if (url.includes("/api/state")) {
+          return {
+            ok: true, status: 200, headers: { get: () => "" },
+            json: async () => ({
+              ok: true,
+              machines: [
+                { id: "", name: "Hub", os: "linux/amd64", home: "/home/ubuntu", local: true, online: true },
+                { id: "wlc", name: "WinPC", os: "windows/amd64", home: "C:\\Users\\26422", local: false, online: true },
+              ],
+              agents: [], shells: [], projects: [], sessions: [], hubs: [], session_meta: {},
+            }),
+          };
+        }
+        return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true, sessions: [], hubs: [], models: [], efforts: [] }) };
+      },
+    };
+    ctx.window = ctx; ctx.self = ctx;
+    vm.createContext(ctx);
+    vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+    vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+    vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+    vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+    vm.runInContext(withFixture(appJS, "openLocalFile, probeLocalHost, toggleNotebookPop, loadNotebook"), ctx, { filename: "web/app.js" });
+    await new Promise((r) => setTimeout(r, 40));
+
+    return {
+      ctx, ls, getEl, elListeners, docListeners, winListeners,
+      notebookFetches, localOpenCalls, copied, toasts, dlLinks,
+      setNotebookPayload: (p) => { nbPayload = p; },
+      releaseFirstNotebook: () => releaseFirstNotebook?.(),
+      emitSuper: (data) => onSuper?.({ data: JSON.stringify(data) }),
+    };
+  };
+
+  // 1. SWR 0ms instant open from localStorage + smooth background refresh
+  const seeded = {
+    v: 1,
+    saved_at: Date.now(),
+    date: "2026-12-30",
+    active: { tasks: [{ path: "memory/tasks/cached.md", title: "缓存任务", done: 1, total: 2, steps: [] }], workers: [], pending: [] },
+    today_deliverables: [{ path: "C:\\Users\\26422\\docs\\cached-plan.md", name: "cached-plan.md", machine: "wlc", source: "chat", updated_at: Date.now() }],
+    older_deliverables: [],
+    older_total: 0,
+  };
+  const swr = await createHarness({ initialCache: seeded, holdFirstNotebook: true });
+  swr.setNotebookPayload({
+    date: "2026-12-30",
+    active: { tasks: [], workers: [], pending: [] },
+    today_deliverables: [
+      { path: "C:\\Users\\26422\\Downloads\\fresh-build.apk", name: "fresh-build.apk", machine: "wlc", source: "chat", updated_at: Date.now() },
+      { path: "C:\\Users\\26422\\docs\\spec.md", name: "spec.md", machine: "wlc", source: "chat", updated_at: Date.now() },
+      { path: "/home/ubuntu/out/plan.md", name: "plan.md", machine: "", source: "artifact", updated_at: Date.now() },
+    ],
+    older_deliverables: [],
+    older_total: 0,
+  });
+  swr.ctx.fixture.toggleNotebookPop(true);
+  const immediateHtml = swr.getEl("#notebook-pop").innerHTML;
+  assert(immediateHtml.includes("cached-plan.md"), "Opening #notebook-btn with SWR cache must render cached deliverable immediately at 0ms");
+  assert(!immediateHtml.includes('data-read-state="loading"'), "SWR instant open must NOT show blocking loading spinner");
+  assert(immediateHtml.includes("nb-sync-dot"), "SWR open must show subtle inline sync dot while refreshing in background");
+  swr.releaseFirstNotebook();
+  await new Promise((r) => setTimeout(r, 30));
+  const freshHtml = swr.getEl("#notebook-pop").innerHTML;
+  assert(freshHtml.includes("fresh-build.apk") && !freshHtml.includes("cached-plan.md"), "Background refresh must smoothly update DOM diff");
+  const savedCache = JSON.parse(swr.ls.get("collie.notebook.cache.v1") || "null");
+  assert(savedCache && savedCache.today_deliverables.some((d) => d.name === "fresh-build.apk"), "Updated default notebook response must persist into localStorage SWR cache");
+
+  // 2. Idle prewarm on non-#/collie boot + silent refresh on SSE formal reply & worker status change
+  const pre = await createHarness({ initHash: "#/eval" });
+  await new Promise((r) => setTimeout(r, 40));
+  assert(pre.notebookFetches.includes("/api/super/notebook"), "Booting on non-#/collie route must still idle-prewarm /api/super/notebook");
+  assert(pre.ls.has("collie.notebook.cache.v1"), "Idle prewarm must write collie.notebook.cache.v1");
+  const beforeReply = pre.notebookFetches.length;
+  pre.emitSuper({
+    router: { alive: true, status: "idle", kind: "codex" },
+    entries: [
+      { id: "e1", role: "collie", text: "初始回复", at: "2026-12-30T04:00:00Z" },
+      { id: "e2", role: "collie", text: "新的正式回复", at: "2026-12-30T05:00:00Z" },
+    ],
+    workers: [{ name: "w1", status: "working", ended: false, stopped: false }],
+    pending: [],
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert(pre.notebookFetches.length > beforeReply, "New formal Collie reply via SSE must trigger silent notebook refresh");
+  const beforeWorker = pre.notebookFetches.length;
+  pre.emitSuper({
+    router: { alive: true, status: "idle", kind: "codex" },
+    entries: [
+      { id: "e1", role: "collie", text: "初始回复", at: "2026-12-30T04:00:00Z" },
+      { id: "e2", role: "collie", text: "新的正式回复", at: "2026-12-30T05:00:00Z" },
+    ],
+    workers: [{ name: "w1", status: "done", ended: false, stopped: false }],
+    pending: [],
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert(pre.notebookFetches.length > beforeWorker, "Worker status change via SSE must trigger silent notebook refresh");
+
+  // 3. Alpine Slate right-click context menu (local previewable, local apk, remote, clamping, close rules)
+  await swr.ctx.fixture.probeLocalHost(true);
+  const fireContextMenu = async (row, clientX, clientY) => {
+    for (const fn of (swr.elListeners.get("#notebook-pop:contextmenu") || [])) {
+      await fn({
+        clientX, clientY,
+        preventDefault() {}, stopPropagation() {},
+        target: { closest: (s) => s === ".nb-deliv-row[data-nb-file-path]" ? row : null },
+      });
+    }
+  };
+  const fireCtxClick = async (act) => {
+    for (const fn of (swr.elListeners.get("#nb-ctx-menu:click") || [])) {
+      await fn({
+        preventDefault() {}, stopPropagation() {},
+        target: { closest: (s) => s === "[data-nb-ctx]" ? { dataset: { nbCtx: act } } : null },
+      });
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  };
+  const menuEl = swr.getEl("#nb-ctx-menu");
+  const localRowClasses = new Set();
+  const localRow = {
+    dataset: { nbFilePath: "C:\\Users\\26422\\docs\\spec.md", nbFileMachine: "wlc", nbFileName: "spec.md" },
+    classList: { add: (c) => localRowClasses.add(c), remove: (c) => localRowClasses.delete(c) },
+  };
+  await fireContextMenu(localRow, 1420, 880);
+  assert.equal(menuEl.hidden, false, "Right-clicking notebook file row must open #nb-ctx-menu");
+  assert(localRowClasses.has("is-ctx-open"), "Active row must receive .is-ctx-open highlight");
+  assert(parseFloat(menuEl.style.left) <= 1440 - 184 - 8 && parseFloat(menuEl.style.top) <= 900 - 148 - 8,
+    `Context menu must clamp inside viewport, got left=${menuEl.style.left}, top=${menuEl.style.top}`);
+  const firstRevealIdx = menuEl.innerHTML.indexOf('data-nb-ctx="reveal"');
+  assert(firstRevealIdx >= 0 && menuEl.innerHTML.includes("打开所在文件夹"), "Local file context menu must include 打开所在文件夹");
+  assert(firstRevealIdx < menuEl.innerHTML.indexOf('data-nb-ctx="preview"'), "打开所在文件夹 must be the first item for local files");
+  assert(menuEl.innerHTML.includes("打开 / 预览") && menuEl.innerHTML.includes("下载") && menuEl.innerHTML.includes("复制路径"),
+    "Local previewable file context menu must include preview, download, and copy-path");
+
+  swr.localOpenCalls.length = 0;
+  await fireCtxClick("reveal");
+  assert.equal(menuEl.hidden, true, "Clicking context menu item must close menu");
+  assert.equal(localRowClasses.has("is-ctx-open"), false, "Closing context menu must remove .is-ctx-open");
+  assert.equal(swr.localOpenCalls.length, 1, "Clicking 打开所在文件夹 must POST /_local/open");
+  assert.equal(swr.localOpenCalls[0].headers["X-Collie-Local"], "1");
+  assert.deepEqual(swr.localOpenCalls[0].body, {
+    path: "C:\\Users\\26422\\docs\\spec.md",
+    action: "reveal",
+    reveal: true,
+  });
+
+  // Local non-previewable APK
+  const apkRow = { dataset: { nbFilePath: "C:\\Users\\26422\\Downloads\\collie-android.apk", nbFileMachine: "wlc", nbFileName: "collie-android.apk" }, classList: { add() {}, remove() {} } };
+  await fireContextMenu(apkRow, 200, 200);
+  assert(menuEl.innerHTML.includes('data-nb-ctx="reveal"') && !menuEl.innerHTML.includes('data-nb-ctx="preview"') && menuEl.innerHTML.includes('data-nb-ctx="download"') && menuEl.innerHTML.includes('data-nb-ctx="copy-path"'),
+    "Local APK context menu must hide preview while showing reveal, download, and copy-path");
+
+  // Remote/Hub non-local file
+  const remoteRow = { dataset: { nbFilePath: "/home/ubuntu/out/plan.md", nbFileMachine: "", nbFileName: "plan.md" }, classList: { add() {}, remove() {} } };
+  await fireContextMenu(remoteRow, 200, 200);
+  assert(!menuEl.innerHTML.includes('data-nb-ctx="reveal"') && !menuEl.innerHTML.includes("打开所在文件夹"),
+    "Non-local file context menu must NOT show 打开所在文件夹");
+  assert(menuEl.innerHTML.includes('data-nb-ctx="preview"') && menuEl.innerHTML.includes('data-nb-ctx="download"') && menuEl.innerHTML.includes('data-nb-ctx="copy-path"'),
+    "Non-local previewable file context menu must show preview, download, and copy-path");
+
+  // Copy path action
+  swr.copied.length = 0;
+  swr.toasts.length = 0;
+  await fireCtxClick("copy-path");
+  assert.deepEqual(swr.copied, ["/home/ubuntu/out/plan.md"], "复制路径 must copy exact file path");
+  assert(swr.toasts.some((t) => t.includes("已复制路径")), "复制路径 must show confirmation toast");
+
+  // Close behaviors: Esc closes menu first (keeps #notebook-pop open), second Esc closes #notebook-pop
+  await fireContextMenu(localRow, 200, 200);
+  assert.equal(menuEl.hidden, false);
+  for (const fn of (swr.docListeners.get("keydown") || [])) fn({ key: "Escape", preventDefault() {} });
+  assert.equal(menuEl.hidden, true, "First Escape must close #nb-ctx-menu");
+  assert.equal(swr.getEl("#notebook-pop").hidden, false, "First Escape must keep #notebook-pop open");
+
+  // Outside click closes menu
+  await fireContextMenu(localRow, 200, 200);
+  for (const fn of (swr.docListeners.get("click") || [])) fn({ target: { closest: () => null }, composedPath: () => [] });
+  assert.equal(menuEl.hidden, true, "Outside click must close #nb-ctx-menu");
+
+  // Scroll closes menu
+  swr.ctx.fixture.toggleNotebookPop(true);
+  await fireContextMenu(localRow, 200, 200);
+  assert.equal(menuEl.hidden, false);
+  for (const fn of (swr.docListeners.get("scroll") || [])) fn({});
+  assert.equal(menuEl.hidden, true, "Scroll must close #nb-ctx-menu");
+
+  // Second Escape closes #notebook-pop
+  for (const fn of (swr.docListeners.get("keydown") || [])) fn({ key: "Escape", preventDefault() {} });
+  assert.equal(swr.getEl("#notebook-pop").hidden, true, "Second Escape must close #notebook-pop");
+
+  // 4. Old un-upgraded node downgrade error toast
+  for (const [label, handler] of [
+    ["400 unsupported", () => ({ ok: false, status: 400, headers: { get: () => "" }, json: async () => ({ error: "不支持的操作" }) })],
+    ["404 non-JSON", () => ({ ok: false, status: 404, headers: { get: () => "" }, json: async () => { throw new Error("not json"); } })],
+  ]) {
+    const oldNode = await createHarness({ localOpenHandler: handler });
+    oldNode.toasts.length = 0;
+    const ok = await oldNode.ctx.fixture.openLocalFile("C:\\Users\\26422\\Downloads\\collie-android.apk", "reveal");
+    assert.equal(ok, false, `openLocalFile reveal must return false on ${label}`);
+    assert(oldNode.toasts.some((t) => t.includes("当前本机节点版本较旧") && t.includes("打开所在文件夹")),
+      `Expected upgrade downgrade toast on ${label}, got: ${JSON.stringify(oldNode.toasts)}`);
+  }
+}
+
 await runGithubPatAndProjectRepoTests();
 await runDualStateStreamingAndRecoveryTests();
 await runComposerProjectCapsuleTests();
@@ -11074,5 +11457,6 @@ await runWorkflowAndOctocatTests();
 runMarkdownInlineCodeLinkAndUIPolishTests();
 await runComposerModelsSWRAndLockTests();
 await runAutoReloadUpdateTests();
+await runNotebookSWRAndContextMenuTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery + composer-project-capsule + workflow-mode-octocat + md-inline-code-link-fix-alpine-slate-radius-polish + composer-models-swr-lock + idle-safe-auto-reload + composer-dual-layer-tray-borderless).");
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery + composer-project-capsule + workflow-mode-octocat + md-inline-code-link-fix-alpine-slate-radius-polish + composer-models-swr-lock + idle-safe-auto-reload + composer-dual-layer-tray-borderless + notebook-swr-prewarm-context-menu).");

@@ -303,20 +303,85 @@ func notebookDeliverable(p string) bool {
 	return false
 }
 
+func winPathHasPrefix(p, home string) bool {
+	if home == "" || !isWindowsPath(home) {
+		return false
+	}
+	pc, hc := winClean(p), winClean(home)
+	if strings.EqualFold(pc, hc) {
+		return true
+	}
+	prefix := hc
+	if !strings.HasSuffix(prefix, `\`) {
+		prefix += `\`
+	}
+	return len(pc) > len(prefix) && strings.EqualFold(pc[:len(prefix)], prefix)
+}
+
+func (n *notebookFiles) inferWindowsMachine(p string) string {
+	if !isWindowsDrivePath(p) {
+		return ""
+	}
+	var (
+		bestID  string
+		bestLen int
+		bestTie bool
+		winIDs  []string
+	)
+	for id, m := range n.machines {
+		if id == "" || m.Local || !m.isWindows() {
+			continue
+		}
+		winIDs = append(winIDs, id)
+		if winPathHasPrefix(p, m.Home) {
+			hlen := len(winClean(m.Home))
+			switch {
+			case hlen > bestLen:
+				bestID, bestLen, bestTie = id, hlen, false
+			case hlen == bestLen:
+				bestTie = true
+			}
+		}
+	}
+	if bestLen > 0 {
+		if bestTie {
+			return ""
+		}
+		return bestID
+	}
+	if len(winIDs) == 1 {
+		return winIDs[0]
+	}
+	return ""
+}
+
 func (n *notebookFiles) add(item notebookFile, raw string) {
 	item.Machine = notebookMachine(item.Machine)
 	m := n.machines[item.Machine]
+	trimmedRaw := strings.TrimSpace(raw)
 	p := notebookPath(raw, m)
 	if p == "" || !notebookDeliverable(p) {
 		return
 	}
+	isRawWinDrive := isWindowsDrivePath(p) && !strings.HasPrefix(trimmedRaw, "~/") && !strings.HasPrefix(trimmedRaw, `~\`)
 	if item.Machine == "" {
-		if !filepath.IsAbs(p) {
-			return
+		localOK := false
+		if (!isRawWinDrive || m.isWindows()) && filepath.IsAbs(p) {
+			if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() {
+				localOK = true
+			}
 		}
-		info, err := os.Stat(p)
-		if err != nil || !info.Mode().IsRegular() {
-			return
+		if !localOK {
+			if isRawWinDrive {
+				if winID := n.inferWindowsMachine(p); winID != "" {
+					item.Machine = winID
+					m = n.machines[winID]
+				} else {
+					return
+				}
+			} else {
+				return
+			}
 		}
 	}
 	key := p

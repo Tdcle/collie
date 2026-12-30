@@ -441,6 +441,21 @@
   let nbTodayOffset = 0, nbOlderOffset = 0, nbTodayTotal = 0, nbOlderMatches = 0;
   let nbSearchTimer = null;
 
+  const NB_CACHE_KEY = "notebook.cache.v1";
+  const NB_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+  const NB_CACHE_MAX_ITEMS = 20;
+  const NB_PREWARM_COOLDOWN_MS = 10000;
+  let nbPrewarmTimer = 0;
+  let nbPrewarmIdleId = 0;
+  let nbPrewarmScheduled = false;
+  let nbLastAttemptAt = 0;
+  let nbLastFetchedAt = 0;
+  let nbSuperSig = null;
+  let nbChangeRefreshTimer = 0;
+  let nbCtxOpen = false;
+  let nbCtxItem = null;
+  let nbCtxRow = null;
+
   const NB_SOURCE_LABEL = { artifact: "产物", report: "汇报", chat: "对话" };
   const NB_PENDING_LABEL = { opt: "待拍板", check: "待确认", approval: "待审批" };
   const NB_WORKER_LABEL = {
@@ -460,6 +475,7 @@
   const NB_ICO_DL = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0l-4-4m4 4l4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>`;
   const NB_ICO_OPEN = `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 9h18M10 16l4-4M10.5 12H14v3.5"/></svg>`;
   const NB_ICO_FOLDER = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6.5A2 2 0 0 1 5 4.5h4.2a2 2 0 0 1 1.56.75l1.18 1.5H19a2 2 0 0 1 2 2v8.75a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>`;
+  const NB_ICO_COPY = `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>`;
   const NB_ICO_X = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>`;
   const NB_ICO_SEARCH = `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M19.5 19.5l-3.6-3.6"/></svg>`;
   const NB_ICO_CHEV = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>`;
@@ -484,6 +500,43 @@
   function nbShortPath(p, machine) {
     const mObj = deliverableMachineObj(machine);
     return tilde(p, mObj?.home);
+  }
+  function isDefaultNotebookView() {
+    return nbMachine === "__all" && !String(nbQuery || "").trim() && !nbTodayOffset && !nbOlderOffset;
+  }
+  function readNotebookCache() {
+    const raw = store.get(NB_CACHE_KEY, null);
+    if (!raw || typeof raw !== "object" || raw.v !== 1 || typeof raw.saved_at !== "number") return null;
+    if (Date.now() - raw.saved_at > NB_CACHE_TTL_MS) return null;
+    const act = raw.active;
+    if (!act || !Array.isArray(act.tasks) || !Array.isArray(act.workers) || !Array.isArray(act.pending)) return null;
+    if (!Array.isArray(raw.today_deliverables) || !Array.isArray(raw.older_deliverables)) return null;
+    return raw;
+  }
+  function writeNotebookCache() {
+    store.set(NB_CACHE_KEY, {
+      v: 1,
+      saved_at: Date.now(),
+      date: nbDate,
+      active: {
+        tasks: (nbActive.tasks || []).slice(0, NB_CACHE_MAX_ITEMS),
+        workers: (nbActive.workers || []).slice(0, NB_CACHE_MAX_ITEMS),
+        pending: (nbActive.pending || []).slice(0, NB_CACHE_MAX_ITEMS),
+      },
+      today_deliverables: (nbToday || []).slice(0, NB_CACHE_MAX_ITEMS),
+      older_deliverables: (nbOlder || []).slice(0, NB_CACHE_MAX_ITEMS),
+      older_total: nbOlderTotal,
+      today_total: nbTodayTotal,
+      older_matches: nbOlderMatches,
+    });
+  }
+  function hydrateNotebookFromCache() {
+    if (nbLoaded || !isDefaultNotebookView()) return false;
+    const cached = readNotebookCache();
+    if (!cached) return false;
+    applyNotebookResponse(cached, { persistDefault: false });
+    nbError = "";
+    return true;
   }
   function notebookURL(machine = nbMachine, q = nbQuery) {
     const params = new URLSearchParams();
@@ -649,7 +702,7 @@
           <button type="button" class="nb-act-btn" data-nb-local-reveal="${esc(d.path)}" data-nb-machine="${esc(mId)}" title="在文件夹中显示" aria-label="在文件夹中显示">${NB_ICO_FOLDER}</button>`
         : `${canPrev ? `<button type="button" class="nb-act-btn" data-nb-preview="${esc(d.path)}" data-nb-machine="${esc(mId)}" title="预览" aria-label="预览">${NB_ICO_EYE}</button>` : ""}
           <button type="button" class="nb-act-btn" data-nb-dl="${esc(d.path)}" data-nb-machine="${esc(mId)}" title="下载" aria-label="下载">${NB_ICO_DL}</button>`;
-      return `<div class="nb-deliv-row" title="${esc(mLabel + " · " + spath)}">
+      return `<div class="nb-deliv-row" data-nb-file-path="${esc(d.path)}" data-nb-file-machine="${esc(mId)}" data-nb-file-name="${esc(fname)}" title="${esc(mLabel + " · " + spath)}">
         <span class="nb-deliv-main">
           <span class="nb-deliv-name">${esc(fname)}</span>
           <span class="nb-deliv-meta">
@@ -733,22 +786,54 @@
   function renderNotebookPop({ keepSearchFocus = false } = {}) {
     const pop = $("#notebook-pop");
     if (!pop || !nbOpen) return;
+    const nextHtml = notebookPopHTML();
+    const contentSig = nextHtml.replace(/<span class="nb-sync-dot"[^>]*><\/span>/g, "");
+    if (pop._nbRenderedHtml === nextHtml) {
+      positionNotebookPop();
+      return;
+    }
+    if (typeof Node !== "undefined" && pop instanceof Node && pop._nbContentSig === contentSig) {
+      const headTitle = pop.querySelector?.(".nb-head-title");
+      const curDot = headTitle?.querySelector?.(".nb-sync-dot");
+      const wantSync = nbLoaded && nbLoading;
+      if (headTitle) {
+        if (wantSync && !curDot) {
+          headTitle.insertAdjacentHTML("beforeend", `<span class="nb-sync-dot" aria-label="同步中" title="正在后台同步"></span>`);
+        } else if (!wantSync && curDot) {
+          curDot.remove();
+        }
+      }
+      pop._nbRenderedHtml = nextHtml;
+      positionNotebookPop();
+      return;
+    }
     const search = keepSearchFocus && document.activeElement?.id === "nb-search" ? document.activeElement : null;
     const pos = search?.selectionStart;
-    const top = pop.querySelector(".nb-body")?.scrollTop || 0;
+    const prevTop = pop.querySelector?.(".nb-body")?.scrollTop || 0;
     const hadFocus = pop.contains?.(document.activeElement);
-    pop.innerHTML = notebookPopHTML();
+    const prevCtx = nbCtxOpen && nbCtxItem ? { path: nbCtxItem.path, machine: nbCtxItem.machine } : null;
+    pop.innerHTML = nextHtml;
+    pop._nbRenderedHtml = nextHtml;
+    pop._nbContentSig = contentSig;
+    if (prevCtx) {
+      const stillPresent = [...nbToday, ...nbOlder].some((d) => String(d.path || "") === prevCtx.path && String(d.machine || "").trim() === prevCtx.machine);
+      if (!stillPresent || (typeof Node !== "undefined" && nbCtxRow instanceof Node && !nbCtxRow.isConnected)) {
+        closeNotebookCtxMenu();
+      }
+    }
     if (hadFocus && !search) $("#nb-close")?.focus?.({ preventScroll: true });
     if (search) {
       const next = $("#nb-search");
       next?.focus({ preventScroll: true });
       if (pos != null) next?.setSelectionRange?.(pos, pos);
-      const body = pop.querySelector(".nb-body");
-      if (body) body.scrollTop = top;
+    }
+    if (prevTop > 0) {
+      const body = pop.querySelector?.(".nb-body");
+      if (body) body.scrollTop = prevTop;
     }
     positionNotebookPop();
   }
-  function applyNotebookResponse(r) {
+  function applyNotebookResponse(r, { persistDefault = false } = {}) {
     nbDate = typeof r?.date === "string" ? r.date : nbDate;
     const act = r?.active || {};
     const partial = new Set(r?.partial || []);
@@ -775,31 +860,163 @@
       if (w?.machine) nbKnownMachines.add(String(w.machine).trim());
     }
     syncNotebookBadge();
+    if (persistDefault) writeNotebookCache();
   }
-  function loadNotebook({ keepSearchFocus = false } = {}) {
+  function loadNotebook({ keepSearchFocus = false, silent = false } = {}) {
     const url = notebookURL();
     if (nbRequest?.url === url) return nbRequest.promise;
+    const isDefault = url === "/api/super/notebook";
+    if (isDefault) nbLastAttemptAt = Date.now();
     nbRequest?.controller.abort();
     const req = nbRequest = { url, controller: new AbortController() };
     nbLoading = true;
-    nbError = "";
-    if (nbOpen && !nbLoaded) renderNotebookPop();
+    if (!silent || !nbLoaded) nbError = "";
+    if (nbOpen) renderNotebookPop({ keepSearchFocus: true });
     req.promise = api(url, { signal: req.controller.signal }).then((data) => {
-      if (nbRequest === req && url === notebookURL()) applyNotebookResponse(data);
+      if (nbRequest === req && url === notebookURL()) {
+        if (isDefault) nbLastFetchedAt = Date.now();
+        applyNotebookResponse(data, { persistDefault: isDefault });
+      }
     }).catch(() => {
       if (nbRequest !== req || url !== notebookURL()) return;
+      if (silent && nbLoaded && !nbOpen) return;
       nbError = nbLoaded ? "刷新失败，部分内容可能已过期" : "小本本加载失败";
     }).finally(() => {
       if (nbRequest !== req) return;
       nbRequest = null;
       nbLoading = false;
-      if (url === notebookURL()) renderNotebookPop({ keepSearchFocus });
+      if (nbOpen && url === notebookURL()) renderNotebookPop({ keepSearchFocus });
     });
     return req.promise;
   }
-  function prefetchNotebook() {
-    if (nbOpen) return;
-    loadNotebook().catch(() => {});
+  function cancelNotebookPrewarm() {
+    if (nbPrewarmTimer) { clearTimeout(nbPrewarmTimer); nbPrewarmTimer = 0; }
+    if (nbPrewarmIdleId && typeof cancelIdleCallback === "function") {
+      try { cancelIdleCallback(nbPrewarmIdleId); } catch {}
+    }
+    nbPrewarmIdleId = 0;
+    nbPrewarmScheduled = false;
+  }
+  function scheduleNotebookPrewarm(delayMs = 600, { force = false } = {}) {
+    if (nbPrewarmScheduled) return;
+    if (typeof isLoginVisible === "function" && isLoginVisible()) return;
+    if (document.hidden || !isDefaultNotebookView()) return;
+    if (!force && (nbRequest || (nbLastAttemptAt > 0 && Date.now() - nbLastAttemptAt < NB_PREWARM_COOLDOWN_MS))) return;
+    nbPrewarmScheduled = true;
+    const run = () => {
+      nbPrewarmScheduled = false;
+      nbPrewarmTimer = 0;
+      nbPrewarmIdleId = 0;
+      if ((typeof isLoginVisible === "function" && isLoginVisible()) || document.hidden || nbOpen || !isDefaultNotebookView()) return;
+      if (!force && (nbRequest || (nbLastAttemptAt > 0 && Date.now() - nbLastAttemptAt < NB_PREWARM_COOLDOWN_MS))) return;
+      loadNotebook({ silent: true }).catch(() => {});
+    };
+    nbPrewarmTimer = setTimeout(() => {
+      nbPrewarmTimer = 0;
+      if (typeof requestIdleCallback === "function") {
+        nbPrewarmIdleId = requestIdleCallback(run, { timeout: 2500 });
+      } else {
+        run();
+      }
+    }, delayMs);
+  }
+  function prefetchNotebook({ idle = false, force = false } = {}) {
+    hydrateNotebookFromCache();
+    if (!isDefaultNotebookView()) return;
+    if (nbOpen && !force) return;
+    if (!force && (nbRequest || (nbLastAttemptAt > 0 && Date.now() - nbLastAttemptAt < NB_PREWARM_COOLDOWN_MS))) return;
+    if (idle) {
+      scheduleNotebookPrewarm(600, { force });
+      return;
+    }
+    loadNotebook({ silent: true }).catch(() => {});
+  }
+  function superNotebookSignal(s) {
+    const entries = Array.isArray(s?.entries) ? s.entries : [];
+    let formalCount = 0;
+    let lastFormal = "";
+    for (const e of entries) {
+      if (!e || e.role !== "collie" || e.interim) continue;
+      formalCount++;
+      lastFormal = `${e.id || ""}:${e.at || ""}:${String(e.text || "").length}`;
+    }
+    const workers = (Array.isArray(s?.workers) ? s.workers : [])
+      .filter(Boolean)
+      .map((w) => `${w.name || ""}:${w.status || ""}:${w.ended ? 1 : 0}:${w.stopped ? 1 : 0}:${w.report_at || ""}:${Array.isArray(w.artifacts) ? w.artifacts.length : 0}:${w.last_error || ""}`)
+      .sort()
+      .join(",");
+    const pending = (Array.isArray(s?.pending) ? s.pending : [])
+      .filter(Boolean)
+      .map((p) => `${p.id || ""}:${p.check ? 1 : 0}`)
+      .sort()
+      .join(",");
+    return `${formalCount}|${lastFormal}|${workers}|${pending}`;
+  }
+  function onSuperNotebookSync(next) {
+    const sig = superNotebookSignal(next);
+    if (nbSuperSig === null) {
+      nbSuperSig = sig;
+      return;
+    }
+    if (sig === nbSuperSig) return;
+    nbSuperSig = sig;
+    if (typeof isLoginVisible === "function" && isLoginVisible()) return;
+    if (document.hidden) return;
+    if (nbChangeRefreshTimer) clearTimeout(nbChangeRefreshTimer);
+    nbChangeRefreshTimer = setTimeout(() => {
+      nbChangeRefreshTimer = 0;
+      if ((typeof isLoginVisible === "function" && isLoginVisible()) || document.hidden) return;
+      if (nbOpen) loadNotebook({ silent: true, keepSearchFocus: true }).catch(() => {});
+      else if (isDefaultNotebookView()) loadNotebook({ silent: true }).catch(() => {});
+    }, 350);
+  }
+  function notebookCtxMenuHTML(item) {
+    const isLocal = isLocalMachine(item.machine);
+    const canPrev = nbCanPreview(item.path);
+    const items = [];
+    if (isLocal) {
+      items.push(`<button type="button" class="nb-ctx-item is-pri" role="menuitem" data-nb-ctx="reveal">${NB_ICO_FOLDER}<span>打开所在文件夹</span></button>`);
+    }
+    if (canPrev) {
+      items.push(`<button type="button" class="nb-ctx-item" role="menuitem" data-nb-ctx="preview">${NB_ICO_EYE}<span>打开 / 预览</span></button>`);
+    }
+    items.push(`<button type="button" class="nb-ctx-item" role="menuitem" data-nb-ctx="download">${NB_ICO_DL}<span>下载</span></button>`);
+    items.push(`<hr class="nb-ctx-sep">`);
+    items.push(`<button type="button" class="nb-ctx-item" role="menuitem" data-nb-ctx="copy-path">${NB_ICO_COPY}<span>复制路径</span></button>`);
+    return items.join("");
+  }
+  function positionNotebookCtxMenu(x, y) {
+    const menu = $("#nb-ctx-menu");
+    if (!menu || menu.hidden) return;
+    const vw = typeof innerWidth === "number" ? innerWidth : 1280;
+    const vh = typeof innerHeight === "number" ? innerHeight : 800;
+    const mw = menu.offsetWidth || 184;
+    const mh = menu.offsetHeight || 148;
+    const left = Math.max(8, Math.min(Number(x) || 0, vw - mw - 8));
+    const top = Math.max(8, Math.min(Number(y) || 0, vh - mh - 8));
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+  }
+  function closeNotebookCtxMenu() {
+    if (!nbCtxOpen) return;
+    nbCtxOpen = false;
+    nbCtxItem = null;
+    nbCtxRow?.classList?.remove("is-ctx-open");
+    nbCtxRow = null;
+    const menu = $("#nb-ctx-menu");
+    if (menu) menu.hidden = true;
+  }
+  function openNotebookCtxMenu(item, x, y, rowEl) {
+    const menu = $("#nb-ctx-menu");
+    if (!menu || !item?.path) return;
+    closeNotebookCtxMenu();
+    nbCtxItem = item;
+    nbCtxRow = rowEl || null;
+    nbCtxRow?.classList?.add("is-ctx-open");
+    menu.innerHTML = notebookCtxMenuHTML(item);
+    menu.hidden = false;
+    nbCtxOpen = true;
+    positionNotebookCtxMenu(x, y);
   }
   function toggleNotebookPop(open) {
     const btn = $("#notebook-btn"), pop = $("#notebook-pop"), backdrop = $("#notebook-backdrop");
@@ -813,16 +1030,19 @@
     pop.hidden = !next;
     if (backdrop) backdrop.hidden = !next;
     if (next) {
+      cancelNotebookPrewarm();
       const cmdkDlg = $("#cmdk");
       if (cmdkDlg?.open) { try { cmdkDlg.close(); } catch {} }
       const rp = $("#router-pop");
       if (rp && !rp.hidden) toggleRouterPop(false);
       if (typeof toggleQuotaPop === "function") toggleQuotaPop(false);
       toggleCrewPop?.(false, { restore: false });
+      hydrateNotebookFromCache();
       renderNotebookPop();
       $("#nb-close")?.focus?.({ preventScroll: true });
       loadNotebook();
     } else {
+      closeNotebookCtxMenu();
       clearTimeout(nbSearchTimer);
       restoreFocus(pop._return || btn);
       pop._return = null;
@@ -978,18 +1198,65 @@
       return;
     }
   });
+  $("#notebook-pop")?.addEventListener("contextmenu", (e) => {
+    const row = e.target.closest?.(".nb-deliv-row[data-nb-file-path]");
+    if (!row) {
+      closeNotebookCtxMenu();
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    openNotebookCtxMenu({
+      path: row.dataset.nbFilePath,
+      machine: row.dataset.nbFileMachine || "",
+      name: row.dataset.nbFileName || "",
+    }, e.clientX, e.clientY, row);
+  });
+  $("#nb-ctx-menu")?.addEventListener("click", async (e) => {
+    const btn = e.target.closest?.("[data-nb-ctx]");
+    if (!btn || !nbCtxItem) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const act = btn.dataset.nbCtx;
+    const item = nbCtxItem;
+    closeNotebookCtxMenu();
+    if (act === "reveal") {
+      await openLocalFile(item.path, "reveal");
+    } else if (act === "preview") {
+      toggleNotebookPop(false);
+      openDeliverable(item.path, item.machine, null, false);
+    } else if (act === "download") {
+      if (artifactUI?.downloadArtifact) {
+        artifactUI.downloadArtifact(item.path, item.machine);
+      }
+    } else if (act === "copy-path") {
+      const ok = await copyText(item.path);
+      toast(ok ? "已复制路径" : "复制失败", ok ? "" : "attn");
+    }
+  });
   document.addEventListener("click", (e) => {
+    const menu = $("#nb-ctx-menu");
+    const inMenu = menu && (e.composedPath?.().includes(menu) || e.target.closest?.("#nb-ctx-menu"));
+    if (nbCtxOpen && !inMenu) closeNotebookCtxMenu();
     if (!nbOpen) return;
     // Retry and filters can replace the clicked button before this event bubbles.
-    if (e.composedPath?.().includes($("#notebook-pop")) || e.target.closest?.("#notebook-pop") || e.target.closest?.("#notebook-btn")) return;
+    if (inMenu || e.composedPath?.().includes($("#notebook-pop")) || e.target.closest?.("#notebook-pop") || e.target.closest?.("#notebook-btn")) return;
     toggleNotebookPop(false);
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && nbOpen) {
-      e.preventDefault();
-      toggleNotebookPop(false);
+    if (e.key === "Escape") {
+      if (nbCtxOpen) {
+        e.preventDefault();
+        closeNotebookCtxMenu();
+        return;
+      }
+      if (nbOpen) {
+        e.preventDefault();
+        toggleNotebookPop(false);
+      }
     }
   });
+  document.addEventListener("scroll", () => { if (nbCtxOpen) closeNotebookCtxMenu(); }, true);
   $("#notebook-pop")?.addEventListener("keydown", (e) => {
     if (e.key !== "Enter" && e.key !== " ") return;
     if (e.target.closest?.("button, input, a")) return;
@@ -999,6 +1266,8 @@
     openMemoryTaskPreview(card.dataset.nbTaskPath, card.dataset.nbTaskTitle || "");
   });
   window.addEventListener("resize", positionNotebookPop);
+  window.addEventListener("resize", closeNotebookCtxMenu);
+  window.addEventListener("blur", closeNotebookCtxMenu);
   document.addEventListener("collie:localhost", () => {
     if (nbOpen) renderNotebookPop({ keepSearchFocus: true });
   });

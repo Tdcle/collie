@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -177,6 +178,7 @@ func (lo *localOpenHandler) handleInfo(w http.ResponseWriter, r *http.Request) {
 		"machine_name": lo.cfg.MachineName,
 		"os":           runtime.GOOS,
 		"can_open":     true,
+		"can_reveal":   true,
 		"can_pick_dir": lo.pickDir != nil,
 		"notify":       lo.notifyDesktop(r, nil),
 	})
@@ -217,7 +219,63 @@ func (lo *localOpenHandler) handleNotify(w http.ResponseWriter, r *http.Request)
 
 type localOpenRequest struct {
 	Path   string `json:"path"`
-	Action string `json:"action"`
+	Action string `json:"action,omitempty"`
+	Reveal bool   `json:"reveal,omitempty"`
+}
+
+func resolveLocalOpenAction(req localOpenRequest) (string, error) {
+	action := strings.TrimSpace(req.Action)
+	if req.Reveal {
+		if action != "" && action != "reveal" {
+			return "", errors.New("不支持的操作")
+		}
+		return "reveal", nil
+	}
+	if action != "open" && action != "reveal" {
+		return "", errors.New("不支持的操作")
+	}
+	return action, nil
+}
+
+type localRevealSpec struct {
+	Name    string
+	Args    []string
+	CmdLine string // Windows only: exact command line explorer.exe /select,"<abs_path>"
+}
+
+func buildLocalRevealSpec(goos, absPath string) (localRevealSpec, error) {
+	p := strings.TrimSpace(absPath)
+	if p == "" || strings.ContainsAny(p, "\x00\r\n") {
+		return localRevealSpec{}, errors.New("路径包含非法字符")
+	}
+	switch goos {
+	case "windows":
+		cleaned := winClean(p)
+		if !isWindowsDrivePath(cleaned) || strings.Contains(cleaned, `"`) {
+			return localRevealSpec{}, errors.New("仅支持有效的 Windows 绝对路径")
+		}
+		return localRevealSpec{
+			Name:    "explorer.exe",
+			CmdLine: `explorer.exe /select,"` + cleaned + `"`,
+		}, nil
+	case "darwin":
+		if !strings.HasPrefix(p, "/") {
+			return localRevealSpec{}, errors.New("仅支持绝对路径")
+		}
+		return localRevealSpec{
+			Name: "open",
+			Args: []string{"-R", path.Clean(p)},
+		}, nil
+	default:
+		slash := strings.ReplaceAll(p, `\`, "/")
+		if !strings.HasPrefix(slash, "/") {
+			return localRevealSpec{}, errors.New("仅支持绝对路径")
+		}
+		return localRevealSpec{
+			Name: "xdg-open",
+			Args: []string{path.Dir(path.Clean(slash))},
+		}, nil
+	}
 }
 
 // All local UI actions must pass the same checks before parsing paths or
@@ -269,8 +327,9 @@ func (lo *localOpenHandler) handleOpen(w http.ResponseWriter, r *http.Request) {
 	if !lo.authorizeLocalPost(w, r) || !readLocalBody(w, r, &req, false) {
 		return
 	}
-	if req.Action != "open" && req.Action != "reveal" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不支持的操作"})
+	action, err := resolveLocalOpenAction(req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 
@@ -296,11 +355,11 @@ func (lo *localOpenHandler) handleOpen(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "无权限访问该文件或目录"})
 		return
 	}
-	if req.Action == "open" && !info.IsDir() && isBlockedLocalOpenExt(cleaned) {
+	if action == "open" && !info.IsDir() && isBlockedLocalOpenExt(cleaned) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "可执行文件不支持直接打开，请使用「在文件夹中显示」"})
 		return
 	}
-	if err := localFileOpener(cleaned, req.Action); err != nil {
+	if err := localFileOpener(cleaned, action); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}

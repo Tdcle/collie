@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os/exec"
 	"runtime"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -59,6 +60,16 @@ func openLocalPath(path string) error {
 	return nil
 }
 
+func windowsRevealCmd(absPath string) (*exec.Cmd, error) {
+	spec, err := buildLocalRevealSpec("windows", absPath)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(spec.Name)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: spec.CmdLine}
+	return cmd, nil
+}
+
 func revealLocalPath(path string) error {
 	ch := make(chan error, 1)
 	go func() {
@@ -71,7 +82,15 @@ func revealLocalPath(path string) error {
 		if err == nil {
 			return nil
 		}
-		return exec.Command("explorer.exe", "/select,"+path).Start()
+		cmd, cmdErr := windowsRevealCmd(path)
+		if cmdErr != nil {
+			return cmdErr
+		}
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		go func() { _ = cmd.Wait() }()
+		return nil
 	case <-time.After(revealCOMTimeout):
 		return errors.New("打开资源管理器超时")
 	}
