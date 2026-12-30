@@ -1182,6 +1182,7 @@
 
   // ───────────────────────────── devices
   let devTimer;
+  let devReqSeq = 0;
   let devAddr = store.get("pairAddr", "");
   let pairing = { browser: null, machine: null }; // {code, expires}
 
@@ -1278,13 +1279,24 @@
     ? `<div class="update-cmd"><p class="pair-hint">发现新版本 <b>${esc(latest)}</b> <button class="btn small primary" data-update="${esc(id)}" data-name="${esc(name)}">一键升级到 ${esc(latest)}</button></p><p class="pair-hint muted">若在线升级未响应，可在该电脑终端执行${note ? "（" + esc(note) + "）" : ""}：</p><div class="code"><span>${esc(cmd)}</span><button class="icon-btn" data-copy="${esc(cmd)}" title="复制"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg></button></div></div>` : "";
 
   async function loadDevices() {
+    const seq = ++devReqSeq;
+    const body = $("#devices-body");
+    const fresh = (k) => pairing[k] && pairing[k].expires - Date.now() > 15000;
     let r;
-    try { r = await api("/api/devices"); } catch (err) { $("#devices-body").innerHTML = `<p class="panel-intro">${esc(err.message)}</p>`; return; }
-    if (view !== "devices") return;
+    try {
+      [r] = await Promise.all([
+        api("/api/devices"),
+        !fresh("browser") ? newCode("browser").catch(() => {}) : Promise.resolve(),
+      ]);
+    } catch (err) {
+      if (seq === devReqSeq && view === "devices" && body && !body._devSig) {
+        body.innerHTML = `<p class="panel-intro">${esc(err.message)}</p>`;
+      }
+      return;
+    }
+    if (seq !== devReqSeq || view !== "devices" || !body) return;
     const addrs = r.addresses || [];
     if (!addrs.includes(devAddr)) devAddr = addrs[0] || location.origin;
-    const fresh = (k) => pairing[k] && pairing[k].expires - Date.now() > 15000;
-    if (!fresh("browser")) await newCode("browser").catch(() => {});
     const pb = pairing.browser;
     const phoneURL = pb ? `${devAddr}/?pair=${pb.code}` : "";
     const pm = fresh("machine") ? pairing.machine : null;
@@ -1297,15 +1309,32 @@
     const addrSel = addrs.length > 1 ? `<label class="addr-pick">使用这个接入地址<select id="dev-addr">${addrs.map((a) => `<option ${a === devAddr ? "selected" : ""}>${esc(a)}</option>`).join("")}</select></label>` : "";
     const keepOpen = document.activeElement?.id === "dev-addr" || document.activeElement?.closest?.("#add-hub");
     if (keepOpen) return;
-    const typed = [...document.querySelectorAll("#add-hub input")].map((i) => i.value);
     const hasLocalAgents = Array.isArray(r.hub.agents) && r.hub.agents.length > 0;
     const hubRelay = !hasLocalAgents;
     const brainId = sup.router ? (sup.router.machine || "") : null;
+    const devSig = JSON.stringify([
+      r,
+      devAddr,
+      pairOS,
+      brainId,
+      pb?.code || "",
+      pm?.code || "",
+      hubs.map((h) => [h.key, h.name, h.url, Boolean(remote.get(h.key)?.online)]),
+    ]);
+    if (body._devSig === devSig) {
+      const bLeft = $("#pair-browser-left", body);
+      if (bLeft) bLeft.textContent = pb ? left(pb) + " 内有效" : "";
+      const mLeft = $("#pair-machine-left", body);
+      if (mLeft) mLeft.textContent = pm ? left(pm) : "";
+      return;
+    }
+    const typed = [...document.querySelectorAll("#add-hub input")].map((i) => i.value);
     const activeCmd = pairOS === "win" ? installWinCmd : pairOS === "cli" ? nodeCmd : installCmd;
     const onlineNodes = machines.filter((d) => d.online).length + 1;
     const totalNodes = machines.length + 1;
 
-    $("#devices-body").innerHTML = `
+    body._devSig = devSig;
+    body.innerHTML = `
       <div class="panel-banner">
         <span class="pb-ico">${OS_GLYPHS.relay}</span>
         <div class="pb-body">
@@ -1317,7 +1346,7 @@
 
       <div class="pair-grid">
         <div class="card pair-card">
-          <div class="card-h"><span class="card-h-main"><svg viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2.5"/><path d="M11 18h2"/></svg><span>连接手机或平板</span></span><span class="card-h-sub">${pb ? left(pb) + " 内有效" : ""}</span></div>
+          <div class="card-h"><span class="card-h-main"><svg viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2.5"/><path d="M11 18h2"/></svg><span>连接手机或平板</span></span><span class="card-h-sub" id="pair-browser-left">${pb ? left(pb) + " 内有效" : ""}</span></div>
           <div class="qr-wrap">${pb ? `<img class="qr" alt="配对二维码" src="/api/qr?text=${encodeURIComponent(phoneURL)}">` : ""}</div>
           <p class="pair-hint">手机相机扫码即可直接登录控制台，随后可「添加到主屏幕」作为原生应用使用。</p>
           <div class="code"><span>${esc(phoneURL)}</span><button class="icon-btn" data-copy="${esc(phoneURL)}" title="复制链接"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg></button></div>
@@ -1333,7 +1362,7 @@
                  <button type="button" data-os="cli" class="${pairOS === "cli" ? "on" : ""}">已装 Collie</button>
                </div>
                <div class="code big"><span>${esc(activeCmd)}</span><button class="icon-btn" data-copy="${esc(activeCmd)}" title="复制命令"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg></button></div>
-               <p class="pair-hint">一次性配对码在 <b>${left(pm)}</b> 内有效，绑定后断线或重启均自动免密重连。</p>`
+               <p class="pair-hint">一次性配对码在 <b id="pair-machine-left">${left(pm)}</b> 内有效，绑定后断线或重启均自动免密重连。</p>`
              : `<div class="pair-perks">
                   <div><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg><span>支持 macOS、Windows 与 Linux 全平台原生接入</span></div>
                   <div><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg><span>节点主动外连 Hub，无需开放入站端口或配置 SSH</span></div>

@@ -1770,8 +1770,8 @@
     hydrateNotebookFromCache?.();
     connect();
     restoreSuperDraft();
-    const chat = refreshSnapshot("super");
-    const machines = refreshSnapshot("state");
+    const chat = waitSnapshotOrFallback("super");
+    const machines = waitSnapshotOrFallback("state");
     const peers = loadHubs();
     // Conversation rendering can start immediately. Restored pane IDs and
     // remote links need their machine and hub routing tables first.

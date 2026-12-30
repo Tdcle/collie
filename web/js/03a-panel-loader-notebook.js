@@ -28,6 +28,8 @@
       return isTimerModalOpen() || document.activeElement?.closest?.("#timer-form")
         || form?.text?.value?.trim() || (pickOpen && form?.contains(pickOpen));
     }
+    if (which === "hooks") return typeof isHooksDirty === "function" && isHooksDirty();
+    if (which === "settings" && settingsTab === "collie") return isSettingsEditing();
     return false;
   }
   let memTab = store.get("memTab", "active");       // "active" | "notes" | "skills" | "archive"
@@ -213,7 +215,71 @@
       if (request?.current() && tab === memTab && memLastData === r) renderMemoryDOM(r, memTab);
     });
   }
+  function ingestInlinedMemoryFiles(r) {
+    if (!r || typeof r !== "object") return false;
+    let changed = false;
+    const storeInline = (p, row, textVal) => {
+      if (!p || typeof textVal !== "string") return;
+      const prev = memFileCache.get(p);
+      const nextFile = { ...(row && typeof row === "object" ? row : {}), path: p, text: textVal };
+      const nextEtag = (row && typeof row === "object" && row.etag) ? row.etag : (prev?.etag || "");
+      memFileCache.set(p, { etag: nextEtag, file: nextFile });
+      memFileErrors.delete(p);
+      changed = true;
+    };
+    const inlineAll = r.inline === "active" || r.inlined === true || Array.isArray(r.inlined_paths);
+    const ingestList = (rows, kind) => {
+      if (!Array.isArray(rows)) return;
+      for (const row of rows) {
+        if (!row || typeof row !== "object") continue;
+        const p = canonicalMemPath(row, kind);
+        if (!p || typeof row.text !== "string") continue;
+        const hasInline = row.text.length > 0 || row.inlined === true || (row.size === 0 && inlineAll);
+        if (hasInline) storeInline(p, row, row.text);
+      }
+    };
+    ingestList(r.files, "file");
+    ingestList(r.skills, "skill");
+    ingestList(r.dreams, "dream");
+    const sideMap = (r.inline_files && typeof r.inline_files === "object" && !Array.isArray(r.inline_files))
+      ? r.inline_files
+      : (r.inlined && typeof r.inlined === "object" && !Array.isArray(r.inlined) ? r.inlined : null);
+    if (sideMap) {
+      for (const [k, val] of Object.entries(sideMap)) {
+        if (typeof val === "string") storeInline(k, { path: k, size: val.length }, val);
+        else if (val && typeof val === "object" && typeof val.text === "string") storeInline(val.path || k, val, val.text);
+      }
+    }
+    if (changed) memCacheVersion++;
+    return changed;
+  }
   let settingsTab = store.get("settingsTab", "collie"); // "collie" | "local"
+  let larkLastData = null;
+  let larkRefreshing = false;
+  function larkWhoText(l) {
+    if (!l) return "正在检测 Hub 上的 lark-cli 状态…";
+    return l.ready ? `发给 ${l.who || "lark-cli 登录的人"}（以机器人身份）` : `${l.problem}，所以不会发`;
+  }
+  function renderLarkStatus(l = larkLastData) {
+    const el = $("#lark-who");
+    if (el && l) el.textContent = larkWhoText(l);
+    const btn = $("#lark-refresh-btn");
+    if (btn) {
+      btn.disabled = Boolean(larkRefreshing);
+      btn.textContent = larkRefreshing ? "刷新中…" : "刷新";
+    }
+  }
+  const hooksSig = (r) => JSON.stringify([r?.hook_key || "", r?.policies || []]);
+  const settingsSig = (r) => JSON.stringify([r?.router_dir || "", r?.settings || null]);
+  function isSettingsEditing() {
+    if ((typeof roleEditor !== "undefined" && roleEditor) || (typeof roleDeletingIdx !== "undefined" && roleDeletingIdx >= 0)) return true;
+    if (typeof ghPatBusy !== "undefined" && ghPatBusy) return true;
+    if (typeof autoUpdateBusy !== "undefined" && autoUpdateBusy) return true;
+    if (String($("#gh-pat-input")?.value || "").trim()) return true;
+    const sf = $("#settings-form");
+    if (sf && typeof sf._cleanSnap === "string" && typeof settingsFormSnapshot === "function" && settingsFormSnapshot(sf) !== sf._cleanSnap) return true;
+    return false;
+  }
   let timersData = [];
   let timerModalId = "";
   let timerModalState = null; // { id, sched, text, enabled, saving, error }
@@ -294,9 +360,101 @@
     const t = e.target.closest("button")?.dataset.tab;
     const meta = PANEL_META[view];
     if (!t || !meta?.tabs || meta.cur() === t) return;
-    meta.set(t);
-    openPanel(view);
+    switchPanelTab(view, t);
   });
+
+  const panelCache = new Map();
+  function hasPanelCache(which = view) {
+    if (which === "eval") return panelCache.has("eval:" + evalWindow);
+    if (which === "memory") return panelCache.has("memory");
+    if (which === "timers") return panelCache.has("timers");
+    if (which === "hooks") return panelCache.has("hooks");
+    if (which === "settings") return settingsTab === "local" || panelCache.has("settings");
+    if (which === "project") {
+      if (!projectViewId) return false;
+      if (panelCache.has("project:" + projectViewId)) return true;
+      if (typeof projRepoCache !== "undefined") {
+        const st = projRepoCache.get(projectViewId);
+        return Boolean(st && (st.git || st._loadedOnce));
+      }
+    }
+    return false;
+  }
+  function renderSettingsCollie(r, req = null) {
+    const body = $("#panel-body");
+    if (!body || !r) return;
+    body._settingsSig = settingsSig(r);
+    body.innerHTML = settingsHTML(r);
+    enhanceSelects(body);
+    if (typeof ghPatState !== "undefined" && ghPatState) renderGithubPatCard?.();
+    if (typeof autoUpdateState !== "undefined" && autoUpdateState) renderAutoUpdateCard?.();
+    if (larkLastData) renderLarkStatus(larkLastData);
+    if (pendingSettingsFocus === "github") {
+      pendingSettingsFocus = "";
+      setTimeout(() => { if (!req || req.current()) focusGithubPatCard?.(); }, 30);
+    } else if (pendingSettingsFocus === "update") {
+      pendingSettingsFocus = "";
+      setTimeout(() => { if (!req || req.current()) focusAutoUpdateCard?.(); }, 30);
+    }
+  }
+  function switchPanelTab(which, nextTab) {
+    const meta = PANEL_META[which];
+    if (!meta?.tabs) return;
+    if (meta.cur() !== nextTab) meta.set(nextTab);
+    const body = $("#panel-body");
+    const memData = which === "memory" ? (panelCache.get("memory") || memLastData) : memLastData;
+    renderPanelTabs(which, memData);
+    if (!body || view !== which) return;
+    if (which === "memory") {
+      const cached = panelCache.get("memory") || memLastData;
+      if (cached) {
+        const req = beginPanelRead("memory");
+        req.loading = false;
+        body._memSig = "";
+        body._loadedPanel = JSON.stringify(["memory", req.window, req.tab, req.route]);
+        renderMemoryDOM(cached, memTab);
+        hydrateMemoryTab(cached, memTab, { revalidate: false });
+        return;
+      }
+      loadPanel("memory");
+      return;
+    }
+    if (which === "settings") {
+      const req = beginPanelRead("settings");
+      const scope = JSON.stringify(["settings", req.window, req.tab, req.route]);
+      if (settingsTab === "local") {
+        req.loading = false;
+        body._settingsSig = "";
+        body.innerHTML = prefsHTML();
+        body._loadedPanel = scope;
+        if (localHostPromise) {
+          localHostPromise.then(() => {
+            if (req.current() && settingsTab === "local") body.innerHTML = prefsHTML();
+          });
+        }
+        return;
+      }
+      const cached = panelCache.get("settings");
+      if (cached) {
+        req.loading = false;
+        renderSettingsCollie(cached, req);
+        body._loadedPanel = scope;
+        if (typeof ghPatState === "undefined" || !ghPatState) loadGithubPatStatus?.(req);
+        if (typeof autoUpdateState === "undefined" || !autoUpdateState) loadAutoUpdateStatus?.(req);
+        if (!larkLastData) {
+          api("/api/super/lark", { signal: req.controller.signal }).then((l) => {
+            if (!req.current()) return;
+            larkLastData = l;
+            renderLarkStatus(l);
+          }).catch(() => {});
+        }
+        return;
+      }
+      loadPanel("settings");
+      return;
+    }
+    openPanel(which);
+  }
 
   function openPanel(which = view) {
     const meta = PANEL_META[which];
@@ -312,14 +470,15 @@
     const panelEl = $("#v-panel");
     if (panelEl) panelEl.dataset.panelView = which;
     const body = $("#panel-body");
-    body.innerHTML = readStateHTML("loading");
     body._loadedPanel = "";
     body._memSig = "";
     body._evalSig = "";
     body._timerSig = "";
+    body._hooksSig = "";
+    body._settingsSig = "";
     $("#panel-name").textContent = meta.name;
     $("#panel-sub").textContent = meta.sub;
-    renderPanelTabs(which);
+    renderPanelTabs(which, which === "memory" ? (panelCache.get("memory") || memLastData) : memLastData);
     clearInterval(autoTimer);
     loadPanel(which);
     const interval = { eval: 15000, memory: 5000, timers: 8000 }[which];
@@ -328,7 +487,6 @@
     }, interval);
   }
 
-  const evalPanelCache = new Map();
   $("#panel-body")?.addEventListener("click", ev => {
     if (ev.target.closest("[data-panel-retry]")) loadPanel();
   });
@@ -337,14 +495,52 @@
     if (!body || view !== which) return;
     const req = beginPanelRead(which);
     const scope = JSON.stringify([which, req.window, req.tab, req.route]);
-    if (which === "eval" && evalPanelCache.has(req.window)) {
-      const cached = evalPanelCache.get(req.window);
-      evalLastData = cached;
-      if (body._loadedPanel !== scope) body._evalSig = "";
-      renderEvalDOM(cached, req.window);
-      body._loadedPanel = scope;
-    } else if (body._loadedPanel !== scope) {
-      body.innerHTML = readStateHTML("loading");
+    let paintedFromCache = body._loadedPanel === scope;
+    if (!paintedFromCache) {
+      if (which === "eval" && panelCache.has("eval:" + req.window)) {
+        const cached = panelCache.get("eval:" + req.window);
+        evalLastData = cached;
+        body._evalSig = "";
+        renderEvalDOM(cached, req.window);
+        paintedFromCache = true;
+      } else if (which === "memory" && panelCache.has("memory")) {
+        const cached = panelCache.get("memory");
+        memLastData = cached;
+        renderPanelTabs("memory", cached);
+        renderMemoryDOM(cached, memTab);
+        hydrateMemoryTab(cached, memTab, { revalidate: false });
+        paintedFromCache = true;
+      } else if (which === "timers" && panelCache.has("timers")) {
+        const cached = panelCache.get("timers");
+        const ts = cached.timers || [];
+        timersData = ts;
+        if (!isTimerModalOpen()) {
+          body._timerSig = timersSig(ts);
+          body.innerHTML = timersHTML(ts);
+          enhanceSelects(body);
+          paintedFromCache = true;
+        }
+      } else if (which === "hooks" && panelCache.has("hooks")) {
+        const cached = panelCache.get("hooks");
+        body._hooksSig = hooksSig(cached);
+        body.innerHTML = hooksHTML(cached);
+        enhanceSelects(body);
+        const pol = $("#policies");
+        if (pol && typeof hooksPoliciesSnapshot === "function") pol._cleanSnap = hooksPoliciesSnapshot(pol);
+        paintedFromCache = true;
+      } else if (which === "settings" && settingsTab === "local") {
+        body._settingsSig = "";
+        body.innerHTML = prefsHTML();
+        paintedFromCache = true;
+      } else if (which === "settings" && settingsTab === "collie" && panelCache.has("settings")) {
+        renderSettingsCollie(panelCache.get("settings"), req);
+        paintedFromCache = true;
+      } else if (which === "project" && hasPanelCache("project")) {
+        renderProjectRepoDOM(projectViewId);
+        paintedFromCache = true;
+      }
+      if (paintedFromCache) body._loadedPanel = scope;
+      else body.innerHTML = readStateHTML("loading");
     }
     const read = (path) => api(path, { signal: req.controller.signal });
     const canRender = () => req.current() && !panelEditing(which);
@@ -353,19 +549,22 @@
         const reqWin = req.window;
         const r = await read(`/api/super/eval?window=${encodeURIComponent(reqWin)}`);
         if (!canRender()) return;
-        evalPanelCache.set(reqWin, r);
+        panelCache.set("eval:" + reqWin, r);
         evalLastData = r;
         renderEvalDOM(r, reqWin);
       } else if (which === "memory") {
-        const r = await read("/api/super/memory?meta=1");
+        const r = await read("/api/super/memory?meta=1&inline=active");
         if (!canRender()) return;
+        panelCache.set("memory", r);
         memLastData = r;
+        ingestInlinedMemoryFiles(r);
         renderPanelTabs("memory", r);
         renderMemoryDOM(r, memTab);
         hydrateMemoryTab(r, memTab, { revalidate: false });
       } else if (which === "timers") {
         const r = await read("/api/super/timers");
         if (!canRender()) return;
+        panelCache.set("timers", r);
         const ts = r.timers || [];
         timersData = ts;
         sup.timers = ts.filter((t) => t.enabled).length;
@@ -379,11 +578,18 @@
         }
       } else if (which === "hooks") {
         const r = await read("/api/super/settings");
-        if (!canRender()) return;
-        body.innerHTML = hooksHTML(r);
-        enhanceSelects(body);
-        const pol = $("#policies");
-        if (pol && typeof hooksPoliciesSnapshot === "function") pol._cleanSnap = hooksPoliciesSnapshot(pol);
+        if (!req.current()) return;
+        panelCache.set("hooks", r);
+        panelCache.set("settings", r);
+        if (isHooksDirty()) return;
+        const sig = hooksSig(r);
+        if (body._loadedPanel !== scope || sig !== body._hooksSig) {
+          body._hooksSig = sig;
+          body.innerHTML = hooksHTML(r);
+          enhanceSelects(body);
+          const pol = $("#policies");
+          if (pol && typeof hooksPoliciesSnapshot === "function") pol._cleanSnap = hooksPoliciesSnapshot(pol);
+        }
       } else if (which === "project") {
         await loadProjectRepoPanel(projectViewId, req);
         if (!canRender()) return;
@@ -393,24 +599,28 @@
           if (!canRender()) return;
           body.innerHTML = prefsHTML();
         } else {
-          const r = await read("/api/super/settings");
-          if (!canRender()) return;
-          body.innerHTML = settingsHTML(r);
-          enhanceSelects(body);
+          const settingsP = read("/api/super/settings");
           loadGithubPatStatus(req);
           loadAutoUpdateStatus(req);
-          if (pendingSettingsFocus === "github") {
+          read("/api/super/lark").then((l) => {
+            if (!req.current()) return;
+            larkLastData = l;
+            renderLarkStatus(l);
+          }).catch(() => {});
+          const r = await settingsP;
+          if (!req.current()) return;
+          panelCache.set("settings", r);
+          panelCache.set("hooks", r);
+          const sig = settingsSig(r);
+          if (!panelEditing("settings") && (body._loadedPanel !== scope || sig !== body._settingsSig)) {
+            renderSettingsCollie(r, req);
+          } else if (pendingSettingsFocus === "github") {
             pendingSettingsFocus = "";
             setTimeout(() => { if (req.current()) focusGithubPatCard?.(); }, 30);
           } else if (pendingSettingsFocus === "update") {
             pendingSettingsFocus = "";
             setTimeout(() => { if (req.current()) focusAutoUpdateCard?.(); }, 30);
           }
-          read("/api/super/lark?fresh").then((l) => {
-            if (!req.current()) return;
-            const el = $("#lark-who");
-            if (el) el.textContent = l.ready ? `发给 ${l.who || "lark-cli 登录的人"}（以机器人身份）` : `${l.problem}，所以不会发`;
-          }).catch(() => {});
         }
       }
       if (canRender()) {
@@ -419,7 +629,7 @@
       }
     } catch (err) {
       if (!canRender()) return;
-      body._memSig = body._evalSig = body._timerSig = "";
+      body._memSig = body._evalSig = body._timerSig = body._hooksSig = body._settingsSig = "";
       if (body._loadedPanel === scope) {
         if (!body.querySelector?.("[data-panel-retry]")) body.insertAdjacentHTML("afterbegin", readStateHTML("stale", "刷新失败，显示上次内容", "panel-retry"));
       } else body.innerHTML = readStateHTML("error", err.message, "panel-retry");

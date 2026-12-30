@@ -789,8 +789,9 @@
         <div class="set-kv-group">
           <div class="set-subhead"><span class="set-sub-title">外部消息通知</span></div>
           <div class="set-kv-row is-switch">
-            <div class="set-kv-k"><span>Hub lark-cli 飞书私聊</span><small id="lark-who" class="muted">正在检测 Hub 上的 lark-cli 状态…</small></div>
+            <div class="set-kv-k"><span>Hub lark-cli 飞书私聊</span><small id="lark-who" class="muted">${esc(larkWhoText(larkLastData))}</small></div>
             <div class="set-kv-v is-auto">
+              <button type="button" class="btn small ghost" id="lark-refresh-btn" data-act="lark-refresh" title="重新检测 Hub 上的 lark-cli 登录状态" ${larkRefreshing ? "disabled" : ""}>${larkRefreshing ? "刷新中…" : "刷新"}</button>
               <label class="set-switch-wrap" aria-label="启用 Hub lark-cli 飞书私聊"><input type="checkbox" name="notify_lark" ${s.notify_lark ? "checked" : ""}><span class="switch-track"></span></label>
             </div>
           </div>
@@ -951,6 +952,8 @@
           const res = await api("/api/super/settings", { body: { settings: { roles: nextRoles } } });
           roleProfiles = Array.isArray(res?.settings?.roles) ? res.settings.roles.map(normalizeRoleClient) : nextRoles.map(normalizeRoleClient);
           sup.roles = roleProfiles.map((r) => ({ ...r }));
+          const cachedSet = panelCache?.get?.("settings");
+          if (cachedSet?.settings) cachedSet.settings = { ...cachedSet.settings, roles: roleProfiles.map((r) => ({ ...r })) };
           if (typeof syncSuperRoleHighlight === "function") syncSuperRoleHighlight();
           roleEditor = null;
           renderRoleProfilesSection();
@@ -993,6 +996,12 @@
         const relaunch = s.router_machine !== (cur.router_machine || "") || s.router_kind !== cur.router_kind || s.router_model !== (cur.router_model || "") || s.router_effort !== (cur.router_effort || "") || s.router_args.join(" ") !== (cur.router_args || []).join(" ");
         const shouldRestart = relaunch && !!(sup.router?.alive || sup.router?.status === "failed");
         const res = await api("/api/super/settings", { body: { settings: s, restart: shouldRestart } });
+        const cachedSet = panelCache?.get?.("settings");
+        if (cachedSet) {
+          const nextCached = { ...cachedSet, settings: res?.settings || s };
+          panelCache.set("settings", nextCached);
+          panelCache.set("hooks", nextCached);
+        }
         if (res?.settings?.workflow && WORKFLOW_STEPS.some((st) => f["wf_" + st.key])) {
           const savedWf = normalizeWorkflowClient(res.settings.workflow);
           for (const st of WORKFLOW_STEPS) {
@@ -1464,6 +1473,8 @@
         const res = await api("/api/super/settings", { body: { settings: { roles: nextRoles } } });
         roleProfiles = Array.isArray(res?.settings?.roles) ? res.settings.roles.map(normalizeRoleClient) : nextRoles.map(normalizeRoleClient);
         sup.roles = roleProfiles.map((r) => ({ ...r }));
+        const cachedSet = panelCache?.get?.("settings");
+        if (cachedSet?.settings) cachedSet.settings = { ...cachedSet.settings, roles: roleProfiles.map((r) => ({ ...r })) };
         if (typeof syncSuperRoleHighlight === "function") syncSuperRoleHighlight();
         if (roleEditor && roleEditor.mode === "edit") {
           if (roleEditor.index === idx) roleEditor = null;
@@ -1595,6 +1606,21 @@
       } catch (err) { toast(err.message, "attn"); }
       return;
     }
+    if (t.dataset.act === "lark-refresh") {
+      if (larkRefreshing) return;
+      larkRefreshing = true;
+      renderLarkStatus();
+      try {
+        const l = await api("/api/super/lark?fresh");
+        larkLastData = l;
+      } catch (err) {
+        toast(err.message || "检测 lark-cli 失败", "attn");
+      } finally {
+        larkRefreshing = false;
+        renderLarkStatus();
+      }
+      return;
+    }
     if (t.dataset.act === "test-notify") {
       const f = $("#settings-form");
       const msgEl = $("#notify-test-msg");
@@ -1672,6 +1698,12 @@
       })).filter((p) => p.source);
       try {
         await api("/api/super/settings", { body: { policies } });
+        const cachedHooks = panelCache?.get?.("hooks");
+        if (cachedHooks) {
+          const nextCached = { ...cachedHooks, policies };
+          panelCache.set("hooks", nextCached);
+          panelCache.set("settings", nextCached);
+        }
         const pol = $("#policies");
         if (pol && typeof hooksPoliciesSnapshot === "function") pol._cleanSnap = hooksPoliciesSnapshot(pol);
         toast("过滤规则已保存");

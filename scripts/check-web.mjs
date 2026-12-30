@@ -951,6 +951,8 @@ async function runSSERecoveryTests() {
     : originalFetch(u, opts);
   nowMs += 5000;
   fireWin("online");
+  await Promise.resolve();
+  await Promise.resolve();
   esList.at(-1).emit("super", JSON.stringify({ ...superSnapshot, entries: [
     ...superSnapshot.entries, { id: "e4", role: "collie", text: "新帧不回退", at: isoAt() },
   ] }));
@@ -2822,8 +2824,9 @@ async function runP2FrontendTests() {
           }),
         };
       }
-      if (u === "/api/super/memory?meta=1") {
+      if (u.startsWith("/api/super/memory?meta=1")) {
         memMetaCalls++;
+        assert(u.includes("inline=active"), `Expected #/memory to request inline=active, got ${u}`);
         return {
           ok: true, status: 200, headers: { get: () => "" },
           json: async () => ({
@@ -2931,8 +2934,8 @@ async function runP2FrontendTests() {
   for (const fn of (winListeners.get("hashchange") || [])) fn();
   await new Promise((r) => setTimeout(r, 40));
 
-  // 8e. Memory panel: ?meta=1 + on-demand ?file= + ETag/304 cache + save invalidation
-  assert.equal(memMetaCalls, 1, "Opening #/memory must request /api/super/memory?meta=1");
+  // 8e. Memory panel: ?meta=1&inline=active + on-demand ?file= + ETag/304 cache + save invalidation
+  assert.equal(memMetaCalls, 1, "Opening #/memory must request /api/super/memory?meta=1&inline=active");
   assert(memFileCalls.some((c) => c.path === "memory/instructions.md" && c.inm === ""), "Initial active tab must fetch memory/instructions.md without If-None-Match");
   assert(getEl("#panel-body").innerHTML.includes("第一版内容"), "On-demand fetched memory text must render in panel");
 
@@ -11806,7 +11809,7 @@ async function runTimelineAgentLeadingIconTests() {
   vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
   vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
   vm.runInContext(withFixture(appJS, "renderSuper, superAskHTML"), ctx, { filename: "web/app.js" });
-  await new Promise((r) => setTimeout(r, 60));
+  await new Promise((r) => setTimeout(r, 360));
 
   const html = superThread.innerHTML;
   const assertEvStartsWith = (snippet, wantKind, wantSvg, label) => {
@@ -11912,6 +11915,622 @@ async function runTimelineAgentLeadingIconTests() {
     "Mobile 4-col .event > .ev-row grid contract must remain intact");
 }
 
+async function runFrontendPerfAndCacheTests() {
+  function createPerfHarness({ initHash = "#/collie", initialSessionStorage = {}, quotaFailOnceAt = 0, fetchImpl = null, useFakeTimers = true } = {}) {
+    const els = new Map();
+    const elListeners = new Map();
+    const docListeners = new Map();
+    const winListeners = new Map();
+    const ls = new Map();
+    const ss = new Map(Object.entries(initialSessionStorage));
+    const timers = new Map();
+    const intervals = [];
+    const esList = [];
+    let nextTimerId = 1;
+    let now = 1_800_000_000_000;
+    let setItemCalls = 0;
+
+    class FakeDate extends Date {
+      constructor(...args) { super(...(args.length ? args : [now])); }
+      static now() { return now; }
+    }
+
+    const makeEl = (id = "") => {
+      const classes = new Set();
+      const attrs = new Map();
+      let html = "";
+      let htmlWrites = 0;
+      const el = {
+        id, hidden: true, value: "", textContent: "", title: "", href: "", open: false, disabled: false,
+        dataset: {}, style: { setProperty() {} }, className: "",
+        get innerHTML() { return html; },
+        set innerHTML(v) { html = String(v ?? ""); htmlWrites++; },
+        get _htmlWrites() { return htmlWrites; },
+        resetHtmlWrites() { htmlWrites = 0; },
+        classList: {
+          add(...xs) { xs.forEach((x) => classes.add(x)); el.className = [...classes].join(" "); },
+          remove(...xs) { xs.forEach((x) => classes.delete(x)); el.className = [...classes].join(" "); },
+          toggle(x, f) { const on = f === undefined ? !classes.has(x) : Boolean(f); if (on) classes.add(x); else classes.delete(x); el.className = [...classes].join(" "); return on; },
+          contains(x) { return classes.has(x); },
+        },
+        children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 800, clientHeight: 600,
+        offsetWidth: 260, offsetHeight: 40, selectedOptions: [],
+        addEventListener(ev, fn) {
+          const k = `${id}:${ev}`;
+          (elListeners.get(k) || elListeners.set(k, []).get(k)).push(fn);
+        },
+        removeEventListener() {}, append() {}, prepend() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        getAttribute(k) { return attrs.get(k) ?? null; },
+        removeAttribute(k) { attrs.delete(k); },
+        focus() { ctx.document.activeElement = el; },
+        blur() { if (ctx.document.activeElement === el) ctx.document.activeElement = null; },
+        select() {}, click() {}, scrollTo() {}, scrollIntoView() {},
+        setSelectionRange(s, e) { el.selectionStart = s; el.selectionEnd = e; },
+        getBoundingClientRect: () => ({ left: 0, top: 0, right: 900, bottom: 40, width: 80, height: 32 }),
+        querySelector: (s) => getEl(s),
+        querySelectorAll: () => [],
+        closest: () => null,
+        contains: () => false,
+        showModal() { el.open = true; },
+        close() { el.open = false; },
+      };
+      el.parentElement = el;
+      el.parentNode = el;
+      return el;
+    };
+    const getEl = (s) => {
+      if (!els.has(s)) els.set(s, makeEl(s));
+      return els.get(s);
+    };
+    for (const id of [
+      "#app", "#login", "#v-collie", "#v-panel", "#v-devices", "#v-ext", "#detail", "#v-file",
+      "#panel-body", "#panel-tabs", "#panel-tabs-bar", "#panel-name", "#panel-sub", "#devices-body",
+      "#gh-items-body", "#gh-branch-card", "#gh-search", "#lark-who", "#lark-refresh-btn",
+      "#pair-browser-left", "#pair-machine-left", "#github-pat-sec", "#composer-proj-dlg",
+      "#cp-dlg-body", "#cp-search-input", "#cp-search-bar", "#cp-tabs", "#fv-body", "#fv-path", "#fv-name",
+      "#fv-lang", "#fv-copy-wrap", "#fv-copy", "#fv-dl", "#fv-wide", "#rv-body", "#rv-path", "#rv-name",
+      "#img-lightbox", "#ilb-img", "#ilb-note", "#ilb-dl", "#ilb-open", "#ilb-name", "#ilb-info",
+      ".side-scroll", "#conn", "#session-list", "#project-list", "#archived-list",
+    ]) {
+      getEl(id);
+    }
+
+    const flushMicro = async (n = 8) => { for (let i = 0; i < n; i++) await Promise.resolve(); };
+    const advance = async (ms) => {
+      const end = now + ms;
+      for (;;) {
+        await flushMicro(4);
+        const due = [...timers.values()].filter((t) => t.due <= end).sort((a, b) => a.due - b.due || a.id - b.id)[0];
+        if (!due) break;
+        now = due.due;
+        timers.delete(due.id);
+        due.fn();
+      }
+      now = end;
+      await flushMicro(6);
+    };
+
+    class MockES {
+      static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
+      constructor(url) {
+        this.url = url; this.readyState = 1; this.closed = false; this._l = new Map();
+        esList.push(this);
+      }
+      addEventListener(k, fn) { (this._l.get(k) || this._l.set(k, []).get(k)).push(fn); }
+      emit(k, data) { for (const fn of (this._l.get(k) || [])) fn({ data: typeof data === "string" ? data : JSON.stringify(data) }); }
+      close() { this.closed = true; this.readyState = 2; }
+    }
+
+    const loc = {
+      href: `https://127.0.0.1/${initHash}`, origin: "https://127.0.0.1", pathname: "/", search: "",
+      hash: initHash, hostname: "127.0.0.1", protocol: "https:",
+      replace(h) { this.hash = h; }, reload() {},
+    };
+    const jsonRes = (status, data, hdrs = {}) => ({
+      ok: status >= 200 && status < 300,
+      status, statusText: String(status), type: "basic",
+      headers: { get: (k) => { const low = String(k || "").toLowerCase(); for (const [hk, hv] of Object.entries(hdrs)) if (hk.toLowerCase() === low) return hv; return ""; } },
+      json: async () => data,
+    });
+    const ctx = {
+      console, Date: FakeDate,
+      setTimeout: useFakeTimers
+        ? (fn, ms = 0) => { const id = nextTimerId++; timers.set(id, { id, due: now + Math.max(0, Number(ms) || 0), fn }); return id; }
+        : (fn, ms = 0) => globalThis.setTimeout(fn, ms),
+      clearTimeout: useFakeTimers ? (id) => timers.delete(id) : (id) => globalThis.clearTimeout(id),
+      setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
+      clearInterval() {},
+      requestAnimationFrame: (fn) => { fn(); return 1; },
+      cancelAnimationFrame() {},
+      URL: Object.assign(URL, { createObjectURL: () => "blob:mock-perf", revokeObjectURL() {} }),
+      URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController,
+      crypto: globalThis.crypto, CSS: { escape: (s) => s },
+      innerWidth: 1440, innerHeight: 900, isSecureContext: true,
+      navigator: { platform: "Linux", clipboard: { writeText: async () => {} } },
+      localStorage: {
+        getItem: (k) => ls.has(k) ? ls.get(k) : null,
+        setItem: (k, v) => ls.set(k, String(v)),
+        removeItem: (k) => ls.delete(k),
+      },
+      sessionStorage: {
+        getItem: (k) => ss.has(k) ? ss.get(k) : null,
+        setItem: (k, v) => {
+          setItemCalls++;
+          if (quotaFailOnceAt > 0 && setItemCalls === quotaFailOnceAt) {
+            const err = new Error("QuotaExceededError");
+            err.name = "QuotaExceededError";
+            throw err;
+          }
+          ss.set(k, String(v));
+        },
+        removeItem: (k) => ss.delete(k),
+      },
+      location: loc,
+      history: { state: null, replaceState(s, _t, h) { this.state = s; if (h) loc.hash = h; } },
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+      MutationObserver: class { observe() {} },
+      EventSource: MockES,
+      Event: class { constructor(t) { this.type = t; } },
+      CustomEvent: class { constructor(t, o) { this.type = t; this.detail = o?.detail; } },
+      dispatchEvent() {},
+      addEventListener(ev, fn) { (winListeners.get(ev) || winListeners.set(ev, []).get(ev)).push(fn); },
+      document: {
+        hidden: false, title: "Collie", body: getEl("body"), documentElement: getEl("html"), activeElement: null,
+        hasFocus: () => true,
+        getElementById: (id) => getEl("#" + id),
+        querySelector: (s) => getEl(s),
+        querySelectorAll: () => [],
+        createElement: (t) => makeEl(t),
+        addEventListener(ev, fn) { (docListeners.get(ev) || docListeners.set(ev, []).get(ev)).push(fn); },
+        dispatchEvent() {},
+      },
+      fetch: async (u, init = {}) => {
+        if (fetchImpl) {
+          const out = await fetchImpl(String(u), init, jsonRes);
+          if (out) return out;
+        }
+        return jsonRes(200, { ok: true, machines: [], agents: [], shells: [], projects: [], sessions: [], hubs: [], session_meta: {}, router: { alive: true, status: "idle", kind: "codex" }, entries: [], workers: [], pending: [] });
+      },
+    };
+    ctx.window = ctx;
+    ctx.self = ctx;
+    vm.createContext(ctx);
+    vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+    vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+    vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+    vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+    const fields = [
+      "api", "recoverSSE", "openPanel", "loadPanel", "switchPanelTab", "panelCache", "openDevices", "loadDevices",
+      "getProjRepoState", "projRepoCache", "renderProjectRepoDOM", "openComposerProjectDialog", "closeComposerProjectDialog",
+      "keepThread", "primeThread", "threadCache", "previewFile", "openImageModal", "clearFilePreviewCache",
+      "setLocalState", "setExtForTest: (list) => { ext = list; }",
+      "setViewForTest: (v, pid) => { view = v; if (pid !== undefined) projectViewId = pid; }",
+      "setTimersForTest: (ts) => { timersData = ts; }",
+    ].join(", ");
+    vm.runInContext(withFixture(appJS, fields), ctx, { filename: "web/app.js" });
+    return { ctx, f: ctx.fixture, getEl, elListeners, docListeners, winListeners, ss, esList, advance, flushMicro, setNow: (v) => { now = v; }, intervals };
+  }
+
+  // 1) SSE-first 300ms fallback + api() ETag / If-None-Match / 304
+  {
+    const reqs = [];
+    const h = createPerfHarness({
+      fetchImpl: (u, init, jsonRes) => {
+        reqs.push({ url: u, inm: init?.headers?.["If-None-Match"] || "" });
+        if (u === "/api/etag-demo") {
+          if (init?.headers?.["If-None-Match"] === '"v1"') return { ok: false, status: 304, statusText: "Not Modified", headers: { get: (k) => k.toLowerCase() === "etag" ? '"v1"' : "" }, json: async () => { throw new Error("304 has no body"); } };
+          return jsonRes(200, { hello: "world", n: 1 }, { ETag: '"v1"' });
+        }
+        return null;
+      },
+    });
+    await h.flushMicro(12);
+    assert.equal(h.esList.length, 1, "boot() must open SSE stream immediately");
+    assert(!reqs.some((r) => r.url === "/api/super?workers=index" || r.url === "/api/state"),
+      "boot() must wait ~300ms before firing duplicate REST /api/super or /api/state");
+    // Deliver SSE frames within 300ms -> REST must be skipped completely!
+    h.esList[0].emit("super", { router: { alive: true, status: "idle", kind: "codex" }, entries: [{ id: "e1", role: "collie", text: "SSE直达" }], workers: [], pending: [] });
+    h.esList[0].emit("state", { ok: true, machines: [{ id: "mac", name: "Mac", os: "darwin/arm64", online: true, agents: ["codex"] }], agents: [], shells: [], projects: [], session_meta: {} });
+    await h.advance(350);
+    assert(!reqs.some((r) => r.url === "/api/super?workers=index" || r.url === "/api/state"),
+      "When initial SSE frames arrive inside 300ms, boot() must skip REST /api/super and /api/state");
+
+    // recoverSSE(): when SSE delivers inside 300ms, skip REST; when silent past 300ms, fall back to REST!
+    h.setNow(1_800_000_010_000);
+    assert.equal(h.f.recoverSSE("visible", { force: true }), true);
+    await h.flushMicro(6);
+    assert.equal(h.esList.length, 2);
+    h.esList[1].emit("super", { router: { alive: true, status: "idle", kind: "codex" }, entries: [], workers: [], pending: [] });
+    h.esList[1].emit("state", { ok: true, machines: [], agents: [], shells: [], projects: [], session_meta: {} });
+    await h.advance(350);
+    assert(!reqs.some((r) => r.url === "/api/super?workers=index" || r.url === "/api/state"),
+      "recoverSSE() must skip REST when new SSE delivers within 300ms");
+
+    h.setNow(1_800_000_020_000);
+    assert.equal(h.f.recoverSSE("watchdog", { force: true }), true);
+    await h.advance(320);
+    assert(reqs.some((r) => r.url === "/api/super?workers=index"), "recoverSSE() must fall back to REST /api/super?workers=index after 300ms without SSE");
+    assert(reqs.some((r) => r.url === "/api/state"), "recoverSSE() must fall back to REST /api/state after 300ms without SSE");
+
+    // api() ETag cache & 304 reuse
+    const d1 = await h.f.api("/api/etag-demo");
+    assert.deepEqual(d1, { hello: "world", n: 1 });
+    const d2 = await h.f.api("/api/etag-demo");
+    assert.deepEqual(d2, { hello: "world", n: 1 });
+    const demoReqs = reqs.filter((r) => r.url === "/api/etag-demo");
+    assert.equal(demoReqs[0].inm, "");
+    assert.equal(demoReqs[1].inm, '"v1"', "Second GET must send If-None-Match from cached ETag");
+  }
+
+  // 2) Unified panelCache SWR + in-place tab switch + flattened memory/settings/devices waterfalls
+  {
+    const calls = [];
+    let inlineMode = true;
+    let releaseSlowMem;
+    let devicesResp = {
+      hub: { name: "Hub", os: "linux/amd64", home: "/root", version: "v1.0.0", agents: [] },
+      addresses: ["https://hub.example"],
+      devices: [{ id: "m1", kind: "machine", name: "Mac", os: "darwin/arm64", online: true, version: "v1.0.0" }],
+      latest: "v1.0.0",
+    };
+    const h = createPerfHarness({
+      fetchImpl: (u, init, jsonRes) => {
+        calls.push({ url: u, method: init?.method || "GET" });
+        if (u.startsWith("/api/super/memory?meta=1")) {
+          const payload = inlineMode
+            ? {
+                meta_mode: true, dir: "~/.collie", up_front: 120, budget: 13312, dream_at: "04:00", dreams: [], skills: [],
+                files: [
+                  { path: "memory/instructions.md", name: "instructions.md", size: 24, mod: "2026-12-30T01:00:00Z", text: "内联长期指令内容", inlined: true },
+                  { path: "memory/notes/index.md", name: "notes/index.md", size: 12, mod: "2026-12-30T01:00:00Z", text: "a.md — 摘要", inlined: true },
+                  { path: "memory/notes/a.md", name: "notes/a.md", size: 30, mod: "2026-12-30T01:00:00Z", text: "" },
+                ],
+              }
+            : {
+                meta_mode: true, dir: "~/.collie", up_front: 120, budget: 13312, dream_at: "04:00", dreams: [], skills: [],
+                files: [{ path: "memory/instructions.md", name: "instructions.md", size: 24, mod: "2026-12-30T01:00:00Z", text: "" }],
+              };
+          if (releaseSlowMem) return new Promise((resolve) => { releaseSlowMem = () => resolve(jsonRes(200, payload)); });
+          return jsonRes(200, payload);
+        }
+        if (u.startsWith("/api/super/memory?file=")) {
+          return jsonRes(200, { file: { path: "memory/instructions.md", name: "instructions.md", text: "回退懒拉指令内容", size: 24, mod: "2026-12-30T01:00:00Z" } });
+        }
+        if (u === "/api/super/timers") return jsonRes(200, { timers: [{ id: "t1", enabled: true, spec: "daily 09:00", text: "早检" }] });
+        if (u === "/api/super/settings") return jsonRes(200, { router_dir: "~/.collie", hook_key: "k1", policies: [{ source: "webhook:github", action: "candidate", allow: [] }], settings: { router_kind: "codex", worker_kind: "codex", worker_cwd: "~", rotate_pct: 60, dream_at: "04:00", notify_lark: false, notify_level: "normal", notify_webhook: "", roles: [] } });
+        if (u === "/api/github/status") return jsonRes(200, { configured: true, ok: true, login: "tdcle", masked: "****" });
+        if (u.startsWith("/api/super/lark")) return jsonRes(200, { ready: true, who: "Alice" });
+        if (u === "/api/devices") return jsonRes(200, devicesResp);
+        if (u === "/api/pair/new") return jsonRes(200, { code: "ABCD1234", expires: new Date(1_800_000_000_000 + 180_000).toISOString() });
+        return null;
+      },
+    });
+    await h.flushMicro(10);
+
+    // 2a. #/memory inline=active consumes inlined active files with 0 ?file= calls
+    h.f.setViewForTest("memory");
+    h.f.openPanel("memory");
+    await h.flushMicro(15);
+    assert(calls.some((c) => c.url === "/api/super/memory?meta=1&inline=active"), "#/memory must request ?meta=1&inline=active");
+    assert.equal(calls.filter((c) => c.url.includes("?file=")).length, 0, "Inlined active memory files must skip ?file= requests");
+    assert(h.getEl("#panel-body").innerHTML.includes("内联长期指令内容"));
+
+    // Reopen memory with slow refresh: must render cached content immediately WITHOUT loading flash!
+    releaseSlowMem = true;
+    h.f.openPanel("memory");
+    const swrMemHtml = h.getEl("#panel-body").innerHTML;
+    assert(swrMemHtml.includes("内联长期指令内容") && !swrMemHtml.includes('data-read-state="loading"'),
+      "openPanel('memory') with panelCache must immediately show cached content without loading flash");
+    releaseSlowMem();
+    await h.flushMicro(12);
+
+    // In-place tab switch on #/memory must NOT re-request /api/super/memory?meta=1
+    const memCallsBeforeTab = calls.filter((c) => c.url.startsWith("/api/super/memory?meta=1")).length;
+    h.f.switchPanelTab("memory", "skills");
+    await h.flushMicro(8);
+    assert.equal(calls.filter((c) => c.url.startsWith("/api/super/memory?meta=1")).length, memCallsBeforeTab,
+      "Switching #/memory tabs must redraw in-place from memory cache without reloading meta");
+
+    // Fallback: legacy backend omits inline text -> falls back to ?file=
+    calls.length = 0;
+    inlineMode = false;
+    h.f.panelCache.clear();
+    const hLegacy = createPerfHarness({
+      fetchImpl: (u, _init, jsonRes) => {
+        calls.push({ url: u });
+        if (u.startsWith("/api/super/memory?meta=1")) return jsonRes(200, { meta_mode: true, dir: "~/.collie", up_front: 24, budget: 13312, dream_at: "04:00", dreams: [], skills: [], files: [{ path: "memory/instructions.md", name: "instructions.md", size: 24, mod: "2026-12-30T01:00:00Z", text: "" }] });
+        if (u.startsWith("/api/super/memory?file=")) return jsonRes(200, { file: { path: "memory/instructions.md", name: "instructions.md", text: "回退懒拉指令内容", size: 24, mod: "2026-12-30T01:00:00Z" } });
+        return null;
+      },
+    });
+    await hLegacy.flushMicro(10);
+    hLegacy.f.setViewForTest("memory");
+    hLegacy.f.openPanel("memory");
+    await hLegacy.flushMicro(15);
+    assert(calls.some((c) => c.url.includes("/api/super/memory?file=")), "Legacy memory meta response without inline text must fall back to ?file=");
+    assert(hLegacy.getEl("#panel-body").innerHTML.includes("回退懒拉指令内容"));
+
+    // 2b. #/timers and #/hooks SWR cache hit
+    h.f.setViewForTest("timers");
+    h.f.openPanel("timers");
+    await h.flushMicro(12);
+    assert(h.getEl("#panel-body").innerHTML.includes("早检"));
+    h.f.openPanel("timers");
+    assert(h.getEl("#panel-body").innerHTML.includes("早检") && !h.getEl("#panel-body").innerHTML.includes('data-read-state="loading"'));
+
+    h.f.setViewForTest("hooks");
+    h.f.openPanel("hooks");
+    await h.flushMicro(12);
+    assert(h.getEl("#panel-body").innerHTML.includes("webhook:github"));
+    h.f.openPanel("hooks");
+    assert(h.getEl("#panel-body").innerHTML.includes("webhook:github") && !h.getEl("#panel-body").innerHTML.includes('data-read-state="loading"'));
+
+    // 2c. #/settings parallel requests (NO default ?fresh on lark), manual refresh sends ?fresh, in-place tab switch
+    calls.length = 0;
+    h.f.setViewForTest("settings");
+    h.f.openPanel("settings");
+    await h.flushMicro(15);
+    assert(calls.some((c) => c.url === "/api/super/settings"), "#/settings must fetch settings");
+    assert(calls.some((c) => c.url === "/api/github/status"), "#/settings must fetch github/status in parallel");
+    assert(calls.some((c) => c.url === "/api/super/lark"), "#/settings must fetch /api/super/lark WITHOUT ?fresh by default");
+    assert(!calls.some((c) => c.url === "/api/super/lark?fresh"), "#/settings must NOT send ?fresh on initial open");
+    assert(h.getEl("#lark-who").textContent.includes("Alice"));
+
+    const setBeforeTab = calls.filter((c) => c.url === "/api/super/settings").length;
+    h.f.switchPanelTab("settings", "local");
+    await h.flushMicro(6);
+    h.f.switchPanelTab("settings", "collie");
+    await h.flushMicro(6);
+    assert.equal(calls.filter((c) => c.url === "/api/super/settings").length, setBeforeTab,
+      "Switching #/settings tabs must redraw in-place from cache without re-fetching settings");
+    for (const fn of (h.elListeners.get("#panel-body:click") || [])) {
+      await fn({ target: { closest: (s) => s === "button" ? { dataset: { act: "lark-refresh" }, hasAttribute: () => false } : null } });
+    }
+    assert(calls.some((c) => c.url === "/api/super/lark?fresh"), "Manual lark refresh button must request /api/super/lark?fresh");
+
+    // 2d. #/devices parallel /api/devices + /api/pair/new and signature diff skips innerHTML rewrite
+    calls.length = 0;
+    h.f.setViewForTest("devices");
+    const devBody = h.getEl("#devices-body");
+    devBody.resetHtmlWrites();
+    await h.f.loadDevices();
+    assert(calls.some((c) => c.url === "/api/devices") && calls.some((c) => c.url === "/api/pair/new"),
+      "#/devices must request /api/devices and /api/pair/new in parallel");
+    assert.equal(devBody._htmlWrites, 1);
+    h.setNow(1_800_000_005_000);
+    await h.f.loadDevices();
+    assert.equal(devBody._htmlWrites, 1, "Unchanged 5s /api/devices poll must NOT rewrite #devices-body.innerHTML (prevents QR flicker)");
+    assert.equal(h.getEl("#pair-browser-left").textContent, "2:55 内有效", "Countdown label must update in-place");
+  }
+
+  // 3) Project repo SWR unlocked controls, local #gh-search render, per-key list cache, composer picker prewarm
+  {
+    const calls = [];
+    let releaseGit;
+    let ghPullsCount = 0;
+    const h = createPerfHarness({
+      fetchImpl: (u, _init, jsonRes) => {
+        calls.push(u);
+        if (u === "/api/projects/p1/git") {
+          const payload = { head: "0123456789abcdef0123456789abcdef01234567", branch: "main", branches: ["main", "dev"], dirty: false, remotes: { origin: "Tdcle/collie" } };
+          if (releaseGit) return new Promise((resolve) => { releaseGit = () => resolve(jsonRes(200, payload)); });
+          return jsonRes(200, payload);
+        }
+        if (u.startsWith("/api/projects/p1/github/pulls?state=open")) {
+          ghPullsCount++;
+          return jsonRes(200, { items: [{ number: 1, title: "Alpha PR", state: "open", user: { login: "alice" } }, { number: 2, title: "Beta PR", state: "open", user: { login: "bob" } }], has_next: false });
+        }
+        if (u.startsWith("/api/projects/p1/github/issues?state=open")) {
+          return jsonRes(200, { items: [{ number: 10, title: "Issue Ten", state: "open", user: { login: "carol" } }], has_next: false });
+        }
+        if (u.startsWith("/api/github/repos?page=1")) {
+          return jsonRes(200, { items: [{ id: 1, full_name: "Tdcle/collie", default_branch: "main", project_ids: ["p1"] }], page: 1, has_next: false });
+        }
+        return null;
+      },
+    });
+    h.f.setLocalState({
+      ok: true,
+      machines: [{ id: "mac", name: "Mac", os: "darwin/arm64", online: true, agents: ["codex"] }],
+      projects: [{ id: "p1", name: "Collie", machine: "mac", cwd: "/repo", github_repo: "Tdcle/collie" }],
+      agents: [], shells: [], session_meta: {},
+    });
+    await h.flushMicro(10);
+    h.f.setViewForTest("project", "p1");
+    h.f.openPanel("project");
+    await h.flushMicro(15);
+    assert(h.getEl("#panel-body").innerHTML.includes("Alpha PR"));
+
+    // Reopen with slow Git refresh: cached branch renders unlocked (no disabled on #gh-branch-sel / + 新建)
+    releaseGit = true;
+    h.f.openPanel("project");
+    const branchHtml = h.getEl("#panel-body").innerHTML;
+    assert(branchHtml.includes("main") && !branchHtml.includes('data-read-state="loading"'));
+    assert(!/id="gh-branch-sel"[^>]*disabled/.test(branchHtml), "Cached project git branch selector must stay unlocked during silent refresh");
+    assert(!branchHtml.includes('data-gh-act="create-toggle" disabled'), "Cached project + 新建 button must stay unlocked during silent refresh");
+    releaseGit();
+    await h.flushMicro(12);
+
+    // #gh-search input updates ONLY #gh-items-body.innerHTML (NOT #panel-body.innerHTML)
+    const panelBody = h.getEl("#panel-body");
+    const listBody = h.getEl("#gh-items-body");
+    panelBody.resetHtmlWrites();
+    listBody.resetHtmlWrites();
+    for (const fn of (h.elListeners.get("#panel-body:input") || [])) {
+      fn({ target: { id: "gh-search", value: "Beta", closest: () => null, matches: () => false } });
+    }
+    assert.equal(panelBody._htmlWrites, 0, "#gh-search input must NOT rebuild #panel-body.innerHTML");
+    assert.equal(listBody._htmlWrites, 1, "#gh-search input must locally re-render #gh-items-body.innerHTML");
+    assert(listBody.innerHTML.includes("Beta PR") && !listBody.innerHTML.includes("Alpha PR"));
+    // Reset search filter before testing tab switching cache
+    for (const fn of (h.elListeners.get("#panel-body:input") || [])) {
+      fn({ target: { id: "gh-search", value: "", closest: () => null, matches: () => false } });
+    }
+
+    // Per-key GitHub list cache: switch PR -> Issue -> PR shows cached PR immediately without empty flash
+    for (const fn of (h.elListeners.get("#panel-body:click") || [])) {
+      await fn({ target: { closest: (s) => s === "[data-gh-tab]" ? { dataset: { ghTab: "issues" } } : null } });
+    }
+    await h.flushMicro(12);
+    assert(h.getEl("#panel-body").innerHTML.includes("Issue Ten"));
+    for (const fn of (h.elListeners.get("#panel-body:click") || [])) {
+      await fn({ target: { closest: (s) => s === "[data-gh-tab]" ? { dataset: { ghTab: "pulls" } } : null } });
+    }
+    assert(h.getEl("#panel-body").innerHTML.includes("Beta PR") && !h.getEl("#panel-body").innerHTML.includes("加载中…"),
+      "Switching back to cached PR tab must render instantly without clearing items");
+    assert(ghPullsCount >= 2);
+
+    // Composer project dialog opens and prewarms /api/github/repos page 1 in background
+    calls.length = 0;
+    h.f.openComposerProjectDialog();
+    assert(!calls.some((u) => u.startsWith("/api/github/repos?page=1")), "Prewarm should defer slightly so synchronous open stays non-blocking");
+    await h.advance(80);
+    assert(calls.some((u) => u.startsWith("/api/github/repos?page=1")), "Opening composer project picker must prewarm /api/github/repos page 1 in background");
+  }
+
+  // 4) Sidebar pointerenter prefetch + sessionStorage thread cache (eviction + reload) + single-RTT /api/file?preview=1 + LRU
+  {
+    const abortedSignals = [];
+    const transcriptCalls = [];
+    const extSessions = [
+      { id: "x1", kind: "codex", machine: "mac", session: "s-slow", cwd: "/a", live: true },
+      { id: "x2", kind: "codex", machine: "mac", session: "s-fast", cwd: "/b", live: true },
+    ];
+    const h = createPerfHarness({
+      fetchImpl: (u, init, jsonRes) => {
+        if (u.startsWith("/api/external")) {
+          return jsonRes(200, { sessions: extSessions });
+        }
+        if (u.startsWith("/api/state")) {
+          return jsonRes(200, { ok: true, machines: [{ id: "mac", name: "Mac", os: "darwin/arm64", online: true }], projects: [], agents: [], shells: [], session_meta: {} });
+        }
+        if (u.startsWith("/api/transcript?")) {
+          transcriptCalls.push({ url: u, signal: init?.signal });
+          init?.signal?.addEventListener?.("abort", () => abortedSignals.push(u));
+          if (u.includes("s-slow")) {
+            return new Promise((_resolve, reject) => {
+              init?.signal?.addEventListener?.("abort", () => reject(Object.assign(new Error("Aborted"), { name: "AbortError" })));
+            });
+          }
+          return jsonRes(200, { messages: [{ kind: "user", text: "预取问" }, { kind: "assistant", text: "预取答" }] });
+        }
+        return null;
+      },
+    });
+    await h.flushMicro(10);
+    h.f.setLocalState({ ok: true, machines: [{ id: "mac", name: "Mac", os: "darwin/arm64", online: true }], projects: [], agents: [], shells: [], session_meta: {} });
+    h.f.setExtForTest(extSessions);
+    const enterHandlers = h.elListeners.get(".side-scroll:pointerenter") || [];
+    const linkOf = (href) => ({ getAttribute: (k) => k === "href" ? href : null, closest: (s) => s.includes("a.item") ? linkOf(href) : null });
+    const l1 = linkOf("#/x/x1");
+    const l2 = linkOf("#/x/x2");
+    for (const fn of enterHandlers) fn({ pointerType: "mouse", target: l1 });
+    await h.advance(50);
+    assert.equal(transcriptCalls.length, 0, "Sidebar hover prefetch must debounce 120ms");
+    await h.advance(80);
+    assert.equal(transcriptCalls.length, 1);
+    for (const fn of enterHandlers) fn({ pointerType: "mouse", target: l2 });
+    await h.advance(130);
+    assert.equal(abortedSignals.length, 1, "Moving hover to another session must abort in-flight prefetch request");
+    assert(h.f.threadCache.has("x:x2"), "Completed hover prefetch must populate threadCache");
+
+    // sessionStorage stores max 6 recent threads & max 30 msgs, survives QuotaExceededError, restores on new boot
+    const hQuota = createPerfHarness({ quotaFailOnceAt: 1 });
+    for (let i = 1; i <= 8; i++) {
+      const msgs = Array.from({ length: 40 }, (_, k) => ({ kind: k % 2 ? "assistant" : "user", text: `s${i}-m${k}` }));
+      hQuota.f.keepThread(`x:s${i}`, msgs);
+    }
+    const saved = JSON.parse(hQuota.ss.get("collie.threadCache.v1") || "null");
+    assert(saved && saved.items.length === 6, `Expected 6 persisted sessions in sessionStorage, got ${saved?.items?.length}`);
+    assert.equal(saved.items.at(-1)[0], "x:s8");
+    assert.equal(saved.items.at(-1)[1].length, 30, "Each persisted session must keep last 30 messages");
+
+    // Restore on fresh harness boot
+    const hRestore = createPerfHarness({ initialSessionStorage: { "collie.threadCache.v1": hQuota.ss.get("collie.threadCache.v1") } });
+    const elThread = hRestore.getEl("#x-thread");
+    hRestore.f.primeThread(elThread, "x:s8");
+    assert(elThread.innerHTML.includes("s8-m39") && !elThread.innerHTML.includes("thread-skel"),
+      "Fresh boot must restore recent session messages from sessionStorage immediately");
+
+    // Single-RTT /api/file?preview=1 + fallback + LRU cache
+    const fileCalls = [];
+    let supportPreview = true;
+    const imgBytes = new Uint8Array([137, 80, 78, 71]);
+    const hFile = createPerfHarness({
+      fetchImpl: (u) => {
+        if (!u.startsWith("/api/file?")) return null;
+        fileCalls.push(u);
+        const q = new URL(u, "https://127.0.0.1").searchParams;
+        if (q.get("preview") === "1" && q.get("as") === "image" && supportPreview) {
+          return {
+            ok: true, status: 200,
+            headers: {
+              get: (k) => ({
+                "x-file-preview": "1",
+                "x-file-version": "img-v1",
+                "x-file-kind": "image",
+                "x-file-size": String(imgBytes.length),
+                "x-file-path": encodeURIComponent("/tmp/shot.png"),
+              })[String(k || "").toLowerCase()] || "",
+            },
+            blob: async () => new Blob([imgBytes], { type: "image/png" }),
+          };
+        }
+        if (q.get("preview") === "1" && supportPreview) {
+          return {
+            ok: true, status: 200,
+            headers: {
+              get: (k) => ({
+                "x-file-preview": "1",
+                "x-file-version": "v42",
+                "x-file-kind": "text",
+                "x-file-size": "11",
+                "x-file-path": encodeURIComponent("/tmp/one.txt"),
+                "x-file-slices": "1",
+              })[String(k || "").toLowerCase()] || "",
+            },
+            blob: async () => new Blob(["hello world"]),
+          };
+        }
+        if (q.get("preview") === "1" && !supportPreview) {
+          return { ok: true, status: 200, headers: { get: () => "" }, blob: async () => new Blob(["legacy"]) };
+        }
+        if (q.get("meta") === "1") {
+          return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ kind: "text", size: 11, version: "v1", slices: true, path: "/tmp/old.txt" }) };
+        }
+        return { ok: true, status: 200, headers: { get: (k) => k.toLowerCase() === "x-file-kind" ? "text" : "" }, blob: async () => new Blob(["legacy body"]) };
+      },
+    });
+    await hFile.flushMicro(10);
+    hFile.f.setLocalState({ ok: true, machines: [{ id: "", name: "Hub", os: "linux/amd64", local: true, online: true }], projects: [], agents: [], shells: [], session_meta: {} });
+    await hFile.f.previewFile("/tmp/one.txt", "", false);
+    assert.equal(fileCalls.length, 1, "Single-RTT preview=1 with preview headers must fetch only ONCE");
+    assert(fileCalls[0].includes("preview=1"));
+    assert(hFile.getEl("#fv-body").innerHTML.includes("hello world"));
+    // Second open hits LRU cache (0 extra requests)
+    await hFile.f.previewFile("/tmp/one.txt", "", false);
+    assert.equal(fileCalls.length, 1, "Repeat preview must hit frontend short LRU cache with 0 requests");
+
+    // Image lightbox single-RTT /api/file?preview=1&as=image + LRU cache hit
+    fileCalls.length = 0;
+    await hFile.f.openImageModal("/tmp/shot.png", null, "");
+    assert.equal(fileCalls.length, 1, "Single-RTT image lightbox preview=1&as=image must fetch only ONCE");
+    assert(fileCalls[0].includes("preview=1") && fileCalls[0].includes("as=image"));
+    assert.equal(hFile.getEl("#ilb-img").hidden, false);
+    await hFile.f.openImageModal("/tmp/shot.png", null, "");
+    assert.equal(fileCalls.length, 1, "Repeat image lightbox open must hit frontend short LRU cache with 0 requests");
+
+    // Legacy fallback when server returns no preview headers
+    fileCalls.length = 0;
+    supportPreview = false;
+    await hFile.f.previewFile("/tmp/old.txt", "", false);
+    assert(fileCalls.some((u) => u.includes("preview=1")) && fileCalls.some((u) => u.includes("meta=1")),
+      "When server lacks preview headers, previewFile must fall back to meta=1 + body flow");
+    assert(hFile.getEl("#fv-body").innerHTML.includes("legacy body"));
+  }
+}
+
 await runGithubPatAndProjectRepoTests();
 await runDualStateStreamingAndRecoveryTests();
 await runComposerProjectCapsuleTests();
@@ -11923,5 +12542,6 @@ await runNotebookSWRAndContextMenuTests();
 runAgentIconsPlan1Tests();
 await runAutoUpdateSettingsTests();
 await runTimelineAgentLeadingIconTests();
+await runFrontendPerfAndCacheTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery + composer-project-capsule + workflow-mode-octocat + md-inline-code-link-fix-alpine-slate-radius-polish + composer-models-swr-lock + idle-safe-auto-reload + composer-dual-layer-tray-borderless + notebook-swr-prewarm-context-menu + agent-icons-plan1 + auto-update-scheme-a + timeline-agent-leading-icons).");
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery + composer-project-capsule + workflow-mode-octocat + md-inline-code-link-fix-alpine-slate-radius-polish + composer-models-swr-lock + idle-safe-auto-reload + composer-dual-layer-tray-borderless + notebook-swr-prewarm-context-menu + agent-icons-plan1 + auto-update-scheme-a + timeline-agent-leading-icons + perf-swr-cache-prefetch).");

@@ -835,9 +835,27 @@
     return "registered";
   }
 
+  let cpGhPrewarmTimer = 0;
+  function cancelComposerGithubPrewarm() {
+    if (cpGhPrewarmTimer) {
+      clearTimeout(cpGhPrewarmTimer);
+      cpGhPrewarmTimer = 0;
+    }
+  }
+  function resetComposerGithubReposCache() {
+    cancelComposerGithubPrewarm();
+    cpDlgState.ghItems = [];
+    cpDlgState.ghPage = 0;
+    cpDlgState.ghHasNext = false;
+    cpDlgState.ghLoaded = false;
+    cpDlgState.ghErrCode = "";
+    cpDlgState.ghErrMsg = "";
+    cpDlgState.ghErrWasMore = false;
+  }
   function switchComposerProjectTab(tab) {
     if (!CP_TABS.includes(tab)) return;
     cpDlgState.activeTab = tab;
+    if (tab === "github") cancelComposerGithubPrewarm();
     renderComposerProjectDialog();
     if (tab === "github" && !cpDlgState.ghLoaded && !cpDlgState.ghLoading && !cpDlgState.ghErrCode) {
       fetchGithubReposPage(1, { append: false });
@@ -1438,6 +1456,7 @@
   }
 
   function closeComposerProjectDialog() {
+    cancelComposerGithubPrewarm();
     const dlg = $("#composer-proj-dlg");
     if (dlg?.open) dlg.close();
     $("#composer-proj-btn")?.setAttribute?.("aria-expanded", "false");
@@ -1446,6 +1465,7 @@
   function openComposerProjectDialog() {
     const dlg = $("#composer-proj-dlg");
     if (!dlg) return;
+    cancelComposerGithubPrewarm();
     cpDlgState.activeTab = defaultTabForComposerProject(composerProject);
     cpDlgState.search = "";
     cpDlgState.localMachine = defaultLocalMachine();
@@ -1459,6 +1479,13 @@
     if (composerProject.type !== "auto") ensureComposerBranchesForCurrent();
     if (cpDlgState.activeTab === "github" && !cpDlgState.ghLoaded && !cpDlgState.ghLoading && !cpDlgState.ghErrCode) {
       fetchGithubReposPage(1, { append: false });
+    } else if (!cpDlgState.ghLoaded && !cpDlgState.ghLoading && !cpDlgState.ghErrCode) {
+      cpGhPrewarmTimer = setTimeout(() => {
+        cpGhPrewarmTimer = 0;
+        if ($("#composer-proj-dlg")?.open && !cpDlgState.ghLoaded && !cpDlgState.ghLoading && !cpDlgState.ghErrCode) {
+          fetchGithubReposPage(1, { append: false, silent: true });
+        }
+      }, 60);
     }
   }
 
@@ -1559,13 +1586,13 @@
     }
   }
 
-  async function fetchGithubReposPage(page = 1, { append = false } = {}) {
+  async function fetchGithubReposPage(page = 1, { append = false, silent = false } = {}) {
     if (cpDlgState.ghLoading) return;
     cpDlgState.ghLoading = true;
     cpDlgState.ghErrCode = "";
     cpDlgState.ghErrMsg = "";
     cpDlgState.ghErrWasMore = false;
-    renderComposerProjectDialog();
+    if (!silent || cpDlgState.activeTab === "github") renderComposerProjectDialog();
     let renamedHeader = "";
     try {
       const data = await api(`/api/github/repos?page=${page}&per_page=${GH_REPOS_PER_PAGE}`, {
@@ -1590,12 +1617,14 @@
       else for (const rid of parsedRenamed) cpDlgState.ghRenamedIds.add(rid);
     } catch (err) {
       const code = ghErrCodeOf(err);
-      cpDlgState.ghErrCode = code;
-      cpDlgState.ghErrMsg = githubErrorText(code, err?.message);
-      cpDlgState.ghErrWasMore = Boolean(append);
+      if (!silent || code === "token_required" || cpDlgState.activeTab === "github") {
+        cpDlgState.ghErrCode = code;
+        cpDlgState.ghErrMsg = githubErrorText(code, err?.message);
+        cpDlgState.ghErrWasMore = Boolean(append);
+      }
     } finally {
       cpDlgState.ghLoading = false;
-      renderComposerProjectDialog();
+      if (!silent || cpDlgState.activeTab === "github") renderComposerProjectDialog();
     }
   }
 

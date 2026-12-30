@@ -672,17 +672,206 @@
   // stream updates it; a thread never opened shows a skeleton of a
   // conversation, so nothing jumps when the messages land.
   const threadCache = new Map();
+  const THREAD_SS_KEY = "collie.threadCache.v1";
+  const THREAD_SS_MAX_SESSIONS = 6;
+  const THREAD_SS_MAX_MSGS = 30;
+  const THREAD_SS_MAX_TEXT_CHARS = 4000;
+  const THREAD_SS_MAX_BYTES = 512 * 1024;
+  const persistedThreads = new Map();
+  const persistedThreadSigs = new Map();
+  let threadSSHydrated = false;
+
+  function compactThreadMsg(m) {
+    if (!m || typeof m !== "object") return null;
+    const out = {};
+    for (const k of ["kind", "phase", "name", "input", "error", "at"]) {
+      if (m[k] !== undefined) out[k] = m[k];
+    }
+    if (typeof m.text === "string") {
+      out.text = m.text.length > THREAD_SS_MAX_TEXT_CHARS ? m.text.slice(0, THREAD_SS_MAX_TEXT_CHARS) : m.text;
+    }
+    if (typeof m.output === "string") {
+      out.output = m.output.length > THREAD_SS_MAX_TEXT_CHARS ? m.output.slice(0, THREAD_SS_MAX_TEXT_CHARS) : m.output;
+    }
+    return out;
+  }
+  function hydrateThreadCacheFromSession() {
+    if (threadSSHydrated) return;
+    threadSSHydrated = true;
+    try {
+      if (typeof sessionStorage === "undefined" || typeof sessionStorage.getItem !== "function") return;
+      const raw = sessionStorage.getItem(THREAD_SS_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.items)) return;
+      for (const entry of parsed.items.slice(-THREAD_SS_MAX_SESSIONS)) {
+        if (!Array.isArray(entry) || typeof entry[0] !== "string" || !Array.isArray(entry[1]) || !entry[1].length) continue;
+        const [k, msgs] = entry;
+        const sliced = msgs.slice(-THREAD_SS_MAX_MSGS);
+        persistedThreads.delete(k);
+        persistedThreads.set(k, sliced);
+        persistedThreadSigs.set(k, JSON.stringify(sliced));
+        if (!threadCache.has(k)) threadCache.set(k, sliced);
+      }
+      while (persistedThreads.size > THREAD_SS_MAX_SESSIONS) {
+        const oldest = persistedThreads.keys().next().value;
+        persistedThreads.delete(oldest);
+        persistedThreadSigs.delete(oldest);
+      }
+      while (threadCache.size > 20) threadCache.delete(threadCache.keys().next().value);
+    } catch {}
+  }
+  function saveThreadCacheToSession() {
+    try {
+      if (typeof sessionStorage === "undefined" || typeof sessionStorage.setItem !== "function") return;
+      while (persistedThreads.size > 0) {
+        const payload = JSON.stringify({ v: 1, items: [...persistedThreads.entries()] });
+        if (payload.length <= THREAD_SS_MAX_BYTES) {
+          try {
+            sessionStorage.setItem(THREAD_SS_KEY, payload);
+            return;
+          } catch {}
+        }
+        const oldest = persistedThreads.keys().next().value;
+        persistedThreads.delete(oldest);
+        persistedThreadSigs.delete(oldest);
+      }
+      sessionStorage.removeItem?.(THREAD_SS_KEY);
+    } catch {}
+  }
+  function clearThreadSessionCache() {
+    persistedThreads.clear();
+    persistedThreadSigs.clear();
+    threadCache.clear();
+    threadPrefetchAt.clear();
+    cancelThreadPrefetch();
+    try {
+      if (typeof sessionStorage !== "undefined") sessionStorage.removeItem?.(THREAD_SS_KEY);
+    } catch {}
+  }
+
+  const THREAD_PREFETCH_DEBOUNCE_MS = 120;
+  const THREAD_PREFETCH_TTL_MS = 15000;
+  const threadPrefetchAt = new Map();
+  let prefetchTimer = 0;
+  let prefetchCtrl = null;
+  let prefetchHoverKey = "";
+  let prefetchHoverEl = null;
+
+  function resolveSidebarPrefetchTarget(link) {
+    const rawHref = link?.getAttribute?.("href") || link?.href || "";
+    if (!rawHref.startsWith("#/")) return null;
+    if (rawHref.startsWith("#/x/")) {
+      const id = decodeURIComponent(rawHref.slice(4));
+      const e = ext.find((x) => x.id === id);
+      if (!e || !e.kind || !e.session || !extOnline(e)) return null;
+      return { key: "x:" + id, id, kind: e.kind, session: e.session, cwd: e.cwd || "", machine: e.machine || "" };
+    }
+    if (rawHref.startsWith("#/h/")) {
+      const hid = decodeURIComponent(rawHref.slice(4));
+      const h = hist.find((x) => x.id === hid);
+      if (!h || !h.kind || !h.session || !histOnline(h)) return null;
+      return { key: "h:" + hid, id: "h:" + hid, kind: h.kind, session: h.session, cwd: h.cwd || "", machine: h.machine || "" };
+    }
+    if (rawHref.startsWith("#/p/")) {
+      const paneId = decodeURIComponent(rawHref.slice(4));
+      const p = find(paneId);
+      if (!p || !p.kind || !p.session || !extOnline(p)) return null;
+      return { key: "p:" + paneId, id: paneId, kind: p.kind, session: p.session, cwd: p.cwd || "", machine: p.machine || "" };
+    }
+    return null;
+  }
+  function isPrefetchTargetOpen(target) {
+    if (!target) return false;
+    if (view === "ext" && (extCur === target.id || extCur === target.key)) return true;
+    if (view === "pane" && "p:" + current === target.key) return true;
+    return false;
+  }
+  function cancelThreadPrefetch({ clearHover = true } = {}) {
+    if (prefetchTimer) { clearTimeout(prefetchTimer); prefetchTimer = 0; }
+    if (prefetchCtrl) {
+      const ctrl = prefetchCtrl;
+      prefetchCtrl = null;
+      try { ctrl.abort(); } catch {}
+    }
+    if (clearHover) {
+      prefetchHoverKey = "";
+      prefetchHoverEl = null;
+    }
+  }
+  async function runThreadPrefetch(target) {
+    if (!target || isLoginVisible() || document.hidden || isPrefetchTargetOpen(target)) return;
+    if (threadCache.has(target.key) && Date.now() - (threadPrefetchAt.get(target.key) || 0) < THREAD_PREFETCH_TTL_MS) return;
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    prefetchCtrl = ctrl;
+    try {
+      const q = new URLSearchParams({ kind: target.kind, session: target.session, cwd: target.cwd || "" });
+      if (target.machine) q.set("machine", target.machine);
+      const r = await api("/api/transcript?" + q, ctrl ? { signal: ctrl.signal } : {});
+      if (ctrl?.signal.aborted) return;
+      if (Array.isArray(r?.messages) && r.messages.length) {
+        keepThread(target.key, r.messages, { persist: false });
+        threadPrefetchAt.set(target.key, Date.now());
+      }
+    } catch {} finally {
+      if (prefetchCtrl === ctrl) prefetchCtrl = null;
+    }
+  }
+  if (typeof sideScroller !== "undefined" && sideScroller?.addEventListener) {
+    sideScroller.addEventListener("pointerenter", (ev) => {
+      if (ev?.pointerType === "touch") return;
+      const link = ev?.target?.closest?.('a.item[href^="#/"]');
+      if (!link) return;
+      const target = resolveSidebarPrefetchTarget(link);
+      if (!target) return;
+      if (target.key === prefetchHoverKey) return;
+      cancelThreadPrefetch();
+      prefetchHoverKey = target.key;
+      prefetchHoverEl = link;
+      prefetchTimer = setTimeout(() => {
+        prefetchTimer = 0;
+        if (prefetchHoverKey === target.key) runThreadPrefetch(target);
+      }, THREAD_PREFETCH_DEBOUNCE_MS);
+    }, { capture: true, passive: true });
+    sideScroller.addEventListener("pointerleave", (ev) => {
+      if (ev?.target === prefetchHoverEl || ev?.target === sideScroller) {
+        cancelThreadPrefetch();
+      }
+    }, { capture: true, passive: true });
+  }
+  hydrateThreadCacheFromSession();
+
   const SKELETON = `<div class="thread-skel" aria-label="读取中">${["user", "a", "a short", "tools", "user short", "a", "a short"].map((c) => `<div class="sk ${c}"></div>`).join("")}</div>`;
   function primeThread(el, key) {
+    hydrateThreadCacheFromSession();
     el._sig = ""; el._blocks = null; el._fresh = true;
     const got = key && threadCache.get(key);
     if (got) { drawThread(got, el); el._fresh = true; } else el.innerHTML = SKELETON;
   }
-  function keepThread(key, msgs) {
+  function keepThread(key, msgs, { persist = true } = {}) {
     if (!key || !msgs || !msgs.length) return;
     threadCache.delete(key);
     threadCache.set(key, msgs.slice(-120));
     while (threadCache.size > 20) threadCache.delete(threadCache.keys().next().value);
+    if (persist) {
+      const compacted = msgs.slice(-THREAD_SS_MAX_MSGS).map(compactThreadMsg).filter(Boolean);
+      if (compacted.length) {
+        const nextSig = JSON.stringify(compacted);
+        const prevSig = persistedThreadSigs.get(key);
+        const lastKey = persistedThreads.size ? [...persistedThreads.keys()].at(-1) : "";
+        if (prevSig !== nextSig || lastKey !== key) {
+          persistedThreads.delete(key);
+          persistedThreads.set(key, compacted);
+          persistedThreadSigs.set(key, nextSig);
+          while (persistedThreads.size > THREAD_SS_MAX_SESSIONS) {
+            const oldest = persistedThreads.keys().next().value;
+            persistedThreads.delete(oldest);
+            persistedThreadSigs.delete(oldest);
+          }
+          saveThreadCacheToSession();
+        }
+      }
+    }
   }
 
   document.addEventListener("click", async (ev) => {
@@ -1443,7 +1632,113 @@
     return res;
   }
 
-  async function fileMeta(path, machine, signal, automatic = false) {
+  const FILE_PREVIEW_CACHE_MAX_ITEMS = 16;
+  const FILE_PREVIEW_CACHE_MAX_ITEM_BYTES = 2 << 20;
+  const FILE_PREVIEW_CACHE_MAX_TOTAL_BYTES = 8 << 20;
+  const FILE_PREVIEW_CACHE_TTL_MS = 60 * 1000;
+  const filePreviewCache = new Map();
+  let filePreviewCacheBytes = 0;
+
+  const filePreviewCacheKey = (machine, path, offset = 0, asKind = "") =>
+    JSON.stringify([machine || "", path, offset || 0, asKind || ""]);
+  function clearFilePreviewCache() {
+    filePreviewCache.clear();
+    filePreviewCacheBytes = 0;
+  }
+  function getCachedFilePreview(key) {
+    const entry = filePreviewCache.get(key);
+    if (!entry) return null;
+    if (Date.now() - entry.at > FILE_PREVIEW_CACHE_TTL_MS) {
+      filePreviewCache.delete(key);
+      filePreviewCacheBytes = Math.max(0, filePreviewCacheBytes - entry.size);
+      return null;
+    }
+    filePreviewCache.delete(key);
+    filePreviewCache.set(key, entry);
+    return entry;
+  }
+  function putCachedFilePreview(key, meta, f) {
+    const size = f?.blob?.size || 0;
+    if (size > FILE_PREVIEW_CACHE_MAX_ITEM_BYTES) return;
+    const prev = filePreviewCache.get(key);
+    if (prev) {
+      filePreviewCache.delete(key);
+      filePreviewCacheBytes = Math.max(0, filePreviewCacheBytes - prev.size);
+    }
+    const { signal: _ms, ...cleanMeta } = meta || {};
+    const { signal: _fs, text: _ft, ...cleanFile } = f || {};
+    const entry = { meta: cleanMeta, f: cleanFile, size, at: Date.now() };
+    filePreviewCache.set(key, entry);
+    filePreviewCacheBytes += size;
+    while (filePreviewCache.size > FILE_PREVIEW_CACHE_MAX_ITEMS || filePreviewCacheBytes > FILE_PREVIEW_CACHE_MAX_TOTAL_BYTES) {
+      const [oldestKey, oldest] = filePreviewCache.entries().next().value;
+      filePreviewCache.delete(oldestKey);
+      filePreviewCacheBytes = Math.max(0, filePreviewCacheBytes - (oldest?.size || 0));
+    }
+  }
+  function parsePreviewHeaders(res, path, machine, direct = false) {
+    const hdr = (k) => res.headers?.get?.(k) || res.headers?.get?.(k.toLowerCase()) || "";
+    const previewHdr = hdr("X-File-Preview");
+    const version = hdr("X-File-Version");
+    if (!previewHdr && !version) return null;
+    const kind = hdr("X-File-Kind");
+    const sizeRaw = hdr("X-File-Size");
+    const size = Number(sizeRaw);
+    if (!kind || sizeRaw === "" || !Number.isSafeInteger(size) || size < 0) return null;
+    const safeDecode = (v) => { try { return decodeURIComponent(v); } catch { return v; } };
+    const rawPath = hdr("X-File-Path");
+    const displayPath = rawPath ? safeDecode(rawPath) : path;
+    const rawName = hdr("X-File-Name");
+    const displayName = rawName ? safeDecode(rawName) : (displayPath.split(/[\\/]/).pop() || path);
+    const slicesHdr = hdr("X-File-Slices");
+    const slices = slicesHdr !== "0" && slicesHdr !== "false";
+    const metaOnly = hdr("X-File-Body") === "none" || previewHdr === "meta";
+    return { ok: true, kind, size, version, slices, path: displayPath || path, name: displayName, machine, direct, metaOnly };
+  }
+  async function trySingleRttPreview(path, machine, { as = "", offset = 0, limit = previewSlice, signal, automatic = false } = {}) {
+    const params = as ? { preview: 1, as } : { preview: 1, offset, limit };
+    let direct = false;
+    let res;
+    try {
+      res = await fileResponse(path, machine, params, signal);
+    } catch (err) {
+      if (err.status === 400) return { fallback: true, direct };
+      if (automatic || err.gatewayAuth || signal?.aborted || err.status !== 403 ||
+          !confirm(`文件在允许目录外或经过链接。以所有者身份直接读取此文件？\n${machineName(machine)} · ${path}`)) throw err;
+      direct = true;
+      try {
+        res = await fileResponse(path, machine, { ...params, direct: 1 }, signal);
+      } catch (err2) {
+        if (err2.status === 400) return { fallback: true, direct };
+        throw err2;
+      }
+    }
+    if (signal?.aborted) return { fallback: false, meta: null, f: null };
+    const meta = parsePreviewHeaders(res, path, machine, direct);
+    if (!meta) return { fallback: true, direct };
+    if (meta.metaOnly || ["office", "archive", "binary", "video"].includes(meta.kind)) {
+      return {
+        fallback: false,
+        meta: { ...meta, signal },
+        f: meta.metaOnly ? null : { ...meta, signal, blob: null, offset },
+      };
+    }
+    if (["image", "pdf"].includes(meta.kind) && meta.size > FILE_DL_MAX) {
+      throw new Error("文件超过 100 MB 预览上限");
+    }
+    const blob = await res.blob();
+    if (signal?.aborted) return { fallback: false, meta: { ...meta, signal }, f: null };
+    if (["image", "pdf"].includes(meta.kind) && blob.size !== meta.size) {
+      return { fallback: false, meta: { ...meta, signal }, f: null };
+    }
+    return {
+      fallback: false,
+      meta: { ...meta, signal },
+      f: { ...meta, signal, blob, offset },
+    };
+  }
+
+  async function fileMeta(path, machine, signal, automatic = false, preApprovedDirect = false) {
     if (machine === "hub") machine = "";
     if (typeof machine !== "string" || !machine.includes("!")) {
       const inferred = inferMachineByPath(path);
@@ -1452,11 +1747,11 @@
     machine ??= await chooseFileMachine(path, signal);
     if (machine === null || signal?.aborted) return null;
     if (machine === "hub") machine = "";
-    let direct = false;
+    let direct = Boolean(preApprovedDirect);
     let res;
-    try { res = await fileResponse(path, machine, { meta: 1 }, signal); }
+    try { res = await fileResponse(path, machine, direct ? { meta: 1, direct: 1 } : { meta: 1 }, signal); }
     catch (err) {
-      if (automatic || err.gatewayAuth || signal?.aborted || err.status !== 403 ||
+      if (direct || automatic || err.gatewayAuth || signal?.aborted || err.status !== 403 ||
           !confirm(`文件在允许目录外或经过链接。以所有者身份直接读取此文件？\n${machineName(machine)} · ${path}`)) throw err;
       direct = true;
       res = await fileResponse(path, machine, { meta: 1, direct: 1 }, signal);
@@ -1583,18 +1878,43 @@
     note.hidden = false;
     if (!dlg.open) dlg.showModal();
     try {
-      const itemMachine = (typeof lbMachine === "string" && lbMachine.includes("!"))
+      let itemMachine = (typeof lbMachine === "string" && lbMachine.includes("!"))
         ? lbMachine
         : (inferMachineByPath(path) ?? lbMachine);
-      const meta = await fileMeta(path, itemMachine, signal);
-      if (seq !== lbSeq) return;
-      if (!meta) { closeImageModal(); return; }
+      if (itemMachine === "hub") itemMachine = "";
+      if (itemMachine === undefined) {
+        itemMachine = await chooseFileMachine(path, signal);
+        if (seq !== lbSeq) return;
+        if (itemMachine === null) { closeImageModal(); return; }
+        if (itemMachine === "hub") itemMachine = "";
+      }
+      const cacheKey = filePreviewCacheKey(itemMachine, path, 0, "image");
+      const cached = getCachedFilePreview(cacheKey);
+      let meta = null, f = null;
+      if (cached && cached.meta?.kind === "image" && cached.f?.blob) {
+        meta = { ...cached.meta, signal };
+        f = { ...cached.f, signal };
+      } else {
+        const oneShot = await trySingleRttPreview(path, itemMachine, { as: "image", signal });
+        if (seq !== lbSeq) return;
+        if (!oneShot.fallback) {
+          meta = oneShot.meta;
+          if (!meta) { closeImageModal(); return; }
+          if (meta.kind !== "image") throw new Error("这个文件无法作为图片预览");
+          f = oneShot.f || await readPreview(path, meta);
+        } else {
+          meta = await fileMeta(path, itemMachine, signal, false, oneShot.direct);
+          if (seq !== lbSeq) return;
+          if (!meta) { closeImageModal(); return; }
+          if (meta.kind !== "image") throw new Error("这个文件无法作为图片预览");
+          f = await readPreview(path, meta);
+        }
+        if (seq !== lbSeq || !f) return;
+        putCachedFilePreview(cacheKey, meta, f);
+      }
       if (lbMachine === undefined) lbMachine = meta.machine;
-      if (meta.kind !== "image") throw new Error("这个文件无法作为图片预览");
       lbCurrent = { path, displayPath: meta.path || path, machine: meta.machine };
       syncLocalHeadButtons("ilb", lbCurrent);
-      const f = await readPreview(path, meta);
-      if (seq !== lbSeq || !f) return;
       const where = (state.machines || []).length > 1 ? machineName(f.machine) + " · " : "";
       $("#ilb-info").textContent = where + f.path + (f.size ? " · " + fmtSize(f.size) : "");
       const ext = fname.split(".").pop().toLowerCase();
@@ -1721,7 +2041,7 @@
   function openWideFile(path, machine) {
     return previewFile(path, machine, true);
   }
-  async function previewFile(path, machine, wide, previous = null, offset = 0) {
+  async function previewFile(path, machine, wide, previous = null, offset = 0, { bypassCache = false } = {}) {
     const prefix = wide ? "rv" : "fv";
     const body = $("#" + prefix + "-body"), pathEl = $("#" + prefix + "-path");
     const seq = wide ? ++wideSeq : ++fileSeq;
@@ -1756,13 +2076,42 @@
       machine ??= await chooseFileMachine(path, signal);
       if (!current()) return;
       if (machine === null) { body.innerHTML = readStateHTML("empty", "未选择电脑"); return; }
-      const meta = previous ? { ...previous, signal } : await fileMeta(path, machine, signal);
-      if (!current()) return;
-      if (!meta) { body.innerHTML = readStateHTML("empty", "未选择电脑"); return; }
+      if (machine === "hub") machine = "";
+      const asKind = IMG_EXT.test(path) ? "image" : /\.pdf$/i.test(path) ? "pdf" : "";
+      const cacheKey = filePreviewCacheKey(machine, path, offset, asKind);
+      let meta = null, f = null;
+      const cached = !bypassCache ? getCachedFilePreview(cacheKey) : null;
+      if (cached) {
+        meta = { ...cached.meta, signal };
+        f = { ...cached.f, signal };
+      } else {
+        if (!previous && offset === 0 && !window.CollieArtifacts?.isVideoPath?.(path)) {
+          const oneShot = await trySingleRttPreview(path, machine, { as: asKind, offset: 0, limit: previewSlice, signal });
+          if (!current()) return;
+          if (!oneShot.fallback) {
+            meta = oneShot.meta;
+            if (!meta) { body.innerHTML = readStateHTML("empty", "未选择电脑"); return; }
+            machine = meta.machine;
+            f = oneShot.f || await readPreview(path, meta, 0);
+          } else {
+            meta = await fileMeta(path, machine, signal, false, oneShot.direct);
+            if (!current()) return;
+            if (!meta) { body.innerHTML = readStateHTML("empty", "未选择电脑"); return; }
+            machine = meta.machine;
+            f = await readPreview(path, meta, 0);
+          }
+        } else {
+          meta = previous ? { ...previous, signal } : await fileMeta(path, machine, signal);
+          if (!current()) return;
+          if (!meta) { body.innerHTML = readStateHTML("empty", "未选择电脑"); return; }
+          machine = meta.machine;
+          f = await readPreview(path, meta, offset);
+        }
+        if (!current() || !f) return;
+        putCachedFilePreview(filePreviewCacheKey(machine, path, offset, asKind), meta, f);
+      }
       machine = meta.machine;
-      const f = await readPreview(path, meta, offset);
-      if (!current() || !f) return;
-      if (f.blob && !["image","pdf"].includes(f.kind)) f.text = await f.blob.text();
+      if (f.blob && !["image","pdf"].includes(f.kind) && f.text === undefined) f.text = await f.blob.text();
       if (!current()) return;
       const info = { path, displayPath: f.path, machine, meta };
       if (wide) wideOpenFile = info;
@@ -1810,7 +2159,7 @@
       if (!current()) return;
       body.innerHTML = readStateHTML(e.status === 409 ? "stale" : "error", e.message, "file-retry");
       const retry = body.querySelector("button");
-      if (retry) retry.onclick = () => { if (current()) previewFile(path, machine, wide); };
+      if (retry) retry.onclick = () => { if (current()) previewFile(path, machine, wide, null, 0, { bypassCache: true }); };
     }
   }
 

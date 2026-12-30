@@ -833,8 +833,13 @@
       setTimeout(() => { toggleQuotaPop(true); loadQuotas(true); }, 80);
     }
     if (next === view && id === (next === "ext" ? extCur : next === "project" ? projectViewId : current)) {
-      if (PANEL_VIEWS.has(next) && (panelRead?.route !== location.hash || panelRead?.tab !== PANEL_META[next]?.cur?.())) openPanel(next);
-      else if (next === "settings" && pendingSettingsFocus === "github") {
+      if (PANEL_VIEWS.has(next) && (panelRead?.route !== location.hash || panelRead?.tab !== PANEL_META[next]?.cur?.())) {
+        if ((next === "memory" || next === "settings") && panelRead?.which === next && panelRead?.tab !== PANEL_META[next]?.cur?.() && !pendingSettingsFocus) {
+          switchPanelTab(next, PANEL_META[next].cur());
+        } else {
+          openPanel(next);
+        }
+      } else if (next === "settings" && pendingSettingsFocus === "github") {
         pendingSettingsFocus = "";
         focusGithubPatCard?.();
       }

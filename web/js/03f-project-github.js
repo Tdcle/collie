@@ -114,6 +114,9 @@
       projId,
       git: null,
       gitLoading: false,
+      gitRefreshing: false,
+      gitSeq: 0,
+      _loadedOnce: false,
       gitErrCode: "",
       gitErrMsg: "",
       gitBusy: false,
@@ -127,8 +130,11 @@
       hasNext: false,
       items: [],
       itemsLoading: false,
+      itemsRefreshing: false,
+      itemsSeq: 0,
       itemsErrCode: "",
       itemsErrMsg: "",
+      listCache: new Map(), // `${tab}:${filter}:${page}` -> { items, hasNext, fetchedAt }
       expandedKey: "",   // `${tab}:${number}`
       details: {},       // `${tab}:${number}` -> { loading, data, errCode, errMsg }
       bindOpen: false,
@@ -137,6 +143,14 @@
       bindErr: "",
       dispatchBusyKey: "",
     };
+  }
+  const ghListKey = (st) => `${st.tab}:${st.filter}:${st.page}`;
+  function clearAllProjGithubCaches() {
+    for (const st of projRepoCache.values()) {
+      st.listCache?.clear?.();
+      st.details = {};
+    }
+    if (typeof resetComposerGithubReposCache === "function") resetComposerGithubReposCache();
   }
 
   function getProjRepoState(projId) {
@@ -158,7 +172,7 @@
     const workers = dirty && Array.isArray(g?.active_workers) ? g.active_workers.join("、") : "";
     const noCommits = Boolean(g && !g.head);
     const detached = Boolean(g && g.head && !g.branch);
-    const writesDisabled = st.gitBusy || st.gitLoading || offline || nonGit || needUpgrade || !g || dirty || noCommits;
+    const writesDisabled = st.gitBusy || (!g && st.gitLoading) || offline || nonGit || needUpgrade || !g || dirty || noCommits;
     const branchLabel = g ? (g.branch || (detached ? `游离 HEAD · ${g.head.slice(0, 7)}` : "无提交")) : (st.gitLoading ? "读取中…" : "不可用");
     const branches = Array.isArray(g?.branches) ? g.branches : [];
     const selOptions = branches.length
@@ -198,7 +212,7 @@
         <div class="gh-branch-acts">
           <select id="gh-branch-sel" data-pick="gh-br" data-title="切换本地分支" ${writesDisabled || branches.length < 1 ? "disabled" : ""}>${selOptions}</select>
           <button type="button" class="btn small" data-gh-act="create-toggle" ${writesDisabled ? "disabled" : ""}>+ 新建</button>
-          <button type="button" class="icon-btn gh-ico-btn" data-gh-act="git-refresh" title="刷新分支状态" aria-label="刷新分支状态" ${st.gitLoading || st.gitBusy ? "disabled" : ""}>${GH_REFRESH_ICO}</button>
+          <button type="button" class="icon-btn gh-ico-btn" data-gh-act="git-refresh" title="刷新分支状态" aria-label="刷新分支状态" ${st.gitBusy || (!g && st.gitLoading) ? "disabled" : ""}>${GH_REFRESH_ICO}</button>
         </div>
       </div>
       ${bannerText ? `<div class="gh-banner ${bannerTone}" id="gh-branch-banner">${esc(bannerText)}</div>` : ""}
@@ -312,7 +326,7 @@
     </div>`;
   }
 
-  function repoItemsCardHTML(proj, st) {
+  function repoItemsBodyHTML(proj, st) {
     const boundRepo = proj.github_repo || "";
     const detected = repoDetectedRemote(st.git);
     const detectedRemote = detected?.repo || "";
@@ -331,77 +345,81 @@
         </form>`
       : "";
 
-    let bodyHTML = "";
     if (needToken) {
-      bodyHTML = `<div class="gh-empty-state">
+      return `<div class="gh-empty-state">
         <p>尚未配置 GitHub PAT，配置后即可浏览 PR / Issue 并一键派给主脑处理。</p>
         <a class="btn small primary" href="#/settings/collie?focus=github">前往配置 GitHub PAT</a>
       </div>`;
-    } else if (invalidToken) {
-      bodyHTML = `<div class="gh-empty-state">
+    }
+    if (invalidToken) {
+      return `<div class="gh-empty-state">
         <p>${esc(githubErrorText(st.itemsErrCode, st.itemsErrMsg))}</p>
         <div class="gh-empty-acts">
           <a class="btn small primary" href="#/settings/collie?focus=github">检查 GitHub PAT</a>
           <button type="button" class="btn small" data-gh-act="items-refresh">重试</button>
         </div>
       </div>`;
-    } else if (unbound) {
+    }
+    if (unbound) {
       const hint = st.gitErrCode === "not_git_repo"
         ? "当前目录不是 Git 仓库，可手动输入 owner/repo 绑定。"
         : detectedRemote
           ? `检测到远端仓库 ${detectedRemote}，一键绑定即可查看 PR / Issue。`
           : "当前目录未检测到 GitHub 远端，可手动输入 owner/repo 绑定。";
-      bodyHTML = `<div class="gh-empty-state">
+      return `<div class="gh-empty-state">
         <p>${esc(hint)}</p>
         ${bindFormHTML}
       </div>`;
-    } else {
-      const q = st.search.trim().toLowerCase();
-      const allItems = Array.isArray(st.items) ? st.items : [];
-      const filtered = q
-        ? allItems.filter((it) => String(it.title || "").toLowerCase().includes(q)
-          || `#${it.number}`.includes(q)
-          || String(it.user?.login || "").toLowerCase().includes(q))
-        : allItems;
-      const errBanner = renamed
-        ? `<div class="gh-banner is-attn"><span>${esc(githubErrorText("repo_renamed"))}</span><button type="button" class="btn small" data-gh-bind-refresh>刷新仓库名</button></div>`
-        : (st.itemsErrCode || st.itemsErrMsg)
-          ? `<div class="gh-banner is-err"><span>${esc(st.itemsErrMsg || githubErrorText(st.itemsErrCode))}</span><button type="button" class="btn small" data-gh-act="items-refresh">重试</button></div>`
-          : "";
-      const listHTML = st.itemsLoading && !allItems.length
-        ? `<div class="gh-empty-inline">加载中…</div>`
-        : filtered.length
-          ? `<div class="gh-item-list">${filtered.map((it) => {
-              const key = `${st.tab}:${it.number}`;
-              const open = st.expandedKey === key;
-              const detCi = st.tab === "pulls" ? ghCIInfo(st.details[key]?.data?.ci) : null;
-              const ciChip = detCi && detCi.state !== "none" ? `<span class="gh-pill ${detCi.cls}">${esc(detCi.label)}</span>` : "";
-              return `<div class="gh-item${open ? " is-open" : ""}" data-gh-row="${esc(key)}">
-                <button type="button" class="gh-item-head" data-gh-item="${esc(it.number)}" aria-expanded="${open}">
-                  <span class="gh-item-num mono">#${esc(it.number)}</span>
-                  <span class="gh-item-title">${esc(it.title || "")}</span>
-                  <span class="gh-item-meta">
-                    ${ciChip}
-                    ${ghItemStatePill(it)}
-                    <span class="gh-item-author">${esc(it.user?.login ? "@" + it.user.login : "")}</span>
-                    ${it.comments ? `<span class="gh-item-cmt mono">${esc(it.comments)} 评</span>` : ""}
-                    <span class="gh-item-time mono">${esc(it.updated_at ? ago(it.updated_at) : "")}</span>
-                  </span>
-                </button>
-                ${open ? ghItemDetailHTML(proj, st, it) : ""}
-              </div>`;
-            }).join("")}</div>`
-          : `<div class="gh-empty-inline">${q ? "当前页没有匹配搜索词的条目。" : st.hasNext ? "本页都是已过滤条目，请点击「下一页」继续加载。" : "当前筛选下暂无记录。"}</div>`;
-      const pagerHTML = (st.page > 1 || st.hasNext)
-        ? `<div class="gh-pager">
-            <button type="button" class="btn small" data-gh-act="page-prev" ${st.page <= 1 || st.itemsLoading ? "disabled" : ""}>上一页</button>
-            <span class="mono muted">第 ${st.page} 页</span>
-            <button type="button" class="btn small" data-gh-act="page-next" ${!st.hasNext || st.itemsLoading ? "disabled" : ""}>下一页</button>
-          </div>`
-        : "";
-      bodyHTML = `${st.bindOpen ? bindFormHTML : ""}${errBanner}${listHTML}${pagerHTML}`;
     }
+    const q = st.search.trim().toLowerCase();
+    const allItems = Array.isArray(st.items) ? st.items : [];
+    const filtered = q
+      ? allItems.filter((it) => String(it.title || "").toLowerCase().includes(q)
+        || `#${it.number}`.includes(q)
+        || String(it.user?.login || "").toLowerCase().includes(q))
+      : allItems;
+    const errBanner = renamed
+      ? `<div class="gh-banner is-attn"><span>${esc(githubErrorText("repo_renamed"))}</span><button type="button" class="btn small" data-gh-bind-refresh>刷新仓库名</button></div>`
+      : (st.itemsErrCode || st.itemsErrMsg)
+        ? `<div class="gh-banner is-err"><span>${esc(st.itemsErrMsg || githubErrorText(st.itemsErrCode))}</span><button type="button" class="btn small" data-gh-act="items-refresh">重试</button></div>`
+        : "";
+    const listHTML = st.itemsLoading && !allItems.length
+      ? `<div class="gh-empty-inline">加载中…</div>`
+      : filtered.length
+        ? `<div class="gh-item-list">${filtered.map((it) => {
+            const key = `${st.tab}:${it.number}`;
+            const open = st.expandedKey === key;
+            const detCi = st.tab === "pulls" ? ghCIInfo(st.details[key]?.data?.ci) : null;
+            const ciChip = detCi && detCi.state !== "none" ? `<span class="gh-pill ${detCi.cls}">${esc(detCi.label)}</span>` : "";
+            return `<div class="gh-item${open ? " is-open" : ""}" data-gh-row="${esc(key)}">
+              <button type="button" class="gh-item-head" data-gh-item="${esc(it.number)}" aria-expanded="${open}">
+                <span class="gh-item-num mono">#${esc(it.number)}</span>
+                <span class="gh-item-title">${esc(it.title || "")}</span>
+                <span class="gh-item-meta">
+                  ${ciChip}
+                  ${ghItemStatePill(it)}
+                  <span class="gh-item-author">${esc(it.user?.login ? "@" + it.user.login : "")}</span>
+                  ${it.comments ? `<span class="gh-item-cmt mono">${esc(it.comments)} 评</span>` : ""}
+                  <span class="gh-item-time mono">${esc(it.updated_at ? ago(it.updated_at) : "")}</span>
+                </span>
+              </button>
+              ${open ? ghItemDetailHTML(proj, st, it) : ""}
+            </div>`;
+          }).join("")}</div>`
+        : `<div class="gh-empty-inline">${q ? "当前页没有匹配搜索词的条目。" : st.hasNext ? "本页都是已过滤条目，请点击「下一页」继续加载。" : "当前筛选下暂无记录。"}</div>`;
+    const pagerHTML = (st.page > 1 || st.hasNext)
+      ? `<div class="gh-pager">
+          <button type="button" class="btn small" data-gh-act="page-prev" ${st.page <= 1 || st.itemsLoading ? "disabled" : ""}>上一页</button>
+          <span class="mono muted">第 ${st.page} 页</span>
+          <button type="button" class="btn small" data-gh-act="page-next" ${!st.hasNext || st.itemsLoading ? "disabled" : ""}>下一页</button>
+        </div>`
+      : "";
+    return `${st.bindOpen ? bindFormHTML : ""}${errBanner}${listHTML}${pagerHTML}`;
+  }
 
+  function repoItemsCardHTML(proj, st) {
+    const boundRepo = proj.github_repo || "";
+    const unbound = !boundRepo || st.itemsErrCode === "repo_unbound";
     return `<section class="card gh-card gh-items-card" id="gh-items-card">
       <div class="gh-items-bar">
         <div class="seg gh-seg" role="tablist" aria-label="PR 或 Issue">
@@ -421,8 +439,20 @@
           <button type="button" class="icon-btn gh-ico-btn" data-gh-act="items-refresh" title="刷新列表" aria-label="刷新列表" ${st.itemsLoading || unbound ? "disabled" : ""}>${GH_REFRESH_ICO}</button>
         </div>
       </div>
-      ${bodyHTML}
+      <div class="gh-items-body" id="gh-items-body">${repoItemsBodyHTML(proj, st)}</div>
     </section>`;
+  }
+
+  function renderProjectGithubListDOM(projId) {
+    if (view !== "project" || projectViewId !== projId) return;
+    const proj = projectById(projId);
+    if (!proj) return;
+    const listWrap = $("#gh-items-body");
+    if (listWrap) {
+      listWrap.innerHTML = repoItemsBodyHTML(proj, getProjRepoState(projId));
+      return;
+    }
+    renderProjectRepoDOM(projId);
   }
 
   function renderProjectRepoDOM(projId) {
@@ -456,31 +486,42 @@
     }
   }
 
-  async function fetchProjectGit(projId, req = null) {
+  async function fetchProjectGit(projId, req = null, { silent = false } = {}) {
     const st = getProjRepoState(projId);
-    st.gitLoading = true;
-    st.gitErrCode = "";
-    st.gitErrMsg = "";
-    renderProjectRepoDOM(projId);
+    const seq = ++st.gitSeq;
+    const keepInteractive = silent && Boolean(st.git);
+    if (!keepInteractive) {
+      st.gitLoading = true;
+      st.gitErrCode = "";
+      st.gitErrMsg = "";
+      renderProjectRepoDOM(projId);
+    } else {
+      st.gitRefreshing = true;
+    }
     try {
       const data = await api(`/api/projects/${encodeURIComponent(projId)}/git`, req?.controller ? { signal: req.controller.signal } : {});
-      if (req && typeof req.current === "function" && !req.current()) return;
+      if (seq !== st.gitSeq || (req && typeof req.current === "function" && !req.current())) return;
       st.git = data;
       st.gitErrCode = "";
       st.gitErrMsg = "";
+      st._loadedOnce = true;
+      panelCache?.set?.("project:" + projId, st);
     } catch (err) {
-      if (req && typeof req.current === "function" && !req.current()) return;
+      if (seq !== st.gitSeq || (req && typeof req.current === "function" && !req.current())) return;
       const code = ghErrCodeOf(err);
       st.git = null;
       st.gitErrCode = code;
       st.gitErrMsg = githubErrorText(code, err?.message);
     } finally {
-      st.gitLoading = false;
-      renderProjectRepoDOM(projId);
+      if (seq === st.gitSeq) {
+        st.gitLoading = false;
+        st.gitRefreshing = false;
+        renderProjectRepoDOM(projId);
+      }
     }
   }
 
-  async function fetchProjectGithubItems(projId, req = null) {
+  async function fetchProjectGithubItems(projId, req = null, { force = false } = {}) {
     const proj = projectById(projId);
     const st = getProjRepoState(projId);
     if (!proj?.github_repo) {
@@ -491,28 +532,61 @@
       renderProjectRepoDOM(projId);
       return;
     }
-    st.itemsLoading = true;
-    st.itemsErrCode = "";
-    st.itemsErrMsg = "";
-    renderProjectRepoDOM(projId);
+    const key = ghListKey(st);
+    const seq = ++st.itemsSeq;
+    const cached = st.listCache.get(key);
+    if (cached && !force) {
+      st.items = cached.items;
+      st.hasNext = cached.hasNext;
+      st.itemsErrCode = "";
+      st.itemsErrMsg = "";
+      st.itemsLoading = false;
+      st.itemsRefreshing = true;
+      renderProjectRepoDOM(projId);
+    } else {
+      if (!cached) {
+        st.items = [];
+        st.hasNext = false;
+      }
+      st.itemsLoading = true;
+      st.itemsErrCode = "";
+      st.itemsErrMsg = "";
+      renderProjectRepoDOM(projId);
+    }
+    const fatalCodes = new Set(["token_required", "invalid_token", "github_forbidden", "repo_unbound"]);
     try {
       const path = `/api/projects/${encodeURIComponent(projId)}/github/${st.tab}?state=${encodeURIComponent(st.filter)}&page=${st.page}&per_page=20`;
       const data = await api(path, req?.controller ? { signal: req.controller.signal } : {});
       if (req && typeof req.current === "function" && !req.current()) return;
-      st.items = Array.isArray(data?.items) ? data.items : [];
-      st.hasNext = Boolean(data?.has_next);
-      st.itemsErrCode = "";
-      st.itemsErrMsg = "";
+      const items = Array.isArray(data?.items) ? data.items : [];
+      const hasNext = Boolean(data?.has_next);
+      st.listCache.set(key, { items, hasNext, fetchedAt: Date.now() });
+      st._loadedOnce = true;
+      panelCache?.set?.("project:" + projId, st);
+      if (ghListKey(st) === key && seq === st.itemsSeq) {
+        st.items = items;
+        st.hasNext = hasNext;
+        st.itemsErrCode = "";
+        st.itemsErrMsg = "";
+      }
     } catch (err) {
       if (req && typeof req.current === "function" && !req.current()) return;
       const code = ghErrCodeOf(err);
-      st.itemsErrCode = code;
-      st.itemsErrMsg = githubErrorText(code, err?.message);
-      st.items = [];
-      st.hasNext = false;
+      if (fatalCodes.has(code)) st.listCache.delete(key);
+      if (ghListKey(st) === key && seq === st.itemsSeq) {
+        st.itemsErrCode = code;
+        st.itemsErrMsg = githubErrorText(code, err?.message);
+        if (!cached || fatalCodes.has(code)) {
+          st.items = [];
+          st.hasNext = false;
+        }
+      }
     } finally {
-      st.itemsLoading = false;
-      renderProjectRepoDOM(projId);
+      if (ghListKey(st) === key && seq === st.itemsSeq) {
+        st.itemsLoading = false;
+        st.itemsRefreshing = false;
+        renderProjectRepoDOM(projId);
+      }
     }
   }
 
@@ -541,9 +615,10 @@
       renderProjectRepoDOM(projId);
       return;
     }
+    const st = getProjRepoState(projId);
     renderProjectRepoDOM(projId);
     await Promise.all([
-      fetchProjectGit(projId, req),
+      fetchProjectGit(projId, req, { silent: Boolean(st.git) }),
       fetchProjectGithubItems(projId, req),
     ]);
   }
@@ -671,6 +746,7 @@
       try {
         const res = await api("/api/github/token", { method: "PUT", body: { token } });
         ghPatState = res;
+        clearAllProjGithubCaches();
         ghPatMsg = res?.ok ? `已保存并验证通过${res.login ? `（@${res.login}）` : ""}` : githubErrorText(res?.error_code);
         ghPatMsgKind = res?.ok ? "ok-txt" : "err-txt";
         shouldClearInput = Boolean(res?.ok);
@@ -726,8 +802,10 @@
         st.bindInput = "";
         st.page = 1;
         st.expandedKey = "";
+        st.listCache.clear();
+        st.details = {};
         toast(`已绑定仓库 ${res?.project?.github_repo || repo}`);
-        await fetchProjectGithubItems(projectViewId);
+        await fetchProjectGithubItems(projectViewId, null, { force: true });
       } catch (err) {
         st.bindErr = githubErrorText(ghErrCodeOf(err), err?.message);
         toast(st.bindErr, "attn");
@@ -753,7 +831,7 @@
     if (e.target?.id === "gh-search" && view === "project" && projectViewId) {
       const st = getProjRepoState(projectViewId);
       st.search = e.target.value;
-      renderProjectRepoDOM(projectViewId);
+      renderProjectGithubListDOM(projectViewId);
     } else if (e.target?.id === "gh-branch-new-name" && view === "project" && projectViewId) {
       getProjRepoState(projectViewId).createName = e.target.value;
     } else if (e.target?.id === "gh-bind-input" && view === "project" && projectViewId) {
@@ -801,6 +879,7 @@
             try {
               const res = await api("/api/github/token", { method: "DELETE" });
               ghPatState = res;
+              clearAllProjGithubCaches();
               ghPatMsg = "已清除 GitHub PAT";
               ghPatMsgKind = "muted";
               shouldClearInput = true;
@@ -881,8 +960,10 @@
         st.bindOpen = false;
         st.page = 1;
         st.expandedKey = "";
+        st.listCache.clear();
+        st.details = {};
         toast(`已绑定仓库 ${res?.project?.github_repo || ""}`);
-        await fetchProjectGithubItems(projId);
+        await fetchProjectGithubItems(projId, null, { force: true });
       } catch (err) {
         st.bindErr = githubErrorText(ghErrCodeOf(err), err?.message);
         toast(st.bindErr, "attn");
@@ -900,8 +981,10 @@
           body: { action: "refresh" },
         });
         if (res?.project) updateProjectInState(res.project);
+        st.listCache.clear();
+        st.details = {};
         toast("已刷新仓库信息");
-        await fetchProjectGithubItems(projId);
+        await fetchProjectGithubItems(projId, null, { force: true });
       } catch (err) {
         toast(githubErrorText(ghErrCodeOf(err), err?.message), "attn");
       }
@@ -926,6 +1009,8 @@
             st.items = [];
             st.hasNext = false;
             st.expandedKey = "";
+            st.listCache.clear();
+            st.details = {};
             toast("已解绑 GitHub 仓库");
             renderProjectRepoDOM(projId);
           } catch (err) {
@@ -939,7 +1024,7 @@
     if (!actBtn) return;
     const act = actBtn.dataset.ghAct;
     if (act === "git-refresh") fetchProjectGit(projId);
-    else if (act === "items-refresh") fetchProjectGithubItems(projId);
+    else if (act === "items-refresh") fetchProjectGithubItems(projId, null, { force: true });
     else if (act === "create-toggle") {
       st.createOpen = !st.createOpen;
       st.createErr = "";

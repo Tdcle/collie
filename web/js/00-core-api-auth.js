@@ -469,12 +469,24 @@
     if (res.ok) dismissHubOfflineToast();
   }
 
+  const apiEtagCache = new Map();
+  const API_ETAG_MAX = 32;
+  function clearClientSessionCaches() {
+    apiEtagCache.clear();
+    if (typeof clearThreadSessionCache === "function") clearThreadSessionCache();
+    if (typeof clearFilePreviewCache === "function") clearFilePreviewCache();
+    if (typeof panelCache !== "undefined" && panelCache?.clear) panelCache.clear();
+  }
   async function api(path, opts = {}) {
     const r = routeReq(path, opts.body, opts.hub);
     const method = String(opts.method || (opts.body ? "POST" : "GET")).toUpperCase();
     const isMutation = isUserMutationRequest(path, method);
+    const canEtag = method === "GET" && !opts.body && opts.etag !== false;
+    const etagKey = canEtag ? `${r.hub?.key || ""}|${r.url}` : "";
+    const cachedEtag = etagKey ? apiEtagCache.get(etagKey) : null;
     const headers = opts.body ? { "Content-Type": "application/json" } : {};
     if (r.hub) headers.Authorization = "Bearer " + r.hub.token;
+    if (cachedEtag?.etag) headers["If-None-Match"] = cachedEtag.etag;
     if (isMutation) beginPendingMutation();
     let buildHeader = "";
     try {
@@ -484,6 +496,16 @@
         credentials: r.hub ? "omit" : "same-origin",
       });
       if (!r.hub) buildHeader = res.headers?.get?.("X-Collie-Web") || "";
+      if (res.status === 304 && cachedEtag) {
+        if (opts.signal?.aborted) throw opts.signal.reason;
+        if (!r.hub) dismissHubOfflineToast();
+        const nextTag = res.headers?.get?.("ETag") || res.headers?.get?.("etag") || "";
+        if (nextTag) cachedEtag.etag = nextTag;
+        apiEtagCache.delete(etagKey);
+        apiEtagCache.set(etagKey, cachedEtag);
+        if (typeof opts.onResponse === "function") opts.onResponse(res);
+        return r.hub ? tagIds(cachedEtag.data, r.hub.key) : cachedEtag.data;
+      }
       let data = {}, jsonOK = false;
       try { data = await res.json(); jsonOK = true; } catch {}
       if (opts.signal?.aborted) throw opts.signal.reason;
@@ -498,6 +520,14 @@
         error_code: data?.error_code || "",
         data,
       });
+      if (canEtag && jsonOK) {
+        const etag = res.headers?.get?.("ETag") || res.headers?.get?.("etag") || "";
+        if (etag) {
+          apiEtagCache.delete(etagKey);
+          apiEtagCache.set(etagKey, { etag, data });
+          while (apiEtagCache.size > API_ETAG_MAX) apiEtagCache.delete(apiEtagCache.keys().next().value);
+        }
+      }
       if (typeof opts.onResponse === "function") opts.onResponse(res);
       return r.hub ? tagIds(data, r.hub.key) : data;
     } finally {
@@ -890,6 +920,7 @@
     liveBooted = false;
     dismissHubOfflineToast();
     resetSnapshots();
+    clearClientSessionCaches();
     hubLoadSeq++;
     for (const r of remote.values()) disconnectHub(r);
     remote.clear();
@@ -931,6 +962,7 @@
   });
   $("#logout")?.addEventListener("click", async () => {
     await fetch("/api/logout", { method: "POST" });
+    clearClientSessionCaches();
     try { sessionStorage.removeItem("collie.outbox"); sessionStorage.removeItem("collie.superDraft"); } catch {}
     location.reload();
   });
@@ -1651,9 +1683,57 @@
     }
     scheduleSuperRender();
   }
-  function reconcileLiveSnapshot() {
-    refreshSnapshot("super");
-    refreshSnapshot("state");
+  const SSE_FALLBACK_DELAY_MS = 300;
+  const snapshotWaiters = { super: new Set(), state: new Set() };
+  const sseFrameGen = { super: null, state: null };
+  function settleSnapshotWaiters(domain, value = true) {
+    const waiters = snapshotWaiters[domain];
+    if (!waiters?.size) return;
+    const list = [...waiters];
+    waiters.clear();
+    for (const fn of list) fn(value);
+  }
+  function waitSnapshotOrFallback(domain, delayMs = SSE_FALLBACK_DELAY_MS) {
+    if (sseFrameGen[domain] === generation) return Promise.resolve(true);
+    if (delayMs <= 0) return refreshSnapshot(domain);
+    const startFrame = frames[domain];
+    const gen = generation;
+    const { signal } = gen;
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = 0;
+      const cleanup = () => {
+        if (timer) { clearTimeout(timer); timer = 0; }
+        snapshotWaiters[domain].delete(onArrived);
+        signal.removeEventListener?.("abort", onAbort);
+      };
+      const done = (val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(val);
+      };
+      const onArrived = (val) => done(val);
+      const onAbort = () => done(false);
+      snapshotWaiters[domain].add(onArrived);
+      signal.addEventListener?.("abort", onAbort, { once: true });
+      timer = setTimeout(() => {
+        timer = 0;
+        if (settled) return;
+        cleanup();
+        if (signal.aborted || isLoginVisible() || gen !== generation || frames[domain] !== startFrame) {
+          settled = true;
+          resolve(sseFrameGen[domain] === generation);
+          return;
+        }
+        settled = true;
+        Promise.resolve(refreshSnapshot(domain)).then(resolve, () => resolve(false));
+      }, delayMs);
+    });
+  }
+  function reconcileLiveSnapshot({ deferMs = SSE_FALLBACK_DELAY_MS } = {}) {
+    waitSnapshotOrFallback("super", deferMs);
+    waitSnapshotOrFallback("state", deferMs);
     loadExternal();
     loadHistory();
   }
@@ -1710,18 +1790,22 @@
     ev.addEventListener("super", (e) => {
       if (!touchSSE()) return;
       frames.super++;
+      sseFrameGen.super = generation;
       sup = normSup(JSON.parse(e.data));
       scheduleSuperRender();
+      settleSnapshotWaiters("super", true);
     });
     ev.addEventListener("state", (e) => {
       if (!touchSSE()) return;
       frames.state++;
+      sseFrameGen.state = generation;
       localState = JSON.parse(e.data);
       const next = mergedState();
       notifyTransitions(next);
       state = next;
       headDirty = true;
       scheduleSuperRender();
+      settleSnapshotWaiters("state", true);
     });
     ev.onopen = () => {
       if (ev !== liveEv) return;

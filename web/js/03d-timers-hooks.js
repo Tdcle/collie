@@ -535,6 +535,7 @@
         try {
           await api(`/api/super/timers/${encodeURIComponent(id)}/delete`, { method: "POST", body: {} });
           timersData = timersData.filter((x) => x.id !== id);
+          panelCache?.set?.("timers", { timers: [...timersData] });
           sup.timers = timersData.filter((x) => x.enabled).length;
           renderSide();
           closeTimerModal(true);
@@ -647,6 +648,7 @@
       const idx = timersData.findIndex((x) => x.id === id);
       if (idx >= 0) timersData[idx] = updated;
       else timersData.push(updated);
+      panelCache?.set?.("timers", { timers: [...timersData] });
       if (!updated.enabled) endedTimersOpen = true;
       sup.timers = timersData.filter((x) => x.enabled).length;
       renderSide();
