@@ -261,19 +261,16 @@ func (s *Server) agyCLIHome() string {
 	return filepath.Join(s.home, ".gemini", "antigravity")
 }
 
-func (s *Server) listActiveAgyPanes(_ map[string]bool) {}
-
 // recentAgyCLI uses transcript mtimes because the summary may have a zero
 // timestamp even after the first message. Only the standalone CLI store counts.
-func (s *Server) recentAgyCLI(listed map[string]bool, now time.Time) []desktopRow {
+func (s *Server) recentAgyCLI() []desktopRow {
 	root := filepath.Join(s.home, ".gemini", "antigravity-cli")
 	brain := filepath.Join(root, "brain")
 	entries, _ := os.ReadDir(brain)
-	cutoff := now.Add(-desktopWindow)
 	var candidates []desktopRow
 	for _, entry := range entries {
 		id := entry.Name()
-		if !entry.IsDir() || !conversationRe.MatchString(id) || listed[sessionExcludeKey("agy", id)] {
+		if !entry.IsDir() || !conversationRe.MatchString(id) {
 			continue
 		}
 		d := desktopRow{id: "ag-cli-" + id, kind: "agy", app: appAgyCLI, session: id, format: "agy"}
@@ -283,52 +280,64 @@ func (s *Server) recentAgyCLI(listed map[string]bool, now time.Time) []desktopRo
 				d.path, d.updated = path, fi.ModTime()
 			}
 		}
-		if d.path != "" && !d.updated.Before(cutoff) {
+		if d.path != "" {
 			candidates = append(candidates, d)
 		}
 	}
 	if len(candidates) == 0 {
 		return nil
 	}
-	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].updated.After(candidates[j].updated) })
-	var meta *sql.Stmt
-	if index := filepath.Join(root, "conversation_summaries.db"); isFile(index) {
-		db, err := sql.Open("sqlite", sqliteURI(index, "mode=ro&_pragma=busy_timeout(2000)"))
-		if err != nil {
-			return nil
-		}
-		defer db.Close()
-		meta, err = db.Prepare(`SELECT title, preview, workspace_uris, nesting_depth, killed
-			FROM conversation_summaries WHERE conversation_id = ?`)
-		if err != nil {
-			return nil
-		}
-		defer meta.Close()
+	index := filepath.Join(root, "conversation_summaries.db")
+	if !isFile(index) {
+		return candidates
 	}
-	var rows []desktopRow
-	for _, d := range candidates {
-		if meta != nil {
-			var title, preview, raw sql.NullString
-			var depth, killed int
-			err := meta.QueryRow(d.session).Scan(&title, &preview, &raw, &depth, &killed)
-			if (err != nil && err != sql.ErrNoRows) || depth != 0 || killed != 0 {
-				continue
-			}
-			d.title = messageTitle(title.String)
-			if d.title == "" {
-				d.title = messageTitle(preview.String)
-			}
-			var uris []string
-			if json.Unmarshal([]byte(raw.String), &uris) == nil && len(uris) > 0 {
-				d.cwd = agyCLIWorkspace(uris[0])
-			}
+	db, err := sql.Open("sqlite", sqliteURI(index, "mode=ro&_pragma=busy_timeout(2000)"))
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+	// One read snapshot, including the exclusions. A missing summary is
+	// normal for a new transcript, unlike a killed or nested conversation.
+	meta, err := db.Query(`SELECT conversation_id, title, preview, workspace_uris, nesting_depth, killed FROM conversation_summaries`)
+	if err != nil {
+		return nil
+	}
+	defer meta.Close()
+	byID := make(map[string]*desktopRow, len(candidates))
+	for i := range candidates {
+		byID[candidates[i].session] = &candidates[i]
+	}
+	for meta.Next() {
+		var id string
+		var title, preview, raw sql.NullString
+		var depth, killed int
+		if meta.Scan(&id, &title, &preview, &raw, &depth, &killed) != nil {
+			continue
 		}
+		d := byID[id]
+		if d == nil {
+			continue
+		}
+		if depth != 0 || killed != 0 {
+			delete(byID, id)
+			continue
+		}
+		d.title = messageTitle(title.String)
 		if d.title == "" {
-			d.title = firstUserLine(d.path, d.format)
+			d.title = messageTitle(preview.String)
 		}
-		rows = append(rows, d)
-		if len(rows) == desktopMax {
-			break
+		var uris []string
+		if json.Unmarshal([]byte(raw.String), &uris) == nil && len(uris) > 0 {
+			d.cwd = agyCLIWorkspace(uris[0])
+		}
+	}
+	if meta.Err() != nil {
+		return nil
+	}
+	rows := candidates[:0]
+	for _, d := range candidates {
+		if byID[d.session] != nil {
+			rows = append(rows, d)
 		}
 	}
 	return rows

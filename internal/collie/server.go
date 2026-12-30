@@ -50,7 +50,8 @@ type Server struct {
 	auths   *Auth // hub only: paired devices and computers
 	node    bool  // serving the node API inside a tunnel (no auth, no super)
 
-	receipts *sql.DB // durable claims on this hub or node
+	receipts      *sql.DB // durable claims on this hub or node
+	receiptReader *sql.DB // node-only read pool for worker discovery
 
 	port       int      // hub only: listening port, for addresses
 	publicURLs []string // hub only: addresses given with -url, shown first

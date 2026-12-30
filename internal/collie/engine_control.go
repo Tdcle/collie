@@ -170,6 +170,7 @@ func (s *Server) engineOp(ctx context.Context, op string, q url.Values, body jso
 	}
 	var value any
 	var err error
+	resumed := op == "open" && claimed.ThreadID != ""
 	if op == "open" {
 		var spec OpenSpec
 		if err = json.Unmarshal(body, &spec); err == nil && spec.Identity != nil {
@@ -183,7 +184,7 @@ func (s *Server) engineOp(ctx context.Context, op string, q url.Values, body jso
 		if err == nil {
 			_, value, err = s.engines.open(ctx, spec, func(ref SessionRef) error {
 				claimed = ref
-				if e := s.updateEngineReceipt(q.Get("opID"), ref, 0, []byte("{}"), "claimed"); e != nil {
+				if e := s.updateEngineReceipt(q.Get("opID"), ref, resumed, 0, []byte("{}"), "claimed"); e != nil {
 					return &engineHTTPError{503, e.Error()}
 				}
 				return nil
@@ -263,7 +264,7 @@ func (s *Server) engineOp(ctx context.Context, op string, q url.Values, body jso
 		if code != 200 {
 			state = "failed"
 		}
-		if err = s.updateEngineReceipt(q.Get("opID"), claimed, code, raw, state); err != nil {
+		if err = s.updateEngineReceipt(q.Get("opID"), claimed, resumed, code, raw, state); err != nil {
 			return engineStorageFailure(err)
 		}
 	}

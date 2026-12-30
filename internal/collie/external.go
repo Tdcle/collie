@@ -328,11 +328,10 @@ func (s *Server) externalSessions() []*External {
 	}
 	// The desktop apps' conversations, running or resting (desktop.go).
 	list = append(list, s.desktopSessions(regs, listed, now)...)
-	// Collie's own workers (while they run, and their history after)
-	// are listed as Collie's, not as the computer's other sessions.
+	// Native sessions are bucketed by identity. A title is user-editable.
 	kept := list[:0]
 	for _, e := range list {
-		if !collieSession(e.Title) {
+		if e.Kind == "codex" || e.Kind == "agy" || !collieSession(e.Title) {
 			kept = append(kept, e)
 		}
 	}

@@ -59,7 +59,7 @@ func (sp *Super) engineSessions(list []*External) []*External {
 		e := &External{ID: w.engineExternalID(), Machine: w.Machine, Session: w.Session, Kind: kinds[w.Kind], Cwd: w.Cwd, Title: w.Name, Started: w.CreatedAt, Run: w.Run, Status: w.Status, CanSend: true, Live: true}
 		found := false
 		for i, old := range list {
-			if old.ID == e.ID {
+			if old.ID == e.ID || (e.Session != "" && old.Machine == e.Machine && old.Session == e.Session && normSessionKind(old.Kind) == normSessionKind(e.Kind)) {
 				list[i] = e
 				found = true
 				break

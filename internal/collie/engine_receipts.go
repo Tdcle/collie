@@ -47,8 +47,12 @@ func migrateEngineOps(db *sql.DB) error {
 
 func refJSON(ref SessionRef) string { b, _ := json.Marshal(ref); return string(b) }
 
-func (s *Server) updateEngineReceipt(id string, ref SessionRef, status int, raw []byte, state string) error {
-	r, err := s.receipts.Exec(`UPDATE engine_ops SET session_ref=?,updated_at=?,status=?,response=?,result_state=? WHERE op_id=? AND boot_id=? AND status=0`, refJSON(ref), time.Now().UnixMilli(), status, raw, state, id, s.engines.bootID)
+func (s *Server) updateEngineReceipt(id string, ref SessionRef, resumed bool, status int, raw []byte, state string) error {
+	// Keep the original open intent in the private receipt, including across
+	// recovery. Resuming a personal conversation does not make it a worker.
+	b, _ := json.Marshal(workerOpen{SessionRef: ref, Resumed: resumed})
+	identity := string(b)
+	r, err := s.receipts.Exec(`UPDATE engine_ops SET session_ref=?,updated_at=?,status=?,response=?,result_state=? WHERE op_id=? AND boot_id=? AND status=0`, identity, time.Now().UnixMilli(), status, raw, state, id, s.engines.bootID)
 	if err != nil {
 		return err
 	}
@@ -115,7 +119,7 @@ func (s *Server) readEngineReceipt(ctx context.Context, id, op, digest string, w
 	// cannot prove which send/answer produced it.
 	if status == 0 && op == "open" && valid {
 		raw = []byte(refJSON(ref))
-		if err = s.updateEngineReceipt(id, ref, 200, raw, "ok"); err != nil {
+		if err = s.updateEngineReceipt(id, ref, want.ThreadID != "", 200, raw, "ok"); err != nil {
 			return engineStorageFailure(err)
 		}
 		return 200, raw

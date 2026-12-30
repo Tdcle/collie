@@ -72,18 +72,15 @@ func TestAgyCLIHistoryWindowAndLimit(t *testing.T) {
 	root := filepath.Join(s.home, ".gemini", "antigravity-cli")
 	now := time.Now().Truncate(time.Second)
 	id := func(n int) string { return fmt.Sprintf("88888888-0000-0000-0000-%012d", n) }
-	for i, at := range []time.Time{now.Add(-desktopWindow), now.Add(-desktopWindow - time.Second)} {
-		agyFixtureTranscript(t, root, id(i), "transcript.jsonl", at)
-	}
-	if rows := s.recentAgyCLI(nil, now); len(rows) != 1 || rows[0].session != id(0) {
-		t.Fatalf("7-day boundary: %+v", rows)
-	}
-	for i := 1; i <= 23; i++ {
-		agyFixtureTranscript(t, root, id(i), "transcript.jsonl", now.Add(-time.Duration(i)*time.Hour))
+	for i := 1; i <= 44; i++ {
+		agyFixtureTranscript(t, root, id(i), "transcript.jsonl", now.Add(-time.Duration(i)*24*time.Hour))
 	}
 	listed := map[string]bool{sessionExcludeKey("agy", id(1)): true, sessionExcludeKey("codex", id(2)): true}
-	rows := s.recentAgyCLI(listed, now)
-	if len(rows) != 20 {
+	forgetDesktopRows()
+	t.Cleanup(forgetDesktopRows)
+	all, _, _ := s.desktopRows()
+	rows := quotaRows(all, listed, nil)
+	if len(rows) != 40 {
 		t.Fatalf("got %d recent sessions", len(rows))
 	}
 	for i, row := range rows {
@@ -104,7 +101,7 @@ func TestAgyCLIExplicitLiveConversation(t *testing.T) {
 		if e.Session != id || e.path != path {
 			t.Fatalf("live %v: %+v", args, e)
 		}
-		if rows := s.recentAgyCLI(map[string]bool{sessionExcludeKey(e.Kind, e.Session): true}, time.Now()); len(rows) != 0 {
+		if rows := quotaRows(s.recentAgyCLI(), map[string]bool{sessionExcludeKey(e.Kind, e.Session): true}, nil); len(rows) != 0 {
 			t.Fatalf("history duplicates live session: %+v", rows)
 		}
 	}

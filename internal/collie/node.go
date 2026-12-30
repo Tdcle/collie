@@ -148,6 +148,12 @@ func runNodeContext(parent context.Context, args []string) int {
 	srv.initReceipts(dir)
 	if srv.receipts != nil {
 		defer srv.receipts.Close()
+		srv.receiptReader, err = openReadOnlyDB(filepath.Join(dir, "herd.db"), nil)
+		if err != nil {
+			log.Printf("worker discovery unavailable: %v", err)
+		} else {
+			defer srv.receiptReader.Close()
+		}
 	}
 	srv.initEngines()
 	defer srv.closeEngines()

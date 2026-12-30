@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,7 +25,7 @@ import (
 // The desktop apps (Claude, Codex, Antigravity) keep their own lists of
 // conversations. Collie reads those lists, so a conversation shows whether or
 // not it runs right now, the way the app's own sidebar shows it: the running
-// ones, and the rest of the last week. Each app is read its own way, read-only:
+// ones, and recent history. Each app is read its own way, read-only:
 //
 //   - Claude: the desktop app's session index, one JSON per session under
 //     ~/Library/Application Support/Claude/claude-code-sessions (title,
@@ -37,8 +36,9 @@ import (
 //   - Antigravity: its conversation index, ~/.gemini/antigravity/conversation_summaries.db.
 
 const (
-	desktopWindow = 7 * 24 * time.Hour
-	desktopMax    = 20 // per app
+	desktopWindow      = 7 * 24 * time.Hour
+	desktopPersonalMax = 40
+	desktopWorkerMax   = 20
 )
 
 const (
@@ -54,6 +54,9 @@ type desktopRow struct {
 	session, title, cwd string
 	path, format        string
 	created, updated    time.Time
+	worker, managedLive, internal bool
+	logMod              time.Time
+	logSize             int64
 	running             bool // the app says a turn is running (Codex, Antigravity)
 	asking              bool // Codex has an unanswered request_user_input question
 	waiting             bool // stopped, with something still to come (an Antigravity timer)
@@ -68,7 +71,7 @@ var desktopCache struct {
 	winUp bool // Windows Codex desktop process is running (no external IPC bus)
 }
 
-// desktopRows reads the apps' indexes, at most every 10 seconds.
+// desktopRows reads the apps' indexes, at most every 5 seconds.
 func (s *Server) desktopRows() ([]desktopRow, bool, bool) {
 	desktopCache.Lock()
 	defer desktopCache.Unlock()
@@ -77,8 +80,10 @@ func (s *Server) desktopRows() ([]desktopRow, bool, bool) {
 	}
 	var rows []desktopRow
 	rows = append(rows, s.claudeDesktopRows()...)
-	rows = append(rows, s.codexAppRows()...)
-	rows = append(rows, s.agyDesktopRows()...)
+	rows = append(rows, s.codexAppRows(desktopCache.rows)...)
+	rows = append(rows, mergeAgyRows(s.agyDesktopRows(), s.recentAgyCLI())...)
+	s.classifyDesktopRows(rows)
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].updated.After(rows[j].updated) })
 	appUp := s.codexAppUp()
 	winUp := !appUp && runtime.GOOS == "windows" && codexDesktopProcRunning()
 	desktopCache.at, desktopCache.rows, desktopCache.app, desktopCache.winUp = time.Now(), rows, appUp, winUp
@@ -89,26 +94,13 @@ func forgetDesktopRows() {
 	desktopCache.Lock()
 	desktopCache.at = time.Time{}
 	desktopCache.Unlock()
+	forgetAgyFirstCache()
 }
 
 // desktopSessions turns the apps' rows into sessions, joined with what runs
 // now: Claude desktop processes (regs) and terminal agents already listed.
 func (s *Server) desktopSessions(regs map[int]*claudeReg, listed map[string]bool, now time.Time) []*External {
 	rows, appUp, winUp := s.desktopRows()
-	if isDir(filepath.Join(s.home, ".gemini", "antigravity-cli", "brain")) {
-		s.listActiveAgyPanes(listed)
-	}
-	if cli := s.recentAgyCLI(listed, now); len(cli) > 0 {
-		rows = slices.Clone(rows) // the desktop cache is shared between requests
-		for _, d := range cli {
-			i := slices.IndexFunc(rows, func(r desktopRow) bool { return r.app == appAgy && r.session == d.session })
-			if i < 0 {
-				rows = append(rows, d)
-			} else if app := rows[i]; !app.running && !app.waiting && (app.path == "" || !app.updated.After(d.updated)) {
-				rows[i] = d
-			}
-		}
-	}
 	bySession := map[string]*claudeReg{}
 	for _, r := range regs {
 		if strings.HasPrefix(r.Entrypoint, "claude-desktop") {
@@ -116,16 +108,9 @@ func (s *Server) desktopSessions(regs map[int]*claudeReg, listed map[string]bool
 		}
 	}
 	var out []*External
-	for _, d := range rows {
-		if listed[sessionExcludeKey(d.kind, d.session)] {
-			continue
-		}
+	for _, d := range quotaRows(rows, listed, bySession) {
 		e := &External{ID: d.id, Kind: d.kind, Cwd: d.cwd, App: d.app, Started: d.created, Session: d.session, Title: d.title, Updated: d.updated, Run: d.run, path: d.path, format: d.format, desktop: true}
-		if e.path != "" {
-			if fi, err := os.Stat(e.path); err == nil && fi.ModTime().After(e.Updated) {
-				e.Updated = fi.ModTime()
-			}
-		}
+
 		switch d.kind {
 		case "claude":
 			if r := bySession[d.session]; r != nil {
@@ -178,6 +163,9 @@ func (s *Server) desktopSessions(regs map[int]*claudeReg, listed map[string]bool
 			} else {
 				e.CanTakeOver = !e.Live && e.Session != "" && e.Cwd != ""
 			}
+		}
+		if d.managedLive {
+			e.Live, e.CanTakeOver = true, false
 		}
 		out = append(out, e)
 	}
@@ -338,16 +326,11 @@ func (s *Server) claudeDesktopRows() []desktopRow {
 			}
 			d := desktopRow{id: "cd-" + local, kind: "claude", app: appClaude, session: v.CliSessionID, title: v.Title, cwd: cwd, created: time.UnixMilli(v.Created), updated: last}
 			d.path, d.format = s.findTranscript("claude", "id", v.CliSessionID, "", "")
+			if fi, err := os.Stat(d.path); err == nil && fi.ModTime().After(d.updated) {
+				d.updated = fi.ModTime()
+			}
 			rows = append(rows, d)
 		}
-	}
-	return newestRows(rows)
-}
-
-func newestRows(rows []desktopRow) []desktopRow {
-	sort.Slice(rows, func(i, j int) bool { return rows[i].updated.After(rows[j].updated) })
-	if len(rows) > desktopMax {
-		rows = rows[:desktopMax]
 	}
 	return rows
 }
@@ -520,7 +503,7 @@ func (s *Server) findCodexRolloutSingle(value string) (string, string) {
 	return "", ""
 }
 
-func (s *Server) codexAppRows() []desktopRow {
+func (s *Server) codexAppRows(previous []desktopRow) []desktopRow {
 	path := s.codexStateDB()
 	if path == "" {
 		return nil
@@ -530,15 +513,22 @@ func (s *Server) codexAppRows() []desktopRow {
 		return nil
 	}
 	defer db.Close()
-	q := `SELECT id, COALESCE(NULLIF(name,''), NULLIF(title,''), first_user_message), cwd, rollout_path,
+	q := `SELECT id, substr(COALESCE(NULLIF(name,''), NULLIF(title,''), first_user_message, ''),1,1024), cwd, rollout_path,
 		COALESCE(created_at_ms, created_at*1000), COALESCE(updated_at_ms, updated_at*1000), COALESCE(originator, ''),
 		COALESCE(model, ''), COALESCE(reasoning_effort, '')
-		FROM threads WHERE archived = 0 AND source = 'vscode' AND updated_at > ? ORDER BY updated_at DESC LIMIT ?`
-	res, err := db.Query(q, time.Now().Add(-desktopWindow).Unix(), desktopMax)
+		FROM threads WHERE archived = 0 AND source = 'vscode' ORDER BY updated_at DESC, id`
+	res, err := db.Query(q)
 	if err != nil {
 		return nil
 	}
 	defer res.Close()
+	// Only probe a recent rollout tail again when the file changed.
+	prior := make(map[string]desktopRow)
+	for _, d := range previous {
+		if d.kind == "codex" && !d.logMod.IsZero() {
+			prior[d.path] = d
+		}
+	}
 	var rows []desktopRow
 	for res.Next() {
 		var id, title, cwd, rollout, originator, model, effort string
@@ -557,11 +547,21 @@ func (s *Server) codexAppRows() []desktopRow {
 		if model != "" || effort != "" {
 			run = &[2]string{model, effort}
 		}
-		d := desktopRow{id: "cx-" + id, kind: "codex", app: app, session: id, title: messageTitle(title), cwd: cwd, created: time.UnixMilli(created), updated: time.UnixMilli(updated), run: run}
-		if isFile(rollout) {
+		d := desktopRow{id: "cx-" + id, kind: "codex", app: app, worker: strings.EqualFold(originator, "collie"), session: id, title: messageTitle(title), cwd: cwd, created: time.UnixMilli(created), updated: time.UnixMilli(updated), run: run}
+		if fi, err := os.Stat(rollout); err == nil && fi.Mode().IsRegular() {
 			d.path, d.format = rollout, "codex"
-			d.running = codexTurnRunning(rollout)
-			d.asking = codexHasOpenQuestion(rollout)
+			if fi.ModTime().After(d.updated) {
+				d.updated = fi.ModTime()
+			}
+			if age := time.Since(fi.ModTime()); age <= 24*time.Hour {
+				d.logMod, d.logSize = fi.ModTime(), fi.Size()
+				if old := prior[rollout]; old.logMod.Equal(d.logMod) && old.logSize == d.logSize {
+					d.running, d.asking = old.running && age <= 20*time.Minute, old.asking
+				} else {
+					d.running = codexTurnRunning(rollout)
+					d.asking = codexHasOpenQuestion(rollout)
+				}
+			}
 		}
 		rows = append(rows, d)
 	}
@@ -922,9 +922,8 @@ func (s *Server) agyDesktopRows() []desktopRow {
 	defer db.Close()
 	// not_fully_idle: the turn is over but the agent will be back on its own
 	// (it set a timer, or a command runs in the background).
-	res, err := db.Query(`SELECT conversation_id, title, preview, workspace_uris, status, not_fully_idle, last_modified_time, last_user_input_time
-		FROM conversation_summaries WHERE nesting_depth = 0 AND killed = 0 AND last_modified_time > ?
-		ORDER BY last_modified_time DESC LIMIT ?`, time.Now().Add(-desktopWindow).UTC().Format("2006-01-02 15:04:05"), desktopMax)
+	res, err := db.Query(`SELECT conversation_id, coalesce(title,''), coalesce(preview,''), coalesce(workspace_uris,''), status, not_fully_idle, last_modified_time, last_user_input_time
+		FROM conversation_summaries WHERE nesting_depth = 0 AND killed = 0 ORDER BY last_modified_time DESC, conversation_id`)
 	if err != nil {
 		return nil
 	}
@@ -949,8 +948,15 @@ func (s *Server) agyDesktopRows() []desktopRow {
 		d := desktopRow{id: "ag-" + id, kind: "agy", app: appAgy, session: id, title: messageTitle(title), cwd: cwd,
 			created: sqlTime(input), updated: sqlTime(mod), running: status == "CASCADE_RUN_STATUS_RUNNING"}
 		d.waiting = !d.running && notIdle
-		if f := filepath.Join(root, "brain", id, ".system_generated", "logs", "transcript.jsonl"); isFile(f) {
+		f := filepath.Join(root, "brain", id, ".system_generated", "logs", "transcript.jsonl")
+		if fi, err := os.Stat(f); err == nil && fi.Mode().IsRegular() {
 			d.path, d.format = f, "agy"
+			if fi.ModTime().After(d.updated) {
+				d.updated = fi.ModTime()
+			}
+		}
+		if d.updated.IsZero() && !d.running && !d.waiting {
+			continue
 		}
 		rows = append(rows, d)
 	}
