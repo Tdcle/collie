@@ -1098,7 +1098,14 @@ func (sp *Super) queueWorkerTarget(to, text, thread, pane string, policy *follow
 		if err != nil {
 			return "", err
 		}
-		wk = sp.workerMatchesRefLocked(ref)
+		checkRef := ref
+		if structuredDriver(snapshot.Driver) {
+			// Native follow-ups bind new AttemptIDs asynchronously in pollEngine
+			// on the same worker generation/handle/session; advancing AttemptID
+			// does not mean the worker was replaced.
+			checkRef.AttemptID = ""
+		}
+		wk = sp.workerMatchesRefLocked(checkRef)
 		if wk == nil || wk.Ended || wk.Stopped || sp.workerStoppingLocked(wk) {
 			return "", errors.New("worker changed during follow-up; check collie show before retrying")
 		}
