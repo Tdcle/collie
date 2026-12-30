@@ -11,6 +11,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -245,6 +247,7 @@ func TestGitInspectTemporaryWorkspace(t *testing.T) {
 		t.Fatal(remote)
 	}
 	inspect("win", secretsDir(f.node.home), 400, "invalid_request")
+	f.hub.invalidateProjectGitCache("win", dir)
 	f.tunnel.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" || r.URL.Path != "/node/git/inspect" {
 			t.Fatal(r.URL)
@@ -252,6 +255,7 @@ func TestGitInspectTemporaryWorkspace(t *testing.T) {
 		fmt.Fprint(w, `{"branches":[],"remotes":{"origin":"https://user:secret@github.com/o/r","bad /name":"o/r","upstream":"o/r"}}`)
 	})
 	inspect("win", dir, 200, `"remotes":{"upstream":"o/r"}`)
+	f.hub.invalidateProjectGitCache("win", dir)
 	f.tunnel.handler = http.NotFoundHandler()
 	inspect("win", dir, 409, "node_upgrade_required")
 	f.machine.Online = false
@@ -343,4 +347,320 @@ func TestGitInspectAndProjectGitActiveWorkers(t *testing.T) {
 			t.Fatalf("%s response unexpectedly included active_workers/root: %s", op.op, raw)
 		}
 	}
+}
+
+func TestGitBranchFastInspectEdgeCases(t *testing.T) {
+	t.Parallel()
+	s := &Server{home: t.TempDir()}
+
+	// 1. Unborn branch: clean then dirty with untracked file.
+	unborn := filepath.Join(s.home, "unborn repo")
+	if err := os.MkdirAll(unborn, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "init", "-b", "unborn", unborn).CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
+	}
+	st, code := s.runBranch(t.Context(), "inspect", nodeGitRequest{Cwd: unborn})
+	if code != "" || st.Head != "" || st.Branch != "unborn" || st.Dirty {
+		t.Fatalf("unborn clean: st=%+v code=%q", st, code)
+	}
+	if err := os.WriteFile(filepath.Join(unborn, "draft.txt"), []byte("hi"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, code = s.runBranch(t.Context(), "inspect", nodeGitRequest{Cwd: unborn})
+	if code != "" || st.Head != "" || st.Branch != "unborn" || !st.Dirty {
+		t.Fatalf("unborn dirty: st=%+v code=%q", st, code)
+	}
+
+	// 2. Inspecting inside .git directory returns not_git_repo.
+	if _, code := s.runBranch(t.Context(), "inspect", nodeGitRequest{Cwd: filepath.Join(unborn, ".git")}); code != "not_git_repo" {
+		t.Fatalf("inside .git: code=%q, want not_git_repo", code)
+	}
+
+	// 3. Space path + detached HEAD + linked worktree + worktreeConfig + comments.
+	parent := filepath.Join(s.home, "my space repo")
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "init", "-b", "main", parent).CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
+	}
+	for _, args := range [][]string{
+		{"config", "user.name", "test"},
+		{"config", "user.email", "test@example.org"},
+		{"config", "extensions.worktreeConfig", "true"},
+	} {
+		if out, err := exec.Command("git", append([]string{"-C", parent}, args...)...).CombinedOutput(); err != nil {
+			t.Fatal(err, string(out))
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(parent, "sub dir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(parent, "sub dir", "f.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", parent, "add", ".").CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
+	}
+	if out, err := exec.Command("git", "-C", parent, "commit", "-m", "init").CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
+	}
+	headOut, err := exec.Command("git", "-C", parent, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := strings.TrimSpace(string(headOut))
+	cfg := `[extensions]
+	worktreeConfig = true # inline comment
+[remote "origin"]
+	url = https://u:secret@github.com/team/main-repo.git ; trailing comment
+[remote.legacy]
+	url = git@github.com:org/legacy.git
+[remote "unsafe"]
+	url = https://github.com.evil/o/r.git
+`
+	if err := os.WriteFile(filepath.Join(parent, ".git", "config"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	work := filepath.Join(s.home, "linked space wt")
+	if out, err := exec.Command("git", "-C", parent, "worktree", "add", "--detach", work, head).CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
+	}
+	_, wtGitDir, _, ok := resolveGitDirs(work)
+	if !ok {
+		t.Fatal("resolveGitDirs failed for linked worktree")
+	}
+	wtCfg := "[remote \"origin\"]\n\turl = \"https://github.com/team/wt-override.git\"\n"
+	if err := os.WriteFile(filepath.Join(wtGitDir, "config.worktree"), []byte(wtCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, code = s.runBranch(t.Context(), "inspect", nodeGitRequest{Cwd: work})
+	if code != "" || st.Head != head || st.Branch != "" || st.Dirty {
+		t.Fatalf("detached linked worktree: st=%+v code=%q", st, code)
+	}
+	if st.Remotes["origin"] != "team/wt-override" || st.Remotes["legacy"] != "org/legacy" || st.Remotes["unsafe"] != "" {
+		t.Fatalf("unexpected remotes: %+v", st.Remotes)
+	}
+	stSub, code := s.runBranch(t.Context(), "inspect", nodeGitRequest{Cwd: filepath.Join(parent, "sub dir")})
+	if code != "" || stSub.Head != head || stSub.Branch != "main" || stSub.Remotes["origin"] != "team/main-repo" {
+		t.Fatalf("space subdir: st=%+v code=%q", stSub, code)
+	}
+}
+
+func TestProjectGitInspectCacheSWRAndInvalidation(t *testing.T) {
+	f, _ := githubFixture(t)
+	c := gitInspectCacheFor(f.hub)
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	c.nowFn = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+	c.freshTTL = 12 * time.Second
+	c.staleTTL = 30 * time.Second
+
+	head := strings.Repeat("a", 40)
+	var calls atomic.Int32
+	var branchMu sync.Mutex
+	branch := "main"
+	refreshDone := make(chan struct{}, 4)
+	slowStarted := make(chan struct{}, 1)
+	slowRelease := make(chan struct{})
+	var blockNext atomic.Bool
+	f.machine.Home = `C:\Users\Alice`
+	f.machine.OS = "windows"
+	f.machine.Online = true
+	f.tunnel.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var q nodeGitRequest
+		_ = json.NewDecoder(r.Body).Decode(&q)
+		if q.Cwd == "" {
+			q.Cwd = `C:\Users\Alice\repo`
+		}
+		if blockNext.CompareAndSwap(true, false) {
+			select {
+			case slowStarted <- struct{}{}:
+			default:
+			}
+			<-slowRelease
+		}
+		branchMu.Lock()
+		b := branch
+		branchMu.Unlock()
+		if strings.HasSuffix(r.URL.Path, "/create") || strings.HasSuffix(r.URL.Path, "/switch") {
+			b = "topic"
+		}
+		writeJSON(w, 200, branchState{
+			Root:     q.Cwd,
+			Head:     head,
+			Branch:   b,
+			Branches: []string{"main", "topic"},
+			Dirty:    false,
+			Remotes:  map[string]string{"origin": "o/r"},
+		})
+		select {
+		case refreshDone <- struct{}{}:
+		default:
+		}
+	})
+
+	p := &Project{Machine: "win", Cwd: `C:\Users\Alice\repo`}
+	// 1. Concurrent cold misses coalesce to a single tunnel call and deep-copy remotes.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			st, code := f.hub.projectGit(t.Context(), p, "inspect", branchChange{})
+			if code != "" || st.Branch != "main" {
+				t.Errorf("concurrent inspect: st=%+v code=%q", st, code)
+			}
+			st.Remotes["mutated"] = "evil/repo"
+		}()
+	}
+	wg.Wait()
+	if calls.Load() != 1 {
+		t.Fatalf("singleflight cold miss calls = %d, want 1", calls.Load())
+	}
+
+	// 2. Fresh TTL hit serves cached git state (0 calls) while recomputing active_workers.
+	f.sp.mu.Lock()
+	f.sp.st.Workers["w1"] = &Worker{Name: "w1", Machine: "win", Cwd: `C:\Users\Alice\repo`, Status: "working"}
+	f.sp.mu.Unlock()
+	advance(5 * time.Second)
+	st, code := f.hub.projectGit(t.Context(), p, "inspect", branchChange{})
+	if code != "" || calls.Load() != 1 || !slices.Equal(st.ActiveWorkers, []string{"w1"}) || st.Remotes["mutated"] != "" {
+		t.Fatalf("fresh hit: calls=%d st=%+v code=%q", calls.Load(), st, code)
+	}
+
+	// 3. Stale SWR returns stale immediately and refreshes in background.
+	branchMu.Lock()
+	branch = "feature"
+	branchMu.Unlock()
+	advance(10 * time.Second) // age = 15s (between 12s and 30s)
+	// Drain earlier signal.
+	select {
+	case <-refreshDone:
+	default:
+	}
+	st, code = f.hub.projectGit(t.Context(), p, "inspect", branchChange{})
+	if code != "" || st.Branch != "main" {
+		t.Fatalf("SWR stale response: st=%+v code=%q", st, code)
+	}
+	select {
+	case <-refreshDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("SWR background refresh did not complete")
+	}
+	// Wait briefly for store after handler returns.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st, code = f.hub.projectGit(t.Context(), p, "inspect", branchChange{})
+		if st.Branch == "feature" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if code != "" || st.Branch != "feature" {
+		t.Fatalf("post-SWR inspect: st=%+v code=%q", st, code)
+	}
+
+	// 4. Unrelated project stays cached when worker stops on p.
+	pOther := &Project{Machine: "win", Cwd: `C:\Users\Alice\other`}
+	if _, code := f.hub.projectGit(t.Context(), pOther, "inspect", branchChange{}); code != "" {
+		t.Fatalf("other inspect code=%q", code)
+	}
+	beforeStopCalls := calls.Load()
+	f.sp.mu.Lock()
+	att, ok := f.sp.beginWorkerStopLocked(f.sp.st.Workers["w1"], now)
+	if !ok {
+		f.sp.mu.Unlock()
+		t.Fatal("beginWorkerStopLocked failed")
+	}
+	if _, ok := f.sp.commitWorkerStopLocked(att, now); !ok {
+		f.sp.mu.Unlock()
+		t.Fatal("commitWorkerStopLocked failed")
+	}
+	f.sp.mu.Unlock()
+	if _, code := f.hub.projectGit(t.Context(), pOther, "inspect", branchChange{}); code != "" || calls.Load() != beforeStopCalls {
+		t.Fatalf("unrelated project cache evicted: calls=%d want %d", calls.Load(), beforeStopCalls)
+	}
+	if _, code := f.hub.projectGit(t.Context(), p, "inspect", branchChange{}); code != "" || calls.Load() != beforeStopCalls+1 {
+		t.Fatalf("worker stop did not invalidate project cache: calls=%d want %d", calls.Load(), beforeStopCalls+1)
+	}
+
+	// 5. Mutation generation guard prevents an in-flight pre-invalidation inspect from repopulating stale state.
+	f.hub.invalidateProjectGitCache("win", p.Cwd)
+	branchMu.Lock()
+	branch = "stale-before-switch"
+	branchMu.Unlock()
+	blockNext.Store(true)
+	flightErr := make(chan string, 1)
+	go func() {
+		_, fc := f.hub.projectGit(t.Context(), p, "inspect", branchChange{})
+		flightErr <- fc
+	}()
+	select {
+	case <-slowStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("slow inspect never started")
+	}
+	branchMu.Lock()
+	branch = "after-switch"
+	branchMu.Unlock()
+	if _, code := f.hub.projectGit(t.Context(), p, "switch", branchChange{Name: "topic", ExpectedHead: head}); code != "" {
+		t.Fatalf("switch failed: %q", code)
+	}
+	close(slowRelease)
+	<-flightErr
+	st, code = f.hub.projectGit(t.Context(), p, "inspect", branchChange{})
+	if code != "" || st.Branch != "after-switch" {
+		t.Fatalf("stale flight poisoned cache: st=%+v code=%q", st, code)
+	}
+
+	// 6. Offline node returns machine_offline even when cache is warm.
+	f.machine.Online = false
+	if _, code := f.hub.projectGit(t.Context(), p, "inspect", branchChange{}); code != "machine_offline" {
+		t.Fatalf("offline inspect: code=%q, want machine_offline", code)
+	}
+}
+
+func BenchmarkGitInspectLocal(b *testing.B) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		b.Fatal(err)
+	}
+	root, _, _, ok := resolveGitDirs(cwd)
+	if !ok {
+		b.Skip("not inside a git repo")
+	}
+	s := &Server{home: filepath.Dir(root)}
+	b.Run("legacy_7_serial", func(b *testing.B) {
+		ctx := b.Context()
+		for i := 0; i < b.N; i++ {
+			r, _ := branchGit(ctx, root, "rev-parse", "--show-toplevel")
+			_, _ = branchGit(ctx, r, "for-each-ref", "--format=%(refname:strip=2)", "refs/heads/")
+			_, _ = branchGit(ctx, r, "symbolic-ref", "--quiet", "HEAD")
+			_, _ = branchGit(ctx, r, "config", "--local", "--no-includes", "-z", "--get-regexp", `^remote\..*\.url$`)
+			_, _ = branchGit(ctx, r, "rev-parse", "--absolute-git-dir")
+			_, _ = branchGit(ctx, r, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none")
+			_, _ = branchGit(ctx, r, "rev-parse", "--verify", "HEAD")
+		}
+	})
+	b.Run("fast_2_concurrent", func(b *testing.B) {
+		ctx := b.Context()
+		for i := 0; i < b.N; i++ {
+			if _, code := s.runBranch(ctx, "inspect", nodeGitRequest{Cwd: root}); code != "" {
+				b.Fatal(code)
+			}
+		}
+	})
 }

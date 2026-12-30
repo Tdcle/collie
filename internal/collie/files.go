@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,11 +24,59 @@ import (
 // read-only. Bytes go out as an opaque download unless ?as=html or ?as=pdf is
 // requested; ?as=html renders inside a strict opaque-origin CSP sandbox.
 const (
-	fileTextMax     = 1 << 20
-	fileHTMLMax     = 5 << 20
-	fileArtifactMax = 100 << 20
-	htmlSandboxCSP  = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'"
+	fileTextMax              = 1 << 20
+	fileHTMLMax              = 5 << 20
+	fileArtifactMax          = 100 << 20
+	filePreviewDefault       = 64 << 10
+	filePreviewExposeHeaders = "X-Collie-Web, X-File-Kind, X-File-Size, X-File-Path, X-File-Name, X-File-Version, X-File-ModTime, X-File-Mime, X-File-Binary, X-File-Truncated, X-File-Offset, X-File-Length, X-File-Slices"
+	htmlSandboxCSP           = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'"
 )
+
+func boolHeader(v bool) string {
+	if v {
+		return "1"
+	}
+	return "0"
+}
+
+func previewMimeType(p, kind string, sample []byte) string {
+	ext := strings.ToLower(path.Ext(strings.ReplaceAll(p, "\\", "/")))
+	switch ext {
+	case ".md", ".markdown":
+		return "text/markdown; charset=utf-8"
+	case ".csv":
+		return "text/csv; charset=utf-8"
+	case ".tsv":
+		return "text/tab-separated-values; charset=utf-8"
+	case ".json", ".jsonl":
+		return "application/json; charset=utf-8"
+	case ".yaml", ".yml":
+		return "text/yaml; charset=utf-8"
+	case ".toml":
+		return "application/toml"
+	case ".txt", ".log":
+		return "text/plain; charset=utf-8"
+	case ".html", ".htm":
+		return "text/html; charset=utf-8"
+	case ".pdf":
+		return "application/pdf"
+	}
+	if ext != "" {
+		if m := mime.TypeByExtension(ext); m != "" {
+			return m
+		}
+	}
+	if kind == "binary" {
+		return "application/octet-stream"
+	}
+	if len(sample) > 0 {
+		return http.DetectContentType(sample[:min(len(sample), 512)])
+	}
+	if kind == "text" {
+		return "text/plain; charset=utf-8"
+	}
+	return "application/octet-stream"
+}
 
 func isHTMLPath(p string) bool {
 	s := strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
@@ -118,8 +167,9 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 	}
 	as := q.Get("as")
 	isDownload := q.Get("download") == "1"
+	isPreview := q.Get("preview") == "1"
 	p := s.expand(raw)
-	if !isDownload && as == "html" && (!isHTMLPath(raw) || !isHTMLPath(p)) {
+	if !isDownload && !isPreview && as == "html" && (!isHTMLPath(raw) || !isHTMLPath(p)) {
 		writeJSON(w, 400, map[string]any{"error": "仅支持直接打开 .html 或 .htm 文件"})
 		return
 	}
@@ -209,6 +259,88 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 			}
 		}()
 		io.CopyN(w, f, fi.Size())
+		return
+	}
+
+	if isPreview {
+		limit := int64(filePreviewDefault)
+		rawLimit := ""
+		switch {
+		case q.Has("limit"):
+			rawLimit = q.Get("limit")
+		case q.Has("max_bytes"):
+			rawLimit = q.Get("max_bytes")
+		}
+		if rawLimit != "" {
+			n, err := strconv.ParseInt(rawLimit, 10, 64)
+			if err != nil || n < 1 || n > fileTextMax {
+				writeJSON(w, 400, map[string]any{"error": "无效的文件片段"})
+				return
+			}
+			limit = n
+		}
+		var offset int64
+		if q.Has("offset") {
+			n, err := strconv.ParseInt(q.Get("offset"), 10, 64)
+			if err != nil || n < 0 || n > fi.Size() {
+				writeJSON(w, 400, map[string]any{"error": "无效的文件偏移"})
+				return
+			}
+			offset = n
+		}
+		knownBinary := extKind == "image" || extKind == "pdf" || extKind == "video" || extKind == "office" || extKind == "archive"
+		var b []byte
+		kind := extKind
+		isBinary := knownBinary
+		if !knownBinary {
+			if offset > 0 {
+				if _, err := f.Seek(offset, io.SeekStart); err != nil {
+					writeJSON(w, 400, map[string]string{"error": "无法定位文件"})
+					return
+				}
+			}
+			var rerr error
+			b, rerr = io.ReadAll(io.LimitReader(f, limit))
+			if rerr != nil {
+				writeJSON(w, 500, map[string]string{"error": "文件读取失败"})
+				return
+			}
+			if bytes.IndexByte(b[:min(len(b), 8000)], 0) >= 0 {
+				kind = "binary"
+				isBinary = true
+				b = nil
+			} else if kind == "" {
+				kind = "text"
+			}
+		}
+		mimeType := previewMimeType(p, kind, b)
+		truncated := offset+int64(len(b)) < fi.Size()
+		h := w.Header()
+		h.Set("Content-Type", "application/octet-stream")
+		h.Set("Content-Disposition", attachmentDisposition(p))
+		h.Set("Content-Security-Policy", "sandbox")
+		h.Set("Cache-Control", "no-store")
+		h.Set("Content-Length", strconv.Itoa(len(b)))
+		h.Set("X-File-Kind", kind)
+		h.Set("X-File-Size", strconv.FormatInt(fi.Size(), 10))
+		h.Set("X-File-Path", url.PathEscape(s.tilde(p)))
+		h.Set("X-File-Name", url.PathEscape(baseOfPath(p)))
+		h.Set("X-File-Version", version)
+		h.Set("X-File-ModTime", fi.ModTime().UTC().Format(time.RFC3339Nano))
+		h.Set("X-File-Mime", mimeType)
+		h.Set("X-File-Binary", boolHeader(isBinary))
+		h.Set("X-File-Truncated", boolHeader(truncated))
+		h.Set("X-File-Offset", strconv.FormatInt(offset, 10))
+		h.Set("X-File-Length", strconv.Itoa(len(b)))
+		h.Set("X-File-Slices", "1")
+		if h.Get("Access-Control-Expose-Headers") != "" {
+			h.Set("Access-Control-Expose-Headers", filePreviewExposeHeaders)
+		}
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Write(b)
 		return
 	}
 

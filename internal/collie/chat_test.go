@@ -251,6 +251,55 @@ func TestEarlierCursorShortLog(t *testing.T) {
 	}
 }
 
+func TestOpenTailCapsLongTurnAndPagesSeamlessly(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "rollout-long-turn.jsonl")
+	var b strings.Builder
+	b.WriteString(`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"turn-start"}]}}` + "\n")
+	const total = 180
+	for i := 1; i < total; i++ {
+		id := fmt.Sprintf("c%03d", i)
+		fmt.Fprintf(&b, `{"type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"echo %s\"}","call_id":"%s"}}`+"\n", id, id)
+		fmt.Fprintf(&b, `{"type":"response_item","payload":{"type":"function_call_output","call_id":"%s","output":"out-%s"}}`+"\n", id, id)
+	}
+	if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tr := newTranscript(p, "codex")
+	tr.openTail()
+	got := append([]*Message(nil), tr.view()...)
+	if len(got) != maxMessages {
+		t.Fatalf("openTail returned %d messages, want %d", len(got), maxMessages)
+	}
+	cursor := tr.earlierCursor()
+	if cursor == 0 {
+		t.Fatal("expected non-zero earlierCursor after openTail cap")
+	}
+	for pages := 0; cursor > 0; pages++ {
+		if pages > 20 {
+			t.Fatal("too many pages")
+		}
+		msgs, next := earlierMessages(p, "codex", cursor, earlierPage)
+		if len(msgs) == 0 || next >= cursor {
+			t.Fatalf("page %d: len=%d cursor %d -> %d", pages, len(msgs), cursor, next)
+		}
+		got = append(msgs, got...)
+		cursor = next
+	}
+	if len(got) != total {
+		t.Fatalf("reconstructed %d messages, want %d", len(got), total)
+	}
+	if got[0].Kind != "user" || got[0].Text != "turn-start" {
+		t.Fatalf("msg 0 = %+v, want user turn-start", got[0])
+	}
+	for i := 1; i < total; i++ {
+		want := fmt.Sprintf("c%03d", i)
+		if got[i].Kind != "tool" || !strings.Contains(got[i].Input, want) || got[i].Output != "out-"+want {
+			t.Fatalf("msg %d = %+v, want tool %s", i, got[i], want)
+		}
+	}
+}
+
 func TestUnwrapCodexWebTool(t *testing.T) {
 	webRaw := []byte(`"text((await tools.web__run({open:[{ref_id:\"https://tailscale.com/download/linux\"}]})))"`)
 	wName, wIn := unwrapCodexTool("exec", webRaw)

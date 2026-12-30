@@ -2,6 +2,7 @@ package collie
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -210,30 +211,92 @@ func (t *transcript) readAppended() bool {
 	return changed
 }
 
+func (t *transcript) feedTailBytes(buf []byte, start int64) {
+	pos := 0
+	if start > 0 {
+		idx := bytes.IndexByte(buf, '\n')
+		if idx < 0 {
+			t.offset = start
+			t.partial = true
+			return
+		}
+		pos = idx + 1
+		t.began = start + int64(pos)
+		t.offset = t.began
+		t.partial = false
+	} else {
+		t.began = 0
+		t.offset = 0
+		t.partial = false
+	}
+	for pos < len(buf) {
+		rem := buf[pos:]
+		nl := bytes.IndexByte(rem, '\n')
+		if nl < 0 {
+			break
+		}
+		line := rem[:nl+1]
+		t.lineAt = t.offset
+		t.offset += int64(len(line))
+		pos += len(line)
+		t.line(line)
+	}
+}
+
 // openTail reads only the end of a long log: enough of it to fill the view,
-// growing the window when the last few megabytes hold too few messages. A
-// 40 MB Claude session otherwise takes most of a second to open.
+// growing the window when the last chunk holds too few messages. A 40 MB
+// session otherwise takes most of a second to open.
 func (t *transcript) openTail() {
-	fi, err := os.Stat(t.path)
+	f, err := os.Open(t.path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
 	if err != nil {
 		return
 	}
 	anc := t.ancestors
-	for win := int64(1 << 20); ; win *= 4 {
+	size := fi.Size()
+	var lastBuf []byte
+	var lastStart int64
+	exactTail := false
+	for win := int64(512 << 10); ; win *= 4 {
 		*t = *transcriptAtPath(t.path, t.format)
 		t.ancestors = anc
-		if win >= fi.Size() {
-			t.readAppended()
-			break
-		}
-		t.offset, t.partial = fi.Size()-win, true
-		t.readAppended()
-		if len(t.msgs) >= maxMessages/2 {
-			if win < 4<<20 && t.dropped == 0 && len(t.msgs) < maxTurnTail && !hasTurnStart(t.msgs) {
-				continue
+		start := max(size-win, int64(0))
+		want := size - start
+		var buf []byte
+		if want > 0 {
+			buf = make([]byte, want)
+			read := int64(0)
+			for read < want {
+				n, rerr := f.ReadAt(buf[read:], start+read)
+				read += int64(n)
+				if rerr != nil {
+					break
+				}
 			}
+			buf = buf[:read]
+			if read > 0 {
+				t.feedTailBytes(buf, start)
+			}
+			exactTail = read == want
+		} else {
+			exactTail = true
+		}
+		lastBuf, lastStart = buf, start
+		if start == 0 || len(t.msgs) >= maxMessages || (len(t.msgs) >= maxMessages/2 && win >= 2<<20) {
 			break
 		}
+	}
+	if t.format == "codex" && t.limit == 0 && exactTail {
+		recordCodexTailBytes(t.path, size, fi.ModTime(), lastBuf, lastStart)
+	}
+	if len(t.msgs) > maxMessages {
+		trim := len(t.msgs) - maxMessages
+		t.dropped += trim
+		t.msgs = append([]*Message(nil), t.msgs[trim:]...)
 	}
 	if len(anc) > 0 && len(t.msgs) < maxMessages {
 		need := maxMessages - len(t.msgs)

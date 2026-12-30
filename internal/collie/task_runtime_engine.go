@@ -258,12 +258,19 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 	case cur.LastError != "":
 		status = "error"
 	}
+	prevStatus := cur.Status
 	if cur.Status != status || cur.ApprovalID != card {
 		cur.Status = status
 		cur.ApprovalID = card
 		sp.ledger.notifyEngineEvents(cur.HandleID)
 		sp.markWorkerDirtyLocked(w.Name)
 		sp.wakeSubscribersLocked()
+	}
+	var invGit bool
+	var invMachine, invCwd, invWT, invRepo string
+	if cur.Ended || (prevStatus == "working" && status != "working") {
+		invGit = true
+		invMachine, invCwd, invWT, invRepo = cur.Machine, cur.Cwd, cur.WorktreePath, cur.WorktreeRepo
 	}
 	if cur.Ended {
 		sp.cancelWorkerRetryLocked(cur.Name)
@@ -277,6 +284,9 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 		}
 	}
 	sp.mu.Unlock()
+	if invGit {
+		sp.invalidateWorkerGitCache(invMachine, invCwd, invWT, invRepo)
+	}
 
 	if headID == "" {
 		return nil
@@ -649,6 +659,7 @@ func (sp *Super) engineUnavailable(w Worker, page EngineEventPage, err error) er
 		return err
 	}
 	cur.Ended = true
+	invMachine, invCwd, invWT, invRepo := cur.Machine, cur.Cwd, cur.WorktreePath, cur.WorktreeRepo
 	sp.applyEngineFailureLocked(cur, failSnap)
 	cur.Ended, cur.Status, cur.Note = true, "gone", engineDiagnostic(err.Error())
 	sp.cancelWorkerRetryLocked(w.Name)
@@ -656,6 +667,7 @@ func (sp *Super) engineUnavailable(w Worker, page EngineEventPage, err error) er
 	sp.markWorkerDirtyLocked(w.Name)
 	sp.wakeSubscribersLocked()
 	sp.mu.Unlock()
+	sp.invalidateWorkerGitCache(invMachine, invCwd, invWT, invRepo)
 	return err
 }
 

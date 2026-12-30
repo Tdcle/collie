@@ -12,7 +12,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -349,5 +351,189 @@ func TestFileImageRevalidationAfterAuth(t *testing.T) {
 	}
 	if w := get("GET", "as=image", tag, "fixture"); w.Code != 200 || w.Header().Get("ETag") == tag {
 		t.Fatal("same size/mtime must still validate content")
+	}
+}
+
+func TestReadFilePreviewModeAndSingleRTTTunnel(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	srv := &Server{home: dir}
+
+	mdContent := strings.Repeat("0123456789abcdef", 6400) // 102400 bytes
+	mdPath := filepath.Join(dir, "报告.md")
+	if err := os.WriteFile(mdPath, []byte(mdContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	emptyPath := filepath.Join(dir, "empty.txt")
+	if err := os.WriteFile(emptyPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	smallPath := filepath.Join(dir, "small.txt")
+	if err := os.WriteFile(smallPath, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pngPath := filepath.Join(dir, "chart.png")
+	if err := os.WriteFile(pngPath, []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pdfPath := filepath.Join(dir, "paper.pdf")
+	if err := os.WriteFile(pdfPath, []byte("%PDF-1.4\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mp4Path := filepath.Join(dir, "clip.mp4")
+	if err := os.WriteFile(mp4Path, []byte("ftypmp42"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nulPath := filepath.Join(dir, "disguised.txt")
+	if err := os.WriteFile(nulPath, []byte("abc\x00def"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	req := func(method, p, extra string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		srv.readFile(rec, httptest.NewRequest(method, "/api/file?path="+url.QueryEscape(p)+extra, nil))
+		return rec
+	}
+
+	// 1. Default 64 KiB preview for >64 KiB markdown file + follow-up pagination.
+	rec := req(http.MethodGet, mdPath, "&preview=1")
+	if rec.Code != 200 || rec.Body.Len() != filePreviewDefault || rec.Body.String() != mdContent[:filePreviewDefault] {
+		t.Fatalf("preview md: code=%d len=%d", rec.Code, rec.Body.Len())
+	}
+	h := rec.Header()
+	ver := h.Get("X-File-Version")
+	if h.Get("X-File-Kind") != "markdown" || h.Get("X-File-Size") != "102400" || h.Get("X-File-Length") != "65536" ||
+		h.Get("X-File-Truncated") != "1" || h.Get("X-File-Binary") != "0" || h.Get("X-File-Offset") != "0" ||
+		h.Get("X-File-Slices") != "1" || ver == "" || !strings.Contains(h.Get("X-File-Mime"), "text/markdown") ||
+		h.Get("X-File-Name") != url.PathEscape("报告.md") || h.Get("Content-Security-Policy") != "sandbox" {
+		t.Fatalf("unexpected preview headers: %+v", h)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, h.Get("X-File-ModTime")); err != nil {
+		t.Fatalf("invalid X-File-ModTime %q: %v", h.Get("X-File-ModTime"), err)
+	}
+	rest := req(http.MethodGet, mdPath, "&offset=65536&limit=65536&version="+url.QueryEscape(ver))
+	if rest.Code != 200 || rest.Body.String() != mdContent[filePreviewDefault:] {
+		t.Fatalf("follow-up slice: code=%d len=%d", rest.Code, rest.Body.Len())
+	}
+
+	// 2. Custom slice via limit and max_bytes.
+	if r := req(http.MethodGet, mdPath, "&preview=1&limit=1024"); r.Code != 200 || r.Body.Len() != 1024 || r.Header().Get("X-File-Length") != "1024" {
+		t.Fatalf("custom limit: code=%d len=%d hdr=%s", r.Code, r.Body.Len(), r.Header().Get("X-File-Length"))
+	}
+	if r := req(http.MethodGet, mdPath, "&preview=1&max_bytes=512"); r.Code != 200 || r.Body.Len() != 512 || r.Header().Get("X-File-Length") != "512" {
+		t.Fatalf("custom max_bytes: code=%d len=%d hdr=%s", r.Code, r.Body.Len(), r.Header().Get("X-File-Length"))
+	}
+
+	// 3. Small and empty text files.
+	if r := req(http.MethodGet, smallPath, "&preview=1"); r.Code != 200 || r.Body.String() != "hello" || r.Header().Get("X-File-Truncated") != "0" || r.Header().Get("X-File-Binary") != "0" {
+		t.Fatalf("small preview: code=%d hdr=%+v", r.Code, r.Header())
+	}
+	if r := req(http.MethodGet, emptyPath, "&preview=1"); r.Code != 200 || r.Body.Len() != 0 || r.Header().Get("X-File-Size") != "0" || r.Header().Get("X-File-Length") != "0" || r.Header().Get("X-File-Truncated") != "0" || r.Header().Get("X-File-Binary") != "0" {
+		t.Fatalf("empty preview: code=%d hdr=%+v", r.Code, r.Header())
+	}
+
+	// 4. Binary/media files return metadata headers and empty body without forcing 2 RTTs.
+	for _, tc := range []struct {
+		p, wantKind string
+	}{
+		{pngPath, "image"},
+		{pdfPath, "pdf"},
+		{mp4Path, "video"},
+		{nulPath, "binary"},
+	} {
+		r := req(http.MethodGet, tc.p, "&preview=1")
+		if r.Code != 200 || r.Body.Len() != 0 || r.Header().Get("X-File-Kind") != tc.wantKind || r.Header().Get("X-File-Binary") != "1" || r.Header().Get("X-File-Truncated") != "1" {
+			t.Fatalf("binary preview %s: code=%d len=%d hdr=%+v", tc.wantKind, r.Code, r.Body.Len(), r.Header())
+		}
+	}
+
+	// 5. Boundary/error cases + HEAD.
+	for _, q := range []string{"&preview=1&limit=0", "&preview=1&limit=9999999", "&preview=1&offset=-1"} {
+		if r := req(http.MethodGet, mdPath, q); r.Code != 400 {
+			t.Fatalf("%s: code=%d, want 400", q, r.Code)
+		}
+	}
+	if r := req(http.MethodGet, mdPath, "&preview=1&version=old"); r.Code != 409 {
+		t.Fatalf("stale version: code=%d, want 409", r.Code)
+	}
+	if r := req(http.MethodHead, mdPath, "&preview=1"); r.Code != 200 || r.Body.Len() != 0 || r.Header().Get("Content-Length") != "65536" {
+		t.Fatalf("HEAD preview: code=%d len=%d cl=%s", r.Code, r.Body.Len(), r.Header().Get("Content-Length"))
+	}
+	if runtime.GOOS != "windows" {
+		outside := filepath.Join(t.TempDir(), "secret.txt")
+		_ = os.WriteFile(outside, []byte("no"), 0o600)
+		link := filepath.Join(dir, "esc.txt")
+		if os.Symlink(outside, link) == nil {
+			if r := req(http.MethodGet, link, "&preview=1"); r.Code != 403 {
+				t.Fatalf("symlink escape: code=%d, want 403", r.Code)
+			}
+		}
+	}
+
+	// 6. Backward compatibility of ?meta=1 and ?download=1.
+	if r := req(http.MethodGet, smallPath, "&meta=1"); r.Code != 200 || !strings.Contains(r.Body.String(), `"size":5`) {
+		t.Fatalf("meta compat: code=%d body=%s", r.Code, r.Body.String())
+	}
+	if r := req(http.MethodGet, smallPath, "&download=1"); r.Code != 200 || r.Body.String() != "hello" || r.Header().Get("X-File-Kind") != "download" {
+		t.Fatalf("download compat: code=%d body=%s", r.Code, r.Body.String())
+	}
+
+	// 7. Single-RTT Hub -> yamux tunnel -> Node preview + cross-site Expose-Headers.
+	node := &Server{home: t.TempDir(), node: true}
+	nodeFile := filepath.Join(node.home, "stream.md")
+	if err := os.WriteFile(nodeFile, []byte(mdContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var nodeCalls atomic.Int32
+	left, right := net.Pipe()
+	nodeTunnel, err := yamux.Server(left, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nodeTunnel.Close()
+	hubTunnel, err := yamux.Client(right, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hubTunnel.Close()
+	ns := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nodeCalls.Add(1)
+		node.readFile(w, r)
+	})}
+	go ns.Serve(nodeTunnel)
+	defer ns.Close()
+	tr := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		return hubTunnel.Open()
+	}}
+	defer tr.CloseIdleConnections()
+	hub := &Server{home: t.TempDir(), token: "test-only", web: fstest.MapFS{}}
+	hub.fleet = newFleet("hub", hub.home)
+	hub.fleet.attach(&Machine{ID: "win", Online: true, client: &http.Client{Transport: tr}})
+	hs := httptest.NewServer(hub.Routes())
+	defer hs.Close()
+
+	httpReq, err := http.NewRequest(http.MethodGet, hs.URL+"/api/file?preview=1&machine=win&path="+url.QueryEscape("~/stream.md"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+hub.token)
+	httpReq.Header.Set("Origin", "https://other.example")
+	resp, err := http.DefaultClient.Do(httpReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || nodeCalls.Load() != 1 || string(body) != mdContent[:filePreviewDefault] {
+		t.Fatalf("tunnel preview: status=%d calls=%d len=%d", resp.StatusCode, nodeCalls.Load(), len(body))
+	}
+	expose := resp.Header.Get("Access-Control-Expose-Headers")
+	for _, wantHdr := range []string{"X-File-Version", "X-File-ModTime", "X-File-Mime", "X-File-Binary", "X-File-Truncated", "X-File-Slices"} {
+		if !strings.Contains(expose, wantHdr) {
+			t.Fatalf("missing %s in Access-Control-Expose-Headers: %q", wantHdr, expose)
+		}
+	}
+	if resp.Header.Get("X-File-Kind") != "markdown" || resp.Header.Get("X-File-Size") != "102400" || resp.Header.Get("X-File-Truncated") != "1" {
+		t.Fatalf("tunnel headers lost: %+v", resp.Header)
 	}
 }

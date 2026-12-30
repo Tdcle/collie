@@ -157,6 +157,7 @@ func (sp *Super) commitWorkerStopLocked(attempt *workerStopAttempt, now time.Tim
 	sp.markWorkerDirtyLocked(wk.Name)
 	sp.addEntryLocked("event", wk.Thread, wk.Name+" 已停止", wk.Name, "info")
 	sp.wakeSubscribersLocked()
+	sp.invalidateWorkerGitCache(wk.Machine, wk.Cwd, wk.WorktreePath, wk.WorktreeRepo)
 	return wk, true
 }
 

@@ -160,6 +160,9 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, machine, path s
 				// Enforce the same restrictive policy for older nodes.
 				setHTMLSandboxHeaders(resp.Header)
 			}
+			if path == "/api/file" && w.Header().Get("Access-Control-Expose-Headers") != "" {
+				w.Header().Set("Access-Control-Expose-Headers", filePreviewExposeHeaders)
+			}
 			if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 				s.activeSSE.Add(1)
 				streaming = true

@@ -65,6 +65,9 @@ func (sp *Super) reportWorkerWithOptions(source reportSource, name, text, taskID
 		}
 	}
 	receipt, err = sp.recordReportWithOptions(ref, a, text, eventID, opts, artifacts...)
+	if err == nil && !opts.Progress {
+		sp.invalidateWorkerGitCache(a.Machine, a.Cwd, "", "")
+	}
 	if err == nil && !opts.Progress && !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(text)), "BLOCKED:") && a.Cwd != "" {
 		snap := sp.probeGitSnapshot(context.Background(), a.Machine, a.Cwd)
 		if snap.HeadSHA != "" || snap.DiffHash != "" {

@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -339,7 +340,8 @@ func (s *Server) claudeDesktopRows() []desktopRow {
 
 // codexStateDB is the newest of the App's state databases (its number goes up with its schema).
 func (s *Server) codexStateDB() string {
-	paths, _ := filepath.Glob(filepath.Join(s.codexHome(), "state_*.sqlite"))
+	home := s.codexHome()
+	paths, _ := filepath.Glob(filepath.Join(home, "state_*.sqlite"))
 	best, bestN := "", -1
 	for _, p := range paths {
 		n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(filepath.Base(p), "state_"), ".sqlite"))
@@ -347,7 +349,56 @@ func (s *Server) codexStateDB() string {
 			best, bestN = p, n
 		}
 	}
-	return best
+	if best != "" {
+		return best
+	}
+	for _, name := range []string{"state.sqlite", "state.db"} {
+		cand := filepath.Join(home, name)
+		if isFile(cand) {
+			return cand
+		}
+	}
+	return ""
+}
+
+type codexRolloutCacheKey struct {
+	root    string
+	session string
+}
+
+var (
+	codexRolloutCache = struct {
+		sync.RWMutex
+		m map[codexRolloutCacheKey]string
+	}{m: map[codexRolloutCacheKey]string{}}
+	codexRolloutGlobHits    atomic.Int64
+	codexRolloutStateDBHits atomic.Int64
+)
+
+func getCachedCodexRollout(root, session string) (string, bool) {
+	codexRolloutCache.RLock()
+	p, ok := codexRolloutCache.m[codexRolloutCacheKey{root: filepath.Clean(root), session: session}]
+	codexRolloutCache.RUnlock()
+	return p, ok
+}
+
+func putCachedCodexRollout(root, session, path string) {
+	if root == "" || session == "" || path == "" {
+		return
+	}
+	key := codexRolloutCacheKey{root: filepath.Clean(root), session: session}
+	codexRolloutCache.Lock()
+	if len(codexRolloutCache.m) > 2048 {
+		codexRolloutCache.m = map[codexRolloutCacheKey]string{}
+	}
+	codexRolloutCache.m[key] = path
+	codexRolloutCache.Unlock()
+}
+
+func deleteCachedCodexRollout(root, session string) {
+	codexRolloutCache.Lock()
+	delete(codexRolloutCache.m, codexRolloutCacheKey{root: filepath.Clean(root), session: session})
+	codexRolloutCache.Unlock()
 }
 
 func (s *Server) codexRolloutFromStateDB(session string) string {
@@ -461,8 +512,11 @@ func (s *Server) codexRolloutChain(leafPath string) []string {
 		if meta.Payload.HistoryBase != nil && meta.Payload.HistoryBase.ThreadID != "" {
 			tid := meta.Payload.HistoryBase.ThreadID
 			if !strings.ContainsAny(tid, `/\*?[`) {
-				if m, _ := filepath.Glob(filepath.Join(root, "sessions", "*", "*", "*", "rollout-*"+tid+"*.jsonl")); len(m) > 0 {
-					prevPath = newestRegularFile(m)
+				prevPath, _ = s.findCodexRolloutSingle(tid)
+				if prevPath == "" {
+					if m, _ := filepath.Glob(filepath.Join(root, "sessions", "*", "*", "*", "rollout-*"+tid+"*.jsonl")); len(m) > 0 {
+						prevPath = newestRegularFile(m)
+					}
 				}
 			}
 		}
@@ -479,12 +533,24 @@ func (s *Server) codexRolloutChain(leafPath string) []string {
 	return chain
 }
 
-// Prefer the newest plain or segmented rollout, then consult the state DB.
+// Prefer the in-memory cache and state DB; fall back to scanning sessions/ only on miss.
 func (s *Server) findCodexRolloutSingle(value string) (string, string) {
 	if value == "" || strings.ContainsAny(value, `/\*?[`) {
 		return "", ""
 	}
 	root := s.codexHome()
+	if cached, ok := getCachedCodexRollout(root, value); ok {
+		if isFile(cached) {
+			return cached, "codex"
+		}
+		deleteCachedCodexRollout(root, value)
+	}
+	if dbPath := s.codexRolloutFromStateDB(value); dbPath != "" {
+		codexRolloutStateDBHits.Add(1)
+		putCachedCodexRollout(root, value, dbPath)
+		return dbPath, "codex"
+	}
+	codexRolloutGlobHits.Add(1)
 	var matches []string
 	for _, pat := range []string{
 		filepath.Join(root, "sessions", "*", "*", "*", "rollout-*"+value+".jsonl"),
@@ -495,10 +561,8 @@ func (s *Server) findCodexRolloutSingle(value string) (string, string) {
 		}
 	}
 	if best := newestRegularFile(matches); best != "" {
+		putCachedCodexRollout(root, value, best)
 		return best, "codex"
-	}
-	if dbPath := s.codexRolloutFromStateDB(value); dbPath != "" {
-		return dbPath, "codex"
 	}
 	return "", ""
 }
@@ -550,6 +614,7 @@ func (s *Server) codexAppRows(previous []desktopRow) []desktopRow {
 		d := desktopRow{id: "cx-" + id, kind: "codex", app: app, worker: strings.EqualFold(originator, "collie"), session: id, title: messageTitle(title), cwd: cwd, created: time.UnixMilli(created), updated: time.UnixMilli(updated), run: run}
 		if fi, err := os.Stat(rollout); err == nil && fi.Mode().IsRegular() {
 			d.path, d.format = rollout, "codex"
+			putCachedCodexRollout(s.codexHome(), id, rollout)
 			if fi.ModTime().After(d.updated) {
 				d.updated = fi.ModTime()
 			}
@@ -558,8 +623,7 @@ func (s *Server) codexAppRows(previous []desktopRow) []desktopRow {
 				if old := prior[rollout]; old.logMod.Equal(d.logMod) && old.logSize == d.logSize {
 					d.running, d.asking = old.running && age <= 20*time.Minute, old.asking
 				} else {
-					d.running = codexTurnRunning(rollout)
-					d.asking = codexHasOpenQuestion(rollout)
+					d.running, d.asking = codexTailStatus(rollout)
 				}
 			}
 		}
@@ -568,48 +632,192 @@ func (s *Server) codexAppRows(previous []desktopRow) []desktopRow {
 	return rows
 }
 
+const codexTailWindow = 512 << 10
+
+type codexTailState struct {
+	size          int64
+	modTime       time.Time
+	turnOpen      bool
+	turnOpenKnown bool
+	openQuestion  bool
+}
+
+var (
+	codexTailCache = struct {
+		sync.RWMutex
+		m map[string]codexTailState
+	}{m: map[string]codexTailState{}}
+	codexTailDiskReads atomic.Int64
+)
+
+func codexTurnOpenInTail(buf []byte) (open, found bool) {
+	started := bytes.LastIndex(buf, []byte(`"type":"task_started"`))
+	ended := max(bytes.LastIndex(buf, []byte(`"type":"task_complete"`)), bytes.LastIndex(buf, []byte(`"type":"turn_aborted"`)))
+	if started >= 0 || ended >= 0 {
+		return started > ended, true
+	}
+	return false, false
+}
+
+func storeCodexTailState(path string, st codexTailState) {
+	key := filepath.Clean(path)
+	codexTailCache.Lock()
+	if prev, ok := codexTailCache.m[key]; ok && prev.size == st.size && prev.modTime.Equal(st.modTime) && prev.turnOpenKnown && !st.turnOpenKnown {
+		st.turnOpen = prev.turnOpen
+		st.turnOpenKnown = true
+	}
+	if len(codexTailCache.m) > 1024 {
+		codexTailCache.m = map[string]codexTailState{}
+	}
+	codexTailCache.m[key] = st
+	codexTailCache.Unlock()
+}
+
+func recordCodexTailBytes(path string, size int64, modTime time.Time, buf []byte, bufStart int64) {
+	if path == "" || size < 0 || bufStart < 0 || bufStart+int64(len(buf)) != size {
+		return
+	}
+	if bufStart > 0 && len(buf) < codexTailWindow {
+		return
+	}
+	qBuf := buf
+	qTrunc := bufStart > 0
+	if len(qBuf) > codexTailWindow {
+		qBuf = qBuf[len(qBuf)-codexTailWindow:]
+		qTrunc = true
+	}
+	openQ := false
+	if size > 0 {
+		openQ = codexOpenQuestionInTail(qBuf, qTrunc)
+	}
+	turnOpen, found := codexTurnOpenInTail(buf)
+	storeCodexTailState(path, codexTailState{
+		size:          size,
+		modTime:       modTime,
+		turnOpen:      turnOpen,
+		turnOpenKnown: found || bufStart == 0,
+		openQuestion:  openQ,
+	})
+}
+
+func probeCodexTail(path string, needTurnOpen bool) (codexTailState, os.FileInfo, bool) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return codexTailState{}, nil, false
+	}
+	key := filepath.Clean(path)
+	codexTailCache.RLock()
+	st, ok := codexTailCache.m[key]
+	codexTailCache.RUnlock()
+	if ok && st.size == fi.Size() && st.modTime.Equal(fi.ModTime()) && (!needTurnOpen || st.turnOpenKnown) {
+		return st, fi, true
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return codexTailState{}, nil, false
+	}
+	defer f.Close()
+	fi, err = f.Stat()
+	if err != nil {
+		return codexTailState{}, nil, false
+	}
+	codexTailDiskReads.Add(1)
+	size := fi.Size()
+	off := max(size-codexTailWindow, int64(0))
+	var buf []byte
+	if size > 0 {
+		buf = make([]byte, size-off)
+		if n, err := f.ReadAt(buf, off); err != nil && err != io.EOF {
+			return codexTailState{}, nil, false
+		} else {
+			buf = buf[:n]
+		}
+	}
+	openQ := false
+	if size > 0 {
+		openQ = codexOpenQuestionInTail(buf, off > 0)
+	}
+	turnOpen, found := codexTurnOpenInTail(buf)
+	turnKnown := found || off == 0
+	if needTurnOpen && !turnKnown {
+		turnOpen = lastTurnOpen(f, min(size, off+64))
+		turnKnown = true
+	}
+	st = codexTailState{
+		size:          size,
+		modTime:       fi.ModTime(),
+		turnOpen:      turnOpen,
+		turnOpenKnown: turnKnown,
+		openQuestion:  openQ,
+	}
+	storeCodexTailState(path, st)
+	return st, fi, true
+}
+
+func codexTailStatus(path string) (running, asking bool) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return false, false
+	}
+	age := time.Since(fi.ModTime())
+	if age > 24*time.Hour {
+		return false, false
+	}
+	needTurn := age <= 20*time.Minute
+	st, fi2, ok := probeCodexTail(path, needTurn)
+	if !ok {
+		return false, false
+	}
+	age2 := time.Since(fi2.ModTime())
+	running = age2 <= 20*time.Minute && st.turnOpen
+	asking = fi2.Size() > 0 && age2 <= 24*time.Hour && st.openQuestion
+	return running, asking
+}
+
 // codexTurnRunning: the rollout's last turn has started and not ended. A turn
 // silent for 20 minutes is taken as over (the App may have died mid-turn).
 // A long turn's start can sit megabytes back, so read backwards a chunk at a
 // time until a start or an end turns up.
 func codexTurnRunning(path string) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	fi, err := f.Stat()
+	fi, err := os.Stat(path)
 	if err != nil || time.Since(fi.ModTime()) > 20*time.Minute {
 		return false
 	}
-	return lastTurnOpen(f, fi.Size())
+	codexTailCache.RLock()
+	st, ok := codexTailCache.m[filepath.Clean(path)]
+	codexTailCache.RUnlock()
+	if ok && st.size == fi.Size() && st.modTime.Equal(fi.ModTime()) && st.turnOpenKnown {
+		return st.turnOpen
+	}
+	st, fi2, ok := probeCodexTail(path, true)
+	return ok && time.Since(fi2.ModTime()) <= 20*time.Minute && st.turnOpen
 }
 
 // codexHasOpenQuestion reports whether the tail of a recent Codex rollout has
 // an unanswered `request_user_input` / `request_user_input_async` question to
 // the human (so sidebar, header, and Feishu notifications surface `blocked`).
 func codexHasOpenQuestion(path string) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	fi, err := f.Stat()
+	fi, err := os.Stat(path)
 	if err != nil || fi.Size() == 0 || time.Since(fi.ModTime()) > 24*time.Hour {
 		return false
 	}
-	const tailWindow = 512 << 10
-	off := max(fi.Size()-tailWindow, int64(0))
-	buf := make([]byte, fi.Size()-off)
-	if _, err := f.ReadAt(buf, off); err != nil && err != io.EOF {
-		return false
+	codexTailCache.RLock()
+	st, ok := codexTailCache.m[filepath.Clean(path)]
+	codexTailCache.RUnlock()
+	if ok && st.size == fi.Size() && st.modTime.Equal(fi.ModTime()) {
+		return st.openQuestion
 	}
-	if !bytes.Contains(buf, []byte("request_user_input")) {
+	st, fi2, ok := probeCodexTail(path, false)
+	return ok && fi2.Size() > 0 && time.Since(fi2.ModTime()) <= 24*time.Hour && st.openQuestion
+}
+
+func codexOpenQuestionInTail(buf []byte, truncatedHead bool) bool {
+	if len(buf) == 0 || !bytes.Contains(buf, []byte("request_user_input")) {
 		return false
 	}
 	lines := bytes.Split(buf, []byte{'\n'})
 	startIdx := 0
-	if off > 0 && len(lines) > 1 {
+	if truncatedHead && len(lines) > 1 {
 		startIdx = 1 // skip potentially truncated first line
 	}
 	type openAsk struct {
