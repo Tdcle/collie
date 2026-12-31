@@ -1443,30 +1443,58 @@
       };
       const seenWorkerKinds = new Map();
       const resolvedEventKinds = new WeakMap();
+      const HUMAN_QUOTE_WHO_RE = /^(?:你|You|你选择了|You picked|Collie|群反馈(?:·.+)?)$/i;
+      const INTERNAL_CTRL_WHO_RE = /^(?:system|watchdog|worker|timer|candidate|router)$/i;
+      const INTERNAL_CTRL_TEXT_RE = /^(?:watchdog:|worker\s+\S+\s+(?:no (?:output )?progress|stuck in |finished a turn|is BLOCKED|failed\b|stopped on |did not |settled with |exited\b|is back\b)|report from\s+\S+:|\[(?:system|watchdog|worker|timer|candidate)\b)/i;
+      const INTERNAL_CTRL_CMD_RE = /\b(?:Check|Inspect with)\s+`[^`]*\bcollie\s+(?:show|peek|status)\b/i;
+      const isInternalControlPlaneQuoteText = (rawText) => {
+        const s = String(rawText || "").trim();
+        return s ? (INTERNAL_CTRL_TEXT_RE.test(s) || INTERNAL_CTRL_CMD_RE.test(s)) : false;
+      };
+      const isHiddenSuperQuoteTarget = (ent) => Boolean(ent && ent.role !== "user" && ent.role !== "collie");
+      const isDisplayableQuotePreview = (q, targetEnt) => {
+        if (!q || isInternalControlPlaneQuoteText(q.text)) return false;
+        if (targetEnt) return (targetEnt.role === "user" || targetEnt.role === "collie") && !isHiddenSuperQuoteTarget(targetEnt);
+        return HUMAN_QUOTE_WHO_RE.test(String(q.who || "").trim());
+      };
+      const entryById = new Map();
+      for (const item of allEntries) if (item?.id) entryById.set(item.id, item);
       const quote = (e) => {
         const q = e.re;
         if (!q) return "";
-        const isExcerpt = Boolean(q.excerpt);
+        const rawWho = String(q.who || "").trim();
+        const targetEnt = q.entry ? (entryById.get(q.entry) || null) : null;
+        const internalCtrlQuote = isInternalControlPlaneQuoteText(q.text) || INTERNAL_CTRL_WHO_RE.test(rawWho);
+        const allowTextPreview = isDisplayableQuotePreview(q, targetEnt);
+        const showWorkerQuote = Boolean(q.worker && !internalCtrlQuote);
+        const showTimerBadge = !internalCtrlQuote && rawWho === "定时";
+        if (internalCtrlQuote || (!allowTextPreview && !showWorkerQuote && !showTimerBadge)) return "";
+        const isExcerpt = Boolean(q.excerpt && allowTextPreview);
+        const jumpableEntry = Boolean(q.entry && !isHiddenSuperQuoteTarget(targetEnt) && (allowTextPreview || !targetEnt));
         if (!isExcerpt) {
-          if (q.entry && q.entry === lastUser && !sinceUser) return "";
-          if (q.entry && q.entry === lastCollie && !sinceCollie) return "";
-          if (q.entry && q.entry === lastQuoted) return "";
+          if (jumpableEntry && q.entry === lastUser && !sinceUser) return "";
+          if (jumpableEntry && q.entry === lastCollie && !sinceCollie) return "";
+          if (jumpableEntry && q.entry === lastQuoted) return "";
           if (q.worker && q.worker === lastEvent) return "";
         }
-        if (q.entry && !isExcerpt) lastQuoted = q.entry;
-        const link = q.worker && workerHref(q.worker, e.at), past = q.worker && !link ? workerHist(q.worker, e.at) : null;
-        const attr = q.entry ? `href="#/collie?entry=${encodeURIComponent(q.entry)}" data-goto="${esc(q.entry)}"` : link ? `href="${link}"` : past ? `href="#/h/${encodeURIComponent(past.id)}"` : "";
-        let qText = String(q.text || "");
-        if (!isExcerpt && q.who === "你") {
+        if (jumpableEntry && !isExcerpt && allowTextPreview) lastQuoted = q.entry;
+        const link = showWorkerQuote && workerHref(q.worker, e.at), past = showWorkerQuote && !link ? workerHist(q.worker, e.at) : null;
+        const attr = jumpableEntry ? `href="#/collie?entry=${encodeURIComponent(q.entry)}" data-goto="${esc(q.entry)}"` : link ? `href="${link}"` : past ? `href="#/h/${encodeURIComponent(past.id)}"` : "";
+        let qText = allowTextPreview ? String(q.text || "") : "";
+        if (allowTextPreview && !isExcerpt && q.who === "你") {
           const m = qText.match(/^(?:([\s\S]*)\r?\n)?附件：\r?\n[\s\S]*$/);
           if (m) {
             const head = (m[1] || "").trimEnd();
             qText = head ? `${head} 📎` : "📎";
           }
         }
-        const display = isExcerpt ? formatExcerptQuotes(cleanSelectionQuoteText(qText)) : plainLine(qText);
+        const display = allowTextPreview
+          ? (isExcerpt ? formatExcerptQuotes(cleanSelectionQuoteText(qText)) : plainLine(qText))
+          : "";
+        const whoLabel = showTimerBadge ? "定时" : (rawWho || (showWorkerQuote ? String(q.worker || "").trim() : ""));
+        if (!whoLabel && !display) return "";
         let qAgent = "";
-        if (!q.entry && q.worker && q.worker !== ROUTER) {
+        if (!jumpableEntry && showWorkerQuote && q.worker !== ROUTER) {
           const qKind = agentGlyphKind(q.kind)
             || seenWorkerKinds.get(q.worker)
             || agentGlyphKind(past?.kind)
@@ -1477,7 +1505,8 @@
             qAgent = `<span class="re-agent" data-agent-kind="${esc(qKind)}" title="${esc(qLbl)}" aria-hidden="true">${GLYPHS[qKind]}</span>`;
           }
         }
-        return `<a class="re${isExcerpt ? " is-excerpt" : ""}" ${attr} title="${esc(qText)}">${qAgent}<span class="re-who">${esc(q.who)}</span>${esc(display)}</a>`;
+        const tip = allowTextPreview ? qText : whoLabel;
+        return `<a class="re${isExcerpt ? " is-excerpt" : ""}"${attr ? " " + attr : ""} title="${esc(tip)}">${qAgent}${whoLabel ? `<span class="re-who">${esc(whoLabel)}</span>` : ""}${esc(display)}</a>`;
       };
       const EV_BADGE = { spawn: "派出", done: "回报", blocked: "待确认", error: "异常" };
       // Sync user-expanded collie-proc drawers currently in DOM before rebuilding

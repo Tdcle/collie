@@ -1913,6 +1913,19 @@
     if (prev) prev.hidden = !many;
     if (next) next.hidden = !many;
   }
+  function closeLightboxIfPendingUrl(url) {
+    if (!url) return;
+    const dlg = $("#img-lightbox");
+    const img = $("#ilb-img");
+    const matchesCurrent = Boolean(img && (img.getAttribute?.("src") === url || img.src === url));
+    const matchesGallery = lbItems.some((it) => it && typeof it === "object" && it.url === url);
+    if (dlg?.open && (matchesCurrent || matchesGallery)) {
+      closeImageModal();
+    } else if (!dlg?.open && matchesGallery) {
+      lbItems = [];
+      lbIdx = 0;
+    }
+  }
   function closeImageModal() {
     const dlg = $("#img-lightbox");
     if (!dlg) return;
@@ -1920,8 +1933,10 @@
     lbSeq++;
     if (dlg.open) dlg.close();
     const img = $("#ilb-img");
-    if (img) { img.removeAttribute("src"); img.hidden = true; img.classList.remove("zoomed"); }
+    if (img) { img.removeAttribute("src"); img.hidden = true; img.classList.remove("zoomed", "is-svg"); }
     syncLbZoomUI(false);
+    lbItems = [];
+    lbIdx = 0;
     if (lbUrl) { URL.revokeObjectURL(lbUrl); lbUrl = ""; }
     const dl = $("#ilb-dl"), openBtn = $("#ilb-open");
     if (dl) { dl.hidden = true; dl.removeAttribute("href"); }
@@ -1932,15 +1947,25 @@
   async function showLbAt(index) {
     if (!lbItems.length) return;
     lbIdx = ((index % lbItems.length) + lbItems.length) % lbItems.length;
-    const path = lbItems[lbIdx];
+    const entry = lbItems[lbIdx];
+    const isObj = Boolean(entry && typeof entry === "object");
+    const path = isObj ? String(entry.path || "") : String(entry || "");
+    const isLocalBlob = Boolean(isObj && entry.url && !entry.path);
     const dlg = $("#img-lightbox"), img = $("#ilb-img"), note = $("#ilb-note"), dl = $("#ilb-dl"), openBtn = $("#ilb-open");
     if (!dlg || !img) return;
     const seq = ++lbSeq, signal = beginFile("light");
-    const isHttp = /^https?:\/\//i.test(path);
-    const fname = (path.split(/[?#]/)[0].split(/[\\/]/).pop() || "image.png");
+    const isHttp = !isLocalBlob && /^https?:\/\//i.test(path);
+    const fname = (isObj && entry.title)
+      ? String(entry.title)
+      : ((isLocalBlob ? String(entry.url) : path).split(/[?#]/)[0].split(/[\\/]/).pop() || "image.png");
+    const isSvg = /\.svg(?:$|[?#])/i.test(path) || /\.svg(?:$|[?#])/i.test(fname);
     $("#ilb-name").textContent = fname;
-    $("#ilb-info").textContent = isHttp ? path : tilde(path);
+    $("#ilb-info").textContent = isLocalBlob
+      ? (entry.info || "待发送图片")
+      : (isHttp ? path : tilde(path));
     img.classList.remove("zoomed");
+    img.classList.toggle("is-svg", isSvg);
+    img.alt = (isObj && entry.alt) ? String(entry.alt) : fname;
     syncLbZoomUI(false);
     syncLbGalleryUI();
     dl.hidden = true;
@@ -1957,8 +1982,23 @@
       dl.href = srcUrl;
       dl.download = dlName;
       dl.hidden = false;
-      if (openBtn) { openBtn.href = openUrl; openBtn.hidden = false; }
+      if (openBtn) {
+        if (openUrl) {
+          openBtn.href = openUrl;
+          openBtn.hidden = false;
+        } else {
+          openBtn.hidden = true;
+          openBtn.removeAttribute("href");
+        }
+      }
     };
+
+    if (isLocalBlob) {
+      // Pending composer blob URLs belong to form._files; never store in lbUrl or revoke here.
+      bindReady(entry.url, "", fname);
+      if (!dlg.open) dlg.showModal();
+      return;
+    }
 
     if (isHttp) {
       bindReady(path, path);
@@ -2023,6 +2063,13 @@
       note.hidden = false;
     }
   }
+  function openPendingLightbox(items, startIdx = 0) {
+    if (!Array.isArray(items) || !items.length) return false;
+    lbMachine = undefined;
+    lbItems = items;
+    showLbAt(startIdx);
+    return true;
+  }
   async function openImageModal(path, triggerEl = null, machine) {
     const fallback = fileContextMachine(triggerEl);
     const normFallback = fallback === "hub" ? "" : fallback;
@@ -2054,6 +2101,11 @@
   $("#img-lightbox")?.addEventListener("close", () => {
     transfers.light?.abort();
     lbSeq++;
+    const img = $("#ilb-img");
+    if (img) { img.removeAttribute("src"); img.hidden = true; img.classList.remove("zoomed", "is-svg"); }
+    syncLbZoomUI(false);
+    lbItems = [];
+    lbIdx = 0;
     if (lbUrl) { URL.revokeObjectURL(lbUrl); lbUrl = ""; }
     const dl = $("#ilb-dl"), openBtn = $("#ilb-open");
     if (dl) { dl.hidden = true; dl.removeAttribute("href"); }
@@ -3271,6 +3323,25 @@
     return out.join("\n");
   }
 
+  const ICON_TASK_BOX_DONE = `<svg class="md-task-svg" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="1.5" width="13" height="13" rx="4" fill="currentColor"/><path d="M4.6 8.2 6.9 10.5 11.4 5.6" fill="none" stroke="var(--md-task-chk, var(--bg))" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+  const ICON_TASK_BOX_TODO = `<svg class="md-task-svg" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="1.5" width="13" height="13" rx="4" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>`;
+  function measureMdIndent(str, startCol = 0) {
+    let w = startCol;
+    for (let i = 0; i < str.length; i++) {
+      w += str[i] === "\t" ? (4 - (w % 4)) : 1;
+    }
+    return w - startCol;
+  }
+  function listItemContentIndent(line) {
+    const m = line.match(/^([ \t]*)([-*+•]|\d+[.)])([ \t]+)(.*)$/);
+    if (!m) return -1;
+    const base = measureMdIndent(m[1]);
+    const markerEnd = base + m[2].length;
+    const afterCols = measureMdIndent(m[3], markerEnd);
+    if (!m[4].trim() || afterCols >= 5) return markerEnd + 1;
+    return markerEnd + afterCols;
+  }
+
   const mdCache = new Map();
   const mdBudget = 4 << 20;
   let mdBytes = 0;
@@ -3508,9 +3579,100 @@
     };
     const parseBlockLines = (lines, depth = 0) => {
       const out = [];
+      const MAX_LIST_DEPTH = 4;
       let list = null, para = [];
+      const measureLineIndent = (ln) => measureMdIndent((ln.match(/^[ \t]*/) || [""])[0]);
+      const matchTaskItem = (ln) => ln.match(/^([ \t]*)[-*+•]\s+\[([ xX])\]\s+(.*)$/);
+      const matchListItem = (ln) => {
+        const um = ln.match(/^([ \t]*)([-*•])([ \t]+)(.*)$/);
+        if (um) {
+          const indent = measureMdIndent(um[1]);
+          const ci = listItemContentIndent(ln);
+          return { tag: "ul", indent, contentIndent: ci > indent ? ci : indent + 2, start: 1, text: um[4] };
+        }
+        const om = ln.match(/^([ \t]*)(\d+)[.)]([ \t]+)(.*)$/);
+        if (om) {
+          const indent = measureMdIndent(om[1]);
+          const ci = listItemContentIndent(ln);
+          return { tag: "ol", indent, contentIndent: ci > indent ? ci : indent + 3, start: parseInt(om[2], 10) || 1, text: om[4] };
+        }
+        return null;
+      };
+      const nextNonBlankIndex = (fromIdx) => {
+        for (let k = fromIdx; k < lines.length; k++) {
+          if (lines[k].trim()) return k;
+        }
+        return -1;
+      };
+      const renderTaskList = (items) =>
+        `<ul class="md-task-list">${items.map((it) => `<li class="md-task-item${it.done ? " is-done" : ""}"${it.depth ? ` data-depth="${it.depth}"` : ""}><span class="md-task-box" role="img" aria-label="${it.done ? "已完成" : "未完成"}">${it.done ? ICON_TASK_BOX_DONE : ICON_TASK_BOX_TODO}</span><span class="md-task-text">${inline(it.text)}</span></li>`).join("")}</ul>`;
+      const renderListFrame = (frame) => {
+        const startAttr = frame.tag === "ol" && frame.start > 1 ? ` start="${frame.start}"` : "";
+        const body = frame.items.map((it) => {
+          const blocksArr = it.blocks || [];
+          const hasParaAfterLead = blocksArr.length > 1 && blocksArr[0].type === "inline" && blocksArr[1].type === "para";
+          let inner = "";
+          for (let bi = 0; bi < blocksArr.length; bi++) {
+            const b = blocksArr[bi];
+            if (b.type === "inline") {
+              const html = b.lines.map(inline).join("<br>");
+              inner += hasParaAfterLead ? `<p>${html}</p>` : html;
+            } else if (b.type === "para") {
+              inner += `<p>${b.lines.map(inline).join("<br>")}</p>`;
+            } else if (b.type === "list") {
+              inner += renderListFrame(b.frame);
+            } else if (b.type === "task") {
+              inner += renderTaskList(b.items);
+            } else if (b.type === "raw" || b.type === "html") {
+              inner += b.html;
+            }
+          }
+          return `<li>${inner}</li>`;
+        }).join("");
+        return `<${frame.tag}${startAttr}>${body}</${frame.tag}>`;
+      };
+      const makeListItem = (text, contentIndent) => ({
+        contentIndent,
+        blocks: text.trim() ? [{ type: "inline", lines: [text] }] : [],
+      });
+      const makeListFrame = (tag, indent, start, firstText, contentIndent) => ({
+        tag,
+        indent,
+        start,
+        items: [makeListItem(firstText, contentIndent)],
+      });
+      const frameContThreshold = (frame) => {
+        const active = frame.items[frame.items.length - 1];
+        const ci = active ? active.contentIndent : frame.indent + 2;
+        return Math.min(ci, frame.indent + 2);
+      };
+      const canLazyContinueItem = (it) => {
+        if (!it || !it.blocks.length) return false;
+        const last = it.blocks[it.blocks.length - 1];
+        return last.type === "inline" || last.type === "para";
+      };
+      const findContOwner = (lineIndent, allowLazyOnTop) => {
+        if (!list || list.kind !== "tree" || lineIndent < 2) return -1;
+        const topIdx = list.stack.length - 1;
+        const top = list.stack[topIdx];
+        const topItem = top.items[top.items.length - 1];
+        if (lineIndent >= frameContThreshold(top)) return topIdx;
+        if (allowLazyOnTop && !list.pendingBlank && lineIndent > top.indent && canLazyContinueItem(topItem)) {
+          return topIdx;
+        }
+        for (let idx = topIdx - 1; idx >= 0; idx--) {
+          const f = list.stack[idx];
+          if (lineIndent >= frameContThreshold(f)) return idx;
+        }
+        return -1;
+      };
       const flushPara = () => { if (para.length) { out.push(`<p>${para.map(inline).join("<br>")}</p>`); para = []; } };
-      const flushList = () => { if (list) { out.push(`<${list.tag}${list.start > 1 ? ` start="${list.start}"` : ""}>${list.items.map((x) => `<li>${inline(x)}</li>`).join("")}</${list.tag}>`); list = null; } };
+      const flushList = () => {
+        if (!list) return;
+        if (list.kind === "task") out.push(renderTaskList(list.items));
+        else out.push(renderListFrame(list.root));
+        list = null;
+      };
       const isCompactTableRun = (startIdx) => {
         const r0 = lines[startIdx];
         if (!hasPipe(r0) || /^\s*(?:[-*•>]|```|\d+[.)]\s)/.test(r0)) return 0;
@@ -3614,12 +3776,72 @@
         if (/^\u0000\d+\u0000$/.test(line.trim())) { flushPara(); flushList(); out.push(line.trim()); continue; }
         if (/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) { flushPara(); flushList(); out.push("<hr>"); continue; }
         if ((m = line.match(/^(#{1,4})\s+(.*)$/))) { flushPara(); flushList(); const h = Math.min(m[1].length + 1, 4); out.push(`<h${h}>${inline(m[2])}</h${h}>`); continue; }
-        if ((m = line.match(/^\s*[-*•]\s+(.*)$/)) || (m = line.match(/^\s*\d+[.)]\s+(.*)$/))) {
-          const tag = /^\s*\d/.test(line) ? "ol" : "ul";
+        if ((m = matchTaskItem(line))) {
           flushPara();
-          // "2." after a few bullets carries on the numbering, as the agent wrote it.
-          if (!list || list.tag !== tag) { flushList(); list = { tag, items: [], start: parseInt(line) || 1 }; }
-          list.items.push(m[1]);
+          const indent = measureMdIndent(m[1]);
+          const done = m[2] !== " ";
+          const itemText = m[3];
+          if (list && list.kind === "tree") {
+            while (list.stack.length > 1 && indent < list.stack[list.stack.length - 2].indent + 2) {
+              list.stack.pop();
+            }
+            const top = list.stack[list.stack.length - 1];
+            if (indent >= top.indent + 2 && top.items.length > 0) {
+              const parentItem = top.items[top.items.length - 1];
+              const lastBlock = parentItem.blocks[parentItem.blocks.length - 1];
+              if (lastBlock && lastBlock.type === "task") {
+                const relIndent = Math.max(0, indent - lastBlock.baseIndent);
+                if (!lastBlock.indentUnit && relIndent > 0) lastBlock.indentUnit = relIndent >= 4 ? 4 : 2;
+                const relDepth = Math.min(2, Math.floor(relIndent / (lastBlock.indentUnit || 2)));
+                lastBlock.items.push({ done, text: itemText, depth: relDepth });
+              } else {
+                parentItem.blocks.push({ type: "task", baseIndent: indent, indentUnit: 0, items: [{ done, text: itemText, depth: 0 }] });
+              }
+              list.pendingBlank = false;
+              continue;
+            }
+          }
+          if (!list || list.kind !== "task") { flushList(); list = { kind: "task", tag: "ul", items: [], start: 1, indentUnit: 0 }; }
+          const indentLen = (m[1] || "").replace(/\t/g, "    ").length;
+          if (!list.indentUnit && indentLen > 0) list.indentUnit = indentLen >= 4 ? 4 : 2;
+          list.items.push({ done, text: itemText, depth: Math.min(2, Math.floor(indentLen / (list.indentUnit || 2))) });
+          continue;
+        }
+        const listItem = matchListItem(line);
+        if (listItem) {
+          flushPara();
+          if (!list || list.kind !== "tree") {
+            flushList();
+            const root = makeListFrame(listItem.tag, listItem.indent, listItem.start, listItem.text, listItem.contentIndent);
+            list = { kind: "tree", root, stack: [root], pendingBlank: false };
+            continue;
+          }
+          list.pendingBlank = false;
+          let top = list.stack[list.stack.length - 1];
+          if (listItem.indent >= top.indent + 2 && top.items.length > 0 && list.stack.length - 1 < MAX_LIST_DEPTH) {
+            const child = makeListFrame(listItem.tag, listItem.indent, listItem.start, listItem.text, listItem.contentIndent);
+            top.items[top.items.length - 1].blocks.push({ type: "list", frame: child });
+            list.stack.push(child);
+            continue;
+          }
+          while (list.stack.length > 1 && listItem.indent < list.stack[list.stack.length - 2].indent + 2) {
+            list.stack.pop();
+          }
+          top = list.stack[list.stack.length - 1];
+          if (top.tag === listItem.tag) {
+            top.items.push(makeListItem(listItem.text, listItem.contentIndent));
+          } else if (list.stack.length === 1) {
+            // "2." after a few bullets carries on the numbering, as the agent wrote it.
+            flushList();
+            const root = makeListFrame(listItem.tag, listItem.indent, listItem.start, listItem.text, listItem.contentIndent);
+            list = { kind: "tree", root, stack: [root], pendingBlank: false };
+          } else {
+            list.stack.pop();
+            const parent = list.stack[list.stack.length - 1];
+            const sibling = makeListFrame(listItem.tag, listItem.indent, listItem.start, listItem.text, listItem.contentIndent);
+            parent.items[parent.items.length - 1].blocks.push({ type: "list", frame: sibling });
+            list.stack.push(sibling);
+          }
           continue;
         }
         if ((m = line.match(/^&gt;\s?(.*)$/))) {
@@ -3634,7 +3856,51 @@
           out.push(renderQuoteBlock(qLines, depth));
           continue;
         }
-        if (!line.trim()) { flushPara(); flushList(); continue; }
+        if (!line.trim()) {
+          flushPara();
+          if (list && list.kind === "tree") {
+            const nextIdx = nextNonBlankIndex(li + 1);
+            if (nextIdx >= 0) {
+              const nextLn = lines[nextIdx];
+              const nextItem = matchListItem(nextLn);
+              if (nextItem && (nextItem.indent >= list.stack[0].indent + 2 || (nextItem.indent === list.root.indent && nextItem.tag === list.root.tag))) {
+                list.pendingBlank = true;
+                continue;
+              }
+              const nextTask = matchTaskItem(nextLn);
+              if (nextTask && measureMdIndent(nextTask[1]) >= list.stack[0].indent + 2) {
+                list.pendingBlank = true;
+                continue;
+              }
+              const nextIndent = measureLineIndent(nextLn);
+              if (nextIndent >= 2 && !/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(nextLn) && findContOwner(nextIndent, false) >= 0) {
+                list.pendingBlank = true;
+                continue;
+              }
+            }
+          }
+          flushList();
+          continue;
+        }
+        if (list && list.kind === "tree" && !para.length) {
+          const lineIndent = measureLineIndent(line);
+          const ownerIdx = findContOwner(lineIndent, true);
+          if (ownerIdx >= 0) {
+            while (list.stack.length - 1 > ownerIdx) list.stack.pop();
+            const ownerItem = list.stack[ownerIdx].items[list.stack[ownerIdx].items.length - 1];
+            const contText = line.trim();
+            const lastBlock = ownerItem.blocks[ownerItem.blocks.length - 1];
+            if (!list.pendingBlank && lastBlock && (lastBlock.type === "inline" || lastBlock.type === "para")) {
+              lastBlock.lines.push(contText);
+            } else if (!ownerItem.blocks.length && !list.pendingBlank) {
+              ownerItem.blocks.push({ type: "inline", lines: [contText] });
+            } else {
+              ownerItem.blocks.push({ type: "para", lines: [contText] });
+            }
+            list.pendingBlank = false;
+            continue;
+          }
+        }
         flushList();
         para.push(line);
       }

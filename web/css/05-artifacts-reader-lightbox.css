@@ -342,8 +342,8 @@ body.reader-mode .app { grid-template-columns: minmax(0, 1fr) !important; }
   :root[data-mobile-scale] .msg.assistant h2,
   :root[data-mobile-scale] .msg.assistant h3,
   :root[data-mobile-scale] .msg.assistant h4 { font-size: calc(15.5px * var(--ms)); margin: calc(1.15em * var(--ms)) 0 calc(.42em * var(--ms)); }
-  :root[data-mobile-scale] .msg.assistant ul,
-  :root[data-mobile-scale] .msg.assistant ol { margin: 0 0 calc(.78em * var(--ms)); padding-left: 1.25em; }
+  :root[data-mobile-scale] .msg.assistant ul:not([class]),
+  :root[data-mobile-scale] .msg.assistant ol:not([class]) { margin: 0 0 calc(.78em * var(--ms)); padding-left: 1.25em; }
   :root[data-mobile-scale] .msg.assistant li { margin: calc(.28em * var(--ms)) 0; }
 
   :root[data-mobile-scale] .msg pre { padding: calc(10px * var(--ms)) calc(12px * var(--ms)); font-size: calc(12.5px * var(--ms)); line-height: 1.48; border-radius: calc(10px * var(--ms)); }

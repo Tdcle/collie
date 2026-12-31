@@ -354,11 +354,15 @@ dialog.img-lightbox::backdrop {
 #ilb-img.zoomed {
   max-width: none; max-height: none; cursor: zoom-out;
 }
+#ilb-img.is-svg:not(.zoomed) {
+  width: min(80vw, 820px); object-fit: contain; padding: 10px;
+}
 @media (max-width: 640px) {
   .ilb-bar { padding: 10px 14px; }
   .ilb-meta span { display: none; }
   .ilb-stage { padding: 6px 12px 20px; }
   #ilb-img { max-width: 96vw; max-height: calc(100vh - 82px); }
+  #ilb-img.is-svg:not(.zoomed) { width: 92vw; padding: 6px; }
 }
 a.fpath {
   color: var(--signal);

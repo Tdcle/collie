@@ -13056,6 +13056,656 @@ async function runCLIUpdatesTests() {
     "Devices header must hide 全部升级 button after refresh clears upgradable items");
 }
 
+async function runSmartListAndNestedMdTests() {
+  const convCss = fs.readFileSync("web/css/01-conversation-composer.css", "utf8");
+  const lbCss = fs.readFileSync("web/css/05-artifacts-reader-lightbox.css", "utf8");
+  for (const want of [
+    "ul:not([class]) { list-style-type: disc; }",
+    ":is(ul, ol):not([class]) ul:not([class]) { list-style-type: circle; }",
+    ":is(ul, ol):not([class]) :is(ul, ol):not([class]) ul:not([class]) { list-style-type: square; }",
+    "ol:not([class]) { list-style-type: decimal; }",
+    ":is(ul, ol):not([class]) ol:not([class]) { list-style-type: lower-alpha; }",
+    ":is(ul, ol):not([class]) :is(ul, ol):not([class]) ol:not([class]) { list-style-type: lower-roman; padding-left: 1.55em; }",
+    "ul.md-task-list",
+    'li.md-task-item[data-depth="1"]',
+    'li.md-task-item[data-depth="2"]',
+  ]) {
+    assert(convCss.includes(want), `01-conversation-composer.css missing list rule: ${want}`);
+  }
+  assert(
+    lbCss.includes(".msg.assistant ul:not([class])") && lbCss.includes(".msg.assistant ol:not([class])"),
+    "05-artifacts-reader-lightbox.css mobile scale list rules must use :not([class])"
+  );
+
+  const els = new Map();
+  const elListeners = new Map();
+  let activeEl = null;
+  const ssMap = new Map();
+  const lsMap = new Map();
+  const execCalls = [];
+  let allowExec = true;
+
+  const makeEl = (id = "") => {
+    const el = {
+      id, hidden: false, disabled: false, value: "", selectionStart: 0, selectionEnd: 0,
+      textContent: "", innerHTML: "", title: "", href: "", open: false, type: "button",
+      dataset: {}, style: { setProperty() {} },
+      classList: {
+        _s: new Set(),
+        add(...cs) { cs.forEach((c) => c && this._s.add(c)); },
+        remove(...cs) { cs.forEach((c) => this._s.delete(c)); },
+        toggle(c, f) { const on = f === undefined ? !this._s.has(c) : Boolean(f); if (on) this._s.add(c); else this._s.delete(c); return on; },
+        contains(c) { return this._s.has(c); },
+      },
+      children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 40, clientHeight: 40, offsetWidth: 400, clientWidth: 400,
+      selectedOptions: [],
+      addEventListener(ev, fn) {
+        const k = `${id}:${ev}`;
+        if (!elListeners.has(k)) elListeners.set(k, []);
+        elListeners.get(k).push(fn);
+      },
+      removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+      setAttribute() {}, removeAttribute() {}, click() {}, scrollTo() {},
+      focus() { activeEl = el; },
+      blur() { if (activeEl === el) activeEl = null; },
+      setSelectionRange(s, e) { el.selectionStart = s; el.selectionEnd = e; },
+      setRangeText(rep, s, e) {
+        const v = String(el.value || "");
+        el.value = v.slice(0, s) + String(rep) + v.slice(e);
+        el.selectionStart = el.selectionEnd = s + String(rep).length;
+      },
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 400, bottom: 40, width: 400, height: 40 }),
+      querySelector(s) {
+        if (id === "#super-composer" && s === "textarea") return getEl("#super-input");
+        if (id === "#super-composer" && s === ".send") return getEl("#super-send");
+        if (id === "#super-composer" && s === ".files") return getEl("#super-files");
+        return getEl(s);
+      },
+      querySelectorAll: () => [],
+      closest: () => null,
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+    };
+    el.parentElement = el;
+    el.parentNode = el;
+    return el;
+  };
+  const getEl = (sel) => {
+    if (!els.has(sel)) els.set(sel, makeEl(sel));
+    return els.get(sel);
+  };
+  const superForm = getEl("#super-composer");
+  const superInput = getEl("#super-input");
+  superForm.id = "super-composer";
+  superInput.id = "super-input";
+
+  const ctx = {
+    console, URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, CSS: { escape: (s) => s }, Date, Math, JSON, Set, Map, WeakMap, RegExp, Error, Promise, Array, Object, Number, String, Boolean,
+    setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {},
+    requestAnimationFrame: (fn) => fn(), cancelAnimationFrame() {},
+    crypto: globalThis.crypto || { getRandomValues: (a) => a.fill(1) },
+    innerWidth: 1280, innerHeight: 800, isSecureContext: true,
+    navigator: { platform: "Linux" },
+    localStorage: {
+      getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+      setItem: (k, v) => lsMap.set(k, String(v)),
+      removeItem: (k) => lsMap.delete(k),
+    },
+    sessionStorage: {
+      getItem: (k) => (ssMap.has(k) ? ssMap.get(k) : null),
+      setItem: (k, v) => ssMap.set(k, String(v)),
+      removeItem: (k) => ssMap.delete(k),
+    },
+    location: { href: "http://hub/#/collie", origin: "http://hub", pathname: "/", search: "", hash: "#/collie", hostname: "hub", protocol: "http:", replace() {}, reload() {} },
+    history: { state: null, replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    MutationObserver: class { observe() {} },
+    EventSource: class { static CONNECTING = 0; static OPEN = 1; static CLOSED = 2; constructor() { this.readyState = 1; } addEventListener() {} close() {} },
+    Event: class { constructor(t) { this.type = t; } },
+    dispatchEvent() {}, addEventListener() {},
+    document: {
+      hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"),
+      get activeElement() { return activeEl; },
+      hasFocus: () => true,
+      getElementById: (id) => getEl("#" + id),
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      createElement: (t) => makeEl(t),
+      addEventListener() {},
+      dispatchEvent() {},
+      execCommand(cmd, _ui, val) {
+        execCalls.push({ cmd, val });
+        if (!allowExec || cmd !== "insertText") return false;
+        superInput.setRangeText(val, superInput.selectionStart, superInput.selectionEnd);
+        return true;
+      },
+    },
+    fetch: async () => ({ ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true, agents: [], shells: [], projects: [], results: [], session_meta: {}, entries: [], workers: [], pending: [], machines: [], sessions: [], hubs: [], models: [], efforts: [] }) }),
+  };
+  ctx.window = ctx; ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+  vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+  vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+  vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+  vm.runInContext(withFixture(appJS, "mdRender, bindComposer, handleComposerSmartListKeydown, store, setRoleMentionOpen(on) { roleMentionState.open = on; }"), ctx, { filename: "web/app.js" });
+
+  const { mdRender, bindComposer, handleComposerSmartListKeydown, store, setRoleMentionOpen } = ctx.fixture;
+  let sent = [];
+  const testForm = makeEl("#sl-form");
+  const testInput = makeEl("#sl-input");
+  testForm.id = "sl-form";
+  testInput.id = "sl-input";
+  testForm.querySelector = (s) => (s === "textarea" ? testInput : makeEl(s));
+  bindComposer(testForm, testInput, async (text) => { sent.push(text); });
+  const dispatchKey = (formKey, inputEl, evExtra) => {
+    const ev = {
+      key: "", shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 0,
+      defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; },
+      ...evExtra,
+    };
+    for (const fn of (elListeners.get(`${formKey}:keydown`) || [])) fn(ev);
+    return ev;
+  };
+
+  // 1) sendKey="enter": plain Enter submits, Shift+Enter continues lists / exits empty item
+  store.set("sendKey", "enter");
+  superInput.value = "- alpha";
+  superInput.setSelectionRange(superInput.value.length, superInput.value.length);
+  assert.equal(handleComposerSmartListKeydown({ key: "Enter", shiftKey: false, preventDefault() { throw new Error("must not prevent plain Enter in enter mode"); } }, superInput, superForm), false);
+
+  execCalls.length = 0;
+  allowExec = true;
+  let ev = dispatchKey("#super-input", superInput, { key: "Enter", shiftKey: true });
+  assert.equal(ev.defaultPrevented, true, "Shift+Enter in enter mode must continue bullet list");
+  assert.equal(superInput.value, "- alpha\n- ");
+  assert.equal(superInput.selectionStart, superInput.value.length);
+  assert(execCalls.length === 1 && execCalls[0].cmd === "insertText", "Should prefer execCommand('insertText') for undo stack");
+  assert.equal(JSON.parse(ssMap.get("collie.superDraft") || "{}").text, "- alpha\n- ", "Smart list edit must call _syncComposerUI -> saveSuperDraft");
+
+  // Fallback to setRangeText when execCommand returns false
+  allowExec = false;
+  superInput.value = "1. one\n2. two";
+  superInput.setSelectionRange(6, 6);
+  ev = dispatchKey("#super-input", superInput, { key: "Enter", shiftKey: true });
+  assert.equal(ev.defaultPrevented, true);
+  assert.equal(superInput.value, "1. one\n2. \n3. two", "Ordered list Enter must insert 2. and renumber subsequent item to 3.");
+  assert.equal(superInput.selectionStart, 10);
+
+  // Task list Enter always inserts unchecked box
+  superInput.value = "- [x] done";
+  superInput.setSelectionRange(superInput.value.length, superInput.value.length);
+  ev = dispatchKey("#super-input", superInput, { key: "Enter", shiftKey: true });
+  assert.equal(superInput.value, "- [x] done\n- [ ] ");
+
+  // Empty indented item Shift+Enter outdents; empty top-level item clears & renumbers
+  superInput.value = "1. a\n    - ";
+  superInput.setSelectionRange(superInput.value.length, superInput.value.length);
+  ev = dispatchKey("#super-input", superInput, { key: "Enter", shiftKey: true });
+  assert.equal(superInput.value, "1. a\n- ");
+
+  superInput.value = "1. a\n2. \n3. b";
+  superInput.setSelectionRange(8, 8);
+  ev = dispatchKey("#super-input", superInput, { key: "Enter", shiftKey: true });
+  assert.equal(superInput.value, "1. a\n\n1. b");
+
+  // 2) sendKey="mod": plain Enter continues list, Shift+Enter left native, Ctrl+Enter sends
+  store.set("sendKey", "mod");
+  superInput.value = "- item";
+  superInput.setSelectionRange(superInput.value.length, superInput.value.length);
+  ev = dispatchKey("#super-input", superInput, { key: "Enter", shiftKey: false });
+  assert.equal(ev.defaultPrevented, true);
+  assert.equal(superInput.value, "- item\n- ");
+
+  superInput.value = "- item";
+  superInput.setSelectionRange(superInput.value.length, superInput.value.length);
+  ev = dispatchKey("#super-input", superInput, { key: "Enter", shiftKey: true });
+  assert.equal(ev.defaultPrevented, false, "Shift+Enter in mod mode must remain native newline");
+
+  assert.equal(handleComposerSmartListKeydown({ key: "Enter", ctrlKey: true, preventDefault() {} }, superInput, superForm), false);
+
+  // 3) Tab / Shift+Tab subtree indent & outdent + ordered renumbering
+  superInput.value = "1. first";
+  superInput.setSelectionRange(8, 8);
+  ev = dispatchKey("#super-input", superInput, { key: "Tab", shiftKey: false });
+  assert.equal(ev.defaultPrevented, false, "First item without preceding list item must not indent");
+
+  superInput.value = "1. a\n2. b\n    - child\n3. c";
+  superInput.setSelectionRange(9, 9);
+  ev = dispatchKey("#super-input", superInput, { key: "Tab", shiftKey: false });
+  assert.equal(ev.defaultPrevented, true);
+  assert.equal(superInput.value, "1. a\n    1. b\n        - child\n2. c");
+  assert.equal(superInput.selectionStart, 13);
+
+  ev = dispatchKey("#super-input", superInput, { key: "Tab", shiftKey: true });
+  assert.equal(ev.defaultPrevented, true);
+  assert.equal(superInput.value, "1. a\n2. b\n    - child\n3. c");
+  assert.equal(superInput.selectionStart, 9);
+
+  superInput.value = "1. a";
+  superInput.setSelectionRange(4, 4);
+  ev = dispatchKey("#super-input", superInput, { key: "Tab", shiftKey: true });
+  assert.equal(ev.defaultPrevented, false, "Shift+Tab at indent 0 must not block focus traversal");
+
+  // 4) Backspace right after prefix: outdent if indented, strip prefix if top-level
+  superInput.value = "    - sub";
+  superInput.setSelectionRange(6, 6);
+  ev = dispatchKey("#super-input", superInput, { key: "Backspace" });
+  assert.equal(ev.defaultPrevented, true);
+  assert.equal(superInput.value, "- sub");
+  assert.equal(superInput.selectionStart, 2);
+
+  superInput.value = "1. keep\n2. next";
+  superInput.setSelectionRange(3, 3);
+  ev = dispatchKey("#super-input", superInput, { key: "Backspace" });
+  assert.equal(ev.defaultPrevented, true);
+  assert.equal(superInput.value, "keep\n1. next");
+  assert.equal(superInput.selectionStart, 0);
+
+  superInput.value = "- keep";
+  superInput.setSelectionRange(4, 4);
+  ev = dispatchKey("#super-input", superInput, { key: "Backspace" });
+  assert.equal(ev.defaultPrevented, false, "Backspace inside item text must stay native");
+
+  // 5) IME and @role mention menu guards
+  store.set("sendKey", "enter");
+  superInput.value = "- guard";
+  superInput.setSelectionRange(superInput.value.length, superInput.value.length);
+  ev = dispatchKey("#super-input", superInput, { key: "Enter", shiftKey: true, isComposing: true });
+  assert.equal(ev.defaultPrevented, false);
+  ev = dispatchKey("#super-input", superInput, { key: "Enter", shiftKey: true, keyCode: 229 });
+  assert.equal(ev.defaultPrevented, false);
+  superInput._composing = true;
+  ev = dispatchKey("#super-input", superInput, { key: "Enter", shiftKey: true });
+  assert.equal(ev.defaultPrevented, false);
+  superInput._composing = false;
+
+  setRoleMentionOpen(true);
+  assert.equal(handleComposerSmartListKeydown({ key: "Tab", shiftKey: false, preventDefault() {} }, superInput, superForm), false);
+  setRoleMentionOpen(false);
+
+  // Non-super composer also gets IME guard & Enter submit
+  testInput.value = "hello";
+  dispatchKey("#sl-input", testInput, { key: "compositionstart" });
+  for (const fn of (elListeners.get("#sl-input:compositionstart") || [])) fn({});
+  assert.equal(testInput._composing, true);
+  ev = dispatchKey("#sl-input", testInput, { key: "Enter" });
+  assert.equal(ev.defaultPrevented, false, "IME composing must block submit on non-super composer");
+  for (const fn of (elListeners.get("#sl-input:compositionend") || [])) fn({});
+  assert.equal(testInput._composing, false);
+  ev = dispatchKey("#sl-input", testInput, { key: "Enter" });
+  assert.equal(ev.defaultPrevented, true);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(sent, ["hello"]);
+
+  // 6) mdRender multi-level & task list rendering
+  const nestedMixed = mdRender("1. a\n  - b\n    1. c");
+  assert.equal(nestedMixed, "<ol><li>a<ul><li>b<ol><li>c</li></ol></li></ul></li></ol>");
+  const nestedUl = mdRender("- l1\n  - l2\n    - l3");
+  assert.equal(nestedUl, "<ul><li>l1<ul><li>l2<ul><li>l3</li></ul></li></ul></li></ul>");
+  const olStart = mdRender("2. second\n3. third");
+  assert.equal(olStart, '<ol start="2"><li>second</li><li>third</li></ol>');
+  const flatUl = mdRender("- x\n- y");
+  assert.equal(flatUl, "<ul><li>x</li><li>y</li></ul>");
+
+  const task4 = mdRender("- [x] root\n    - [ ] d1\n        - [x] d2");
+  assert(task4.includes('class="md-task-list"') && task4.includes('is-done') && task4.includes('data-depth="1"') && task4.includes('data-depth="2"'),
+    "4-space indented task list must map smoothly to depths 1 and 2: " + task4);
+  assert(task4.includes('aria-label="已完成"') && task4.includes('aria-label="未完成"'));
+
+  const task2 = mdRender("- [ ] root\n  - [x] d1\n    - [ ] d2");
+  assert(task2.includes('data-depth="1"') && task2.includes('data-depth="2"'), "2-space task list must map to depths 1 and 2");
+
+  const nestedTaskInOl = mdRender("1. parent\n    - [x] sub1\n        - [ ] sub2");
+  assert(nestedTaskInOl.includes('<ol><li>parent<ul class="md-task-list">') && nestedTaskInOl.includes('data-depth="1"'),
+    "Task list inside ordered list item must nest cleanly: " + nestedTaskInOl);
+}
+
+async function runPendingImageLightboxPreviewTests() {
+  const convCss = fs.readFileSync("web/css/01-conversation-composer.css", "utf8");
+  const overlayCss = fs.readFileSync("web/css/02-panels-overlays.css", "utf8");
+  for (const want of [
+    ".file[data-fi-preview]:not(.err):hover",
+    ".file[data-fi-preview] > img.fi-thumb",
+    ".file button[data-rm]::after",
+    "prefers-reduced-motion: reduce",
+  ]) {
+    assert(convCss.includes(want), `01-conversation-composer.css missing preview rule: ${want}`);
+  }
+  assert(overlayCss.includes("#ilb-img.is-svg:not(.zoomed)"), "02-panels-overlays.css missing #ilb-img.is-svg sizing rule");
+
+  const els = new Map();
+  const elListeners = new Map();
+  const docListeners = new Map();
+  const createdUrls = [];
+  const revokedUrls = [];
+  let blobSeq = 0;
+
+  const makeEl = (id = "") => {
+    const attrs = new Map();
+    const el = {
+      id, hidden: true, disabled: false, value: "", files: [], textContent: "", innerHTML: "", title: "",
+      href: "", download: "", alt: "", open: false, dataset: {},
+      style: { setProperty() {} },
+      classList: {
+        _s: new Set(),
+        add(...cs) { cs.forEach((c) => c && this._s.add(c)); },
+        remove(...cs) { cs.forEach((c) => this._s.delete(c)); },
+        toggle(c, f) { const on = f === undefined ? !this._s.has(c) : Boolean(f); if (on) this._s.add(c); else this._s.delete(c); return on; },
+        contains(c) { return this._s.has(c); },
+      },
+      children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 40, clientHeight: 40, offsetWidth: 320,
+      addEventListener(ev, fn, opts) {
+        const k = `${id}:${ev}`;
+        if (!elListeners.has(k)) elListeners.set(k, []);
+        elListeners.get(k).push({ fn, capture: Boolean(opts && (opts === true || opts.capture)) });
+      },
+      removeEventListener() {}, append() {}, after() {}, remove() {}, insertAdjacentHTML() {},
+      setAttribute(k, v) { attrs.set(k, String(v)); if (k === "src") el.src = String(v); if (k === "href") el.href = String(v); },
+      getAttribute(k) { return attrs.get(k) ?? (k === "src" ? (el.src || null) : null); },
+      removeAttribute(k) { attrs.delete(k); if (k === "src") el.src = ""; if (k === "href") el.href = ""; },
+      click() {}, focus() {}, blur() {}, scrollTo() {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 320, bottom: 40, width: 320, height: 40 }),
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      closest: () => null,
+      showModal() { this.open = true; },
+      close() {
+        if (!this.open) return;
+        this.open = false;
+        for (const h of (elListeners.get(`${id}:close`) || [])) h.fn({ target: el });
+      },
+    };
+    el.parentElement = el;
+    el.parentNode = el;
+    return el;
+  };
+  const getEl = (sel) => {
+    if (!els.has(sel)) els.set(sel, makeEl(sel));
+    return els.get(sel);
+  };
+  const form = makeEl("#img-form");
+  const box = makeEl("#img-files");
+  const picker = makeEl("#img-picker");
+  const ta = makeEl("#img-ta");
+  const attach = makeEl("#img-attach");
+  const sendBtn = makeEl("#img-send");
+  form.id = "img-form";
+  form.querySelector = (s) => {
+    if (s === ".files") return box;
+    if (s === 'input[type="file"]') return picker;
+    if (s === "textarea") return ta;
+    if (s === ".attach") return attach;
+    if (s === ".send") return sendBtn;
+    return getEl(s);
+  };
+
+  class FakeURL extends URL {
+    static createObjectURL(file) {
+      const u = `blob:pending-${++blobSeq}`;
+      createdUrls.push({ u, name: file?.name || "" });
+      return u;
+    }
+    static revokeObjectURL(u) {
+      revokedUrls.push(u);
+    }
+  }
+
+  const ctx = {
+    console, URL: FakeURL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, CSS: { escape: (s) => s }, Date, Math, JSON, Set, Map, WeakMap, RegExp, Error, Promise, Array, Object, Number, String, Boolean,
+    setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {},
+    requestAnimationFrame: (fn) => fn(), cancelAnimationFrame() {},
+    crypto: globalThis.crypto || { getRandomValues: (a) => a.fill(1) },
+    innerWidth: 1280, innerHeight: 800, isSecureContext: true,
+    navigator: { platform: "Linux" },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    location: { href: "http://hub/#/collie", origin: "http://hub", pathname: "/", search: "", hash: "#/collie", hostname: "hub", protocol: "http:", replace() {}, reload() {} },
+    history: { state: null, replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    MutationObserver: class { observe() {} },
+    EventSource: class { static CONNECTING = 0; static OPEN = 1; static CLOSED = 2; constructor() { this.readyState = 1; } addEventListener() {} close() {} },
+    Event: class { constructor(t) { this.type = t; } },
+    dispatchEvent() {}, addEventListener() {},
+    document: {
+      hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null,
+      hasFocus: () => true,
+      getElementById: (id) => getEl("#" + id),
+      querySelector: (s) => getEl(s),
+      querySelectorAll: () => [],
+      createElement: (t) => makeEl(t),
+      addEventListener(ev, fn, opts) {
+        if (!docListeners.has(ev)) docListeners.set(ev, []);
+        docListeners.get(ev).push({ fn, capture: Boolean(opts && (opts === true || opts.capture)) });
+      },
+      dispatchEvent() {},
+    },
+    fetch: async (u) => {
+      const url = String(u);
+      if (url.includes("/api/uploads")) {
+        if (url.includes("fail.png")) {
+          return { ok: false, status: 500, headers: { get: () => "application/json" }, json: async () => ({ error: "boom" }), text: async () => "boom" };
+        }
+        const m = url.match(/name=([^&]+)/);
+        const name = m ? decodeURIComponent(m[1]) : "up";
+        return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ path: `/tmp/${name}` }) };
+      }
+      return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true, agents: [], shells: [], projects: [], results: [], session_meta: {}, entries: [], workers: [], pending: [], machines: [], sessions: [], hubs: [], models: [], efforts: [] }) };
+    },
+  };
+  ctx.window = ctx; ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+  vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+  vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+  vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+  vm.runInContext(withFixture(appJS, "bindFiles, closeImageModal"), ctx, { filename: "web/app.js" });
+
+  ctx.fixture.bindFiles(form, () => "");
+  picker.files = [
+    { name: "photo.png", type: "image/png", size: 1200 },
+    { name: "doc.pdf", type: "application/pdf", size: 2400 },
+    { name: "vector.svg", type: "image/svg+xml", size: 512 },
+    { name: "fail.png", type: "image/png", size: 800 },
+  ];
+  for (const h of (elListeners.get("#img-picker:change") || [])) h.fn({});
+  await new Promise((r) => setTimeout(r, 30));
+
+  const html = box.innerHTML;
+  assert(html.includes('data-fi-preview="0"') && html.includes('data-fi="0"'), "photo.png must be previewable");
+  assert(!html.includes('data-fi-preview="1"'), "doc.pdf must NOT carry data-fi-preview");
+  assert(html.includes('data-fi-preview="2"') && html.includes('data-fi="2"'), "vector.svg must be previewable");
+  assert(html.includes('class="file err" data-fi-preview="3"'), "failed image must retain .err AND remain previewable");
+
+  const clickBox = (matchMap) => {
+    const ev = {
+      defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; },
+      target: { closest: (sel) => matchMap[sel] || null },
+    };
+    for (const h of (elListeners.get("#img-files:click") || [])) h.fn(ev);
+    return ev;
+  };
+
+  // Click vector.svg -> opens lightbox at 2 / 3 with .is-svg and hidden #ilb-open
+  const dlg = getEl("#img-lightbox");
+  const lbImg = getEl("#ilb-img");
+  clickBox({ "[data-fi-preview]": { dataset: { fiPreview: "2" } } });
+  assert.equal(dlg.open, true, "Clicking pending image chip must open #img-lightbox");
+  assert.equal(getEl("#ilb-count").textContent, "2 / 3");
+  assert.equal(lbImg.classList.contains("is-svg"), true, "SVG pending image must toggle .is-svg by title");
+  assert.equal(lbImg.src, "blob:pending-2");
+  assert.equal(getEl("#ilb-open").hidden, true, "Local blob preview must hide #ilb-open");
+  assert.equal(getEl("#ilb-dl").hidden, false, "Local blob preview must keep download link");
+
+  // ArrowRight -> fail.png (3 / 3)
+  for (const h of (docListeners.get("keydown") || [])) h.fn({ key: "ArrowRight", preventDefault() {} });
+  assert.equal(getEl("#ilb-count").textContent, "3 / 3");
+  assert.equal(lbImg.classList.contains("is-svg"), false);
+  assert(getEl("#ilb-info").textContent.includes("上传失败"), "Failed image lightbox info must show failure reason");
+
+  // Close via closeImageModal (and ESC close event) -> must NOT revoke pending thumb URLs
+  ctx.fixture.closeImageModal();
+  assert.equal(dlg.open, false);
+  assert.equal(revokedUrls.length, 0, "Closing lightbox must NEVER revoke pending composer blob URLs");
+  assert.equal(lbImg.getAttribute("src"), null);
+  assert.equal(lbImg.hidden, true);
+  assert.equal(lbImg.classList.contains("is-svg"), false);
+
+  // Re-open photo.png, then click remove on photo.png -> closes lightbox & revokes only that URL
+  clickBox({ "[data-fi-preview]": { dataset: { fiPreview: "0" } } });
+  assert.equal(dlg.open, true);
+  clickBox({ "[data-rm]": { dataset: { rm: "0" } }, "[data-fi-preview]": { dataset: { fiPreview: "0" } } });
+  assert.equal(dlg.open, false, "Removing the previewed attachment must close the lightbox");
+  assert.deepEqual(revokedUrls, ["blob:pending-1"], "Removing photo.png must revoke only its own blob URL");
+
+  // Removing doc.pdf must NOT open lightbox
+  clickBox({ "[data-rm]": { dataset: { rm: "0" } } });
+  assert.equal(dlg.open, false);
+
+  // Broken thumbnail error degrades gracefully and strips data-fi-preview
+  for (const h of (elListeners.get("#img-files:error") || [])) {
+    h.fn({ target: { closest: (sel) => (sel === "img.fi-thumb" ? { dataset: { fi: "1" } } : null) } });
+  }
+  assert.equal(form._files[1].thumbFailed, true);
+  assert(!box.innerHTML.includes('data-fi-preview="1"'), "Broken thumbnail must lose data-fi-preview after error");
+}
+
+async function runReplyQuoteAllowlistTests() {
+  const els = new Map();
+  const makeEl = (id = "") => {
+    const attrs = new Map();
+    const cls = new Set();
+    const el = {
+      id, hidden: true, value: "", textContent: "", innerHTML: "", title: "", href: "", open: false,
+      dataset: {}, style: { setProperty() {} }, selectedOptions: [],
+      classList: {
+        add: (...xs) => xs.forEach((x) => cls.add(x)),
+        remove: (...xs) => xs.forEach((x) => cls.delete(x)),
+        toggle: (x, f) => (f === undefined ? (cls.has(x) ? (cls.delete(x), false) : (cls.add(x), true)) : (f ? cls.add(x) : cls.delete(x), Boolean(f))),
+        contains: (x) => cls.has(x),
+      },
+      children: [], childElementCount: 0, scrollTop: 0, scrollHeight: 0, clientHeight: 600, offsetWidth: 320,
+      addEventListener() {}, removeEventListener() {},
+      appendChild(c) { this.children.push(c); return c; },
+      append(...cs) { this.children.push(...cs); },
+      after() {}, remove() {}, insertAdjacentHTML() {},
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => attrs.get(k) ?? null,
+      removeAttribute: (k) => attrs.delete(k),
+      focus() {}, blur() {}, select() {}, click() {}, scrollTo() {}, scrollIntoView() {},
+      querySelector: (s) => getEl(s), querySelectorAll: () => [], closest: () => null, contains: () => false,
+      showModal() { this.open = true; }, close() { this.open = false; },
+      getBoundingClientRect: () => ({ top: 0, left: 0, right: 200, bottom: 32, width: 200, height: 32 }),
+    };
+    el.parentElement = el;
+    el.parentNode = el;
+    return el;
+  };
+  const getEl = (sel) => {
+    if (!els.has(sel)) els.set(sel, makeEl(sel));
+    return els.get(sel);
+  };
+  const superThread = getEl("#super-thread");
+  superThread.parentElement = makeEl("#super-scroll");
+  const now = "2026-12-31T02:00:00Z";
+  const superPayload = {
+    router: { alive: true, status: "idle", kind: "codex" },
+    entries: [
+      { id: "u1", role: "user", text: "帮我排查登录超时", at: now },
+      { id: "c1", role: "collie", text: "第一段重要结论\n第二段", at: now },
+      { id: "ev-hidden", role: "event", tone: "done", ref: "wk-ev", text: "internal turn-end trace", at: now },
+      { id: "sep-1", role: "user", text: "继续看结果", at: now },
+      { id: "q-human", role: "collie", text: "收到人类引用", re: { entry: "u1", who: "你", text: "帮我排查登录超时" }, at: now },
+      { id: "q-excerpt", role: "collie", text: "针对选段回复", re: { entry: "c1", who: "Collie", text: "第一段重要结论", excerpt: true }, at: now },
+      { id: "q-watchdog", role: "collie", text: "告警已收敛", re: { worker: "wk-stuck", who: "wk-stuck", text: "watchdog: worker wk-stuck no progress for 15m ('working'). Check `collie show wk-stuck`." }, at: now },
+      { id: "q-system", role: "collie", text: "系统维护完成", re: { who: "system", text: "candidate queue_id=99 timeout" }, at: now },
+      { id: "q-timer", role: "collie", text: "巡检完成", re: { who: "定时", text: "每隔 15 分钟检查 worker:wk-stuck 进展并执行 collie status" }, at: now },
+      { id: "q-ev", role: "collie", text: "收尾完成", re: { entry: "ev-hidden", worker: "wk-ev", who: "wk-ev", text: "internal turn-end trace" }, at: now },
+      { id: "q-worker", role: "collie", text: "任务回报汇总", re: { worker: "wk-ok", kind: "codex", who: "wk-ok", text: "internal task prompt secret" }, at: now },
+    ],
+    workers: [
+      { name: "wk-ok", kind: "codex", machine: "mac", status: "working", ended: false },
+    ],
+    pending: [],
+  };
+  const ctx = {
+    console, URL, URLSearchParams, Blob, TextEncoder, TextDecoder, AbortController, CSS: { escape: (s) => s }, Date, Math, JSON, Set, Map, WeakMap, RegExp, Error, Promise, Array, Object, Number, String, Boolean,
+    setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {},
+    requestAnimationFrame: (fn) => setTimeout(fn, 0), cancelAnimationFrame() {},
+    crypto: globalThis.crypto || { getRandomValues: (a) => a.fill(1) },
+    innerWidth: 1440, innerHeight: 900, isSecureContext: true,
+    navigator: { platform: "Linux" },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    location: { href: "http://hub/#/collie", origin: "http://hub", pathname: "/", search: "", hash: "#/collie", hostname: "hub", protocol: "http:", replace() {}, reload() {} },
+    history: { state: null, replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    MutationObserver: class { observe() {} },
+    Element: class {},
+    EventSource: class { static CONNECTING = 0; static OPEN = 1; static CLOSED = 2; constructor() { this.readyState = 1; } addEventListener() {} close() {} },
+    Event: class { constructor(t) { this.type = t; } },
+    CustomEvent: class { constructor(t, i) { this.type = t; this.detail = i?.detail; } },
+    dispatchEvent() {}, addEventListener() {},
+    document: {
+      hidden: false, title: "Collie", body: makeEl("body"), documentElement: makeEl("html"), activeElement: null,
+      hasFocus: () => true, getElementById: (id) => getEl("#" + id), querySelector: (s) => getEl(s), querySelectorAll: () => [],
+      createElement: (t) => makeEl(t), addEventListener() {}, dispatchEvent() {},
+    },
+    fetch: async (u) => {
+      const url = String(u);
+      if (url.includes("/api/session")) return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true }) };
+      if (url.includes("/api/super")) return { ok: true, status: 200, headers: { get: () => "" }, json: async () => superPayload };
+      if (url.includes("/api/state")) return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true, machines: [], agents: [], shells: [], projects: [], sessions: [], hubs: [], results: [], session_meta: {} }) };
+      if (url.includes("/ask")) return { ok: false, status: 500, headers: { get: () => "" }, json: async () => ({ error: "unavailable" }) };
+      return { ok: true, status: 200, headers: { get: () => "" }, json: async () => ({ ok: true, sessions: [], hubs: [], models: [], efforts: [] }) };
+    },
+  };
+  ctx.window = ctx; ctx.self = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync("web/highlight.js", "utf8"), ctx, { filename: "web/highlight.js" });
+  vm.runInContext(fs.readFileSync("web/math.js", "utf8"), ctx, { filename: "web/math.js" });
+  vm.runInContext(fs.readFileSync("web/quota.js", "utf8"), ctx, { filename: "web/quota.js" });
+  vm.runInContext(fs.readFileSync("web/artifacts.js", "utf8"), ctx, { filename: "web/artifacts.js" });
+  vm.runInContext(withFixture(appJS, "renderSuper"), ctx, { filename: "web/app.js" });
+  await new Promise((r) => setTimeout(r, 360));
+
+  const html = superThread.innerHTML;
+  const quoteFor = (msgId) => {
+    const marker = `data-id="${msgId}"`;
+    const idx = html.indexOf(marker);
+    assert(idx >= 0, `missing message ${msgId} (html len=${html.length}: ${html.slice(0, 200)})`);
+    const end = html.indexOf("<p>", idx);
+    const seg = html.slice(idx, end > idx ? end : idx + 600);
+    const m = seg.match(/<a class="re[^"]*"[^>]*>[\s\S]*?<\/a>/);
+    return m ? m[0] : "";
+  };
+
+  const qHuman = quoteFor("q-human");
+  assert(qHuman.includes("帮我排查登录超时") && qHuman.includes('data-goto="u1"'), "Human quote must remain intact: " + qHuman);
+  const qExcerpt = quoteFor("q-excerpt");
+  assert(qExcerpt.includes("is-excerpt") && qExcerpt.includes("第一段重要结论") && qExcerpt.includes('data-goto="c1"'), "Excerpt quote must remain intact: " + qExcerpt);
+
+  assert.equal(quoteFor("q-watchdog"), "", "Watchdog alert quote must be dropped completely");
+  assert(!html.includes("no progress for 15m") && !html.includes("collie show wk-stuck"), "Watchdog alert text must not appear in DOM");
+  assert.equal(quoteFor("q-system"), "", "System/candidate control-plane quote must be dropped completely");
+  assert(!html.includes("queue_id=99"), "System control-plane text must not appear in DOM");
+
+  const qTimer = quoteFor("q-timer");
+  assert(qTimer.includes('<span class="re-who">定时</span>') && qTimer.includes('title="定时"'), "Timer quote must keep clean badge and title: " + qTimer);
+  assert(!qTimer.includes("worker:wk-stuck") && !qTimer.includes("collie status"), "Timer quote must not leak raw prompt: " + qTimer);
+
+  const qEv = quoteFor("q-ev");
+  assert(qEv.includes('<span class="re-who">wk-ev</span>') && qEv.includes('title="wk-ev"'), "Hidden event quote must keep clean worker label: " + qEv);
+  assert(!qEv.includes("internal turn-end trace") && !qEv.includes('data-goto="ev-hidden"'), "Hidden event quote must not leak trace text or invalid data-goto: " + qEv);
+
+  const qWorker = quoteFor("q-worker");
+  assert(qWorker.includes('class="re-agent"') && qWorker.includes('<span class="re-who">wk-ok</span>') && qWorker.includes('title="wk-ok"'),
+    "Worker quote must keep .re-agent and clean label: " + qWorker);
+  assert(!qWorker.includes("internal task prompt secret"), "Worker quote must not leak raw task prompt: " + qWorker);
+}
+
 await runGithubPatAndProjectRepoTests();
 await runDualStateStreamingAndRecoveryTests();
 await runComposerProjectCapsuleTests();
@@ -13069,5 +13719,8 @@ await runAutoUpdateSettingsTests();
 await runTimelineAgentLeadingIconTests();
 await runFrontendPerfAndCacheTests();
 await runCLIUpdatesTests();
+await runSmartListAndNestedMdTests();
+await runPendingImageLightboxPreviewTests();
+await runReplyQuoteAllowlistTests();
 
-console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery + composer-project-capsule + workflow-mode-octocat + md-inline-code-link-fix-alpine-slate-radius-polish + composer-models-swr-lock + idle-safe-auto-reload + composer-dual-layer-tray-borderless + notebook-swr-prewarm-context-menu + agent-icons-plan1 + auto-update-scheme-a + timeline-agent-leading-icons + perf-swr-cache-prefetch + cli-updates-check-and-apply).");
+console.log("Frontend runtime smoke test passed (login + #/collie + @role mention autocomplete + sidebar structured worker alignment + top-left notebook v2 + #/settings role profiles & watchdog removal + #/eval + #/memory architecture & skills + CSV is-table + syntax highlight + smart link cards + active dot + pending --opt + quotas + SSE ping/recovery + shared SSE/watchdog + gateway/toasts + thumbnail recovery + de1d819/de08d54 + plain-text copy + scroll-anchor/wrap + timers modal/visual-picker + mobile fullscreen/scale + P2 excerpt/draft/memory-etag/workers-index + task deliverables strip + agy model catalog/short-cache + code-block auto-fold + role-model union/custom + chat image file_machine/infer/fallback + live-plan-card + desktop-split-pane + local-open + sidebar-collapse + ended-worker-report-split + notebook-polish-projects-collapse + layout-relocation-quota-dedup + header-crew-inline-textarea-polish + file-links-lightbox-open + compact-launcher-dir-picker-settings-workbench + github-pat-project-repo + dual-state-streaming-recovery + composer-project-capsule + workflow-mode-octocat + md-inline-code-link-fix-alpine-slate-radius-polish + composer-models-swr-lock + idle-safe-auto-reload + composer-dual-layer-tray-borderless + notebook-swr-prewarm-context-menu + agent-icons-plan1 + auto-update-scheme-a + timeline-agent-leading-icons + perf-swr-cache-prefetch + cli-updates-check-and-apply + smart-list-nested-md + pending-img-lightbox + reply-quote-allowlist).");

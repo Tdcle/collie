@@ -157,6 +157,24 @@
     return ticks % 2 === 1;
   }
 
+  function openPendingImagePreview(files, clickedIdx) {
+    if (!Array.isArray(files) || typeof openPendingLightbox !== "function") return false;
+    const target = files[clickedIdx];
+    if (!target || target.removed || !target.isImage || !target.thumb || target.thumbFailed) return false;
+    const items = [];
+    let activeIdx = -1;
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      if (!f || f.removed || !f.isImage || !f.thumb || f.thumbFailed) continue;
+      if (i === clickedIdx) activeIdx = items.length;
+      const info = f.err
+        ? `上传失败 · ${f.err}`
+        : (f.size ? fmtSize(f.size) : "待发送图片");
+      items.push({ url: f.thumb, title: f.name || "image.png", alt: f.name || "", info, pending: true });
+    }
+    if (!items.length || activeIdx < 0) return false;
+    return openPendingLightbox(items, activeIdx);
+  }
   function bindFiles(form, machine) {
     const box = $(".files", form), picker = $('input[type="file"]', form);
     form._files = [];
@@ -173,10 +191,17 @@
         + `${LINK_ICONS.ext}</a>`
         + `<button type="button" class="lc-as-txt" data-link-txt="${i}" title="转为输入框纯文本">T</button>`
         + `<button type="button" data-rm-link="${i}" title="移除链接">×</button></span>`).join("");
-      const filesHTML = form._files.map((f, i) => `<span class="file ${f.err ? "err" : f.path ? "" : "busy"}" title="${esc(f.err || f.path || "上传中…")}">
-        ${f.thumb ? `<img src="${f.thumb}" alt="">` : `<svg viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>`}
+      const filesHTML = form._files.map((f, i) => {
+        const canPreview = Boolean(f.isImage && f.thumb && !f.thumbFailed);
+        const media = canPreview
+          ? `<img class="fi-thumb" src="${f.thumb}" alt="" data-fi="${i}">`
+          : `<svg viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>`;
+        const previewAttr = canPreview ? ` data-fi-preview="${i}"` : "";
+        return `<span class="file ${f.err ? "err" : f.path ? "" : "busy"}"${previewAttr} title="${esc(f.err || f.path || "上传中…")}">
+        ${media}
         <span class="fn">${esc(f.name)}</span><span class="fs">${f.err ? "失败" : f.path ? fmtSize(f.size) : "上传中"}</span>
-        <button type="button" data-rm="${i}" title="移除">×</button></span>`).join("");
+        <button type="button" data-rm="${i}" title="移除" aria-label="移除 ${esc(f.name)}">×</button></span>`;
+      }).join("");
       box.innerHTML = linksHTML + filesHTML;
       if (ta && !ta.disabled && origPlaceholder) {
         if (form._links.length && !ta.value) {
@@ -202,7 +227,13 @@
     const add = (list) => {
       const m = machine();
       for (const file of list) {
-        const f = { name: file.name || "粘贴的图片.png", size: file.size, machine: m, rawFile: file, thumb: file.type.startsWith("image/") ? URL.createObjectURL(file) : "" };
+        const name = file.name || "粘贴的图片.png";
+        const isImage = Boolean(file.type?.startsWith("image/") || IMG_EXT.test(name));
+        let thumb = "";
+        if (isImage) {
+          try { thumb = URL.createObjectURL(file); } catch { thumb = ""; }
+        }
+        const f = { name, size: file.size, machine: m, rawFile: file, isImage, thumb, thumbFailed: false, removed: false };
         f.done = uploadFileToMachine(file, f.name, m).then((p) => { f.path = p; })
           .catch((err) => { f.err = err.message; toast(`${f.name}：${err.message}`, "attn"); }).finally(draw);
         form._files.push(f);
@@ -211,6 +242,16 @@
     };
     $(".attach", form).addEventListener("click", () => picker.click());
     picker.addEventListener("change", () => { add([...picker.files]); picker.value = ""; });
+    box.addEventListener("error", (e) => {
+      const img = e.target?.closest?.("img.fi-thumb");
+      if (!img) return;
+      const idx = +img.dataset.fi;
+      const f = Number.isInteger(idx) ? form._files[idx] : null;
+      if (f && !f.thumbFailed) {
+        f.thumbFailed = true;
+        draw();
+      }
+    }, true);
     box.addEventListener("click", (e) => {
       const txtIdx = e.target.closest("[data-link-txt]")?.dataset.linkTxt;
       if (txtIdx != null) {
@@ -233,11 +274,25 @@
         draw();
         return;
       }
-      const i = e.target.closest("[data-rm]")?.dataset.rm;
-      if (i == null) return;
-      const [f] = form._files.splice(+i, 1);
-      if (f?.thumb) URL.revokeObjectURL(f.thumb);
-      draw();
+      const rmBtn = e.target.closest("[data-rm]");
+      if (rmBtn) {
+        const [f] = form._files.splice(+rmBtn.dataset.rm, 1);
+        if (f) {
+          f.removed = true;
+          if (f.thumb) {
+            if (typeof closeLightboxIfPendingUrl === "function") closeLightboxIfPendingUrl(f.thumb);
+            try { URL.revokeObjectURL(f.thumb); } catch {}
+            f.thumb = "";
+          }
+        }
+        draw();
+        return;
+      }
+      const previewEl = e.target.closest("[data-fi-preview]");
+      if (previewEl) {
+        e.preventDefault();
+        openPendingImagePreview(form._files, +previewEl.dataset.fiPreview);
+      }
     });
     ta.addEventListener("paste", (e) => {
       const files = [...(e.clipboardData?.files || [])];
@@ -562,6 +617,180 @@
     }
   }
 
+  // Smart Markdown list editing for composers (1., - , - [ ] ).
+  function measureMdListIndent(s) {
+    let w = 0;
+    for (let i = 0; i < s.length; i++) w += s[i] === "\t" ? 4 : 1;
+    return w;
+  }
+  function parseMdListLine(line) {
+    const raw = String(line || "");
+    let m = raw.match(/^([ \t]*)([-*])( +)\[([ xX])\]( +)(.*)$/);
+    if (m) return { kind: "task", indent: m[1], indentWidth: measureMdListIndent(m[1]), marker: m[2], space: m[5], prefix: `${m[1]}${m[2]}${m[3]}[${m[4]}]${m[5]}`, content: m[6] };
+    m = raw.match(/^([ \t]*)([-*])( +)(.*)$/);
+    if (m) return { kind: "ul", indent: m[1], indentWidth: measureMdListIndent(m[1]), marker: m[2], space: m[3], prefix: `${m[1]}${m[2]}${m[3]}`, content: m[4] };
+    m = raw.match(/^([ \t]*)(\d+)\.( +)(.*)$/);
+    if (m) return { kind: "ol", indent: m[1], indentWidth: measureMdListIndent(m[1]), num: parseInt(m[2], 10) || 1, space: m[3], prefix: `${m[1]}${m[2]}.${m[3]}`, content: m[4] };
+    return null;
+  }
+  function outdentMdListStr(s) { return s.startsWith("    ") ? s.slice(4) : s.startsWith("\t") ? s.slice(1) : s.replace(/^ {1,4}/, ""); }
+  function mdLineIndentWidth(ln) { return measureMdListIndent((ln.match(/^[ \t]*/) || [""])[0]); }
+  function findPrevOrderedNum(lines, idx, targetW) {
+    for (let i = idx; i >= 0; i--) {
+      if (!lines[i].trim()) return 0;
+      const p = parseMdListLine(lines[i]);
+      if (p) { if (p.indentWidth > targetW) continue; return p.indentWidth === targetW && p.kind === "ol" ? p.num : 0; }
+      if (mdLineIndentWidth(lines[i]) > targetW) continue;
+      return 0;
+    }
+    return 0;
+  }
+  function renumberOrderedRun(lines, startIdx, targetW, startNum) {
+    let n = startNum;
+    for (let i = startIdx; i < lines.length; i++) {
+      if (!lines[i].trim()) break;
+      const p = parseMdListLine(lines[i]);
+      if (p) {
+        if (p.indentWidth > targetW) continue;
+        if (p.indentWidth < targetW || p.kind !== "ol") break;
+        const exp = `${p.indent}${n++}.${p.space}${p.content}`;
+        if (lines[i] !== exp) lines[i] = exp;
+      } else if (mdLineIndentWidth(lines[i]) <= targetW) break;
+    }
+  }
+  function shiftMdListSubtree(lines, idx, p, dir) {
+    const oldW = p.indentWidth, newInd = dir > 0 ? `    ${p.indent}` : outdentMdListStr(p.indent), newW = measureMdListIndent(newInd);
+    const nextNum = p.kind === "ol" ? findPrevOrderedNum(lines, idx - 1, newW) + 1 : 1;
+    const newPrefix = p.kind === "ol" ? `${newInd}${nextNum}.${p.space}`
+      : p.kind === "task" ? `${newInd}${p.prefix.slice(p.indent.length)}` : `${newInd}${p.marker}${p.space}`;
+    lines[idx] = `${newPrefix}${p.content}`;
+    let subEnd = idx + 1;
+    for (; subEnd < lines.length && lines[subEnd].trim(); subEnd++) {
+      const sp = parseMdListLine(lines[subEnd]);
+      if ((sp ? sp.indentWidth : mdLineIndentWidth(lines[subEnd])) <= oldW) break;
+      lines[subEnd] = dir > 0 ? `    ${lines[subEnd]}` : outdentMdListStr(lines[subEnd]);
+    }
+    if (dir > 0) {
+      renumberOrderedRun(lines, idx + 1, oldW, findPrevOrderedNum(lines, idx - 1, oldW) + 1);
+    } else {
+      let n = 1;
+      for (let i = idx + 1; i < lines.length && lines[i].trim(); i++) {
+        const sp = parseMdListLine(lines[i]);
+        const w = sp ? sp.indentWidth : mdLineIndentWidth(lines[i]);
+        if (w < oldW) break;
+        if (w > oldW) continue;
+        if (sp && sp.kind === "ol") {
+          const exp = `${sp.indent}${n++}.${sp.space}${sp.content}`;
+          if (lines[i] !== exp) lines[i] = exp;
+        } else {
+          if (i >= subEnd) break;
+          n = 1;
+        }
+      }
+    }
+    renumberOrderedRun(lines, idx + 1, newW, p.kind === "ol" ? nextNum + 1 : 1);
+    return newPrefix;
+  }
+  function applyComposerTextEdit(input, form, newVal, cPos) {
+    const oldVal = String(input.value || "");
+    if (oldVal !== newVal) {
+      let s = 0, oe = oldVal.length, ne = newVal.length;
+      while (s < oe && s < ne && oldVal.charCodeAt(s) === newVal.charCodeAt(s)) s++;
+      while (oe > s && ne > s && oldVal.charCodeAt(oe - 1) === newVal.charCodeAt(ne - 1)) { oe--; ne--; }
+      const rep = newVal.slice(s, ne);
+      let ok = false;
+      try {
+        input.setSelectionRange?.(s, oe);
+        if (typeof document !== "undefined" && typeof document.execCommand === "function") ok = document.execCommand("insertText", false, rep) && input.value === newVal;
+      } catch {}
+      if (!ok) {
+        try { if (typeof input.setRangeText === "function") { input.setRangeText(rep, s, oe, "end"); ok = input.value === newVal; } } catch {}
+        if (!ok) input.value = newVal;
+      }
+    }
+    const pos = Math.max(0, Math.min(cPos, String(input.value || "").length));
+    try { if (typeof input.setSelectionRange === "function") input.setSelectionRange(pos, pos); else input.selectionStart = input.selectionEnd = pos; } catch {}
+    form?._syncComposerUI?.();
+  }
+  function handleComposerSmartListKeydown(e, input, form) {
+    if (!input || e.metaKey || e.ctrlKey || e.altKey) return false;
+    const key = e.key;
+    if (key !== "Enter" && key !== "Tab" && key !== "Backspace") return false;
+    if (input.id === "super-input" && typeof roleMentionState !== "undefined" && roleMentionState?.open) return false;
+    const val = String(input.value || "");
+    const selS = typeof input.selectionStart === "number" ? input.selectionStart : val.length;
+    const selE = typeof input.selectionEnd === "number" ? input.selectionEnd : selS;
+    const lines = val.split("\n"), li = val.slice(0, selS).split("\n").length - 1, cur = lines[li] ?? "", p = parseMdListLine(cur);
+    if (!p) return false;
+    let ls = 0;
+    for (let i = 0; i < li; i++) ls += lines[i].length + 1;
+    const ci = selS - ls;
+
+    if (key === "Enter") {
+      const mod = typeof prefs?.sendKey === "function" && prefs.sendKey() === "mod";
+      if ((mod ? e.shiftKey : !e.shiftKey) || ci < p.prefix.length) return false;
+      e.preventDefault();
+      if (selS === selE && !p.content.trim()) {
+        if (p.indentWidth > 0) {
+          const np = shiftMdListSubtree(lines, li, p, -1);
+          applyComposerTextEdit(input, form, lines.join("\n"), ls + np.length);
+        } else {
+          lines[li] = "";
+          renumberOrderedRun(lines, li + 1, 0, 1);
+          applyComposerTextEdit(input, form, lines.join("\n"), ls);
+        }
+        return true;
+      }
+      const eli = val.slice(0, selE).split("\n").length - 1;
+      let els = 0;
+      for (let i = 0; i < eli; i++) els += lines[i].length + 1;
+      const np = p.kind === "ol" ? `${p.indent}${p.num + 1}.${p.space}`
+        : p.kind === "task" ? `${p.indent}${p.marker} [ ] ` : `${p.indent}${p.marker} `;
+      lines.splice(li, eli - li + 1, cur.slice(0, ci), `${np}${(lines[eli] ?? "").slice(selE - els)}`);
+      if (p.kind === "ol") renumberOrderedRun(lines, li + 2, p.indentWidth, p.num + 2);
+      applyComposerTextEdit(input, form, lines.join("\n"), ls + ci + 1 + np.length);
+      return true;
+    }
+
+    if (key === "Tab") {
+      const delta = ci - p.prefix.length;
+      if (e.shiftKey) {
+        if (p.indentWidth === 0) return false;
+        e.preventDefault();
+        const np = shiftMdListSubtree(lines, li, p, -1);
+        const ni = delta >= 0 ? np.length + delta : Math.min(np.length, Math.max(0, ci - (p.prefix.length - np.length)));
+        applyComposerTextEdit(input, form, lines.join("\n"), ls + ni);
+        return true;
+      }
+      let maxW = 0;
+      for (let i = li - 1; i >= 0 && lines[i].trim(); i--) {
+        const prev = parseMdListLine(lines[i]);
+        if (prev) { maxW = prev.indentWidth + 4; break; }
+        if (mdLineIndentWidth(lines[i]) === 0) break;
+      }
+      if (p.indentWidth + 4 > maxW) return false;
+      e.preventDefault();
+      const np = shiftMdListSubtree(lines, li, p, 1);
+      const ni = delta >= 0 ? np.length + delta : Math.max(0, ci + (np.length - p.prefix.length));
+      applyComposerTextEdit(input, form, lines.join("\n"), ls + ni);
+      return true;
+    }
+
+    if (key === "Backspace" && !e.shiftKey && selS === selE && ci === p.prefix.length) {
+      e.preventDefault();
+      if (p.indentWidth > 0) {
+        const np = shiftMdListSubtree(lines, li, p, -1);
+        applyComposerTextEdit(input, form, lines.join("\n"), ls + np.length);
+      } else {
+        lines[li] = p.content;
+        renumberOrderedRun(lines, li + 1, 0, 1);
+        applyComposerTextEdit(input, form, lines.join("\n"), ls);
+      }
+      return true;
+    }
+    return false;
+  }
+
   function bindComposer(form, input, send, machine) {
     if (machine) bindFiles(form, machine);
     const sendBtn = $(".send", form);
@@ -608,7 +837,13 @@
         const fileMachine = resolveUploadedFileMachine(files);
         if (preparing) preparing.hidden = true;
         await send(text, draft, { fileMachine });
-        for (const f of files) if (f.thumb) URL.revokeObjectURL(f.thumb);
+        for (const f of files) {
+          if (f.thumb) {
+            if (typeof closeLightboxIfPendingUrl === "function") closeLightboxIfPendingUrl(f.thumb);
+            try { URL.revokeObjectURL(f.thumb); } catch {}
+            f.thumb = "";
+          }
+        }
         if (form._abortRequested && form.id === "x-composer" && extCur && !extCur.startsWith("h:")) {
           api(`/api/external/${encodeURIComponent(extCur)}/interrupt`, { body: {} }).catch(() => {});
         }
@@ -630,10 +865,25 @@
       }
     };
 
+    form._syncComposerUI = () => {
+      grow(input);
+      syncComposerBtn(form);
+      if (input.id === "super-input") {
+        if (typeof saveSuperDraft === "function") saveSuperDraft();
+        if (typeof refreshRoleMentionPop === "function") refreshRoleMentionPop();
+        if (typeof syncSuperRoleHighlight === "function") syncSuperRoleHighlight();
+      }
+    };
+    if (input.id !== "super-input") {
+      input.addEventListener("compositionstart", () => { input._composing = true; });
+      input.addEventListener("compositionend", () => { input._composing = false; });
+    }
     input.addEventListener("input", () => { grow(input); syncComposerBtn(form); });
     input.addEventListener("keydown", (e) => {
       if (e.defaultPrevented) return;
-      if (e.key !== "Enter" || e.shiftKey || input._composing || e.isComposing || e.keyCode === 229) return;
+      if (input._composing || e.isComposing || e.keyCode === 229) return;
+      if (handleComposerSmartListKeydown(e, input, form)) return;
+      if (e.key !== "Enter" || e.shiftKey) return;
       const mod = e.metaKey || e.ctrlKey;
       // "mod": Enter makes a new line and ⌘/Ctrl+Enter sends.
       if (prefs.sendKey() === "mod" ? mod : !mod) {
