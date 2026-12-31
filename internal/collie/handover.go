@@ -419,7 +419,8 @@ func (sp *Super) finishHandover(ctx context.Context, h *handover, timedOut bool)
 			sp.now().Sub(h.at).Round(time.Second), h.pct, h.worked)
 	}
 	e := &Ended{
-		Kind: h.kind, Machine: h.machine, Cwd: cwd, Name: routerName, Session: h.session, Ended: sp.now(),
+		Kind: h.kind, Machine: h.machine, Cwd: cwd, Name: routerName, Session: h.session,
+		Unflushed: unflushedTimeout || (ticket == nil && !memUpdated), Ended: sp.now(),
 		Title: "Collie · 交接前的会话（" + h.at.Format("01-02 15:04") + "）",
 	}
 	if sp.s != nil {

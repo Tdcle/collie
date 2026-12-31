@@ -26,6 +26,7 @@ type Ended struct {
 	Name         string    `json:"name,omitempty"`
 	Session      string    `json:"session"`
 	CollieWorker bool      `json:"collie_worker,omitempty"`
+	Unflushed    bool      `json:"unflushed,omitempty"`
 	Ended        time.Time `json:"ended"`
 }
 

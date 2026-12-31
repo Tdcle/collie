@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // Dreaming: while Collie sleeps (nightly, or on demand) a separate session
@@ -843,12 +844,16 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 		window := dreamWindow(sp.st.Settings, kind, model, sp.routerUsage)
 		args := append([]string(nil), sp.st.Settings.RouterArgs...)
 		sp.mu.Unlock()
-		if window == 0 && kinds[kind] == "codex" {
+		if kinds[kind] == "codex" {
 			limits := codexWindowArgs(args)
 			if targetMachine.Local {
 				limits = codexWindowConfig(sp.s.codexHome(), limits)
 			}
-			window = limits.Window
+			if window == 0 {
+				window = dreamEffectiveWindowTokens(limits.Window, limits.Compact)
+			} else if validContextWindowTokens(limits.Compact) {
+				window = dreamEffectiveWindowTokens(window, limits.Compact)
+			}
 		}
 
 		// Collie's current session ends here; its log is part of what gets reviewed.
@@ -1391,7 +1396,25 @@ const (
 	dreamSessionBudgetMid     = 384 << 10 // 384 KiB for 350K..499K windows
 	dreamSessionBudgetLarge   = 576 << 10 // 576 KiB for 500K..899K windows
 	dreamSessionBudget1M      = 640 << 10 // 640 KiB for >=900K (1M+) windows
+	dreamInputMaxBytes        = 200 << 10 // strict <200 KiB cap for dream/input.md
+	dreamSessionShardMaxBytes = 180 << 10 // strict <180 KiB cap for each dream/sessions/*.md
+	dreamSessionShardSoftMax  = 172 << 10 // target split threshold leaving room for part headers
+	dreamInlineSessionsMax    = 16 << 10  // low-traffic threshold for optional inline convenience
 )
+
+type dreamEntryLine struct {
+	idx    int
+	line   string
+	isChat bool
+}
+
+type dreamSessionPart struct {
+	id        string
+	title     string
+	ended     time.Time
+	text      string
+	unflushed bool
+}
 
 // dreamSessionLogBudget scales Dream's session-log byte budget to the Dream
 // model's observed or configured context window, preserving the conservative
@@ -1413,6 +1436,7 @@ func dreamSessionLogBudget(windowTokens int) int {
 // adjacent, identical non-error events fold, even across the DB boundary.
 type dreamEntries struct {
 	lines                  []string
+	isChat                 []bool
 	chats, events, omitted int
 	repeat                 int
 	lastText, lastTone     string
@@ -1433,7 +1457,8 @@ func (d *dreamEntries) add(e *Entry) {
 		return
 	}
 	d.finishRun()
-	if who != "" {
+	chat := who != ""
+	if chat {
 		if d.chats >= dreamChatMaxLines {
 			return
 		}
@@ -1450,17 +1475,40 @@ func (d *dreamEntries) add(e *Entry) {
 		d.events++
 	}
 	d.lines = append(d.lines, fmt.Sprintf("- %s %s: %s", e.At.Format("01-02 15:04"), who, clip(oneLine(e.Text), 600)))
+	d.isChat = append(d.isChat, chat)
 }
 
 func (d *dreamEntries) ordered() ([]string, int) {
 	d.finishRun()
 	slices.Reverse(d.lines)
+	slices.Reverse(d.isChat)
 	return d.lines, d.omitted
+}
+
+func (d *dreamEntries) orderedItems() ([]dreamEntryLine, int) {
+	lines, omitted := d.ordered()
+	items := make([]dreamEntryLine, len(lines))
+	for i, l := range lines {
+		items[i] = dreamEntryLine{idx: i, line: l, isChat: d.isChat[i]}
+	}
+	return items, omitted
 }
 
 // The in-memory tail is trimmed to 600 after durable flushes. Capture
 // pending edits first and page strictly before that tail without sp.mu.
 func (sp *Super) dreamEntryLines(ctx context.Context, since time.Time) ([]string, int, error) {
+	items, omitted, err := sp.dreamEntryItems(ctx, since)
+	if err != nil {
+		return nil, 0, err
+	}
+	lines := make([]string, len(items))
+	for i, it := range items {
+		lines[i] = it.line
+	}
+	return lines, omitted, nil
+}
+
+func (sp *Super) dreamEntryItems(ctx context.Context, since time.Time) ([]dreamEntryLine, int, error) {
 	sp.mu.Lock()
 	tail := make([]Entry, 0, len(sp.st.Entries))
 	for _, e := range sp.st.Entries {
@@ -1495,38 +1543,289 @@ func (sp *Super) dreamEntryLines(ctx context.Context, since time.Time) ([]string
 			}
 		}
 	}
-	lines, omitted := d.ordered()
-	return lines, omitted, nil
+	items, omitted := d.orderedItems()
+	return items, omitted, nil
+}
+
+// dreamEffectiveWindowTokens clamps Dream's effective context window to
+// min(window, safeAutoCompactTokens(autoCompactWindow)), aligned single-source
+// with handover.go so models with a lower auto-compact limit never receive an
+// oversized Dream session-log budget.
+func dreamEffectiveWindowTokens(window, autoCompactWindow int) int {
+	win := 0
+	if validContextWindowTokens(window) {
+		win = window
+	}
+	if validContextWindowTokens(autoCompactWindow) {
+		if safe := safeAutoCompactTokens(autoCompactWindow); safe > 0 && (win <= 0 || safe < win) {
+			win = safe
+		}
+	}
+	return win
 }
 
 func dreamWindow(st Settings, kind, model string, usage ctxUsage) int {
-	if kinds[kind] != "" && kinds[kind] == kinds[st.RouterKind] && model == st.RouterModel && validContextWindowTokens(usage.Window) {
-		return usage.Window
+	if kinds[kind] != "" && kinds[kind] == kinds[st.RouterKind] && model == st.RouterModel {
+		return dreamEffectiveWindowTokens(usage.Window, usage.AutoCompactWindow)
 	}
 	return 0
 }
 
-// writeDreamInput condenses what happened since the last dream into dream/input.md.
+func sanitizeDreamSessionSlug(raw string) string {
+	raw = strings.TrimSpace(raw)
+	var b strings.Builder
+	lastDash := false
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			if r == '-' {
+				if lastDash {
+					continue
+				}
+				lastDash = true
+			} else {
+				lastDash = false
+			}
+			b.WriteRune(r)
+			if b.Len() >= 48 {
+				break
+			}
+		} else if !lastDash && b.Len() > 0 {
+			b.WriteByte('-')
+			lastDash = true
+			if b.Len() >= 48 {
+				break
+			}
+		}
+	}
+	s := strings.Trim(b.String(), ".-_")
+	if s == "" {
+		return "session"
+	}
+	return s
+}
+
+func escapeDreamTableCell(s string) string {
+	return strings.ReplaceAll(s, "|", `\|`)
+}
+
+func formatDreamBytes(n int) string {
+	if n < 1024 {
+		return fmt.Sprintf("%d B", n)
+	}
+	return fmt.Sprintf("%.1f KiB", float64(n)/1024.0)
+}
+
+func trimDreamTailUTF8(txt string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(txt) <= maxBytes {
+		return txt
+	}
+	const prefix = "…(start cut)…\n"
+	if maxBytes <= len(prefix) {
+		start := len(txt) - maxBytes
+		for start < len(txt) && !utf8.RuneStart(txt[start]) {
+			start++
+		}
+		return txt[start:]
+	}
+	keep := maxBytes - len(prefix)
+	start := len(txt) - keep
+	for start < len(txt) && !utf8.RuneStart(txt[start]) {
+		start++
+	}
+	return prefix + txt[start:]
+}
+
+func trimDreamPrefixUTF8(txt string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(txt) <= maxBytes {
+		return txt
+	}
+	const suffix = "\n…(truncated to stay under 200 KiB)…\n"
+	if maxBytes <= len(suffix) {
+		end := maxBytes
+		for end > 0 && !utf8.RuneStart(txt[end]) {
+			end--
+		}
+		return txt[:end]
+	}
+	limit := maxBytes - len(suffix)
+	end := limit
+	for end > 0 && !utf8.RuneStart(txt[end]) {
+		end--
+	}
+	if nl := strings.LastIndexByte(txt[:end], '\n'); nl > limit/2 {
+		end = nl
+	}
+	return txt[:end] + suffix
+}
+
+func splitDreamSessionShards(singleHeader, partHeading, body string, maxBytes, softMax int) []string {
+	full := singleHeader + body
+	if len(full) < maxBytes {
+		return []string{full}
+	}
+	if softMax <= 0 || softMax >= maxBytes {
+		softMax = maxBytes - 4096
+	}
+	partPrefixReserve := len(partHeading) + 48
+	chunkLimit := softMax - partPrefixReserve
+	if chunkLimit < 1024 {
+		chunkLimit = maxBytes - partPrefixReserve - 1
+	}
+	if chunkLimit < 256 {
+		chunkLimit = 256
+	}
+	var chunks []string
+	rem := body
+	for len(rem) > 0 {
+		if len(rem) <= chunkLimit {
+			chunks = append(chunks, rem)
+			break
+		}
+		cut := chunkLimit
+		for cut > 0 && !utf8.RuneStart(rem[cut]) {
+			cut--
+		}
+		if nl := strings.LastIndexByte(rem[:cut], '\n'); nl > chunkLimit/2 {
+			cut = nl + 1
+		}
+		if cut <= 0 {
+			_, sz := utf8.DecodeRuneInString(rem)
+			if sz <= 0 {
+				break
+			}
+			cut = sz
+		}
+		chunks = append(chunks, rem[:cut])
+		rem = rem[cut:]
+	}
+	if len(chunks) <= 1 {
+		if len(full) >= maxBytes {
+			return []string{trimDreamTailUTF8(full, maxBytes-1)}
+		}
+		return []string{full}
+	}
+	out := make([]string, 0, len(chunks))
+	for i, c := range chunks {
+		part := fmt.Sprintf("%s (part %d/%d)\n\n%s", partHeading, i+1, len(chunks), c)
+		if len(part) >= maxBytes {
+			part = trimDreamTailUTF8(part, maxBytes-1)
+		}
+		out = append(out, part)
+	}
+	return out
+}
+
+// selectDreamSessionPartItems chooses chronological session logs within budget,
+// prioritizing unflushed sessions before filling remaining capacity with newest
+// flushed logs.
+func selectDreamSessionPartItems(parts []dreamSessionPart, budget int) (kept []dreamSessionPart, omitted int) {
+	if len(parts) == 0 {
+		return nil, 0
+	}
+	selected := make([]bool, len(parts))
+	total := 0
+	keptCount := 0
+	for i := len(parts) - 1; i >= 0; i-- {
+		if !parts[i].unflushed {
+			continue
+		}
+		n := len(parts[i].text)
+		if total+n > budget && keptCount > 0 {
+			continue
+		}
+		selected[i] = true
+		if n > budget {
+			total += budget
+		} else {
+			total += n
+		}
+		keptCount++
+	}
+	for i := len(parts) - 1; i >= 0; i-- {
+		if selected[i] || parts[i].unflushed {
+			continue
+		}
+		n := len(parts[i].text)
+		if total+n > budget && keptCount > 0 {
+			break
+		}
+		selected[i] = true
+		if n > budget {
+			total += budget
+		} else {
+			total += n
+		}
+		keptCount++
+	}
+	kept = make([]dreamSessionPart, 0, keptCount)
+	for i, p := range parts {
+		if !selected[i] {
+			continue
+		}
+		if len(p.text) > budget {
+			p.text = trimDreamTailUTF8(p.text, budget)
+		}
+		kept = append(kept, p)
+	}
+	return kept, len(parts) - len(kept)
+}
+
+func mergeDreamEntryLines(chatLines, eventLines []dreamEntryLine) []string {
+	out := make([]string, 0, len(chatLines)+len(eventLines))
+	i, j := 0, 0
+	for i < len(chatLines) && j < len(eventLines) {
+		if chatLines[i].idx <= eventLines[j].idx {
+			out = append(out, chatLines[i].line)
+			i++
+		} else {
+			out = append(out, eventLines[j].line)
+			j++
+		}
+	}
+	for ; i < len(chatLines); i++ {
+		out = append(out, chatLines[i].line)
+	}
+	for ; j < len(eventLines); j++ {
+		out = append(out, eventLines[j].line)
+	}
+	return out
+}
+
+// writeDreamInput writes an index-first dream/input.md strictly under 200 KiB
+// and shards ended Router session transcripts under dream/sessions/<idx>-<id>.md
+// (each strictly under 180 KiB, clearing stale shards before writing).
 func (sp *Super) writeDreamInput(ctx context.Context, window int) error {
 	since := sp.lastDream()
-	var b strings.Builder
-	fmt.Fprintf(&b, "# What happened since the last dream (%s)\n\n", func() string {
+	var header strings.Builder
+	fmt.Fprintf(&header, "# What happened since the last dream (%s)\n\n", func() string {
 		if since.IsZero() {
 			return "never"
 		}
 		return since.Format("2006-01-02 15:04")
 	}())
+	header.WriteString("## Chat with the human and Collie's event log\n\n")
 
-	b.WriteString("## Chat with the human and Collie's event log\n\n")
-	lines, omitted, err := sp.dreamEntryLines(ctx, since)
+	items, omittedEvents, err := sp.dreamEntryItems(ctx, since)
 	if err != nil {
 		return err
 	}
-	if omitted > 0 {
-		fmt.Fprintf(&b, "(At least %d older events omitted; chat budget separate.)\n", omitted)
+	var chatLines, eventLines []dreamEntryLine
+	for _, it := range items {
+		if it.isChat {
+			chatLines = append(chatLines, it)
+		} else {
+			eventLines = append(eventLines, it)
+		}
 	}
-	b.WriteString(strings.Join(lines, "\n"))
-	b.WriteString("\n\n## Collie's own sessions (its reasoning and the commands it ran)\n")
+
+	var tail strings.Builder
+	tail.WriteString("\n\n## Collie's own sessions (index; details in dream/sessions/)\n")
 
 	history.Lock()
 	sp.s.loadHistory()
@@ -1538,13 +1837,12 @@ func (sp *Super) writeDreamInput(ctx context.Context, window int) error {
 	}
 	history.Unlock()
 	sort.Slice(sess, func(i, j int) bool { return sess[i].Ended.Before(sess[j].Ended) })
-	budget := dreamSessionLogBudget(window)
-	var parts []string
+	var parts []dreamSessionPart
 	for _, h := range sess {
 		var msgs []*Message
 		if h.Machine != "" {
 			if client, err := sp.s.fleet.Client(h.Machine); err == nil {
-				q := "http://node/api/transcript?kind=" + h.Kind + "&session=" + h.Session
+				q := "http://node/api/transcript?kind=" + url.QueryEscape(h.Kind) + "&session=" + url.QueryEscape(h.Session)
 				if req, err := http.NewRequestWithContext(ctx, "GET", q, nil); err == nil {
 					if resp, err := client.Do(req); err == nil {
 						var r struct {
@@ -1565,7 +1863,11 @@ func (sp *Super) writeDreamInput(ctx context.Context, window int) error {
 			continue
 		}
 		var p strings.Builder
-		fmt.Fprintf(&p, "\n### %s (ended %s)\n\n", h.Title, h.Ended.Format("01-02 15:04"))
+		tag := ""
+		if h.Unflushed {
+			tag = " [unflushed — rotated without memory handover]"
+		}
+		fmt.Fprintf(&p, "### %s (ended %s)%s\n\n", h.Title, h.Ended.Format("01-02 15:04"), tag)
 		for _, m := range msgs {
 			switch m.Kind {
 			case "user":
@@ -1576,41 +1878,167 @@ func (sp *Super) writeDreamInput(ctx context.Context, window int) error {
 				fmt.Fprintf(&p, "TOOL %s: %s → %s\n\n", m.Name, clip(oneLine(m.Input), 300), clip(oneLine(m.Output), 300))
 			}
 		}
-		parts = append(parts, p.String())
+		parts = append(parts, dreamSessionPart{
+			id:        firstNonEmpty(h.ID, h.Session),
+			title:     h.Title,
+			ended:     h.Ended,
+			text:      p.String(),
+			unflushed: h.Unflushed,
+		})
 	}
-	// Newest sessions matter most: drop the oldest when over budget.
-	total := 0
-	keep := 0
-	for i := len(parts) - 1; i >= 0; i-- {
-		if total+len(parts[i]) > budget && keep > 0 {
-			break
+
+	budget := dreamSessionLogBudget(window)
+	keptItems, omittedSessions := selectDreamSessionPartItems(parts, budget)
+
+	dir := filepath.Join(sp.routerDir(), "dream")
+	sessionsDir := filepath.Join(dir, "sessions")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(sessionsDir); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(sessionsDir, 0o700); err != nil {
+		return err
+	}
+
+	type dreamShardIndexRow struct {
+		idx       string
+		title     string
+		ended     string
+		status    string
+		relPath   string
+		sizeBytes int
+	}
+	var shardRows []dreamShardIndexRow
+	totalShardBytes := 0
+	for i, item := range keptItems {
+		idxStr := fmt.Sprintf("%02d", i+1)
+		slug := sanitizeDreamSessionSlug(item.id)
+		status := "flushed"
+		tag := ""
+		if item.unflushed {
+			status = "[unflushed — rotated without memory handover]"
+			tag = " " + status
 		}
-		total += len(parts[i])
-		keep++
-	}
-	if keep < len(parts) {
-		fmt.Fprintf(&b, "\n(%d older sessions left out for length.)\n", len(parts)-keep)
-	}
-	for _, p := range parts[len(parts)-keep:] {
-		if len(p) > budget {
-			const cut = "…(start cut)…\n"
-			p = cut + strings.ToValidUTF8(p[len(p)-budget+len(cut):], "")
+		body := strings.TrimSpace(item.text) + "\n"
+		partHeading := fmt.Sprintf("### %s (ended %s)%s", item.title, item.ended.Format("01-02 15:04"), tag)
+		shardHeader := ""
+		if !strings.HasPrefix(body, "### ") {
+			shardHeader = partHeading + "\n\n"
 		}
-		b.WriteString(p)
+		shards := splitDreamSessionShards(shardHeader, partHeading, body, dreamSessionShardMaxBytes, dreamSessionShardSoftMax)
+		for partIdx, shardBody := range shards {
+			fname := fmt.Sprintf("%s-%s.md", idxStr, slug)
+			title := item.title
+			if len(shards) > 1 {
+				fname = fmt.Sprintf("%s-%s-p%d.md", idxStr, slug, partIdx+1)
+				title = fmt.Sprintf("%s (part %d/%d)", item.title, partIdx+1, len(shards))
+			}
+			if err := os.WriteFile(filepath.Join(sessionsDir, fname), []byte(shardBody), 0o600); err != nil {
+				return err
+			}
+			totalShardBytes += len(shardBody)
+			shardRows = append(shardRows, dreamShardIndexRow{
+				idx:       idxStr,
+				title:     title,
+				ended:     item.ended.Format("01-02 15:04"),
+				status:    status,
+				relPath:   "dream/sessions/" + fname,
+				sizeBytes: len(shardBody),
+			})
+		}
+	}
+
+	if omittedSessions > 0 {
+		fmt.Fprintf(&tail, "\n(%d older sessions left out for length.)\n", omittedSessions)
 	}
 	if len(parts) == 0 {
-		b.WriteString("\n(no session logs found)\n")
+		tail.WriteString("\n(no session logs found)\n")
+	} else {
+		fmt.Fprintf(&tail, "\nSession transcripts are sharded under `dream/sessions/` (budget %s; read on demand, prioritizing `unflushed` sessions).\n\n", formatDreamBytes(budget))
+		tail.WriteString("| # | Session | Ended | Status | Path | Size |\n")
+		tail.WriteString("| --- | --- | --- | --- | --- | --- |\n")
+		for _, row := range shardRows {
+			fmt.Fprintf(&tail, "| %s | %s | %s | %s | `%s` | %s |\n",
+				row.idx,
+				escapeDreamTableCell(clip(oneLine(row.title), 120)),
+				row.ended,
+				row.status,
+				row.relPath,
+				formatDreamBytes(row.sizeBytes),
+			)
+		}
 	}
-	dir := filepath.Join(sp.routerDir(), "dream")
-	os.MkdirAll(dir, 0o700)
-	return os.WriteFile(filepath.Join(dir, "input.md"), []byte(b.String()), 0o600)
+
+	// Keep dream/input.md strictly <200 KiB: trim oldest routine events first
+	// so human/Collie chat is preserved, then oldest chat lines only if chat
+	// alone exceeds the remaining budget.
+	const inputSafetyMargin = 512
+	chatBudget := dreamInputMaxBytes - inputSafetyMargin - header.Len() - tail.Len()
+	if chatBudget < 0 {
+		chatBudget = 0
+	}
+	entryBytes := func(list []dreamEntryLine) int {
+		n := 0
+		for _, it := range list {
+			n += len(it.line) + 1
+		}
+		return n
+	}
+	chatBytes := entryBytes(chatLines)
+	evBytes := entryBytes(eventLines)
+	for len(eventLines) > 0 && chatBytes+evBytes > chatBudget {
+		evBytes -= len(eventLines[0].line) + 1
+		eventLines = eventLines[1:]
+		omittedEvents++
+	}
+	omittedChat := 0
+	for len(chatLines) > 0 && chatBytes+evBytes > chatBudget {
+		chatBytes -= len(chatLines[0].line) + 1
+		chatLines = chatLines[1:]
+		omittedChat++
+	}
+
+	lines := mergeDreamEntryLines(chatLines, eventLines)
+	var b strings.Builder
+	b.WriteString(header.String())
+	if omittedEvents > 0 {
+		fmt.Fprintf(&b, "(At least %d older events omitted; chat budget separate.)\n", omittedEvents)
+	}
+	if omittedChat > 0 {
+		fmt.Fprintf(&b, "(%d older chat lines omitted to keep dream/input.md under 200 KiB.)\n", omittedChat)
+	}
+	b.WriteString(strings.Join(lines, "\n"))
+	b.WriteString(tail.String())
+
+	// On low-traffic days (total kept session logs <=16 KiB and input.md stays
+	// under 100 KiB), inline the compact session log below the index table
+	// while still populating dream/sessions/*.md consistently.
+	if totalShardBytes > 0 && totalShardBytes <= dreamInlineSessionsMax {
+		var inlineBuf strings.Builder
+		for _, item := range keptItems {
+			inlineBuf.WriteString("\n")
+			inlineBuf.WriteString(item.text)
+		}
+		if b.Len()+inlineBuf.Len()+64 < dreamInputMaxBytes/2 {
+			b.WriteString(inlineBuf.String())
+		}
+	}
+
+	out := b.String()
+	if len(out) >= dreamInputMaxBytes {
+		out = trimDreamPrefixUTF8(out, dreamInputMaxBytes-1)
+	}
+	return os.WriteFile(filepath.Join(dir, "input.md"), []byte(out), 0o600)
 }
 
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 const dreamPrompt = `[collie] Dream. You are Collie's memory keeper, running while Collie sleeps. Collie is the agent described in ROUTER.md: read it for context and for the layout of memory/; your part is its memory. Your inputs, all in this directory:
 - memory/: Collie's memory, laid out as ROUTER.md describes.
-- dream/input.md: what happened since the last dream: the chat with the human and Collie's own session logs.
+- dream/input.md: what happened since the last dream: the chat with the human, event log, and an index of Collie's own sessions.
+- dream/sessions/: sharded transcripts of Collie's sessions; read on demand via the index in dream/input.md, prioritizing ` + "`unflushed`" + ` sessions first.
 - dreams/: earlier dream journals, if any.
 Run ` + "`{{BIN}} list`" + ` to see which agents and active timers are actually still around.
 {{MIGRATE}}

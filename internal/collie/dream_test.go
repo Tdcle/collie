@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1004,4 +1006,214 @@ func TestCharBigramDice(t *testing.T) {
 	if c := charBigramCoverage("保留这一段核心配置", "其它说明 保留这一段核心配置 尾注"); c != 1.0 {
 		t.Fatalf("coverage = %v, want 1.0", c)
 	}
+}
+
+func TestDreamEffectiveWindowClamping(t *testing.T) {
+	t.Parallel()
+	st := Settings{RouterKind: "codex", RouterModel: "big"}
+	// 1M window clamped by AutoCompactWindow=400K -> safeAutoCompactTokens(400K)=328K -> 240 KiB
+	if got := dreamWindow(st, "codex", "big", ctxUsage{Window: 1000000, AutoCompactWindow: 400000}); got != safeAutoCompactTokens(400000) || dreamSessionLogBudget(got) != dreamSessionBudgetDefault {
+		t.Fatalf("clamped 400K = %d (budget=%d)", got, dreamSessionLogBudget(got))
+	}
+	// Unknown Window with AutoCompactWindow=500K -> 410K -> 384 KiB
+	if got := dreamWindow(st, "codex", "big", ctxUsage{AutoCompactWindow: 500000}); got != safeAutoCompactTokens(500000) || dreamSessionLogBudget(got) != dreamSessionBudgetMid {
+		t.Fatalf("clamped 500K = %d (budget=%d)", got, dreamSessionLogBudget(got))
+	}
+	if got := dreamEffectiveWindowTokens(1000000, 0); got != 1000000 {
+		t.Fatalf("unclamped = %d, want 1000000", got)
+	}
+	if got := dreamWindow(st, "codex", "other", ctxUsage{Window: 1000000, AutoCompactWindow: 400000}); got != 0 {
+		t.Fatalf("mismatched model leaked %d", got)
+	}
+}
+
+func TestDreamInputIndexFirstShardsAndCaps(t *testing.T) {
+	// Mutates global history cache; do not run t.Parallel().
+	history.Lock()
+	origList, origLoaded := history.list, history.loaded
+	history.list, history.loaded = nil, true
+	history.Unlock()
+	t.Cleanup(func() {
+		history.Lock()
+		history.list, history.loaded = origList, origLoaded
+		history.Unlock()
+	})
+
+	if !strings.Contains(dreamPrompt, "dream/sessions/") || !strings.Contains(dreamPrompt, "unflushed") {
+		t.Fatalf("dreamPrompt missing shard/unflushed guidance")
+	}
+
+	dir := t.TempDir()
+	srv := &Server{fleet: newFleet("hub", dir), home: dir}
+	sp := openTestSuper(t, srv, dir)
+	srv.sup = sp
+
+	// Create mock remote node serving /api/transcript.
+	remoteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/transcript" || r.URL.Query().Get("session") != "remote-sess-1" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"messages": []*Message{
+				{Kind: "user", Text: "remote question"},
+				{Kind: "assistant", Text: "remote answer"},
+			},
+		})
+	}))
+	defer remoteSrv.Close()
+	srv.fleet.mu.Lock()
+	srv.fleet.remote["mac1"] = &Machine{
+		ID: "mac1", Name: "Mac", Online: true, Agents: []string{"codex"},
+		client: &http.Client{Transport: rewriteHostTransport{target: remoteSrv.URL, base: http.DefaultTransport}},
+	}
+	srv.fleet.mu.Unlock()
+
+	now := time.Now().UTC()
+	sp.setLastDream(now.Add(-24 * time.Hour))
+
+	// Pre-populate stale shard to verify cleanup.
+	staleDir := filepath.Join(sp.routerDir(), "dream", "sessions")
+	if err := os.MkdirAll(staleDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	staleFile := filepath.Join(staleDir, "99-stale.md")
+	if err := os.WriteFile(staleFile, []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a local oversized (>200 KiB) flushed session and a small older unflushed session.
+	t.Setenv("CODEX_HOME", filepath.Join(dir, ".codex"))
+	codexDir := filepath.Join(dir, ".codex", "sessions", "2026", "12", "30")
+	if err := os.MkdirAll(codexDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeCodex := func(id string, assistantTurns int, payload string) {
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "{\"type\":\"session_meta\",\"payload\":{\"id\":%q}}\n", id)
+		fmt.Fprintf(&sb, "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"start %s\"}]}}\n", id)
+		for i := range assistantTurns {
+			fmt.Fprintf(&sb, "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"turn-%d %s\"}]}}\n", i, payload)
+		}
+		if err := os.WriteFile(filepath.Join(codexDir, "rollout-"+id+".jsonl"), []byte(sb.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCodex("sess-unflushed", 2, "unflushed-marker")
+	writeCodex("sess-big", 200, strings.Repeat("abcdefghij", 140))
+
+	// 1. Extreme chat + routine events with oversized flushed session + unflushed + remote.
+	sp.mu.Lock()
+	for i := range 280 {
+		sp.st.Entries = append(sp.st.Entries, &Entry{
+			ID: fmt.Sprintf("ev-%d", i+1), Role: "event", Tone: "info",
+			At:   now.Add(-time.Duration(600-i) * time.Minute),
+			Text: fmt.Sprintf("routine-event-%03d %s", i, strings.Repeat("x", 500)),
+		})
+	}
+	for i := range 12 {
+		sp.st.Entries = append(sp.st.Entries, &Entry{
+			ID: fmt.Sprintf("u-%d", i+1), Role: "user",
+			At:   now.Add(-time.Duration(20-i) * time.Minute),
+			Text: fmt.Sprintf("human-chat-%02d %s", i, strings.Repeat("y", 200)),
+		})
+	}
+	sp.mu.Unlock()
+
+	history.Lock()
+	history.list = []*Ended{
+		{ID: "h-unflushed", Kind: "codex", Name: routerName, Session: "sess-unflushed", Title: "Unflushed", Unflushed: true, Ended: now.Add(-3 * time.Hour)},
+		{ID: "h-big", Kind: "codex", Name: routerName, Session: "sess-big", Title: "BigFlushed", Ended: now.Add(-2 * time.Hour)},
+		{ID: "h-remote", Kind: "codex", Machine: "mac1", Name: routerName, Session: "remote-sess-1", Title: "RemoteSess", Ended: now.Add(-1 * time.Hour)},
+	}
+	history.Unlock()
+
+	if err := sp.writeDreamInput(t.Context(), 500000); err != nil {
+		t.Fatal(err)
+	}
+	inputRaw, err := os.ReadFile(filepath.Join(sp.routerDir(), "dream", "input.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputStr := string(inputRaw)
+	if len(inputRaw) >= dreamInputMaxBytes {
+		t.Fatalf("dream/input.md size %d >= %d", len(inputRaw), dreamInputMaxBytes)
+	}
+	if !strings.Contains(inputStr, "human-chat-11") || !strings.Contains(inputStr, "unflushed — rotated without memory handover") || !strings.Contains(inputStr, "RemoteSess") {
+		t.Fatalf("index missing expected entries:\n%s", inputStr[:min(len(inputStr), 1200)])
+	}
+	if _, err := os.Stat(staleFile); !os.IsNotExist(err) {
+		t.Fatalf("stale shard was not removed")
+	}
+	shardEntries, err := os.ReadDir(staleDir)
+	if err != nil || len(shardEntries) < 4 {
+		t.Fatalf("expected >=4 shards (unflushed + split big + remote), got %d err=%v", len(shardEntries), err)
+	}
+	for _, se := range shardEntries {
+		info, err := se.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Size() >= dreamSessionShardMaxBytes {
+			t.Fatalf("shard %s size %d >= %d", se.Name(), info.Size(), dreamSessionShardMaxBytes)
+		}
+	}
+
+	// Verify routine events are trimmed before human chat under >200 KiB pressure.
+	if strings.Contains(inputStr, "routine-event-000") && strings.Contains(inputStr, "human-chat-00") {
+		t.Log("input fit under 200 KiB without trimming; adding extra events to force trim")
+		sp.mu.Lock()
+		for i := 280; i < 600; i++ {
+			sp.st.Entries = append(sp.st.Entries, &Entry{
+				ID: fmt.Sprintf("ev-%d", i+1), Role: "event", Tone: "info",
+				At:   now.Add(-time.Duration(900-i) * time.Second),
+				Text: fmt.Sprintf("routine-pressure-%03d %s", i, strings.Repeat("z", 580)),
+			})
+		}
+		sp.mu.Unlock()
+		if err := sp.writeDreamInput(t.Context(), 200000); err != nil {
+			t.Fatal(err)
+		}
+		raw2, _ := os.ReadFile(filepath.Join(sp.routerDir(), "dream", "input.md"))
+		if len(raw2) >= dreamInputMaxBytes {
+			t.Fatalf("under pressure input.md size %d >= %d", len(raw2), dreamInputMaxBytes)
+		}
+		s2 := string(raw2)
+		if !strings.Contains(s2, "human-chat-11") || !strings.Contains(s2, "human-chat-00") {
+			t.Fatal("routine events evicted human chat under 200 KiB cap")
+		}
+	}
+
+	// 2. Low-traffic day (<=16 KiB session log and compact input): writes shards AND inlines session text.
+	sp.mu.Lock()
+	sp.st.Entries = []*Entry{{ID: "u-small", Role: "user", At: now.Add(-15 * time.Minute), Text: "quiet day"}}
+	sp.mu.Unlock()
+	history.Lock()
+	history.list = []*Ended{
+		{ID: "h-small", Kind: "codex", Machine: "mac1", Name: routerName, Session: "remote-sess-1", Title: "SmallDay", Ended: now.Add(-10 * time.Minute)},
+	}
+	history.Unlock()
+	if err := sp.writeDreamInput(t.Context(), 500000); err != nil {
+		t.Fatal(err)
+	}
+	smallRaw, err := os.ReadFile(filepath.Join(sp.routerDir(), "dream", "input.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	smallStr := string(smallRaw)
+	if !strings.Contains(smallStr, "dream/sessions/01-h-small.md") || !strings.Contains(smallStr, "IN: remote question") {
+		t.Fatalf("low-traffic day must include both shard index and inline transcript:\n%s", smallStr)
+	}
+}
+
+type rewriteHostTransport struct {
+	target string
+	base   http.RoundTripper
+}
+
+func (rt rewriteHostTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.URL.Scheme = "http"
+	clone.URL.Host = strings.TrimPrefix(rt.target, "http://")
+	return rt.base.RoundTrip(clone)
 }
