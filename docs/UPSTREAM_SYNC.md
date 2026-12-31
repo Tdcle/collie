@@ -11,10 +11,24 @@
 | :--- | :--- |
 | **上游仓库** | `upstream` = `https://github.com/lihuanyu0w0/collie.git` |
 | **自研主分支** | `origin/main` = `https://github.com/Tdcle/collie.git` (`main`) |
-| **当前基线 Tag** | `v0.5.2`（标签提交 a0941e7f） |
-| **日报巡检截止提交** | `44f9f3df`（`44f9f3dfbc25a111804d1038a738e9b0d1df1e94`） |
-| **上次巡检日期** | `2026-12-29`（北京时间，新增 46 笔提交，含 1 笔合并，涉及 9 个 PR） |
+| **当前基线 Tag** | `v0.5.3`（标签提交 `beb7bcb9`） |
+| **日报巡检截止提交** | `beb7bcb9`（覆盖 `44f9f3df..beb7bcb9`） |
+| **上次巡检日期** | `2026-12-31`（北京时间，覆盖 `44f9f3df..beb7bcb9` 共 90 笔 DAG 提交：12-29 23:37 缝隙 5 笔 + 12-30 窗口 71 笔 + 12-31 v0.5.3 尾段 14 笔） |
 | **独立上游 PR 分支（勿动）** | `fix/new-task-agent-selectors`、`fix/web-terminal-wrapped-links` |
+
+### 2026-12-31 精选采纳（上游 `v0.5.3`，`44f9f3df..beb7bcb9`）
+
+覆盖 `44f9f3df..beb7bcb9` 共 90 笔 DAG 提交（12-29 23:37 缝隙 5 笔 + 12-30 窗口 71 笔 + 12-31 `v0.5.3` 尾段 14 笔）。只读巡检后精准移植 4 笔自研提交，未合并上游或切换运行版本。
+
+| 自研 Commit | 上游依据 | 取舍与自研适配 |
+| :--- | :--- | :--- |
+| 前端 `99ac434`（已合入 `main`） | PR #77（`ba98bcd` / `97142d1`）、PR #78（`b0516cf` / `e2251e9`+`3f7a920`）、`9bf491d` 前端部分 | 输入框智能 Markdown 列表编辑与多级列表渲染（保留 Alpine Slate 原生 `::marker`）；待发送图片缩略图点击灯箱预览（复用 `#img-lightbox`，跳过 `.ri-file-chip`）；回复引用预览前端白名单兜底（拦截内部控制面文本、隐藏定时提示词）。 |
+| 后端 `ea5b613` | `0e818e37`（`cc61baf1`+`49bca577`） | CLI 3.5s 热重启退避重连（`httptrace` 守 `gotConn && !readOnly` 防非幂等写重放，兼容 Windows `10061`/`10054`/`10053`，无 `token` 0ms 快败）；补齐 `queue ls`、多 ID 去重 `queue cancel`、`list -n` 及 `queue`/`list`/`stop`/`show` 末尾 `-h/--help` 参数重排。剥离 `acp_bridge`/PTY `--done` 去重/`--source scrollback`。 |
+| 后端 `a24c6b0` | `764c988d`（`9bf700c`+`134a968`，12-29 缝隙补审） | Dream `<200 KiB` 索引优先分片输入（`dream/sessions/` `<180 KiB` 写前清旧分片、`Ended.Unflushed` 优先标注、低流量日维持内联、兼容远端 `/api/transcript`）+ `safeAutoCompactTokens(AutoCompactWindow)` 有效窗口单源夹紧。剥离 warm-send topic 更新与 Claude PTY `<task-notification>`。 |
+| 后端 `cdb20a1` | `5dc2105f`、`9bf491df`+`2b17ff84` 后端部分、PR #79（`57848298`：`9b3f5f4c`+`41c3c2d9`） | 抽取 `hardBudgetOr402Pattern` 统一 HTTP 402/预算耗尽快败分类，并补齐手动 `RestartRouter`（`h == nil`）未结算触发器回队列（剥离 `router_fallback` 自动降级与 PTY 屏读）；回复引用预览用户可见白名单（`timer` 仅留 `定时` 标签，`system`/`watchdog`/`event` 禁投影，`resolveReplyQuoteLocked` 静默系统触发器并将 watchdog 重写为人类 `OriginEntry`）；Antigravity `Verification Required` 验证墙配对线索检测、即时取消与 30m 退避提示（适配结构化驱动与 `agy_probe.go`，无 PTY 屏刮）。 |
+
+- **P2 暂缓**：多来源会话快捷入口（`525b7359` / `17b80ee0` / `05032bb1`）；`--opt` 首选项措辞（`115e7b75`）。
+- **6 类红线跳过**：(1) Liquid Glass 视觉体系与动效；(2) Topic / 4+1 顶栏 / 左置小本本（`.notes-left` 等）；(3) Drawer 抽屉 / Parked Rows；(4) Pals 社交 / 飞书双向 WS；(5) `--suggest` 建议体系；(6) `herdr` / 第三方 Bridge（`acp_bridge` 等）/ 自动配额降级（`router_fallback`）。
 
 ### 2026-12-29 日报（`ab5c925f..44f9f3df`）
 
