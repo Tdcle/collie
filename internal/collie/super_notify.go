@@ -84,7 +84,23 @@ type notice struct {
 
 func (q *Quote) line() string {
 	t := strings.Join(strings.Fields(q.Text), " ")
+	if t == "" {
+		return q.Who
+	}
 	return q.Who + "：" + clip(t, 60)
+}
+
+var (
+	internalCtrlQuoteTextRe = regexp.MustCompile(`(?i)^(?:watchdog:|worker\s+\S+\s+(?:no (?:output )?progress|stuck in |finished a turn|is BLOCKED|failed\b|stopped on |did not |settled with |exited\b|is back\b)|report from\s+\S+:|\[(?:system|watchdog|worker|timer|candidate|collie)\b)`)
+	internalCtrlQuoteCmdRe  = regexp.MustCompile("(?i)\\b(?:Check|Inspect with)\\s+`[^`]*\\bcollie\\s+(?:show|peek|status)\\b")
+)
+
+func isInternalControlPlaneQuoteText(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	return internalCtrlQuoteTextRe.MatchString(s) || internalCtrlQuoteCmdRe.MatchString(s)
 }
 
 // Resolve old message IDs through the same retained history as the chat API.
@@ -184,11 +200,18 @@ func (sp *Super) quoteLocked(id string) *Quote {
 		}
 		return nil
 	}
+	workerQuote := func(w *Worker) *Quote {
+		taskText := w.Task
+		if isInternalControlPlaneQuoteText(taskText) {
+			taskText = ""
+		}
+		return &Quote{Worker: w.Name, Kind: normalizeEntryAgentKind(w.Kind), Who: w.Name, Text: taskText}
+	}
 	if q := entry(id); q != nil {
 		return q
 	}
 	if w := sp.st.Workers[id]; w != nil {
-		return &Quote{Worker: w.Name, Kind: normalizeEntryAgentKind(w.Kind), Who: w.Name, Text: w.Task}
+		return workerQuote(w)
 	}
 	t := sp.historyTriggerLocked(id)
 	if t == nil {
@@ -199,21 +222,50 @@ func (sp *Super) quoteLocked(id string) *Quote {
 		if q := entry(t.Ref); q != nil {
 			return q
 		}
-		return &Quote{Who: "你", Text: humanText(t.Text)}
+		clean := humanText(t.Text)
+		if isInternalControlPlaneQuoteText(clean) {
+			return nil
+		}
+		return &Quote{Who: "你", Text: clean}
 	case "timer":
-		return &Quote{Who: "定时", Text: t.Text}
-	}
-	if t.Source != "worker" && !(t.Source == "system" && t.From == "watchdog") {
+		// Keep timer attribution without leaking raw internal timer prompts.
+		return &Quote{Who: "定时", Text: ""}
+	case "worker":
+		name := firstNonEmpty(t.Ref, t.From)
+		if w := sp.st.Workers[name]; w != nil {
+			return workerQuote(w)
+		}
+		return nil
+	default:
+		// Internal control-plane triggers (system/watchdog/etc.) never project raw text into display quotes.
 		return nil
 	}
-	name := t.Ref
-	if name == "" {
-		name = t.From
+}
+
+// resolveReplyQuoteLocked enforces the user-visible allowlist for --re while
+// letting internal system/watchdog triggers settle cleanly without a bogus
+// unknown-target warning (rewriting watchdog triggers to their originating
+// human entry when available).
+func (sp *Super) resolveReplyQuoteLocked(reID string) (q *Quote, knownInternal bool) {
+	if q = sp.quoteLocked(reID); q != nil {
+		return q, false
 	}
-	if w := sp.st.Workers[name]; w != nil {
-		return &Quote{Worker: w.Name, Kind: normalizeEntryAgentKind(w.Kind), Who: w.Name, Text: w.Task}
+	id := strings.TrimPrefix(strings.TrimSpace(reID), "#")
+	if id == "" {
+		return nil, false
 	}
-	return nil
+	t := sp.historyTriggerLocked(id)
+	if t == nil || t.Source != "system" {
+		return nil, false
+	}
+	if t.From == "watchdog" {
+		if w := sp.st.Workers[firstNonEmpty(t.Ref, t.From)]; w != nil && w.OriginEntry != "" {
+			if e := sp.historyEntryLocked(w.OriginEntry); e != nil && e.Role == "user" {
+				return &Quote{Entry: e.ID, Worker: w.Name, Kind: normalizeEntryAgentKind(w.Kind), Who: "你", Text: humanText(e.Text)}, true
+			}
+		}
+	}
+	return nil, true
 }
 
 // The selection is presentation data. Only an existing entry authorizes a
@@ -491,7 +543,7 @@ func (sp *Super) manyMachines() bool {
 
 func userQuoteOrNil(userText string) *Quote {
 	clean := humanText(userText)
-	if clean == "" {
+	if clean == "" || isInternalControlPlaneQuoteText(clean) {
 		return nil
 	}
 	return &Quote{Who: "你", Text: clean}

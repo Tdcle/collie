@@ -29,8 +29,23 @@ func isTransientNotFoundError(msg string) bool {
 // informational remaining-quota notices like "weekly limit: 12% left".
 const quotaLimitExhaustedPattern = `(?:usage|spending|billing|daily|weekly|monthly|5[\s-]*hour|quota)\s+limit(?:\s+(?:has\s+been\s+|is\s+|was\s+)?(?:reached|exceeded|exhausted|hit)\b|[^\n]*\b0%\s*(?:left|remaining|available)\b)|\b0%\s+of\s+(?:your\s+)?(?:[\w-]+\s+){0,2}(?:limit|quota)\s+(?:left|remaining|available)\b|limit\s+(?:reached|exceeded|exhausted)\b|(?:hit|reached|exceeded|exhausted)\s+(?:your|the)(?:\s+[\w-]+){0,2}\s+limit\b`
 
+// hardBudgetOr402Pattern is the single source of truth for deterministic
+// HTTP 402 (Payment Required) and billing/budget exhaustion errors across
+// Router, Worker, Engine, and Dream classifiers.
+const hardBudgetOr402Pattern = `(?:` +
+	`(?:api\s*error:\s*|unexpected\s+status\s*|http(?:\s+error)?\s+|(?:last\s+)?status(?:[_\s]+code)?[\s:=]+|error\s*[:：]\s*)402\b` +
+	`|\(\s*code\s+402\s*\)` +
+	`|\b402(?:\s*[:：]\s*|\s+)(?:payment[_\s-]+required|budget)\b` +
+	`|\bpayment[_\s-]+required\b` +
+	`|\b(?:(?:your|the)\s+)?(?:(?:monthly|daily|weekly|api|account|spending)[_\s-]+)?budget(?:[_\s-]+limit)?(?:[_\s-]+(?:has\s+been|is))?[_\s-]+(?:exhausted|exceeded|reached|depleted)\b` +
+	`|\b(?:exceeded\s+(?:your|the)(?:\s+[\w-]+){0,2}\s+budget|out\s+of\s+budget|insufficient[_\s-]+budget)\b` +
+	`|预算(?:已|已经)?(?:用完|用尽|耗尽|超限|不足|达到上限)` +
+	`)`
+
 var (
-	quotaHardExhaustedRe = regexp.MustCompile(`(?i)(?:` + quotaLimitExhaustedPattern + `|quota\s+(?:reached|exceeded|exhausted)\b|exceeded\s+your(?:\s+\w+){0,2}\s+quota\b|\binsufficient[_\s-]+quota\b|\b0%\s*(?:left|remaining|available)\b|\bapi error:\s*\d{3}\b|unexpected status\s+\d{3}\b)`)
+	hardBudgetOr402Re = regexp.MustCompile(`(?i)` + hardBudgetOr402Pattern)
+
+	quotaHardExhaustedRe = regexp.MustCompile(`(?i)(?:` + quotaLimitExhaustedPattern + `|` + hardBudgetOr402Pattern + `|quota\s+(?:reached|exceeded|exhausted)\b|exceeded\s+your(?:\s+\w+){0,2}\s+quota\b|\binsufficient[_\s-]+quota\b|\b0%\s*(?:left|remaining|available)\b|\bapi error:\s*\d{3}\b|unexpected status\s+\d{3}\b)`)
 
 	// quotaRemainingNoticeRe matches non-fatal quota heads-up / remaining
 	// balance notices (e.g. Codex "weekly limit: 12% left" or "Heads up, you
@@ -54,9 +69,14 @@ func isQuotaRemainingNotice(s string) bool {
 	return quotaRemainingNoticeRe.MatchString(s)
 }
 
+// isHardBudgetOr402Error reports deterministic HTTP 402 or budget exhaustion.
+func isHardBudgetOr402Error(msg string) bool {
+	return msg != "" && hardBudgetOr402Re.MatchString(msg)
+}
+
 // workerNonRetryableRe matches permanent auth, permission, model, precondition,
 // or quota errors that should fail immediately without backoff retries.
-var workerNonRetryableRe = regexp.MustCompile(`(?i)(api error:\s*(?:400|401|403|404|413|422)\b|unexpected status\s*(?:400|401|403|404|413|422)\b|(?:http(?:\s+error)?\s+|status(?:\s+code)?[\s:=]+)(?:400|401|403|404|413|422)\b|\bnot_found\s*\(\s*code\s+404\s*\)|\b(?:401\s+unauthorized|403\s+forbidden|413\s+(?:payload|request entity)\s+too\s+large)\b|\bpayload[_\s-]+too[_\s-]+large\b|\boom[_\s-]+killed\b|\bcontext[_\s-]+overflow\b|\brequest entity too large\b|invalid api key|no api key|missing api key|api key is invalid|credentials or api key are invalid|please run /login|not logged in|not authenticated|authentication required|authentication failed|\bunauthori[sz]ed\b|\bunauthenticated\b|\bpermission_denied\b|token(?: has)? expired|auth_unavailable|invalid model|unsupported model|unknown model|model not found|no models? (?:available|configured)|invalid_request_error|` + quotaLimitExhaustedPattern + `|free trial|quota\s+(?:exceeded|reached|exhausted)\b|exceeded your( current)? quota|insufficient[_\s-]+quota|credit balance|insufficient (?:balance|credits?)|out of credits?|failed to initialize session services|登录已?失效|未登录|请重新登录|账号被禁用|账号异常|触发风控|内容审核|额度已?(?:用完|耗尽|满)|配额(?:不足|已?用完|已?耗尽|已?满)|余额不足|登录二维码已过期)`)
+var workerNonRetryableRe = regexp.MustCompile(`(?i)(api error:\s*(?:400|401|403|404|413|422)\b|unexpected status\s*(?:400|401|403|404|413|422)\b|(?:http(?:\s+error)?\s+|status(?:\s+code)?[\s:=]+)(?:400|401|403|404|413|422)\b|\bnot_found\s*\(\s*code\s+404\s*\)|\b(?:401\s+unauthorized|403\s+forbidden|413\s+(?:payload|request entity)\s+too\s+large)\b|\bpayload[_\s-]+too[_\s-]+large\b|\boom[_\s-]+killed\b|\bcontext[_\s-]+overflow\b|\brequest entity too large\b|invalid api key|no api key|missing api key|api key is invalid|credentials or api key are invalid|please run /login|not logged in|not authenticated|authentication required|authentication failed|\bunauthori[sz]ed\b|\bunauthenticated\b|\bpermission_denied\b|token(?: has)? expired|auth_unavailable|invalid model|unsupported model|unknown model|model not found|no models? (?:available|configured)|invalid_request_error|` + quotaLimitExhaustedPattern + `|` + hardBudgetOr402Pattern + `|free trial|quota\s+(?:exceeded|reached|exhausted)\b|exceeded your( current)? quota|insufficient[_\s-]+quota|credit balance|insufficient (?:balance|credits?)|out of credits?|failed to initialize session services|登录已?失效|未登录|请重新登录|账号被禁用|账号异常|触发风控|内容审核|额度已?(?:用完|耗尽|满)|配额(?:不足|已?用完|已?耗尽|已?满)|余额不足|登录二维码已过期)`)
 
 // workerRetryableRe matches transient upstream, overload, rate-limit, and
 // transport errors eligible for bounded exponential-backoff retry.
@@ -67,7 +87,93 @@ var nativeLoginTimeout = regexp.MustCompile(`(?i)^(?:(?:error|fatal)[:：] *)?(?
 const workerLineTrimCutset = "⎿⏺●•✗✘⚠■>❯ "
 
 func trimWorkerErrorLine(s string) string {
-	return strings.TrimSpace(strings.Trim(strings.TrimSpace(s), workerLineTrimCutset))
+	s = strings.TrimSpace(s)
+	s = strings.TrimLeft(s, workerLineTrimCutset+"\ufe0f\ufe0e")
+	s = strings.TrimRight(s, workerLineTrimCutset)
+	return strings.TrimSpace(s)
+}
+
+// Paired cues for interactive Google/Antigravity account verification walls.
+var (
+	agyVerifyHeaderRe    = regexp.MustCompile(`(?i)^(?:account\s+)?verification\s+required(?:\s+(?:to|before|for)\b|\s*[:：.!]|$)`)
+	agyVerifyCueRe       = regexp.MustCompile(`(?i)(?:verify\s+account\s*[:：]\s*https?://\S+|verify\s+your\s+account\s+(?:to\s+continue|in\s+(?:your\s+)?browser)\b|(?:account\s+)?verification\s+in\s+(?:your\s+)?browser\b)`)
+	agyVerifyURLPrefixRe = regexp.MustCompile(`(?i)^(?:https?://|(?:url|link|go\s+to|visit|open(?:\s+in\s+(?:your\s+)?browser)?)\s*[:：]\s*https?://)`)
+	agyVerifyGoogleURLRe = regexp.MustCompile(`(?i)https?://(?:accounts\.google\.com/(?:signin|AccountChooser|ServiceLogin|v3/signin|challenge)(?:[/?#]\S*|$)|myaccount\.google\.com/\S+)`)
+	agyVerifyDiagPrefixRe = regexp.MustCompile(`(?i)^(?:(?:acp\s+(?:disguised\s+error|verification\s+required)|api\s+error|rpc(?:\s+error)?\s*-?\d*|error|fatal)\s*[:：]\s*)+`)
+	agyVerifyCollapsedRe  = regexp.MustCompile(`(?i)^(?:(?:account\s+)?verification\s+required\b[^\n]{0,200}(?:verify\s+(?:your\s+)?account|verification\s+in\s+(?:your\s+)?browser|https?://(?:accounts\.google\.com/(?:signin|AccountChooser|ServiceLogin|v3/signin|challenge)|myaccount\.google\.com/))|verify\s+your\s+account\s+(?:to\s+continue|in\s+(?:your\s+)?browser)\b)`)
+)
+
+const agyMaxVerifyCueLineGap = 6
+
+func unwrapBoxBorderLine(line string) string {
+	t := strings.TrimSpace(line)
+	for _, bar := range []string{"│", "┃"} {
+		if strings.HasPrefix(t, bar) && strings.HasSuffix(t, bar) && len(t) > len(bar)*2 {
+			return strings.TrimSpace(t[len(bar) : len(t)-len(bar)])
+		}
+	}
+	return t
+}
+
+// matchAgyVerificationWall detects an unindented Antigravity/Google
+// "Verification Required" modal or CLI error paired with an account
+// verification cue or Google account URL within agyMaxVerifyCueLineGap lines.
+func matchAgyVerificationWall(text string) bool {
+	if !strings.Contains(strings.ToLower(text), "verification required") {
+		return false
+	}
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	var fence byte
+	fenceLen := 0
+	lastHeaderIdx := -1
+	for i, raw := range lines {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if len(trimmed) >= 3 && (trimmed[0] == '`' || trimmed[0] == '~') {
+			ch := trimmed[0]
+			n := 0
+			for n < len(trimmed) && trimmed[n] == ch {
+				n++
+			}
+			if n >= 3 {
+				if fence == 0 {
+					fence, fenceLen = ch, n
+				} else if ch == fence && n >= fenceLen && strings.TrimSpace(trimmed[n:]) == "" {
+					fence, fenceLen = 0, 0
+				}
+				continue
+			}
+		}
+		if fence != 0 || raw != strings.TrimLeft(raw, " \t") {
+			continue
+		}
+		clean := agyVerifyDiagPrefixRe.ReplaceAllString(trimWorkerErrorLine(unwrapBoxBorderLine(trimmed)), "")
+		if agyVerifyHeaderRe.MatchString(clean) {
+			lastHeaderIdx = i
+			if agyVerifyCueRe.MatchString(clean) || agyVerifyGoogleURLRe.MatchString(clean) {
+				return true
+			}
+			continue
+		}
+		if lastHeaderIdx >= 0 && i-lastHeaderIdx <= agyMaxVerifyCueLineGap {
+			if agyVerifyCueRe.MatchString(clean) || (agyVerifyURLPrefixRe.MatchString(clean) && agyVerifyGoogleURLRe.MatchString(clean)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isAgyVerificationError matches structured or multi-line Antigravity account
+// verification diagnostics without matching ordinary prose discussing the wall.
+func isAgyVerificationError(msg string) bool {
+	if matchAgyVerificationWall(msg) {
+		return true
+	}
+	clean := agyVerifyDiagPrefixRe.ReplaceAllString(trimWorkerErrorLine(msg), "")
+	return clean != "" && agyVerifyCollapsedRe.MatchString(clean)
 }
 
 // Only inspect native failure diagnostics, never prompts or tool output.
@@ -80,7 +186,7 @@ var (
 )
 
 func startupQuotaExhausted(msg string) bool {
-	if strings.Contains(strings.ToLower(msg), "insufficient_quota") {
+	if strings.Contains(strings.ToLower(msg), "insufficient_quota") || isHardBudgetOr402Error(msg) {
 		return true
 	}
 	if rateBurstRe.MatchString(msg) {
@@ -91,7 +197,7 @@ func startupQuotaExhausted(msg string) bool {
 
 // classifyWorkerAPIError classifies a raw detected API error line as retryable
 // (transient 5xx/429/overload/stream/connection reset) or non-retryable
-// (401/403/auth/invalid model/quota/FAILED_PRECONDITION).
+// (401/402/403/auth/verification/invalid model/quota/FAILED_PRECONDITION).
 func classifyWorkerAPIError(msg string) workerAPIError {
 	clean := clip(trimWorkerErrorLine(msg), 200)
 	if clean == "" || isQuotaRemainingNotice(clean) {
@@ -103,7 +209,7 @@ func classifyWorkerAPIError(msg string) workerAPIError {
 	if isTransientNotFoundError(clean) {
 		return workerAPIError{Message: clean, Retryable: true, MaxRetries: 1}
 	}
-	if startupQuotaExhausted(msg) {
+	if isAgyVerificationError(msg) || startupQuotaExhausted(msg) {
 		return workerAPIError{Message: clean}
 	}
 	if rateBurstRe.MatchString(clean) && (workerRetryableRe.MatchString(clean) || startupQuotaRe.MatchString(clean)) {

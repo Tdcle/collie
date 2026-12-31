@@ -44,6 +44,7 @@ func classifyEngineFailure(code, message string) string {
 		(strings.Contains(m, "effort") && strings.Contains(m, "unsupported")):
 		return FailureModelUnavailable
 	case c == FailureAuthExpired ||
+		isAgyVerificationError(message) ||
 		nativeLoginTimeout.MatchString(strings.TrimSpace(message)) ||
 		strings.Contains(m, "oauth token expired") ||
 		(strings.Contains(m, "oauth") && (strings.Contains(m, "expired") || strings.Contains(m, "revoked") || strings.Contains(m, "invalid"))) ||
@@ -57,7 +58,7 @@ func classifyEngineFailure(code, message string) string {
 		return FailureQuotaExceeded
 	case c == "open_rejected" && (rateBurstRe.MatchString(m) || strings.Contains(m, "429")):
 		return FailureRateLimited
-	case c == FailureQuotaExceeded || c != "open_rejected" && (strings.Contains(m, "quota") || strings.Contains(m, "rate limit") || strings.Contains(m, "rate_limit") ||
+	case c == FailureQuotaExceeded || c != "open_rejected" && (isHardBudgetOr402Error(message) || strings.Contains(m, "quota") || strings.Contains(m, "rate limit") || strings.Contains(m, "rate_limit") ||
 		strings.Contains(m, "too many requests") || strings.Contains(m, "http 429") || strings.Contains(m, "status 429") ||
 		strings.Contains(m, "insufficient_quota") || strings.Contains(m, "exceeded retry limit") ||
 		(strings.Contains(m, "credit") && strings.Contains(m, "exhausted"))):

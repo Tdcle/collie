@@ -138,6 +138,7 @@ func agyProbeEnvForOS(env []string, goos string) []string {
 
 var (
 	errAgyLogin  = errors.New("antigravity login required")
+	errAgyVerify = errors.New("antigravity account verification required")
 	errAgyAPIKey = errors.New("antigravity API key billing")
 	errAgyLegacy = errors.New("antigravity usage command unsupported")
 	errAgyProbe  = errors.New("antigravity probe failed")
@@ -149,12 +150,20 @@ type agyProbeOutput struct {
 	buf    bytes.Buffer
 	cancel context.CancelFunc
 	login  bool
+	verify bool
 }
 
 func (o *agyProbeOutput) Write(p []byte) (int, error) {
 	start := max(0, o.buf.Len()-128)
 	n, err := o.buf.Write(p)
 	low := strings.ToLower(string(o.buf.Bytes()[start:]))
+	if !o.verify && o.buf.Len() <= 32768 && (strings.Contains(low, "verification") || strings.Contains(low, "verify") || strings.Contains(low, "accounts.google.com") || strings.Contains(low, "myaccount.google.com")) {
+		if matchAgyVerificationWall(o.buf.String()) {
+			o.verify = true
+			o.cancel()
+			return n, err
+		}
+	}
 	for _, prompt := range []string{"authentication required", "visit the url to log in", "opening your browser to sign in", "please sign in", "not signed in", "not logged in", "unauthenticated"} {
 		if strings.Contains(low, prompt) {
 			o.login = true
@@ -169,6 +178,7 @@ type agyProbeState struct {
 	mu            sync.Mutex
 	key           string
 	loginUntil    time.Time
+	loginErr      error
 	quota, models agyProbeFailure
 }
 
@@ -191,12 +201,19 @@ func (s *Server) runAgyProbe(ctx context.Context, bin string, args ...string) ([
 	state.mu.Lock()
 	if key != state.key {
 		state.key = key
-		state.loginUntil, state.quota, state.models = time.Time{}, agyProbeFailure{}, agyProbeFailure{}
+		state.loginUntil, state.loginErr, state.quota, state.models = time.Time{}, nil, agyProbeFailure{}, agyProbeFailure{}
+	}
+	loginErr := state.loginErr
+	if loginErr == nil {
+		loginErr = errAgyLogin
 	}
 	login, cached := key == "" || time.Now().Before(state.loginUntil), *failure
+	if key == "" {
+		loginErr = errAgyLogin
+	}
 	state.mu.Unlock()
 	if login {
-		return nil, errAgyLogin
+		return nil, loginErr
 	}
 	if time.Now().Before(cached.until) {
 		return nil, cached.err
@@ -216,7 +233,9 @@ func (s *Server) runAgyProbe(ctx context.Context, bin string, args ...string) ([
 	stdout, stderr := agyProbeOutput{cancel: cancel}, agyProbeOutput{cancel: cancel}
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
-	if stdout.login || stderr.login {
+	if stdout.verify || stderr.verify {
+		err = errAgyVerify
+	} else if stdout.login || stderr.login {
 		err = errAgyLogin
 	} else if ctx.Err() != nil {
 		err = ctx.Err()
@@ -232,8 +251,9 @@ func (s *Server) runAgyProbe(ctx context.Context, bin string, args ...string) ([
 	state.mu.Lock()
 	if key == state.key {
 		switch err {
-		case errAgyLogin:
+		case errAgyLogin, errAgyVerify:
 			state.loginUntil = time.Now().Add(agyFailureBackoff)
+			state.loginErr = err
 		case context.DeadlineExceeded:
 			*failure = agyProbeFailure{time.Now().Add(agyFailureBackoff), err}
 		case nil:

@@ -3,6 +3,8 @@ package collie
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -146,5 +148,249 @@ func TestRouterFastFailSettlement(t *testing.T) {
 				t.Fatalf("unexpected notice: %+v", e)
 			}
 		})
+	}
+}
+
+func TestHTTP402BudgetExhaustionAndBoundaries(t *testing.T) {
+	t.Parallel()
+	positives := []string{
+		"API Error: 402",
+		"HTTP 402 Payment Required",
+		"upstream failed (code 402)",
+		"402: budget exceeded",
+		"monthly budget exhausted",
+		"out of budget",
+		"insufficient_budget",
+		"预算已耗尽",
+	}
+	for _, msg := range positives {
+		if !isHardBudgetOr402Error(msg) || !startupQuotaExhausted(msg) {
+			t.Errorf("expected hard 402/budget match for %q", msg)
+		}
+		if got := classifyWorkerAPIError(msg); got.Message == "" || got.Retryable {
+			t.Errorf("classifyWorkerAPIError(%q) = %+v, want non-retryable", msg, got)
+		}
+		if got := classifyEngineFailure("turn_failed", msg); got != FailureQuotaExceeded {
+			t.Errorf("classifyEngineFailure(turn_failed, %q) = %q, want %q", msg, got, FailureQuotaExceeded)
+		}
+		if got := classifyEngineFailure("open_rejected", msg); got != FailureQuotaExceeded {
+			t.Errorf("classifyEngineFailure(open_rejected, %q) = %q, want %q", msg, got, FailureQuotaExceeded)
+		}
+		if class := classifyRouterTurnError(msg); class != routerErrPermanent {
+			t.Errorf("classifyRouterTurnError(%q) = %v, want routerErrPermanent", msg, class)
+		}
+		if code := classifyRouterErrorCode(msg); code != "quota" {
+			t.Errorf("classifyRouterErrorCode(%q) = %q, want quota", msg, code)
+		}
+		if notice := formatRouterErrorNotice(msg, routerErrPermanent, 0); !strings.Contains(notice, "额度或余额已耗尽") {
+			t.Errorf("formatRouterErrorNotice(%q) = %q", msg, notice)
+		}
+		if !isDreamNonRetryableFailure("turn_failed", msg) {
+			t.Errorf("isDreamNonRetryableFailure(%q) = false, want true", msg)
+		}
+		if cause, corrupt := detectACPDisguisedError(msg); cause == "" || corrupt {
+			t.Errorf("detectACPDisguisedError(%q) = (%q, %v), want disguised non-corrupt", msg, cause, corrupt)
+		}
+	}
+
+	negatives := []string{
+		"HTTP 4020",
+		"listening on port 402",
+		"budget remaining 50%",
+	}
+	for _, msg := range negatives {
+		if isHardBudgetOr402Error(msg) {
+			t.Errorf("unexpected 402/budget match for %q", msg)
+		}
+		if cause, _ := detectACPDisguisedError(msg); cause != "" {
+			t.Errorf("unexpected ACP disguised error for %q: %q", msg, cause)
+		}
+	}
+	if cause, _ := detectACPDisguisedError("We fixed HTTP 402 handling in the retry client."); cause != "" {
+		t.Errorf("unexpected ACP disguised error for prose: %q", cause)
+	}
+
+	// Interim reply must not swallow a terminal HTTP 402 error.
+	_, sp := newTestServerEnv(t)
+	sp.st.Settings.RouterKind = "agy"
+	re := &routerEngineState{Kind: "agy", HandleID: "native-402", SessionID: "s-402", LastError: "HTTP 402 Payment Required"}
+	sp.routerEngine = re
+	sp.routerAskedAt = time.Now()
+	sp.addEntryLocked("collie", mainThread, "interim ack", "", "")
+	before := len(sp.st.Entries)
+	sp.routerSettled(t.Context(), re.liveView().Pane)
+	if len(sp.st.Entries) != before+1 || !strings.Contains(sp.st.Entries[before].Text, "额度或余额已耗尽") {
+		t.Fatalf("HTTP 402 swallowed after interim reply: entries=%d", len(sp.st.Entries))
+	}
+}
+
+func TestRestartRouterPreservesUnsettledTriggers(t *testing.T) {
+	waitRouterLauncher := func(sp *Super) {
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			sp.mu.Lock()
+			launching := sp.routerLaunching
+			sp.mu.Unlock()
+			if !launching || time.Now().After(deadline) {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	t.Run("inflight_unreplied_requeued", func(t *testing.T) {
+		_, sp := newTestServerEnv(t)
+		t.Cleanup(func() { waitRouterLauncher(sp) })
+		tr := &Trigger{ID: "t1", Source: "chat", Status: "delivered", Thread: mainThread, Text: "pending task"}
+		sp.mu.Lock()
+		sp.st.Triggers = append(sp.st.Triggers, tr)
+		sp.routerAskedAt = time.Now()
+		sp.lastRouter = []*Trigger{tr}
+		sp.mu.Unlock()
+		if err := sp.RestartRouter(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		sp.mu.Lock()
+		defer sp.mu.Unlock()
+		if tr.Status != "queued" || !contains(tr.Targets, routerName) || len(sp.lastRouter) != 0 {
+			t.Fatalf("tr=%+v lastRouter=%d", tr, len(sp.lastRouter))
+		}
+	})
+
+	t.Run("http402_blocked_requeued_on_manual_restart", func(t *testing.T) {
+		_, sp := newTestServerEnv(t)
+		t.Cleanup(func() { waitRouterLauncher(sp) })
+		tr := &Trigger{ID: "t2", Source: "chat", Status: "delivered", Thread: mainThread, Text: "hit 402"}
+		re := &routerEngineState{Kind: "agy", HandleID: "h2", SessionID: "s2", LastError: "HTTP 402 Payment Required"}
+		sp.mu.Lock()
+		sp.st.Settings.RouterKind = "agy"
+		sp.st.Triggers = append(sp.st.Triggers, tr)
+		sp.routerEngine = re
+		sp.routerAskedAt = time.Now()
+		sp.lastRouter = []*Trigger{tr}
+		sp.mu.Unlock()
+		sp.routerSettled(t.Context(), re.liveView().Pane)
+		if err := sp.RestartRouter(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		sp.mu.Lock()
+		defer sp.mu.Unlock()
+		if tr.Status != "queued" || !contains(tr.Targets, routerName) || len(sp.routerBlocked) != 0 {
+			t.Fatalf("tr=%+v routerBlocked=%d", tr, len(sp.routerBlocked))
+		}
+	})
+
+	t.Run("replied_and_handover_do_not_requeue", func(t *testing.T) {
+		_, sp := newTestServerEnv(t)
+		t.Cleanup(func() { waitRouterLauncher(sp) })
+		tr := &Trigger{ID: "t3", Source: "chat", Status: "delivered", Thread: mainThread, Text: "answered"}
+		sp.mu.Lock()
+		sp.st.Triggers = append(sp.st.Triggers, tr)
+		sp.routerAskedAt = time.Now().Add(-time.Second)
+		sp.lastRouter = []*Trigger{tr}
+		sp.addEntryLocked("collie", mainThread, "done", "", "")
+		sp.mu.Unlock()
+		if err := sp.RestartRouter(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		waitRouterLauncher(sp)
+		sp.mu.Lock()
+		if tr.Status != "delivered" || len(sp.lastRouter) != 0 {
+			sp.mu.Unlock()
+			t.Fatalf("replied trigger was requeued: %+v", tr)
+		}
+		tr2 := &Trigger{ID: "t4", Source: "chat", Status: "delivered", Thread: mainThread, Text: "handover"}
+		re := &routerEngineState{Kind: "agy", HandleID: "h4", Epoch: 1, SessionID: "s4"}
+		h := &handover{marker: handoffRecord{Source: re.ref()}}
+		sp.st.Triggers = append(sp.st.Triggers, tr2)
+		sp.routerEngine = re
+		sp.handover = h
+		sp.routerAskedAt = time.Now()
+		sp.lastRouter = []*Trigger{tr2}
+		sp.routerBlocked = []*Trigger{tr2}
+		sp.mu.Unlock()
+		if err := sp.restartAfterHandover(t.Context(), h, nil); err != nil {
+			t.Fatal(err)
+		}
+		sp.mu.Lock()
+		defer sp.mu.Unlock()
+		if tr2.Status != "delivered" || len(sp.lastRouter) != 0 || len(sp.routerBlocked) != 0 {
+			t.Fatalf("handover must clear without requeuing: tr2=%+v last=%d blocked=%d", tr2, len(sp.lastRouter), len(sp.routerBlocked))
+		}
+	})
+
+	t.Run("interrupt_clears_blocked_triggers", func(t *testing.T) {
+		srv, sp := newTestServerEnv(t)
+		t.Cleanup(func() { waitRouterLauncher(sp) })
+		tr := &Trigger{ID: "t5", Source: "chat", Status: "delivered", Thread: mainThread, Text: "stopped"}
+		sp.mu.Lock()
+		sp.st.Triggers = append(sp.st.Triggers, tr)
+		sp.routerBlocked = []*Trigger{tr}
+		sp.mu.Unlock()
+		srv.superInterruptRouter(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/super/router/interrupt", nil))
+		if err := sp.RestartRouter(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		sp.mu.Lock()
+		defer sp.mu.Unlock()
+		if tr.Status != "delivered" || len(sp.routerBlocked) != 0 {
+			t.Fatalf("stopped trigger was resurrected: %+v", tr)
+		}
+	})
+}
+
+func TestAgyVerificationWallDetection(t *testing.T) {
+	t.Parallel()
+	positives := []string{
+		"╭────────────────────────────────────────────────────────╮\n│ ⚠ Verification Required                                │\n│ Verify your account to continue using Antigravity.     │\n│ Open in browser:                                       │\n│ https://accounts.google.com/signin/continue?sarp=1     │\n╰────────────────────────────────────────────────────────╯",
+		"⚠ Verification Required\nVerify account: https://accounts.google.com/signin/continue?sarp=1",
+		"Verification Required\n\nPlease verify your account in your browser to continue:\nhttps://accounts.google.com/AccountChooser?continue=https%3A%2F%2Fantigravity.google",
+		"⚠ Error: Verification required. Please complete verification in your browser to continue.",
+		"╭───────────────────────────────────────────╮\n│ ⚠️ Verification Required                  │\n│ Verify your account to continue using     │\n│ Antigravity.                              │\n╰───────────────────────────────────────────╯",
+	}
+	for _, s := range positives {
+		if !matchAgyVerificationWall(s) || !isAgyVerificationError(s) {
+			t.Errorf("expected verification wall match for:\n%s", s)
+		}
+		if cause, corrupt := detectACPDisguisedError(s); cause == "" || corrupt {
+			t.Errorf("detectACPDisguisedError missed verification wall:\n%s -> (%q, %v)", s, cause, corrupt)
+		}
+		if got := classifyWorkerAPIError(s); got.Message == "" || got.Retryable {
+			t.Errorf("classifyWorkerAPIError = %+v, want non-retryable", got)
+		}
+		if got := classifyEngineFailure("turn_failed", s); got != FailureAuthExpired {
+			t.Errorf("classifyEngineFailure = %q, want %q", got, FailureAuthExpired)
+		}
+		if got := classifyRouterTurnError(s); got != routerErrPermanent {
+			t.Errorf("classifyRouterTurnError = %v, want routerErrPermanent", got)
+		}
+		if got := classifyRouterErrorCode(s); got != "auth" {
+			t.Errorf("classifyRouterErrorCode = %q, want auth", got)
+		}
+		notice := formatRouterErrorNotice(s, routerErrPermanent, 0)
+		if !strings.Contains(notice, "Verification Required") || !strings.Contains(notice, "浏览器验证") {
+			t.Errorf("unexpected notice: %q", notice)
+		}
+		if !isDreamNonRetryableFailure("turn_failed", s) {
+			t.Errorf("expected Dream non-retryable for verification wall")
+		}
+	}
+
+	negatives := []string{
+		"Verification Required\nPlease confirm the deployment checksum before continuing.",
+		"Open https://accounts.google.com/signin/continue?sarp=1 in your browser.",
+		"When Antigravity hits Verification Required and prints Verify your account to continue using Antigravity., Collie stops the worker.",
+		"```text\n⚠ Verification Required\nVerify account: https://accounts.google.com/signin/continue?sarp=1\n```",
+		"⏺ Audited modal:\n  Verification Required\n  Verify your account to continue using Antigravity.\n  https://accounts.google.com/signin/continue?sarp=1",
+		"Verification Required\nhttps://example.com/verify",
+		"│ +⚠ Verification Required\n│ +Verify account: https://accounts.google.com/signin/continue?sarp=1",
+	}
+	for _, s := range negatives {
+		if matchAgyVerificationWall(s) {
+			t.Errorf("false positive matchAgyVerificationWall for:\n%s", s)
+		}
+	}
+	if !isAgyVerificationError("ACP verification required: Verify your account in your browser to continue") {
+		t.Fatal("collapsed verification error missed")
 	}
 }

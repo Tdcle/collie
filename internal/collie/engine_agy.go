@@ -713,6 +713,7 @@ var (
 		`\b(?:429\s+too\s+many\s+requests|500\s+internal\s+server\s+error|502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout|529\s+overloaded)\b|` +
 		`\b(?:rate_limit_error|overloaded_error)\b` +
 		`)`)
+	acpDisguisedBudgetOr402Re = regexp.MustCompile("(?im)^(?:⚠[\ufe0f\ufe0e]?\\s*)?(?:(?:provider|model service|upstream|codex|agy|api|rpc(?:\\s+error)?\\s*-?\\d*|grpc|acp|agent\\s+executor|executor|upstream\\s+stream|stream)(?:\\s+(?:error|failed))?\\s*[:：]?\\s*|(?:error|fatal|request\\s+failed|api\\s+request\\s+failed)\\s*[:：]?\\s*)?" + hardBudgetOr402Pattern)
 )
 
 // detectACPDisguisedError detects upstream API/quota/corrupt-session errors
@@ -725,9 +726,12 @@ func detectACPDisguisedError(finalText string) (cause string, corruptSession boo
 	if acpInvalidThinkingRe.MatchString(trimmed) {
 		return "session_corrupted: INVALID_THINKING_SIGNATURE: " + clip(firstLine(trimmed), 200), true
 	}
-	// Limit broad HTTP 429/5xx matching to concise error envelopes so normal
+	if len(trimmed) <= 1200 && matchAgyVerificationWall(trimmed) {
+		return "ACP verification required: " + clip(oneLine(trimmed), 200), false
+	}
+	// Limit broad HTTP 429/402/5xx matching to concise error envelopes so normal
 	// long technical explanations mentioning status codes are not misclassified.
-	if len(trimmed) <= 600 && acpDisguisedErrRe.MatchString(trimmed) {
+	if len(trimmed) <= 600 && (acpDisguisedErrRe.MatchString(trimmed) || acpDisguisedBudgetOr402Re.MatchString(trimmed)) {
 		return "ACP disguised error: " + clip(firstLine(trimmed), 200), false
 	}
 	return "", false

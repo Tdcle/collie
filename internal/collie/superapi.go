@@ -2404,6 +2404,7 @@ func (s *Server) superInterruptRouter(w http.ResponseWriter, r *http.Request) {
 	wasBusy := !sp.routerAskedAt.IsZero() || (ok && a.Status == "working")
 	sp.routerAskedAt = time.Time{}
 	sp.lastRouter = nil
+	sp.routerBlocked = nil
 	drained := 0
 	for _, t := range sp.st.Triggers {
 		if t.Status != "queued" {

@@ -89,7 +89,7 @@ func TestQuote(t *testing.T) {
 		{ID: "t2", Source: "worker", From: "rn", Ref: "rn"},
 		{ID: "t3", Source: "timer", Text: "每天看一眼 CI"},
 	}
-	cases := map[string]string{"#t1": "你：查一下分页 📎", "e1": "你：查一下分页 📎", "t2": "rn：写发布说明", "t3": "定时：每天看一眼 CI"}
+	cases := map[string]string{"#t1": "你：查一下分页 📎", "e1": "你：查一下分页 📎", "t2": "rn：写发布说明", "t3": "定时"}
 	for id, want := range cases {
 		q := sp.quoteLocked(id)
 		if q == nil || q.line() != want {

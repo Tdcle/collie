@@ -108,6 +108,7 @@ type Super struct {
 	routerTurnStartedAt int64            // unix ms when the active Router turn started
 	routerDelivering    []*Trigger       // visible during the Router prompt RPC
 	lastRouter          []*Trigger       // triggers delivered in the latest Router batch (re-queued if Router exits before replying)
+	routerBlocked       []*Trigger       // triggers from an error-terminated Router turn preserved for manual RestartRouter
 	handover            *handover        // reserved native handover turn
 	dream               *dreamRun        // set while Collie sleeps and a dream session tidies its memory
 	dreamFailSlot       time.Time        // scheduled dream slot of the latest failed nightly attempt
@@ -738,9 +739,11 @@ func (sp *Super) replyWithQuote(thread, text, reID, excerpt string, options []st
 	}
 	opts := cleanOptions(options)
 	sp.mu.Lock()
-	re := sp.quoteLocked(reID)
+	re, knownInternal := sp.resolveReplyQuoteLocked(reID)
 	if re != nil && re.Entry != "" {
-		re.Worker = sp.historicalWorkerLocked(sp.historyEntryLocked(re.Entry), thread)
+		if re.Worker == "" {
+			re.Worker = sp.historicalWorkerLocked(sp.historyEntryLocked(re.Entry), thread)
+		}
 		re.selectExcerpt(excerpt)
 	}
 	e := sp.addEntryFullLocked("collie", thread, text, "", "", re, opts, check && len(opts) == 0)
@@ -752,10 +755,11 @@ func (sp *Super) replyWithQuote(thread, text, reID, excerpt string, options []st
 	}
 	sp.routerStep = ""
 	sp.routerRetries = 0
+	sp.routerBlocked = nil
 	sp.cancelRouterRetryLocked()
 	sp.mu.Unlock()
 	var warns []string
-	if strings.TrimSpace(reID) != "" && re == nil {
+	if strings.TrimSpace(reID) != "" && re == nil && !knownInternal {
 		warns = append(warns, "--re "+reID+" is not an event or message I know; the reply went out without it")
 	}
 	if e.Interim {
@@ -1237,6 +1241,7 @@ func (sp *Super) tick(parent context.Context) {
 		crashedGuard = sp.instructions.gen.Load()
 		sp.routerAskedAt = time.Time{}
 		sp.lastRouter = nil
+		sp.routerBlocked = nil
 	}
 	sp.mu.Unlock()
 	if crashedGuard != 0 {
@@ -1840,6 +1845,7 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 			sp.routerTurnStartedAt = time.Now().UnixMilli()
 		}
 		sp.cancelRouterRetryLocked()
+		sp.routerBlocked = nil
 		if sp.routerAskedAt.IsZero() {
 			sp.routerAskedAt = time.Now()
 			sp.routerAskedChat = len(fromHuman(list)) > 0

@@ -1686,6 +1686,8 @@ func (s *Server) collectAgyQuota(ctx context.Context) AgentQuota {
 		}
 		q := AgentQuota{Kind: "agy", Provider: "Google", Source: "cli", Status: "error", Note: "读取 Antigravity CLI 额度失败", UpdatedAt: time.Now()}
 		switch {
+		case err == errAgyVerify:
+			q.Status, q.Note = "unauthed", "此电脑的 Antigravity 账号需要完成 Google 浏览器验证（请在本机运行 agy 完成验证）"
 		case err == errAgyLogin:
 			q.Status, q.Note = "unauthed", "此电脑的 Antigravity CLI 尚未登录"
 		case err == context.DeadlineExceeded || ctx.Err() != nil:

@@ -168,6 +168,29 @@ func (sp *Super) RestartRouter(ctx context.Context) error {
 	return sp.restartAfterHandover(ctx, nil, nil)
 }
 
+func (sp *Super) requeueRouterTriggersLocked(list []*Trigger) int {
+	requeued := 0
+	for _, t := range list {
+		if t == nil || t.OutboxID != "" || t.Status != "delivered" {
+			continue
+		}
+		t.Status = "queued"
+		if sp.st.trigger(t.ID) == nil {
+			sp.st.Triggers = append(sp.st.Triggers, t)
+		}
+		if !contains(t.Targets, routerName) {
+			t.Targets = append(t.Targets, routerName)
+		}
+		sp.markTriggerDirtyLocked(t.ID)
+		requeued++
+	}
+	if requeued > 0 {
+		sp.wakeSubscribersLocked()
+		sp.wakeRouterTriggersLocked()
+	}
+	return requeued
+}
+
 func (sp *Super) restartAfterHandover(ctx context.Context, h *handover, ticket *handoffRecord) error {
 	if !sp.closeRouterForHandover(ctx, true, h) {
 		return fmt.Errorf("router session changed")
@@ -176,6 +199,29 @@ func (sp *Super) restartAfterHandover(ctx context.Context, h *handover, ticket *
 		return err
 	}
 	sp.mu.Lock()
+	if h == nil {
+		if !sp.routerAskedAt.IsZero() && len(sp.lastRouter) > 0 {
+			replied := false
+			for i := len(sp.st.Entries) - 1; i >= 0; i-- {
+				e := sp.st.Entries[i]
+				if e.At.Before(sp.routerAskedAt) {
+					break
+				}
+				if e.Role == "collie" {
+					replied = true
+					break
+				}
+			}
+			if !replied {
+				sp.requeueRouterTriggersLocked(sp.lastRouter)
+			}
+		}
+		if len(sp.routerBlocked) > 0 {
+			sp.requeueRouterTriggersLocked(sp.routerBlocked)
+		}
+	}
+	sp.lastRouter = nil
+	sp.routerBlocked = nil
 	sp.routerLaunchAt = time.Time{}
 	sp.routerLaunchFailures = 0
 	sp.routerActiveMachine = ""
@@ -364,7 +410,7 @@ var (
 		`region\s+is\s+not\s+supported|unsupported\s+region|not\s+available\s+in\s+your\s+(?:country|region)|country,\s*region,\s*or\s*territory\s+not\s+supported|` +
 		`executable\s+file\s+not\s+found|command\s+not\s+found|failed\s+to\s+initialize\s+session\s+services|` +
 		`quota\s+(?:reached|exceeded|exhausted)\b|exceeded\s+your(?:\s+\w+){0,2}\s+quota|\binsufficient[_\s-]+quota\b|` +
-		quotaLimitExhaustedPattern + `|credit\s+balance|insufficient\s+(?:balance|credits?)|out\s+of\s+credits?|` +
+		quotaLimitExhaustedPattern + `|` + hardBudgetOr402Pattern + `|credit\s+balance|insufficient\s+(?:balance|credits?)|out\s+of\s+credits?|` +
 		`登录已?失效|未登录|请重新登录|凭[据证]失效|鉴权失败|认证失败|账号被禁用|账号异常|触发风控|内容审核|模型不可用|不支持的模型|上下文超限|额度已?(?:用完|耗尽|满|不足|达到上限)|配额(?:不足|已?用完|已?耗尽|已?满)|余额不足` +
 		`)`)
 
@@ -420,7 +466,7 @@ func classifyRouterTurnError(msg string) routerErrorClass {
 	if isTransientNotFoundError(s) {
 		return routerErrQuickTransient
 	}
-	if routerFastFailNotice(s) != "" || routerPermanentErrRe.MatchString(s) {
+	if isAgyVerificationError(s) || routerFastFailNotice(s) != "" || routerPermanentErrRe.MatchString(s) {
 		return routerErrPermanent
 	}
 	if routerServerBackoffErrRe.MatchString(s) {
@@ -447,7 +493,9 @@ func classifyRouterErrorCode(detail string) string {
 		"enoent", "not installed", "isn't installed", "is not installed",
 		"没装", "未安装", "没有安装", "找不到命令", "无法找到该命令"):
 		return "not_installed"
-	case has("quota", "insufficient balance", "balance", "billing", "payment", "credit",
+	case isAgyVerificationError(detail):
+		return "auth"
+	case isHardBudgetOr402Error(detail) || has("quota", "insufficient balance", "balance", "billing", "payment", "credit",
 		"out of credits", "usage limit", "spending limit", "daily limit", "weekly limit",
 		"monthly limit", "5-hour limit", "额度", "余额", "欠费", "账单", "充值", "配额"):
 		return "quota"
@@ -474,6 +522,9 @@ func classifyRouterErrorCode(detail string) string {
 func formatRouterErrorNotice(rawMsg string, class routerErrorClass, retries int) string {
 	code := classifyRouterErrorCode(rawMsg)
 	if class == routerErrPermanent {
+		if isAgyVerificationError(rawMsg) {
+			return "Collie 当前 Antigravity 账号触发了 Google 安全验证（Verification Required），请在对应电脑完成浏览器验证后再试，或在顶部大脑配置里更换引擎"
+		}
 		if notice := routerFastFailNotice(strings.TrimSpace(rawMsg)); notice != "" {
 			return notice
 		}
@@ -528,6 +579,7 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 	}
 	guardGen := sp.instructions.gen.Load()
 	wasChat := sp.routerAskedChat
+	batch := sp.lastRouter
 	sp.routerAskedAt = time.Time{}
 	sp.routerAskedChat = false
 	sp.lastRouter = nil
@@ -551,7 +603,10 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 		_, _ = sp.pullRouterFromNode(ctx, m, "", "", "", 0)
 	}
 	// A partial reply cannot turn an explicit terminal rejection into success.
-	if replied && routerFastFailNotice(msg) == "" {
+	if replied && routerFastFailNotice(msg) == "" && !isHardBudgetOr402Error(msg) && !isAgyVerificationError(msg) {
+		sp.mu.Lock()
+		sp.routerBlocked = nil
+		sp.mu.Unlock()
 		sp.verifyInstructionsGuard(guardGen, true)
 		return
 	}
@@ -576,6 +631,7 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 		}
 		if n < len(waits) {
 			sp.routerRetries++
+			sp.routerBlocked = batch
 			wait := waits[n]
 			log.Printf("router %s error (%d/%d), retrying silently in %s: %s", class.logLabel(), sp.routerRetries, len(waits), wait, msg)
 			sp.scheduleRouterRetryLocked(wait, wasChat, pane)
@@ -591,6 +647,11 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 		attempts := sp.routerRetries
 		if class == routerErrPermanent {
 			attempts = 0
+		}
+		if !replied && !strings.EqualFold(strings.TrimSpace(msg), "ACP stopReason: refusal") && !routerPayloadRe.MatchString(msg) {
+			sp.routerBlocked = batch
+		} else {
+			sp.routerBlocked = nil
 		}
 		sp.routerRetries = 0
 		sp.cancelRouterRetryLocked()
@@ -608,6 +669,7 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 	}
 	sp.verifyInstructionsGuard(guardGen, true)
 	sp.mu.Lock()
+	sp.routerBlocked = nil
 	sp.routerRetries = 0
 	sp.cancelRouterRetryLocked()
 	sp.mu.Unlock()

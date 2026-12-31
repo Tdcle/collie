@@ -67,6 +67,11 @@ func mockAgyProbe() error {
 		time.Sleep(15 * time.Second)
 	case "failure":
 		return fmt.Errorf("service unavailable")
+	case "verify":
+		fmt.Fprint(os.Stderr, "⚠ Verification Required\n")
+		time.Sleep(20 * time.Millisecond)
+		fmt.Fprint(os.Stderr, "Verify account: https://accounts.google.com/signin/continue?sarp=1")
+		time.Sleep(15 * time.Second)
 	case "timeout":
 		time.Sleep(15 * time.Second)
 	case "stdout":
@@ -258,5 +263,36 @@ func TestAgyProbePlatformCredentialsAndRotation(t *testing.T) {
 	creds = []agyOSCredential{{Target: "gemini:antigravity-cli", LastWritten: 3000, Blob: []byte("cli-token")}}
 	if key3 := agyCredentialKey(s.home); key3 == "" || key3 == key1 {
 		t.Fatalf("antigravity-cli target failed: %q", key3)
+	}
+}
+
+func TestAgyProbeVerificationWallBackoffAndRotation(t *testing.T) {
+	s, dir, calls := agyProbeFixture(t)
+	token := filepath.Join(dir, "antigravity-oauth-token-unified")
+	if err := os.WriteFile(token, []byte("tok-v1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_TEST_COLLIE_AGY_BEHAVIOR", "verify")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	q := s.collectAgyQuota(ctx)
+	if q.Status != "unauthed" || !strings.Contains(q.Note, "Google 浏览器验证") || ctx.Err() != nil || calls() != 1 {
+		t.Fatalf("verify probe: q=%+v ctxErr=%v calls=%d", q, ctx.Err(), calls())
+	}
+	t.Setenv("GO_TEST_COLLIE_AGY_BEHAVIOR", "")
+	// Cooldown preserves errAgyVerify note and shares backoff across models probe.
+	q2 := s.collectAgyQuota(t.Context())
+	if q2.Status != "unauthed" || !strings.Contains(q2.Note, "Google 浏览器验证") || calls() != 1 {
+		t.Fatalf("verify cooldown: q=%+v calls=%d", q2, calls())
+	}
+	if m := s.probeModels(t.Context(), "agy", true); len(m.Models) != 0 || calls() != 1 {
+		t.Fatalf("models bypassed verify cooldown: m=%+v calls=%d", m, calls())
+	}
+	// Rotating credentials clears backoff immediately.
+	if err := os.WriteFile(token, []byte("tok-v2"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if q3 := s.collectAgyQuota(t.Context()); q3.Status != "ok" || calls() != 2 {
+		t.Fatalf("rotated after verify: q=%+v calls=%d", q3, calls())
 	}
 }
