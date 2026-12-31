@@ -13,7 +13,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestCLISpawnHelpListsSupportedEngines(t *testing.T) {
@@ -143,4 +146,145 @@ func TestCLIHubErrorSummary(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCLITargetReconnectBackoffAndNoReplay(t *testing.T) {
+	t.Run("missing_token_fast_fails", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("COLLIE_HOME", dir)
+		start := time.Now()
+		var calls int
+		_, targetErr, reqErr := doCLIRequestWithWindow(http.DefaultClient, t.Context(), 2*time.Second, http.MethodGet, func() (string, string, error) {
+			calls++
+			return cliTarget()
+		}, func(base, tok string) (*http.Request, error) {
+			t.Fatal("buildReq must not run without token")
+			return nil, nil
+		})
+		if elapsed := time.Since(start); targetErr == nil || reqErr != nil || calls != 1 || elapsed > 200*time.Millisecond {
+			t.Fatalf("calls=%d elapsed=%v targetErr=%v reqErr=%v", calls, elapsed, targetErr, reqErr)
+		}
+	})
+
+	t.Run("missing_and_empty_addr_retries_until_ready", func(t *testing.T) {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, "ready")
+		}))
+		defer s.Close()
+		dir := t.TempDir()
+		t.Setenv("COLLIE_HOME", dir)
+		if err := os.WriteFile(filepath.Join(dir, "token"), []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var calls atomic.Int32
+		resp, targetErr, reqErr := doCLIRequestWithWindow(s.Client(), t.Context(), 2*time.Second, http.MethodGet, func() (string, string, error) {
+			n := calls.Add(1)
+			if n == 2 {
+				_ = os.WriteFile(filepath.Join(dir, "addr"), []byte("  \n"), 0600)
+			} else if n == 3 {
+				_ = os.WriteFile(filepath.Join(dir, "addr"), []byte(s.URL), 0600)
+			}
+			return cliTarget()
+		}, func(base, tok string) (*http.Request, error) {
+			return http.NewRequest(http.MethodGet, base+"/api/session", nil)
+		})
+		if targetErr != nil || reqErr != nil || resp == nil {
+			t.Fatalf("calls=%d targetErr=%v reqErr=%v resp=%v", calls.Load(), targetErr, reqErr, resp)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 200 || calls.Load() != 3 {
+			t.Fatalf("status=%d calls=%d", resp.StatusCode, calls.Load())
+		}
+	})
+
+	t.Run("stale_closed_port_rereads_addr", func(t *testing.T) {
+		dead, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		deadAddr := "http://" + dead.Addr().String()
+		dead.Close()
+
+		live := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, "live")
+		}))
+		defer live.Close()
+
+		dir := t.TempDir()
+		t.Setenv("COLLIE_HOME", dir)
+		_ = os.WriteFile(filepath.Join(dir, "token"), []byte("fixture"), 0600)
+		_ = os.WriteFile(filepath.Join(dir, "addr"), []byte(deadAddr), 0600)
+
+		var calls atomic.Int32
+		resp, targetErr, reqErr := doCLIRequestWithWindow(live.Client(), t.Context(), 2*time.Second, http.MethodPost, func() (string, string, error) {
+			if calls.Add(1) == 2 {
+				_ = os.WriteFile(filepath.Join(dir, "addr"), []byte(live.URL), 0600)
+			}
+			return cliTarget()
+		}, func(base, tok string) (*http.Request, error) {
+			return http.NewRequest(http.MethodPost, base+"/api/session", strings.NewReader(`{}`))
+		})
+		if targetErr != nil || reqErr != nil || resp == nil {
+			t.Fatalf("calls=%d targetErr=%v reqErr=%v resp=%v", calls.Load(), targetErr, reqErr, resp)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 200 || calls.Load() != 2 {
+			t.Fatalf("status=%d calls=%d", resp.StatusCode, calls.Load())
+		}
+	})
+
+	t.Run("windows_winsock_errors_match", func(t *testing.T) {
+		for _, errno := range []syscall.Errno{10061, 10054, 10053} {
+			if !cliReconnectError(&net.OpError{Op: "dial", Net: "tcp", Err: errno}) {
+				t.Errorf("expected Winsock errno %d to be reconnectable", errno)
+			}
+		}
+	})
+
+	t.Run("post_never_replays_after_got_conn", func(t *testing.T) {
+		var hits atomic.Int32
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				conn.Close()
+			}
+		}))
+		defer s.Close()
+		resp, targetErr, reqErr := doCLIRequestWithWindow(s.Client(), t.Context(), 2*time.Second, http.MethodPost,
+			func() (string, string, error) { return s.URL, "fixture", nil },
+			func(base, tok string) (*http.Request, error) {
+				return http.NewRequest(http.MethodPost, base+"/api/super/reply", strings.NewReader(`{"text":"hi"}`))
+			})
+		if resp != nil || targetErr != nil || reqErr == nil || hits.Load() != 1 {
+			t.Fatalf("POST replayed or succeeded unexpectedly: hits=%d resp=%v targetErr=%v reqErr=%v", hits.Load(), resp, targetErr, reqErr)
+		}
+	})
+
+	t.Run("get_retries_eof_after_got_conn", func(t *testing.T) {
+		var hits atomic.Int32
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if hits.Add(1) == 1 {
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err == nil {
+					conn.Close()
+				}
+				return
+			}
+			fmt.Fprint(w, "ok")
+		}))
+		defer s.Close()
+		resp, targetErr, reqErr := doCLIRequestWithWindow(s.Client(), t.Context(), 2*time.Second, http.MethodGet,
+			func() (string, string, error) { return s.URL, "fixture", nil },
+			func(base, tok string) (*http.Request, error) {
+				return http.NewRequest(http.MethodGet, base+"/api/session", nil)
+			})
+		if targetErr != nil || reqErr != nil || resp == nil {
+			t.Fatalf("hits=%d targetErr=%v reqErr=%v resp=%v", hits.Load(), targetErr, reqErr, resp)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 200 || hits.Load() != 2 {
+			t.Fatalf("status=%d hits=%d", resp.StatusCode, hits.Load())
+		}
+	})
 }

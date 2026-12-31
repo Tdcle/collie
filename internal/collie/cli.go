@@ -2,18 +2,23 @@ package collie
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -50,33 +55,142 @@ var hubDirectTransport = sync.OnceValue(func() *http.Transport {
 	return tr
 })
 
-func cliRequest(method, path string, body any) (*http.Response, error) {
-	base, tok, err := cliTarget()
-	if err != nil {
-		return nil, err
+const cliReconnectWindow = 3500 * time.Millisecond
+
+var errCLIAddrMissing = errors.New("collie server addr missing")
+
+type cliAddrMissingError struct {
+	dir string
+}
+
+func (e cliAddrMissingError) Error() string {
+	return fmt.Sprintf("collie server is not running (no %s/addr)", e.dir)
+}
+
+func (e cliAddrMissingError) Is(target error) bool {
+	return target == errCLIAddrMissing
+}
+
+func cliReconnectError(err error) bool {
+	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
 	}
-	var rd io.Reader
+	// Go's syscall.ECONNREFUSED on Windows is a synthetic APPLICATION_ERROR, not 10061.
+	var errno syscall.Errno
+	if errors.As(err, &errno) && (errno == 10061 || errno == 10054 || errno == 10053) {
+		return true
+	}
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial" && op.Net == "unix" && errors.Is(err, syscall.ENOENT)
+}
+
+func doCLIAttempt(client *http.Client, ctx context.Context, req *http.Request) (resp *http.Response, gotConn, gotResponse bool, err error) {
+	var conn, respByte atomic.Bool
+	trace := &httptrace.ClientTrace{
+		GotConn:              func(httptrace.GotConnInfo) { conn.Store(true) },
+		GotFirstResponseByte: func() { respByte.Store(true) },
+	}
+	resp, err = client.Do(req.WithContext(httptrace.WithClientTrace(ctx, trace)))
+	return resp, conn.Load(), respByte.Load(), err
+}
+
+func sleepCLIReconnect(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// doCLIRequestWithTarget shares the 3.5s hot-restart reconnect window across
+// transient missing/empty addr files (when token exists) and pre-connect dial
+// errors against a stale port, re-reading the target address on each backoff
+// step while strictly refusing to replay non-idempotent writes once a
+// connection has been acquired.
+func doCLIRequestWithTarget(
+	client *http.Client,
+	ctx context.Context,
+	method string,
+	resolveTarget func() (base, token string, err error),
+	buildReq func(base, token string) (*http.Request, error),
+) (resp *http.Response, targetErr error, reqErr error) {
+	return doCLIRequestWithWindow(client, ctx, cliReconnectWindow, method, resolveTarget, buildReq)
+}
+
+func doCLIRequestWithWindow(
+	client *http.Client,
+	ctx context.Context,
+	window time.Duration,
+	method string,
+	resolveTarget func() (base, token string, err error),
+	buildReq func(base, token string) (*http.Request, error),
+) (resp *http.Response, targetErr error, reqErr error) {
+	deadline := time.Now().Add(window)
+	readOnly := method == http.MethodGet || method == http.MethodHead
+	for delay := 100 * time.Millisecond; ; delay = min(2*delay, 800*time.Millisecond) {
+		base, tok, err := resolveTarget()
+		if err != nil {
+			if !errors.Is(err, errCLIAddrMissing) || delay >= time.Until(deadline) {
+				return nil, err, nil
+			}
+			if !sleepCLIReconnect(ctx, delay) {
+				return nil, nil, ctx.Err()
+			}
+			continue
+		}
+		req, err := buildReq(base, tok)
+		if err != nil {
+			return nil, err, nil
+		}
+		resp, gotConn, gotResponse, err := doCLIAttempt(client, ctx, req)
+		if err == nil || resp != nil || gotResponse || (gotConn && !readOnly) ||
+			!cliReconnectError(err) || delay >= time.Until(deadline) {
+			return resp, nil, err
+		}
+		if !sleepCLIReconnect(ctx, delay) {
+			return nil, nil, ctx.Err()
+		}
+	}
+}
+
+func cliRequest(method, path string, body any) (*http.Response, error) {
+	var bodyBytes []byte
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
 			return nil, fmt.Errorf("encode CLI request body: %w", err)
 		}
-		rd = bytes.NewReader(b)
+		bodyBytes = b
 	}
-	req, err := http.NewRequest(method, base+path, rd)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("Content-Type", "application/json")
+	var routerGrant string
 	if cwd, _ := os.Getwd(); strings.HasPrefix(path, "/api/super/") && samePath(cwd, filepath.Join(collieDir(), "router")) {
 		if grant, e := os.ReadFile(filepath.Join(cwd, routerCLIGrantFile)); e == nil && len(grant) == 64 {
-			req.Header.Set("X-Collie-Router-CLI", string(grant))
+			routerGrant = string(grant)
 		}
+	}
+	buildReq := func(base, tok string) (*http.Request, error) {
+		var rd io.Reader
+		if bodyBytes != nil {
+			rd = bytes.NewReader(bodyBytes)
+		}
+		req, err := http.NewRequest(method, base+path, rd)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		if routerGrant != "" {
+			req.Header.Set("X-Collie-Router-CLI", routerGrant)
+		}
+		return req, nil
 	}
 	client := &http.Client{Timeout: 30 * time.Second, Transport: hubDirectTransport()}
 	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
-		if next.URL.Scheme != req.URL.Scheme || !strings.EqualFold(next.URL.Host, req.URL.Host) {
+		if len(via) > 0 && (next.URL.Scheme != via[0].URL.Scheme || !strings.EqualFold(next.URL.Host, via[0].URL.Host)) {
 			return http.ErrUseLastResponse
 		}
 		if len(via) >= 10 {
@@ -84,9 +198,12 @@ func cliRequest(method, path string, body any) (*http.Response, error) {
 		}
 		return nil
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("collie server unreachable: %w", err)
+	resp, targetErr, reqErr := doCLIRequestWithTarget(client, context.Background(), method, cliTarget, buildReq)
+	if targetErr != nil {
+		return nil, targetErr
+	}
+	if reqErr != nil {
+		return nil, fmt.Errorf("collie server unreachable: %w", reqErr)
 	}
 	return resp, nil
 }
@@ -135,13 +252,16 @@ func cliTarget() (base, token string, err error) {
 	}
 	addr, err := os.ReadFile(filepath.Join(dir, "addr"))
 	if err != nil {
-		return "", "", fmt.Errorf("collie server is not running (no %s/addr)", dir)
+		return "", "", cliAddrMissingError{dir: dir}
 	}
 	a := strings.TrimSpace(string(addr))
+	if a == "" {
+		return "", "", cliAddrMissingError{dir: dir}
+	}
 	if !strings.Contains(a, "://") {
 		a = "http://" + a
 	}
-	return a, strings.TrimSpace(string(tok)), nil
+	return strings.TrimRight(a, "/"), strings.TrimSpace(string(tok)), nil
 }
 
 // cliPair prints a one-time code: a QR code for a phone, or the command that
@@ -205,18 +325,74 @@ func isTerminal(f *os.File) bool {
 	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
-func printResult(b []byte) {
+func writeResult(out io.Writer, b []byte) {
 	var m map[string]any
 	if json.Unmarshal(b, &m) == nil {
 		if w, ok := m["warning"].(string); ok {
-			fmt.Println("warning:", w)
+			fmt.Fprintln(out, "warning:", w)
 		}
 		delete(m, "warning")
-		out, _ := json.Marshal(m)
-		fmt.Println(string(out))
+		enc, _ := json.Marshal(m)
+		fmt.Fprintln(out, string(enc))
 		return
 	}
-	os.Stdout.Write(b)
+	out.Write(b)
+}
+
+func printResult(b []byte) {
+	writeResult(os.Stdout, b)
+}
+
+func newCLIFlagSet(name string, helpOut, errOut io.Writer, usageLine string) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	if errOut != nil {
+		fs.SetOutput(errOut)
+	}
+	fs.Usage = func() {
+		w := helpOut
+		if w == nil {
+			w = fs.Output()
+		}
+		fmt.Fprintln(w, usageLine)
+		fs.PrintDefaults()
+	}
+	return fs
+}
+
+func reorderKnownFlagsFirst(args []string, valueFlags, boolFlags map[string]bool) []string {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			raw := strings.TrimLeft(a, "-")
+			name, hasEq := raw, false
+			if eq := strings.IndexByte(raw, '='); eq >= 0 {
+				name, hasEq = raw[:eq], true
+			}
+			switch {
+			case valueFlags[name]:
+				flags = append(flags, a)
+				if !hasEq && i+1 < len(args) {
+					i++
+					flags = append(flags, args[i])
+				}
+			case boolFlags[name]:
+				flags = append(flags, a)
+			case len(pos) == 0:
+				// Preserve unknown flags before the first positional arg so flag.Parse reports them.
+				flags = append(flags, a)
+			default:
+				pos = append(pos, a)
+			}
+		} else {
+			pos = append(pos, a)
+		}
+	}
+	return append(flags, pos...)
 }
 
 type flagList []string
@@ -573,60 +749,134 @@ func cliReceipt(args []string) error {
 	return nil
 }
 
-func cliQueue(args []string) error {
-	const usage = "usage: collie queue list [--target <name>] [--limit <n>] [--before <id>] | collie queue cancel tID"
-	if len(args) == 2 && args[0] == "cancel" {
-		if n := idNum(args[1]); n <= 0 || args[1] != fmt.Sprintf("t%d", n) {
+func runQueueCLI(args []string, call func(method, path string, body any) ([]byte, error), out, errOut io.Writer) error {
+	if out == nil {
+		out = os.Stdout
+	}
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	const usage = "usage: collie queue list|ls [--target <name>] [--limit <n>] [--before <id>] | collie queue cancel tID [tID ...]"
+	switch {
+	case len(args) == 1 && (args[0] == "-h" || args[0] == "--help"):
+		fmt.Fprintln(errOut, usage)
+		return nil
+	case len(args) > 0 && args[0] == "cancel":
+		const cancelUsage = "usage: collie queue cancel tID [tID ...]"
+		fs := newCLIFlagSet("collie queue cancel", out, errOut, cancelUsage)
+		reordered := reorderKnownFlagsFirst(args[1:], nil, map[string]bool{"h": true, "help": true})
+		if err := fs.Parse(reordered); errors.Is(err, flag.ErrHelp) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		var ids []string
+		seen := make(map[string]bool, fs.NArg())
+		for _, raw := range fs.Args() {
+			id := strings.TrimSpace(raw)
+			if n := idNum(id); n <= 0 || id != fmt.Sprintf("t%d", n) {
+				return errors.New(usage)
+			}
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			ids = append(ids, id)
+		}
+		if len(ids) == 0 {
 			return errors.New(usage)
 		}
-		b, err := cliCall("POST", "/api/super/queue/cancel/"+args[1], nil)
-		if err == nil {
-			printResult(b)
+		if len(ids) == 1 {
+			b, err := call("POST", "/api/super/queue/cancel/"+ids[0], nil)
+			if err == nil {
+				writeResult(out, b)
+			}
+			return err
 		}
-		return err
-	}
-	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
-		fmt.Fprintln(os.Stderr, usage)
+		type queueCancelBatchItem struct {
+			ID     string         `json:"id"`
+			OK     bool           `json:"ok"`
+			Result map[string]any `json:"result,omitempty"`
+			Error  string         `json:"error,omitempty"`
+		}
+		results := make([]queueCancelBatchItem, len(ids))
+		var cancelled, failed, errMsgs []string
+		for i, id := range ids {
+			b, callErr := call("POST", "/api/super/queue/cancel/"+id, nil)
+			item := queueCancelBatchItem{ID: id}
+			if callErr != nil {
+				item.Error = callErr.Error()
+				failed = append(failed, id)
+				errMsgs = append(errMsgs, id+": "+callErr.Error())
+			} else {
+				item.OK = true
+				cancelled = append(cancelled, id)
+				var parsed map[string]any
+				if json.Unmarshal(b, &parsed) == nil {
+					item.Result = parsed
+				}
+			}
+			results[i] = item
+		}
+		summary, _ := json.Marshal(map[string]any{
+			"ok":        len(failed) == 0,
+			"cancelled": cancelled,
+			"failed":    failed,
+			"results":   results,
+		})
+		fmt.Fprintln(out, string(summary))
+		if len(failed) > 0 {
+			return fmt.Errorf("failed to cancel %d of %d queued items (%s)", len(failed), len(ids), strings.Join(errMsgs, "; "))
+		}
 		return nil
-	}
-	if len(args) == 0 || args[0] != "list" {
+	case len(args) > 0 && (args[0] == "list" || args[0] == "ls"):
+		fs := newCLIFlagSet("collie queue list", out, errOut, "usage: collie queue list|ls [--target <name>] [--limit <n>] [--before <id>]")
+		target := fs.String("target", "", "filter by worker name or collie (router)")
+		limit := fs.Int("limit", queueDefaultLimit, fmt.Sprintf("page size (1..%d)", queueMaxLimit))
+		before := fs.String("before", "", "show older triggers using next_before from the previous page")
+		reordered := reorderKnownFlagsFirst(
+			args[1:],
+			map[string]bool{"target": true, "limit": true, "before": true},
+			map[string]bool{"h": true, "help": true},
+		)
+		if err := fs.Parse(reordered); errors.Is(err, flag.ErrHelp) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		if fs.NArg() != 0 {
+			return errors.New(usage)
+		}
+		if *limit < 1 || *limit > queueMaxLimit {
+			return fmt.Errorf("limit must be 1..%d", queueMaxLimit)
+		}
+		q := url.Values{"queued": {"1"}, "limit": {fmt.Sprint(*limit)}}
+		if *target != "" {
+			q.Set("target", *target)
+		}
+		if *before != "" {
+			q.Set("before", *before)
+		}
+		b, err := call("GET", "/api/super/triggers?"+q.Encode(), nil)
+		if err != nil {
+			return err
+		}
+		// Older Hubs ignore queued=1 and return the inbox, including message text.
+		var result struct {
+			queuePage
+			Threads json.RawMessage `json:"threads"`
+		}
+		if err := json.Unmarshal(b, &result); err != nil || result.Threads != nil || result.Triggers == nil {
+			return errors.New("expected a queue page (check Hub version)")
+		}
+		return json.NewEncoder(out).Encode(result.queuePage)
+	default:
 		return errors.New(usage)
 	}
-	fs := flag.NewFlagSet("collie queue list", flag.ContinueOnError)
-	target := fs.String("target", "", "filter by worker name or collie (router)")
-	limit := fs.Int("limit", queueDefaultLimit, fmt.Sprintf("page size (1..%d)", queueMaxLimit))
-	before := fs.String("before", "", "show older triggers using next_before from the previous page")
-	if err := fs.Parse(args[1:]); err == flag.ErrHelp {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	if fs.NArg() != 0 {
-		return errors.New(usage)
-	}
-	if *limit < 1 || *limit > queueMaxLimit {
-		return fmt.Errorf("limit must be 1..%d", queueMaxLimit)
-	}
-	q := url.Values{"queued": {"1"}, "limit": {fmt.Sprint(*limit)}}
-	if *target != "" {
-		q.Set("target", *target)
-	}
-	if *before != "" {
-		q.Set("before", *before)
-	}
-	b, err := cliCall("GET", "/api/super/triggers?"+q.Encode(), nil)
-	if err != nil {
-		return err
-	}
-	// Older Hubs ignore queued=1 and return the inbox, including message text.
-	var result struct {
-		queuePage
-		Threads json.RawMessage `json:"threads"`
-	}
-	if err := json.Unmarshal(b, &result); err != nil || result.Threads != nil || result.Triggers == nil {
-		return errors.New("expected a queue page (check Hub version)")
-	}
-	return json.NewEncoder(os.Stdout).Encode(result.queuePage)
+}
+
+func cliQueue(args []string) error {
+	return runQueueCLI(args, cliCall, os.Stdout, os.Stderr)
 }
 
 func cliReport(args []string) error {
@@ -755,9 +1005,12 @@ func cliSubscribe(args []string) error {
 }
 
 func cliStop(args []string) error {
-	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
+	fs := newCLIFlagSet("stop", os.Stdout, os.Stderr, "usage: collie stop [--discard-worktree] <worker>")
 	discardWorktree := fs.Bool("discard-worktree", false, "force-remove worker git worktree even with uncommitted or unmerged changes")
-	if err := fs.Parse(args); err != nil {
+	reordered := reorderKnownFlagsFirst(args, nil, map[string]bool{"discard-worktree": true, "h": true, "help": true})
+	if err := fs.Parse(reordered); errors.Is(err, flag.ErrHelp) {
+		return nil
+	} else if err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
@@ -797,31 +1050,40 @@ func cliAnswer(args []string) error {
 	return err
 }
 
-func cliList(args []string) error {
-	fs := flag.NewFlagSet("list", flag.ContinueOnError)
+const listUsageLine = "usage: collie list [--limit N | -n N] [--history] [--project ID] [--status STATUS] [--details]"
+
+func parseListPath(args []string, helpOut, errOut io.Writer) (path string, needsLimitCap, help bool, err error) {
+	fs := newCLIFlagSet("list", helpOut, errOut, listUsageLine)
 	limit := 0
-	fs.Func("limit", "maximum matching workers per group, newest first", func(raw string) error {
+	setLimit := func(raw string) error {
 		n, err := strconv.Atoi(raw)
 		if err != nil || n <= 0 {
 			return errors.New("expected a positive integer")
 		}
 		limit = n
 		return nil
-	})
+	}
+	fs.Func("limit", "maximum matching workers per group, newest first", setLimit)
+	fs.Func("n", "shorthand for --limit", setLimit)
 	history := fs.Bool("history", false, "show all ended workers, newest first")
 	project := fs.String("project", "", "filter workers and open tasks by project ID")
 	status := fs.String("status", "", "filter by worker status, e.g. --history --status failed")
 	details := fs.Bool("details", false, "include full briefs and IDs, plus sessions, threads and timers on the overview")
-	if err := fs.Parse(args); err != nil {
-		if err == flag.ErrHelp {
-			return nil
+	reordered := reorderKnownFlagsFirst(
+		args,
+		map[string]bool{"limit": true, "n": true, "project": true, "status": true},
+		map[string]bool{"history": true, "details": true, "h": true, "help": true},
+	)
+	if err := fs.Parse(reordered); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return "", false, true, nil
 		}
-		return err
+		return "", false, false, err
 	}
 	if fs.NArg() != 0 {
-		return errors.New("use collie show NAME for one worker")
+		return "", false, false, errors.New("use collie show NAME for one worker")
 	}
-	path := "/api/super/list"
+	path = "/api/super/list"
 	q := url.Values{}
 	if limit > 0 {
 		q.Set("limit", strconv.Itoa(limit))
@@ -839,7 +1101,18 @@ func cliList(args []string) error {
 		q.Set("details", "1")
 	}
 	if len(q) > 0 {
-		raw, e := cliCall("GET", path+"?capabilities=1", nil)
+		path += "?" + q.Encode()
+	}
+	return path, limit > 0, false, nil
+}
+
+func cliList(args []string) error {
+	path, needsLimitCap, help, err := parseListPath(args, os.Stdout, os.Stderr)
+	if help || err != nil {
+		return err
+	}
+	if strings.Contains(path, "?") {
+		raw, e := cliCall("GET", "/api/super/list?capabilities=1", nil)
 		if e != nil {
 			return e
 		}
@@ -847,10 +1120,9 @@ func cliList(args []string) error {
 		if json.Unmarshal(raw, &caps) != nil || !contains(caps, "list:v2") {
 			return errors.New("this Hub supports only plain collie list and collie show NAME")
 		}
-		if limit > 0 && !contains(caps, "list:limit") {
+		if needsLimitCap && !contains(caps, "list:limit") {
 			return errors.New("Hub does not support list --limit")
 		}
-		path += "?" + q.Encode()
 	}
 	b, err := cliCall("GET", path, nil)
 	if err == nil {

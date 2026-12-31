@@ -19,8 +19,13 @@ func runShow(args []string, out io.Writer) error {
 		fs.IntVar(&n, key, -1, "chat messages on each side of eID or tID (1..10)")
 	}
 	full := fs.Bool("full", false, "include full worker task")
-	if err := fs.Parse(args); err != nil {
-		if err == flag.ErrHelp {
+	reordered := reorderKnownFlagsFirst(
+		args,
+		map[string]bool{"context": true, "C": true},
+		map[string]bool{"full": true, "h": true, "help": true},
+	)
+	if err := fs.Parse(reordered); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err

@@ -1,7 +1,9 @@
 package collie
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -172,5 +174,105 @@ func TestCLIQueueList(t *testing.T) {
 		if err := queue(args); err == nil {
 			t.Errorf("accepted %q", args)
 		}
+	}
+}
+
+func TestCLIQueueAliasesMultiCancelAndHelp(t *testing.T) {
+	t.Parallel()
+	var calls []string
+	caller := func(method, path string, body any) ([]byte, error) {
+		calls = append(calls, method+" "+path)
+		switch {
+		case method == "GET" && strings.HasPrefix(path, "/api/super/triggers?"):
+			return []byte(`{"triggers":[{"id":"t3","status":"queued","targets":["collie"]}]}`), nil
+		case method == "POST" && path == "/api/super/queue/cancel/t1":
+			return []byte(`{"cancelled":"t1"}`), nil
+		case method == "POST" && path == "/api/super/queue/cancel/t2":
+			return []byte(`{"cancelled":"t2"}`), nil
+		case method == "POST" && path == "/api/super/queue/cancel/t9":
+			return nil, errors.New("not revocable")
+		default:
+			return nil, fmt.Errorf("unexpected call: %s %s", method, path)
+		}
+	}
+
+	var out, errOut bytes.Buffer
+	// 1. queue ls alias
+	if err := runQueueCLI([]string{"ls", "--target", "collie"}, caller, &out, &errOut); err != nil {
+		t.Fatalf("queue ls failed: %v", err)
+	}
+	if len(calls) != 1 || !strings.Contains(calls[0], "target=collie") || !strings.Contains(out.String(), `"t3"`) {
+		t.Fatalf("calls=%v out=%s", calls, out.String())
+	}
+
+	// 2. Trailing help never triggers HTTP mutations or queries.
+	calls = nil
+	for _, args := range [][]string{{"-h"}, {"--help"}, {"ls", "--help"}, {"list", "--target", "w", "-h"}, {"cancel", "t1", "--help"}, {"cancel", "t1", "t2", "-h"}} {
+		out.Reset()
+		errOut.Reset()
+		if err := runQueueCLI(args, caller, &out, &errOut); err != nil {
+			t.Errorf("help args %v failed: %v", args, err)
+		}
+		if len(calls) != 0 {
+			t.Errorf("help args %v triggered HTTP calls: %v", args, calls)
+		}
+		if !strings.Contains(out.String()+errOut.String(), "usage: collie queue") {
+			t.Errorf("help args %v missing usage output: out=%q err=%q", args, out.String(), errOut.String())
+		}
+	}
+
+	// 3. Invalid ID anywhere in batch fails before any HTTP request.
+	calls = nil
+	if err := runQueueCLI([]string{"cancel", "t1", "bad"}, caller, &out, &errOut); err == nil || len(calls) != 0 {
+		t.Fatalf("invalid batch must fail before calling Hub: err=%v calls=%v", err, calls)
+	}
+
+	// 4. Multi-ID cancel deduplicates preserving order and returns summary.
+	out.Reset()
+	calls = nil
+	if err := runQueueCLI([]string{"cancel", "t1", "t2", "t1"}, caller, &out, &errOut); err != nil {
+		t.Fatalf("multi cancel failed: %v", err)
+	}
+	if !slices.Equal(calls, []string{"POST /api/super/queue/cancel/t1", "POST /api/super/queue/cancel/t2"}) {
+		t.Fatalf("calls=%v", calls)
+	}
+	var sum struct {
+		OK        bool     `json:"ok"`
+		Cancelled []string `json:"cancelled"`
+		Failed    []string `json:"failed"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &sum); err != nil || !sum.OK || !slices.Equal(sum.Cancelled, []string{"t1", "t2"}) || len(sum.Failed) != 0 {
+		t.Fatalf("summary=%+v raw=%s err=%v", sum, out.String(), err)
+	}
+
+	// 5. Partial failure reports both cancelled and failed IDs.
+	out.Reset()
+	calls = nil
+	err := runQueueCLI([]string{"cancel", "t1", "t9"}, caller, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "1 of 2") {
+		t.Fatalf("expected partial failure error, got %v", err)
+	}
+	if err := json.Unmarshal(out.Bytes(), &sum); err != nil || sum.OK || !slices.Equal(sum.Cancelled, []string{"t1"}) || !slices.Equal(sum.Failed, []string{"t9"}) {
+		t.Fatalf("partial summary=%+v raw=%s err=%v", sum, out.String(), err)
+	}
+}
+
+func TestCLIListShortLimitAndShowTrailingHelp(t *testing.T) {
+	var out, errOut bytes.Buffer
+	path, needsCap, help, err := parseListPath([]string{"--history", "-n", "5"}, &out, &errOut)
+	if err != nil || help || !needsCap || path != "/api/super/list?history=1&limit=5" {
+		t.Fatalf("path=%q needsCap=%v help=%v err=%v", path, needsCap, help, err)
+	}
+	if _, _, _, err := parseListPath([]string{"-n", "0"}, &out, &errOut); err == nil {
+		t.Fatal("expected -n 0 to fail")
+	}
+	out.Reset()
+	if _, _, help, err := parseListPath([]string{"foo", "-h"}, &out, &errOut); err != nil || !help || !strings.Contains(out.String(), "-n") {
+		t.Fatalf("trailing help on list failed: help=%v err=%v out=%q", help, err, out.String())
+	}
+	t.Setenv("COLLIE_HOME", t.TempDir())
+	out.Reset()
+	if err := runShow([]string{"wk-1", "--help"}, &out); err != nil {
+		t.Fatalf("show trailing help failed: %v", err)
 	}
 }
