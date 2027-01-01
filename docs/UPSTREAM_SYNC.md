@@ -11,10 +11,23 @@
 | :--- | :--- |
 | **上游仓库** | `upstream` = `https://github.com/lihuanyu0w0/collie.git` |
 | **自研主分支** | `origin/main` = `https://github.com/Tdcle/collie.git` (`main`) |
-| **当前基线 Tag** | `v0.5.3`（标签提交 `beb7bcb9`） |
-| **日报巡检截止提交** | `beb7bcb9`（覆盖 `44f9f3df..beb7bcb9`） |
-| **上次巡检日期** | `2026-12-31`（北京时间，覆盖 `44f9f3df..beb7bcb9` 共 90 笔 DAG 提交：12-29 23:37 缝隙 5 笔 + 12-30 窗口 71 笔 + 12-31 v0.5.3 尾段 14 笔） |
+| **当前基线 Tag** | `v0.5.4`（标签提交 `70f5a4df`） |
+| **日报巡检截止提交** | `091f1b82`（覆盖 `beb7bcb9..091f1b82`） |
+| **上次巡检日期** | `2027-01-01`（北京时间，巡检 2026-12-31 窗口 `475b091f..091f1b82` 共 60 笔 DAG 提交，含已同步 `v0.5.3` 14 笔 + 纯新增 46 笔） |
 | **独立上游 PR 分支（勿动）** | `fix/new-task-agent-selectors`、`fix/web-terminal-wrapped-links` |
+
+### 2027-01-01 精选采纳（上游 `v0.5.4` 及尾段，`beb7bcb9..091f1b82`）
+
+覆盖 2026-12-31 纯新增段 `beb7bcb9..091f1b82` 共 46 笔 DAG 提交（27 非合并；含 `v0.5.4 @ 70f5a4df` 43 笔 + 发布后 3 笔 PR #82/#80/#83）。只读巡检后精准移植 3 项 P1（2 笔自研提交），未合并上游或切换运行版本。
+
+| 自研 Commit | 上游依据 | 取舍与自研适配 |
+| :--- | :--- | :--- |
+| 后端 `de5a95f` | `b371f75a`（精简自研） | 落地 `collie backup` / `collie restore` 在线一致校验备份恢复 CLI：对活跃 WAL 库 `herd.db` 执行 `VACUUM INTO` + `PRAGMA integrity_check`，打 `0600` zip + `manifest.json`（SHA-256）；克制覆盖 `herd.db` 与 `router/{memory,dreams,skills}`，默认排凭据、`--include-secrets` 显式纳入；恢复端防 zip-slip/软链、以 `hub.lock` 拒写运行中 Hub、支持 `--dry-run`/`--verify-only` 与预备备份失败自动回滚。彻底剥离 `peer_migrate`、`hub_binding`/`--adopt`/`--socket`、`hubs.json`、`plugins/`/`agents/`/`providers/`/`custom.css`。 |
+| 后端 + 前端 `19fd200` | `85e829bc`（SSE 局部）、`a52ee0c9`（原生局部） | (1) `/api/events` 与 `/api/super/events` 接入 512 KiB 单帧上限平滑降级 `event: resync`（带 ETag），`/api/state` 补齐 `ETag`/`304`，前端共享 SSE 监听 `resync` 并对 `BroadcastChannel` 扇出超限/抛错降级通知 Follower，按单飞防抖 + 可见性延后复用 `refreshSnapshot` 补读（剥离增量 SSE、自动降级与审批令牌）；(2) 原生 `codex app-server` / `agy acp` 出站附图超 8 张、单图 >4 MiB、累计 >10 MiB、超 RPC 预算、MIME 不匹配、引擎不支持或 Codex `-32602` 回退时追加显式 `[Note: ...]` 提示；主脑单批合批新增 `batchQuoteDeduper` 折叠同作用域重复 `[In reply to ...]` 引文（剥离 `acp_bridge`/`pi_rpc_bridge`/飞书入站/`SourceContext`）。 |
+
+- **P2 暂缓/观察**：`85e829bc` 错误码细分（`overloaded`/529、`stream_cut`/EOF，本仓重试已正确，严禁引入自动降级）；`c4cf5e24` 前端静态跨文件 TDZ 守卫（本仓 `web/bundle.go` 仅 351 行无剥离器）。
+- **本仓已覆盖**：PR #83（`091f1b82`，iPhone Safari `.qp-body` 高度塌陷，本仓 `04-brain-trajectory-quota.css` 已有 `flex: 1 1 auto; min-height: 0;`）。
+- **跳过**：主脑自动配额降级（`85e829bc` 红线）、审批令牌双轨（`43dcc23c`/`85e829bc` 架构分叉）、`herdr`/PTY 屏判修复（`83731d7d`、`042a2e92` PR #80）、Pals `peer_migrate`（`b371f75a`）、Liquid Glass/插件条/Topic 文件抽屉/位图头像（`da67abde`、`a2af43dc`、`56ea1aff`、`772a3e6c`、`fa2c8d8f` PR #82）、12 笔大文件机械拆分及 `v0.5.4` `CHANGELOG.md`（`70f5a4df`）。
 
 ### 2026-12-31 精选采纳（上游 `v0.5.3`，`44f9f3df..beb7bcb9`）
 
