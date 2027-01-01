@@ -1683,28 +1683,7 @@ func (sp *Super) deliverBound(ctx context.Context, target, pane string, list []*
 		if sp.s != nil {
 			meter.Quotas = sp.s.cachedOnlineQuotasSummary()
 		}
-		b.WriteString(formatRouterEventHeader(len(list), meter))
-		b.WriteString("\n")
-		for _, t := range list {
-			fmt.Fprintf(&b, "\n[%s · %s · %s", t.At.Format("15:04"), t.Thread, t.Source)
-			if t.From != "" {
-				fmt.Fprintf(&b, " · from %s", t.From)
-			}
-			if t.Action == "candidate" {
-				b.WriteString(" · candidate (act only if a rule or memory says so; otherwise stay silent)")
-			}
-			b.WriteString("]\n")
-			text := strings.TrimSpace(t.Text)
-			if t.Source != "chat" && t.Source != "system" && len([]rune(text)) > 8000 {
-				spillTarget := t.Thread
-				if t.From != "" && t.From != "you" && t.From != routerName {
-					spillTarget = t.From
-				}
-				text = string([]rune(text)[:8000]) + fmt.Sprintf(" … [truncated; run `collie show %s`]", spillTarget)
-			}
-			b.WriteString(indent(text, "  "))
-			b.WriteString("\n")
-		}
+		b.WriteString(formatRouterEventBatch(list, meter))
 		if machine != "" {
 			_, _ = sp.pushRouterToNode(ctx, machine)
 		}
@@ -2020,6 +1999,41 @@ func formatRouterEventHeader(count int, meter routerMeter) string {
 		head += "\n[quotas] " + meter.Quotas
 	}
 	return head
+}
+
+func formatRouterEventBatch(list []*Trigger, meter routerMeter) string {
+	var b strings.Builder
+	b.WriteString(formatRouterEventHeader(len(list), meter))
+	b.WriteString("\n")
+	var dedup *batchQuoteDeduper
+	if len(list) > 1 {
+		dedup = newBatchQuoteDeduper()
+	}
+	for i, t := range list {
+		fmt.Fprintf(&b, "\n[%s · %s · %s", t.At.Format("15:04"), t.Thread, t.Source)
+		if t.From != "" {
+			fmt.Fprintf(&b, " · from %s", t.From)
+		}
+		if t.Action == "candidate" {
+			b.WriteString(" · candidate (act only if a rule or memory says so; otherwise stay silent)")
+		}
+		b.WriteString("]\n")
+		text := strings.TrimSpace(t.Text)
+		if dedup != nil && text != "" {
+			allowRecord := t.Source == "chat" || t.Source == "system" || len([]rune(text)) <= 8000
+			text = dedup.foldLeadingReplyQuote(t, i+1, text, allowRecord)
+		}
+		if t.Source != "chat" && t.Source != "system" && len([]rune(text)) > 8000 {
+			spillTarget := t.Thread
+			if t.From != "" && t.From != "you" && t.From != routerName {
+				spillTarget = t.From
+			}
+			text = string([]rune(text)[:8000]) + fmt.Sprintf(" … [truncated; run `collie show %s`]", spillTarget)
+		}
+		b.WriteString(indent(text, "  "))
+		b.WriteString("\n")
+	}
+	return b.String()
 }
 
 func remove(list []string, v string) []string {

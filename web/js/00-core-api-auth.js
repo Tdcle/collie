@@ -473,6 +473,11 @@
   const API_ETAG_MAX = 32;
   function clearClientSessionCaches() {
     apiEtagCache.clear();
+    if (typeof liveSnapshotEtags !== "undefined") {
+      liveSnapshotEtags.super = "";
+      liveSnapshotEtags.state = "";
+    }
+    if (typeof clearResyncState === "function") clearResyncState({ resetApplied: true });
     if (typeof clearThreadSessionCache === "function") clearThreadSessionCache();
     if (typeof clearFilePreviewCache === "function") clearFilePreviewCache();
     if (typeof panelCache !== "undefined" && panelCache?.clear) panelCache.clear();
@@ -564,7 +569,7 @@
         }
         es.readyState = EventSource.OPEN;
         const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
-        let buf = "", type = "", data = [];
+        let buf = "", type = "", lastId = "", data = [];
         while (!signal.aborted) {
           const part = await reader.read();
           if (part.done) break;
@@ -574,10 +579,12 @@
             const line = buf.slice(0, i).replace(/\r$/, "");
             buf = buf.slice(i + 1);
             if (!line) {
-              if (data.length) es.dispatchEvent(new MessageEvent(type || "message", { data: data.join("\n") }));
+              if (data.length) es.dispatchEvent(new MessageEvent(type || "message", { data: data.join("\n"), lastEventId: lastId }));
               type = "";
+              lastId = "";
               data = [];
             } else if (line.startsWith("event:")) type = line.slice(6).trimStart();
+            else if (line.startsWith("id:")) lastId = line.slice(3).replace(/^ /, "");
             else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
           }
         }
@@ -1011,6 +1018,8 @@
   function disconnectHub(r) {
     clearTimeout(r.gone);
     clearTimeout(r.retry);
+    if (r.resyncTimer) { clearTimeout(r.resyncTimer); r.resyncTimer = 0; }
+    r.resyncInFlight = false;
     const es = r.es;
     r.es = null;
     es?.close();
@@ -1024,6 +1033,7 @@
     disconnectHub(r);
     const es = r.es = openES("/api/events", h);
     const current = () => remote.get(h.key) === r && r.es === es;
+    const normRemoteEtag = (v) => String(v || "").trim().replace(/^W\//i, "").trim();
     // Carry the original deadline through retries so a sustained outage still goes grey.
     const markOffline = () => {
       if (!current()) return;
@@ -1037,8 +1047,53 @@
       clearTimeout(r.gone);
       r.offlineAt = 0;
       r.online = true; r.raw = JSON.parse(e.data);
+      const tag = normRemoteEtag(e?.lastEventId);
+      if (tag) r.etag = tag;
       r.state = tagState(r.raw, h, true);
       remoteChanged();
+    });
+    es.addEventListener("resync", (e) => {
+      if (!current()) return;
+      clearTimeout(r.gone);
+      r.offlineAt = 0;
+      let info = null;
+      try { info = JSON.parse(e.data || "{}"); } catch {}
+      if (info?.event && info.event !== "state") return;
+      const wantEtag = normRemoteEtag(info?.etag || e?.lastEventId);
+      if (r.online && wantEtag && r.etag === wantEtag) return;
+      if (document.hidden || isLoginVisible()) return;
+      const runRemoteResync = async () => {
+        if (!current() || r.resyncInFlight || document.hidden || isLoginVisible()) return;
+        r.resyncInFlight = true;
+        r.resyncLastAt = Date.now();
+        try {
+          let respTag = "";
+          const next = await api("/api/state", {
+            hub: h,
+            onResponse: (res) => {
+              respTag = normRemoteEtag(res?.headers?.get?.("ETag") || res?.headers?.get?.("etag"));
+            },
+          });
+          if (!current() || !next) return;
+          r.raw = next;
+          r.online = true;
+          if (respTag || wantEtag) r.etag = respTag || wantEtag;
+          r.state = tagState(r.raw, h, true);
+          remoteChanged();
+        } catch {
+          // Keep SSE connection alive; do not trigger reconnect storm.
+        } finally {
+          r.resyncInFlight = false;
+        }
+      };
+      const wait = Math.max(0, 1000 - (Date.now() - (r.resyncLastAt || 0)));
+      if (wait > 0) {
+        if (!r.resyncTimer) {
+          r.resyncTimer = setTimeout(() => { r.resyncTimer = 0; void runRemoteResync(); }, wait);
+        }
+        return;
+      }
+      void runRemoteResync();
     });
     es.onerror = () => {
       if (!current()) return;
@@ -1088,8 +1143,10 @@
   // sends full snapshots. Sequence gaps use the existing REST frame guards.
   let _sharedSseInstSeq = 0;
 
-  function createSharedEventSource(url, onNeedResync) {
-    const eventTypes = ["ping", "super", "state"];
+  function createSharedEventSource(url, onNeedResync, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const maxBroadcastBytes = (typeof o.maxBroadcastBytes === "number" && o.maxBroadcastBytes > 0) ? o.maxBroadcastBytes : (512 * 1024);
+    const eventTypes = ["ping", "super", "state", "resync"];
     const channelName = "collie:sse:index:v1";
     const leaseKey = channelName + ":lease";
     const ES = typeof EventSource === "function" ? EventSource : null;
@@ -1133,6 +1190,39 @@
     const safePost = (msg) => {
       if (closed || !bc) return;
       try { bc.postMessage(msg); } catch {}
+    };
+    const utf8ByteLen = (str, limit) => {
+      if (str.length > limit) return str.length;
+      if (str.length * 3 <= limit || typeof TextEncoder !== "function") return str.length;
+      return new TextEncoder().encode(str).length;
+    };
+    const postEvOrResync = (evType, data, lid) => {
+      if (closed || !bc) return;
+      const nextSeq = ++seq;
+      const cleanLid = lid || "";
+      if (evType === "ping" || evType === "resync") {
+        safePost({ t: "ev", id: tabId, ep: epoch, ev: evType, data, lid: cleanLid, seq: nextSeq });
+        return;
+      }
+      const makeResyncMsg = (reason, byteLen) => ({
+        t: "ev",
+        id: tabId,
+        ep: epoch,
+        ev: "resync",
+        data: JSON.stringify({ event: evType, reason, bytes: byteLen, limit: maxBroadcastBytes, etag: cleanLid }),
+        lid: cleanLid,
+        seq: nextSeq,
+      });
+      const byteLen = utf8ByteLen(data, maxBroadcastBytes);
+      if (byteLen > maxBroadcastBytes) {
+        safePost(makeResyncMsg("frame_too_large", byteLen));
+        return;
+      }
+      try {
+        bc.postMessage({ t: "ev", id: tabId, ep: epoch, ev: evType, data, lid: cleanLid, seq: nextSeq });
+      } catch {
+        safePost(makeResyncMsg("broadcast_error", byteLen));
+      }
     };
     const readLease = () => {
       try {
@@ -1228,8 +1318,12 @@
         cur.addEventListener(evType, (e) => {
           if (closed || !leader || es !== cur) return;
           const data = typeof e?.data === "string" ? e.data : "";
-          emitLocal(evType, { type: evType, data });
-          safePost({ t: "ev", id: tabId, ep: epoch, ev: evType, data, seq: ++seq });
+          const lid = typeof e?.lastEventId === "string" ? e.lastEventId : "";
+          emitLocal(evType, { type: evType, data, lastEventId: lid });
+          if (evType === "resync" && !(listeners.get("resync")?.size)) {
+            try { onNeedResync?.(); } catch {}
+          }
+          postEvOrResync(evType, data, lid);
         });
       }
       cur.onopen = () => {
@@ -1407,7 +1501,13 @@
         case "ev": {
           if (!adoptLeader(msg, now, true) || leader) return;
           const evType = String(msg.ev || ""), data = typeof msg.data === "string" ? msg.data : "";
-          if (eventTypes.includes(evType)) emitLocal(evType, { type: evType, data });
+          const lid = typeof msg.lid === "string" ? msg.lid : "";
+          if (eventTypes.includes(evType)) {
+            emitLocal(evType, { type: evType, data, lastEventId: lid });
+            if (evType === "resync" && !(listeners.get("resync")?.size)) {
+              try { onNeedResync?.(); } catch {}
+            }
+          }
           return;
         }
         case "err": {
@@ -1656,16 +1756,44 @@
   // A connection owns its requests. A newer REST read or SSE frame invalidates
   // only its own domain, even when another snapshot is still on the wire.
   const frames = { super: 0, state: 0, ext: 0, hist: 0 };
+  const normEtag = (v) => String(v || "").trim().replace(/^W\//i, "").trim();
+  const liveSnapshotEtags = { super: "", state: "" };
+  const RESYNC_MIN_GAP_MS = 1000;
+  const RESYNC_MAX_BACKOFF_MS = 15000;
+  const RESYNC_SAME_ETAG_COOLDOWN_MS = 5000;
+  const makeResyncDomain = () => ({ inFlight: false, timer: 0, lastAt: 0, failStreak: 0, lastAppliedEtag: "", pending: null, deferredHidden: false, deferredEtag: "" });
+  const resyncState = { super: makeResyncDomain(), state: makeResyncDomain() };
+  function clearResyncState({ resetApplied = false } = {}) {
+    for (const domain of ["super", "state"]) {
+      const st = resyncState[domain];
+      if (st.timer) { clearTimeout(st.timer); st.timer = 0; }
+      st.pending = null;
+      st.deferredHidden = false;
+      st.deferredEtag = "";
+      st.failStreak = 0;
+      if (resetApplied) {
+        st.lastAppliedEtag = "";
+        st.lastAt = 0;
+      }
+    }
+  }
   let generation = new AbortController();
   function resetSnapshots() {
     generation.abort();
     generation = new AbortController();
+    clearResyncState();
     cancelLists();
   }
   async function readSnapshot(domain) {
     const frame = ++frames[domain];
     const { signal } = generation;
-    const data = await api(domain === "super" ? "/api/super?workers=index" : "/api/state", { signal });
+    const data = await api(domain === "super" ? "/api/super?workers=index" : "/api/state", {
+      signal,
+      onResponse: (res) => {
+        const tag = normEtag(res?.headers?.get?.("ETag") || res?.headers?.get?.("etag") || "");
+        if (tag && !signal.aborted && frame === frames[domain]) liveSnapshotEtags[domain] = tag;
+      },
+    });
     if (signal.aborted || frame !== frames[domain]) return false;
     if (domain === "super") {
       sup = normSup(data);
@@ -1675,13 +1803,118 @@
     }
     return true;
   }
-  async function refreshSnapshot(domain) {
-    if (!await readSnapshot(domain).catch(() => false) || isLoginVisible()) return;
+  async function refreshSnapshot(domain, opts) {
+    let ok = false;
+    try {
+      ok = await readSnapshot(domain);
+    } catch (err) {
+      if (opts?.rethrow) throw err;
+      return false;
+    }
+    if (!ok || isLoginVisible()) return false;
     if (domain === "state") {
       notifyTransitions(state);
       headDirty = true;
     }
     scheduleSuperRender();
+    return true;
+  }
+  function isResyncAlreadySynced(domain, wantEtag) {
+    if (!wantEtag) return false;
+    if (liveSnapshotEtags[domain] === wantEtag) return true;
+    const st = resyncState[domain];
+    return st.lastAppliedEtag === wantEtag && st.lastAt > 0 && (Date.now() - st.lastAt) < RESYNC_SAME_ETAG_COOLDOWN_MS;
+  }
+  async function runDomainResync(domain, wantEtag) {
+    const st = resyncState[domain];
+    if (!st || !liveEv || liveEv.isSuspended || isLoginVisible()) return;
+    if (document.hidden) {
+      st.deferredHidden = true;
+      st.deferredEtag = wantEtag;
+      if (st.timer) { clearTimeout(st.timer); st.timer = 0; }
+      return;
+    }
+    if (isResyncAlreadySynced(domain, wantEtag)) return;
+    if (st.inFlight) {
+      st.pending = { etag: wantEtag };
+      return;
+    }
+    st.inFlight = true;
+    st.lastAt = Date.now();
+    let ok = false;
+    try {
+      await refreshSnapshot(domain, { rethrow: true });
+      ok = true;
+    } catch {
+      st.failStreak = Math.min(st.failStreak + 1, 4);
+    } finally {
+      st.inFlight = false;
+      if (ok) {
+        st.failStreak = 0;
+        if (wantEtag) st.lastAppliedEtag = wantEtag;
+      }
+      if (st.pending && liveEv && !liveEv.isSuspended && !isLoginVisible()) {
+        const next = st.pending;
+        st.pending = null;
+        if (document.hidden) {
+          st.deferredHidden = true;
+          st.deferredEtag = next.etag;
+        } else if (!isResyncAlreadySynced(domain, next.etag)) {
+          scheduleDomainResync(domain, next.etag);
+        }
+      }
+    }
+  }
+  function scheduleDomainResync(domain, rawEtag) {
+    const st = resyncState[domain];
+    if (!st || !liveEv || liveEv.isSuspended || isLoginVisible()) return;
+    const want = normEtag(rawEtag);
+    if (document.hidden) {
+      st.deferredHidden = true;
+      st.deferredEtag = want;
+      if (st.timer) { clearTimeout(st.timer); st.timer = 0; }
+      return;
+    }
+    if (isResyncAlreadySynced(domain, want)) return;
+    if (st.inFlight) {
+      st.pending = { etag: want };
+      return;
+    }
+    const minGap = st.failStreak > 0 ? Math.min(RESYNC_MAX_BACKOFF_MS, 1500 * Math.pow(2, st.failStreak - 1)) : RESYNC_MIN_GAP_MS;
+    const elapsed = st.lastAt > 0 ? (Date.now() - st.lastAt) : minGap;
+    if (elapsed < minGap) {
+      st.pending = { etag: want };
+      if (!st.timer) {
+        st.timer = setTimeout(() => {
+          st.timer = 0;
+          const next = st.pending;
+          st.pending = null;
+          if (next) void runDomainResync(domain, next.etag);
+        }, minGap - elapsed);
+      }
+      return;
+    }
+    if (st.timer) { clearTimeout(st.timer); st.timer = 0; }
+    void runDomainResync(domain, want);
+  }
+  function scheduleSnapshotResync(target, etag) {
+    if (target === "super" || target === "state") {
+      scheduleDomainResync(target, etag);
+      return;
+    }
+    scheduleDomainResync("super", "");
+    scheduleDomainResync("state", "");
+  }
+  function flushDeferredResyncs() {
+    if (document.hidden || !liveBooted || isLoginVisible()) return;
+    for (const domain of ["super", "state"]) {
+      const st = resyncState[domain];
+      if (!st.deferredHidden) continue;
+      const etag = st.deferredEtag;
+      st.deferredHidden = false;
+      st.deferredEtag = "";
+      scheduleDomainResync(domain, etag);
+    }
   }
   const SSE_FALLBACK_DELAY_MS = 300;
   const snapshotWaiters = { super: new Set(), state: new Set() };
@@ -1770,6 +2003,7 @@
 
   function connect() {
     resetSnapshots();
+    clearResyncState({ resetApplied: true });
     if (liveEvRetryTimer) { clearTimeout(liveEvRetryTimer); liveEvRetryTimer = 0; }
     if (liveEv) {
       const prev = liveEv;
@@ -1787,10 +2021,22 @@
       return true;
     };
     ev.addEventListener("ping", () => { touchSSE(); });
+    ev.addEventListener("resync", (e) => {
+      if (!touchSSE()) return;
+      let info = null;
+      try { info = JSON.parse(e.data || "{}"); } catch {}
+      const target = typeof info?.event === "string" ? info.event : "";
+      const etag = String(info?.etag || e.lastEventId || "");
+      scheduleSnapshotResync(target, etag);
+    });
     ev.addEventListener("super", (e) => {
       if (!touchSSE()) return;
       frames.super++;
       sseFrameGen.super = generation;
+      const tag = normEtag(e?.lastEventId);
+      if (tag) liveSnapshotEtags.super = tag;
+      resyncState.super.deferredHidden = false;
+      resyncState.super.deferredEtag = "";
       sup = normSup(JSON.parse(e.data));
       scheduleSuperRender();
       settleSnapshotWaiters("super", true);
@@ -1799,6 +2045,10 @@
       if (!touchSSE()) return;
       frames.state++;
       sseFrameGen.state = generation;
+      const tag = normEtag(e?.lastEventId);
+      if (tag) liveSnapshotEtags.state = tag;
+      resyncState.state.deferredHidden = false;
+      resyncState.state.deferredEtag = "";
       localState = JSON.parse(e.data);
       const next = mergedState();
       notifyTransitions(next);
@@ -1860,6 +2110,7 @@
     if (evStale) {
       if (recoverSSE("visible")) return;
     }
+    flushDeferredResyncs();
     loadExternal();
     loadHistory();
   });
@@ -1879,7 +2130,9 @@
     const evNotOpen = !liveEv || liveEv.readyState !== esOpenState();
     if (evNotOpen || quietMs >= SSE_FOCUS_STALE_MS) {
       recoverSSE("pageshow");
+      return;
     }
+    flushDeferredResyncs();
   });
   addEventListener("online", () => {
     if (document.hidden || isLoginVisible()) return;

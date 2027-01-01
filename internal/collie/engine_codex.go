@@ -275,7 +275,7 @@ func (d *CodexAppServerDriver) Send(ctx context.Context, s SendSpec) (TurnRef, e
 			ID string `json:"id"`
 		} `json:"turn"`
 	}
-	input := s.appendImages([]map[string]any{{"type": "text", "text": s.Text, "text_elements": []any{}}}, false)
+	input, skipped := s.appendImagesWithSkipped([]map[string]any{{"type": "text", "text": s.Text, "text_elements": []any{}}}, false)
 	params := map[string]any{"threadId": s.ThreadID, "input": input}
 	err := d.callWithWatchdog(ctx, d.rpc, "turn/start", params, &result)
 	// Older servers may reject localImage. Only retry an explicit pre-start rejection.
@@ -285,7 +285,27 @@ func (d *CodexAppServerDriver) Send(ctx context.Context, s SendSpec) (TurnRef, e
 		retry := d.turn == t && !t.started && !d.closing && !t.interruptWanted
 		d.mu.Unlock()
 		if retry {
-			params["input"] = input[:1]
+			reasonByPath := make(map[string]string, len(input)-1+len(skipped))
+			for _, item := range skipped {
+				reasonByPath[item.Path] = item.Reason
+			}
+			for _, blk := range input[1:] {
+				if p, ok := blk["path"].(string); ok && p != "" {
+					reasonByPath[p] = promptImageSkipCodexRejected
+				}
+			}
+			allSkipped := make([]skippedPromptImage, 0, len(reasonByPath))
+			seen := make(map[string]bool, len(reasonByPath))
+			for _, p := range s.ImagePaths {
+				if seen[p] {
+					continue
+				}
+				if reason, ok := reasonByPath[p]; ok {
+					seen[p] = true
+					allSkipped = append(allSkipped, skippedPromptImage{Path: p, Reason: reason})
+				}
+			}
+			params["input"] = appendSkippedNoticeToTextBlock(s.Text, input[:1], s.ThreadID, allSkipped)
 			err = d.callWithWatchdog(ctx, d.rpc, "turn/start", params, &result)
 		}
 	}

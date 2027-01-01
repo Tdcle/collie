@@ -11,7 +11,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"net"
@@ -72,10 +71,11 @@ type Server struct {
 	excludedSessions map[string]bool             // "kind:session" keys excluded from guessing
 	observedNames    map[string]string           // pane → last observed agent name
 
-	sseMu     sync.Mutex
-	activeSSE atomic.Int64
-	sseHub    *stateBroadcaster
-	sseTick   time.Duration // optional test override for stateBroadcaster interval
+	sseMu            sync.Mutex
+	activeSSE        atomic.Int64
+	sseHub           *stateBroadcaster
+	sseTick          time.Duration // optional test override for stateBroadcaster interval
+	sseMaxFrameBytes int           // optional test override for single SSE frame limit
 
 	evalCacheMu sync.Mutex
 	evalStorage evalStorageCache
@@ -392,23 +392,43 @@ func (s *Server) state(_ context.Context) PaneState {
 }
 
 func (s *Server) getState(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, s.state(r.Context()))
+	raw, err := json.Marshal(s.state(r.Context()))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	etag := statePayloadETag(raw)
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, no-cache")
+	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(raw)
+	}
+}
+
+type ssePendingFrame struct {
+	data []byte
+	etag string
 }
 
 type sseClient struct {
 	indexWorkers bool
 	mu           sync.Mutex
-	pendingSuper []byte
-	pendingState []byte
+	pendingSuper ssePendingFrame
+	pendingState ssePendingFrame
 	notify       chan struct{}
 }
 
-func (c *sseClient) push(event string, data []byte) {
+func (c *sseClient) push(event string, data []byte, etag string) {
 	c.mu.Lock()
 	if event == "super" {
-		c.pendingSuper = data
+		c.pendingSuper = ssePendingFrame{data: data, etag: etag}
 	} else {
-		c.pendingState = data
+		c.pendingState = ssePendingFrame{data: data, etag: etag}
 	}
 	c.mu.Unlock()
 	select {
@@ -417,10 +437,10 @@ func (c *sseClient) push(event string, data []byte) {
 	}
 }
 
-func (c *sseClient) take() (sup, st []byte) {
+func (c *sseClient) take() (sup, st ssePendingFrame) {
 	c.mu.Lock()
 	sup, st = c.pendingSuper, c.pendingState
-	c.pendingSuper, c.pendingState = nil, nil
+	c.pendingSuper, c.pendingState = ssePendingFrame{}, ssePendingFrame{}
 	c.mu.Unlock()
 	return sup, st
 }
@@ -436,10 +456,38 @@ type stateBroadcaster struct {
 	clients                     map[*sseClient]bool
 	running                     bool
 	cancel                      context.CancelFunc
+	maxFrameBytes               int // 0 => defaultSSEMaxFrameBytes (512 KiB)
 	lastIndex                   []byte
+	lastIndexETag               string
 	lastSuper                   []byte
+	lastSuperETag               string
 	lastState                   []byte
+	lastStateETag               string
 	fullSnapshot, indexSnapshot superSnapshotCache
+
+	sseResyncs atomic.Uint64
+}
+
+func (b *stateBroadcaster) effectiveMaxFrameBytes() int {
+	if b == nil {
+		return defaultSSEMaxFrameBytes
+	}
+	b.mu.Lock()
+	n := b.maxFrameBytes
+	b.mu.Unlock()
+	if n > 0 {
+		return n
+	}
+	return defaultSSEMaxFrameBytes
+}
+
+func (b *stateBroadcaster) setMaxFrameBytes(n int) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.maxFrameBytes = n
+	b.mu.Unlock()
 }
 
 type superSnapshotCache struct {
@@ -459,7 +507,7 @@ func (b *stateBroadcaster) snapshotLocked(index bool) *superSnapshotCache {
 // The revision is captured before sampling. Never stamp an in-flight
 // response with a newer revision or let it replace a newer sample.
 func (b *stateBroadcaster) cacheSnapshot(index bool, data []byte, rev uint64, at time.Time) superSnapshotCache {
-	snap := superSnapshotCache{data: data, etag: fmt.Sprintf(`"%t-%x"`, index, sha256.Sum256(data)), rev: rev, at: at}
+	snap := superSnapshotCache{data: data, etag: superPayloadETag(index, data), rev: rev, at: at}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	dst := b.snapshotLocked(index)
@@ -498,9 +546,10 @@ func (s *Server) stateHub() *stateBroadcaster {
 			tick = 1 * time.Second
 		}
 		s.sseHub = &stateBroadcaster{
-			s:       s,
-			tick:    tick,
-			clients: map[*sseClient]bool{},
+			s:             s,
+			tick:          tick,
+			maxFrameBytes: s.sseMaxFrameBytes,
+			clients:       map[*sseClient]bool{},
 		}
 	}
 	return s.sseHub
@@ -512,15 +561,15 @@ func (b *stateBroadcaster) subscribeWorkers(index bool) (*sseClient, func()) {
 	c := &sseClient{indexWorkers: index, notify: make(chan struct{}, 1)}
 	b.mu.Lock()
 	b.clients[c] = true
-	cache := b.lastSuper
+	cache, cacheETag := b.lastSuper, b.lastSuperETag
 	if index {
-		cache = b.lastIndex
+		cache, cacheETag = b.lastIndex, b.lastIndexETag
 	}
 	if len(cache) > 0 {
-		c.push("super", cache)
+		c.push("super", cache, cacheETag)
 	}
 	if len(b.lastState) > 0 {
-		c.push("state", b.lastState)
+		c.push("state", b.lastState, b.lastStateETag)
 	}
 	if !b.running {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -541,8 +590,11 @@ func (b *stateBroadcaster) unsubscribe(c *sseClient) {
 		b.running = false
 		b.cancel = nil
 		b.lastSuper = nil
+		b.lastSuperETag = ""
 		b.lastIndex = nil
+		b.lastIndexETag = ""
 		b.lastState = nil
+		b.lastStateETag = ""
 	}
 	b.mu.Unlock()
 	if cancel != nil {
@@ -594,37 +646,41 @@ func (b *stateBroadcaster) sample(ctx context.Context) {
 		}
 		if !full {
 			b.lastSuper = nil
+			b.lastSuperETag = ""
 		}
 		if !index {
 			b.lastIndex = nil
+			b.lastIndexETag = ""
 		}
 		b.mu.Unlock()
 		if full {
 			if raw, err := json.Marshal(view); err == nil {
+				etag := superPayloadETag(false, raw)
 				if sampleCtx.Err() == nil {
-					b.cacheSnapshot(false, raw, rev, at)
+					etag = b.cacheSnapshot(false, raw, rev, at).etag
 				}
-				b.broadcast(ctx, "super", raw)
+				b.broadcast(ctx, "super", raw, etag)
 			}
 		}
 		if index {
 			view.indexWorkers(b.s.pendingReviewTasks(sampleCtx))
 			if raw, err := json.Marshal(view); err == nil {
+				etag := superPayloadETag(true, raw)
 				if sampleCtx.Err() == nil {
-					b.cacheSnapshot(true, raw, rev, at)
+					etag = b.cacheSnapshot(true, raw, rev, at).etag
 				}
-				b.broadcast(ctx, "super-index", raw)
+				b.broadcast(ctx, "super-index", raw, etag)
 			}
 		}
 	}
 	if b.s.fleet != nil {
 		if raw, err := json.Marshal(b.s.state(sampleCtx)); err == nil {
-			b.broadcast(ctx, "state", raw)
+			b.broadcast(ctx, "state", raw, statePayloadETag(raw))
 		}
 	}
 }
 
-func (b *stateBroadcaster) broadcast(ctx context.Context, event string, data []byte) {
+func (b *stateBroadcaster) broadcast(ctx context.Context, event string, data []byte, etag string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if ctx.Err() != nil || !b.running {
@@ -635,24 +691,27 @@ func (b *stateBroadcaster) broadcast(ctx context.Context, event string, data []b
 			return
 		}
 		b.lastIndex = data
+		b.lastIndexETag = etag
 	} else if event == "super" {
 		if bytes.Equal(b.lastSuper, data) {
 			return
 		}
 		b.lastSuper = data
+		b.lastSuperETag = etag
 	} else {
 		if bytes.Equal(b.lastState, data) {
 			return
 		}
 		b.lastState = data
+		b.lastStateETag = etag
 	}
 	for c := range b.clients {
 		if event == "super-index" {
 			if c.indexWorkers {
-				c.push("super", data)
+				c.push("super", data, etag)
 			}
 		} else if event != "super" || !c.indexWorkers {
-			c.push(event, data)
+			c.push(event, data, etag)
 		}
 	}
 }
@@ -668,20 +727,29 @@ func (s *Server) streamState(w http.ResponseWriter, r *http.Request) {
 	defer sse.Close()
 	s.activeSSE.Add(1)
 	defer s.activeSSE.Add(-1)
-	client, unsub := s.stateHub().subscribeWorkers(r.URL.Query().Get("workers") == "index")
+	hub := s.stateHub()
+	client, unsub := hub.subscribeWorkers(r.URL.Query().Get("workers") == "index")
 	defer unsub()
 
 	beat := time.NewTicker(15 * time.Second)
 	defer beat.Stop()
 	for {
 		sup, st := client.take()
-		if len(sup) > 0 {
-			if sse.send("super", sup) != nil {
+		if len(sup.data) > 0 {
+			evName, evData, downgraded := selectSSEFrameOrResync("super", sup.etag, sup.data, hub.effectiveMaxFrameBytes())
+			if downgraded {
+				hub.sseResyncs.Add(1)
+			}
+			if sse.sendWithID(sup.etag, evName, evData) != nil {
 				return
 			}
 		}
-		if len(st) > 0 {
-			if sse.send("state", st) != nil {
+		if len(st.data) > 0 {
+			evName, evData, downgraded := selectSSEFrameOrResync("state", st.etag, st.data, hub.effectiveMaxFrameBytes())
+			if downgraded {
+				hub.sseResyncs.Add(1)
+			}
+			if sse.sendWithID(st.etag, evName, evData) != nil {
 				return
 			}
 		}

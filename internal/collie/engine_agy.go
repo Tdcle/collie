@@ -352,6 +352,8 @@ func (d *AgyAcpDriver) Send(ctx context.Context, s SendSpec) (TurnRef, error) {
 	prompt := []map[string]any{{"type": "text", "text": s.Text}}
 	if images {
 		prompt = s.appendImages(prompt, true)
+	} else if skipped := s.skippedUnsupportedImages(); len(skipped) > 0 {
+		prompt = appendSkippedNoticeToTextBlock(s.Text, prompt, s.ThreadID, skipped)
 	}
 	params := map[string]any{"sessionId": s.ThreadID, "prompt": prompt}
 	return d.sendPrompt(ctx, s, "session/prompt", params, func() { d.text.Reset(); d.itemID = "" }, d.finishPrompt)

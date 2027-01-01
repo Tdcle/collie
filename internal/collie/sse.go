@@ -2,12 +2,60 @@ package collie
 
 import (
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"sync"
 )
+
+// defaultSSEMaxFrameBytes bounds a single SSE frame emitted on /api/events or
+// /api/super/events so an oversized snapshot downgrades gracefully to a compact
+// `event: resync` signal rather than stalling connections or blowing memory.
+const defaultSSEMaxFrameBytes = 512 << 10
+
+type sseResyncSignal struct {
+	Event  string `json:"event"`
+	Reason string `json:"reason"`
+	Bytes  int    `json:"bytes"`
+	Limit  int    `json:"limit"`
+	ETag   string `json:"etag,omitempty"`
+}
+
+func superPayloadETag(index bool, data []byte) string {
+	return fmt.Sprintf(`"%t-%x"`, index, sha256.Sum256(data))
+}
+
+func statePayloadETag(data []byte) string {
+	return fmt.Sprintf(`"state-%x"`, sha256.Sum256(data))
+}
+
+func sseFrameWireLen(id, event string, data []byte) int {
+	n := len("event: ") + len(event) + 1 + len("data: ") + len(data) + 2
+	if id != "" {
+		n += len("id: ") + len(id) + 1
+	}
+	return n
+}
+
+func selectSSEFrameOrResync(event, etag string, payload []byte, maxBytes int) (outEvent string, outData []byte, downgraded bool) {
+	if maxBytes <= 0 || sseFrameWireLen(etag, event, payload) <= maxBytes {
+		return event, payload, false
+	}
+	sig, err := json.Marshal(sseResyncSignal{
+		Event:  event,
+		Reason: "frame_too_large",
+		Bytes:  len(payload),
+		Limit:  maxBytes,
+		ETag:   etag,
+	})
+	if err != nil {
+		return event, payload, false
+	}
+	return "resync", sig, true
+}
 
 var sseGzipPool = sync.Pool{
 	New: func() any {
@@ -76,9 +124,19 @@ func newSSERequest(w http.ResponseWriter, r *http.Request) (*sseWriter, bool) {
 }
 
 func (s *sseWriter) send(event string, data []byte) error {
+	return s.sendWithID("", event, data)
+}
+
+func (s *sseWriter) sendWithID(id, event string, data []byte) error {
 	var out io.Writer = s.w
 	if s.gz != nil {
 		out = s.gz
+	}
+	// Write id before event so line scanners reading `event:` -> next line `data:` keep working.
+	if id != "" {
+		if _, err := fmt.Fprintf(out, "id: %s\n", id); err != nil {
+			return err
+		}
 	}
 	if _, err := fmt.Fprintf(out, "event: %s\ndata: %s\n\n", event, data); err != nil {
 		return err

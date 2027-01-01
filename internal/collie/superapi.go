@@ -453,6 +453,8 @@ func (s *Server) superEvents(w http.ResponseWriter, r *http.Request) {
 	defer sse.Close()
 	s.activeSSE.Add(1)
 	defer s.activeSSE.Add(-1)
+	index := r.URL.Query().Get("workers") == "index"
+	hub := s.stateHub()
 	ch, done := s.sup.subscribe()
 	defer done()
 	var last string
@@ -463,7 +465,12 @@ func (s *Server) superEvents(w http.ResponseWriter, r *http.Request) {
 		b, _ := json.Marshal(s.snapshotForRequest(r))
 		if string(b) != last {
 			last = string(b)
-			if sse.send("super", b) != nil {
+			etag := superPayloadETag(index, b)
+			evName, evData, downgraded := selectSSEFrameOrResync("super", etag, b, hub.effectiveMaxFrameBytes())
+			if downgraded {
+				hub.sseResyncs.Add(1)
+			}
+			if sse.sendWithID(etag, evName, evData) != nil {
 				return
 			}
 			beat = time.Now()

@@ -3,6 +3,7 @@ package collie
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"net/url"
@@ -294,6 +295,110 @@ func (q *Quote) promptContext() string {
 		body = clip(body, 300)
 	}
 	return "[In reply to " + source + ": \"" + body + "\"]"
+}
+
+type batchQuoteScope struct {
+	source string
+	from   string
+	thread string
+}
+
+type batchQuoteKey struct {
+	scope batchQuoteScope
+	exact string
+}
+
+type batchQuoteRef struct {
+	id    string
+	index int
+}
+
+// batchQuoteDeduper folds byte-for-byte identical [In reply to ...] headers
+// within a single router delivery batch for the same source/from/thread scope.
+// It is instantiated per batch with zero cross-turn state and never mutates
+// stored Trigger records.
+type batchQuoteDeduper struct {
+	seen map[batchQuoteKey]batchQuoteRef
+}
+
+func newBatchQuoteDeduper() *batchQuoteDeduper {
+	return &batchQuoteDeduper{seen: map[batchQuoteKey]batchQuoteRef{}}
+}
+
+var replyQuotePrefixes = []struct {
+	prefix    string
+	isExcerpt bool
+}{
+	{prefix: `[In reply to what you said earlier: "`, isExcerpt: false},
+	{prefix: `[In reply to what the human said earlier: "`, isExcerpt: false},
+	{prefix: `[In reply to an excerpt from what you said earlier: "`, isExcerpt: true},
+	{prefix: `[In reply to an excerpt from what the human said earlier: "`, isExcerpt: true},
+}
+
+func splitLeadingReplyQuote(text string) (head, quoteBlock, rest string, isExcerpt, ok bool) {
+	body := text
+	if strings.HasPrefix(text, "[Workflow: ") {
+		if nl := strings.IndexByte(text, '\n'); nl > 0 {
+			first := strings.TrimSuffix(text[:nl], "\r")
+			if strings.HasSuffix(first, "]") {
+				head = text[:nl+1]
+				body = text[nl+1:]
+			}
+		}
+	}
+	for _, rp := range replyQuotePrefixes {
+		if !strings.HasPrefix(body, rp.prefix) {
+			continue
+		}
+		tail := body[len(rp.prefix):]
+		if idx := strings.Index(tail, "\"]\n"); idx >= 0 {
+			qEnd := len(rp.prefix) + idx + 2
+			return head, body[:qEnd], body[qEnd:], rp.isExcerpt, true
+		}
+		if idx := strings.Index(tail, "\"]\r\n"); idx >= 0 {
+			qEnd := len(rp.prefix) + idx + 2
+			return head, body[:qEnd], body[qEnd:], rp.isExcerpt, true
+		}
+		if strings.HasSuffix(tail, "\"]") {
+			return head, body, "", rp.isExcerpt, true
+		}
+	}
+	return "", "", "", false, false
+}
+
+func (d *batchQuoteDeduper) foldLeadingReplyQuote(t *Trigger, batchIndex int, text string, allowRecord bool) string {
+	if d == nil || t == nil || text == "" {
+		return text
+	}
+	head, quoteBlock, rest, isExcerpt, ok := splitLeadingReplyQuote(text)
+	if !ok {
+		return text
+	}
+	key := batchQuoteKey{
+		scope: batchQuoteScope{
+			source: strings.TrimSpace(t.Source),
+			from:   strings.TrimSpace(t.From),
+			thread: strings.TrimSpace(t.Thread),
+		},
+		exact: quoteBlock,
+	}
+	if prev, dup := d.seen[key]; dup {
+		ref := fmt.Sprintf("event #%d above", prev.index)
+		if prev.id != "" {
+			ref = fmt.Sprintf("#%s (event #%d) above", prev.id, prev.index)
+		}
+		var folded string
+		if isExcerpt {
+			folded = "[In reply to same excerpt as " + ref + "]"
+		} else {
+			folded = "[In reply to same message as " + ref + "]"
+		}
+		return head + folded + rest
+	}
+	if allowRecord {
+		d.seen[key] = batchQuoteRef{id: strings.TrimSpace(t.ID), index: batchIndex}
+	}
+	return text
 }
 
 func (sp *Super) collieQuoteLocked(id string) *Quote {
