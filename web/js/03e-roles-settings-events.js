@@ -506,6 +506,55 @@
   let cliUpdateState = null;
   let cliUpdateChecking = false;
   let cliUpdateApplyingAll = false;
+  let cliUpdateAutoSaving = false;
+  const CLI_AUTO_UPGRADE_TIP = "空闲时自动升级支持一键更新的智能体 CLI，含 Antigravity 定时检查";
+
+  function isCLIAutoUpgradeOn(st = cliUpdateState, fallback = false) {
+    if (typeof st?.auto_upgrade === "boolean") return st.auto_upgrade;
+    const cached = panelCache?.get?.("settings")?.settings?.cli_auto_upgrade;
+    if (typeof cached === "boolean") return cached;
+    return Boolean(fallback);
+  }
+
+  function syncCLIAutoToggleUI() {
+    const on = isCLIAutoUpgradeOn();
+    $$("[data-cli-auto-toggle]").forEach((el) => {
+      el.setAttribute("aria-checked", on ? "true" : "false");
+      el.disabled = cliUpdateAutoSaving;
+    });
+  }
+
+  async function toggleCLIAutoUpgrade(nextVal) {
+    if (cliUpdateAutoSaving) return;
+    const target = Boolean(nextVal);
+    const prevAuto = isCLIAutoUpgradeOn();
+    cliUpdateAutoSaving = true;
+    cliUpdateState = cliUpdateState && typeof cliUpdateState === "object"
+      ? { ...cliUpdateState, auto_upgrade: target }
+      : { ok: true, auto_upgrade: target, outdated: [], machines: [] };
+    syncCLIAutoToggleUI();
+    renderCLIUpdatesSummary();
+    try {
+      const res = await api("/api/super/settings", { body: { settings: { cli_auto_upgrade: target } } });
+      const saved = typeof res?.settings?.cli_auto_upgrade === "boolean" ? res.settings.cli_auto_upgrade : target;
+      cliUpdateState = { ...(cliUpdateState || {}), auto_upgrade: saved };
+      const cachedSet = panelCache?.get?.("settings");
+      if (cachedSet?.settings) {
+        const nextCached = { ...cachedSet, settings: { ...cachedSet.settings, cli_auto_upgrade: saved } };
+        panelCache.set("settings", nextCached);
+        panelCache.set("hooks", nextCached);
+      }
+      toast(saved ? "已开启智能体 CLI 空闲自动升级（含 Antigravity 定时检查）" : "已关闭智能体 CLI 空闲自动升级");
+    } catch (err) {
+      cliUpdateState = { ...(cliUpdateState || {}), auto_upgrade: prevAuto };
+      toast(err?.message || "保存自动升级开关失败", "attn");
+    } finally {
+      cliUpdateAutoSaving = false;
+      syncCLIAutoToggleUI();
+      renderCLIUpdatesSummary();
+      if (view === "devices") loadDevices();
+    }
+  }
 
   const UPD_POLICY_ITEMS = [
     { key: "off", label: "关闭", desc: "关闭自动检测与自动升级，仍可手动点「检查更新」。" },
@@ -634,10 +683,11 @@
     return out;
   }
 
-  function cliUpdatesSummaryInnerHTML(st = cliUpdateState) {
+  function cliUpdatesSummaryInnerHTML(st = cliUpdateState, fallbackAuto = false) {
     const outdated = Array.isArray(st?.outdated) ? st.outdated : [];
     const autoUpgradable = getAutoUpgradableCLIItems(st);
     const showApplyAll = cliUpdateApplyingAll || autoUpgradable.length > 0;
+    const autoOn = isCLIAutoUpgradeOn(st, fallbackAuto);
     let pillCls = "is-muted";
     let pillText = "等待检测";
     let desc = "按 6 小时缓存检测各在线机器上的 codex / agy / claude 版本";
@@ -659,20 +709,31 @@
     } else if (st && Array.isArray(st.machines) && st.checked_at) {
       pillCls = "is-ok";
       pillText = "均为最新";
-      desc = `最近检测：${fullTime(st.checked_at)}（仅空闲时手动升级）`;
+      desc = autoOn
+        ? `最近检测：${fullTime(st.checked_at)}（空闲时自动升级，含 Antigravity 定时检查）`
+        : `最近检测：${fullTime(st.checked_at)}（仅空闲时手动升级）`;
     }
     const applyAllBtn = showApplyAll
       ? `<button type="button" class="btn small primary" id="cli-upd-sum-apply-all" data-cli-set-apply-all ${cliUpdateApplyingAll || cliUpdateChecking ? "disabled" : ""}>${cliUpdateApplyingAll ? "升级中…" : `全部升级 (${autoUpgradable.length})`}</button>`
       : "";
-    return `<div class="cli-upd-main">
-        <span class="cli-upd-title">智能体 CLI 版本</span>
-        <span class="upd-pill ${pillCls}" id="cli-upd-sum-pill">${esc(pillText)}</span>
-        <span class="cli-upd-desc muted" id="cli-upd-sum-desc">${esc(desc)}</span>
+    return `<div class="cli-upd-top">
+        <div class="cli-upd-main">
+          <span class="cli-upd-title">智能体 CLI 版本</span>
+          <span class="upd-pill ${pillCls}" id="cli-upd-sum-pill">${esc(pillText)}</span>
+          <span class="cli-upd-desc muted" id="cli-upd-sum-desc">${esc(desc)}</span>
+        </div>
+        <div class="cli-upd-acts">
+          ${applyAllBtn}
+          <button type="button" class="btn small" id="cli-upd-sum-check" data-cli-set-check ${cliUpdateChecking || cliUpdateApplyingAll ? "disabled" : ""}>${cliUpdateChecking ? "检查中…" : "立即检查"}</button>
+          <a class="btn small ghost" href="#/devices">前往设备页</a>
+        </div>
       </div>
-      <div class="cli-upd-acts">
-        ${applyAllBtn}
-        <button type="button" class="btn small" id="cli-upd-sum-check" data-cli-set-check ${cliUpdateChecking || cliUpdateApplyingAll ? "disabled" : ""}>${cliUpdateChecking ? "检查中…" : "立即检查"}</button>
-        <a class="btn small ghost" href="#/devices">前往设备页</a>
+      <div class="cli-upd-auto-row">
+        <div class="cli-upd-auto-k">
+          <span>空闲自动升级</span>
+          <small class="muted">独立于 Collie 本体更新策略 · ${esc(CLI_AUTO_UPGRADE_TIP)}</small>
+        </div>
+        <button type="button" class="switch" id="set-cli-auto-toggle" role="switch" aria-checked="${autoOn ? "true" : "false"}" aria-label="智能体 CLI 空闲自动升级" data-cli-auto-toggle title="${esc(CLI_AUTO_UPGRADE_TIP)}" ${cliUpdateAutoSaving ? "disabled" : ""}></button>
       </div>`;
   }
 
@@ -688,8 +749,10 @@
       const r = await api("/api/cli/updates", req?.controller ? { signal: req.controller.signal } : {});
       if (req && typeof req.current === "function" && !req.current()) return;
       if (r && Array.isArray(r.machines) && Array.isArray(r.outdated)) {
-        cliUpdateState = r;
-        if (typeof applyUpdateIndicators === "function") applyUpdateIndicators(undefined, r);
+        cliUpdateState = cliUpdateAutoSaving && cliUpdateState
+          ? { ...r, auto_upgrade: cliUpdateState.auto_upgrade }
+          : r;
+        if (typeof applyUpdateIndicators === "function") applyUpdateIndicators(undefined, cliUpdateState);
         renderCLIUpdatesSummary();
       }
     } catch {}
@@ -911,7 +974,7 @@
         ${autoUpdateCardInnerHTML(autoUpdateState)}
       </section>
       <section class="card set-sec cli-upd-strip" id="cli-updates-summary">
-        ${cliUpdatesSummaryInnerHTML(cliUpdateState)}
+        ${cliUpdatesSummaryInnerHTML(cliUpdateState, Boolean(s?.cli_auto_upgrade))}
       </section>
     </div>`;
   }
@@ -1446,6 +1509,12 @@
         autoUpdateBusy = false;
         renderAutoUpdateCard({ keepInput: true });
       }
+      return;
+    }
+
+    const cliAutoToggleBtn = e.target.closest("[data-cli-auto-toggle]");
+    if (cliAutoToggleBtn) {
+      toggleCLIAutoUpgrade?.(!isCLIAutoUpgradeOn());
       return;
     }
 

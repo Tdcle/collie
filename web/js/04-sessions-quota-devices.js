@@ -1287,7 +1287,9 @@
     ]);
     const nextVer = verRes.status === "fulfilled" ? verRes.value : undefined;
     const rawCli = cliRes.status === "fulfilled" ? cliRes.value : undefined;
-    const nextCli = rawCli && Array.isArray(rawCli.machines) && Array.isArray(rawCli.outdated) ? rawCli : undefined;
+    const nextCli = rawCli && Array.isArray(rawCli.machines) && Array.isArray(rawCli.outdated)
+      ? (cliUpdateAutoSaving && cliUpdateState ? { ...rawCli, auto_upgrade: cliUpdateState.auto_upgrade } : rawCli)
+      : undefined;
     if (nextVer !== undefined || nextCli !== undefined) {
       applyUpdateIndicators(nextVer, nextCli);
       if (nextCli !== undefined) renderCLIUpdatesSummary?.();
@@ -1395,6 +1397,7 @@
   checkUpdates();
   setInterval(checkUpdates, 30 * 60 * 1000);
   let pairOS = /Windows/i.test(navigator.userAgent) ? "win" : "unix";
+  const AGY_CHECK_ICO = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.4 6.4L3 16"/><path d="M3 21v-5h5"/><path d="M3 12a9 9 0 0 1 15.4-6.4L21 8"/><path d="M21 3v5h-5"/></svg>';
   // Which agents a computer has: nothing when not known (an older node).
   const agentsTag = (list, machineId = "", machineName = "", cliMach = null) => {
     const cliOk = cliMach && cliMach.status === "ok" && cliMach.items && typeof cliMach.items === "object";
@@ -1424,10 +1427,11 @@
       const verHTML = hasUpd
         ? `<span class="cli-ver mono">${esc(item.version)} → ${esc(item.latest)}</span>`
         : item.version ? `<span class="cli-ver mono">${esc(item.version)}</span>` : "";
-      const showUpgBtn = Boolean(item.can_auto_upgrade && (hasUpd || k === "agy"));
-      const upgBtn = showUpgBtn
-        ? `<button type="button" class="cli-act-btn ${hasUpd ? "primary" : ""}" data-cli-upgrade="${esc(k)}" data-machine="${esc(machineId || "")}" data-machine-name="${esc(machineName || "")}" data-is-router="${item.is_router ? "1" : "0"}" data-from="${esc(item.version || "")}" data-to="${esc(item.latest || "")}" ${busy || cliUpdateApplyingAll ? "disabled" : ""} title="${esc(hasUpd ? "仅在空闲时手动升级" : "手动触发 agy update（仅空闲时执行）")}">${busy ? "升级中…" : (hasUpd ? "升级" : "更新")}</button>`
-        : "";
+      const upgBtn = item.can_auto_upgrade && hasUpd
+        ? `<button type="button" class="cli-act-btn primary" data-cli-upgrade="${esc(k)}" data-machine="${esc(machineId || "")}" data-machine-name="${esc(machineName || "")}" data-is-router="${item.is_router ? "1" : "0"}" data-from="${esc(item.version || "")}" data-to="${esc(item.latest || "")}" ${busy || cliUpdateApplyingAll ? "disabled" : ""} title="仅在空闲时手动升级">${busy ? "升级中…" : "升级"}</button>`
+        : item.can_auto_upgrade && k === "agy"
+          ? `<button type="button" class="cli-icon-btn${busy ? " is-busy" : ""}" data-cli-upgrade="agy" data-machine="${esc(machineId || "")}" data-machine-name="${esc(machineName || "")}" data-is-router="${item.is_router ? "1" : "0"}" data-from="${esc(item.version || "")}" data-to="" ${busy || cliUpdateApplyingAll ? "disabled" : ""} aria-label="检查 Antigravity 更新" title="Antigravity 无远端版本列表，点击空闲时手动执行 agy update 检查">${AGY_CHECK_ICO}</button>`
+          : "";
       const copyBtn = hasUpd && item.recommended_cmd
         ? `<button type="button" class="cli-act-btn" data-copy="${esc(item.recommended_cmd)}" title="${esc((item.upgrade_reason ? item.upgrade_reason + " · " : "") + "复制升级命令：" + item.recommended_cmd)}">复制命令</button>`
         : "";
@@ -1459,8 +1463,10 @@
     }
     if (seq !== devReqSeq || view !== "devices" || !body) return;
     if (cliResp && Array.isArray(cliResp.machines) && Array.isArray(cliResp.outdated)) {
-      cliUpdateState = cliResp;
-      applyUpdateIndicators(undefined, cliResp);
+      cliUpdateState = cliUpdateAutoSaving && cliUpdateState
+        ? { ...cliResp, auto_upgrade: cliUpdateState.auto_upgrade }
+        : cliResp;
+      applyUpdateIndicators(undefined, cliUpdateState);
       renderCLIUpdatesSummary?.();
     }
     const cliByMachine = new Map();
@@ -1486,9 +1492,12 @@
     const brainId = sup.router ? (sup.router.machine || "") : null;
     const autoUpgradable = getAutoUpgradableCLIItems(cliUpdateState);
     const showUpgradeAll = cliUpdateApplyingAll || autoUpgradable.length > 0;
+    const autoOn = isCLIAutoUpgradeOn(cliUpdateState);
     const cliSig = JSON.stringify([
       cliUpdateChecking,
       cliUpdateApplyingAll,
+      autoOn,
+      cliUpdateAutoSaving,
       [...cliUpgradingKeys].sort(),
       (cliUpdateState?.machines || []).map((m) => [
         m.id || "", m.status || "", m.probed_at || 0,
@@ -1561,7 +1570,7 @@
         </div>
       </div>
 
-      <div class="card"><div class="card-h dev-list-h"><span class="card-h-main">已接入的电脑与中枢</span><span class="card-h-acts"><span class="card-h-sub">共 ${totalNodes} 台设备</span>${showUpgradeAll ? `<button type="button" class="btn small primary" id="cli-updates-apply-all-btn" data-cli-apply-all ${cliUpdateApplyingAll || cliUpdateChecking ? "disabled" : ""}>${cliUpdateApplyingAll ? "升级中…" : `全部升级 (${autoUpgradable.length})`}</button>` : ""}<button type="button" class="btn small ghost" id="cli-updates-check-btn" data-cli-check ${cliUpdateChecking || cliUpdateApplyingAll ? "disabled" : ""}>${cliUpdateChecking ? "检查中…" : "检查 CLI 更新"}</button></span></div><ul class="rows">
+      <div class="card"><div class="card-h dev-list-h"><span class="card-h-main">已接入的电脑与中枢</span><span class="card-h-acts"><span class="card-h-sub">共 ${totalNodes} 台设备</span>${showUpgradeAll ? `<button type="button" class="btn small primary" id="cli-updates-apply-all-btn" data-cli-apply-all ${cliUpdateApplyingAll || cliUpdateChecking ? "disabled" : ""}>${cliUpdateApplyingAll ? "升级中…" : `全部升级 (${autoUpgradable.length})`}</button>` : ""}<button type="button" class="cli-auto-toggle" id="dev-cli-auto-toggle" role="switch" aria-checked="${autoOn ? "true" : "false"}" data-cli-auto-toggle title="${esc(CLI_AUTO_UPGRADE_TIP)}" ${cliUpdateAutoSaving ? "disabled" : ""}><span class="cli-auto-label">自动升级</span><span class="cli-auto-track" aria-hidden="true"></span></button><button type="button" class="btn small ghost" id="cli-updates-check-btn" data-cli-check ${cliUpdateChecking || cliUpdateApplyingAll ? "disabled" : ""}>${cliUpdateChecking ? "检查中…" : "检查 CLI 更新"}</button></span></div><ul class="rows">
         <li class="row dev-row">
           <span class="dev-ico">${osGlyph(r.hub.os, hubRelay)}<span class="dot online"></span></span>
           <div>
@@ -1655,6 +1664,7 @@
       if (b.dataset.os) { pairOS = b.dataset.os; loadDevices(); }
       else if (b.dataset.copy) { await copy(b.dataset.copy); toast("已复制"); }
       else if (b.dataset.cliCheck !== undefined) { await checkCLIUpdatesNow(); }
+      else if (b.dataset.cliAutoToggle !== undefined) { await toggleCLIAutoUpgrade?.(!isCLIAutoUpgradeOn()); }
       else if (b.dataset.cliApplyAll !== undefined) { await applyAllCLIUpdatesNow(); }
       else if (b.dataset.cliUpgrade) {
         const kind = b.dataset.cliUpgrade;
@@ -1668,9 +1678,14 @@
         if (cliUpgradingKeys.has(key)) return;
         let confirmRouter = false;
         const verPart = fromVer && toVer && fromVer !== toVer ? `（${fromVer} → ${toVer}）` : "";
+        const isAgyCheck = kind === "agy" && !toVer;
         if (isRouter) {
-          if (!confirm(`「${label}」正承载 ${machineName} 上的 Collie 主脑。\n升级${verPart}可能会短暂中断当前主脑会话，确定在空闲状态下继续吗？`)) return;
+          if (!confirm(`「${label}」正承载 ${machineName} 上的 Collie 主脑。\n${isAgyCheck ? "执行 agy update 检查" : `升级${verPart}`}可能会短暂中断当前主脑会话，确定在空闲状态下继续吗？`)) return;
           confirmRouter = true;
+        } else if (isAgyCheck) {
+          if (!confirm(`在空闲状态下对「${machineName}」执行 agy update 检查并升级 ${label}${fromVer ? `（当前 ${fromVer}）` : ""}？\n若该引擎当前有活跃任务，后端会自动拒绝。`)) {
+            return;
+          }
         } else if (!confirm(`在空闲状态下升级「${machineName}」上的 ${label}${verPart}？\n若该引擎当前有活跃任务，后端会自动拒绝。`)) {
           return;
         }

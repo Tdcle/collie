@@ -279,16 +279,25 @@ func (sp *Super) isMachineEngineIdleForCLIUpgrade(machineID, kind string) (bool,
 				return false, fmt.Sprintf("助手 %s（%s）当前处于 %s 状态", w.Name, label, w.Status)
 			}
 		}
-		if busy, reason := sp.routerBusyForUpdateLocked(); busy {
-			matchesRouter := false
-			if re := sp.routerEngine; re != nil {
-				matchesRouter = normalizeRoutedMachine(re.Machine) == norm && kinds[re.Kind] == canon
-			} else {
-				routerM := normalizeRoutedMachine(firstNonEmpty(sp.routerActiveMachine, sp.st.Settings.RouterMachine))
-				matchesRouter = routerM == norm && kinds[sp.st.Settings.RouterKind] == canon
-			}
-			if matchesRouter {
+		matchesRouter := false
+		if cfgM := normalizeRoutedMachine(sp.st.Settings.RouterMachine); cfgM == norm && kinds[sp.st.Settings.RouterKind] == canon {
+			matchesRouter = true
+		} else if sp.routerActiveMachine != "" && normalizeRoutedMachine(sp.routerActiveMachine) == norm && kinds[sp.st.Settings.RouterKind] == canon {
+			matchesRouter = true
+		} else if re := sp.routerEngine; re != nil && normalizeRoutedMachine(re.Machine) == norm && kinds[re.Kind] == canon {
+			matchesRouter = true
+		}
+		if matchesRouter {
+			if busy, reason := sp.routerBusyForUpdateLocked(); busy {
 				return false, "主脑当前正在执行：" + reason
+			}
+			for _, t := range sp.st.Triggers {
+				if t == nil || t.Status != "queued" {
+					continue
+				}
+				if len(t.Targets) == 0 || contains(t.Targets, routerName) {
+					return false, fmt.Sprintf("主脑有待投递消息 %s", t.ID)
+				}
 			}
 		}
 		for _, t := range sp.st.Triggers {

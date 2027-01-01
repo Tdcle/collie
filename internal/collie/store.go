@@ -465,6 +465,8 @@ type Settings struct {
 	// Self-update policy and optional custom GitHub repo ("owner/repo").
 	UpdatePolicy string `json:"update_policy,omitempty"` // off | notify (default) | auto_idle
 	UpdateRepo   string `json:"update_repo,omitempty"`   // "" -> env COLLIE_REPO or Tdcle/collie
+	// Agent CLI idle auto-upgrade toggle (default false).
+	CLIAutoUpgrade bool `json:"cli_auto_upgrade,omitempty"`
 }
 
 type workerStart struct {

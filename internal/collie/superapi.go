@@ -2000,22 +2000,25 @@ func (s *Server) hookKey() string {
 // can likewise omit roles. Responses always include roles explicitly.
 type settingsPayload struct {
 	*Settings
-	Roles        []RoleProfile   `json:"roles"`
-	Workflow     *WorkflowConfig `json:"workflow,omitempty"`
-	UpdatePolicy *string         `json:"update_policy,omitempty"`
-	UpdateRepo   *string         `json:"update_repo,omitempty"`
+	Roles          []RoleProfile   `json:"roles"`
+	Workflow       *WorkflowConfig `json:"workflow,omitempty"`
+	UpdatePolicy   *string         `json:"update_policy,omitempty"`
+	UpdateRepo     *string         `json:"update_repo,omitempty"`
+	CLIAutoUpgrade *bool           `json:"cli_auto_upgrade,omitempty"`
 }
 
 func (st Settings) payload() settingsPayload {
 	wf := normalizeWorkflow(st.Workflow)
 	pol := normalizeUpdatePolicy(st.UpdatePolicy)
 	repo := st.UpdateRepo
+	cliAuto := st.CLIAutoUpgrade
 	return settingsPayload{
-		Settings:     &st,
-		Roles:        st.Roles,
-		Workflow:     &wf,
-		UpdatePolicy: &pol,
-		UpdateRepo:   &repo,
+		Settings:       &st,
+		Roles:          st.Roles,
+		Workflow:       &wf,
+		UpdatePolicy:   &pol,
+		UpdateRepo:     &repo,
+		CLIAutoUpgrade: &cliAuto,
 	}
 }
 
@@ -2280,6 +2283,7 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 		ns.Workflow = normalizeWorkflow(old.Workflow)
 		ns.UpdatePolicy = normalizeUpdatePolicy(old.UpdatePolicy)
 		ns.UpdateRepo = old.UpdateRepo
+		ns.CLIAutoUpgrade = old.CLIAutoUpgrade
 		if _, ok := kinds[ns.RouterKind]; !ok {
 			ns.RouterKind = old.RouterKind
 		}
@@ -2349,6 +2353,14 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		draft.Settings.UpdateRepo = parsedRepo
 	}
+	cliAutoTurnedOn := false
+	if body.Settings.CLIAutoUpgrade != nil {
+		nextVal := *body.Settings.CLIAutoUpgrade
+		if !draft.Settings.CLIAutoUpgrade && nextVal {
+			cliAutoTurnedOn = true
+		}
+		draft.Settings.CLIAutoUpgrade = nextVal
+	}
 	if body.Policies != nil {
 		valid := []Policy{}
 		for _, p := range body.Policies {
@@ -2377,6 +2389,9 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 	sp.flushMu.Unlock()
 	if updateCfgChanged {
 		s.updateMgr().NotifyConfigChanged()
+	}
+	if cliAutoTurnedOn {
+		s.cliUpdateMgr().NotifyAutoUpgradeEnabled()
 	}
 	doRestart := body.Restart && routerChanged
 	if base != nil {

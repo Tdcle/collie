@@ -546,6 +546,15 @@ func findBinPlatform(name, home string) string {
 		roamingApp = filepath.Join(home, "AppData", "Roaming")
 	}
 	addDir(home, ".local", "bin")
+	if vh := strings.TrimSpace(os.Getenv("VOLTA_HOME")); vh != "" {
+		addDir(vh, "bin")
+	}
+	addDir(localApp, "Volta", "bin")
+	if name == "volta" {
+		if pf := strings.TrimSpace(os.Getenv("ProgramFiles")); pf != "" {
+			addDir(pf, "Volta")
+		}
+	}
 	addDir(roamingApp, "npm")
 	addDir(localApp, "pnpm")
 	addDir(home, ".bun", "bin")

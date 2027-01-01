@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -50,9 +51,14 @@ const (
 	defaultCodexRegistryURL  = "https://registry.npmjs.org/@openai/codex/latest"
 	defaultClaudeRegistryURL = "https://registry.npmjs.org/@anthropic-ai/claude-code/latest"
 
-	cliUpdateCacheTTL      = 6 * time.Hour
-	cliUpdateRetryCooldown = 60 * time.Second
-	cliLocalProbeTimeout   = 4 * time.Second
+	cliUpdateCacheTTL        = 6 * time.Hour
+	cliUpdateRetryCooldown   = 60 * time.Second
+	cliAgyAutoCheckInterval  = 6 * time.Hour
+	cliAutoIdleRetryInterval = 5 * time.Minute
+	cliAutoInitDelay         = 20 * time.Second
+	cliAutoFailBaseBackoff   = 15 * time.Minute
+	cliAutoFailMaxBackoff    = 6 * time.Hour
+	cliLocalProbeTimeout     = 4 * time.Second
 	cliNodeProbeTimeout    = 6 * time.Second
 	cliUpstreamTimeout     = 8 * time.Second
 	cliUpgradeTimeout      = 5 * time.Minute
@@ -72,7 +78,7 @@ type CLILocalVersion struct {
 	BinPath        string `json:"bin_path,omitempty"`
 	TargetPath     string `json:"target_path,omitempty"`
 	TargetTriple   string `json:"target_triple,omitempty"`
-	InstallType    string `json:"install_type,omitempty"` // npm_global | agy_self | standalone_binary | launcher_wrapper | homebrew | standalone | missing
+	InstallType    string `json:"install_type,omitempty"` // npm_global | volta | agy_self | standalone_binary | launcher_wrapper | homebrew | standalone | missing
 	CanAutoUpgrade bool   `json:"can_auto_upgrade"`
 	UpgradeReason  string `json:"upgrade_reason,omitempty"`
 	RecommendedCmd string `json:"recommended_cmd,omitempty"`
@@ -132,6 +138,7 @@ type CLIUpdatesSnapshot struct {
 	CheckedAt     int64                        `json:"checked_at,omitempty"`
 	TTLSeconds    int                          `json:"ttl_seconds"`
 	Refreshing    bool                         `json:"refreshing"`
+	AutoUpgrade   bool                         `json:"auto_upgrade"`
 	OutdatedCount int                          `json:"outdated_count"`
 	Outdated      []CLIOutdatedEntry           `json:"outdated"`
 	Upstream      map[string]CLIUpstreamStatus `json:"upstream"`
@@ -170,30 +177,58 @@ type cliMachineCacheEntry struct {
 	refreshing bool
 }
 
-type cliUpdateManager struct {
-	s  *Server
-	mu sync.Mutex
+type cliAutoFailState struct {
+	failures  int
+	nextTryAt time.Time
+	lastErr   string
+}
 
-	upstream map[string]cliUpstreamCacheEntry
-	machines map[string]cliMachineCacheEntry
-	applying map[string]bool
+type cliAutoUpgradeReport struct {
+	Upgraded         []CLIApplyAllItemResult
+	Checked          []CLIApplyAllItemResult
+	SkippedBusy      []CLIApplyAllItemResult
+	SkippedManual    []CLIApplyAllItemResult
+	Failed           []CLIApplyAllItemResult
+	SkippedBackoff   int
+	SkippedReentrant bool
+}
+
+type cliUpdateManager struct {
+	s          *Server
+	mu         sync.Mutex
+	autoPassMu sync.Mutex
+
+	upstream        map[string]cliUpstreamCacheEntry
+	machines        map[string]cliMachineCacheEntry
+	applying        map[string]bool
+	agyLastAutoAt   map[string]time.Time
+	autoFailBackoff map[string]cliAutoFailState
+	forceNextCheck  bool
+	wakeCh          chan struct{}
 
 	npmPrefixAt    time.Time
 	npmPrefixVal   string
 	npmPrefixFound bool
 
 	// Deterministic seams for tests.
-	httpClient    *http.Client
-	registryURLs  map[string]string
-	nowFn         func() time.Time
-	goos          string
-	goarch        string
-	lookupBinFn   func(name, home string) string
-	probeCmdFn    func(ctx context.Context, kind, binPath string) (string, error)
-	npmPrefixFn   func(ctx context.Context) (string, bool)
-	writableDirFn func(dir string) bool
-	runUpgradeFn  func(ctx context.Context, kind string, info CLILocalVersion) (string, error)
-	verifyBinFn   func(ctx context.Context, binPath string) (string, error)
+	httpClient            *http.Client
+	registryURLs          map[string]string
+	nowFn                 func() time.Time
+	goos                  string
+	goarch                string
+	lookupBinFn           func(name, home string) string
+	probeCmdFn            func(ctx context.Context, kind, binPath string) (string, error)
+	npmPrefixFn           func(ctx context.Context) (string, bool)
+	writableDirFn         func(dir string) bool
+	runUpgradeFn          func(ctx context.Context, kind string, info CLILocalVersion) (string, error)
+	verifyBinFn           func(ctx context.Context, binPath string) (string, error)
+	voltaHomeFn           func() string
+	voltaBinFn            func(voltaBinDir string) string
+	execUpgradeCmdFn      func(ctx context.Context, name string, args ...string) *exec.Cmd
+	autoCheckInterval     time.Duration
+	autoIdleRetryInterval time.Duration
+	autoInitDelay         time.Duration
+	agyAutoCheckInterval  time.Duration
 }
 
 func (s *Server) cliUpdateMgr() *cliUpdateManager {
@@ -205,10 +240,13 @@ func (s *Server) cliUpdateMgr() *cliUpdateManager {
 
 func newCLIUpdateManager(s *Server) *cliUpdateManager {
 	return &cliUpdateManager{
-		s:        s,
-		upstream: map[string]cliUpstreamCacheEntry{},
-		machines: map[string]cliMachineCacheEntry{},
-		applying: map[string]bool{},
+		s:               s,
+		upstream:        map[string]cliUpstreamCacheEntry{},
+		machines:        map[string]cliMachineCacheEntry{},
+		applying:        map[string]bool{},
+		agyLastAutoAt:   map[string]time.Time{},
+		autoFailBackoff: map[string]cliAutoFailState{},
+		wakeCh:          make(chan struct{}, 1),
 		registryURLs: map[string]string{
 			"codex":  defaultCodexRegistryURL,
 			"claude": defaultClaudeRegistryURL,
@@ -217,6 +255,93 @@ func newCLIUpdateManager(s *Server) *cliUpdateManager {
 		goos:   runtime.GOOS,
 		goarch: runtime.GOARCH,
 	}
+}
+
+func (m *cliUpdateManager) homeDir() string {
+	if m != nil && m.s != nil {
+		return m.s.home
+	}
+	return ""
+}
+
+func (m *cliUpdateManager) voltaHome() string {
+	if m != nil && m.voltaHomeFn != nil {
+		return strings.TrimSpace(m.voltaHomeFn())
+	}
+	return strings.TrimSpace(os.Getenv("VOLTA_HOME"))
+}
+
+func detectVoltaRoot(binPath, evalPath, voltaHome, goos string) (voltaRoot, voltaBinDir string, ok bool) {
+	candidates := []string{strings.TrimSpace(binPath)}
+	if ep := strings.TrimSpace(evalPath); ep != "" && ep != candidates[0] {
+		candidates = append(candidates, ep)
+	}
+	vh := strings.TrimSpace(voltaHome)
+	for _, p := range candidates {
+		if p == "" {
+			continue
+		}
+		if vh != "" {
+			var vhRoot, vhBin string
+			if goos == "windows" || isWindowsPath(vh) {
+				vhRoot = winClean(vh)
+				vhBin = winJoin(vhRoot, "bin")
+			} else {
+				vhRoot = filepath.Clean(vh)
+				vhBin = filepath.Join(vhRoot, "bin")
+			}
+			if sameOrWithinPath(vhBin, p, goos) {
+				return vhRoot, vhBin, true
+			}
+		}
+		norm := strings.ReplaceAll(p, `\`, "/")
+		low := strings.ToLower(norm)
+		for _, mark := range []string{"/.volta/bin/", "/volta/bin/"} {
+			if idx := strings.LastIndex(low, mark); idx >= 0 {
+				rootRaw := norm[:idx+len(mark)-len("/bin/")]
+				binRaw := norm[:idx+len(mark)-1]
+				if goos == "windows" || isWindowsPath(p) {
+					return winClean(rootRaw), winClean(binRaw), true
+				}
+				return filepath.Clean(filepath.FromSlash(rootRaw)), filepath.Clean(filepath.FromSlash(binRaw)), true
+			}
+		}
+	}
+	return "", "", false
+}
+
+func (m *cliUpdateManager) findVoltaBin(voltaBinDir, home string) string {
+	if m != nil && m.voltaBinFn != nil {
+		return strings.TrimSpace(m.voltaBinFn(voltaBinDir))
+	}
+	goos := m.hostOS()
+	voltaBinDir = strings.TrimSpace(voltaBinDir)
+	if voltaBinDir != "" {
+		if goos == "windows" || isWindowsPath(voltaBinDir) {
+			candidates := []string{
+				filepath.Join(voltaBinDir, "volta.exe"),
+				filepath.Join(voltaBinDir, "volta.cmd"),
+				filepath.Join(voltaBinDir, "volta"),
+				filepath.Join(filepath.Dir(voltaBinDir), "volta.exe"),
+			}
+			if pf := strings.TrimSpace(os.Getenv("ProgramFiles")); pf != "" {
+				candidates = append(candidates, filepath.Join(pf, "Volta", "volta.exe"))
+			}
+			for _, p := range candidates {
+				if isFile(p) {
+					return p
+				}
+			}
+		} else {
+			if p := filepath.Join(voltaBinDir, "volta"); isFile(p) {
+				return p
+			}
+		}
+	}
+	if p, err := exec.LookPath("volta"); err == nil && p != "" {
+		return p
+	}
+	return m.lookupBin("volta", home)
 }
 
 func (m *cliUpdateManager) now() time.Time {
@@ -1020,6 +1145,48 @@ func (m *cliUpdateManager) inspectCLIInstall(ctx context.Context, kind, binPath 
 	}
 
 	pkg := cliNpmPackages[kind]
+	if isHomebrewPath(evalPath) || isHomebrewPath(binPath) {
+		info.InstallType = "homebrew"
+		info.CanAutoUpgrade = false
+		info.UpgradeReason = "由 Homebrew 托管，请手动执行推荐命令升级"
+		info.RecommendedCmd = "brew upgrade " + kind
+		return
+	}
+
+	if voltaRoot, voltaBinDir, isVolta := detectVoltaRoot(binPath, evalPath, m.voltaHome(), goos); isVolta {
+		info.InstallType = "volta"
+		info.RecommendedCmd = "volta install " + pkg + "@latest"
+		voltaBin := m.findVoltaBin(voltaBinDir, m.homeDir())
+		if voltaBin == "" {
+			info.CanAutoUpgrade = false
+			info.UpgradeReason = "检测到 Volta 托管安装，但未找到可用的 volta 命令，请手动执行推荐命令升级"
+			return
+		}
+		toolsDir := filepath.Join(voltaRoot, "tools")
+		if goos == "windows" || isWindowsPath(voltaRoot) {
+			toolsDir = winJoin(voltaRoot, "tools")
+		}
+		badDir := ""
+		switch {
+		case !m.dirWritable(voltaRoot):
+			badDir = voltaRoot
+		case !m.dirWritable(voltaBinDir):
+			badDir = voltaBinDir
+		default:
+			if st, err := os.Stat(toolsDir); err == nil && st.IsDir() && !m.dirWritable(toolsDir) {
+				badDir = toolsDir
+			}
+		}
+		if badDir != "" {
+			info.CanAutoUpgrade = false
+			info.UpgradeReason = fmt.Sprintf("Volta 目录不可写（%s），请手动执行推荐命令升级", badDir)
+			return
+		}
+		info.CanAutoUpgrade = true
+		info.UpgradeReason = ""
+		return
+	}
+
 	if shellWrap {
 		if kind == "codex" && wrapperTarget != "" {
 			resolvedTarget := wrapperTarget
@@ -1609,21 +1776,34 @@ func (m *cliUpdateManager) runLocalUpgradeCmd(ctx context.Context, kind string, 
 		out, err := m.upgradeStandaloneCodexBinary(uctx, info)
 		return truncateCLIOutput(out, cliMaxUpgradeOutput), err
 	}
+	makeCmd := exec.CommandContext
+	if m != nil && m.execUpgradeCmdFn != nil {
+		makeCmd = m.execUpgradeCmdFn
+	}
 	var cmd *exec.Cmd
 	switch kind {
 	case "agy":
 		if info.BinPath == "" {
 			return "", errors.New("未找到 agy 可执行文件")
 		}
-		cmd = exec.CommandContext(uctx, info.BinPath, "update")
+		cmd = makeCmd(uctx, info.BinPath, "update")
 		cmd.Env = agyUpgradeEnv()
 	case "codex", "claude":
 		pkg := cliNpmPackages[kind]
-		npmBin, err := exec.LookPath("npm")
-		if err != nil {
-			return "", errors.New("未找到 npm 命令")
+		if info.InstallType == "volta" {
+			_, voltaBinDir, _ := detectVoltaRoot(info.BinPath, info.TargetPath, m.voltaHome(), m.hostOS())
+			voltaBin := m.findVoltaBin(voltaBinDir, home)
+			if voltaBin == "" {
+				return "", errors.New("未找到 volta 命令")
+			}
+			cmd = makeCmd(uctx, voltaBin, "install", pkg+"@latest")
+		} else {
+			npmBin, err := exec.LookPath("npm")
+			if err != nil {
+				return "", errors.New("未找到 npm 命令")
+			}
+			cmd = makeCmd(uctx, npmBin, "install", "-g", pkg+"@latest")
 		}
-		cmd = exec.CommandContext(uctx, npmBin, "install", "-g", pkg+"@latest")
 	default:
 		return "", fmt.Errorf("不支持升级 %s", kind)
 	}
@@ -1973,6 +2153,9 @@ func (m *cliUpdateManager) warmAsync(machineID string) {
 			ctx, cancel := context.WithTimeout(context.Background(), cliNodeProbeTimeout+cliLocalProbeTimeout)
 			defer cancel()
 			m.refreshMachine(ctx, norm)
+			if norm != "" && m.isAutoUpgradeEnabled() {
+				m.signalWake()
+			}
 		}()
 	}
 }
@@ -2192,6 +2375,7 @@ func (m *cliUpdateManager) snapshot(triggerAsync bool) CLIUpdatesSnapshot {
 		CheckedAt:     checkedMs,
 		TTLSeconds:    int(cliUpdateCacheTTL / time.Second),
 		Refreshing:    refreshing,
+		AutoUpgrade:   m.isAutoUpgradeEnabled(),
 		OutdatedCount: len(outdated),
 		Outdated:      outdated,
 		Upstream:      upstream,
@@ -2215,6 +2399,362 @@ func (m *cliUpdateManager) releaseApply(machineID, kind string) {
 	m.mu.Lock()
 	delete(m.applying, key)
 	m.mu.Unlock()
+}
+
+func (m *cliUpdateManager) isAutoUpgradeEnabled() bool {
+	if m == nil || m.s == nil || m.s.sup == nil {
+		return false
+	}
+	sp := m.s.sup
+	sp.mu.Lock()
+	enabled := sp.st != nil && sp.st.Settings.CLIAutoUpgrade
+	sp.mu.Unlock()
+	return enabled
+}
+
+func (m *cliUpdateManager) signalWake() {
+	if m == nil || m.wakeCh == nil {
+		return
+	}
+	select {
+	case m.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (m *cliUpdateManager) NotifyAutoUpgradeEnabled() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.forceNextCheck = true
+	m.autoFailBackoff = map[string]cliAutoFailState{}
+	m.mu.Unlock()
+	m.signalWake()
+}
+
+func (m *cliUpdateManager) consumeForceNextCheck() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	force := m.forceNextCheck
+	m.forceNextCheck = false
+	return force
+}
+
+func (m *cliUpdateManager) agyAutoInterval() time.Duration {
+	if m != nil && m.agyAutoCheckInterval > 0 {
+		return m.agyAutoCheckInterval
+	}
+	return cliAgyAutoCheckInterval
+}
+
+func (m *cliUpdateManager) isAgyAutoCheckDue(machineID string, now time.Time) bool {
+	norm := normalizeRoutedMachine(machineID)
+	interval := m.agyAutoInterval()
+	m.mu.Lock()
+	last := m.agyLastAutoAt[norm]
+	m.mu.Unlock()
+	return last.IsZero() || now.Sub(last) >= interval
+}
+
+func (m *cliUpdateManager) recordAgyAutoRun(machineID string, now time.Time) {
+	norm := normalizeRoutedMachine(machineID)
+	m.mu.Lock()
+	if m.agyLastAutoAt == nil {
+		m.agyLastAutoAt = map[string]time.Time{}
+	}
+	m.agyLastAutoAt[norm] = now
+	m.mu.Unlock()
+}
+
+func (m *cliUpdateManager) isAutoBackedOff(machineID, kind string, now time.Time) bool {
+	key := normalizeRoutedMachine(machineID) + "\x00" + kind
+	m.mu.Lock()
+	st, ok := m.autoFailBackoff[key]
+	m.mu.Unlock()
+	return ok && !st.nextTryAt.IsZero() && now.Before(st.nextTryAt)
+}
+
+func (m *cliUpdateManager) recordAutoFailure(machineID, kind, errMsg string, now time.Time) time.Duration {
+	key := normalizeRoutedMachine(machineID) + "\x00" + kind
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.autoFailBackoff == nil {
+		m.autoFailBackoff = map[string]cliAutoFailState{}
+	}
+	st := m.autoFailBackoff[key]
+	st.failures++
+	delay := cliAutoFailBaseBackoff
+	for i := 1; i < st.failures && delay < cliAutoFailMaxBackoff; i++ {
+		delay *= 2
+	}
+	if delay > cliAutoFailMaxBackoff {
+		delay = cliAutoFailMaxBackoff
+	}
+	st.nextTryAt = now.Add(delay)
+	st.lastErr = truncateCLIOutput(errMsg, 180)
+	m.autoFailBackoff[key] = st
+	return delay
+}
+
+func (m *cliUpdateManager) clearAutoFailure(machineID, kind string) {
+	key := normalizeRoutedMachine(machineID) + "\x00" + kind
+	m.mu.Lock()
+	delete(m.autoFailBackoff, key)
+	m.mu.Unlock()
+}
+
+func (m *cliUpdateManager) needsAutoRefresh(now time.Time) bool {
+	fleetMachines := m.knownFleetMachines()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, k := range []string{"codex", "claude"} {
+		ue := m.upstream[k]
+		if ue.expiresAt.IsZero() || !now.Before(ue.expiresAt) {
+			return true
+		}
+	}
+	for _, fm := range fleetMachines {
+		if !fm.Local && !fm.Online {
+			continue
+		}
+		me := m.machines[normalizeRoutedMachine(fm.ID)]
+		if me.status == "" || me.expiresAt.IsZero() || !now.Before(me.expiresAt) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *cliUpdateManager) runAutoUpgradePass(ctx context.Context, forceRefresh bool) cliAutoUpgradeReport {
+	var report cliAutoUpgradeReport
+	if m == nil || m.s == nil || !m.isAutoUpgradeEnabled() || ctx.Err() != nil {
+		return report
+	}
+	if !m.autoPassMu.TryLock() {
+		report.SkippedReentrant = true
+		return report
+	}
+	defer m.autoPassMu.Unlock()
+
+	if forceRefresh || m.needsAutoRefresh(m.now()) {
+		m.refreshAllSync(ctx)
+		if !m.isAutoUpgradeEnabled() || ctx.Err() != nil {
+			return report
+		}
+	}
+
+	snap := m.snapshot(false)
+	now := m.now()
+	type autoCandidate struct {
+		machine     string
+		machineName string
+		kind        string
+		from        string
+		isRouter    bool
+		periodicAgy bool
+	}
+	var cands []autoCandidate
+	for _, ms := range snap.Machines {
+		if !ms.Online || ms.Status != "ok" {
+			continue
+		}
+		mid := normalizeRoutedMachine(ms.ID)
+		for _, k := range cliUpdateKinds {
+			iv, ok := ms.Items[k]
+			if !ok || !iv.Installed || !iv.CanAutoUpgrade {
+				continue
+			}
+			periodicAgy := false
+			if !iv.HasUpdate {
+				if k != "agy" || !m.isAgyAutoCheckDue(mid, now) {
+					continue
+				}
+				periodicAgy = true
+			}
+			if m.isAutoBackedOff(mid, k, now) {
+				report.SkippedBackoff++
+				continue
+			}
+			isRouter := iv.IsRouter || (m.s.sup != nil && m.s.sup.isActiveRouterEngine(mid, k))
+			cands = append(cands, autoCandidate{
+				machine:     mid,
+				machineName: ms.Name,
+				kind:        k,
+				from:        iv.Version,
+				isRouter:    isRouter,
+				periodicAgy: periodicAgy,
+			})
+		}
+	}
+
+	runOne := func(c autoCandidate) {
+		item := CLIApplyAllItemResult{
+			Machine:     c.machine,
+			MachineName: c.machineName,
+			Kind:        c.kind,
+			From:        c.from,
+			IsRouter:    c.isRouter,
+		}
+		if c.machine != "" {
+			if m.s.fleet == nil {
+				item.Status = "failed"
+				item.Error = "节点列表不可用"
+				m.recordAutoFailure(c.machine, c.kind, item.Error, m.now())
+				report.Failed = append(report.Failed, item)
+				return
+			}
+			if _, err := m.s.fleet.machine(c.machine); err != nil {
+				item.Status = "skipped_busy"
+				item.Reason = "节点离线（" + c.machine + "）"
+				report.SkippedBusy = append(report.SkippedBusy, item)
+				return
+			}
+		}
+		if m.s.sup != nil {
+			if idle, reason := m.s.sup.isMachineEngineIdleForCLIUpgrade(c.machine, c.kind); !idle {
+				item.Status = "skipped_busy"
+				item.Reason = reason
+				report.SkippedBusy = append(report.SkippedBusy, item)
+				return
+			}
+		} else if c.machine == "" && m.s.engines != nil && m.s.engines.ActiveWorkCountForKind(c.kind) > 0 {
+			item.Status = "skipped_busy"
+			item.Reason = fmt.Sprintf("本机存在活跃的 %s 引擎会话", firstNonEmpty(agentNames[c.kind], c.kind))
+			report.SkippedBusy = append(report.SkippedBusy, item)
+			return
+		}
+		if !m.tryAcquireApply(c.machine, c.kind) {
+			item.Status = "skipped_busy"
+			item.Reason = "该引擎升级已在进行中"
+			report.SkippedBusy = append(report.SkippedBusy, item)
+			return
+		}
+		defer m.releaseApply(c.machine, c.kind)
+
+		var (
+			code int
+			res  cliLocalUpgradeResult
+		)
+		if c.machine == "" {
+			code, res = m.s.executeLocalCLIUpgrade(ctx, c.kind)
+		} else {
+			code, res = m.s.forwardNodeCLIUpgrade(ctx, c.machine, c.kind)
+		}
+		if res.From != "" {
+			item.From = res.From
+		}
+		if res.Busy || code == http.StatusConflict {
+			item.Status = "skipped_busy"
+			item.Reason = firstNonEmpty(res.Error, "当前存在活跃任务，已跳过")
+			report.SkippedBusy = append(report.SkippedBusy, item)
+			return
+		}
+		if res.ManualOnly {
+			if res.Item.Kind != "" {
+				m.updateCachedMachineItem(c.machine, res.Item)
+			}
+			item.Status = "skipped_manual"
+			item.Reason = firstNonEmpty(res.Error, "当前安装方式需手动升级")
+			item.RecommendedCmd = res.RecommendedCmd
+			report.SkippedManual = append(report.SkippedManual, item)
+			return
+		}
+		if code != http.StatusOK || !res.OK {
+			item.Status = "failed"
+			item.Error = firstNonEmpty(res.Error, "CLI 自动升级失败")
+			delay := m.recordAutoFailure(c.machine, c.kind, item.Error, m.now())
+			log.Printf("cli auto-upgrade: failed %s/%s (%s), backoff %s", firstNonEmpty(c.machineName, firstNonEmpty(c.machine, "hub")), c.kind, truncateCLIOutput(item.Error, 160), delay)
+			report.Failed = append(report.Failed, item)
+			return
+		}
+		m.clearAutoFailure(c.machine, c.kind)
+		if c.kind == "agy" {
+			m.recordAgyAutoRun(c.machine, m.now())
+		}
+		if res.Item.Kind != "" {
+			m.updateCachedMachineItem(c.machine, res.Item)
+		} else {
+			m.refreshMachine(ctx, c.machine)
+		}
+		item.To = res.To
+		item.Changed = res.Changed
+		if res.Changed {
+			m.s.invalidateMachineModels(c.machine, c.kind)
+			item.Status = "upgraded"
+			report.Upgraded = append(report.Upgraded, item)
+		} else {
+			item.Status = "checked"
+			report.Checked = append(report.Checked, item)
+		}
+	}
+
+	for _, c := range cands {
+		if !m.isAutoUpgradeEnabled() || ctx.Err() != nil {
+			break
+		}
+		runOne(c)
+	}
+
+	if len(report.Upgraded) > 0 || len(report.Checked) > 0 || len(report.SkippedBusy) > 0 || len(report.SkippedManual) > 0 || len(report.Failed) > 0 || report.SkippedBackoff > 0 {
+		log.Printf("cli auto-upgrade: upgraded=%d checked=%d skipped_busy=%d skipped_manual=%d skipped_backoff=%d failed=%d",
+			len(report.Upgraded), len(report.Checked), len(report.SkippedBusy), len(report.SkippedManual), report.SkippedBackoff, len(report.Failed))
+	}
+	return report
+}
+
+func (s *Server) runCLIUpdateLoop(ctx context.Context) {
+	if s == nil || s.node {
+		return
+	}
+	m := s.cliUpdateMgr()
+	initDelay := m.autoInitDelay
+	if initDelay <= 0 {
+		initDelay = cliAutoInitDelay
+	}
+	checkInterval := m.autoCheckInterval
+	if checkInterval <= 0 {
+		checkInterval = cliUpdateCacheTTL
+	}
+	retryInterval := m.autoIdleRetryInterval
+	if retryInterval <= 0 {
+		retryInterval = cliAutoIdleRetryInterval
+	}
+	initTimer := time.NewTimer(initDelay)
+	select {
+	case <-ctx.Done():
+		initTimer.Stop()
+		return
+	case <-m.wakeCh:
+		initTimer.Stop()
+	case <-initTimer.C:
+	}
+	var lastFullCheck time.Time
+	for ctx.Err() == nil {
+		force := m.consumeForceNextCheck()
+		if !force && (lastFullCheck.IsZero() || m.now().Sub(lastFullCheck) >= checkInterval) {
+			force = true
+		}
+		wait := checkInterval
+		if m.isAutoUpgradeEnabled() {
+			rep := m.runAutoUpgradePass(ctx, force)
+			if force {
+				lastFullCheck = m.now()
+			}
+			if len(rep.SkippedBusy) > 0 {
+				wait = retryInterval
+			}
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-m.wakeCh:
+			t.Stop()
+		case <-t.C:
+		}
+	}
 }
 
 // ---------------------------------------------------------------- HTTP handlers
@@ -2247,6 +2787,9 @@ func (s *Server) handleCLIUpdates(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleCLIUpdatesCheck(w http.ResponseWriter, r *http.Request) {
 	u := s.cliUpdateMgr()
 	u.refreshAllSync(r.Context())
+	if u.isAutoUpgradeEnabled() {
+		u.signalWake()
+	}
 	writeJSON(w, http.StatusOK, u.snapshot(false))
 }
 

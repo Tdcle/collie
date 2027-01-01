@@ -8,9 +8,11 @@ import (
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -1126,5 +1128,568 @@ func TestCLIUpdateAuthOwnerOnly(t *testing.T) {
 		if wUnauth.Code != http.StatusUnauthorized {
 			t.Fatalf("unauthenticated must get 401 on %s %s, got %d", ep.method, ep.path, wUnauth.Code)
 		}
+	}
+}
+
+func TestCLIUpdateVoltaHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_CLI_VOLTA_HELPER") != "1" {
+		return
+	}
+	var args []string
+	for i, a := range os.Args {
+		if a == "--" {
+			args = os.Args[i+1:]
+			break
+		}
+	}
+	if outPath := os.Getenv("GO_CLI_VOLTA_ARGS_FILE"); outPath != "" {
+		b, _ := json.Marshal(args)
+		_ = os.WriteFile(outPath, b, 0o600)
+	}
+	if os.Getenv("GO_CLI_VOLTA_HELPER_FAIL") == "1" {
+		fmt.Fprintln(os.Stderr, "volta mock failure")
+		os.Exit(2)
+	}
+	fmt.Printf("volta mock ok: %v\n", args)
+	os.Exit(0)
+}
+
+func TestCLIUpdateVoltaClassification(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	// 1. Windows default %LOCALAPPDATA%\Volta\bin shims for claude & codex.
+	mgr := newCLIUpdateManager(nil)
+	mgr.goos = "windows"
+	mgr.goarch = "amd64"
+	mgr.voltaHomeFn = func() string { return "" }
+	mgr.voltaBinFn = func(string) string { return `C:\Program Files\Volta\volta.exe` }
+	mgr.writableDirFn = func(string) bool { return true }
+	mgr.npmPrefixFn = func(context.Context) (string, bool) { return `C:\Users\26422\AppData\Roaming\npm`, true }
+
+	winClaude := CLILocalVersion{Kind: "claude", Installed: true}
+	mgr.inspectCLIInstall(ctx, "claude", `C:\Users\26422\AppData\Local\Volta\bin\claude.cmd`, &winClaude)
+	if winClaude.InstallType != "volta" || !winClaude.CanAutoUpgrade || winClaude.RecommendedCmd != "volta install @anthropic-ai/claude-code@latest" {
+		t.Fatalf("unexpected Windows Volta claude classification: %+v", winClaude)
+	}
+	winCodex := CLILocalVersion{Kind: "codex", Installed: true}
+	mgr.inspectCLIInstall(ctx, "codex", `C:\Users\26422\AppData\Local\Volta\bin\codex.cmd`, &winCodex)
+	if winCodex.InstallType != "volta" || !winCodex.CanAutoUpgrade || winCodex.RecommendedCmd != "volta install @openai/codex@latest" {
+		t.Fatalf("unexpected Windows Volta codex classification: %+v", winCodex)
+	}
+
+	// 2. Custom VOLTA_HOME on both Windows and Unix.
+	mgr.voltaHomeFn = func() string { return `D:\CustomV` }
+	winCustom := CLILocalVersion{Kind: "claude", Installed: true}
+	mgr.inspectCLIInstall(ctx, "claude", `D:\CustomV\bin\claude.cmd`, &winCustom)
+	if winCustom.InstallType != "volta" || !winCustom.CanAutoUpgrade || winCustom.RecommendedCmd != "volta install @anthropic-ai/claude-code@latest" {
+		t.Fatalf("expected custom Windows VOLTA_HOME detected, got %+v", winCustom)
+	}
+
+	mgr.goos = "linux"
+	mgr.voltaHomeFn = func() string { return "/opt/my-volta" }
+	mgr.voltaBinFn = func(string) string { return "/opt/my-volta/bin/volta" }
+	unixCustom := CLILocalVersion{Kind: "codex", Installed: true}
+	mgr.inspectCLIInstall(ctx, "codex", "/opt/my-volta/bin/codex", &unixCustom)
+	if unixCustom.InstallType != "volta" || !unixCustom.CanAutoUpgrade || unixCustom.RecommendedCmd != "volta install @openai/codex@latest" {
+		t.Fatalf("expected custom Unix VOLTA_HOME detected, got %+v", unixCustom)
+	}
+
+	// 3. Unix ~/.volta/bin/codex symlinked to ELF volta-shim (or direct ELF in .volta/bin)
+	// must classify as volta, NOT standalone_binary.
+	mgr.voltaHomeFn = func() string { return "" }
+	voltaUnixRoot := filepath.Join(tmp, "home", ".volta")
+	voltaUnixBin := filepath.Join(voltaUnixRoot, "bin")
+	voltaTools := filepath.Join(voltaUnixRoot, "tools")
+	voltaShim := filepath.Join(tmp, "shim-store", "volta-shim")
+	for _, d := range []string{voltaUnixBin, voltaTools, filepath.Dir(voltaShim)} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(voltaShim, []byte{0x7f, 'E', 'L', 'F', 0, 0, 0, 0}, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	codexVoltaUnix := filepath.Join(voltaUnixBin, "codex")
+	if err := os.Symlink(voltaShim, codexVoltaUnix); err != nil {
+		// Restricted Windows environments may disallow symlinks; fall back to direct ELF shim file.
+		if werr := os.WriteFile(codexVoltaUnix, []byte{0x7f, 'E', 'L', 'F', 0, 0, 0, 0}, 0o755); werr != nil {
+			t.Fatal(werr)
+		}
+	}
+	unixShimInfo := CLILocalVersion{Kind: "codex", Installed: true}
+	mgr.inspectCLIInstall(ctx, "codex", codexVoltaUnix, &unixShimInfo)
+	if unixShimInfo.InstallType != "volta" || !unixShimInfo.CanAutoUpgrade || unixShimInfo.RecommendedCmd != "volta install @openai/codex@latest" {
+		t.Fatalf("expected Unix .volta/bin ELF shim classified as volta (not standalone_binary), got %+v", unixShimInfo)
+	}
+
+	// 4. Missing volta executable degrades cleanly with correct volta install command.
+	mgr.voltaBinFn = func(string) string { return "" }
+	mgr.goos = "windows"
+	noVolta := CLILocalVersion{Kind: "claude", Installed: true}
+	mgr.inspectCLIInstall(ctx, "claude", `C:\Users\26422\AppData\Local\Volta\bin\claude.cmd`, &noVolta)
+	if noVolta.InstallType != "volta" || noVolta.CanAutoUpgrade || noVolta.RecommendedCmd != "volta install @anthropic-ai/claude-code@latest" {
+		t.Fatalf("expected missing volta to disable auto-upgrade with volta cmd, got %+v", noVolta)
+	}
+	if !strings.Contains(strings.ToLower(noVolta.UpgradeReason), "volta") {
+		t.Fatalf("expected clear missing-volta reason, got %+v", noVolta)
+	}
+
+	// 5. Unwritable Volta root, bin, or tools dir disables auto-upgrade cleanly.
+	mgr.goos = "linux"
+	mgr.voltaBinFn = func(string) string { return filepath.Join(voltaUnixBin, "volta") }
+	for _, blocked := range []string{voltaUnixRoot, voltaUnixBin, voltaTools} {
+		mgr.writableDirFn = func(dir string) bool { return filepath.Clean(dir) != filepath.Clean(blocked) }
+		ro := CLILocalVersion{Kind: "codex", Installed: true}
+		mgr.inspectCLIInstall(ctx, "codex", codexVoltaUnix, &ro)
+		if ro.InstallType != "volta" || ro.CanAutoUpgrade || ro.RecommendedCmd != "volta install @openai/codex@latest" {
+			t.Fatalf("expected unwritable %s to disable volta auto-upgrade, got %+v", blocked, ro)
+		}
+		if !strings.Contains(ro.UpgradeReason, "不可写") || !strings.Contains(ro.UpgradeReason, blocked) {
+			t.Fatalf("expected unwritable reason naming %s, got %+v", blocked, ro)
+		}
+	}
+}
+
+func TestCLIUpdateVoltaUpgradeExecution(t *testing.T) {
+	s, _, _ := cliUpdateAuthFixture(t)
+	tmp := t.TempDir()
+	voltaRoot := filepath.Join(tmp, "Volta")
+	voltaBinDir := filepath.Join(voltaRoot, "bin")
+	if err := os.MkdirAll(filepath.Join(voltaRoot, "tools"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(voltaBinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	shimName := "claude"
+	if runtime.GOOS == "windows" {
+		shimName = "claude.cmd"
+	}
+	claudeShim := filepath.Join(voltaBinDir, shimName)
+	if err := os.WriteFile(claudeShim, []byte("@echo off\r\necho shim\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	argsFile := filepath.Join(tmp, "volta-args.json")
+	mgr := s.cliUpdateMgr()
+	mgr.voltaHomeFn = func() string { return voltaRoot }
+	mgr.voltaBinFn = func(string) string { return "volta-mock" }
+	mgr.lookupBinFn = func(name, _ string) string {
+		if name == "claude" {
+			return claudeShim
+		}
+		return ""
+	}
+	mgr.probeCmdFn = func(context.Context, string, string) (string, error) {
+		if _, err := os.Stat(argsFile); err == nil {
+			return "2.1.358 (Claude Code)", nil
+		}
+		return "2.1.350 (Claude Code)", nil
+	}
+	mgr.execUpgradeCmdFn = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		if name != "volta-mock" {
+			t.Errorf("expected volta-mock binary, got %q", name)
+		}
+		cmdArgs := append([]string{"-test.run=TestCLIUpdateVoltaHelperProcess", "--"}, args...)
+		cmd := exec.CommandContext(ctx, os.Args[0], cmdArgs...)
+		cmd.Env = append(os.Environ(), "GO_WANT_CLI_VOLTA_HELPER=1", "GO_CLI_VOLTA_ARGS_FILE="+argsFile)
+		return cmd
+	}
+
+	localKey := s.scopeFor("claude").key(s.home)
+	modelCache.Lock()
+	modelCache.m[localKey] = modelMark{at: time.Now(), expires: time.Now().Add(time.Hour), info: &ModelInfo{Kind: "claude", Models: []ModelOpt{{ID: "old"}}}}
+	modelCache.Unlock()
+	t.Cleanup(func() {
+		modelCache.Lock()
+		delete(modelCache.m, localKey)
+		modelCache.Unlock()
+	})
+
+	code, res := s.executeLocalCLIUpgrade(context.Background(), "claude")
+	if code != http.StatusOK || !res.OK || res.From != "2.1.350" || res.To != "2.1.358" || !res.Changed {
+		t.Fatalf("unexpected volta upgrade result: code=%d res=%+v", code, res)
+	}
+	if res.Item.InstallType != "volta" {
+		t.Fatalf("expected post-probe install_type=volta, got %+v", res.Item)
+	}
+	rawArgs, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("helper subprocess did not record args: %v", err)
+	}
+	var gotArgs []string
+	if err := json.Unmarshal(rawArgs, &gotArgs); err != nil {
+		t.Fatal(err)
+	}
+	wantArgs := []string{"install", "@anthropic-ai/claude-code@latest"}
+	if len(gotArgs) != len(wantArgs) || gotArgs[0] != wantArgs[0] || gotArgs[1] != wantArgs[1] {
+		t.Fatalf("volta args = %v, want %v", gotArgs, wantArgs)
+	}
+	modelCache.Lock()
+	_, stillCached := modelCache.m[localKey]
+	modelCache.Unlock()
+	if stillCached {
+		t.Fatalf("expected local claude model cache invalidated after volta upgrade")
+	}
+}
+
+func TestSettingsCLIAutoUpgradePersistenceAndSnapshot(t *testing.T) {
+	s, sp, handler := cliUpdateAuthFixture(t)
+	mgr := s.cliUpdateMgr()
+
+	// 1. Legacy settings JSON without cli_auto_upgrade defaults to false.
+	legacyJSON := `{"router_kind":"codex","worker_kind":"codex","worker_cwd":"~","notify_level":"normal","update_policy":"notify"}`
+	if _, err := sp.db.Exec(`INSERT OR REPLACE INTO kv(k, v) VALUES ('settings', ?)`, legacyJSON); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := loadState(sp.db, s.home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Settings.CLIAutoUpgrade {
+		t.Fatalf("expected legacy cli_auto_upgrade=false, got true")
+	}
+
+	wGetSet := cliUpdateReq(handler, http.MethodGet, "/api/super/settings", nil, "owner")
+	if wGetSet.Code != http.StatusOK || !strings.Contains(wGetSet.Body.String(), `"cli_auto_upgrade":false`) {
+		t.Fatalf("expected GET /api/super/settings to expose cli_auto_upgrade:false, got %d %s", wGetSet.Code, wGetSet.Body.String())
+	}
+	wGetCLI := cliUpdateReq(handler, http.MethodGet, "/api/cli/updates", nil, "owner")
+	if wGetCLI.Code != http.StatusOK || !strings.Contains(wGetCLI.Body.String(), `"auto_upgrade":false`) {
+		t.Fatalf("expected GET /api/cli/updates to expose auto_upgrade:false, got %d %s", wGetCLI.Code, wGetCLI.Body.String())
+	}
+
+	// 2. Partial POST enabling cli_auto_upgrade persists, updates snapshot, and wakes loop with forceNextCheck.
+	wOn := cliUpdateReq(handler, http.MethodPost, "/api/super/settings", map[string]any{
+		"settings": map[string]any{"cli_auto_upgrade": true},
+	}, "owner")
+	if wOn.Code != http.StatusOK || !strings.Contains(wOn.Body.String(), `"cli_auto_upgrade":true`) {
+		t.Fatalf("enable cli_auto_upgrade failed: %d %s", wOn.Code, wOn.Body.String())
+	}
+	reloaded, err := loadState(sp.db, s.home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reloaded.Settings.CLIAutoUpgrade || reloaded.Settings.RouterKind != "codex" || reloaded.Settings.UpdatePolicy != UpdatePolicyNotify {
+		t.Fatalf("unexpected reloaded settings after partial toggle: %+v", reloaded.Settings)
+	}
+	wGetCLI2 := cliUpdateReq(handler, http.MethodGet, "/api/cli/updates", nil, "owner")
+	if wGetCLI2.Code != http.StatusOK || !strings.Contains(wGetCLI2.Body.String(), `"auto_upgrade":true`) {
+		t.Fatalf("expected GET /api/cli/updates auto_upgrade:true, got %d %s", wGetCLI2.Code, wGetCLI2.Body.String())
+	}
+	select {
+	case <-mgr.wakeCh:
+	default:
+		t.Fatalf("expected enabling cli_auto_upgrade to signal wakeCh")
+	}
+	if !mgr.consumeForceNextCheck() {
+		t.Fatalf("expected enabling cli_auto_upgrade to set forceNextCheck=true")
+	}
+
+	// 3. Full settings POST omitting cli_auto_upgrade preserves true.
+	wFull := cliUpdateReq(handler, http.MethodPost, "/api/super/settings", map[string]any{
+		"settings": map[string]any{
+			"router_kind": "codex", "worker_kind": "codex", "worker_cwd": "~", "notify_level": "normal",
+		},
+	}, "owner")
+	if wFull.Code != http.StatusOK || !strings.Contains(wFull.Body.String(), `"cli_auto_upgrade":true`) {
+		t.Fatalf("full settings save must preserve cli_auto_upgrade:true, got %d %s", wFull.Code, wFull.Body.String())
+	}
+
+	// 4. Explicit disable persists false.
+	wOff := cliUpdateReq(handler, http.MethodPost, "/api/super/settings", map[string]any{
+		"settings": map[string]any{"cli_auto_upgrade": false},
+	}, "owner")
+	if wOff.Code != http.StatusOK || !strings.Contains(wOff.Body.String(), `"cli_auto_upgrade":false`) {
+		t.Fatalf("disable cli_auto_upgrade failed: %d %s", wOff.Code, wOff.Body.String())
+	}
+	reloadedOff, err := loadState(sp.db, s.home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloadedOff.Settings.CLIAutoUpgrade {
+		t.Fatalf("expected persisted cli_auto_upgrade=false after disabling")
+	}
+}
+
+func TestCLIUpdateAutoUpgradeIdleAndBusyAndAgyCadence(t *testing.T) {
+	s, sp, _ := cliUpdateAuthFixture(t)
+	tmp := t.TempDir()
+	codexBin := filepath.Join(tmp, "codex")
+	agyBin := filepath.Join(tmp, "agy")
+	if err := os.WriteFile(codexBin, []byte{0x7f, 'E', 'L', 'F', 0, 0, 0, 0}, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(agyBin, []byte{0x7f, 'E', 'L', 'F', 0, 0, 0, 0}, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var curNowNano atomic.Int64
+	baseNow := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	curNowNano.Store(baseNow.UnixNano())
+	setNow := func(ts time.Time) { curNowNano.Store(ts.UnixNano()) }
+
+	var (
+		node1ClaudeCalls atomic.Int32
+		node1ClaudeFail  atomic.Bool
+		node1AgyCalls    atomic.Int32
+		node2ClaudeCalls atomic.Int32
+		node2AgyCalls    atomic.Int32
+		hubCodexCalls    atomic.Int32
+		hubAgyCalls      atomic.Int32
+	)
+	nodeSrv := func(id string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Kind string `json:"kind"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			switch id + ":" + req.Kind {
+			case "node1:claude":
+				node1ClaudeCalls.Add(1)
+				if node1ClaudeFail.Load() {
+					w.WriteHeader(http.StatusBadGateway)
+					_ = json.NewEncoder(w).Encode(cliLocalUpgradeResult{Kind: "claude", Error: "mock fail"})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(cliLocalUpgradeResult{
+					OK: true, Kind: "claude", From: "2.1.350", To: "2.1.358", Changed: true,
+					Item: CLILocalVersion{Kind: "claude", Installed: true, Version: "2.1.358", InstallType: "volta", CanAutoUpgrade: true},
+				})
+			case "node1:agy":
+				node1AgyCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(cliLocalUpgradeResult{
+					OK: true, Kind: "agy", From: "1.6.7", To: "1.6.7", Changed: false,
+					Item: CLILocalVersion{Kind: "agy", Installed: true, Version: "1.6.7", InstallType: "agy_self", CanAutoUpgrade: true},
+				})
+			case "node2:claude":
+				node2ClaudeCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(cliLocalUpgradeResult{
+					OK: true, Kind: "claude", From: "2.1.350", To: "2.1.358", Changed: true,
+					Item: CLILocalVersion{Kind: "claude", Installed: true, Version: "2.1.358", InstallType: "volta", CanAutoUpgrade: true},
+				})
+			case "node2:agy":
+				node2AgyCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(cliLocalUpgradeResult{
+					OK: true, Kind: "agy", From: "1.6.7", To: "1.6.7", Changed: false,
+					Item: CLILocalVersion{Kind: "agy", Installed: true, Version: "1.6.7", InstallType: "agy_self", CanAutoUpgrade: true},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+	}
+	n1Srv := nodeSrv("node1")
+	defer n1Srv.Close()
+	n2Srv := nodeSrv("node2")
+	defer n2Srv.Close()
+
+	attachMockNode := func(id, name, rawURL string) {
+		s.fleet.attach(&Machine{ID: id, Name: name, OS: "windows/amd64", Online: true})
+		s.fleet.mu.Lock()
+		s.fleet.remote[id].client = &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				cp := req.Clone(req.Context())
+				cp.URL.Scheme = "http"
+				cp.URL.Host = strings.TrimPrefix(rawURL, "http://")
+				return http.DefaultTransport.RoundTrip(cp)
+			}),
+		}
+		s.fleet.mu.Unlock()
+	}
+	attachMockNode("node1", "Node1", n1Srv.URL)
+	attachMockNode("node2", "Node2", n2Srv.URL)
+
+	var hubCodexVer atomic.Value
+	hubCodexVer.Store("codex-cli 0.177.3")
+	mgr := s.cliUpdateMgr()
+	mgr.goos = "linux"
+	mgr.goarch = "amd64"
+	mgr.nowFn = func() time.Time { return time.Unix(0, curNowNano.Load()) }
+	mgr.writableDirFn = func(string) bool { return true }
+	mgr.lookupBinFn = func(name, _ string) string {
+		switch name {
+		case "codex":
+			return codexBin
+		case "agy":
+			return agyBin
+		default:
+			return ""
+		}
+	}
+	mgr.probeCmdFn = func(_ context.Context, kind, _ string) (string, error) {
+		if kind == "codex" {
+			return hubCodexVer.Load().(string), nil
+		}
+		return "1.6.7", nil
+	}
+	mgr.runUpgradeFn = func(_ context.Context, kind string, _ CLILocalVersion) (string, error) {
+		if kind == "codex" {
+			hubCodexCalls.Add(1)
+			hubCodexVer.Store("codex-cli 0.180.0")
+			return "codex upgraded", nil
+		}
+		hubAgyCalls.Add(1)
+		return "agy checked", nil
+	}
+
+	exp := baseNow.Add(cliUpdateCacheTTL)
+	mgr.mu.Lock()
+	mgr.upstream["codex"] = cliUpstreamCacheEntry{latest: "0.180.0", checkedAt: baseNow, expiresAt: exp}
+	mgr.upstream["claude"] = cliUpstreamCacheEntry{latest: "2.1.358", checkedAt: baseNow, expiresAt: exp}
+	mgr.machines[""] = cliMachineCacheEntry{
+		status: "ok", probedAt: baseNow, expiresAt: exp,
+		items: map[string]CLILocalVersion{
+			"codex": {Kind: "codex", Installed: true, Version: "0.177.3", InstallType: "standalone_binary", CanAutoUpgrade: true, TargetPath: codexBin, BinPath: codexBin, TargetTriple: "x86_64-unknown-linux-musl"},
+			"agy":   {Kind: "agy", Installed: true, Version: "1.6.7", InstallType: "agy_self", CanAutoUpgrade: true, BinPath: agyBin},
+		},
+	}
+	mgr.machines["node1"] = cliMachineCacheEntry{
+		status: "ok", probedAt: baseNow, expiresAt: exp,
+		items: map[string]CLILocalVersion{
+			"claude": {Kind: "claude", Installed: true, Version: "2.1.350", InstallType: "volta", CanAutoUpgrade: true},
+			"agy":    {Kind: "agy", Installed: true, Version: "1.6.7", InstallType: "agy_self", CanAutoUpgrade: true},
+		},
+	}
+	mgr.machines["node2"] = cliMachineCacheEntry{
+		status: "ok", probedAt: baseNow, expiresAt: exp,
+		items: map[string]CLILocalVersion{
+			"claude": {Kind: "claude", Installed: true, Version: "2.1.350", InstallType: "volta", CanAutoUpgrade: true},
+			"agy":    {Kind: "agy", Installed: true, Version: "1.6.7", InstallType: "agy_self", CanAutoUpgrade: true},
+		},
+	}
+	mgr.mu.Unlock()
+
+	s.cacheMachineModels("hub\x00codex", &ModelInfo{Kind: "codex", Models: []ModelOpt{{ID: "old"}}})
+
+	// 1. Disabled -> zero upgrades.
+	repOff := mgr.runAutoUpgradePass(context.Background(), false)
+	if len(repOff.Upgraded) != 0 || len(repOff.Checked) != 0 || hubCodexCalls.Load() != 0 {
+		t.Fatalf("expected no actions while cli_auto_upgrade=false, got %+v", repOff)
+	}
+
+	// 2. Enable + busy guards: node1/claude has active worker, node2/claude has apply lock held,
+	//    node2/agy is active router with live turn.
+	sp.mu.Lock()
+	sp.st.Settings.CLIAutoUpgrade = true
+	sp.st.Settings.RouterMachine = "node2"
+	sp.st.Settings.RouterKind = "agy"
+	sp.routerAskedAt = baseNow
+	sp.st.Workers["w-busy"] = &Worker{Name: "w-busy", Machine: "node1", Kind: "claude", Status: "working"}
+	sp.mu.Unlock()
+
+	if !mgr.tryAcquireApply("node2", "claude") {
+		t.Fatal("failed to hold apply lock")
+	}
+	rep1 := mgr.runAutoUpgradePass(context.Background(), false)
+	mgr.releaseApply("node2", "claude")
+
+	if hubCodexCalls.Load() != 1 || hubAgyCalls.Load() != 1 || node1AgyCalls.Load() != 1 {
+		t.Fatalf("expected idle hub codex/agy and node1 agy executed once, got hubCodex=%d hubAgy=%d node1Agy=%d",
+			hubCodexCalls.Load(), hubAgyCalls.Load(), node1AgyCalls.Load())
+	}
+	if node1ClaudeCalls.Load() != 0 || node2ClaudeCalls.Load() != 0 || node2AgyCalls.Load() != 0 {
+		t.Fatalf("busy/locked items must be skipped, got n1Claude=%d n2Claude=%d n2Agy=%d",
+			node1ClaudeCalls.Load(), node2ClaudeCalls.Load(), node2AgyCalls.Load())
+	}
+	if len(rep1.Upgraded) != 1 || len(rep1.Checked) != 2 || len(rep1.SkippedBusy) != 3 {
+		t.Fatalf("unexpected pass1 report: upgraded=%d checked=%d skipped_busy=%d", len(rep1.Upgraded), len(rep1.Checked), len(rep1.SkippedBusy))
+	}
+	s.modelCacheMu.Lock()
+	_, hubCodexCached := s.modelCache["hub\x00codex"]
+	s.modelCacheMu.Unlock()
+	if hubCodexCached {
+		t.Fatalf("expected hub codex model cache invalidated after auto-upgrade")
+	}
+
+	// 3. Queued trigger targeting router must ALSO block node2/agy without recording agyLastAutoAt.
+	sp.mu.Lock()
+	sp.routerAskedAt = time.Time{}
+	sp.st.Triggers = append(sp.st.Triggers, &Trigger{ID: "trig-r1", Status: "queued", Targets: []string{routerName}})
+	sp.mu.Unlock()
+	node1ClaudeFail.Store(true)
+	sp.mu.Lock()
+	sp.st.Workers["w-busy"].Status = "idle"
+	sp.mu.Unlock()
+
+	rep2 := mgr.runAutoUpgradePass(context.Background(), false)
+	if node2AgyCalls.Load() != 0 {
+		t.Fatalf("queued router trigger must block node2/agy, got calls=%d", node2AgyCalls.Load())
+	}
+	if hubAgyCalls.Load() != 1 || node1AgyCalls.Load() != 1 {
+		t.Fatalf("agy must not re-run within 6h cadence, got hubAgy=%d node1Agy=%d", hubAgyCalls.Load(), node1AgyCalls.Load())
+	}
+	if node1ClaudeCalls.Load() != 1 || node2ClaudeCalls.Load() != 1 || len(rep2.Failed) != 1 {
+		t.Fatalf("expected node1/claude fail+backoff and node2/claude upgrade, got n1=%d n2=%d failed=%d",
+			node1ClaudeCalls.Load(), node2ClaudeCalls.Load(), len(rep2.Failed))
+	}
+
+	// 4. Advance +5m (within 15m backoff): node1/claude is in backoff (skipped), node2/agy (now idle) runs
+	//    because it never recorded a run, while hub/agy and node1/agy still wait for 6h cadence.
+	setNow(baseNow.Add(5 * time.Minute))
+	sp.mu.Lock()
+	sp.st.Triggers = nil
+	sp.mu.Unlock()
+	mgr.mu.Lock()
+	exp2 := baseNow.Add(8 * time.Hour)
+	for k, ue := range mgr.upstream {
+		ue.expiresAt = exp2
+		mgr.upstream[k] = ue
+	}
+	for k, me := range mgr.machines {
+		me.expiresAt = exp2
+		mgr.machines[k] = me
+	}
+	mgr.mu.Unlock()
+
+	rep3 := mgr.runAutoUpgradePass(context.Background(), false)
+	if rep3.SkippedBackoff != 1 || node1ClaudeCalls.Load() != 1 {
+		t.Fatalf("expected node1/claude skipped by backoff at +5m, got skipped_backoff=%d calls=%d", rep3.SkippedBackoff, node1ClaudeCalls.Load())
+	}
+	if node2AgyCalls.Load() != 1 || hubAgyCalls.Load() != 1 || node1AgyCalls.Load() != 1 {
+		t.Fatalf("expected only previously-skipped node2/agy to run at +5m, got n2Agy=%d hubAgy=%d n1Agy=%d",
+			node2AgyCalls.Load(), hubAgyCalls.Load(), node1AgyCalls.Load())
+	}
+
+	// 5. Advance to +25m (past 15m backoff): node1/claude retries and fails -> 30m backoff.
+	setNow(baseNow.Add(25 * time.Minute))
+	rep4 := mgr.runAutoUpgradePass(context.Background(), false)
+	if len(rep4.Failed) != 1 || node1ClaudeCalls.Load() != 2 {
+		t.Fatalf("expected node1/claude retry+fail at +25m, got failed=%d calls=%d", len(rep4.Failed), node1ClaudeCalls.Load())
+	}
+	// +45m is still within the doubled 30m backoff (25m+30m = 55m).
+	setNow(baseNow.Add(45 * time.Minute))
+	rep5 := mgr.runAutoUpgradePass(context.Background(), false)
+	if rep5.SkippedBackoff != 1 || node1ClaudeCalls.Load() != 2 {
+		t.Fatalf("expected node1/claude skipped by doubled 30m backoff at +45m, got skipped_backoff=%d calls=%d", rep5.SkippedBackoff, node1ClaudeCalls.Load())
+	}
+
+	// 6. Advance to +6h: hub/agy & node1/agy become due again, node1/claude backoff expired and succeeds.
+	node1ClaudeFail.Store(false)
+	setNow(baseNow.Add(6 * time.Hour))
+	mgr.mu.Lock()
+	exp3 := baseNow.Add(12 * time.Hour)
+	for k, ue := range mgr.upstream {
+		ue.expiresAt = exp3
+		mgr.upstream[k] = ue
+	}
+	for k, me := range mgr.machines {
+		me.expiresAt = exp3
+		mgr.machines[k] = me
+	}
+	mgr.mu.Unlock()
+	_ = mgr.runAutoUpgradePass(context.Background(), false)
+	if hubAgyCalls.Load() != 2 || node1AgyCalls.Load() != 2 || node1ClaudeCalls.Load() != 3 {
+		t.Fatalf("expected +6h pass to re-run due agy checks and recovered claude, got hubAgy=%d n1Agy=%d n1Claude=%d",
+			hubAgyCalls.Load(), node1AgyCalls.Load(), node1ClaudeCalls.Load())
+	}
+
+	// 7. Re-entrancy guard returns SkippedReentrant=true.
+	mgr.autoPassMu.Lock()
+	repRe := mgr.runAutoUpgradePass(context.Background(), false)
+	mgr.autoPassMu.Unlock()
+	if !repRe.SkippedReentrant {
+		t.Fatalf("expected SkippedReentrant=true when autoPassMu held")
 	}
 }

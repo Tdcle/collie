@@ -221,7 +221,12 @@ func windowsDrives() []string { return nil }
 func codexDesktopProcRunning() bool { return false }
 
 func findBinPlatform(name, home string) string {
-	for _, d := range []string{".local/bin", ".npm-global/bin", ".bun/bin", "bin"} {
+	if vh := strings.TrimSpace(os.Getenv("VOLTA_HOME")); vh != "" {
+		if p := filepath.Join(vh, "bin", name); isFile(p) {
+			return p
+		}
+	}
+	for _, d := range []string{".local/bin", ".volta/bin", ".npm-global/bin", ".bun/bin", "bin"} {
 		if p := filepath.Join(home, d, name); isFile(p) {
 			return p
 		}

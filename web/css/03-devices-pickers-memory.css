@@ -79,6 +79,47 @@
   color: var(--attn); background: color-mix(in srgb, var(--surface) 80%, var(--attn-soft));
 }
 .cli-act-btn:disabled { opacity: .55; cursor: default; }
+.cli-icon-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; padding: 0; margin-left: 1px;
+  border: 0; border-radius: 4px; background: transparent;
+  color: var(--fg-3); opacity: .58; cursor: pointer; flex: none;
+  transition: opacity .12s, color .12s, background .12s;
+}
+.cli-icon-btn:hover:not(:disabled),
+.cli-icon-btn:focus-visible {
+  opacity: 1; color: var(--fg);
+  background: color-mix(in srgb, var(--fg) 7%, transparent);
+  outline: none;
+}
+.cli-icon-btn:disabled { opacity: .35; cursor: default; }
+.agent-chip .cli-icon-btn svg {
+  width: 11.5px; height: 11.5px; fill: none; stroke: currentColor; stroke-width: 1.9;
+  stroke-linecap: round; stroke-linejoin: round;
+}
+.cli-icon-btn.is-busy svg { animation: spin .9s linear infinite; }
+.cli-auto-toggle {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 2px 2px; border: 0; border-radius: 6px; background: transparent;
+  color: var(--fg-3); font: 500 12px/1 var(--sans); cursor: pointer; white-space: nowrap;
+  transition: color .12s;
+}
+.cli-auto-toggle:hover:not(:disabled),
+.cli-auto-toggle[aria-checked="true"] { color: var(--fg-2); }
+.cli-auto-toggle:disabled { opacity: .55; cursor: default; }
+.cli-auto-toggle:focus-visible { outline: none; }
+.cli-auto-toggle:focus-visible .cli-auto-track { box-shadow: 0 0 0 3px var(--signal-soft); }
+.cli-auto-track {
+  position: relative; display: inline-block; width: 28px; height: 16px;
+  border-radius: 999px; background: var(--line-2); transition: background .16s; flex: none;
+}
+.cli-auto-track::after {
+  content: ""; position: absolute; left: 2px; top: 2px;
+  width: 12px; height: 12px; border-radius: 50%; background: #fff;
+  box-shadow: 0 1px 2px rgba(0,0,0,.22); transition: transform .16s;
+}
+.cli-auto-toggle[aria-checked="true"] .cli-auto-track { background: var(--signal); }
+.cli-auto-toggle[aria-checked="true"] .cli-auto-track::after { transform: translateX(12px); }
 .card-h-acts { display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .card-h.dev-list-h { flex-wrap: wrap; row-gap: 8px; }
 .card-h.dev-list-h .card-h-main { flex: 1 1 auto; white-space: nowrap; }

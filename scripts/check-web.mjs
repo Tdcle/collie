@@ -12767,6 +12767,7 @@ async function runCLIUpdatesTests() {
     checked_at: 1800000000000,
     ttl_seconds: 21600,
     refreshing: false,
+    auto_upgrade: false,
     outdated_count: 2,
     outdated: [
       { machine: "", machine_name: "Hub", kind: "codex", current: "0.177.3", latest: "0.180.0", source: "npm" },
@@ -12811,6 +12812,8 @@ async function runCLIUpdatesTests() {
   };
 
   let confirmPrompts = [];
+  let settingsPostCalls = [];
+  let cliAutoUpgradeSetting = false;
   let nowMs = 1800000000000;
   const ctx = {
     console,
@@ -12919,11 +12922,19 @@ async function runCLIUpdatesTests() {
         return ok({ code: "ABCD1234", expires: new Date(nowMs + 180000).toISOString() });
       }
       if (url.includes("/api/super/settings")) {
+        if (init.method === "POST" || init.body) {
+          const parsed = JSON.parse(init.body || "{}");
+          settingsPostCalls.push(parsed);
+          if (typeof parsed?.settings?.cli_auto_upgrade === "boolean") {
+            cliAutoUpgradeSetting = parsed.settings.cli_auto_upgrade;
+            cliSnap = { ...cliSnap, auto_upgrade: cliAutoUpgradeSetting };
+          }
+        }
         return ok({
           settings: {
             router_kind: "agy", router_machine: "hub", worker_kind: "codex", worker_cwd: "~", notify_level: "normal",
             roles: [], workflow: { mode: "fast", steps: { plan_first: "fast", split_roles: "fast", full_test: "fast", release_smoke: "fast", chrome_qa: "fast" } },
-            update_policy: "notify", update_repo: "",
+            update_policy: "notify", update_repo: "", cli_auto_upgrade: cliAutoUpgradeSetting,
           },
           policies: [], router_dir: "~/.collie/router",
         });
@@ -12963,10 +12974,15 @@ async function runCLIUpdatesTests() {
   const devHTML = devBody.innerHTML;
   assert.equal(devBody._htmlWrites, 1, "Initial loadDevices must render #devices-body once");
   assert(devHTML.includes('id="cli-updates-check-btn"') && devHTML.includes("检查 CLI 更新"), "#/devices header must include CLI check button");
+  assert(devHTML.includes('id="dev-cli-auto-toggle"') && devHTML.includes('aria-checked="false"') && devHTML.includes('title="空闲时自动升级支持一键更新的智能体 CLI，含 Antigravity 定时检查"'),
+    "#/devices header must include compact 自动升级 toggle beside 检查 CLI 更新 with tooltip");
   assert(devHTML.includes('id="cli-updates-apply-all-btn"') && devHTML.includes("全部升级 (2)"), "#/devices header must include 全部升级 (2) beside 检查 CLI 更新");
   assert(devHTML.includes("0.177.3 → 0.180.0") && devHTML.includes("复制命令"), "Outdated launcher codex must show old → new and copyable command");
   assert(!devHTML.includes('data-cli-upgrade="codex"'), "Custom launcher wrapper codex must NOT expose auto-upgrade button");
-  assert(devHTML.includes("1.5.30 → 1.6.4") && devHTML.includes('data-cli-upgrade="agy"'), "Outdated writable agy must show old → new and upgrade button");
+  assert(devHTML.includes("1.5.30 → 1.6.4") && devHTML.includes('data-cli-upgrade="agy"') && devHTML.includes(">升级</button>"), "Outdated writable agy must show old → new and 升级 button");
+  assert(devHTML.includes('class="cli-icon-btn"') && devHTML.includes('title="Antigravity 无远端版本列表，点击空闲时手动执行 agy update 检查"'),
+    "Up-to-date agy must render quiet borderless check icon with explanatory tooltip");
+  assert(!devHTML.includes(">更新</button>"), "Up-to-date agy must NOT render 更新 text button");
   assert(devHTML.includes("来源：peer WinPC"), "Peer-sourced agy update must indicate peer source");
   assert(devHTML.includes("OldNode") && devHTML.includes("Codex"), "Legacy unsupported node must still render cleanly without crashing");
 
@@ -12974,6 +12990,17 @@ async function runCLIUpdatesTests() {
   nowMs += 5000;
   await ctx.fixture.loadDevices();
   assert.equal(devBody._htmlWrites, 1, "Unchanged 5s poll with CLI update state must NOT rewrite #devices-body.innerHTML");
+
+  // 2b) Click #dev-cli-auto-toggle -> POST /api/super/settings { cli_auto_upgrade: true }
+  settingsPostCalls = [];
+  for (const fn of (elListeners.get("#devices-body:click") || [])) {
+    await fn({ target: { closest: (s) => s === "button" ? { dataset: { cliAutoToggle: "" } } : null } });
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(settingsPostCalls.length, 1, "Clicking #dev-cli-auto-toggle must POST /api/super/settings");
+  assert.equal(settingsPostCalls[0]?.settings?.cli_auto_upgrade, true, "Toggling on from devices page must send cli_auto_upgrade: true");
+  assert(devBody.innerHTML.includes('id="dev-cli-auto-toggle" role="switch" aria-checked="true"'),
+    "Devices page toggle must reflect aria-checked=true after enabling");
 
   // 3) Click check CLI updates button -> POST /api/cli/updates/check
   for (const fn of (elListeners.get("#devices-body:click") || [])) {
@@ -13010,6 +13037,15 @@ async function runCLIUpdatesTests() {
     "Settings CLI summary must display status and link to #/devices");
   assert(panelHTML.includes('id="cli-upd-sum-apply-all"') && panelHTML.includes("全部升级 (2)"),
     "Settings CLI summary must render #cli-upd-sum-apply-all when auto-upgradable items exist");
+  assert(panelHTML.includes('id="set-cli-auto-toggle"') && panelHTML.includes('aria-checked="true"'),
+    "Settings CLI summary must sync #set-cli-auto-toggle to aria-checked=true");
+  settingsPostCalls = [];
+  for (const fn of (elListeners.get("#panel-body:click") || [])) {
+    await fn({ target: { closest: (s) => s === "[data-cli-auto-toggle]" ? { dataset: { cliAutoToggle: "" } } : null } });
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(settingsPostCalls.length, 1, "Clicking #set-cli-auto-toggle must POST /api/super/settings");
+  assert.equal(settingsPostCalls[0]?.settings?.cli_auto_upgrade, false, "Toggling off from settings page must send cli_auto_upgrade: false");
   for (const fn of (elListeners.get("#panel-body:click") || [])) {
     await fn({ target: { closest: (s) => s === "[data-cli-set-check]" ? { dataset: { cliSetCheck: "" } } : null } });
   }
