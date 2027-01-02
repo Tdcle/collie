@@ -16,6 +16,15 @@
 | **上次巡检日期** | `2027-01-01`（北京时间，巡检 2026-12-31 窗口 `475b091f..091f1b82` 共 60 笔 DAG 提交，含已同步 `v0.5.3` 14 笔 + 纯新增 46 笔） |
 | **独立上游 PR 分支（勿动）** | `fix/new-task-agent-selectors`、`fix/web-terminal-wrapped-links` |
 
+### 2027-01-01 日报 P1-1 / P1-2 单点移植（不推进基线，仍为 `v0.5.4 @ 091f1b82`）
+
+按 2027-01-01 上游日报筛选，单点移植 **P1-1**（消除持 `sp.mu` 的 SQLite IO 与热点只读隔离）与 **P1-2**（错误分类防误杀加固 + 手动切模型 Effort 能力夹紧）；**完整基线仍维持 `v0.5.4 @ 091f1b82`，P1-3 与 `v0.5.5` 暂未推进**。
+
+| 批次 | 上游参考 | 自研适配与红线剥离 |
+| :--- | :--- | :--- |
+| **P1-1** | `b75446bb` → `2ccb126e` → `f0f2a20b`（合并 `9d6ff1c3`） | `hasTriggerKeyLocked`、`historyEntryLocked`/`historyTriggerLocked`、`wakeWait`/`wakeStatus`、`lastDream`/`loadDreamDispatchedSlot`/`loadDreamRecoveryRetries`、`routerRunLocked`、`watchEngineDB`/`probeQuiet`/`scanMissingBindings`、`resolveWorkerProjectID`/`artifactPointers`、`engineAnswer`、`superReport`/`acceptStaleTasks`、`PendingOutbox`/`reviewTask`/`spawnReplay`/`ResolveProjectBinding`/`offlineExternalSnapshot`/`loadHistory`/`loadSessionMetaLocked`/`checkQuotaAlerts`/`offline_queue` 等热点只读统一切至 `readDB()`（带 nil 防御）；`attentionLocked` 重构为 `recordAttention` 遵循 `flushMu → sp.mu` 预留序号与快照、解锁提交、回锁按 ID 有序发布，`setRouterRun`、`wakeWait`（`/api/super`）与 `tick()` 的 `ackNonActionableOutbox`/`recordWake(ignored)` 全部移出 `sp.mu`。**剥离**：不引入 `seenPanes` 异步盘写（自研 `seen.go` 纯内存）、`PeerManager`（Pals）、`ReactEntry`、`TopicReadCursors`、`approval_tokens`。 |
+| **P1-2** | `208a22e2`、`f392bbbd`、`9e15b691`、`31bd20ad`、`3bec14db`、`941af165`、`b54d7545`、`657c9a9d` | `worker_error.go` 新增 `stripTimeBudgetPhrases`、`isTimeBudgetTimeoutError`，收紧 `hardBudgetOr402Pattern` RE2 ASCII `\b` 词边界（保留括号与中文匹配），新增 `workerContentBlockPattern`/`contentBlockBannerPattern` 覆盖敏感内容拒答（`InputTextSensitiveContentDetected`、`OutputTextSensitiveContentDetected`、`PROHIBITED_CONTENT`、`output blocked by content filtering policy` 等）；联动 `super_router.go`（`routerPermanentErrRe`、拒答止损不重入 `routerBlocked`、`time-budget` 走瞬态重试/network）、`dream.go`、`task_engine_failure.go`（`time-budget` 归 `FailureTransportLost`）、`engine_agy.go`（`detectACPDisguisedError`）；`engine_chat.go` 同轮重入 `started`/`updated` 清空旧 `m.Error`/`m.Output`；`models.go`/`driver_scope.go`/`superapi.go`/`super_dispatch.go`/`super_router.go`/`dream.go` 新增精简版 `modelAllowedEfforts`、`alignEffortToChoices`、`clampModelEffort`（区分 `nil` 未声明与 `[]` 明确禁用，保留 `agy` 默认模型 fallback 与空探测保护），在手动保存配置、启动参数构造及工人继承默认值处自动降档或清空不兼容 Effort。**剥离**：绝不引入 `router_fallback.go`、`agent_plugin.go`、`herdr`/PTY 屏扫、`acp_bridge`、`forge_comment` 审批令牌。 |
+
 ### 2027-01-01 精选采纳（上游 `v0.5.4` 及尾段，`beb7bcb9..091f1b82`）
 
 覆盖 2026-12-31 纯新增段 `beb7bcb9..091f1b82` 共 46 笔 DAG 提交（27 非合并；含 `v0.5.4 @ 70f5a4df` 43 笔 + 发布后 3 笔 PR #82/#80/#83）。只读巡检后精准移植 3 项 P1（2 笔自研提交），未合并上游或切换运行版本。
