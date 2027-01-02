@@ -15,7 +15,7 @@ description: 在 Tdcle/collie 的 main 分支发版时使用：支持 vX.Y.Z 正
 
 | 轨道 | 适用场景 | 流程概览 |
 | --- | --- | --- |
-| **轨道 A：正式发版与方案 A 自升级（`vX.Y.Z`，常规首选）** | 常规功能/修复发版，Hub 与目标节点已为 `>=v0.3.0` | 推 `main` 等 [ci.yml](../../../.github/workflows/ci.yml) 全绿 → `wlc <2642268493@qq.com>` 打附注标签 `vX.Y.Z` 并推送触发 [release.yml](../../../.github/workflows/release.yml) → 核验 Release 资产与 `SHA256SUMS.txt` → 调 `POST /api/update/check` → 空闲态调 `POST /api/update/apply`（或 `auto_idle`）升级 Hub 与空闲 `>=v0.3.0` 节点 → 核验版本与线上状态 |
+| **轨道 A：正式发版与方案 A 自升级（`vX.Y.Z`，常规首选）** | 常规功能/修复发版，Hub 与目标节点已为 `>=v0.3.0` | 推 `main` 等 [ci.yml](../../../.github/workflows/ci.yml) 全绿 → `wlc <2642268493@qq.com>` 打附注标签 `vX.Y.Z` 并推送触发 [release.yml](../../../.github/workflows/release.yml) → 核验 Release 资产与 `SHA256SUMS.txt` → 调 `POST /api/update/check` → 回合外空闲态调 `POST /api/update/apply`（或结束回合交由 `auto_idle`）升级 Hub 与空闲 `>=v0.3.0` 节点 → 核验版本与线上状态 |
 | **轨道 B：私有快速预装（`private-<sha7>`，热更与兜底）** | 内部紧急热更、抢先验证未打 tag 的提交、升级 `<v0.3.0` 旧节点，或 Release 不可用时的兜底 | Hub 经 [scripts/hub-preinstall.sh](../../../scripts/hub-preinstall.sh)（或手动预装）→ 主脑手动登记 `--on-restart` 后延时重启；涉及节点时 Win 独立克隆构建并经 Session 1 隐藏计划任务静默切换 `wlc` |
 
 **两轨衔接规则**（对齐 `internal/collie/updates.go` 的 `canUpgrade`）：
@@ -28,7 +28,7 @@ description: 在 Tdcle/collie 的 main 分支发版时使用：支持 vX.Y.Z 正
 | --- | --- |
 | 仅文档、技能或其切版脚本 | 核对差异、静态检查、测试、提交、推送，**不打 tag、不预装、不重启** |
 | 仅 Hub 后端或内嵌 Web | 轨道 A 走 `vX.Y.Z` 自升级（可传 `sync_nodes: false` 或随节点同步）；轨道 B 仅更新 Hub，免切 Win，记录 `wlc` 原版本 |
-| 涉及节点或双端共享逻辑 | 轨道 A 下 `POST /api/update/apply` 默认 `sync_nodes: true` 自动联动空闲 `>=v0.3.0` 节点（忙碌节点延后）；轨道 B 或 `<v0.3.0` 节点先暂存 `wlc` 候选，Hub 验收后再切 `wlc` |
+| 涉及节点或双端共享逻辑 | 轨道 A 下 `POST /api/update/apply` 默认 `sync_nodes: true` 在升级 Hub 前先联动空闲 `>=v0.3.0` 节点，`auto_idle` 则在 Hub 升完后经巡检或节点重连补齐（忙碌节点均延后）；轨道 B 或 `<v0.3.0` 节点先暂存 `wlc` 候选，Hub 验收后再切 `wlc` |
 | 涉及 `desktop/` | `release.yml` 的 `build-desktop` 会尝试产出 `collie-desk-windows-amd64.exe`（`continue-on-error: true`，需核验资产与校验和），也可在 Win 端独立构建 `collie-desk.exe`；仅改壳无需重启 Hub 或节点 |
 | 涉及 `android/` | 若正式 Release 附带 `collie-android.apk` 且 `SHA256SUMS.txt` 含有效哈希，Hub 在 `check`/`apply`/定时巡检时自动同步；手工发布走 `POST /api/client/android/publish` |
 
@@ -94,46 +94,120 @@ timeout 60 git -C /root/src/collie push origin "refs/tags/$TAG"
 
 Hub 本机所有者凭据从 `/root/.collie/addr`（无协议补 `http://`）和 `/root/.collie/token` 读取（无 `config.json`，严禁写入日志）。`wlc` 机器凭据请求 `/api/update/*`、`/api/version`、`/api/devices` 均返回 `403`。
 
-内部行为（对齐 `updates.go` 的 `applyGitHubAPIAuth` / `fetchLatestRelease`）：请求 `https://api.github.com/repos/Tdcle/collie/releases/latest` 时自动附带 `/root/.collie/secrets/github.pat`（仅发往 `https://api.github.com`，带 `If-None-Match` ETag 节流）；遇 `403`/`429` 限流或带 PAT `401` 时，自动回退请求 `https://github.com/Tdcle/collie/releases/latest`（不自动跟随重定向）解析 `302` `Location` 提取最新标签，并按标准路径拉取 `SHA256SUMS.txt`。
+内部行为（对齐 `updates.go` 的 `applyGitHubAPIAuth` / `fetchLatestRelease`）：请求 `https://api.github.com/repos/Tdcle/collie/releases/latest` 时自动附带 `/root/.collie/secrets/github.pat`（仅发往 `https://api.github.com`，带 `If-None-Match` ETag 节流）；遇 `403`/`429` 限流或带 PAT `401` 时，自动回退请求 `https://github.com/Tdcle/collie/releases/latest`（不自动跟随重定向）解析 `302` `Location` 提取最新标签（后续校验阶段按标准路径拉取 `SHA256SUMS.txt`）。
 
 ```bash
-HUB_ADDR="$(cat /root/.collie/addr)"
+HUB_ADDR="$(tr -d '\r\n' </root/.collie/addr)"
 case "$HUB_ADDR" in http://*|https://*) ;; *) HUB_ADDR="http://$HUB_ADDR" ;; esac
-TOKEN="$(cat /root/.collie/token)"
-curl --fail --silent --show-error --max-time 45 -X POST \
-  -H "Authorization: Bearer $TOKEN" \
-  "${HUB_ADDR%/}/api/update/check"
+TOKEN="$(tr -d '\r\n' </root/.collie/token)"
+printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | \
+  curl --fail --silent --show-error --noproxy 127.0.0.1,localhost --max-time 45 \
+    -K - -X POST "${HUB_ADDR%/}/api/update/check"
 ```
 
-要求返回 `ok == true`、`status.latest == "vX.Y.Z"`、`status.last_error == ""`（若 Release 附带 `collie-android.apk`，一并核对 `android.synced`）。
+要求返回 `ok == true`、`status.latest == "vX.Y.Z"`、`status.last_error == ""`（若 Release 附带 `collie-android.apk`，一并核对 `android.synced`）。注意：`POST /api/update/check` 仅刷新远端 Release 元数据（若含 `collie-android.apk` 则顺带校验上架），不会下载暂存 Hub 二进制、不会写入 `pending_idle_restart`，也不会唤醒后台 `runUpdateLoop` 巡检循环。
 
-### 3.4 空闲态调 `POST /api/update/apply`（或 `auto_idle`）自升级
+### 3.4 空闲态自升级（`auto_idle` 或回合外 `POST /api/update/apply`）
 
 > [!CAUTION]
-> **严禁重复登记 `--on-restart` 钩子**：`internal/collie/updates.go` 的 `applyHubUpdate`（服务 `POST /api/update/apply` 与无 `?machine=` 的 `POST /api/update`）和 `tryAutoIdleUpgrade`（`auto_idle` 策略）都会在排空检查点与替换二进制前，自动调用 `addAutoUpdateRestartTimer` 写入一次性 `on-restart` 唤醒钩子（`Owner: "auto-update"`；若忙碌延后或替换失败则自动 `removeTimerByID` 回滚）。因去重仅匹配 `Owner == "auto-update"` 且文本相同的钩子，**走 `POST /api/update/apply`、`POST /api/update` 或 `auto_idle` 自升级时禁止再手动执行 `collie timer add --on-restart`**，否则重启后 `fireRestartTimers` 会双重唤醒主脑。
+> **严禁重复登记 `--on-restart` 钩子**：`internal/collie/updates.go` 的 `applyHubUpdate`（服务 `POST /api/update/apply` 与无 `?machine=` 的 `POST /api/update`）和 `tryAutoIdleUpgrade`（`auto_idle` 策略）都会在二进制暂存校验通过且前置空闲检查通过后、排空检查点与替换二进制前，自动调用 `addAutoUpdateRestartTimer` 写入一次性 `on-restart` 唤醒钩子（`Owner: "auto-update"`，`Thread: "chat:main"`）。前置忙碌不会提前写入；写入后若原子排空失败/并发忙碌或替换失败，自动调用 `removeTimerByID` 回滚（`POST /api/update?machine=<id>` 仅升节点，不写 Hub 钩子）。因去重仅匹配 `Owner == "auto-update"` 且文本相同的已启用钩子，**无论走下方路径一、路径二还是人工/外部终端直调，都严禁再手动执行 `collie timer add --on-restart`**，否则重启后 `fireRestartTimers` 会双重唤醒主脑。
 
-- **手动触发自升级**（`POST /api/update/apply` 省略 `sync_nodes` 时默认为 `true`；无 `?machine=` 的 `POST /api/update` 省略时默认为 `false`；当前为 `private-*`/`dev` 时须加 `"allow_private": true`）：
+**主脑活跃回合内同步直调必返 HTTP `409`**：`require_idle: true` 会在暂存前（`isIdleForAutoUpdate`）和写检查点前（原子 `drainDeliveriesIfIdle`）校验 Hub 全局空闲，要求同时满足：无主脑活跃态（`routerAskedAt` 非零、`routerEngine` 执行中、`routerLaunching`、`handover`、`dream`、`routerRetrying`、`routerDelivering`）、无忙碌助手、无 `queued` 待投递消息、无本机活跃引擎会话。主脑在自身活跃回合内直接同步 `curl` 该接口时，当前回合本身计入活跃任务，必返 HTTP `409`：响应体含 `"busy": true`、`"reason": "<忙碌原因>"`（常见为 `"主脑有活跃回合"` 或 `"主脑引擎正在执行回合"`）、`"error": "当前有活跃任务，已延后重启：<忙碌原因>"`，以及已先执行的 `"nodes"`/`"android"` 同步结果，但 Hub 自身不会暂存或重启（若已有升级持锁，则返 `409` + `{"error":"升级已在进行中，请稍候"}`）。因此主脑发版不得在回合内直接同步调用，须按以下两条标准路径之一执行：
+
+#### 路径一：`auto_idle` 自动模式（常规省心）
+
+适用于 Hub 运行正式版（`is_private == false`，`private-*`/`dev` 会被跳过）、已启用 `update_policy: "auto_idle"`（`#/settings` 或 `POST /api/super/settings`），且无需回合结束瞬间立即同步节点。
+
+完成第 3.3 节 `POST /api/update/check` 后，查询 `GET /api/version` 核对 `policy == "auto_idle"`、`latest == "vX.Y.Z"`、`has_update == true`、`is_private == false`、`last_error == ""`，并按 `pending_idle_restart` 区分状态：
+- **`staged_tag == "vX.Y.Z"` 且 `pending_idle_restart == true`**（`idle_block_reason` 指向当前主脑回合等）：后台巡检已下载校验 `.collie-stage-<tag>`，`runUpdateLoop` 已切为每 **1 分钟**（`autoIdlePollInterval`）调 `tryPendingIdleInstall` 复检空闲；**直接结束主脑回合**（无其他忙碌助手或排队消息）即可约 1 分钟内自动平滑升级并唤醒。
+- **`staged_tag == ""` 且 `pending_idle_restart == false`**：`POST /api/update/check` 不会唤醒 `runUpdateLoop`（默认每 **1 小时**巡检一次，仅在 Hub 启动 15 秒后或 `POST /api/super/settings` 实际修改 `update_policy`/`update_repo` 时立即唤醒 `wakeCh`）；直接结束回合将等待下一次小时巡检自动暂存并升级。若需数秒内立即完成，改走路径二。
+
+**节点同步时机**：`tryAutoIdleUpgrade` 仅升级 Hub 本身；Hub 升至 `vX.Y.Z` 重启后，落后且空闲的正式版节点在重连时经 `OnNodeConnected`，或在 Hub 启动 15 秒后首检及后续每小时 `runPeriodicCheck` 中经 `syncNodesToRelease` 自动同步（均 `require_idle: true, allow_private: false`，跳过 `private-*`/`dev`，忙碌节点记 `deferred_busy`）。
+
+#### 路径二：`systemd-run` 回合外一次性延时触发 `POST /api/update/apply`
+
+适用于需立即升级、需立即 `sync_nodes: true` 同步双端、未开启 `auto_idle`，或从 `private-*`/`dev` 切回正式版（`ALLOW_PRIVATE=true`）。主脑回合内落盘一次性脚本（`umask 077`、`chmod 700`），脚本执行时读取 `/root/.collie/addr` 与 `/root/.collie/token` 并经 `curl -K -` 从 stdin 传认证头（**token 不进 `systemd-run` 参数、`curl` 命令行参数、临时配置或日志**），使用 `--noproxy 127.0.0.1,localhost`，仅记录非敏感状态，遇 `409` 短暂忙碌最多重试 3 次（间隔 10 秒）。
 
 ```bash
 TAG=v0.3.x
-HUB_ADDR="$(cat /root/.collie/addr)"
+ALLOW_PRIVATE=false   # 当前为 private-*/dev 切正式版时改为 true
+SYNC_NODES=true
+RUN_ID="$(date +%Y%m%d-%H%M%S)"
+APPLY_UNIT="collie-update-apply-${RUN_ID}"
+APPLY_SCRIPT="/tmp/${APPLY_UNIT}.sh"
+APPLY_LOG="/tmp/${APPLY_UNIT}.log"
+
+umask 077
+cat >"$APPLY_SCRIPT" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+TAG="$1"
+LOG_FILE="$2"
+ALLOW_PRIVATE="${3:-false}"
+SYNC_NODES="${4:-true}"
+BODY_FILE="$(mktemp /tmp/collie-update-body.XXXXXX)"
+trap 'rm -f -- "$BODY_FILE"' EXIT
+
+HUB_ADDR="$(tr -d '\r\n' </root/.collie/addr)"
 case "$HUB_ADDR" in http://*|https://*) ;; *) HUB_ADDR="http://$HUB_ADDR" ;; esac
-TOKEN="$(cat /root/.collie/token)"
-curl --silent --show-error --max-time 180 -X POST \
-  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d "{\"version\":\"${TAG}\",\"require_idle\":true,\"sync_nodes\":true}" \
-  "${HUB_ADDR%/}/api/update/apply"
+TOKEN="$(tr -d '\r\n' </root/.collie/token)"
+PAYLOAD="{\"version\":\"${TAG}\",\"require_idle\":true,\"allow_private\":${ALLOW_PRIVATE},\"sync_nodes\":${SYNC_NODES}}"
+
+for attempt in 1 2 3; do
+  echo "$(date -Is) attempt=${attempt} target=${TAG} allow_private=${ALLOW_PRIVATE} sync_nodes=${SYNC_NODES}" >>"$LOG_FILE"
+  CURL_RC=0
+  HTTP_CODE="$(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | \
+    curl --silent --show-error --noproxy 127.0.0.1,localhost --max-time 180 \
+      -K - -X POST -H 'Content-Type: application/json' \
+      -d "$PAYLOAD" -o "$BODY_FILE" -w '%{http_code}' \
+      "${HUB_ADDR%/}/api/update/apply" 2>>"$LOG_FILE")" || CURL_RC=$?
+  if [ "$CURL_RC" -ne 0 ]; then
+    HTTP_CODE="curl_err_${CURL_RC}"
+  fi
+  echo "$(date -Is) http=${HTTP_CODE} body=$(cat "$BODY_FILE" 2>/dev/null || true)" >>"$LOG_FILE"
+  if [ "$HTTP_CODE" = "200" ]; then
+    exit 0
+  fi
+  if [ "$HTTP_CODE" != "409" ] || [ "$attempt" -eq 3 ]; then
+    exit 1
+  fi
+  sleep 10
+done
+EOF
+chmod 700 "$APPLY_SCRIPT"
+
+systemd-run --unit="$APPLY_UNIT" --on-active=15s --collect \
+  /usr/bin/env bash "$APPLY_SCRIPT" "$TAG" "$APPLY_LOG" "$ALLOW_PRIVATE" "$SYNC_NODES"
+systemctl list-timers "${APPLY_UNIT}.timer" --no-pager
 ```
 
-- **执行链路**：`require_idle: true` 遇活跃任务返回 HTTP `409`（`busy: true`）安全延后；`sync_nodes: true` 先经加密隧道对在线 `>=v0.3.0` 节点下发 `require_idle: true` 升级（节点自行校验 SHA-256、原地替换并重启重连，忙碌节点记 `deferred_busy`），再下载校验 Hub 二进制至 `.collie-stage-<tag>`、自动写入 `on-restart`、落盘检查点、原子替换 `/root/.local/bin/collie`，返回 `200` 后延迟约 `800ms` 调用 `restartSelf`（Linux systemd 下未设 `COLLIE_SUPERVISED=1` 时走 `syscall.Exec` 原地平滑重启）。
-- **`auto_idle` 自动模式**（`#/settings` 或 `POST /api/super/settings` 设 `update_policy: "auto_idle"`）：每小时低频检测、后台校验暂存 `.collie-stage-<tag>`；忙碌时设 `pending_idle_restart: true` 并每分钟复检，0 活跃任务时自动写入 `on-restart` 并平滑重启。Hub 升完后在巡检及节点重连（`OnNodeConnected`）时自动同步落后且空闲的正式版节点（跳过 `private-*`/`dev`）。
+确认定时器已挂表后**立即结束主脑回合**（勿再派活），等待延时触发、Hub 原地重启并由 `auto-update` 钩子自动唤醒；唤醒自检后按第 3.5 节清理本次脚本与状态日志。
+
+#### 人工 / 外部终端（非主脑回合）直接调用参考
+
+外部终端且确认无活跃主脑回合时可直接调用（`POST /api/update/apply` 省略 `sync_nodes` 默认 `true`；无 `?machine=` 的 `POST /api/update` 省略时默认 `false`；当前为 `private-*`/`dev` 时须加 `"allow_private": true`）：
+
+```bash
+TAG=v0.3.x
+HUB_ADDR="$(tr -d '\r\n' </root/.collie/addr)"
+case "$HUB_ADDR" in http://*|https://*) ;; *) HUB_ADDR="http://$HUB_ADDR" ;; esac
+TOKEN="$(tr -d '\r\n' </root/.collie/token)"
+printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | \
+  curl --silent --show-error --noproxy 127.0.0.1,localhost --max-time 180 \
+    -K - -X POST -H 'Content-Type: application/json' \
+    -d "{\"version\":\"${TAG}\",\"require_idle\":true,\"sync_nodes\":true}" \
+    "${HUB_ADDR%/}/api/update/apply"
+```
+
+- **执行链路**：`sync_nodes: true` 先经加密隧道对在线 `>=v0.3.0` 节点下发 `require_idle: true` 升级（节点自行校验 SHA-256、原地替换并重启重连，忙碌节点记 `deferred_busy`），再校验 Hub 空闲并下载校验 Hub 二进制至 `.collie-stage-<tag>`，自动写入 `on-restart` 钩子、原子排空检查点、原子替换 `/root/.local/bin/collie`，返回 `200` 后延迟约 `800ms` 调用 `restartSelf`（Linux systemd 下未设 `COLLIE_SUPERVISED=1` 时走 `syscall.Exec` 原地平滑重启）。
 
 ### 3.5 所有者视角核验版本与线上状态
 
 1. 重启唤醒后执行 `systemctl status collie-hub.service --no-pager` 确认 `active`；取 `PID=$(systemctl show collie-hub.service -p MainPID --value)`，确认 `readlink "/proc/$PID/exe"` 严格等于 `/root/.local/bin/collie`（**无 `(deleted)` 后缀**；`syscall.Exec` 原地重启下 `MainPID` 保持不变属正常），且 `/root/.local/bin/collie --version` 输出 `collie vX.Y.Z`。
-2. 所有者会话核验 `GET /api/version`（`version == "vX.Y.Z"`、`latest == "vX.Y.Z"`、`has_update == false`、`outdated == []`、`last_error == ""`）与 `GET /api/devices`（`hub.version == "vX.Y.Z"`，`id == "wlc"` 的 `online == true` 且 `version == "vX.Y.Z"`）。
-3. 若 `wlc` 先前为 `deferred_busy`，待其空闲后等 `auto_idle` 补升或手动调 `POST /api/update?machine=wlc`（请求体 `{"version":"vX.Y.Z","require_idle":true}`），再复核 `GET /api/devices`。
+2. 所有者会话核验 `GET /api/version`（`version == "vX.Y.Z"`、`latest == "vX.Y.Z"`、`has_update == false`、`outdated == []`、`pending_idle_restart == false`、`last_error == ""`）与 `GET /api/devices`（`hub.version == "vX.Y.Z"`，`id == "wlc"` 的 `online == true` 且 `version == "vX.Y.Z"`）。
+3. 若 `wlc` 尚未同步（如路径一等待 `OnNodeConnected` 或定时巡检补齐）或先前为 `deferred_busy`，待其空闲后可等待自动补升，或手动调 `POST /api/update?machine=wlc`（请求体 `{"version":"vX.Y.Z","require_idle":true}`，仅升节点、不触发 Hub 重启），再复核 `GET /api/devices`。
 4. 冒烟首页与本次变更入口。
+5. 若第 3.4 节走了路径二（`systemd-run` 回合外触发），核对状态日志确认无异常后清理本次创建的 `/tmp/collie-update-apply-<RUN_ID>.sh` 与 `/tmp/collie-update-apply-<RUN_ID>.log`。
 
 ## 4. 轨道 B：私有快速预装与 Win 静默切版（`private-<sha7>` / `<v0.3.0` 兜底）
 
@@ -179,7 +253,7 @@ trap - EXIT
 
 ### 4.3 主脑手动登记 `--on-restart` 后延迟重启（仅轨道 B）
 
-**仅在轨道 B 私有预装配合 `systemd-run` 手动重启时**，才先手动登记一次性唤醒钩子；确认登记成功，再延迟重启（轨道 A 自升级禁止执行本命令）。失败时查 `collie timer ls` 与调度状态，避免重复登记。
+**仅在轨道 B 私有预装配合 `systemd-run` 执行 `systemctl restart` 时**，才先手动登记一次性唤醒钩子；确认登记成功，再延迟重启（轨道 A 自升级禁止执行本命令）。失败时查 `collie timer ls` 与调度状态，避免重复登记。
 
 ```bash
 collie timer add --on-restart "<自检清单>" &&
