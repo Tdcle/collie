@@ -39,8 +39,270 @@ type ModelInfo struct {
 	DefaultEfforts []string     `json:"default_efforts,omitempty"` // verified levels for the implicit model only
 }
 
+var (
+	allEfforts           = []string{"low", "medium", "high", "xhigh", "max"}
+	effortDowngradeOrder = map[string][]string{
+		"ultra":  {"max", "xhigh", "high", "medium", "low", "minimal"},
+		"max":    {"xhigh", "high", "medium", "low", "minimal"},
+		"xhigh":  {"high", "medium", "low", "minimal"},
+		"high":   {"medium", "low", "minimal"},
+		"medium": {"low", "minimal"},
+		"low":    {"minimal"},
+	}
+)
+
+func splitAgyModelEffort(model string) (base, effort string, ok bool) {
+	m := strings.TrimSpace(model)
+	low := strings.ToLower(m)
+	for _, e := range allEfforts {
+		suf := "-" + e
+		if len(low) > len(suf) && strings.HasSuffix(low, suf) {
+			return m[:len(m)-len(suf)], e, true
+		}
+	}
+	return m, "", false
+}
+
+func orderedAgyEfforts(set map[string]bool) []string {
+	var out []string
+	for _, e := range allEfforts {
+		if set[e] {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func agyRejectsEffort(model string) bool {
+	if _, _, ok := splitAgyModelEffort(model); ok {
+		return true
+	}
+	return strings.Contains(strings.ToLower(strings.TrimSpace(model)), "orchestrator")
+}
+
+func agyFamilyEfforts(models []ModelOpt, target string) []string {
+	base := strings.TrimSpace(target)
+	if b, _, ok := splitAgyModelEffort(base); ok {
+		base = b
+	}
+	fam := map[string]bool{}
+	for _, m := range models {
+		if b, eff, ok := splitAgyModelEffort(m.ID); ok && strings.EqualFold(b, base) {
+			fam[eff] = true
+		}
+	}
+	return orderedAgyEfforts(fam)
+}
+
+func effectiveEffort(kind, model, effort string) string {
+	effort = strings.TrimSpace(effort)
+	if effort == "" || strings.EqualFold(effort, "default") {
+		return ""
+	}
+	if kinds[kind] == "agy" && agyRejectsEffort(model) {
+		return ""
+	}
+	return effort
+}
+
+// alignEffortToChoices matches rawEffort against an explicit allow-list of
+// thinking effort levels, stepping down along effortDowngradeOrder when a
+// higher tier is not supported by the target model.
+func alignEffortToChoices(choices []string, rawEffort string) string {
+	rawEffort = strings.TrimSpace(rawEffort)
+	if rawEffort == "" || strings.EqualFold(rawEffort, "default") || len(choices) == 0 {
+		return ""
+	}
+	low := strings.ToLower(rawEffort)
+	for _, c := range choices {
+		c = strings.TrimSpace(c)
+		if c != "" && strings.EqualFold(c, low) {
+			return c
+		}
+	}
+	for _, cand := range effortDowngradeOrder[low] {
+		for _, c := range choices {
+			c = strings.TrimSpace(c)
+			if c != "" && strings.EqualFold(c, cand) {
+				return c
+			}
+		}
+	}
+	return ""
+}
+
+func findModelOpt(models []ModelOpt, want string) *ModelOpt {
+	want = strings.TrimSpace(want)
+	if want == "" {
+		return nil
+	}
+	for i := range models {
+		if strings.EqualFold(strings.TrimSpace(models[i].ID), want) {
+			return &models[i]
+		}
+	}
+	for i := range models {
+		if lbl := strings.TrimSpace(models[i].Label); lbl != "" && strings.EqualFold(lbl, want) {
+			return &models[i]
+		}
+	}
+	return nil
+}
+
+func modelInfoEmpty(info *ModelInfo) bool {
+	return info == nil || (len(info.Models) == 0 && len(info.Efforts) == 0 && len(info.DefaultEfforts) == 0)
+}
+
+// modelAllowedEfforts resolves the declared thinking effort allow-list for a
+// (model, info) pair:
+//   - (non-empty, true): target restricts efforts to the returned allow-list
+//   - (empty, true):     target explicitly does not support independent effort
+//   - (nil, false):      no capability restriction declared (or probe was empty)
+func modelAllowedEfforts(model string, info *ModelInfo) (choices []string, declared bool) {
+	if modelInfoEmpty(info) {
+		return nil, false
+	}
+	explicitModel := strings.TrimSpace(model)
+	if explicitModel == "" && len(info.DefaultEfforts) > 0 {
+		return info.DefaultEfforts, true
+	}
+
+	lookup := explicitModel
+	if lookup == "" {
+		lookup = strings.TrimSpace(info.Default)
+	}
+	matched := findModelOpt(info.Models, lookup)
+	if matched != nil && matched.Efforts != nil && (explicitModel != "" || len(matched.Efforts) > 0) {
+		return matched.Efforts, true
+	}
+
+	if explicitModel == "" && kinds[info.Kind] == "agy" && lookup != "" && len(info.Efforts) == 0 {
+		if fam := agyFamilyEfforts(info.Models, lookup); len(fam) > 0 {
+			return fam, true
+		}
+	}
+	if kinds[info.Kind] == "agy" && lookup != "" && !agyRejectsEffort(lookup) {
+		if explicitModel != "" && matched == nil {
+			if fam := agyFamilyEfforts(info.Models, explicitModel); len(fam) > 0 {
+				return fam, true
+			}
+			if len(info.Models) > 0 {
+				return nil, false
+			}
+		}
+	}
+
+	if explicitModel == "" && info.DefaultEfforts != nil && len(info.Efforts) == 0 {
+		if kinds[info.Kind] == "agy" && lookup != "" && !agyRejectsEffort(lookup) {
+			if fam := agyFamilyEfforts(info.Models, lookup); len(fam) > 0 {
+				return fam, true
+			}
+		}
+		return []string{}, true
+	}
+
+	if info.Efforts != nil {
+		if len(info.Efforts) > 0 {
+			return info.Efforts, true
+		}
+		// Empty probe protection: populated catalog required to treat [] as explicit opt-out.
+		if len(info.Models) == 0 {
+			return nil, false
+		}
+		if explicitModel == "" {
+			if kinds[info.Kind] == "agy" && lookup != "" && !agyRejectsEffort(lookup) {
+				if fam := agyFamilyEfforts(info.Models, lookup); len(fam) > 0 {
+					return fam, true
+				}
+			}
+			return []string{}, true
+		}
+		if matched != nil {
+			return []string{}, true
+		}
+		for _, m := range info.Models {
+			if len(m.Efforts) > 0 {
+				return nil, false
+			}
+		}
+		return []string{}, true
+	}
+
+	if explicitModel == "" && matched != nil && matched.Efforts != nil {
+		if kinds[info.Kind] == "agy" && lookup != "" && !agyRejectsEffort(lookup) {
+			if fam := agyFamilyEfforts(info.Models, lookup); len(fam) > 0 {
+				return fam, true
+			}
+		}
+		return []string{}, true
+	}
+
+	return nil, false
+}
+
+func clampModelEffort(kind, model, effort string, info *ModelInfo) string {
+	e := effectiveEffort(kind, model, effort)
+	if e == "" {
+		return ""
+	}
+	if choices, declared := modelAllowedEfforts(model, info); declared {
+		if len(choices) == 0 {
+			return ""
+		}
+		return alignEffortToChoices(choices, e)
+	}
+	return e
+}
+
+func modelArgsWithInfo(kind, model, effort string, info *ModelInfo) []string {
+	return modelArgs(kind, model, clampModelEffort(kind, model, effort, info))
+}
+
+func (s *Server) cachedModelInfo(machine, kind string) *ModelInfo {
+	if s == nil {
+		return nil
+	}
+	canon := firstNonEmpty(kinds[kind], strings.ToLower(strings.TrimSpace(kind)))
+	if canon == "" {
+		return nil
+	}
+	norm := normalizeRoutedMachine(machine)
+	key := firstNonEmpty(norm, "hub") + "\x00" + canon
+	s.modelCacheMu.Lock()
+	info := s.modelCache[key].info
+	s.modelCacheMu.Unlock()
+	if !modelInfoEmpty(info) {
+		return info
+	}
+	isLocal := norm == ""
+	if !isLocal && s.fleet != nil {
+		if m, err := s.fleet.machine(norm); err == nil && m.Local {
+			isLocal = true
+		}
+	}
+	if !isLocal {
+		return nil
+	}
+	scopeKey := s.scopeFor(canon).key(s.home)
+	modelCache.Lock()
+	localInfo := modelCache.m[scopeKey].info
+	modelCache.Unlock()
+	if !modelInfoEmpty(localInfo) {
+		return localInfo
+	}
+	return nil
+}
+
+func (s *Server) clampEffortFor(machine, kind, model, effort string) string {
+	if strings.TrimSpace(effort) == "" {
+		return ""
+	}
+	return clampModelEffort(kind, model, effort, s.cachedModelInfo(machine, kind))
+}
+
 // modelArgs are the launch flags for a model and effort ("" = the agent's own default).
 func modelArgs(kind, model, effort string) []string {
+	effort = effectiveEffort(kind, model, effort)
 	var a []string
 	switch kinds[kind] {
 	case "codex":
@@ -142,6 +404,12 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	out := *info
+	if out.Models == nil {
+		out.Models = []ModelOpt{}
+	}
+	if out.Efforts == nil {
+		out.Efforts = []string{}
+	}
 	if r.URL.Query().Get("identity") != "1" {
 		out.Scope = nil
 		out.ProbedAt = 0
@@ -271,7 +539,7 @@ func (s *Server) probeModelsLive(parent context.Context, kind string, scope driv
 		}
 		modelCache.Unlock()
 	}()
-	info := &ModelInfo{Kind: kind, Efforts: []string{}}
+	info := &ModelInfo{Kind: kind}
 	reusedLive := false
 	if kind == "agy" && !refresh {
 		if models, defModel, defEffort := s.liveAgyModels(); len(models) > 0 {
@@ -380,7 +648,6 @@ func cacheLiveACPModelOpts(fleet *Fleet, home string, models []ModelOpt, default
 		ProbedAt:      now.UnixMilli(),
 		Kind:          "agy",
 		Models:        models,
-		Efforts:       []string{},
 		Default:       defaultModel,
 		DefaultEffort: defaultEffort,
 	}
@@ -512,7 +779,7 @@ func claudeModelList(ctx context.Context, bin string) []ModelOpt {
 		var list []ModelOpt
 		for _, m := range msg.Response.Response.Models {
 			if m.SupportsEffort != nil && !*m.SupportsEffort {
-				m.SupportedEffortLevels = nil
+				m.SupportedEffortLevels = []string{}
 			}
 			list = append(list, ModelOpt{ID: m.Value, Label: m.DisplayName, Efforts: m.SupportedEffortLevels})
 		}

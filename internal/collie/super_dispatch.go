@@ -421,11 +421,12 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 		}
 	}
 	model, effort = sp.st.Settings.workerRunDefaults(id.Role, kind, model, effort, identity.Sources)
+	clampEffort := identity.Sources["effort"] != "explicit"
 	actualModel, actualEffort := model, effort
 	if (model != "" || effort != "") && sp.s != nil {
 		sp.mu.Unlock()
 		pctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		rm, re, perr := sp.s.preflightWorkerModel(pctx, m.ID, kinds[kind], model, effort)
+		rm, re, perr := sp.s.preflightWorkerModelWithClamp(pctx, m.ID, kinds[kind], model, effort, clampEffort)
 		cancel()
 		sp.mu.Lock()
 		if perr != nil {
@@ -433,6 +434,9 @@ func (sp *Super) spawn(kind, cwd, task, thread, name, by, machine, model, effort
 			return nil, nil, perr
 		}
 		actualModel, actualEffort = rm, re
+		if clampEffort && effort != "" {
+			effort = actualEffort
+		}
 		if prevNow := sp.st.Workers[name]; prevNow != nil && !prevNow.Ended {
 			sp.mu.Unlock()
 			return nil, nil, fmt.Errorf("worker %s already exists", name)

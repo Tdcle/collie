@@ -733,7 +733,8 @@ func detectACPDisguisedError(finalText string) (cause string, corruptSession boo
 	}
 	// Limit broad HTTP 429/402/5xx matching to concise error envelopes so normal
 	// long technical explanations mentioning status codes are not misclassified.
-	if len(trimmed) <= 600 && (acpDisguisedErrRe.MatchString(trimmed) || acpDisguisedBudgetOr402Re.MatchString(trimmed)) {
+	stripped := strings.TrimSpace(stripTimeBudgetPhrases(trimmed))
+	if len(trimmed) <= 600 && (acpDisguisedErrRe.MatchString(trimmed) || (stripped != "" && acpDisguisedBudgetOr402Re.MatchString(stripped)) || isContentBlockErrorBanner(trimmed)) {
 		return "ACP disguised error: " + clip(firstLine(trimmed), 200), false
 	}
 	return "", false

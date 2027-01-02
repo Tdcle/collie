@@ -29,21 +29,87 @@ func isTransientNotFoundError(msg string) bool {
 // informational remaining-quota notices like "weekly limit: 12% left".
 const quotaLimitExhaustedPattern = `(?:usage|spending|billing|daily|weekly|monthly|5[\s-]*hour|quota)\s+limit(?:\s+(?:has\s+been\s+|is\s+|was\s+)?(?:reached|exceeded|exhausted|hit)\b|[^\n]*\b0%\s*(?:left|remaining|available)\b)|\b0%\s+of\s+(?:your\s+)?(?:[\w-]+\s+){0,2}(?:limit|quota)\s+(?:left|remaining|available)\b|limit\s+(?:reached|exceeded|exhausted)\b|(?:hit|reached|exceeded|exhausted)\s+(?:your|the)(?:\s+[\w-]+){0,2}\s+limit\b`
 
+// timeBudgetScopePrefix and timeBudgetQualifier match timeout/deadline/latency
+// time-budget phrasing (such as "time budget exhausted", "deadline budget
+// exceeded", "timeout budget exhausted", "request time budget: limit exceeded",
+// and Chinese "时间预算已耗尽") that must never be misclassified as billing/quota
+// budget exhaustion.
+const (
+	timeBudgetScopePrefix = `(?:request|turn|step|tool|execution|exec|run|running|retry|wait|waiting|response|stream|rpc|call|operation|task|session|startup|init|probe|poll(?:ing)?|read|write|connect(?:ion)?|idle|elapsed|remaining|total|overall|per[_\s-]*(?:request|step|turn|call|tool)|wall(?:[_\s-]*clock)?)`
+	timeBudgetQualifier   = `(?:(?:` + timeBudgetScopePrefix + `[_\s-]+)?(?:time|deadline|timeout|latency|duration)|wall[_\s-]*clock|walltime|runtime)`
+	timeBudgetPredSuffix  = `(?:\s*\([^)\n]{0,24}\))?(?:(?:\s*[:：]\s*|[_\s-]+)limit)?(?:\s*[:：]\s*|[_\s-]+)(?:(?:has\s+been|is|was)[_\s-]+)?(?:exhausted|exceeded|reached|depleted|expired|overrun)\b`
+)
+
+// workerContentBlockPattern matches deterministic upstream content moderation,
+// sensitive-content detection, safety classifier refusal, or content filter
+// rejections that will repeat on the same prompt and must stop-loss immediately.
+const workerContentBlockPattern = `(?:` +
+	`(?:request|response|output|prompt|content|message)\s+(?:above\s+)?(?:was\s+)?(?:blocked|rejected|filtered|stopped|halted|flagged|refused)\s+(?:due\s+to|by)\b[^.\n]{0,120}\b(?:copyright|recitation|prohibited|safety(?:\s+classifier)?|policy|content\s+(?:filter|filtering|moderation|policy|guidelines?|management)|harmful|violation)` +
+	`|blocked\s+(?:due\s+to|by)\s+(?:the\s+)?(?:copyright|recitation|prohibited|safety(?:\s+(?:filter|filters|settings|policy|guidelines?|classifier))?|content\s+(?:filter|filtering|moderation|policy|guidelines?|management\s+policy)|usage\s+policy)` +
+	`|(?:was\s+)?(?:stopped|blocked|halted|flagged|interrupted|refused)\s+by\s+(?:a\s+|the\s+)?(?:safety\s+classifier|content\s+filter(?:ing)?(?:\s+policy)?)\b` +
+	`|not\s+run\s*:[^\n]{0,120}\bsafety\s+classifier\b` +
+	`|this\s+model['’]s\s+safeguards\s+flagged\s+this\s+(?:message|request|response)\b` +
+	`|\bprohibited_content\b` +
+	`|\b(?:Input|Output)(?:Text|Image)?SensitiveContentDetected\b` +
+	`|(?:the\s+)?(?:request|response|output|prompt|message)\s+failed\s+because\s+(?:the\s+)?(?:content|(?:input|output)\s+(?:text|image))\s+may\s+contain\s+sensitive\s+information\b` +
+	`|\b(?:finish_reason|block_reason|stop_reason|code|status|error)["']?\s*[:=]\s*["']?(?:PROHIBITED_CONTENT|RECITATION|SAFETY|CONTENT_FILTER|REFUSAL)\b` +
+	`|violat(?:es?|ed|ing)\s+(?:our\s+|the\s+)?(?:usage|content|safety)\s+polic(?:y|ies)\b` +
+	`|触发风控|内容审核(?:拦截|未通过|不通过|拒绝)?|敏感内容(?:拦截|拒绝)?` +
+	`)`
+
+// contentBlockBannerPattern anchors content-block / sensitive-content refusal
+// notices at the start of an unmarked assistant line or terminal banner so
+// ordinary narrative prose discussing moderation never false-triggers.
+const contentBlockBannerPattern = `^(?:(?:api\s+error(?:\s*:\s*\d{3})?\s*[:\-—–]?\s*|error\s*[:\-—–]\s*)?)(?:` +
+	`(?:your\s+|claude['’]s\s+)?(?:request|response|output|prompt|content|message)\s+(?:above\s+)?(?:was\s+)?(?:blocked|rejected|filtered|stopped|halted|flagged|refused)\s+(?:due\s+to|by)\b[^\n]{0,120}\b(?:copyright|recitation|prohibited|safety(?:\s+classifier)?|policy|content\s+(?:filter|filtering|moderation|policy|guidelines?|management)|harmful|violation)` +
+	`|not\s+run\s*:[^\n]{0,120}\bsafety\s+classifier\b` +
+	`|(?:was\s+)?(?:stopped|blocked|halted|flagged|interrupted|refused)\s+by\s+(?:a\s+|the\s+)?(?:safety\s+classifier|content\s+filter(?:ing)?(?:\s+policy)?)\b` +
+	`|this\s+model['’]s\s+safeguards\s+flagged\s+this\s+(?:message|request|response)\b` +
+	`|blocked\s+(?:due\s+to|by)\s+(?:the\s+)?(?:copyright|recitation|prohibited|safety(?:\s+(?:filter|filters|settings|policy|guidelines?|classifier))?|content\s+(?:filter|filtering|moderation|policy|guidelines?|management\s+policy)|usage\s+policy)\b` +
+	`|prohibited_content\b` +
+	`|(?:Input|Output)(?:Text|Image)?SensitiveContentDetected\b` +
+	`|(?:the\s+)?(?:request|response|output|prompt|message)\s+failed\s+because\s+(?:the\s+)?(?:content|(?:input|output)\s+(?:text|image))\s+may\s+contain\s+sensitive\s+information\b` +
+	`|(?:finish_reason|block_reason|stop_reason)\s*[:=]\s*["']?(?:PROHIBITED_CONTENT|RECITATION|SAFETY|CONTENT_FILTER|REFUSAL)\b` +
+	`|(?:your\s+(?:request|message|prompt)\s+)?violat(?:es?|ed|ing)\s+(?:our\s+|the\s+)?(?:usage|content|safety)\s+polic(?:y|ies)\b` +
+	`|触发风控|内容审核(?:拦截|未通过|不通过|拒绝)|敏感内容(?:拦截|拒绝)` +
+	`)`
+
 // hardBudgetOr402Pattern is the single source of truth for deterministic
 // HTTP 402 (Payment Required) and billing/budget exhaustion errors across
-// Router, Worker, Engine, and Dream classifiers.
+// Router, Worker, Engine, and Dream classifiers. Word boundaries live inside
+// ASCII branches so parenthesized and Chinese branches match cleanly in RE2.
 const hardBudgetOr402Pattern = `(?:` +
-	`(?:api\s*error:\s*|unexpected\s+status\s*|http(?:\s+error)?\s+|(?:last\s+)?status(?:[_\s]+code)?[\s:=]+|error\s*[:：]\s*)402\b` +
+	`\b(?:api\s*error:\s*|unexpected\s+status\s*|http(?:\s+error)?\s+|(?:last\s+)?status(?:[_\s]+code)?[\s:=]+|error\s*[:：]\s*)402\b` +
 	`|\(\s*code\s+402\s*\)` +
 	`|\b402(?:\s*[:：]\s*|\s+)(?:payment[_\s-]+required|budget)\b` +
 	`|\bpayment[_\s-]+required\b` +
-	`|\b(?:(?:your|the)\s+)?(?:(?:monthly|daily|weekly|api|account|spending)[_\s-]+)?budget(?:[_\s-]+limit)?(?:[_\s-]+(?:has\s+been|is))?[_\s-]+(?:exhausted|exceeded|reached|depleted)\b` +
+	`|\b(?:(?:your|the)\s+)?(?:(?:monthly|daily|weekly|api|account|spending|billing|cost|credit)[_\s-]+)?budget(?:[_\s-]+limit)?(?:[_\s-]+(?:has\s+been|is))?[_\s-]+(?:exhausted|exceeded|reached|depleted)\b` +
 	`|\b(?:exceeded\s+(?:your|the)(?:\s+[\w-]+){0,2}\s+budget|out\s+of\s+budget|insufficient[_\s-]+budget)\b` +
 	`|预算(?:已|已经)?(?:用完|用尽|耗尽|超限|不足|达到上限)` +
 	`)`
 
 var (
+	timeBudgetPhraseRe = regexp.MustCompile(`(?i)(?:` +
+		`(^|[^a-z0-9-])(?:exceeded|exhausted|depleted|reached|hit|out\s+of|insufficient)[_\s-]+(?:(?:your|the|its|our|a)\s+)?` + timeBudgetQualifier + `[_\s-]+budget(?:[_\s-]+limit)?\b` +
+		`|(^|[^a-z0-9-])` + timeBudgetScopePrefix + `[_\s-]+(?:time|deadline|timeout|latency|duration)[_\s-]+budget(?:` + timeBudgetPredSuffix + `|(?:[_\s-]+limit)?\b)` +
+		`|(^|[^a-z0-9-])time[_\s-]+budget(?:` + timeBudgetPredSuffix + `|(?:[_\s-]+limit)?\b)` +
+		`|(^|[^a-z0-9])(?:deadline|timeout|latency|duration|wall[_\s-]*clock|walltime|runtime)[_\s-]+budget(?:` + timeBudgetPredSuffix + `|(?:[_\s-]+limit)?\b)` +
+		`|()(?:(?:请求|执行|运行|等待|重试|响应|单次|总)?(?:时间|超时|耗时|截止时间))预算(?:已|已经)?(?:用完|用尽|耗尽|超限|超出|不足|达到上限)?` +
+		`)`)
+
+	timeBudgetTimeoutRe = regexp.MustCompile(`(?i)(?:` +
+		`(?:^|[^a-z0-9-])(?:exceeded|exhausted|depleted|reached|hit|out\s+of|insufficient)[_\s-]+(?:(?:your|the|its|our|a)\s+)?` + timeBudgetQualifier + `[_\s-]+budget(?:[_\s-]+limit)?\b` +
+		`|(?:^|[^a-z0-9-])` + timeBudgetScopePrefix + `[_\s-]+(?:time|deadline|timeout|latency|duration)[_\s-]+budget` + timeBudgetPredSuffix +
+		`|(?:^|[^a-z0-9-])time[_\s-]+budget` + timeBudgetPredSuffix +
+		`|(?:^|[^a-z0-9])(?:deadline|timeout|latency|duration|wall[_\s-]*clock|walltime|runtime)[_\s-]+budget` + timeBudgetPredSuffix +
+		`|(?:(?:请求|执行|运行|等待|重试|响应|单次|总)?(?:时间|超时|耗时|截止时间))预算(?:已|已经)?(?:用完|用尽|耗尽|超限|超出|不足|达到上限)` +
+		`)`)
+
+	workerContentBlockRe = regexp.MustCompile(`(?i)` + workerContentBlockPattern)
+	contentBlockBannerRe = regexp.MustCompile(`(?i)` + contentBlockBannerPattern)
+
 	hardBudgetOr402Re = regexp.MustCompile(`(?i)` + hardBudgetOr402Pattern)
+	hardHTTP402Re     = regexp.MustCompile(`(?i)(?:\b(?:api\s*error:\s*|unexpected\s+status\s*|http(?:\s+error)?\s+|(?:last\s+)?status(?:[_\s]+code)?[\s:=]+|error\s*[:：]\s*)402\b|\(\s*code\s+402\s*\)|\b402(?:\s*[:：]\s*|\s+)(?:payment[_\s-]+required|budget)\b|\bpayment[_\s-]+required\b)`)
 
 	quotaHardExhaustedRe = regexp.MustCompile(`(?i)(?:` + quotaLimitExhaustedPattern + `|` + hardBudgetOr402Pattern + `|quota\s+(?:reached|exceeded|exhausted)\b|exceeded\s+your(?:\s+\w+){0,2}\s+quota\b|\binsufficient[_\s-]+quota\b|\b0%\s*(?:left|remaining|available)\b|\bapi error:\s*\d{3}\b|unexpected status\s+\d{3}\b)`)
 
@@ -60,23 +126,62 @@ var (
 		`)`)
 )
 
+// stripTimeBudgetPhrases neutralizes timeout/deadline time-budget phrases
+// before billing/quota regex matching while preserving surrounding text.
+func stripTimeBudgetPhrases(s string) string {
+	if s == "" {
+		return ""
+	}
+	return timeBudgetPhraseRe.ReplaceAllString(s, "${1}${2}${3}${4}${5} ")
+}
+
+// isTimeBudgetTimeoutError reports whether msg describes a timeout/deadline
+// time-budget exhaustion failure rather than a billing/quota exhaustion error.
+func isTimeBudgetTimeoutError(msg string) bool {
+	s := strings.TrimSpace(msg)
+	return s != "" && timeBudgetTimeoutRe.MatchString(s)
+}
+
+func isWorkerContentBlockedError(msg string) bool {
+	return msg != "" && workerContentBlockRe.MatchString(msg)
+}
+
+func isContentBlockErrorBanner(msg string) bool {
+	clean := trimWorkerErrorLine(msg)
+	return clean != "" && contentBlockBannerRe.MatchString(clean)
+}
+
 // isQuotaRemainingNotice reports whether s is a non-fatal remaining-quota
 // heads-up/status line (as opposed to true 0% / reached / exceeded exhaustion).
 func isQuotaRemainingNotice(s string) bool {
-	if s == "" || quotaHardExhaustedRe.MatchString(s) {
+	if s == "" || quotaHardExhaustedRe.MatchString(stripTimeBudgetPhrases(s)) {
 		return false
 	}
 	return quotaRemainingNoticeRe.MatchString(s)
 }
 
-// isHardBudgetOr402Error reports deterministic HTTP 402 or budget exhaustion.
+// isHardBudgetOr402Error reports deterministic HTTP 402 or billing/budget
+// exhaustion while ignoring timeout/deadline time-budget phrases.
 func isHardBudgetOr402Error(msg string) bool {
-	return msg != "" && hardBudgetOr402Re.MatchString(msg)
+	s := strings.TrimSpace(msg)
+	if s == "" {
+		return false
+	}
+	if hardHTTP402Re.MatchString(s) {
+		return true
+	}
+	stripped := stripTimeBudgetPhrases(s)
+	return stripped != "" && hardBudgetOr402Re.MatchString(stripped)
 }
 
 // workerNonRetryableRe matches permanent auth, permission, model, precondition,
-// or quota errors that should fail immediately without backoff retries.
-var workerNonRetryableRe = regexp.MustCompile(`(?i)(api error:\s*(?:400|401|403|404|413|422)\b|unexpected status\s*(?:400|401|403|404|413|422)\b|(?:http(?:\s+error)?\s+|status(?:\s+code)?[\s:=]+)(?:400|401|403|404|413|422)\b|\bnot_found\s*\(\s*code\s+404\s*\)|\b(?:401\s+unauthorized|403\s+forbidden|413\s+(?:payload|request entity)\s+too\s+large)\b|\bpayload[_\s-]+too[_\s-]+large\b|\boom[_\s-]+killed\b|\bcontext[_\s-]+overflow\b|\brequest entity too large\b|invalid api key|no api key|missing api key|api key is invalid|credentials or api key are invalid|please run /login|not logged in|not authenticated|authentication required|authentication failed|\bunauthori[sz]ed\b|\bunauthenticated\b|\bpermission_denied\b|token(?: has)? expired|auth_unavailable|invalid model|unsupported model|unknown model|model not found|no models? (?:available|configured)|invalid_request_error|` + quotaLimitExhaustedPattern + `|` + hardBudgetOr402Pattern + `|free trial|quota\s+(?:exceeded|reached|exhausted)\b|exceeded your( current)? quota|insufficient[_\s-]+quota|credit balance|insufficient (?:balance|credits?)|out of credits?|failed to initialize session services|登录已?失效|未登录|请重新登录|账号被禁用|账号异常|触发风控|内容审核|额度已?(?:用完|耗尽|满)|配额(?:不足|已?用完|已?耗尽|已?满)|余额不足|登录二维码已过期)`)
+// content-block refusal, or quota errors that should fail immediately without
+// backoff retries.
+var workerNonRetryableRe = regexp.MustCompile(`(?i)(api error:\s*(?:400|401|403|404|413|422)\b|unexpected status\s*(?:400|401|403|404|413|422)\b|(?:http(?:\s+error)?\s+|status(?:\s+code)?[\s:=]+)(?:400|401|403|404|413|422)\b|\bnot_found\s*\(\s*code\s+404\s*\)|\b(?:401\s+unauthorized|403\s+forbidden|413\s+(?:payload|request entity)\s+too\s+large)\b|\bpayload[_\s-]+too[_\s-]+large\b|\boom[_\s-]+killed\b|\bcontext[_\s-]+overflow\b|\brequest entity too large\b|invalid api key|no api key|missing api key|api key is invalid|credentials or api key are invalid|please run /login|not logged in|not authenticated|authentication required|authentication failed|\bunauthori[sz]ed\b|\bunauthenticated\b|\bpermission_denied\b|token(?: has)? expired|auth_unavailable|invalid model|unsupported model|unknown model|model not found|no models? (?:available|configured)|invalid_request_error|` + workerContentBlockPattern + `|` + quotaLimitExhaustedPattern + `|` + hardBudgetOr402Pattern + `|free trial|quota\s+(?:exceeded|reached|exhausted)\b|exceeded your( current)? quota|insufficient[_\s-]+quota|credit balance|insufficient (?:balance|credits?)|out of credits?|failed to initialize session services|登录已?失效|未登录|请重新登录|账号被禁用|账号异常|触发风控|内容审核|额度已?(?:用完|耗尽|满)|配额(?:不足|已?用完|已?耗尽|已?满)|余额不足|登录二维码已过期)`)
+
+func matchesWorkerNonRetryable(clean string) bool {
+	return clean != "" && workerNonRetryableRe.MatchString(stripTimeBudgetPhrases(clean))
+}
 
 // workerRetryableRe matches transient upstream, overload, rate-limit, and
 // transport errors eligible for bounded exponential-backoff retry.
@@ -192,12 +297,13 @@ func startupQuotaExhausted(msg string) bool {
 	if rateBurstRe.MatchString(msg) {
 		return false
 	}
-	return startupQuotaRe.MatchString(msg) || startupLimitRe.MatchString(msg) && limitExhaustedRe.MatchString(msg)
+	stripped := stripTimeBudgetPhrases(msg)
+	return startupQuotaRe.MatchString(stripped) || startupLimitRe.MatchString(stripped) && limitExhaustedRe.MatchString(stripped)
 }
 
 // classifyWorkerAPIError classifies a raw detected API error line as retryable
-// (transient 5xx/429/overload/stream/connection reset) or non-retryable
-// (401/402/403/auth/verification/invalid model/quota/FAILED_PRECONDITION).
+// (transient 5xx/429/overload/stream/connection reset/time-budget timeout) or
+// non-retryable (401/402/403/auth/verification/content-block/invalid model/quota).
 func classifyWorkerAPIError(msg string) workerAPIError {
 	clean := clip(trimWorkerErrorLine(msg), 200)
 	if clean == "" || isQuotaRemainingNotice(clean) {
@@ -209,16 +315,16 @@ func classifyWorkerAPIError(msg string) workerAPIError {
 	if isTransientNotFoundError(clean) {
 		return workerAPIError{Message: clean, Retryable: true, MaxRetries: 1}
 	}
-	if isAgyVerificationError(msg) || startupQuotaExhausted(msg) {
+	if isAgyVerificationError(msg) || isWorkerContentBlockedError(clean) || startupQuotaExhausted(msg) {
 		return workerAPIError{Message: clean}
 	}
-	if rateBurstRe.MatchString(clean) && (workerRetryableRe.MatchString(clean) || startupQuotaRe.MatchString(clean)) {
+	if rateBurstRe.MatchString(clean) && (workerRetryableRe.MatchString(clean) || startupQuotaRe.MatchString(stripTimeBudgetPhrases(clean))) {
 		return workerAPIError{Message: clean, Retryable: true}
 	}
-	if workerNonRetryableRe.MatchString(clean) {
+	if matchesWorkerNonRetryable(clean) {
 		return workerAPIError{Message: clean, Retryable: false}
 	}
-	if workerRetryableRe.MatchString(clean) {
+	if workerRetryableRe.MatchString(clean) || isTimeBudgetTimeoutError(clean) {
 		return workerAPIError{Message: clean, Retryable: true}
 	}
 	return workerAPIError{Message: clean, Retryable: false}

@@ -172,11 +172,12 @@ func (s *Server) ResolveProjectBinding(q ProjectBindingQuery) (ProjectBinding, e
 	}
 	var bound []string
 	if q.TaskID != "" {
-		if s.sup == nil || s.sup.db == nil {
+		rdb := s.sup.readDB()
+		if s.sup == nil || rdb == nil {
 			return ProjectBinding{}, errors.New("task bindings unavailable")
 		}
 		var id string
-		err := s.sup.db.QueryRow("SELECT project_id FROM tasks WHERE task_id=?", q.TaskID).Scan(&id)
+		err := rdb.QueryRow("SELECT project_id FROM tasks WHERE task_id=?", q.TaskID).Scan(&id)
 		if err != nil && err != sql.ErrNoRows {
 			return ProjectBinding{}, err
 		}
@@ -1027,8 +1028,8 @@ func (s *Server) pruneOrphanMachineState() {
 	}
 	projectStore.Unlock()
 
-	if s.sup != nil && s.sup.db != nil {
-		rows, err := s.sup.db.Query(`SELECT k FROM kv WHERE k LIKE 'ext_snapshot:%'`)
+	if rdb := s.sup.readDB(); rdb != nil {
+		rows, err := rdb.Query(`SELECT k FROM kv WHERE k LIKE 'ext_snapshot:%'`)
 		if err == nil {
 			for rows.Next() {
 				var k string

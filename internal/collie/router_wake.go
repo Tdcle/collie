@@ -64,12 +64,13 @@ type wakeWait struct {
 
 // The ledger clock is independent of polling, launch and live agent discovery.
 func (sp *Super) wakeWait(now time.Time) *wakeWait {
-	if sp.db == nil {
+	rdb := sp.readDB()
+	if rdb == nil {
 		return nil
 	}
 	var v wakeWait
 	var oldest int64
-	err := sp.db.QueryRow(`SELECT count(*),coalesce(min(o.created_at),0),count(r.outbox_id)
+	err := rdb.QueryRow(`SELECT count(*),coalesce(min(o.created_at),0),count(r.outbox_id)
  FROM task_outbox o LEFT JOIN router_wake_receipts r USING(outbox_id)
  WHERE o.status='pending' AND (o.event_kind='report_result' OR r.outcome='unknown')`).Scan(&v.Count, &oldest, &v.Unknown)
 	if err != nil || v.Count == 0 {
@@ -141,8 +142,12 @@ func (sp *Super) recordWake(list []*Trigger, outcome string) error {
 }
 
 func (sp *Super) wakeStatus(id string) (string, error) {
+	rdb := sp.readDB()
+	if rdb == nil {
+		return "", sql.ErrNoRows
+	}
 	var state string
-	err := sp.db.QueryRow(`SELECT CASE WHEN status='cancelled' THEN 'ignored' ELSE coalesce(outcome,status) END
+	err := rdb.QueryRow(`SELECT CASE WHEN status='cancelled' THEN 'ignored' ELSE coalesce(outcome,status) END
  FROM task_outbox LEFT JOIN router_wake_receipts USING(outbox_id) WHERE outbox_id=?`, id).Scan(&state)
 	return state, err
 }

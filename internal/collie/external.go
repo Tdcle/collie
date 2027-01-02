@@ -891,10 +891,12 @@ func (s *Server) offlineExternalSnapshot(machine string) []*External {
 		src = c.list
 	}
 	remoteExternal.Unlock()
-	if len(src) == 0 && s.sup != nil && s.sup.db != nil {
-		var raw string
-		if s.sup.db.QueryRow(`SELECT v FROM kv WHERE k=?`, "ext_snapshot:"+machine).Scan(&raw) == nil && raw != "" {
-			_ = json.Unmarshal([]byte(raw), &src)
+	if len(src) == 0 && s.sup != nil {
+		if rdb := s.sup.readDB(); rdb != nil {
+			var raw string
+			if rdb.QueryRow(`SELECT v FROM kv WHERE k=?`, "ext_snapshot:"+machine).Scan(&raw) == nil && raw != "" {
+				_ = json.Unmarshal([]byte(raw), &src)
+			}
 		}
 	}
 	if len(src) == 0 {

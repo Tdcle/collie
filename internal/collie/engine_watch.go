@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"time"
 )
 
@@ -190,8 +191,12 @@ func (sp *Super) watchEngineDB(w Worker, snap *SessionSnapshot, now time.Time) (
 			}
 		}
 	}
+	rdb := sp.readDB()
+	if rdb == nil {
+		return nil, nil
+	}
 	var a turnWatch
-	err := sp.db.QueryRow(`SELECT turn_id,phase,seq,started_at,event_at,probe_at,report_at,checked_at,tool,fresh,tool_err_type,tool_err_streak,
+	err := rdb.QueryRow(`SELECT turn_id,phase,seq,started_at,event_at,probe_at,report_at,checked_at,tool,fresh,tool_err_type,tool_err_streak,
  EXISTS(SELECT 1 FROM task_requests WHERE attempt_id=?1 AND status='open'),
  EXISTS(SELECT 1 FROM task_events WHERE attempt_id=?1 AND audit_only=0 AND kind='report_result'),
  EXISTS(SELECT 1 FROM task_events WHERE attempt_id=?1 AND audit_only=0 AND kind='report_progress'
@@ -317,21 +322,25 @@ func (sp *Super) watchEngineDB(w Worker, snap *SessionSnapshot, now time.Time) (
 	return &engineAttention{turn: a.turn, code: "silent", reason: reason + "，10 分钟未见新进展，任务未中止"}, nil
 }
 
-func (sp *Super) watchEngineLocked(w *Worker, snap *SessionSnapshot, now time.Time) error {
+func (sp *Super) watchEngine(w *Worker, snap *SessionSnapshot, now time.Time) error {
 	attn, err := sp.watchEngineDB(*w, snap, now)
 	if err != nil || attn == nil {
 		return err
 	}
-	return sp.attentionLocked(*w, attn.turn, attn.code, attn.reason)
+	return sp.recordAttention(*w, attn.turn, attn.code, attn.reason)
 }
 
 // Event reads may fail independently from the snapshot RPC. Once a turn
 // has been quiet for two minutes, also try the snapshot directly, with
 // a short budget and no control-plane operation.
 func (sp *Super) probeQuiet(ctx context.Context, w Worker) *SessionSnapshot {
+	rdb := sp.readDB()
+	if rdb == nil {
+		return nil
+	}
 	var due bool
 	now := time.Now().UnixMilli()
-	err := sp.db.QueryRow(`SELECT phase='active' AND max(started_at,event_at,checked_at,probe_at)<=?
+	err := rdb.QueryRow(`SELECT phase='active' AND max(started_at,event_at,checked_at,probe_at)<=?
  FROM engine_turn_watch WHERE attempt_id=? ORDER BY seq DESC,rowid DESC LIMIT 1`, now-120000, w.AttemptID).Scan(&due)
 	if err != nil || !due || ctx.Err() != nil {
 		return nil
@@ -369,63 +378,120 @@ func (sp *Super) watchUnavailable(w Worker, snap *SessionSnapshot) {
 		sp.abortStalledTurn(context.Background(), owner, attn)
 	}
 	sp.mu.Lock()
-	defer sp.mu.Unlock()
+	var attnWorker Worker
+	hasCur := false
 	if cur := sp.workerMatchesRefLocked(refSnap); cur != nil {
-		if err := sp.attentionLocked(*cur, attn.turn, attn.code, attn.reason); err != nil {
+		attnWorker = *cur
+		hasCur = true
+	}
+	sp.mu.Unlock()
+	if hasCur {
+		if err := sp.recordAttention(attnWorker, attn.turn, attn.code, attn.reason); err != nil {
 			log.Printf("engine watch: %v", err)
 		}
 	}
 }
 
-// Store the audit, human notice and router wake together. The stable key
-// survives both repeated polling and a restart before the next Super flush.
-func (sp *Super) attentionLocked(w Worker, turn, code, reason string) error {
+// recordAttention persists an attention audit event, human notice, and router
+// wake without holding sp.mu across SQLite I/O. Lock order is flushMu -> sp.mu.
+func (sp *Super) recordAttention(w Worker, turn, code, reason string) error {
+	if sp == nil || sp.db == nil {
+		return nil
+	}
 	key := "attention/" + hashToken(w.AttemptID+"\x00"+turn+"\x00"+code)
-	var sent bool
-	if err := sp.db.QueryRow("SELECT EXISTS(SELECT 1 FROM task_events WHERE scope_key=?)", key).Scan(&sent); err != nil || sent {
-		return err
+	if rdb := sp.readDB(); rdb != nil {
+		var sent bool
+		if err := rdb.QueryRow("SELECT EXISTS(SELECT 1 FROM task_events WHERE scope_key=?)", key).Scan(&sent); err != nil || sent {
+			return err
+		}
+	}
+	sp.flushMu.Lock()
+	defer sp.flushMu.Unlock()
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	return sp.attentionLocked(w, turn, code, reason)
+}
+
+func (sp *Super) writeAttentionTx(key string, w Worker, seq int, now time.Time, raw []byte, e *Entry, data []byte) (bool, error) {
+	if rdb := sp.readDB(); rdb != nil {
+		var sent bool
+		if err := rdb.QueryRow("SELECT EXISTS(SELECT 1 FROM task_events WHERE scope_key=?)", key).Scan(&sent); err != nil || sent {
+			return false, err
+		}
 	}
 	tx, err := sp.db.Begin()
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
-	summary := fmt.Sprintf("%s 待核：%s（任务 %s）", w.Name, reason, w.TaskID)
-	now := time.Now()
-	raw, _ := json.Marshal(map[string]string{"summary": summary, "turn_id": turn, "code": code})
 	res, err := tx.Exec(`INSERT INTO task_events(scope_key,event_id,task_id,attempt_id,request_id,seq,kind,audit_only,payload_json,created_at)
  SELECT ?1,?1,task_id,?2,'',0,'attempt_attention',1,?3,?4 FROM tasks WHERE task_id=?5 AND latest_attempt_id=?2 AND schedule_state NOT IN ('terminal','queued')
  ON CONFLICT(scope_key) DO NOTHING`, key, w.AttemptID, string(raw), now.UnixMilli(), w.TaskID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
-		return err
+		return false, err
 	}
 	if _, err = tx.Exec(`INSERT INTO task_outbox(outbox_id,task_id,attempt_id,request_id,thread_id,event_kind,payload_json,status,created_at)
  VALUES(?,?,?,'',?,'attempt_attention',?,'pending',?)`, key, w.TaskID, w.AttemptID, w.Thread, string(raw), now.UnixMilli()); err != nil {
-		return err
+		return false, err
 	}
-	seq := sp.st.Seq + 1
+	if _, err = tx.Exec("INSERT INTO entries(id,n,at,thread,data) VALUES(?,?,?,?,?)", e.ID, seq, now.Unix(), e.Thread, string(data)); err != nil {
+		return false, err
+	}
+	if _, err = tx.Exec("INSERT INTO kv(k,v) VALUES('seq',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", seq); err != nil {
+		return false, err
+	}
+	if err = tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// Store the audit, human notice and router wake together. The stable key
+// survives both repeated polling and a restart before the next Super flush.
+// Caller holds flushMu and mu, in that order.
+func (sp *Super) attentionLocked(w Worker, turn, code, reason string) error {
+	if sp == nil || sp.db == nil || sp.st == nil {
+		return nil
+	}
+	key := "attention/" + hashToken(w.AttemptID+"\x00"+turn+"\x00"+code)
+	before := sp.st.Seq
+	seq := before + 1
+	rev := sp.snapshotRev.Load()
+	sp.st.Seq = seq
 	kind := normalizeEntryAgentKind(w.Kind)
-	if kind == "" && sp.st != nil {
+	if kind == "" {
 		if cur := sp.st.Workers[w.Name]; cur != nil {
 			kind = normalizeEntryAgentKind(cur.Kind)
 		}
 	}
+	summary := fmt.Sprintf("%s 待核：%s（任务 %s）", w.Name, reason, w.TaskID)
+	now := time.Now()
+	raw, _ := json.Marshal(map[string]string{"summary": summary, "turn_id": turn, "code": code})
 	e := &Entry{ID: fmt.Sprintf("e%d", seq), Role: "event", Thread: w.Thread, Text: summary, At: now, Ref: w.Name, Tone: "blocked", Kind: kind}
 	data, _ := json.Marshal(e)
-	if _, err = tx.Exec("INSERT INTO entries(id,n,at,thread,data) VALUES(?,?,?,?,?)", e.ID, seq, now.Unix(), e.Thread, string(data)); err != nil {
+	sp.mu.Unlock()
+	committed, err := sp.writeAttentionTx(key, w, seq, now, raw, e, data)
+	sp.mu.Lock()
+	if err != nil || !committed {
+		if sp.st.Seq == seq {
+			sp.st.Seq = before
+		}
 		return err
 	}
-	if _, err = tx.Exec("INSERT INTO kv(k,v) VALUES('seq',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", seq); err != nil {
-		return err
+	ei := len(sp.st.Entries)
+	for ei > 0 && idNum(sp.st.Entries[ei-1].ID) > int64(before) {
+		ei--
 	}
-	if err = tx.Commit(); err != nil {
-		return err
+	sp.st.Entries = slices.Insert(sp.st.Entries, ei, e)
+	if rev != sp.snapshotRev.Load() || sp.st.Seq != seq {
+		sp.markKVDirtyLocked("seq")
 	}
-	sp.st.Seq = seq
-	sp.st.Entries = append(sp.st.Entries, e)
+	if !sp.dirty {
+		sp.st.trim()
+	}
 	sp.bumpNotebookRev()
 	sp.queueNotifyEntryLocked(e.ID, e.Role, e.Text, e.Tone, nil, false)
 	sp.wakeSubscribersLocked()
@@ -433,28 +499,38 @@ func (sp *Super) attentionLocked(w Worker, turn, code, reason string) error {
 }
 
 func (sp *Super) scanMissingBindings() error {
-	rows, err := sp.db.Query(`SELECT a.worker_name,a.attempt_id,a.task_id,t.thread_id,a.engine FROM task_attempts a
+	rdb := sp.readDB()
+	if rdb == nil {
+		return nil
+	}
+	rows, err := rdb.Query(`SELECT a.worker_name,a.attempt_id,a.task_id,t.thread_id,a.engine FROM task_attempts a
  JOIN tasks t ON t.latest_attempt_id=a.attempt_id AND a.task_id=t.task_id
  WHERE a.status='starting' AND a.ended_at=0 AND t.schedule_state NOT IN ('terminal','queued')`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	var missing []Worker
+	var cands []Worker
 	for rows.Next() {
 		var w Worker
 		if err = rows.Scan(&w.Name, &w.AttemptID, &w.TaskID, &w.Thread, &w.Kind); err != nil {
 			return err
 		}
-		if bound := sp.st.Workers[w.Name]; bound == nil || bound.AttemptID != w.AttemptID {
-			missing = append(missing, w)
-		}
+		cands = append(cands, w)
 	}
 	if err = rows.Err(); err != nil {
 		return err
 	}
+	var missing []Worker
+	sp.mu.Lock()
+	for _, w := range cands {
+		if bound := sp.st.Workers[w.Name]; bound == nil || bound.AttemptID != w.AttemptID {
+			missing = append(missing, w)
+		}
+	}
+	sp.mu.Unlock()
 	for _, w := range missing {
-		if err = sp.attentionLocked(w, "", "binding", "启动记录缺少 Worker 绑定，请核对原请求，勿重复派单"); err != nil {
+		if err = sp.recordAttention(w, "", "binding", "启动记录缺少 Worker 绑定，请核对原请求，勿重复派单"); err != nil {
 			return err
 		}
 	}

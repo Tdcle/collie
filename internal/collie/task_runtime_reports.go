@@ -270,7 +270,7 @@ func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 		id = body.AttemptID + "/" + string(decision)
 		if len(body.Checks) > 0 {
 			var seq int
-			if err := sp.db.QueryRow("SELECT coalesce(max(seq),0) FROM task_events WHERE attempt_id=? AND kind='report_result' AND audit_only=0", body.AttemptID).Scan(&seq); err != nil {
+			if err := sp.readDB().QueryRow("SELECT coalesce(max(seq),0) FROM task_events WHERE attempt_id=? AND kind='report_result' AND audit_only=0", body.AttemptID).Scan(&seq); err != nil {
 				runtimeHTTPError(w, err)
 				return
 			}
@@ -399,21 +399,50 @@ func (sp *Super) closeOpenQuestions(w *Worker, reply string, failBusy bool) (boo
 	return true, err
 }
 
+const nonActionableOutboxWhere = `status='pending' AND event_kind NOT IN ('attempt_attention','attempt_failed','attempt_interrupted','report_result','report_progress','request_opened','request_resolved','rework_send')`
+
+func (sp *Super) ackNonActionableOutbox() error {
+	if sp == nil || sp.ledger == nil || sp.db == nil {
+		return nil
+	}
+	if rdb := sp.readDB(); rdb != nil {
+		var has bool
+		if err := rdb.QueryRow("SELECT EXISTS(SELECT 1 FROM task_outbox WHERE " + nonActionableOutboxWhere + ")").Scan(&has); err != nil {
+			return err
+		}
+		if !has {
+			return nil
+		}
+	}
+	// Lifecycle receipts feed the ledger view. Keep actionable events pending until their receiver accepts them.
+	_, err := sp.db.Exec("UPDATE task_outbox SET status='delivered',delivered_at=? WHERE "+nonActionableOutboxWhere, time.Now().UnixMilli())
+	return err
+}
+
 // Project durable wakes into the existing scheduler. They remain pending until
 // the router accepts the prompt, so resolving a card also invalidates a trigger
 // that was projected during an earlier tick while the router was offline.
 func (sp *Super) projectOutboxLocked() error {
-	if sp.ledger == nil {
-		return nil
+	if err := sp.ackNonActionableOutbox(); err != nil {
+		return err
 	}
-	// Lifecycle receipts feed the ledger view. Keep actionable events pending until their receiver accepts them.
-	_, err := sp.db.Exec("UPDATE task_outbox SET status='delivered',delivered_at=? WHERE status='pending' AND event_kind NOT IN ('attempt_attention','attempt_failed','attempt_interrupted','report_result','report_progress','request_opened','request_resolved','rework_send')", time.Now().UnixMilli())
+	ignored, err := sp.projectOutboxOnlyLocked()
 	if err != nil {
 		return err
+	}
+	if len(ignored) > 0 {
+		return sp.recordWake(ignored, "ignored")
+	}
+	return nil
+}
+
+func (sp *Super) projectOutboxOnlyLocked() ([]*Trigger, error) {
+	if sp.ledger == nil {
+		return nil, nil
 	}
 	items, err := sp.ledger.PendingOutbox(1024)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	pending := map[string]bool{}
 	for _, item := range items {
@@ -426,7 +455,7 @@ func (sp *Super) projectOutboxLocked() error {
 			if t.Status == "queued" && !pending[t.OutboxID] {
 				status, err := sp.wakeStatus(t.OutboxID)
 				if err != nil {
-					return err
+					return nil, err
 				}
 				if status != "pending" {
 					t.Status = status
@@ -436,20 +465,21 @@ func (sp *Super) projectOutboxLocked() error {
 			}
 		}
 	}
+	var ignored []*Trigger
 	for _, item := range items {
 		if known[item.OutboxID] {
 			continue
 		}
 		a, err := sp.ledger.GetAttempt(item.AttemptID)
 		if err != nil {
-			return err
+			return ignored, err
 		}
 		if item.EventKind == "rework_send" {
 			var d struct {
 				Text string `json:"text"`
 			}
 			if err := json.Unmarshal(item.PayloadJSON, &d); err != nil {
-				return err
+				return ignored, err
 			}
 			t := sp.ingestLocked("router", item.ThreadID, routerName, d.Text, "", a.WorkerName, a.WorkerName)
 			t.Key, t.OutboxID, t.AttemptID = item.OutboxID, item.OutboxID, a.AttemptID
@@ -458,7 +488,7 @@ func (sp *Super) projectOutboxLocked() error {
 		if item.EventKind == "request_resolved" {
 			var d RequestDecision
 			if err := json.Unmarshal(item.PayloadJSON, &d); err != nil {
-				return err
+				return ignored, err
 			}
 			t := sp.ingestLocked("router", item.ThreadID, d.ResolvedBy, d.Resolution, "", a.WorkerName, a.WorkerName)
 			t.OutboxID, t.AttemptID = item.OutboxID, a.AttemptID
@@ -469,13 +499,13 @@ func (sp *Super) projectOutboxLocked() error {
 		case "attempt_attention":
 			var p struct{ Summary string }
 			if err := json.Unmarshal(item.PayloadJSON, &p); err != nil {
-				return err
+				return ignored, err
 			}
 			msg = p.Summary + "。请先核实状态，不要自动重派或中止。"
 		case "attempt_failed", "attempt_interrupted":
 			var p engineIncident
 			if err := json.Unmarshal(item.PayloadJSON, &p); err != nil {
-				return err
+				return ignored, err
 			}
 			msg = p.routerMessage(a)
 			if w := sp.st.Workers[a.WorkerName]; w != nil && w.AttemptID == a.AttemptID {
@@ -487,13 +517,13 @@ func (sp *Super) projectOutboxLocked() error {
 		case "request_opened":
 			req, err := sp.ledger.GetRequest(item.RequestID)
 			if err != nil {
-				return err
+				return ignored, err
 			}
 			msg = fmt.Sprintf("worker %s is BLOCKED: %s", a.WorkerName, req.Prompt)
 		default:
 			var p ReportPayloadV1
 			if err := json.Unmarshal(item.PayloadJSON, &p); err != nil {
-				return err
+				return ignored, err
 			}
 			msg = fmt.Sprintf("report from %s:\n%s", a.WorkerName, p.Summary)
 		}
@@ -506,12 +536,10 @@ func (sp *Super) projectOutboxLocked() error {
 		t := sp.ingestLocked("worker", item.ThreadID, a.WorkerName, msg, "", routerName, a.WorkerName)
 		t.OutboxID, t.MemoryTask, t.SourceAttemptID = item.OutboxID, item.TaskID, a.AttemptID
 		if t.Status == "ignored" {
-			if err := sp.recordWake([]*Trigger{t}, "ignored"); err != nil {
-				return err
-			}
+			ignored = append(ignored, t)
 		}
 	}
-	return nil
+	return ignored, nil
 }
 
 func (sp *Super) pendingWakes(list []*Trigger) []*Trigger {

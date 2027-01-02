@@ -25,7 +25,7 @@ func emptyEvent(w *Worker, seq uint64) TurnCompleted {
 }
 func checkWatch(t *testing.T, sp *Super, w *Worker, snap *SessionSnapshot, at time.Time) {
 	t.Helper()
-	if err := sp.watchEngineLocked(w, snap, at); err != nil {
+	if err := sp.watchEngine(w, snap, at); err != nil {
 		t.Fatal(err)
 	}
 }

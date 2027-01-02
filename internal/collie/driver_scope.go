@@ -390,7 +390,7 @@ func (s *Server) backfillACPModels(machineID string, models []ModelOpt, defaultM
 	if len(models) == 0 {
 		return
 	}
-	info := &ModelInfo{Kind: "agy", Models: models, Efforts: []string{}, Default: defaultModel, ProbedAt: time.Now().UnixMilli()}
+	info := &ModelInfo{Kind: "agy", Models: models, Default: defaultModel, ProbedAt: time.Now().UnixMilli()}
 	if s != nil {
 		key := firstNonEmpty(machineID, "hub") + "\x00agy"
 		s.cacheMachineModels(key, info)
@@ -433,14 +433,22 @@ func (s *Server) cacheAvailableModelsFromOpenError(machineID, kind string, err e
 }
 
 func (s *Server) preflightWorkerModel(ctx context.Context, machineID, kind, model, effort string) (string, string, error) {
+	return s.preflightWorkerModelWithClamp(ctx, machineID, kind, model, effort, false)
+}
+
+func (s *Server) preflightWorkerModelWithClamp(ctx context.Context, machineID, kind, model, effort string, clampEffort bool) (string, string, error) {
 	if model == "" && effort == "" {
 		return "", "", nil
 	}
 	info, err := s.machineModels(ctx, machineID, kind, false)
 	if err != nil || info == nil {
-		return model, effort, nil
+		return model, effectiveEffort(kind, model, effort), nil
 	}
-	actualModel, actualEffort, err := info.resolve(model, effort)
+	eff := effort
+	if clampEffort && eff != "" {
+		eff = clampModelEffort(kind, model, eff, info)
+	}
+	actualModel, actualEffort, err := info.resolve(model, eff)
 	if err != nil {
 		return "", "", fmt.Errorf("machine %s: %w", firstNonEmpty(machineID, "hub"), err)
 	}

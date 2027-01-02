@@ -204,7 +204,11 @@ func (c *engineChat) load(db *sql.DB, w Worker) error {
 			var tool struct{ Command, AggregatedOutput string }
 			json.Unmarshal(v.Item, &tool)
 			m.Input = firstNonEmpty(tool.Command, string(v.Item))
-			if v.Phase == "completed" || v.Phase == "failed" {
+			switch v.Phase {
+			case "started", "updated":
+				m.Error = false
+				m.Output = ""
+			case "completed", "failed":
 				m.Error = v.Phase == "failed" || toolOutputIndicatesFailure(v.Item)
 				m.Output = firstNonEmpty(tool.AggregatedOutput, v.Phase)
 			}

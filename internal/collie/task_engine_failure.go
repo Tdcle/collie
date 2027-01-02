@@ -84,6 +84,7 @@ func classifyEngineFailure(code, message string) string {
 		strings.Contains(m, "token limit"):
 		return FailureContextOverflow
 	case c == FailureTransportLost || c == "transport_closed" || c == "handle_lost" || c == "engine_exited" || c == "event_overflow" ||
+		isTimeBudgetTimeoutError(message) ||
 		strings.Contains(m, "eof") || strings.Contains(m, "broken pipe") || strings.Contains(m, "connection reset") ||
 		strings.Contains(m, "connect_timeout") || strings.Contains(m, "timed out") || strings.Contains(m, "timeout") ||
 		strings.Contains(m, "missing handle") || strings.Contains(m, "exited without a result"):

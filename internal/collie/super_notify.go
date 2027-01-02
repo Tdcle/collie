@@ -111,10 +111,10 @@ func (sp *Super) historyEntryLocked(id string) *Entry {
 			return e
 		}
 	}
-	if sp.db != nil {
+	if rdb := sp.readDB(); rdb != nil {
 		var raw []byte
 		var e Entry
-		if sp.db.QueryRow("SELECT data FROM entries WHERE id=?", id).Scan(&raw) == nil && json.Unmarshal(raw, &e) == nil {
+		if rdb.QueryRow("SELECT data FROM entries WHERE id=?", id).Scan(&raw) == nil && json.Unmarshal(raw, &e) == nil {
 			return &e
 		}
 	}
@@ -125,10 +125,10 @@ func (sp *Super) historyTriggerLocked(id string) *Trigger {
 	if t := sp.st.trigger(id); t != nil {
 		return t
 	}
-	if sp.db != nil {
+	if rdb := sp.readDB(); rdb != nil {
 		var raw []byte
 		var t Trigger
-		if sp.db.QueryRow("SELECT data FROM triggers WHERE id=?", id).Scan(&raw) == nil && json.Unmarshal(raw, &t) == nil {
+		if rdb.QueryRow("SELECT data FROM triggers WHERE id=?", id).Scan(&raw) == nil && json.Unmarshal(raw, &t) == nil {
 			return &t
 		}
 	}

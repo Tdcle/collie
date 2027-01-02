@@ -142,20 +142,32 @@ func (s *Server) superState(ctx context.Context) superView {
 	return s.superStateWithLive(live)
 }
 
+type routerPendingCheck struct {
+	run      [2]string
+	settings Settings
+}
+
 func (s *Server) superStateWithLive(live map[string]liveAgent) superView {
-	v, needDB := s.buildSuperViewLocked(live)
+	v, needDB, pending := s.buildSuperViewLocked(live)
+	v.WakeWait = s.sup.wakeWait(time.Now())
+	if pending != nil && v.Router.Alive {
+		wantEffort := s.clampEffortFor(pending.settings.RouterMachine, pending.settings.RouterKind, pending.settings.RouterModel, pending.settings.RouterEffort)
+		wantM := pending.settings.RouterMachine
+		v.Router.Pending = pending.run != [2]string{pending.settings.RouterModel, wantEffort} ||
+			kinds[v.Router.Kind] != kinds[pending.settings.RouterKind] ||
+			(wantM != "" && v.Router.Machine != wantM)
+	}
 	if needDB {
 		s.sup.fillEntryKindsFromStore(s.sup.readDB(), v.Entries)
 	}
 	return v
 }
 
-func (s *Server) buildSuperViewLocked(live map[string]liveAgent) (superView, bool) {
+func (s *Server) buildSuperViewLocked(live map[string]liveAgent) (superView, bool, *routerPendingCheck) {
 	sp := s.sup
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	v := superView{Router: routerView{Kind: sp.st.Settings.RouterKind, Machine: sp.st.Settings.RouterMachine, Status: "asleep"}}
-	v.WakeWait = sp.wakeWait(time.Now())
 	v.Roles = sp.st.Settings.Roles
 	if a, ok := live[routerName]; ok && !sp.routerLaunching {
 		_, rm := split(a.Pane)
@@ -221,12 +233,10 @@ func (s *Server) buildSuperViewLocked(live map[string]liveAgent) (superView, boo
 	v.Router.Dreaming = sp.dream != nil
 	st := sp.st.Settings
 	v.Router.Model, v.Router.Effort = st.RouterModel, st.RouterEffort
+	var pendingCheck *routerPendingCheck
 	if run := sp.routerRunLocked(); run != nil && v.Router.Alive {
 		v.Router.Model, v.Router.Effort = run[0], run[1]
-		wantM := st.RouterMachine
-		v.Router.Pending = *run != [2]string{st.RouterModel, st.RouterEffort} ||
-			kinds[v.Router.Kind] != kinds[st.RouterKind] ||
-			(wantM != "" && v.Router.Machine != wantM)
+		pendingCheck = &routerPendingCheck{run: *run, settings: st}
 	}
 	if sp.dream != nil {
 		v.Router.Status = "dreaming"
@@ -285,7 +295,7 @@ func (s *Server) buildSuperViewLocked(live map[string]liveAgent) (superView, boo
 			}
 		}
 	}
-	return v, needDB
+	return v, needDB, pendingCheck
 }
 
 func enrichWorkerView(w *Worker) *Worker {
@@ -1245,7 +1255,7 @@ func (s *Server) superReport(w http.ResponseWriter, r *http.Request) {
 	if body.Pane != "" && body.AttemptID == "" {
 		// A worker name may already point at a successor. An older pane still
 		// identifies the attempt that actually produced this report.
-		err := s.sup.db.QueryRow(`SELECT attempt_id FROM task_attempts WHERE pane_id=? AND (?='' OR task_id=?) AND (?='' OR worker_name=?) ORDER BY started_at DESC,rowid DESC LIMIT 1`, body.Pane, body.TaskID, body.TaskID, name, name).Scan(&body.AttemptID)
+		err := s.sup.readDB().QueryRow(`SELECT attempt_id FROM task_attempts WHERE pane_id=? AND (?='' OR task_id=?) AND (?='' OR worker_name=?) ORDER BY started_at DESC,rowid DESC LIMIT 1`, body.Pane, body.TaskID, body.TaskID, name, name).Scan(&body.AttemptID)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			runtimeHTTPError(w, err)
 			return
@@ -1499,7 +1509,8 @@ func (s *Server) acceptStaleTasks(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	sp := s.sup
-	if sp == nil || sp.db == nil || sp.ledger == nil {
+	rdb := sp.readDB()
+	if sp == nil || rdb == nil || sp.ledger == nil {
 		writeJSON(w, 503, map[string]string{"error": "ledger unavailable"})
 		return
 	}
@@ -1507,7 +1518,7 @@ func (s *Server) acceptStaleTasks(w http.ResponseWriter, r *http.Request) {
 	type cand struct {
 		taskID, attemptID, workerName string
 	}
-	rows, err := sp.db.Query(`SELECT t.task_id,t.latest_attempt_id,coalesce(a.worker_name,'')
+	rows, err := rdb.Query(`SELECT t.task_id,t.latest_attempt_id,coalesce(a.worker_name,'')
  FROM tasks t LEFT JOIN task_attempts a ON a.attempt_id=t.latest_attempt_id
  WHERE t.review_state='submitted' AND t.latest_attempt_id!=''`)
 	if err != nil {
@@ -2324,6 +2335,8 @@ func (s *Server) superSaveSettings(w http.ResponseWriter, r *http.Request) {
 		} else if ns.WorkerCwd == "" || ns.WorkerCwd == s.home {
 			ns.WorkerCwd = "~"
 		}
+		ns.RouterEffort = s.clampEffortFor(ns.RouterMachine, ns.RouterKind, ns.RouterModel, ns.RouterEffort)
+		ns.WorkerEffort = s.clampEffortFor(ns.WorkerMachine, ns.WorkerKind, ns.WorkerModel, ns.WorkerEffort)
 		routerChanged = kinds[ns.RouterKind] != kinds[old.RouterKind] ||
 			ns.RouterMachine != old.RouterMachine ||
 			ns.RouterModel != old.RouterModel ||

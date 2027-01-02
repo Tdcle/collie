@@ -92,8 +92,13 @@ func (sp *Super) ensureRouterAfter(ctx context.Context, ticket *handoffRecord, r
 		if kinds[kind] != kinds[sp.st.Settings.RouterKind] {
 			model, effort = "", ""
 		}
-		sp.setRouterRun([2]string{model, effort})
 		sp.mu.Unlock()
+		if sp.s != nil {
+			effort = sp.s.clampEffortFor(machineID, kind, model, effort)
+		} else {
+			effort = effectiveEffort(kind, model, effort)
+		}
+		sp.setRouterRun([2]string{model, effort})
 
 		if err := sp.writeRouterFilesFor(targetMachine); err != nil {
 			log.Printf("router files: %v", err)
@@ -410,6 +415,7 @@ var (
 		`region\s+is\s+not\s+supported|unsupported\s+region|not\s+available\s+in\s+your\s+(?:country|region)|country,\s*region,\s*or\s*territory\s+not\s+supported|` +
 		`executable\s+file\s+not\s+found|command\s+not\s+found|failed\s+to\s+initialize\s+session\s+services|` +
 		`quota\s+(?:reached|exceeded|exhausted)\b|exceeded\s+your(?:\s+\w+){0,2}\s+quota|\binsufficient[_\s-]+quota\b|` +
+		workerContentBlockPattern + `|` +
 		quotaLimitExhaustedPattern + `|` + hardBudgetOr402Pattern + `|credit\s+balance|insufficient\s+(?:balance|credits?)|out\s+of\s+credits?|` +
 		`登录已?失效|未登录|请重新登录|凭[据证]失效|鉴权失败|认证失败|账号被禁用|账号异常|触发风控|内容审核|模型不可用|不支持的模型|上下文超限|额度已?(?:用完|耗尽|满|不足|达到上限)|配额(?:不足|已?用完|已?耗尽|已?满)|余额不足` +
 		`)`)
@@ -446,7 +452,7 @@ var (
 // Only called for native diagnostics, never for successful assistant output.
 func routerFastFailNotice(msg string) string {
 	switch {
-	case strings.EqualFold(msg, "ACP stopReason: refusal"):
+	case strings.EqualFold(msg, "ACP stopReason: refusal") || isWorkerContentBlockedError(msg):
 		return "当前模型拒绝了本次请求，已停止自动重试。请调整请求，或手动更换模型后再试"
 	case routerModelErrRe.MatchString(msg):
 		return "主脑模型不可用或未配置，请在顶部大脑配置里选择可用模型后重启会话"
@@ -466,10 +472,10 @@ func classifyRouterTurnError(msg string) routerErrorClass {
 	if isTransientNotFoundError(s) {
 		return routerErrQuickTransient
 	}
-	if isAgyVerificationError(s) || routerFastFailNotice(s) != "" || routerPermanentErrRe.MatchString(s) {
+	if isAgyVerificationError(s) || routerFastFailNotice(s) != "" || routerPermanentErrRe.MatchString(stripTimeBudgetPhrases(s)) {
 		return routerErrPermanent
 	}
-	if routerServerBackoffErrRe.MatchString(s) {
+	if routerServerBackoffErrRe.MatchString(s) || isTimeBudgetTimeoutError(s) {
 		return routerErrServerTransient
 	}
 	if routerQuickTransientErrRe.MatchString(s) {
@@ -509,7 +515,7 @@ func classifyRouterErrorCode(detail string) string {
 		"401", "403", "permission denied",
 		"登录", "登陆", "未登录", "凭据", "凭证", "认证", "授权", "过期", "失效", "重新登录"):
 		return "auth"
-	case has("network", "timeout", "timed out", "deadline exceeded", "connection refused",
+	case isTimeBudgetTimeoutError(detail) || has("network", "timeout", "timed out", "deadline exceeded", "connection refused",
 		"connection reset", "dial tcp", "no such host", "dns", "temporary failure in name resolution",
 		"network is unreachable", "connection",
 		"网络", "超时", "连接失败", "连接被拒绝", "无法连接", "断网", "域名解析"):
@@ -648,7 +654,7 @@ func (sp *Super) routerSettled(ctx context.Context, pane string) {
 		if class == routerErrPermanent {
 			attempts = 0
 		}
-		if !replied && !strings.EqualFold(strings.TrimSpace(msg), "ACP stopReason: refusal") && !routerPayloadRe.MatchString(msg) {
+		if !replied && !strings.EqualFold(strings.TrimSpace(msg), "ACP stopReason: refusal") && !routerPayloadRe.MatchString(msg) && !isWorkerContentBlockedError(msg) {
 			sp.routerBlocked = batch
 		} else {
 			sp.routerBlocked = nil
@@ -821,24 +827,38 @@ func (sp *Super) runRouterRetry(gen uint64, wasChat bool, pane string) {
 	sp.mu.Unlock()
 }
 
-func (sp *Super) routerArgsLocked() []string {
-	st := sp.st.Settings
-	args := append(append([]string{}, st.RouterArgs...), modelArgs(st.RouterKind, st.RouterModel, st.RouterEffort)...)
+func (sp *Super) routerArgsFor(st Settings) []string {
+	effort := effectiveEffort(st.RouterKind, st.RouterModel, st.RouterEffort)
+	if sp.s != nil {
+		effort = sp.s.clampEffortFor(st.RouterMachine, st.RouterKind, st.RouterModel, st.RouterEffort)
+	}
+	args := append(append([]string{}, st.RouterArgs...), modelArgs(st.RouterKind, st.RouterModel, effort)...)
 	return withBypass(args, st.RouterKind)
 }
 
+func (sp *Super) routerArgsLocked() []string {
+	return sp.routerArgsFor(sp.st.Settings)
+}
+
 func (sp *Super) setRouterRun(run [2]string) {
+	sp.mu.Lock()
 	sp.routerRun = &run
+	sp.mu.Unlock()
+	if sp.db == nil {
+		return
+	}
 	b, _ := json.Marshal(run)
 	sp.db.Exec(`INSERT INTO kv(k,v) VALUES('router_run',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, string(b))
 }
 
 func (sp *Super) routerRunLocked() *[2]string {
 	if sp.routerRun == nil {
-		var raw string
-		var run [2]string
-		if sp.db.QueryRow(`SELECT v FROM kv WHERE k='router_run'`).Scan(&raw) == nil && json.Unmarshal([]byte(raw), &run) == nil {
-			sp.routerRun = &run
+		if rdb := sp.readDB(); rdb != nil {
+			var raw string
+			var run [2]string
+			if rdb.QueryRow(`SELECT v FROM kv WHERE k='router_run'`).Scan(&raw) == nil && json.Unmarshal([]byte(raw), &run) == nil {
+				sp.routerRun = &run
+			}
 		}
 	}
 	return sp.routerRun

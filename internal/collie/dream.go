@@ -312,8 +312,12 @@ func (sp *Super) now() time.Time {
 }
 
 func (sp *Super) lastDream() time.Time {
+	rdb := sp.readDB()
+	if rdb == nil {
+		return time.Time{}
+	}
 	var raw string
-	if sp.db.QueryRow(`SELECT v FROM kv WHERE k='last_dream'`).Scan(&raw) == nil {
+	if rdb.QueryRow(`SELECT v FROM kv WHERE k='last_dream'`).Scan(&raw) == nil {
 		if t, err := time.Parse(time.RFC3339, raw); err == nil {
 			return t
 		}
@@ -326,11 +330,12 @@ func (sp *Super) setLastDream(t time.Time) {
 }
 
 func (sp *Super) loadDreamDispatchedSlot() string {
-	if sp.db == nil {
+	rdb := sp.readDB()
+	if rdb == nil {
 		return ""
 	}
 	var raw string
-	_ = sp.db.QueryRow(`SELECT v FROM kv WHERE k=?`, dreamDispatchedSlotKVKey).Scan(&raw)
+	_ = rdb.QueryRow(`SELECT v FROM kv WHERE k=?`, dreamDispatchedSlotKVKey).Scan(&raw)
 	return strings.TrimSpace(raw)
 }
 
@@ -353,11 +358,12 @@ func (sp *Super) clearDreamDispatchedSlotIf(slot string) {
 }
 
 func (sp *Super) loadDreamRetryRecord(slot string) dreamRecoveryRetry {
-	if sp.db == nil || slot == "" {
+	rdb := sp.readDB()
+	if rdb == nil || slot == "" {
 		return dreamRecoveryRetry{}
 	}
 	var raw string
-	if sp.db.QueryRow(`SELECT v FROM kv WHERE k=?`, dreamRecoveryRetryKVKey).Scan(&raw) != nil || strings.TrimSpace(raw) == "" {
+	if rdb.QueryRow(`SELECT v FROM kv WHERE k=?`, dreamRecoveryRetryKVKey).Scan(&raw) != nil || strings.TrimSpace(raw) == "" {
 		return dreamRecoveryRetry{}
 	}
 	var rec dreamRecoveryRetry
@@ -580,13 +586,17 @@ func isDreamNonRetryableFailure(code, msg string) bool {
 		if isTransientNotFoundError(clean) || isQuotaRemainingNotice(clean) {
 			return false
 		}
-		// Strip transient "rate limit [exceeded|reached]" phrases before checking
-		// workerNonRetryableRe so they don't false-match bare "limit exceeded".
-		nonRetryProbe := dreamRateLimitPhraseRe.ReplaceAllString(clean, "")
+		if isWorkerContentBlockedError(clean) {
+			return true
+		}
+		// Strip transient "rate limit [exceeded|reached]" and time-budget timeout
+		// phrases before checking workerNonRetryableRe so they don't false-match
+		// bare "limit exceeded" or "budget exhausted".
+		nonRetryProbe := dreamRateLimitPhraseRe.ReplaceAllString(stripTimeBudgetPhrases(clean), "")
 		if workerNonRetryableRe.MatchString(nonRetryProbe) {
 			return true
 		}
-		if workerRetryableRe.MatchString(clean) {
+		if workerRetryableRe.MatchString(clean) || isTimeBudgetTimeoutError(clean) {
 			return false
 		}
 	}
@@ -595,7 +605,7 @@ func isDreamNonRetryableFailure(code, msg string) bool {
 		return true
 	case FailureQuotaExceeded:
 		c := strings.ToLower(strings.TrimSpace(code))
-		return c == FailureQuotaExceeded || quotaHardExhaustedRe.MatchString(clean)
+		return c == FailureQuotaExceeded || quotaHardExhaustedRe.MatchString(stripTimeBudgetPhrases(clean))
 	default:
 		return false
 	}
@@ -844,6 +854,11 @@ func (sp *Super) StartDream(ctx context.Context, reason string) error {
 		window := dreamWindow(sp.st.Settings, kind, model, sp.routerUsage)
 		args := append([]string(nil), sp.st.Settings.RouterArgs...)
 		sp.mu.Unlock()
+		if sp.s != nil {
+			effort = sp.s.clampEffortFor(machineID, kind, model, effort)
+		} else {
+			effort = effectiveEffort(kind, model, effort)
+		}
 		if kinds[kind] == "codex" {
 			limits := codexWindowArgs(args)
 			if targetMachine.Local {

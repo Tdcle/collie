@@ -105,7 +105,8 @@ func roleConstraintContext(roleName, roleNote, brief string) string {
 // grouping (tasks.project_id, #/project/<id>, and explore-step attribution).
 // Returns "" on missing, ambiguous, or conflicting bindings.
 func (sp *Super) resolveWorkerProjectID(w *Worker) (string, error) {
-	if sp.s == nil || sp.s.sup == nil || sp.s.sup.db == nil {
+	rdb := sp.readDB()
+	if sp.s == nil || sp.s.sup == nil || rdb == nil {
 		return "", nil
 	}
 	q := ProjectBindingQuery{TaskID: w.TaskID, Session: w.Session, Kind: w.Kind, Machine: w.Machine, Cwd: w.Cwd, Alias: baseOfPath(w.Cwd)}
@@ -118,7 +119,7 @@ func (sp *Super) resolveWorkerProjectID(w *Worker) (string, error) {
 	}
 	if w.TaskID != "" {
 		var recorded string
-		err := sp.db.QueryRow("SELECT project_id FROM tasks WHERE task_id=?", w.TaskID).Scan(&recorded)
+		err := rdb.QueryRow("SELECT project_id FROM tasks WHERE task_id=?", w.TaskID).Scan(&recorded)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return "", err
 		}
@@ -166,7 +167,7 @@ func (l *TaskLedger) independentBrief(sourceID string) (string, error) {
 
 func (l *TaskLedger) artifactPointers(task Task) (string, error) {
 	var raw string
-	err := l.db.QueryRow(`SELECT coalesce(json_extract(payload_json,'$.artifacts'),'[]') FROM task_events
+	err := l.readDB().QueryRow(`SELECT coalesce(json_extract(payload_json,'$.artifacts'),'[]') FROM task_events
  WHERE task_id=? AND attempt_id=? AND kind='report_result' AND audit_only=0 ORDER BY seq DESC LIMIT 1`, task.TaskID, task.LatestAttemptID).Scan(&raw)
 	if err != nil {
 		return "", fmt.Errorf("review requires a submitted artifact snapshot: %w", err)

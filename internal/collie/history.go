@@ -44,8 +44,10 @@ func (s *Server) loadHistory() {
 	}
 	history.loaded = true
 	var raw string
-	if s.sup != nil && s.sup.db.QueryRow(`SELECT v FROM kv WHERE k='ended_sessions'`).Scan(&raw) == nil {
-		json.Unmarshal([]byte(raw), &history.list)
+	if rdb := s.sup.readDB(); rdb != nil {
+		if rdb.QueryRow(`SELECT v FROM kv WHERE k='ended_sessions'`).Scan(&raw) == nil {
+			json.Unmarshal([]byte(raw), &history.list)
+		}
 	}
 }
 

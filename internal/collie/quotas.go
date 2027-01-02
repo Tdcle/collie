@@ -1065,8 +1065,10 @@ func (sp *Super) checkQuotaAlerts(parent context.Context) {
 
 	sent := map[string]string{}
 	var raw string
-	if sp.db.QueryRow(`SELECT v FROM kv WHERE k='quota_alerts_sent'`).Scan(&raw) == nil && raw != "" {
-		_ = json.Unmarshal([]byte(raw), &sent)
+	if rdb := sp.readDB(); rdb != nil {
+		if rdb.QueryRow(`SELECT v FROM kv WHERE k='quota_alerts_sent'`).Scan(&raw) == nil && raw != "" {
+			_ = json.Unmarshal([]byte(raw), &sent)
+		}
 	}
 	changed := false
 	activeKeys := map[string]bool{}

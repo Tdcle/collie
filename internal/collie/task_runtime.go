@@ -88,7 +88,7 @@ func (s *Server) spawnReplay(out http.ResponseWriter, id spawnIdentity) bool {
 	sp := s.sup
 	var spec AttemptSpec
 	var raw string
-	err := sp.db.QueryRow("SELECT payload_json FROM task_events WHERE scope_key=?", "start/"+id.RequestID).Scan(&raw)
+	err := sp.readDB().QueryRow("SELECT payload_json FROM task_events WHERE scope_key=?", "start/"+id.RequestID).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		q, err := queuedSpawnReplay(sp.readDB(), id, nil)
 		if errors.Is(err, sql.ErrNoRows) {

@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -292,11 +293,13 @@ func (sp *Super) checkHandoverBeforeDelivery(ctx context.Context, live map[strin
 		re.idleSince = now
 	}
 	idleSince, source, u := re.idleSince, re.ref(), re.LastUsage
-	args := sp.routerArgsLocked()
+	stCopy := sp.st.Settings
+	stCopy.RouterArgs = slices.Clone(stCopy.RouterArgs)
 	maxTokens := resolveRotateMaxTokens(sp.st.Settings.RotateMaxTokens)
 	at := sp.rotateAtLocked()
 	launched, asked, retrying := sp.routerLaunchAt, sp.routerAskedAt, sp.routerRetrying
 	sp.mu.Unlock()
+	args := sp.routerArgsFor(stCopy)
 
 	kind := a.Kind
 	if kind == "antigravity" {

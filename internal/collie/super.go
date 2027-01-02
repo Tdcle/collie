@@ -802,9 +802,9 @@ func (sp *Super) hasTriggerKeyLocked(key string) bool {
 			return true
 		}
 	}
-	if sp.db != nil {
+	if rdb := sp.readDB(); rdb != nil {
 		var exists int
-		if err := sp.db.QueryRow(`SELECT 1 FROM triggers WHERE key=? LIMIT 1`, key).Scan(&exists); err == nil {
+		if err := rdb.QueryRow(`SELECT 1 FROM triggers WHERE key=? LIMIT 1`, key).Scan(&exists); err == nil {
 			return true
 		}
 	}
@@ -1183,14 +1183,18 @@ func (sp *Super) tick(parent context.Context) {
 	now := time.Now()
 	live := snap.live
 
+	if err := sp.ackNonActionableOutbox(); err != nil {
+		log.Printf("task outbox ack: %v", err)
+	}
 	sp.timerMu.Lock()
 	sp.mu.Lock()
 	routerLaunching := sp.routerLaunching
 	// 1. Timers → triggers.
 	sp.collectDueTimersLocked(now)
 	sp.timerMu.Unlock()
-	if err := sp.projectOutboxLocked(); err != nil {
-		log.Printf("task outbox: %v", err)
+	ignoredWakes, outboxErr := sp.projectOutboxOnlyLocked()
+	if outboxErr != nil {
+		log.Printf("task outbox: %v", outboxErr)
 	}
 	// 3. Route queued triggers to sessions: subscribed workers first (fast path), router otherwise.
 	deliveries := sp.routeQueuedTriggersLocked()
@@ -1244,6 +1248,11 @@ func (sp *Super) tick(parent context.Context) {
 		sp.routerBlocked = nil
 	}
 	sp.mu.Unlock()
+	if len(ignoredWakes) > 0 {
+		if err := sp.recordWake(ignoredWakes, "ignored"); err != nil {
+			log.Printf("task outbox ignore: %v", err)
+		}
+	}
 	if crashedGuard != 0 {
 		sp.verifyInstructionsGuard(crashedGuard, true)
 	}

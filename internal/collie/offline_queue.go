@@ -308,7 +308,11 @@ func (sp *Super) drainOfflineQueue(machineID string) {
 		payload   string
 		expiresAt int64
 	}
-	rows, err := sp.db.Query(`SELECT task_id,payload_json,expires_at FROM offline_queue WHERE machine=? ORDER BY created_at ASC, task_id ASC`, machineID)
+	rdb := sp.readDB()
+	if rdb == nil {
+		return
+	}
+	rows, err := rdb.Query(`SELECT task_id,payload_json,expires_at FROM offline_queue WHERE machine=? ORDER BY created_at ASC, task_id ASC`, machineID)
 	if err != nil {
 		return
 	}
@@ -361,7 +365,7 @@ func (sp *Super) drainOfflineQueue(machineID string) {
 		if spawnErr != nil {
 			// If the machine flapped offline before any attempt was registered, release claim to retry next reconnect.
 			var attempts int
-			_ = sp.db.QueryRow("SELECT count(*) FROM task_attempts WHERE task_id=?", item.taskID).Scan(&attempts)
+			_ = rdb.QueryRow("SELECT count(*) FROM task_attempts WHERE task_id=?", item.taskID).Scan(&attempts)
 			if attempts == 0 && (strings.Contains(spawnErr.Error(), "offline") || strings.Contains(spawnErr.Error(), "not connected")) {
 				_, _ = sp.db.Exec("DELETE FROM node_attempt_ops WHERE op_key=? AND status='claimed'", opKey)
 				return
@@ -383,10 +387,11 @@ func (sp *Super) drainOfflineQueue(machineID string) {
 }
 
 func (sp *Super) expireOfflineQueue(now time.Time) {
-	if sp == nil || sp.db == nil || sp.ledger == nil {
+	rdb := sp.readDB()
+	if sp == nil || rdb == nil || sp.ledger == nil {
 		return
 	}
-	rows, err := sp.db.Query(`SELECT task_id,machine,payload_json FROM offline_queue WHERE expires_at<=? ORDER BY created_at ASC`, now.UnixMilli())
+	rows, err := rdb.Query(`SELECT task_id,machine,payload_json FROM offline_queue WHERE expires_at<=? ORDER BY created_at ASC`, now.UnixMilli())
 	if err != nil {
 		return
 	}
@@ -429,11 +434,12 @@ func (sp *Super) expireOfflineTask(taskID, machine string, p queuedSpawnPayload)
 }
 
 func (sp *Super) offlineQueueCount() int {
-	if sp == nil || sp.db == nil {
+	rdb := sp.readDB()
+	if rdb == nil {
 		return 0
 	}
 	var n int
-	_ = sp.db.QueryRow("SELECT count(*) FROM offline_queue").Scan(&n)
+	_ = rdb.QueryRow("SELECT count(*) FROM offline_queue").Scan(&n)
 	return n
 }
 

@@ -240,11 +240,10 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 		sp.mu.Unlock()
 		return nil
 	}
-	if attn != nil {
-		if err = sp.attentionLocked(*cur, attn.turn, attn.code, attn.reason); err != nil {
-			sp.mu.Unlock()
-			return err
-		}
+	var attnWorker Worker
+	hasAttn := attn != nil
+	if hasAttn {
+		attnWorker = *cur
 	}
 	status := "idle"
 	switch {
@@ -286,6 +285,11 @@ func (sp *Super) applyEnginePage(ctx context.Context, w Worker, page EngineEvent
 	sp.mu.Unlock()
 	if invGit {
 		sp.invalidateWorkerGitCache(invMachine, invCwd, invWT, invRepo)
+	}
+	if hasAttn {
+		if err = sp.recordAttention(attnWorker, attn.turn, attn.code, attn.reason); err != nil {
+			return err
+		}
 	}
 
 	if headID == "" {
@@ -860,10 +864,14 @@ func (sp *Super) stopEngine(ctx context.Context, w Worker) error {
 }
 
 func (sp *Super) engineAnswer(ctx context.Context, w Worker, body workerAnswer, by string, isHuman bool) error {
+	rdb := sp.readDB()
+	if rdb == nil {
+		return ErrRequestVersion
+	}
 	id := body.RequestID
 	if id == "" {
 		var n int
-		if err := sp.db.QueryRow("SELECT count(*),coalesce(min(request_id),'') FROM task_requests WHERE attempt_id=? AND status='open' AND native_request_id!=''", w.AttemptID).Scan(&n, &id); err != nil {
+		if err := rdb.QueryRow("SELECT count(*),coalesce(min(request_id),'') FROM task_requests WHERE attempt_id=? AND status='open' AND native_request_id!=''", w.AttemptID).Scan(&n, &id); err != nil {
 			return err
 		}
 		if n != 1 {
@@ -878,7 +886,7 @@ func (sp *Super) engineAnswer(ctx context.Context, w Worker, body workerAnswer, 
 		return ErrRequestVersion
 	}
 	var raw []byte
-	err = sp.db.QueryRow("SELECT event FROM engine_inputs WHERE request_id=? AND handle_id=? AND epoch=?", id, w.HandleID, w.Epoch).Scan(&raw)
+	err = rdb.QueryRow("SELECT event FROM engine_inputs WHERE request_id=? AND handle_id=? AND epoch=?", id, w.HandleID, w.Epoch).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrRequestVersion
 	}

@@ -61,11 +61,12 @@ func (s *Server) loadSessionMetaLocked() {
 	}
 	sessionMetaStore.loaded = true
 	sessionMetaStore.byKey = map[string]*SessionMeta{}
-	if s.sup == nil || s.sup.db == nil {
+	rdb := s.sup.readDB()
+	if s.sup == nil || rdb == nil {
 		return
 	}
 	var raw string
-	if s.sup.db.QueryRow(`SELECT v FROM kv WHERE k='session_meta'`).Scan(&raw) == nil && raw != "" {
+	if rdb.QueryRow(`SELECT v FROM kv WHERE k='session_meta'`).Scan(&raw) == nil && raw != "" {
 		_ = json.Unmarshal([]byte(raw), &sessionMetaStore.byKey)
 		if sessionMetaStore.byKey == nil {
 			sessionMetaStore.byKey = map[string]*SessionMeta{}
@@ -340,8 +341,8 @@ func (s *Server) backfillCollieWorkers() {
 	}
 	s.sup.mu.Unlock()
 
-	if s.sup.db != nil {
-		_ = loadRows(s.sup.db, `SELECT data FROM entries WHERE data LIKE '%"tone":"spawn"%'`, func(e *Entry) {
+	if rdb := s.sup.readDB(); rdb != nil {
+		_ = loadRows(rdb, `SELECT data FROM entries WHERE data LIKE '%"tone":"spawn"%'`, func(e *Entry) {
 			if e != nil && e.Role == "event" && e.Tone == "spawn" && e.Ref != "" && !strings.Contains(e.Ref, ":") && e.Ref != routerName && e.Ref != dreamName {
 				knownNames[e.Ref] = true
 			}
